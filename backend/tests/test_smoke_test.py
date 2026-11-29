@@ -164,6 +164,16 @@ class SmokeTestHelpersTest(unittest.TestCase):
             ("http://[::1]:8080/", "ws://[::1]:8080/ws?session_id=s1"),
             ("http://[::1]", "ws://[::1]/ws?session_id=s1"),
             ("http://[2001:db8::]", "ws://[2001:db8::]/ws?session_id=s1"),
+            (
+                "http://user:pass@[::1]:8080",
+                "ws://user:pass@[::1]:8080/ws?session_id=s1",
+            ),
+            ("http://localhost.:8080", "ws://localhost.:8080/ws?session_id=s1"),
+            ("http://münchen.de:8080", "ws://münchen.de:8080/ws?session_id=s1"),
+            (
+                f"http://{'a' * 63}.example.com:8080",
+                f"ws://{'a' * 63}.example.com:8080/ws?session_id=s1",
+            ),
         ]:
             with self.subTest(server=server):
                 self.assertEqual(smoke_test._ws_url(server, "s1"), expected)
@@ -204,6 +214,20 @@ class SmokeTestHelpersTest(unittest.TestCase):
             "http://localhost:8080#",
             "http://localhost:8080/app?x=1",
             "http://localhost:8080/app#frag",
+            "http://example..com:9",
+            "http://.example.com:9",
+            "http://..:8080",
+            "http://.:8080",
+            "http://foo..bar.:9",
+            f"http://{'a' * 64}.example.com:9",
+            "http://foo\uff0e\uff0ebar:9",
+            "http://\x80.example:9",
+            "http://\ud800.example:9",
+            "http://localhost:8080/\ud800",
+            "http://user:\ud800@localhost:8080",
+            "http://[::1",
+            "http://[bad]:8080",
+            "http://[127.0.0.1]:8080",
         ]:
             with self.subTest(bad=bad):
                 with self.assertRaises(ValueError):
@@ -1133,6 +1157,12 @@ class SmokeTestRunTest(unittest.IsolatedAsyncioTestCase):
                 "\u00a0http://127.0.0.1:8080",
                 "http://127.0.0.1:8080\u00a0",
                 "http://127.0.0.1:8080/a\nb",
+                "http://example..com:9",
+                "http://.example.com:9",
+                f"http://{'a' * 64}.example.com:9",
+                "http://\ud800.example:9",
+                "http://localhost:8080/\ud800",
+                "http://[bad]:8080",
             ):
                 with self.subTest(server=bad_server):
                     rc, out = await self._run_captured(_make_args(bad_server))
@@ -1140,6 +1170,7 @@ class SmokeTestRunTest(unittest.IsolatedAsyncioTestCase):
                     self.assertIn(
                         "FAIL: --server must be an http:// or https:// URL", out
                     )
+                    out.encode("utf-8")
             session_cls.assert_not_called()
 
     async def test_environment_is_normalized_in_control_and_setup(self):

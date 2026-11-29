@@ -11,6 +11,7 @@ came back. Exits non-zero if the session never completes setup or a turn.
 
 import argparse
 import asyncio
+import ipaddress
 import json
 import math
 import re
@@ -60,12 +61,38 @@ def _ws_url(server: object, session_id: str) -> str:
         raise ValueError(
             f"--server must be an http:// or https:// URL (got {server!r})"
         )
-    parts = urlsplit(stripped)
+    try:
+        stripped.encode("utf-8")
+    except UnicodeEncodeError as err:
+        raise ValueError(
+            f"--server must be an http:// or https:// URL (got {server!r})"
+        ) from err
+    try:
+        parts = urlsplit(stripped)
+    except ValueError as err:
+        raise ValueError(
+            f"--server must be an http:// or https:// URL (got {server!r})"
+        ) from err
     scheme = parts.scheme.lower()
     if scheme not in ("http", "https") or not parts.hostname:
         raise ValueError(
             f"--server must be an http:// or https:// URL (got {server!r})"
         )
+    hostport = parts.netloc.rsplit("@", 1)[-1]
+    if hostport.startswith("["):
+        try:
+            ipaddress.IPv6Address(parts.hostname)
+        except ValueError as err:
+            raise ValueError(
+                f"--server must be an http:// or https:// URL (got {server!r})"
+            ) from err
+    else:
+        try:
+            parts.hostname.encode("idna")
+        except UnicodeError as err:
+            raise ValueError(
+                f"--server must be an http:// or https:// URL (got {server!r})"
+            ) from err
     if parts.netloc.endswith(":"):
         raise ValueError(f"--server has an invalid port (got {server!r})")
     try:
