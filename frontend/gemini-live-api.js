@@ -191,6 +191,32 @@ function parseIdleTimeoutMs(seconds) {
 }
 
 /**
+ * Normalizes a `postWithRetry()` `attempts` count to a positive safe integer,
+ * falling back to `1` for non-number, non-finite, or `< 1` values.
+ * @param {unknown} value
+ * @returns {number}
+ */
+function parseRetryAttempts(value) {
+    if (typeof value !== "number" || !Number.isFinite(value) || value < 1) {
+        return 1;
+    }
+    return Math.min(Math.floor(value), Number.MAX_SAFE_INTEGER);
+}
+
+/**
+ * Computes the retry backoff delay in milliseconds for a 1-based attempt
+ * number, clamped to `[0, MAX_TIMEOUT_MS]` so `setTimeout` never overflows.
+ * @param {unknown} attempt
+ * @returns {number}
+ */
+function retryBackoffMs(attempt) {
+    if (typeof attempt !== "number" || Number.isNaN(attempt) || attempt <= 0) {
+        return 0;
+    }
+    return Math.min(1000 * attempt, MAX_TIMEOUT_MS);
+}
+
+/**
  * Parses an audio/video bitrate in bits per second as a positive proto3
  * `int32` (`1..2147483647`), rounding finite numeric values and returning `0`
  * (not sent) for blank, non-numeric, non-string/non-number, non-positive,
@@ -1928,15 +1954,17 @@ class GeminiLiveAPI {
      * @param {string} url
      * @param {Object} data
      * @param {{attempts?: number, isCurrent?: () => boolean, signal?: AbortSignal}} [options] -
-     *     `isCurrent` returning false or `signal` aborting (e.g. after
-     *     disconnect()) stops the request and retries; the error then has
-     *     `cancelled` set, and `abortedInFlight` if an active request was
-     *     aborted.
+     *     `attempts` is the maximum number of tries (positive finite integer,
+     *     default 4; invalid or `< 1` values fall back to 1). `isCurrent`
+     *     returning false or `signal` aborting (e.g. after disconnect()) stops
+     *     the request and retries; the error then has `cancelled` set, and
+     *     `abortedInFlight` if an active request was aborted.
      * @returns {Promise<Object>} Rejects with the last error, whose `timeouts`
      *     counts the attempts that timed out (the server may still act on
      *     those).
      */
     async postWithRetry(url, data, { attempts = 4, isCurrent = () => true, signal } = {}) {
+        const maxAttempts = parseRetryAttempts(attempts);
         let timeouts = 0;
         const withTimeouts = (error) => {
             if (error && typeof error === "object") {
@@ -1982,7 +2010,7 @@ class GeminiLiveAPI {
                     error instanceof TypeError ||
                     [502, 503, 504].includes(error?.status) ||
                     (error?.timeout && timeouts < 2);
-                if (!transient || attempt >= attempts) {
+                if (!transient || attempt >= maxAttempts) {
                     throw withTimeouts(error);
                 }
                 if (!isCurrent()) {
@@ -2002,7 +2030,7 @@ class GeminiLiveAPI {
                         const timer = setTimeout(() => {
                             signal?.removeEventListener("abort", onAbort);
                             resolve();
-                        }, 1000 * attempt);
+                        }, retryBackoffMs(attempt));
                         signal?.addEventListener("abort", onAbort, { once: true });
                     })
                 );

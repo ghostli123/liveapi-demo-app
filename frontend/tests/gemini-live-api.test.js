@@ -3548,3 +3548,108 @@ test("setCustomizedAvatar() and _buildAvatarConfig() normalize image data and MI
         assert.deepEqual(plain(api._buildAvatarConfig()), { avatar_name: "Piper" });
     }
 });
+
+test("parseRetryAttempts() and retryBackoffMs() normalize attempts and cap backoff at MAX_TIMEOUT_MS", () => {
+    const limit = 2 ** 31 - 1;
+    const { parseRetryAttempts, retryBackoffMs } = loadScript("gemini-live-api.js", [
+        "parseRetryAttempts",
+        "retryBackoffMs",
+    ]);
+
+    assert.equal(parseRetryAttempts(1), 1);
+    assert.equal(parseRetryAttempts(4), 4);
+    assert.equal(parseRetryAttempts(2.9), 2);
+    assert.equal(parseRetryAttempts(1.1), 1);
+    assert.equal(parseRetryAttempts(Number.MAX_SAFE_INTEGER), Number.MAX_SAFE_INTEGER);
+    assert.equal(parseRetryAttempts(1e20), Number.MAX_SAFE_INTEGER);
+    assert.equal(parseRetryAttempts(Number.MAX_VALUE), Number.MAX_SAFE_INTEGER);
+
+    for (const bad of [0, 0.5, -1, -Infinity, Infinity, NaN, undefined, null, "abc", "3", true, {}, Symbol("3")]) {
+        assert.equal(parseRetryAttempts(bad), 1, `expected parseRetryAttempts(${String(bad)}) === 1`);
+    }
+
+    assert.equal(retryBackoffMs(1), 1000);
+    assert.equal(retryBackoffMs(2), 2000);
+    assert.equal(retryBackoffMs(3), 3000);
+    assert.equal(retryBackoffMs(2147483), 2147483000);
+    for (const overflow of [2147484, 1e9, Number.MAX_SAFE_INTEGER, 1e308, Infinity]) {
+        assert.equal(retryBackoffMs(overflow), limit, `expected retryBackoffMs(${String(overflow)}) === ${limit}`);
+    }
+    for (const nonPos of [0, -1, -Infinity, NaN, undefined, null, "2", {}]) {
+        assert.equal(retryBackoffMs(nonPos), 0, `expected retryBackoffMs(${String(nonPos)}) === 0`);
+    }
+});
+
+test("postWithRetry() normalizes invalid attempts without looping and schedules bounded backoff", async () => {
+    const retryTimers = [];
+    const context = loadScript("gemini-live-api.js", ["GeminiLiveAPI"], {
+        WebSocket: FakeWebSocket,
+        AbortController,
+        TypeError,
+        document: { getElementById: () => null },
+        setTimeout: (fn, ms) => retryTimers.push({ fn, ms, cleared: false, fired: false }),
+        clearTimeout: (id) => {
+            if (retryTimers[id - 1]) retryTimers[id - 1].cleared = true;
+        },
+    });
+    const api = new context.GeminiLiveAPI("ws://x/ws", "/api/control", "/api/post_endpoint");
+
+    // Non-finite, non-positive, and non-numeric attempts fall back to 1 try without looping.
+    const invalidAttempts = [NaN, Infinity, -Infinity, 0, -3, 0.5, "abc", "3", null, true, {}];
+    for (const attempts of invalidAttempts) {
+        for (const makeErr of [
+            () => new TypeError("Failed to fetch"),
+            () => Object.assign(new Error("HTTP 503"), { status: 503 }),
+            () => Object.assign(new Error("timed out"), { timeout: true }),
+        ]) {
+            retryTimers.length = 0;
+            let calls = 0;
+            api.sendPostRequest = () => {
+                calls++;
+                if (calls > 5) {
+                    return Promise.reject(Object.assign(new Error("loop guard"), { status: 400 }));
+                }
+                return Promise.reject(makeErr());
+            };
+            const p = api.postWithRetry("/api/control", {}, { attempts });
+            await assert.rejects(p, (err) => err.message !== "loop guard");
+            assert.equal(calls, 1, `attempts=${String(attempts)} should make exactly 1 request`);
+            assert.equal(retryTimers.length, 0, `attempts=${String(attempts)} should not schedule a retry timer`);
+        }
+    }
+
+    // Fractional attempts floor to a positive integer.
+    {
+        retryTimers.length = 0;
+        let calls = 0;
+        api.sendPostRequest = () => {
+            calls++;
+            return Promise.reject(Object.assign(new Error("HTTP 503"), { status: 503 }));
+        };
+        const p = api.postWithRetry("/api/control", {}, { attempts: 2.9 });
+        const delay = await fireNextTimer(retryTimers);
+        assert.equal(delay, 1000);
+        await assert.rejects(p, { status: 503, timeouts: 0 });
+        assert.equal(calls, 2);
+        assert.equal(retryTimers.length, 1);
+    }
+
+    // Default attempts (omitted / undefined) keeps 4 tries with 1s, 2s, 3s backoff.
+    {
+        retryTimers.length = 0;
+        let calls = 0;
+        api.sendPostRequest = () => {
+            calls++;
+            return Promise.reject(Object.assign(new Error("HTTP 502"), { status: 502 }));
+        };
+        const p = api.postWithRetry("/api/control", {});
+        const delays = [
+            await fireNextTimer(retryTimers),
+            await fireNextTimer(retryTimers),
+            await fireNextTimer(retryTimers),
+        ];
+        await assert.rejects(p, { status: 502, timeouts: 0 });
+        assert.equal(calls, 4);
+        assert.deepEqual(delays, [1000, 2000, 3000]);
+    }
+});
