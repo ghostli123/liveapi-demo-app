@@ -472,6 +472,9 @@ class LiveAudioInputManager {
             this.onMicrophoneEnded();
             return;
         }
+        const intervalMs = parseIntervalMs(this.intervalMs, AUDIO_INTERVAL_MS);
+        this.intervalMs = intervalMs;
+        const maxBufferedSamples = (2 * intervalMs * MIC_SAMPLE_RATE) / 1000;
         try {
             const source = this.audioContext.createMediaStreamSource(this.stream);
 
@@ -497,7 +500,7 @@ class LiveAudioInputManager {
             // audio the timer hasn't sent within two intervals is sent from here.
             this.processor.port.onmessage = (event) => {
                 this.pcmData.push(...event.data);
-                if (this.pcmData.length >= (2 * this.intervalMs * MIC_SAMPLE_RATE) / 1000) this.recordChunk();
+                if (this.pcmData.length >= maxBufferedSamples) this.recordChunk();
             };
 
             // Connect the microphone source to the worklet.
@@ -513,7 +516,7 @@ class LiveAudioInputManager {
 
         this.interval = setInterval(
             this.recordChunk.bind(this),
-            this.intervalMs
+            intervalMs
         );
     }
 
@@ -729,7 +732,9 @@ class LiveFrameSource {
      */
     startSendingFrames() {
         if (this.stream && !this.interval) {
-            this.interval = setInterval(() => this.newFrame(), this.intervalMs);
+            const intervalMs = parseIntervalMs(this.intervalMs, VIDEO_INTERVAL_MS);
+            this.intervalMs = intervalMs;
+            this.interval = setInterval(() => this.newFrame(), intervalMs);
         }
     }
 

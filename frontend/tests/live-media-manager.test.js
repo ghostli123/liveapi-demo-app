@@ -4582,3 +4582,152 @@ test("G3RtcWebRtcManager methods work without a global document", async () => {
         assert.deepEqual(warnings, []);
     }
 });
+
+test("LiveAudioInputManager.connectMicrophone() clamps intervalMs and freezes the hidden-tab backstop threshold", async () => {
+    const { manager, requests, intervals } = audioInputWithPendingMic();
+    const sentSamples = [];
+    manager.onNewAudioRecordingChunk = (b64) => sentSamples.push(Buffer.from(b64, "base64").length / 2);
+    const quantum = () => manager.processor.port.onmessage({ data: new Int16Array(128).fill(1) });
+    let reqIndex = 0;
+
+    const cases = [
+        [0, 200],
+        [-100, 200],
+        [NaN, 200],
+        [Infinity, 200],
+        [-Infinity, 200],
+        ["abc", 200],
+        ["", 200],
+        [null, 200],
+        [undefined, 200],
+        [true, 200],
+        [{}, 200],
+        [Symbol("ms"), 200],
+        [{ valueOf() { throw new Error("boom"); } }, 200],
+        [1, 20],
+        [5, 20],
+        ["10", 20],
+        [2000, 1000],
+        [2 ** 31, 1000],
+        [1e20, 1000],
+        ["9999999", 1000],
+        [" 250 ", 250],
+        [199.6, 200],
+    ];
+    for (const [raw, expected] of cases) {
+        manager.intervalMs = raw;
+        const connecting = manager.connectMicrophone();
+        requests[reqIndex++].grant();
+        await connecting;
+        assert.equal(manager.intervalMs, expected, `intervalMs=${String(raw)} normalized`);
+        assert.deepEqual(
+            [...intervals].map((id) => id.ms),
+            [expected],
+            `intervalMs=${String(raw)} scheduled`
+        );
+        // Backstop threshold is 2 * expected * 16000 / 1000 samples (ceil(threshold / 128) quanta).
+        const threshold = (2 * expected * 16000) / 1000;
+        const quantaToFlush = Math.ceil(threshold / 128);
+        sentSamples.length = 0;
+        for (let i = 0; i < quantaToFlush - 1; i++) quantum();
+        assert.deepEqual(sentSamples, [], `intervalMs=${String(raw)} must not flush early`);
+        quantum();
+        assert.deepEqual(sentSamples, [quantaToFlush * 128], `intervalMs=${String(raw)} flushes at backstop`);
+        manager.disconnectMicrophone();
+    }
+
+    // Mutating intervalMs while getUserMedia is pending is still clamped before arming.
+    manager.intervalMs = 200;
+    const pendingConnect = manager.connectMicrophone();
+    manager.intervalMs = 2 ** 31;
+    requests[reqIndex].grant();
+    await pendingConnect;
+    assert.equal(manager.intervalMs, 1000);
+    assert.deepEqual([...intervals].map((id) => id.ms), [1000]);
+
+    // Mutating intervalMs after connectMicrophone() does not poison the active backstop threshold.
+    manager.intervalMs = NaN;
+    sentSamples.length = 0;
+    for (let i = 0; i < 249; i++) quantum();
+    assert.deepEqual(sentSamples, []);
+    quantum();
+    assert.deepEqual(sentSamples, [32000]);
+    manager.intervalMs = 0;
+    sentSamples.length = 0;
+    quantum();
+    assert.deepEqual(sentSamples, []);
+    manager.disconnectMicrophone();
+});
+
+test("LiveFrameSource.startSendingFrames() clamps intervalMs for camera and screen sources", async () => {
+    const devices = pendingMediaDevices();
+    const intervals = new Set();
+    const context = loadScript("live-media-manager.js", ["LiveVideoManager", "LiveScreenManager"], {
+        navigator: {
+            mediaDevices: {
+                getUserMedia: (c) => devices.mediaDevices.getUserMedia(c),
+                getDisplayMedia: (c) => devices.mediaDevices.getUserMedia(c),
+            },
+        },
+        setInterval: (callback, ms) => {
+            const id = { ms, callback };
+            intervals.add(id);
+            return id;
+        },
+        clearInterval: (id) => intervals.delete(id),
+    });
+    const video = { srcObject: null };
+    const canvas = { getContext: () => ({}) };
+    const camera = new context.LiveVideoManager(video, canvas);
+    const screen = new context.LiveScreenManager(video, canvas);
+
+    const cases = [
+        [0, 400],
+        [-100, 400],
+        [NaN, 400],
+        [Infinity, 400],
+        [-Infinity, 400],
+        ["abc", 400],
+        ["", 400],
+        [null, 400],
+        [undefined, 400],
+        [true, 400],
+        [{}, 400],
+        [Symbol("ms"), 400],
+        [{ valueOf() { throw new Error("boom"); } }, 400],
+        [1, 100],
+        [50, 100],
+        ["10", 100],
+        [120000, 60000],
+        [2 ** 31, 60000],
+        [1e20, 60000],
+        ["9999999", 60000],
+        [1500, 1500],
+        [" 2500 ", 2500],
+        [499.6, 500],
+    ];
+    let reqIndex = 0;
+    for (const [raw, expected] of cases) {
+        // Camera via _attach(..., sendFrames: true)
+        camera.intervalMs = raw;
+        const starting = camera.startWebcam({ sendFrames: true });
+        devices.requests[reqIndex++].grant();
+        await starting;
+        assert.equal(camera.intervalMs, expected, `camera intervalMs=${String(raw)} normalized`);
+        assert.deepEqual([...intervals].map((id) => id.ms), [expected], `camera intervalMs=${String(raw)} scheduled`);
+        camera.stopWebcam();
+        assert.equal(intervals.size, 0);
+
+        // Screen via startCapture({ sendFrames: false }) then deferred startSendingFrames()
+        screen.intervalMs = raw;
+        const capturing = screen.startCapture({ sendFrames: false });
+        devices.requests[reqIndex++].grant();
+        assert.equal(await capturing, true);
+        assert.equal(intervals.size, 0);
+        screen.startSendingFrames();
+        assert.equal(screen.intervalMs, expected, `screen intervalMs=${String(raw)} normalized`);
+        assert.deepEqual([...intervals].map((id) => id.ms), [expected], `screen intervalMs=${String(raw)} scheduled`);
+        screen.stopCapture();
+        assert.equal(intervals.size, 0);
+    }
+});
