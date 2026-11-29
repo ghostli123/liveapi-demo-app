@@ -139,8 +139,10 @@ const SETUP_TIMEOUT_MS = 30000;
 // declarations), so a server that accepts the connection and never answers
 // (a wedged process, a dead pooled connection) can't leave "Connecting" forever.
 const CONTROL_TIMEOUT_MS = 15000;
-// The longest delay setTimeout supports (a signed 32-bit millisecond count).
+// The longest delay setTimeout/setInterval supports (a signed 32-bit millisecond count).
 const MAX_TIMEOUT_MS = 2 ** 31 - 1;
+// Default interval for periodic WebSocket upload/download bandwidth reporting.
+const DEFAULT_BANDWIDTH_INTERVAL_MS = 2000;
 // Maximum proto3 int32 value for audio_bitrate_bps / video_bitrate_bps.
 const MAX_BITRATE_BPS = 2 ** 31 - 1;
 // Most automatic resumes (after close code 1001) allowed per minute.
@@ -214,6 +216,20 @@ function retryBackoffMs(attempt) {
         return 0;
     }
     return Math.min(1000 * attempt, MAX_TIMEOUT_MS);
+}
+
+/**
+ * Normalizes a bandwidth-polling interval in milliseconds to a finite number
+ * in `[1, MAX_TIMEOUT_MS]`, falling back to `DEFAULT_BANDWIDTH_INTERVAL_MS`
+ * for non-number, non-finite, or non-positive values.
+ * @param {unknown} value
+ * @returns {number}
+ */
+function parseBandwidthIntervalMs(value) {
+    if (typeof value !== "number" || !Number.isFinite(value) || value <= 0) {
+        return DEFAULT_BANDWIDTH_INTERVAL_MS;
+    }
+    return Math.min(Math.max(1, value), MAX_TIMEOUT_MS);
 }
 
 /**
@@ -456,7 +472,7 @@ class GeminiLiveAPI {
         }
 
         // Real-time bandwidth usage statistics
-        this.intervalMs = 2000; // Update interval in milliseconds (2 seconds)
+        this.intervalMs = DEFAULT_BANDWIDTH_INTERVAL_MS; // Update interval in milliseconds (2 seconds)
         this.bytesIn = 0; // Total bytes received (download)
         this.bytesOut = 0; // Total bytes sent (upload)
         this.intervalId = null; // Timer ID for interval updates
@@ -1421,9 +1437,9 @@ class GeminiLiveAPI {
     updateBandwidthUsage() {
         if (this.intervalId) return;
 
+        const intervalMs = parseBandwidthIntervalMs(this.intervalMs);
+        const timeSec = intervalMs / 1000;
         this.intervalId = setInterval(() => {
-            const timeSec = this.intervalMs / 1000;
-
             // Convert to Kilobytes per second (KB/s)
             const uploadSpeed = (this.bytesOut / 1024) / timeSec;
             const downloadSpeed = (this.bytesIn / 1024) / timeSec;
@@ -1452,7 +1468,7 @@ class GeminiLiveAPI {
             // Reset counters for the next interval
             this.bytesIn = 0;
             this.bytesOut = 0;
-        }, this.intervalMs);
+        }, intervalMs);
     }
 
     /**

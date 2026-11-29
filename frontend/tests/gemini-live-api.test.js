@@ -3653,3 +3653,134 @@ test("postWithRetry() normalizes invalid attempts without looping and schedules 
         assert.deepEqual(delays, [1000, 2000, 3000]);
     }
 });
+
+test("parseBandwidthIntervalMs() normalizes valid, sub-millisecond, overflowing, and invalid intervals", () => {
+    const limit = 2 ** 31 - 1;
+    const { parseBandwidthIntervalMs } = loadScript("gemini-live-api.js", ["parseBandwidthIntervalMs"]);
+
+    assert.equal(parseBandwidthIntervalMs(2000), 2000);
+    assert.equal(parseBandwidthIntervalMs(500), 500);
+    assert.equal(parseBandwidthIntervalMs(1), 1);
+    assert.equal(parseBandwidthIntervalMs(1500.5), 1500.5);
+    assert.equal(parseBandwidthIntervalMs(limit), limit);
+
+    for (const subMs of [0.5, 1e-9, Number.MIN_VALUE]) {
+        assert.equal(parseBandwidthIntervalMs(subMs), 1, `expected parseBandwidthIntervalMs(${String(subMs)}) === 1`);
+    }
+    for (const overflow of [2 ** 31, 1e20, Number.MAX_VALUE]) {
+        assert.equal(
+            parseBandwidthIntervalMs(overflow),
+            limit,
+            `expected parseBandwidthIntervalMs(${String(overflow)}) === ${limit}`
+        );
+    }
+    for (const bad of [
+        0,
+        -0,
+        -1,
+        -100,
+        NaN,
+        Infinity,
+        -Infinity,
+        undefined,
+        null,
+        "abc",
+        "2000",
+        true,
+        {},
+        [],
+        Symbol("2000"),
+    ]) {
+        assert.equal(
+            parseBandwidthIntervalMs(bad),
+            2000,
+            `expected parseBandwidthIntervalMs(${String(bad)}) === 2000`
+        );
+    }
+});
+
+test("updateBandwidthUsage() validates and clamps intervalMs and freezes the scheduled period", () => {
+    const limit = 2 ** 31 - 1;
+    const scheduled = [];
+    const dom = {
+        "upload-speed": { textContent: "0.00" },
+        "download-speed": { textContent: "0.00" },
+    };
+    const { GeminiLiveAPI: MeterApi } = loadScript("gemini-live-api.js", ["GeminiLiveAPI"], {
+        WebSocket: FakeWebSocket,
+        document: { getElementById: (id) => dom[id] ?? null },
+        setTimeout: () => 1,
+        clearTimeout: () => {},
+        setInterval: (fn, ms) => {
+            scheduled.push({ fn, ms, cleared: false });
+            return scheduled.length;
+        },
+        clearInterval: (id) => {
+            if (scheduled[id - 1]) scheduled[id - 1].cleared = true;
+        },
+    });
+    const api = new MeterApi("ws://x/ws", "/api/control", "/api/post_endpoint");
+
+    // Non-positive, non-finite, and non-numeric values fall back to 2000 ms.
+    for (const bad of [0, -100, NaN, Infinity, -Infinity, "abc", null, {}]) {
+        api.stopUpdateBandwidthUsage();
+        api.intervalMs = bad;
+        api.bytesOut = 2048;
+        api.bytesIn = 1024;
+        api.updateBandwidthUsage();
+        const timer = scheduled.at(-1);
+        assert.equal(timer.ms, 2000, `intervalMs=${String(bad)} should schedule 2000 ms`);
+        timer.fn();
+        assert.equal(dom["upload-speed"].textContent, "1.00", `intervalMs=${String(bad)} upload`);
+        assert.equal(dom["download-speed"].textContent, "0.50", `intervalMs=${String(bad)} download`);
+        assert.deepEqual(plain(api.history), [{ uploadKbps: 1, downloadKbps: 0.5, totalKbps: 1.5 }]);
+    }
+
+    // Overflowing positive values clamp to MAX_TIMEOUT_MS without producing NaN/Infinity.
+    for (const overflow of [2 ** 31, 1e20]) {
+        api.stopUpdateBandwidthUsage();
+        api.intervalMs = overflow;
+        api.bytesOut = 2048;
+        api.bytesIn = 1024;
+        api.updateBandwidthUsage();
+        const timer = scheduled.at(-1);
+        assert.equal(timer.ms, limit, `intervalMs=${String(overflow)} should clamp to MAX_TIMEOUT_MS`);
+        timer.fn();
+        assert.equal(dom["upload-speed"].textContent, "0.00");
+        assert.equal(dom["download-speed"].textContent, "0.00");
+        assert.equal(Number.isFinite(api.history[0].uploadKbps), true);
+        assert.equal(Number.isFinite(api.history[0].downloadKbps), true);
+        assert.equal(api.history[0].uploadKbps > 0, true);
+        assert.equal(api.history[0].downloadKbps > 0, true);
+    }
+
+    // Sub-millisecond positive values clamp to 1 ms so timeSec never underflows to 0.
+    for (const subMs of [0.25, Number.MIN_VALUE]) {
+        api.stopUpdateBandwidthUsage();
+        api.intervalMs = subMs;
+        api.bytesOut = 1024;
+        api.bytesIn = 512;
+        api.updateBandwidthUsage();
+        const timer = scheduled.at(-1);
+        assert.equal(timer.ms, 1, `intervalMs=${String(subMs)} should clamp to 1 ms`);
+        timer.fn();
+        assert.equal(dom["upload-speed"].textContent, "1000.00");
+        assert.equal(dom["download-speed"].textContent, "500.00");
+        assert.deepEqual(plain(api.history), [{ uploadKbps: 1000, downloadKbps: 500, totalKbps: 1500 }]);
+    }
+
+    // Valid custom interval is honored, and mutating intervalMs mid-interval does not poison timeSec.
+    api.stopUpdateBandwidthUsage();
+    api.intervalMs = 500;
+    api.bytesOut = 2048;
+    api.bytesIn = 1024;
+    api.updateBandwidthUsage();
+    const customTimer = scheduled.at(-1);
+    assert.equal(customTimer.ms, 500);
+    api.intervalMs = 0;
+    customTimer.fn();
+    assert.equal(dom["upload-speed"].textContent, "4.00");
+    assert.equal(dom["download-speed"].textContent, "2.00");
+    assert.deepEqual(plain(api.history), [{ uploadKbps: 4, downloadKbps: 2, totalKbps: 6 }]);
+    api.stopUpdateBandwidthUsage();
+});
