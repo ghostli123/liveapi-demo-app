@@ -4370,3 +4370,215 @@ test("initMediaSource, appendNextChunk, and completeSession handle throwing erro
         process.off("unhandledRejection", onUnhandled);
     }
 });
+
+test("waitForIceGathering clamps large timeouts and falls back on non-finite, non-positive, or non-number values", async () => {
+    const MAX_TIMEOUT_MS = 2 ** 31 - 1;
+    const recorded = [];
+    const context = loadScript("live-media-manager.js", ["G3RtcWebRtcManager"], {
+        setTimeout: (fn, ms) => {
+            const entry = { fn, ms, cleared: false };
+            recorded.push(entry);
+            return entry;
+        },
+        clearTimeout: (entry) => {
+            if (entry) entry.cleared = true;
+        },
+    });
+    const manager = new context.G3RtcWebRtcManager(null);
+
+    const cases = [
+        [undefined, 3000],
+        [1250, 1250],
+        [2 ** 31, MAX_TIMEOUT_MS],
+        [Number.MAX_SAFE_INTEGER, MAX_TIMEOUT_MS],
+        [Infinity, 3000],
+        [-Infinity, 3000],
+        [NaN, 3000],
+        [0, 3000],
+        [-5, 3000],
+        [null, 3000],
+        ["500", 3000],
+        [{}, 3000],
+        [Symbol("timeout"), 3000],
+    ];
+
+    for (const [input, expectedMs] of cases) {
+        const pc = fakeGatheringPeerConnection();
+        manager.pc = pc;
+        const before = recorded.length;
+        const waiting = input === undefined ? manager.waitForIceGathering() : manager.waitForIceGathering(input);
+        assert.equal(recorded.length, before + 1);
+        const timer = recorded[recorded.length - 1];
+        assert.equal(timer.ms, expectedMs, `expected ${expectedMs} ms for input ${String(input)}`);
+        timer.fn();
+        await waiting;
+        assert.equal(timer.cleared, true);
+        assert.equal(pc.listeners.size, 0);
+        assert.equal(manager.onSendersDropped.size, 0);
+    }
+});
+
+test("startStatsPolling ignores non-finite, negative, non-numeric, and overflowing stats without poisoning counters", async () => {
+    const elements = new Map();
+    const element = (id) => {
+        if (!elements.has(id)) elements.set(id, { textContent: "--" });
+        return elements.get(id);
+    };
+    const ticks = [];
+    const warnings = [];
+    let now = 0;
+    const context = loadScript("live-media-manager.js", ["G3RtcWebRtcManager"], {
+        document: { getElementById: element },
+        setInterval: (fn) => ticks.push(fn),
+        clearInterval() {},
+        clearTimeout,
+        performance: { now: () => now },
+        console: { warn: (...args) => warnings.push(args.join(" ")), log() {}, error() {} },
+    });
+    const manager = new context.G3RtcWebRtcManager(null);
+    let currentStats = new Map();
+    manager.pc = { getStats: async () => currentStats, close() {} };
+    manager.startStatsPolling();
+
+    // Tick 1: valid baseline reports.
+    now = 2000;
+    currentStats = new Map([
+        ["in-v", { type: "inbound-rtp", kind: "video", bytesReceived: 4096, packetsLost: 2, framesPerSecond: 30 }],
+        ["out-a", { type: "outbound-rtp", kind: "audio", bytesSent: 2048 }],
+    ]);
+    await ticks[0]();
+    assert.equal(element("download-speed").textContent, "2.00");
+    assert.equal(element("upload-speed").textContent, "1.00");
+    assert.equal(element("webrtc-fps").textContent, "30.0");
+    assert.equal(element("webrtc-packet-loss").textContent, "2");
+    assert.equal(manager.lastBytesReceived, 4096);
+    assert.equal(manager.lastBytesSent, 2048);
+
+    // Tick 2: non-finite, negative, and non-numeric reports must not render NaN/Infinity or poison counters.
+    now = 4000;
+    currentStats = new Map([
+        [
+            "in-v",
+            {
+                type: "inbound-rtp",
+                kind: "video",
+                bytesReceived: Infinity,
+                packetsLost: Infinity,
+                framesPerSecond: NaN,
+            },
+        ],
+        [
+            "in-a",
+            {
+                type: "inbound-rtp",
+                kind: "audio",
+                bytesReceived: -100,
+                packetsLost: "5",
+            },
+        ],
+        ["out-a", { type: "outbound-rtp", kind: "audio", bytesSent: Infinity }],
+        ["out-v", { type: "outbound-rtp", kind: "video", bytesSent: "999" }],
+    ]);
+    await ticks[0]();
+    assert.equal(element("download-speed").textContent, "0.00");
+    assert.equal(element("upload-speed").textContent, "0.00");
+    assert.equal(element("webrtc-fps").textContent, "--");
+    assert.equal(element("webrtc-packet-loss").textContent, "0");
+    assert.equal(manager.lastBytesReceived, 4096);
+    assert.equal(manager.lastBytesSent, 2048);
+
+    // Tick 3: valid reports after bad ones still compute deltas against the unpoisoned baseline,
+    // and an invalid second video report does not clobber a valid framesPerSecond.
+    now = 6000;
+    currentStats = new Map([
+        ["in-v1", { type: "inbound-rtp", kind: "video", bytesReceived: 12288, packetsLost: 4, framesPerSecond: 24.5 }],
+        ["in-v2", { type: "inbound-rtp", kind: "video", framesPerSecond: -1 }],
+        ["out-a", { type: "outbound-rtp", kind: "audio", bytesSent: 6144 }],
+    ]);
+    await ticks[0]();
+    assert.equal(element("download-speed").textContent, "4.00");
+    assert.equal(element("upload-speed").textContent, "2.00");
+    assert.equal(element("webrtc-fps").textContent, "24.5");
+    assert.equal(element("webrtc-packet-loss").textContent, "4");
+    assert.equal(manager.lastBytesReceived, 12288);
+    assert.equal(manager.lastBytesSent, 6144);
+
+    // Tick 4: summed byte overflow and NaN performance.now() stay finite and leave counters intact.
+    now = NaN;
+    currentStats = new Map([
+        ["in-1", { type: "inbound-rtp", kind: "video", bytesReceived: 1e308, packetsLost: 1e308, framesPerSecond: Infinity }],
+        ["in-2", { type: "inbound-rtp", kind: "audio", bytesReceived: 1e308, packetsLost: 1e308 }],
+        ["out-1", { type: "outbound-rtp", kind: "audio", bytesSent: 1e308 }],
+        ["out-2", { type: "outbound-rtp", kind: "video", bytesSent: 1e308 }],
+    ]);
+    await ticks[0]();
+    assert.equal(element("download-speed").textContent, "0.00");
+    assert.equal(element("upload-speed").textContent, "0.00");
+    assert.equal(element("webrtc-fps").textContent, "--");
+    assert.equal(element("webrtc-packet-loss").textContent, "0");
+    assert.equal(manager.lastBytesReceived, 12288);
+    assert.equal(manager.lastBytesSent, 6144);
+    assert.equal(manager.lastStatsTimeMs, 6000);
+
+    // Tick 5: null report entries and null stats maps are ignored without warnings.
+    now = 8000;
+    currentStats = new Map([["null-r", null]]);
+    await ticks[0]();
+    currentStats = null;
+    await ticks[0]();
+    assert.equal(element("download-speed").textContent, "0.00");
+    assert.equal(element("upload-speed").textContent, "0.00");
+    assert.equal(element("webrtc-fps").textContent, "--");
+    assert.equal(element("webrtc-packet-loss").textContent, "0");
+    assert.deepEqual(warnings, []);
+    manager.close();
+});
+
+test("G3RtcWebRtcManager methods work without a global document", async () => {
+    for (const extraGlobals of [{}, { document: null }]) {
+        const ticks = [];
+        const warnings = [];
+        let now = 0;
+        class FakePeerConnection {
+            constructor() {
+                this.iceGatheringState = "complete";
+                this.connectionState = "connected";
+                this.localDescription = { sdp: "v=0\r\n" };
+            }
+            createDataChannel() { return { close() {} }; }
+            addTransceiver() { return { sender: { replaceTrack: async () => {} }, receiver: { track: {} }, mid: "0" }; }
+            async setLocalDescription() {}
+            async setRemoteDescription() {}
+            async getStats() {
+                return new Map([
+                    ["in", { type: "inbound-rtp", kind: "video", bytesReceived: 2048, packetsLost: 1, framesPerSecond: 25 }],
+                    ["out", { type: "outbound-rtp", kind: "audio", bytesSent: 1024 }],
+                ]);
+            }
+            close() {}
+        }
+        const context = loadScript("live-media-manager.js", ["G3RtcWebRtcManager"], {
+            ...extraGlobals,
+            RTCPeerConnection: FakePeerConnection,
+            MediaStream: class { addTrack() {} },
+            randomId: () => "id",
+            setTimeout: () => 1,
+            clearTimeout() {},
+            setInterval: (fn) => ticks.push(fn),
+            clearInterval() {},
+            performance: { now: () => now },
+            console: { warn: (...args) => warnings.push(args.join(" ")), log() {}, error() {} },
+        });
+        context.G3RtcWebRtcManager.showState("connecting");
+        const manager = new context.G3RtcWebRtcManager(null);
+        await manager.initiateSession();
+        await manager.completeSession("v=0\r\n");
+        now = 2000;
+        await ticks[0]();
+        assert.equal(manager.lastBytesReceived, 2048);
+        assert.equal(manager.lastBytesSent, 1024);
+        manager.close({ markClosed: false });
+        manager.close();
+        assert.deepEqual(warnings, []);
+    }
+});

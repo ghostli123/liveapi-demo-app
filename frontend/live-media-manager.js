@@ -1380,6 +1380,10 @@ class LiveVideoOutputManager {
 
 // How long a WebRTC session may take to connect after the SDP answer.
 const WEBRTC_CONNECT_TIMEOUT_MS = 15000;
+// Default ICE gathering wait before sending the SDP offer anyway.
+const WEBRTC_ICE_GATHERING_TIMEOUT_MS = 3000;
+// Longest delay setTimeout supports without overflowing a signed 32-bit int.
+const WEBRTC_MAX_TIMEOUT_MS = 2 ** 31 - 1;
 
 class G3RtcWebRtcManager {
     constructor(videoPlayerElement) {
@@ -1527,7 +1531,7 @@ class G3RtcWebRtcManager {
 
             await pc.setLocalDescription();
             ensureOpen();
-            await this.waitForIceGathering(3000);
+            await this.waitForIceGathering(WEBRTC_ICE_GATHERING_TIMEOUT_MS);
             ensureOpen();
             await pc.setLocalDescription();
             ensureOpen();
@@ -1549,10 +1553,20 @@ class G3RtcWebRtcManager {
         }
     }
 
-    waitForIceGathering(timeoutMs = 3000) {
+    /**
+     * Waits for ICE gathering to finish or up to `timeoutMs` ms (default 3000,
+     * capped at WEBRTC_MAX_TIMEOUT_MS). Non-finite, non-positive, or non-number
+     * values fall back to WEBRTC_ICE_GATHERING_TIMEOUT_MS.
+     * @param {number} [timeoutMs]
+     */
+    waitForIceGathering(timeoutMs = WEBRTC_ICE_GATHERING_TIMEOUT_MS) {
         if (!this.pc || this.pc.iceGatheringState === "complete") {
             return Promise.resolve();
         }
+        const effectiveTimeoutMs =
+            typeof timeoutMs === "number" && Number.isFinite(timeoutMs) && timeoutMs > 0
+                ? Math.min(timeoutMs, WEBRTC_MAX_TIMEOUT_MS)
+                : WEBRTC_ICE_GATHERING_TIMEOUT_MS;
         const pc = this.pc;
         return /** @type {Promise<void>} */ (new Promise((resolve) => {
             const finish = () => {
@@ -1561,7 +1575,7 @@ class G3RtcWebRtcManager {
                 this.onSendersDropped.delete(finish);
                 resolve();
             };
-            const timer = setTimeout(finish, timeoutMs);
+            const timer = setTimeout(finish, effectiveTimeoutMs);
             const checkState = () => {
                 if (this.pc !== pc || pc.iceGatheringState === "complete") {
                     finish();
@@ -1586,7 +1600,10 @@ class G3RtcWebRtcManager {
         if (this.pc !== pc) return;
 
         const videoEl =
-            this.videoPlayerElement || document.getElementById("video_player");
+            this.videoPlayerElement ||
+            /** @type {HTMLVideoElement | null} */ (
+                G3RtcWebRtcManager._getElementById("video_player")
+            );
         if (videoEl && this.remoteStream) {
             // Not `src = ""`, which makes Firefox try to load the page as media.
             videoEl.removeAttribute("src");
@@ -1751,42 +1768,85 @@ class G3RtcWebRtcManager {
                 // reset the counters, and a closed one shows nothing.
                 if (this.pc !== pc) return;
                 let bytesReceived = 0;
+                let hasBytesReceived = false;
                 let bytesSent = 0;
+                let hasBytesSent = false;
                 let packetsLost = 0;
                 let framesPerSecond = /** @type {number | null} */ (null);
 
-                stats.forEach((report) => {
-                    if (report.type === "inbound-rtp") {
-                        bytesReceived += report.bytesReceived || 0;
-                        packetsLost += report.packetsLost || 0;
-                        if (
-                            report.kind === "video" &&
-                            typeof report.framesPerSecond === "number"
-                        ) {
-                            framesPerSecond = report.framesPerSecond;
+                if (stats && typeof stats.forEach === "function") {
+                    stats.forEach((report) => {
+                        if (!report || typeof report !== "object") return;
+                        if (report.type === "inbound-rtp") {
+                            if (
+                                typeof report.bytesReceived === "number" &&
+                                Number.isFinite(report.bytesReceived) &&
+                                report.bytesReceived >= 0
+                            ) {
+                                bytesReceived += report.bytesReceived;
+                                hasBytesReceived = true;
+                            }
+                            if (
+                                typeof report.packetsLost === "number" &&
+                                Number.isFinite(report.packetsLost)
+                            ) {
+                                packetsLost += report.packetsLost;
+                            }
+                            if (
+                                report.kind === "video" &&
+                                typeof report.framesPerSecond === "number" &&
+                                Number.isFinite(report.framesPerSecond) &&
+                                report.framesPerSecond >= 0
+                            ) {
+                                framesPerSecond = report.framesPerSecond;
+                            }
+                        } else if (report.type === "outbound-rtp") {
+                            if (
+                                typeof report.bytesSent === "number" &&
+                                Number.isFinite(report.bytesSent) &&
+                                report.bytesSent >= 0
+                            ) {
+                                bytesSent += report.bytesSent;
+                                hasBytesSent = true;
+                            }
                         }
-                    } else if (report.type === "outbound-rtp") {
-                        bytesSent += report.bytesSent || 0;
-                    }
-                });
+                    });
+                }
 
                 const nowMs = performance.now();
-                const elapsedSec = Math.max(0.001, (nowMs - this.lastStatsTimeMs) / 1000);
-                const downKbps =
-                    Math.max(0, bytesReceived - this.lastBytesReceived) /
-                    1024 /
-                    elapsedSec;
-                const upKbps =
-                    Math.max(0, bytesSent - this.lastBytesSent) / 1024 / elapsedSec;
+                const rawElapsedSec = (nowMs - this.lastStatsTimeMs) / 1000;
+                const elapsedSec =
+                    Number.isFinite(rawElapsedSec) && rawElapsedSec > 0.001
+                        ? rawElapsedSec
+                        : 0.001;
 
-                this.lastBytesReceived = bytesReceived;
-                this.lastBytesSent = bytesSent;
-                this.lastStatsTimeMs = nowMs;
+                let downKbps = 0;
+                if (hasBytesReceived && Number.isFinite(bytesReceived)) {
+                    const candidate =
+                        Math.max(0, bytesReceived - this.lastBytesReceived) /
+                        1024 /
+                        elapsedSec;
+                    if (Number.isFinite(candidate)) downKbps = candidate;
+                    this.lastBytesReceived = bytesReceived;
+                }
 
-                const downEl = document.getElementById("download-speed");
-                const upEl = document.getElementById("upload-speed");
-                const fpsEl = document.getElementById("webrtc-fps");
-                const lossEl = document.getElementById("webrtc-packet-loss");
+                let upKbps = 0;
+                if (hasBytesSent && Number.isFinite(bytesSent)) {
+                    const candidate =
+                        Math.max(0, bytesSent - this.lastBytesSent) /
+                        1024 /
+                        elapsedSec;
+                    if (Number.isFinite(candidate)) upKbps = candidate;
+                    this.lastBytesSent = bytesSent;
+                }
+
+                if (!Number.isFinite(packetsLost)) packetsLost = 0;
+                if (Number.isFinite(nowMs)) this.lastStatsTimeMs = nowMs;
+
+                const downEl = G3RtcWebRtcManager._getElementById("download-speed");
+                const upEl = G3RtcWebRtcManager._getElementById("upload-speed");
+                const fpsEl = G3RtcWebRtcManager._getElementById("webrtc-fps");
+                const lossEl = G3RtcWebRtcManager._getElementById("webrtc-packet-loss");
 
                 if (downEl) downEl.textContent = downKbps.toFixed(2);
                 if (upEl) upEl.textContent = upKbps.toFixed(2);
@@ -1867,22 +1927,38 @@ class G3RtcWebRtcManager {
         this.onSendersDropped.forEach((markDropped) => markDropped());
         this.remoteStream = null;
         const videoEl =
-            this.videoPlayerElement || document.getElementById("video_player");
+            this.videoPlayerElement ||
+            /** @type {HTMLVideoElement | null} */ (
+                G3RtcWebRtcManager._getElementById("video_player")
+            );
         if (videoEl && videoEl.srcObject) {
             videoEl.srcObject = null;
         }
         // The speed readouts are reset by GeminiLiveAPI, which owns them for
         // both transports; these two are WebRTC's alone.
-        const fpsEl = document.getElementById("webrtc-fps");
+        const fpsEl = G3RtcWebRtcManager._getElementById("webrtc-fps");
         if (fpsEl) fpsEl.textContent = "--";
-        const lossEl = document.getElementById("webrtc-packet-loss");
+        const lossEl = G3RtcWebRtcManager._getElementById("webrtc-packet-loss");
         if (lossEl) lossEl.textContent = "0";
         if (markClosed && !this.inConnectionFailed) G3RtcWebRtcManager.showState("closed");
     }
 
+    /**
+     * Looks up a DOM element when running in a browser document.
+     * @param {string} id
+     * @returns {HTMLElement | null}
+     */
+    static _getElementById(id) {
+        return typeof document !== "undefined" &&
+            document &&
+            typeof document.getElementById === "function"
+            ? document.getElementById(id)
+            : null;
+    }
+
     /** Shows the connection state in the metrics panel. */
     static showState(state) {
-        const stateEl = document.getElementById("webrtc-state");
+        const stateEl = G3RtcWebRtcManager._getElementById("webrtc-state");
         if (stateEl) {
             stateEl.textContent = state;
         }
