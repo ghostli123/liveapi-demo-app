@@ -3784,3 +3784,183 @@ test("updateBandwidthUsage() validates and clamps intervalMs and freezes the sch
     assert.deepEqual(plain(api.history), [{ uploadKbps: 4, downloadKbps: 2, totalKbps: 6 }]);
     api.stopUpdateBandwidthUsage();
 });
+
+test("setS2ST() and _buildGenerationConfig() normalize enable and target language without throwing", async () => {
+    const api = new GeminiLiveAPI("ws://x/ws", "/api/control", "/api/post_endpoint");
+    api.webSocket = new FakeWebSocket();
+    api.transportMode = "websocket";
+    api.projectId = "p";
+    api.location = "us-central1";
+    api.model = "gemini-3.8-live";
+    api.responseModalities = ["AUDIO"];
+    api.voiceLocale = "en-US";
+
+    api.setS2ST(1, "  ja-JP \t\n");
+    assert.equal(api.enableS2ST, true);
+    assert.equal(api.s2stTargetLanguage, "ja-JP");
+    assert.equal(api._buildGenerationConfig().speech_config.language_code, "ja-JP");
+    await api.sendInitialSetupMessages();
+    let setup = api.webSocket.sent.at(-1).setup;
+    assert.equal(setup.enable_speech_to_speech_translation, true);
+    assert.equal(setup.generation_config.speech_config.language_code, "ja-JP");
+
+    api.setS2ST(0, "  es-ES  ");
+    assert.equal(api.enableS2ST, false);
+    assert.equal(api.s2stTargetLanguage, "es-ES");
+    assert.equal(api._buildGenerationConfig().speech_config.language_code, "en-US");
+    await api.sendInitialSetupMessages();
+    setup = api.webSocket.sent.at(-1).setup;
+    assert.equal(setup.enable_speech_to_speech_translation, undefined);
+    assert.equal(setup.generation_config.speech_config.language_code, "en-US");
+
+    const weirdValues = [
+        Symbol("ja"),
+        Object.create(null),
+        { toString: null },
+        {
+            toString() {
+                throw new Error("boom");
+            },
+        },
+        null,
+        undefined,
+        123,
+        true,
+        {},
+        [],
+        "",
+        "   \t\n  ",
+    ];
+    for (const weird of weirdValues) {
+        assert.doesNotThrow(() => api.setS2ST(weird, weird));
+        assert.equal(api.enableS2ST, Boolean(weird));
+        assert.equal(api.s2stTargetLanguage, "");
+    }
+
+    // Direct property mutation is also normalized when building generation_config.
+    api.enableS2ST = true;
+    api.s2stTargetLanguage = "\t fr-FR \n";
+    assert.equal(api._buildGenerationConfig().speech_config.language_code, "fr-FR");
+    for (const bad of ["   \t\n  ", null, 123, Symbol("fr"), Object.create(null), { toString: null }]) {
+        api.s2stTargetLanguage = bad;
+        assert.equal(api._buildGenerationConfig().speech_config.language_code, "");
+    }
+    await api.sendInitialSetupMessages();
+    setup = api.webSocket.sent.at(-1).setup;
+    assert.equal(setup.enable_speech_to_speech_translation, true);
+    assert.equal(setup.generation_config.speech_config.language_code, "");
+});
+
+test("setModel() and setProjectId() trim whitespace and guard non-string values across setup and control", async () => {
+    const api = new GeminiLiveAPI("ws://x/ws", "/api/control", "/api/post_endpoint");
+    api.webSocket = new FakeWebSocket();
+    api.transportMode = "websocket";
+    api.responseModalities = ["AUDIO"];
+    const posted = [];
+    api.postWithRetry = async (_url, body) => {
+        posted.push(plain(body));
+        return { project_id: "p", idle_timeout_s: 0 };
+    };
+
+    // Padded gemini-3.5-live-early-exp triggers the mREP downgrade in initBackendService().
+    api.setLocation("eu");
+    api.setApiHost("prod-us-rep");
+    api.setModel("  gemini-3.5-live-early-exp \t\n");
+    assert.equal(api.model, "gemini-3.5-live-early-exp");
+    await api.initBackendService("s1");
+    assert.equal(posted.at(-1).endpoint, "aiplatform.googleapis.com");
+    assert.equal(posted.at(-1).location, "us-central1");
+
+    // Direct padded mutation on this.model also triggers the mREP downgrade.
+    api.setLocation("eu");
+    api.setApiHost("staging-us-rep");
+    api.model = "  gemini-3.5-live-early-exp  ";
+    await api.initBackendService("s2");
+    assert.equal(posted.at(-1).endpoint, "staging-aiplatform.sandbox.googleapis.com");
+    assert.equal(posted.at(-1).location, "us-central1");
+
+    // Padded projectId and common-only model are trimmed and remapped in sendInitialSetupMessages().
+    api.setProjectId("  my-project \t\n");
+    assert.equal(api.projectId, "my-project");
+    api.setLocation("us-central1");
+    api.setApiHost("prod-us-rep");
+    api.setModel("  live_avatar_v2_rev25_rc2  ");
+    assert.equal(api.model, "live_avatar_v2_rev25_rc2");
+    await api.sendInitialSetupMessages();
+    assert.equal(api.resolvedModel, "gemini-3.8-live");
+    assert.equal(
+        api.webSocket.sent.at(-1).setup.model,
+        "projects/my-project/locations/us-central1/publishers/google/models/gemini-3.8-live"
+    );
+
+    // Direct padded mutations on this.model and this.projectId are normalized in sendInitialSetupMessages().
+    api.projectId = "\t direct-proj \n";
+    api.model = "  live_avatar_v2_rev25_rc2  ";
+    api.setApiHost("prod");
+    await api.sendInitialSetupMessages();
+    assert.equal(api.resolvedModel, "gemini-3.1-flash-live-preview-04-2026");
+    assert.equal(
+        api.webSocket.sent.at(-1).setup.model,
+        "projects/direct-proj/locations/us-central1/publishers/google/models/gemini-3.1-flash-live-preview-04-2026"
+    );
+
+    // Non-string and weird values normalize to "" and never throw in setters, control, or setup.
+    const badInputs = [
+        null,
+        undefined,
+        "",
+        "   \t\n  ",
+        123,
+        true,
+        {},
+        [],
+        Symbol("id"),
+        Object.create(null),
+        { toString: null },
+        {
+            toString() {
+                throw new Error("boom");
+            },
+        },
+    ];
+    for (const bad of badInputs) {
+        assert.doesNotThrow(() => api.setProjectId(bad));
+        assert.doesNotThrow(() => api.setModel(bad));
+        assert.equal(api.projectId, "");
+        assert.equal(api.model, "");
+    }
+    await assert.doesNotReject(() => api.initBackendService("s3"));
+    await assert.doesNotReject(() => api.sendInitialSetupMessages());
+    assert.equal(api.resolvedModel, "");
+    assert.equal(
+        api.webSocket.sent.at(-1).setup.model,
+        "projects//locations/us-central1/publishers/google/models/"
+    );
+
+    // Direct weird-value mutations on this.projectId and this.model do not throw in sendInitialSetupMessages().
+    for (const weird of [
+        Symbol("x"),
+        Object.create(null),
+        { toString: null },
+        {
+            toString() {
+                throw new Error("boom");
+            },
+        },
+    ]) {
+        api.projectId = weird;
+        api.model = weird;
+        api.setApiHost("prod");
+        await assert.doesNotReject(() => api.sendInitialSetupMessages());
+        assert.equal(api.resolvedModel, "");
+        assert.equal(
+            api.webSocket.sent.at(-1).setup.model,
+            "projects//locations/us-central1/publishers/google/models/"
+        );
+
+        api.setApiHost("autopush-common");
+        await assert.doesNotReject(() => api.sendInitialSetupMessages());
+        assert.equal(api.resolvedModel, "");
+        assert.equal(api.webSocket.sent.at(-1).setup.model, "models/");
+    }
+});

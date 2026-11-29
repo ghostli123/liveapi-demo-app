@@ -514,7 +514,7 @@ class GeminiLiveAPI {
      * @param {string} projectId - Google Cloud Project ID.
      */
     setProjectId(projectId) {
-        this.projectId = projectId;
+        this.projectId = normalizeTrimmedString(projectId);
     }
 
     /**
@@ -522,7 +522,7 @@ class GeminiLiveAPI {
      * @param {string} model - Gemini Live model ID.
      */
     setModel(model) {
-        this.model = model;
+        this.model = normalizeTrimmedString(model);
     }
 
     /**
@@ -704,9 +704,11 @@ class GeminiLiveAPI {
      * @param {string} language - Target translation language code.
      */
     setS2ST(enable, language) {
-        console.log(`Setting S2ST to: ${enable}, Target Language: ${language}`);
-        this.enableS2ST = enable;
-        this.s2stTargetLanguage = language;
+        this.enableS2ST = Boolean(enable);
+        this.s2stTargetLanguage = normalizeTrimmedString(language);
+        console.log(
+            `Setting S2ST to: ${this.enableS2ST}, Target Language: ${this.s2stTargetLanguage}`
+        );
     }
 
     /**
@@ -753,8 +755,7 @@ class GeminiLiveAPI {
             }
             const controlObj =
                 control && typeof control === "object" && !Array.isArray(control) ? control : null;
-            const projectId =
-                typeof controlObj?.project_id === "string" ? controlObj.project_id.trim() : "";
+            const projectId = normalizeTrimmedString(controlObj?.project_id);
             if (projectId) {
                 this.setProjectId(projectId);
             }
@@ -1023,7 +1024,7 @@ class GeminiLiveAPI {
      * @returns {Promise<Object>} The server's reply: project_id, idle_timeout_s.
      */
     async initBackendService(sessionId = this.sessionId, isCurrent = () => true, signal = undefined) {
-        if (this.model === "gemini-3.5-live-early-exp") {
+        if (normalizeTrimmedString(this.model) === "gemini-3.5-live-early-exp") {
             this.location = "us-central1";
             const env = normalizeEnvironment(this.environment);
             if (
@@ -1504,7 +1505,7 @@ class GeminiLiveAPI {
             env === "staging-common" ||
             env === "autopush-vertex-bidi" ||
             env === "autopush-vertex-us-bidi";
-        let resolvedModel = this.model;
+        let resolvedModel = normalizeTrimmedString(this.model);
         if (
             !isCommonBag &&
             (resolvedModel === "live_avatar_rev23_rc4" ||
@@ -1520,10 +1521,11 @@ class GeminiLiveAPI {
                     : "gemini-3.1-flash-live-preview-04-2026";
         }
         this.resolvedModel = resolvedModel;
+        const projectId = normalizeTrimmedString(this.projectId);
         const location = normalizeLocation(this.location);
         const modelUri = isCommonBag
             ? `models/${resolvedModel}`
-            : `projects/${this.projectId}/locations/${location}/publishers/google/models/${resolvedModel}`;
+            : `projects/${projectId}/locations/${location}/publishers/google/models/${resolvedModel}`;
 
         const sessionSetupMessage = {
             setup: {
@@ -1623,7 +1625,7 @@ class GeminiLiveAPI {
             };
 
         const languageCode = this.enableS2ST
-            ? this.s2stTargetLanguage
+            ? normalizeTrimmedString(this.s2stTargetLanguage)
             : this.voiceLocale;
 
         return {
