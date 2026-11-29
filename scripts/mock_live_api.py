@@ -78,7 +78,11 @@ def _parse_close_args(args: list[str]) -> tuple[int, str] | None:
     if code not in VALID_STANDARD_CLOSE_CODES and not (3000 <= code < 5000):
         return None
     reason = args[1] if len(args) > 1 else ""
-    if len(reason.encode("utf-8")) > MAX_CLOSE_REASON_BYTES:
+    try:
+        encoded_reason = reason.encode("utf-8")
+    except UnicodeEncodeError:
+        return None
+    if len(encoded_reason) > MAX_CLOSE_REASON_BYTES:
         return None
     return code, reason
 
@@ -170,9 +174,14 @@ class MockLiveApi:
             raw_model.rsplit("/", 1)[-1].strip() if isinstance(raw_model, str) else ""
         )
         if not model or model.startswith("no-such-"):
-            reason = f"Publisher model `{model}` was not found"
-            if len(reason.encode("utf-8")) > MAX_CLOSE_REASON_BYTES:
-                reason = "Publisher model was not found"
+            encoded = f"Publisher model `{model}` was not found".encode(
+                "utf-8", errors="replace"
+            )
+            reason = (
+                encoded.decode("utf-8")
+                if len(encoded) <= MAX_CLOSE_REASON_BYTES
+                else "Publisher model was not found"
+            )
             await connection.close(1008, reason)
             return
         session = MockSession(self, connection, setup)

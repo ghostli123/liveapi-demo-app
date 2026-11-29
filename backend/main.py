@@ -480,7 +480,8 @@ class AiohttpToWebsocketsAdapter:
     async def close(self, code=1000, reason=""):
         if not self.aio_ws.prepared:
             return
-        await self.aio_ws.close(code=code, message=reason.encode())
+        safe_reason = websocket_handler.truncate_close_reason(reason)
+        await self.aio_ws.close(code=code, message=safe_reason.encode("utf-8"))
 
     @property
     def path(self):

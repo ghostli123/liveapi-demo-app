@@ -6,6 +6,7 @@ import gzip
 import hashlib
 import html.parser
 import json
+import logging
 import os
 import signal
 import socket
@@ -415,6 +416,42 @@ class ServerTest(unittest.IsolatedAsyncioTestCase):
             "see the server log",
         )
         self.assertNotIn(str(unused_port), str(msg.extra))
+
+    async def test_upstream_surrogate_json_error_relays_clean_close_reason(self):
+        def reject(connection, request):
+            response = connection.respond(
+                403, '{"error": {"message": "denied \\ud800"}}'
+            )
+            response.headers["Content-Type"] = "application/json"
+            return response
+
+        async def unused(connection):
+            pass
+
+        quiet = logging.getLogger("test.quiet_surrogate_upstream")
+        quiet.setLevel(logging.INFO)
+        async with websockets.serve(
+            unused, "127.0.0.1", 0, logger=quiet, process_request=reject
+        ) as server:
+            port = next(iter(server.sockets)).getsockname()[1]
+            with flagsaver.flagsaver(common_bag_ws_port=port):
+                await self.connect_session("s-surrogate")
+                ws = await self.client.ws_connect("/ws?session_id=s-surrogate")
+                msg = await asyncio.wait_for(ws.receive(), 5)
+        self.assertEqual(msg.type, aiohttp.WSMsgType.CLOSE)
+        self.assertEqual(msg.data, 1011)
+        self.assertEqual(msg.extra, "Upstream HTTP 403: denied ?")
+
+    async def test_adapter_close_sanitizes_and_truncates_reason(self):
+        fake_ws = mock.Mock(prepared=True, close=mock.AsyncMock())
+        adapter = main.AiohttpToWebsocketsAdapter(fake_ws, request_path="/ws")
+        await adapter.close(1011, "denied \ud800 " + "é" * 100)
+        fake_ws.close.assert_awaited_once()
+        kwargs = fake_ws.close.call_args.kwargs
+        self.assertEqual(kwargs["code"], 1011)
+        self.assertLessEqual(len(kwargs["message"]), 123)
+        decoded = kwargs["message"].decode("utf-8")
+        self.assertTrue(decoded.startswith("denied ? "))
 
     async def test_missing_credentials_close_with_reason(self):
         # Cleanup used to re-raise the failed proxy task's error, so the

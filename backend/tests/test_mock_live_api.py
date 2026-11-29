@@ -353,6 +353,8 @@ class MockLiveApiDirectTest(unittest.IsolatedAsyncioTestCase):
                     "/close 2999",
                     "/close 5000",
                     "/close 1008 " + "x" * 124,
+                    "/close 1000 \ud800",
+                    "/close 1008 bad-\udc00",
                 ):
                     with self.subTest(cmd=cmd):
                         await ws.send(json.dumps(text_turn(cmd)))
@@ -527,6 +529,8 @@ class MockLiveApiDirectTest(unittest.IsolatedAsyncioTestCase):
                 ["m"],
                 "models/   ",
                 "models/no-such-" + "a" * 200,
+                "models/no-such-\ud800",
+                "models/no-such-" + "\ud800" * 150,
             ):
                 with self.subTest(model=model):
                     async with websockets.connect(f"ws://127.0.0.1:{api.port}/x") as ws:
@@ -540,6 +544,8 @@ class MockLiveApiDirectTest(unittest.IsolatedAsyncioTestCase):
                             len(ws.close_reason.encode("utf-8")),
                             mock_live_api.MAX_CLOSE_REASON_BYTES,
                         )
+                        if model == "models/no-such-\ud800":
+                            self.assertIn("no-such-?", ws.close_reason)
 
     async def test_malformed_text_turns_and_tool_responses_do_not_crash(self):
         async with mock_live_api.MockLiveApi() as api:

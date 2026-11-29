@@ -43,6 +43,19 @@ class ClientCloseFrameTest(unittest.TestCase):
         self.assertLessEqual(len(reason.encode("utf-8")), 123)
         self.assertEqual(set(reason), {"é"})
 
+    def test_replaces_lone_surrogates_in_close_reason(self):
+        for label, raw, expected in (
+            ("short", "denied \ud800", "denied ?"),
+            ("reversed pair", "\udc00\ud800", "??"),
+            ("truncated at multibyte boundary", "a" * 121 + "\ud800é", "a" * 121 + "?"),
+            ("many surrogates", "\ud800" * 150, "?" * 123),
+        ):
+            with self.subTest(case=label):
+                code, reason = self.frame(1011, raw)
+                self.assertEqual(code, 1011)
+                self.assertEqual(reason, expected)
+                self.assertLessEqual(len(reason.encode("utf-8")), 123)
+
 
 class RejectedHandshake(Exception):
     """Shaped like websockets' InvalidStatus: carries the HTTP response."""
@@ -279,6 +292,37 @@ class DescribeConnectErrorTest(unittest.TestCase):
                         + websocket_handler._MAX_CONNECT_ERROR_CHARS,
                     )
 
+    def test_replaces_lone_surrogates_in_upstream_http_json_error(self):
+        cases = [
+            (
+                "error.message",
+                403,
+                b'{"error": {"message": "denied \\ud800"}}',
+                "Upstream HTTP 403: denied ?",
+            ),
+            (
+                "string error",
+                400,
+                b'{"error": "bad \\udc00 token"}',
+                "Upstream HTTP 400: bad ? token",
+            ),
+        ]
+        for label, status, body, expected in cases:
+            with self.subTest(case=label):
+                error = RejectedHandshake(status, body)
+                self.assertEqual(
+                    websocket_handler.connect_error_detail(error), expected
+                )
+                self.assertEqual(
+                    websocket_handler.describe_connect_error(error), expected
+                )
+                handler = websocket_handler.WebsocketHandler("wss://unused", "s", None)
+                handler.close_code = 1011
+                handler.close_reason = websocket_handler.describe_connect_error(error)
+                code, reason = handler.client_close_frame()
+                self.assertEqual((code, reason), (1011, expected))
+                self.assertLessEqual(len(reason.encode("utf-8")), 123)
+
 
 class UpstreamRejectionLogTest(unittest.IsolatedAsyncioTestCase):
     async def test_html_error_page_is_logged_as_one_short_line(self):
@@ -348,6 +392,40 @@ class UpstreamRejectionLogTest(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(handler.close_reason.endswith("..."))
         [line] = [o for o in logs.output if "Upstream connection failed" in o]
         self.assertIn("Upstream HTTP 502: [[[", line)
+
+    async def test_surrogate_json_error_body_produces_valid_utf8_close_frame(self):
+        def reject(connection, request):
+            response = connection.respond(
+                403, '{"error": {"message": "denied \\ud800"}}'
+            )
+            response.headers["Content-Type"] = "application/json"
+            return response
+
+        quiet = logging.getLogger("test.quiet_server")
+        quiet.setLevel(logging.INFO)
+
+        async def unused(connection):
+            pass
+
+        async with websockets.serve(
+            unused,
+            "127.0.0.1",
+            0,
+            logger=quiet,
+            process_request=reject,
+        ) as server:
+            port = next(iter(server.sockets)).getsockname()[1]
+            handler = websocket_handler.WebsocketHandler(
+                f"ws://127.0.0.1:{port}/ws", "s", None
+            )
+            with self.assertLogs(level=logging.WARNING) as logs:
+                self.assertIsNone(await handler._open_upstream())
+        self.assertEqual(
+            handler.client_close_frame(),
+            (1011, "Upstream HTTP 403: denied ?"),
+        )
+        [line] = [o for o in logs.output if "Upstream connection failed" in o]
+        self.assertIn("Upstream HTTP 403: denied ?", line)
 
 
 class UpstreamLoggingTest(unittest.IsolatedAsyncioTestCase):

@@ -76,15 +76,17 @@ class _NoRedirectConnect(websockets.connect):
 
 def truncate_close_reason(reason: str) -> str:
     """Cuts reason to fit a close frame without splitting a UTF-8 sequence."""
-    encoded = reason.encode("utf-8")
+    encoded = reason.encode("utf-8", errors="replace")
     if len(encoded) <= _MAX_CLOSE_REASON_BYTES:
-        return reason
+        return encoded.decode("utf-8")
     return encoded[:_MAX_CLOSE_REASON_BYTES].decode("utf-8", errors="ignore")
 
 
 def _one_line(text: str) -> str:
-    """Collapses whitespace and cuts text to _MAX_CONNECT_ERROR_CHARS."""
+    """Collapses whitespace, replaces lone surrogates, and cuts text."""
     text = " ".join(text.split())
+    if not text.isascii():
+        text = text.encode("utf-8", errors="replace").decode("utf-8")
     if len(text) <= _MAX_CONNECT_ERROR_CHARS:
         return text
     return text[: _MAX_CONNECT_ERROR_CHARS - 3].rstrip() + "..."
