@@ -3416,3 +3416,135 @@ test("sendInitialSetupMessages() and initBackendService() resolve prod-us-rep al
         assert.equal(posted.at(-1).endpoint, expectedEndpoint, input);
     }
 });
+
+test("setCustomVoice() and _buildGenerationConfig() normalize whitespace and non-string voice samples", async () => {
+    const api = new GeminiLiveAPI("ws://x/ws", "/api/control", "/api/post_endpoint");
+    api.webSocket = new FakeWebSocket();
+    api.transportMode = "websocket";
+    api.projectId = "p";
+    api.location = "us-central1";
+    api.responseModalities = ["AUDIO"];
+    api.voiceName = "Aoede";
+
+    api.setCustomVoice("  AAAA== \t\n");
+    assert.equal(api.customVoiceSample, "AAAA==");
+    assert.deepEqual(plain(api._buildGenerationConfig().speech_config.voice_config), {
+        replicated_voice_config: {
+            voice_sample_audio: "AAAA==",
+            mime_type: "audio/pcm;rate=24000",
+        },
+    });
+    await api.sendInitialSetupMessages();
+    assert.deepEqual(plain(api.webSocket.sent.at(-1).setup.generation_config.speech_config.voice_config), {
+        replicated_voice_config: {
+            voice_sample_audio: "AAAA==",
+            mime_type: "audio/pcm;rate=24000",
+        },
+    });
+
+    const emptyInputs = ["", "   \t\n  ", null, undefined, 12345, true, {}, [], Symbol("v"), { toString: null }];
+    for (const input of emptyInputs) {
+        api.setCustomVoice(input);
+        assert.equal(api.customVoiceSample, "");
+        assert.deepEqual(plain(api._buildGenerationConfig().speech_config.voice_config), {
+            prebuilt_voice_config: { voice_name: "Aoede" },
+        });
+    }
+
+    // Direct property mutation is also normalized when building generation_config.
+    api.customVoiceSample = "\t BBBB== \n";
+    assert.deepEqual(plain(api._buildGenerationConfig().speech_config.voice_config), {
+        replicated_voice_config: {
+            voice_sample_audio: "BBBB==",
+            mime_type: "audio/pcm;rate=24000",
+        },
+    });
+    for (const input of ["   \t\n  ", 12345, { toString: null }]) {
+        api.customVoiceSample = input;
+        assert.deepEqual(plain(api._buildGenerationConfig().speech_config.voice_config), {
+            prebuilt_voice_config: { voice_name: "Aoede" },
+        });
+    }
+});
+
+test("setCustomizedAvatar() and _buildAvatarConfig() normalize image data and MIME types", async () => {
+    const api = new GeminiLiveAPI("ws://x/ws", "/api/control", "/api/post_endpoint");
+    api.webSocket = new FakeWebSocket();
+    api.transportMode = "websocket";
+    api.projectId = "p";
+    api.location = "us-central1";
+    api.responseModalities = ["AUDIO", "VIDEO"];
+
+    api.setCustomizedAvatar("  AAAA== \n", "  IMAGE/PNG; charset=utf-8  ");
+    assert.equal(api.customizedAvatarData, "AAAA==");
+    assert.equal(api.customizedAvatarMimeType, "image/png");
+    assert.deepEqual(plain(api._buildAvatarConfig()), {
+        customized_avatar: {
+            image_mime_type: "image/png",
+            image_data: "AAAA==",
+        },
+    });
+    await api.sendInitialSetupMessages();
+    assert.deepEqual(plain(api.webSocket.sent.at(-1).setup.avatar_config), {
+        customized_avatar: {
+            image_mime_type: "image/png",
+            image_data: "AAAA==",
+        },
+    });
+
+    api.setCustomizedAvatar("\tBBBB==", "Image/WebP; quality=90");
+    assert.equal(api.customizedAvatarData, "BBBB==");
+    assert.equal(api.customizedAvatarMimeType, "image/webp");
+    assert.deepEqual(plain(api._buildAvatarConfig()), {
+        customized_avatar: {
+            image_mime_type: "image/webp",
+            image_data: "BBBB==",
+        },
+    });
+
+    // Omitted, blank, parameter-only, or non-string MIME types fall back to image/png.
+    api.setCustomizedAvatar("CCCC");
+    assert.equal(api.customizedAvatarMimeType, "image/png");
+    for (const badMime of ["", "   \t\n ", "; charset=utf-8", "  ;foo=bar", null, undefined, 123, {}, Symbol("m"), { toString: null }]) {
+        api.setCustomizedAvatar("CCCC", badMime);
+        assert.equal(api.customizedAvatarData, "CCCC");
+        assert.equal(api.customizedAvatarMimeType, "image/png");
+        assert.deepEqual(plain(api._buildAvatarConfig()), {
+            customized_avatar: {
+                image_mime_type: "image/png",
+                image_data: "CCCC",
+            },
+        });
+    }
+
+    // Blank or non-string image data falls back to the stock avatar.
+    for (const emptyData of ["", "  \n\t ", null, undefined, 12345, true, {}, [], Symbol("a"), { toString: null }]) {
+        api.setCustomizedAvatar(emptyData, "  IMAGE/JPEG; charset=binary ");
+        assert.equal(api.customizedAvatarData, "");
+        assert.equal(api.customizedAvatarMimeType, "image/jpeg");
+        assert.deepEqual(plain(api._buildAvatarConfig()), { avatar_name: "Piper" });
+    }
+
+    // Direct property mutation is also normalized when building avatar_config.
+    api.customizedAvatarData = "  DDDD==  ";
+    api.customizedAvatarMimeType = "  IMAGE/JPEG; charset=binary ";
+    assert.deepEqual(plain(api._buildAvatarConfig()), {
+        customized_avatar: {
+            image_mime_type: "image/jpeg",
+            image_data: "DDDD==",
+        },
+    });
+    for (const badMime of ["  ", "; charset=utf-8", 123, null, { toString: null }]) {
+        api.customizedAvatarMimeType = badMime;
+        assert.deepEqual(plain(api._buildAvatarConfig()), {
+            customized_avatar: {
+                image_mime_type: "image/png",
+                image_data: "DDDD==",
+            },
+        });
+    }
+    for (const emptyData of ["  \n ", 12345, { toString: null }]) {
+        api.customizedAvatarData = emptyData;
+        assert.deepEqual(plain(api._buildAvatarConfig()), { avatar_name: "Piper" });
+    }
+});

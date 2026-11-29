@@ -247,6 +247,29 @@ function normalizeEnvironment(value) {
 }
 
 /**
+ * Trims surrounding whitespace from a string value, returning `""` for blank
+ * or non-string values.
+ * @param {unknown} value
+ * @returns {string}
+ */
+function normalizeTrimmedString(value) {
+    return typeof value === "string" ? value.trim() : "";
+}
+
+/**
+ * Normalizes an avatar MIME type to its lowercase base type (stripping any
+ * `;...` parameters and surrounding whitespace), falling back to `"image/png"`
+ * for blank, parameter-only, or non-string values.
+ * @param {unknown} value
+ * @returns {string}
+ */
+function normalizeAvatarMimeType(value) {
+    if (typeof value !== "string") return "image/png";
+    const base = value.split(";", 1)[0].trim().toLowerCase();
+    return base || "image/png";
+}
+
+/**
  * A random v4 UUID. `crypto.randomUUID` exists only in secure contexts (HTTPS
  * or localhost); over plain http from another machine the page builds one from
  * `crypto.getRandomValues`, which every context has.
@@ -586,7 +609,7 @@ class GeminiLiveAPI {
      * @param {string} base64Wav - Base64 encoded WAV audio sample.
      */
     setCustomVoice(base64Wav) {
-        this.customVoiceSample = base64Wav;
+        this.customVoiceSample = normalizeTrimmedString(base64Wav);
     }
 
     /**
@@ -650,8 +673,8 @@ class GeminiLiveAPI {
      * @param {string} [mimeType="image/png"] - Image MIME type.
      */
     setCustomizedAvatar(imageData, mimeType = "image/png") {
-        this.customizedAvatarData = imageData;
-        this.customizedAvatarMimeType = mimeType;
+        this.customizedAvatarData = normalizeTrimmedString(imageData);
+        this.customizedAvatarMimeType = normalizeAvatarMimeType(mimeType);
     }
 
     /**
@@ -1543,10 +1566,11 @@ class GeminiLiveAPI {
     }
 
     _buildGenerationConfig() {
-        const voiceConfig = this.customVoiceSample
+        const customVoiceSample = normalizeTrimmedString(this.customVoiceSample);
+        const voiceConfig = customVoiceSample
             ? {
                 replicated_voice_config: {
-                    voice_sample_audio: this.customVoiceSample,
+                    voice_sample_audio: customVoiceSample,
                     mime_type: "audio/pcm;rate=24000",
                 },
             }
@@ -1574,10 +1598,11 @@ class GeminiLiveAPI {
             return null;
         }
         const config = {};
-        if (this.customizedAvatarData) {
+        const customizedAvatarData = normalizeTrimmedString(this.customizedAvatarData);
+        if (customizedAvatarData) {
             config.customized_avatar = {
-                image_mime_type: this.customizedAvatarMimeType,
-                image_data: this.customizedAvatarData,
+                image_mime_type: normalizeAvatarMimeType(this.customizedAvatarMimeType),
+                image_data: customizedAvatarData,
             };
         } else {
             config.avatar_name = "Piper";
