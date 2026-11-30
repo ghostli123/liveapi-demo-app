@@ -152,7 +152,9 @@ class LiveAudioOutputManager {
         if (this.audioContext?.state === "closed" || (this.ready && !this.workletNode)) {
             this.close();
         } else {
+            if (this.failed) this.generation++;
             this.failed = null;
+            this.retryAt = 0;
             this.retryDelayMs = 0;
             this.crashDelayMs = 0;
             this.crashReported = false;
@@ -1204,7 +1206,7 @@ class LiveVideoOutputManager {
 
     processQueue() {
         // mediaSource is set whenever sourceBuffer is.
-        if (!this.initialized || !this.sourceBuffer || !this.mediaSource) return;
+        if (this.playbackFailed || !this.initialized || !this.sourceBuffer || !this.mediaSource) return;
         if (this.sourceBuffer.updating) return;
         // Once open, a MediaSource only leaves "open" on a playback error
         // (e.g. a decode error ends it); resetPlayer() clears it first.

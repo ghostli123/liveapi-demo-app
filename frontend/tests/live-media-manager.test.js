@@ -4731,3 +4731,114 @@ test("LiveFrameSource.startSendingFrames() clamps intervalMs for camera and scre
         assert.equal(intervals.size, 0);
     }
 });
+
+test("LiveVideoOutputManager.processQueue() skips trimming and appending on updateend after failPlayback()", () => {
+    const { manager, fake, video, errors } = videoOutputWithFakeMediaSource();
+    manager.maxQueuedBytes = 10;
+    manager.initMediaSource();
+    const mediaSource = fake.mediaSources[0];
+    mediaSource.open();
+    const sb = mediaSource.sourceBuffer;
+
+    // Chunk 1 appends and leaves the SourceBuffer busy (updating = true).
+    manager.playVideoChunk("AQIDBA==", "video/mp4"); // 4 bytes
+    assert.equal(sb.appended.length, 1);
+    sb.updating = true;
+
+    // Playhead advances past 2 * VIDEO_BACK_BUFFER_S so trimBufferIfLarge() would remove.
+    fake.buffered = [0, 25];
+    video.currentTime = 25;
+
+    // Overflow maxQueuedBytes while the append is still in flight -> failPlayback().
+    manager.playVideoChunk("AQIDBA==", "video/mp4"); // 4 bytes queued
+    manager.playVideoChunk("AQIDBAQFBgc=", "video/mp4"); // +8 bytes -> 12 > 10 -> failPlayback()
+    assert.equal(manager.playbackFailed, true);
+    assert.equal(errors.length, 1);
+    assert.deepEqual(sb.removed, []);
+
+    // In-flight append finishes and fires updateend -> processQueue() must be a no-op.
+    sb.finishUpdate();
+    assert.deepEqual(sb.removed, []);
+    assert.equal(sb.appended.length, 1);
+    assert.equal(errors.length, 1);
+
+    // Direct processQueue() calls after failure (even if readyState changes) stay no-ops.
+    mediaSource.readyState = "ended";
+    manager.processQueue();
+    assert.deepEqual(sb.removed, []);
+    assert.equal(errors.length, 1);
+
+    // A subsequent stream via initMediaSource() resets playbackFailed and works normally.
+    fake.buffered = null;
+    video.currentTime = 0;
+    manager.initMediaSource();
+    const nextMediaSource = fake.mediaSources[1];
+    nextMediaSource.open();
+    manager.playVideoChunk("AQIDBA==", "video/mp4");
+    assert.equal(manager.playbackFailed, false);
+    assert.equal(nextMediaSource.sourceBuffer.appended.length, 1);
+});
+
+test("LiveAudioOutputManager.resume() bumps generation when clearing backoff so stale rejections don't report into the new session", async () => {
+    const { manager, fake } = audioOutputWithFakeContexts();
+    const reports = [];
+    manager.onPlayerError = (message) => reports.push(message);
+    const unhandled = [];
+    const onUnhandled = (reason) => unhandled.push(reason);
+    process.on("unhandledRejection", onUnhandled);
+    try {
+        // 1. Initial load failure puts manager in backoff (this.failed set, audioContext/ready null).
+        fake.failNextLoad = true;
+        manager.resumeContext();
+        await settle();
+        assert.notEqual(manager.failed, null);
+        assert.equal(manager.audioContext, null);
+        assert.equal(manager.ready, null);
+        assert.equal(manager.crashReported, false);
+        assert.deepEqual(reports, []);
+
+        // A chunk arrives during backoff, attaching a rejection handler, before resume() runs synchronously.
+        const genBeforeResume = manager.generation;
+        manager.playAudioChunk(AUDIO_CHUNK);
+        manager.resume();
+        assert.equal(manager.generation, genBeforeResume + 1);
+        assert.equal(manager.failed, null);
+        assert.equal(manager.retryAt, 0);
+        await settle();
+
+        assert.notEqual(manager.workletNode, null);
+        assert.deepEqual(reports, []);
+        assert.equal(manager.crashReported, false);
+
+        // 2. Worklet crash sets this.failed and crashReported = true; a chunk queued during crash backoff
+        // right before a synchronous resume() must not report into the newly resumed session either.
+        manager.workletNode.onprocessorerror(new Event("processorerror"));
+        assert.equal(reports.length, 1);
+        assert.notEqual(manager.failed, null);
+        assert.equal(manager.crashReported, true);
+
+        const genBeforeCrashResume = manager.generation;
+        manager.playAudioChunk(AUDIO_CHUNK);
+        manager.resume();
+        assert.equal(manager.generation, genBeforeCrashResume + 1);
+        await settle();
+
+        assert.notEqual(manager.workletNode, null);
+        assert.equal(reports.length, 1);
+        assert.equal(manager.crashReported, false);
+
+        // 3. On a healthy active player (this.failed === null), resume() keeps generation unchanged so
+        // chunks queued right before resume() still play.
+        const healthyGen = manager.generation;
+        const postedBefore = manager.workletNode.posted.length;
+        manager.playAudioChunk(AUDIO_CHUNK);
+        manager.resume();
+        assert.equal(manager.generation, healthyGen);
+        await settle();
+        assert.equal(manager.workletNode.posted.length, postedBefore + 1);
+        assert.deepEqual(unhandled, []);
+    } finally {
+        manager.close();
+        process.off("unhandledRejection", onUnhandled);
+    }
+});
