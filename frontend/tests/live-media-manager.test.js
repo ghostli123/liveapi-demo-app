@@ -7937,3 +7937,216 @@ test("LiveAudioInputManager handles large onmessage chunks without RangeError, i
     noBtoaMgr.pcmData = [1, 2];
     assert.throws(() => noBtoaMgr.recordChunk(), /btoa.*unavailable/i);
 });
+
+test("LiveVideoOutputManager.initMediaSource() guards absent window, isTypeSupported, partial video elements, and setup throws", () => {
+    // 1. Absent window with no global MediaSource marks unplayable without ReferenceError.
+    const videoEl = {
+        style: { display: "none" },
+        src: "",
+        addEventListener() {},
+        play: () => Promise.resolve(),
+    };
+    const gNoWin = loadScript("live-media-manager.js", ["LiveVideoOutputManager"], {
+        document: { getElementById: (id) => (id === "video_player" ? videoEl : null) },
+        URL: { createObjectURL: () => "blob:never", revokeObjectURL() {} },
+    });
+    const outNoWin = new gNoWin.LiveVideoOutputManager();
+    assert.doesNotThrow(() => outNoWin.initMediaSource());
+    assert.match(outNoWin.unplayableDetail, /Media Source Extensions can't play/);
+    assert.equal(outNoWin.objectUrl, null);
+
+    // 2. Absent window falls back to globalThis.MediaSource when present.
+    class GlobalMS {
+        static isTypeSupported() {
+            return true;
+        }
+        addEventListener() {}
+    }
+    const gGlobalMs = loadScript("live-media-manager.js", ["LiveVideoOutputManager"], {
+        MediaSource: GlobalMS,
+        document: { getElementById: (id) => (id === "video_player" ? videoEl : null) },
+        URL: { createObjectURL: () => "blob:global", revokeObjectURL() {} },
+    });
+    const outGlobal = new gGlobalMs.LiveVideoOutputManager();
+    assert.doesNotThrow(() => outGlobal.initMediaSource());
+    assert.equal(outGlobal.objectUrl, "blob:global");
+    assert.equal(videoEl.src, "blob:global");
+
+    // 3. Missing, non-function, or throwing isTypeSupported marks unplayable cleanly.
+    for (const MediaSourceStub of [
+        class {},
+        class {
+            static isTypeSupported = "yes";
+        },
+        class {
+            static isTypeSupported() {
+                throw new Error("isTypeSupported boom");
+            }
+        },
+    ]) {
+        const gBadIsType = loadScript("live-media-manager.js", ["LiveVideoOutputManager"], {
+            window: { MediaSource: MediaSourceStub },
+            document: { getElementById: (id) => (id === "video_player" ? videoEl : null) },
+            URL: { createObjectURL: () => "blob:never", revokeObjectURL() {} },
+        });
+        const out = new gBadIsType.LiveVideoOutputManager();
+        assert.doesNotThrow(() => out.initMediaSource());
+        assert.match(out.unplayableDetail, /Media Source Extensions can't play/);
+        assert.equal(out.mediaSource, null);
+        assert.equal(out.objectUrl, null);
+    }
+
+    // 4. Partial video element without .style or with throwing .style still attaches without leaking objectUrl.
+    for (const partialVideo of [
+        { src: "", addEventListener() {}, play: () => Promise.resolve() },
+        {
+            src: "",
+            get style() {
+                throw new Error("style getter boom");
+            },
+            addEventListener() {},
+            play: () => Promise.resolve(),
+        },
+    ]) {
+        const revoked = [];
+        const gPartial = loadScript("live-media-manager.js", ["LiveVideoOutputManager"], {
+            window: { MediaSource: GlobalMS },
+            document: { getElementById: (id) => (id === "video_player" ? partialVideo : null) },
+            URL: {
+                createObjectURL: () => "blob:partial",
+                revokeObjectURL: (u) => revoked.push(u),
+            },
+        });
+        const out = new gPartial.LiveVideoOutputManager();
+        assert.doesNotThrow(() => out.initMediaSource());
+        assert.equal(out.objectUrl, "blob:partial");
+        assert.equal(partialVideo.src, "blob:partial");
+        assert.deepEqual(revoked, []);
+    }
+
+    // 5. Synchronous throw after URL.createObjectURL (e.g. video.src setter) revokes objectUrl and clears state.
+    const revokedOnThrow = [];
+    const throwingSrcVideo = {
+        style: {},
+        set src(_) {
+            throw new Error("src setter boom");
+        },
+        addEventListener() {},
+        play: () => Promise.resolve(),
+    };
+    const gThrowSrc = loadScript("live-media-manager.js", ["LiveVideoOutputManager"], {
+        window: { MediaSource: GlobalMS },
+        document: { getElementById: (id) => (id === "video_player" ? throwingSrcVideo : null) },
+        URL: {
+            createObjectURL: () => "blob:revoked",
+            revokeObjectURL: (u) => revokedOnThrow.push(u),
+        },
+    });
+    const outThrowSrc = new gThrowSrc.LiveVideoOutputManager();
+    assert.throws(() => outThrowSrc.initMediaSource(), /src setter boom/);
+    assert.equal(outThrowSrc.mediaSource, null);
+    assert.equal(outThrowSrc.objectUrl, null);
+    assert.deepEqual(revokedOnThrow, ["blob:revoked"]);
+});
+
+test("LiveVideoOutputManager.playVideoChunk() guards missing or throwing .style on video and image elements", () => {
+    const appended = [];
+    const partialVideo = {
+        get style() {
+            throw new Error("video style boom");
+        },
+        parentElement: {
+            appendChild: (el) => appended.push(el),
+        },
+    };
+    const createdImg = { id: "", src: "" }; // No .style
+    const elements = { video_player: partialVideo };
+    const { LiveVideoOutputManager } = loadScript("live-media-manager.js", ["LiveVideoOutputManager"], {
+        document: {
+            getElementById: (id) => elements[id] || null,
+            createElement: () => {
+                elements.avatar_frame_img = createdImg;
+                return createdImg;
+            },
+        },
+    });
+    const out = new LiveVideoOutputManager();
+    assert.doesNotThrow(() => out.playVideoChunk("AQID", "image/png"));
+    assert.equal(appended.length, 1);
+    assert.equal(createdImg.id, "avatar_frame_img");
+    assert.equal(createdImg.src, "data:image/png;base64,AQID");
+
+    // Throwing img.style still sets img.src without throwing.
+    const throwingImg = {
+        get style() {
+            throw new Error("img style boom");
+        },
+        src: "",
+    };
+    elements.avatar_frame_img = throwingImg;
+    assert.doesNotThrow(() => out.playVideoChunk("BAUG", "image/jpeg"));
+    assert.equal(throwingImg.src, "data:image/jpeg;base64,BAUG");
+});
+
+test("LiveVideoOutputManager.attachVideoListeners() guards missing addEventListener and play-handler buffered throws", () => {
+    const { LiveVideoOutputManager } = loadScript("live-media-manager.js", ["LiveVideoOutputManager"], {});
+    const out = new LiveVideoOutputManager();
+
+    // Missing addEventListener returns cleanly without marking attached.
+    assert.doesNotThrow(() => out.attachVideoListeners({}));
+    assert.equal(out.videoListenersAttached, false);
+
+    const listeners = {};
+    const videoEl = {
+        srcObject: null,
+        currentTime: 0,
+        addEventListener: (type, fn) => {
+            listeners[type] = fn;
+        },
+    };
+    out.attachVideoListeners(videoEl);
+    assert.equal(out.videoListenersAttached, true);
+
+    // Throwing buffered.end() does not escape the 'play' listener.
+    out.sourceBuffer = {
+        buffered: {
+            length: 1,
+            end() {
+                throw new Error("InvalidStateError: removed from MediaSource");
+            },
+        },
+    };
+    assert.doesNotThrow(() => listeners.play());
+    assert.equal(videoEl.currentTime, 0);
+
+    // Throwing buffered.length getter and null buffered are also ignored.
+    out.sourceBuffer = {
+        buffered: {
+            get length() {
+                throw new Error("length getter boom");
+            },
+        },
+    };
+    assert.doesNotThrow(() => listeners.play());
+    out.sourceBuffer = { buffered: null };
+    assert.doesNotThrow(() => listeners.play());
+
+    // Non-finite liveEdge is ignored; finite lagging liveEdge jumps to liveEdge - 0.3.
+    out.sourceBuffer = {
+        buffered: {
+            length: 1,
+            end: () => NaN,
+        },
+    };
+    assert.doesNotThrow(() => listeners.play());
+    assert.equal(videoEl.currentTime, 0);
+
+    out.sourceBuffer = {
+        buffered: {
+            length: 1,
+            end: () => 10,
+        },
+    };
+    assert.doesNotThrow(() => listeners.play());
+    assert.equal(videoEl.currentTime, 9.7);
+});

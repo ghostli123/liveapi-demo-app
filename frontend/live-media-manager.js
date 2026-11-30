@@ -1231,6 +1231,25 @@ function revokeObjectUrl(url) {
     }
 }
 
+/**
+ * Resolves the available MediaSource constructor (`ManagedMediaSource` first
+ * for Safari/iOS, then `MediaSource`) from `window` or `globalThis`.
+ * @returns {typeof MediaSource | null}
+ */
+function getMediaSourceClass() {
+    const win = typeof window !== "undefined" && window ? window : null;
+    const g = /** @type {{ ManagedMediaSource?: typeof MediaSource, MediaSource?: typeof MediaSource }} */ (
+        /** @type {unknown} */ (globalThis)
+    );
+    const candidates = win
+        ? [win.ManagedMediaSource, win.MediaSource, g.ManagedMediaSource, g.MediaSource]
+        : [g.ManagedMediaSource, g.MediaSource];
+    for (const candidate of candidates) {
+        if (typeof candidate === "function") return candidate;
+    }
+    return null;
+}
+
 /** Plays the avatar's fragmented-MP4 stream (WebSocket mode) through MSE. */
 class LiveVideoOutputManager {
     constructor() {
@@ -1315,8 +1334,16 @@ class LiveVideoOutputManager {
             return;
         }
 
-        const MediaSourceClass = window.ManagedMediaSource || window.MediaSource;
-        if (!MediaSourceClass || !MediaSourceClass.isTypeSupported(this.codec)) {
+        const MediaSourceClass = getMediaSourceClass();
+        let codecSupported = false;
+        if (MediaSourceClass && typeof MediaSourceClass.isTypeSupported === "function") {
+            try {
+                codecSupported = Boolean(MediaSourceClass.isTypeSupported(this.codec));
+            } catch (e) {
+                console.warn("MediaSource.isTypeSupported warning:", e);
+            }
+        }
+        if (!MediaSourceClass || !codecSupported) {
             this.markUnplayable(`Media Source Extensions can't play ${this.codec}`);
             return;
         }
@@ -1325,32 +1352,43 @@ class LiveVideoOutputManager {
         const objectUrl = URL.createObjectURL(mediaSource);
         this.mediaSource = mediaSource;
         this.objectUrl = objectUrl;
-        mediaSource.addEventListener('sourceopen', () => {
-            if (
-                this.mediaSource !== mediaSource ||
-                this.sourceBuffer ||
-                this.playbackFailed ||
-                this.unplayableDetail
-            ) {
-                return;
-            }
-            try {
-                const sourceBuffer = mediaSource.addSourceBuffer(this.codec);
-                this.sourceBuffer = sourceBuffer;
-                sourceBuffer.addEventListener('updateend', () => {
-                    if (this.sourceBuffer === sourceBuffer) this.processQueue();
-                });
-                this.initialized = true;
-                this.processQueue();
-            } catch (e) {
-                this.markUnplayable(`Error adding source buffer: ${formatMediaError(e)}`);
-            }
-        });
-        mediaSource.addEventListener('error', e => console.error('MediaSource error', e));
+        try {
+            mediaSource.addEventListener('sourceopen', () => {
+                if (
+                    this.mediaSource !== mediaSource ||
+                    this.sourceBuffer ||
+                    this.playbackFailed ||
+                    this.unplayableDetail
+                ) {
+                    return;
+                }
+                try {
+                    const sourceBuffer = mediaSource.addSourceBuffer(this.codec);
+                    this.sourceBuffer = sourceBuffer;
+                    sourceBuffer.addEventListener('updateend', () => {
+                        if (this.sourceBuffer === sourceBuffer) this.processQueue();
+                    });
+                    this.initialized = true;
+                    this.processQueue();
+                } catch (e) {
+                    this.markUnplayable(`Error adding source buffer: ${formatMediaError(e)}`);
+                }
+            });
+            mediaSource.addEventListener('error', e => console.error('MediaSource error', e));
 
-        video.style.display = "block";
-        video.src = this.objectUrl;
-        this.attachVideoListeners(video);
+            try {
+                if (video.style) video.style.display = "block";
+            } catch (e) {
+                console.warn("initMediaSource video style warning:", e);
+            }
+            video.src = objectUrl;
+            this.attachVideoListeners(video);
+        } catch (e) {
+            if (this.mediaSource === mediaSource) this.mediaSource = null;
+            if (this.objectUrl === objectUrl) this.objectUrl = null;
+            revokeObjectUrl(objectUrl);
+            throw e;
+        }
         playVideoElement(video, (err) => {
             if (this.mediaSource !== mediaSource || this.playbackFailed) return;
             if (mediaErrorName(err) === "NotAllowedError") {
@@ -1360,7 +1398,7 @@ class LiveVideoOutputManager {
     }
 
     attachVideoListeners(video) {
-        if (!video || this.videoListenersAttached) return;
+        if (!video || this.videoListenersAttached || typeof video.addEventListener !== "function") return;
         this.videoListenersAttached = true;
 
         video.addEventListener('waiting', () => {
@@ -1389,18 +1427,16 @@ class LiveVideoOutputManager {
         // stream; jump to the live edge instead of playing stale video.
         video.addEventListener('play', () => {
             if (!this.sourceBuffer || this.playbackFailed || video.srcObject) return;
-            let buffered;
             try {
-                buffered = this.sourceBuffer.buffered;
+                const buffered = this.sourceBuffer.buffered;
+                if (!buffered || buffered.length === 0) return;
+                const liveEdge = buffered.end(buffered.length - 1);
+                if (Number.isFinite(liveEdge) && liveEdge - video.currentTime > VIDEO_MAX_LAG_S) {
+                    video.currentTime = liveEdge - 0.3;
+                }
             } catch {
                 // Chrome throws InvalidStateError if the SourceBuffer was
                 // removed from its MediaSource before processQueue() noticed.
-                return;
-            }
-            if (buffered.length === 0) return;
-            const liveEdge = buffered.end(buffered.length - 1);
-            if (liveEdge - video.currentTime > VIDEO_MAX_LAG_S) {
-                video.currentTime = liveEdge - 0.3;
             }
         });
     }
@@ -1430,17 +1466,33 @@ class LiveVideoOutputManager {
             ) {
                 imgEl = document.createElement("img");
                 imgEl.id = "avatar_frame_img";
-                imgEl.style.width = "100%";
-                imgEl.style.height = "100%";
-                imgEl.style.objectFit = "contain";
-                video.parentElement.appendChild(imgEl);
+                try {
+                    if (imgEl.style) {
+                        imgEl.style.width = "100%";
+                        imgEl.style.height = "100%";
+                        imgEl.style.objectFit = "contain";
+                    }
+                } catch (e) {
+                    console.warn("playVideoChunk image style init warning:", e);
+                }
+                if (typeof video.parentElement.appendChild === "function") {
+                    video.parentElement.appendChild(imgEl);
+                }
             }
             if (video) {
-                video.style.display = "none";
+                try {
+                    if (video.style) video.style.display = "none";
+                } catch (e) {
+                    console.warn("playVideoChunk video style warning:", e);
+                }
             }
             if (imgEl) {
                 const frameMime = /^image\/[a-z0-9.+-]+$/.test(mime) ? mime : "image/jpeg";
-                imgEl.style.display = "block";
+                try {
+                    if (imgEl.style) imgEl.style.display = "block";
+                } catch (e) {
+                    console.warn("playVideoChunk image style warning:", e);
+                }
                 imgEl.src = `data:${frameMime};base64,${trimmedChunk}`;
             }
             return;
