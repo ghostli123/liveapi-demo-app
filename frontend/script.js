@@ -1228,8 +1228,11 @@ function startConnectionTimer() {
 }
 
 function stopConnectionTimer() {
-    clearInterval(connectionTimer);
+    const timer = connectionTimer;
     connectionTimer = null;
+    if (timer !== null) {
+        clearInterval(timer);
+    }
 }
 
 function showUsage(usage) {
@@ -1654,6 +1657,20 @@ function startMicLevelMeter(stream) {
     AppUI.setHidden("micLevel", false);
 }
 
+/**
+ * Runs a teardown step in isolation so one failing step cannot prevent later
+ * media, timer, or UI cleanup steps from completing.
+ * @param {string} label - Short step name for error logs.
+ * @param {() => void} step
+ */
+function runCleanupStep(label, step) {
+    try {
+        step();
+    } catch (error) {
+        console.error(`Cleanup step failed (${label}):`, error);
+    }
+}
+
 // With automatic activity detection the server ends a spoken turn after a
 // stretch of quiet audio, so when WebSocket media stops mid-sentence it keeps
 // waiting and the last words get no answer. audio_stream_end tells it the audio
@@ -1662,36 +1679,53 @@ function startMicLevelMeter(stream) {
 function endAudioStream() {
     const api = AppState.geminiLiveApi;
     if (!api || !api.isSetupComplete || api.disableDetection || isWebRtcTransport() || !isMicOn()) return;
-    if (!AppState.wsAudioStreamActive && !AppState.liveAudioInputManager.processor) return;
-    AppState.liveAudioInputManager.recordChunk();
-    api.sendAudioStreamEnd();
+    if (!AppState.wsAudioStreamActive && !AppState.liveAudioInputManager?.processor) return;
+    runCleanupStep("endAudioStream recordChunk", () => {
+        if (AppState.liveAudioInputManager && typeof AppState.liveAudioInputManager.recordChunk === "function") {
+            AppState.liveAudioInputManager.recordChunk();
+        }
+    });
+    runCleanupStep("endAudioStream sendAudioStreamEnd", () => {
+        if (typeof api.sendAudioStreamEnd === "function") {
+            api.sendAudioStreamEnd();
+        }
+    });
     AppState.wsAudioStreamActive = false;
 }
 
 function stopAudioInput() {
     AppState.micAttempt++;
     cancelTurnStart(); // A "Start speaking" waiting on this mic no longer owns a turn.
-    endAudioStream();
+    runCleanupStep("endAudioStream", () => endAudioStream());
     AppState.wsAudioStreamActive = false;
-    AppState.micLevelMeter.stop();
-    AppUI.setHidden("micLevel", true);
+    runCleanupStep("micLevelMeter.stop", () => {
+        if (AppState.micLevelMeter && typeof AppState.micLevelMeter.stop === "function") {
+            AppState.micLevelMeter.stop();
+        }
+    });
+    runCleanupStep("hide micLevel", () => AppUI.setHidden("micLevel", true));
     // Over WebRTC a stopped track sends nothing, so ACTIVITY_END may never come.
-    showHearingUser(false);
-    if (
-        AppState.geminiLiveApi &&
-        AppState.geminiLiveApi.webRtcManager
-    ) {
-        AppState.geminiLiveApi.webRtcManager.stopMicrophone();
-    }
-    if (AppState.liveAudioInputManager) {
-        AppState.liveAudioInputManager.disconnectMicrophone();
-    }
+    runCleanupStep("hide hearing", () => showHearingUser(false));
+    runCleanupStep("webRtcManager.stopMicrophone", () => {
+        const webRtcManager = AppState.geminiLiveApi?.webRtcManager;
+        if (webRtcManager && typeof webRtcManager.stopMicrophone === "function") {
+            webRtcManager.stopMicrophone();
+        }
+    });
+    runCleanupStep("liveAudioInputManager.disconnectMicrophone", () => {
+        if (
+            AppState.liveAudioInputManager &&
+            typeof AppState.liveAudioInputManager.disconnectMicrophone === "function"
+        ) {
+            AppState.liveAudioInputManager.disconnectMicrophone();
+        }
+    });
 }
 
 function micBtnClick() {
-    endUserTurn(); // Turning the mic off mid-turn ends the turn.
+    runCleanupStep("endUserTurn", () => endUserTurn()); // Turning the mic off mid-turn ends the turn.
     stopAudioInput();
-    showMicState(false);
+    runCleanupStep("showMicState", () => showMicState(false));
 }
 
 function micOffBtnClick() {
@@ -1767,10 +1801,23 @@ function endUserTurn() {
     if (!AppState.userTurnActive) return;
     // Over WebSocket, audio is sent every audioInterval ms; send what is
     // buffered first, or the end of the utterance arrives after activity_end.
-    if (!isWebRtcTransport()) AppState.liveAudioInputManager.recordChunk();
-    AppState.geminiLiveApi.sendVoiceActivityMessage(false);
-    markUserTurnEnd("end of turn");
-    setUserTurnActive(false);
+    runCleanupStep("endUserTurn recordChunk", () => {
+        if (
+            !isWebRtcTransport() &&
+            AppState.liveAudioInputManager &&
+            typeof AppState.liveAudioInputManager.recordChunk === "function"
+        ) {
+            AppState.liveAudioInputManager.recordChunk();
+        }
+    });
+    runCleanupStep("endUserTurn sendVoiceActivityMessage", () => {
+        if (AppState.geminiLiveApi && typeof AppState.geminiLiveApi.sendVoiceActivityMessage === "function") {
+            AppState.geminiLiveApi.sendVoiceActivityMessage(false);
+        }
+    });
+    runCleanupStep("endUserTurn markUserTurnEnd", () => markUserTurnEnd("end of turn"));
+    AppState.userTurnActive = false;
+    runCleanupStep("endUserTurn setUserTurnActive", () => setUserTurnActive(false));
 }
 
 // --- Video & Screen Capturing ---
@@ -2147,7 +2194,10 @@ function setMediaButtonsEnabled(enabled) {
     for (const id of ["micOffBtn", "cameraOffBtn", "screenBtn"]) {
         const element = AppUI.getElement(id);
         /** @type {FormControl | null} */
-        const iconBtn = element && element.querySelector("md-filled-icon-button");
+        const iconBtn =
+            element && typeof element.querySelector === "function"
+                ? element.querySelector("md-filled-icon-button")
+                : null;
         if (iconBtn) iconBtn.disabled = !enabled;
     }
 }
@@ -2155,37 +2205,73 @@ function setMediaButtonsEnabled(enabled) {
 /** Tears down media and UI state when a session ends, for whatever reason. */
 function endSession() {
     endSessionCount++;
-    AppState.geminiLiveApi.disconnect();
-    abortPendingFunctionCalls("disconnected");
-    stopAudioInput();
+    runCleanupStep("geminiLiveApi.disconnect", () => {
+        if (AppState.geminiLiveApi && typeof AppState.geminiLiveApi.disconnect === "function") {
+            AppState.geminiLiveApi.disconnect();
+        }
+    });
+    runCleanupStep("abortPendingFunctionCalls", () => abortPendingFunctionCalls("disconnected"));
+    runCleanupStep("stopAudioInput", () => stopAudioInput());
     AppState.videoAttempt++;
     AppState.videoOwner = null;
-    AppState.liveVideoManager.stopWebcam();
-    AppState.liveScreenManager.stopCapture();
-    showMicState(false);
-    showCameraState(false);
-    setMediaButtonsEnabled(false);
-    stopConnectionTimer();
-    AppUI.setText("connection-age", "--");
-    AppUI.setHidden("turnBtnWrap", true);
-    setUserTurnActive(false); // stopAudioInput() already cancelled any pending turn start.
+    runCleanupStep("liveVideoManager.stopWebcam", () => {
+        if (AppState.liveVideoManager && typeof AppState.liveVideoManager.stopWebcam === "function") {
+            AppState.liveVideoManager.stopWebcam();
+        }
+    });
+    runCleanupStep("liveScreenManager.stopCapture", () => {
+        if (AppState.liveScreenManager && typeof AppState.liveScreenManager.stopCapture === "function") {
+            AppState.liveScreenManager.stopCapture();
+        }
+    });
+    runCleanupStep("showMicState", () => showMicState(false));
+    runCleanupStep("showCameraState", () => showCameraState(false));
+    runCleanupStep("setMediaButtonsEnabled", () => setMediaButtonsEnabled(false));
+    runCleanupStep("stopConnectionTimer", () => stopConnectionTimer());
+    runCleanupStep("reset connection-age", () => AppUI.setText("connection-age", "--"));
+    runCleanupStep("hide turnBtnWrap", () => AppUI.setHidden("turnBtnWrap", true));
+    // stopAudioInput() already cancelled any pending turn start.
+    AppState.userTurnActive = false;
+    runCleanupStep("setUserTurnActive", () => setUserTurnActive(false));
     closeTranscriptLine("input");
     closeTranscriptLine("output");
-    AppState.liveAudioOutputManager.close();
+    runCleanupStep("liveAudioOutputManager.close", () => {
+        if (
+            AppState.liveAudioOutputManager &&
+            typeof AppState.liveAudioOutputManager.close === "function"
+        ) {
+            AppState.liveAudioOutputManager.close();
+        }
+    });
     // The next Connect starts a new conversation unless the user pastes a
     // handle back in, so keep the last one where they can find it. Only a
     // handle the server sent this session counts: after a Connect that failed
     // or was cancelled, the field still holds what the user pasted.
-    const handle = AppState.geminiLiveApi.latestResumptionHandle;
-    const handleInput = AppUI.getControl("handle");
-    if (handle && handleInput) {
-        newSystemMessage(`To resume this conversation later, enter this handle in Advanced Settings: ${handle}`);
-        handleInput.value = "";
-        AppState.geminiLiveApi.latestResumptionHandle = ""; // Posted once.
-    }
+    runCleanupStep("post resumption handle", () => {
+        const api = AppState.geminiLiveApi;
+        const handle = api ? api.latestResumptionHandle : "";
+        const handleInput = AppUI.getControl("handle");
+        if (handle && handleInput) {
+            try {
+                newSystemMessage(
+                    `To resume this conversation later, enter this handle in Advanced Settings: ${handle}`
+                );
+                handleInput.value = "";
+            } finally {
+                api.latestResumptionHandle = ""; // Posted once.
+            }
+        }
+    });
     // Before resetPlayer(), which discards the recorded video this saves.
-    setAppStatus("disconnected");
-    AppState.liveVideoOutputManager.resetPlayer();
+    runCleanupStep("setAppStatus(disconnected)", () => setAppStatus("disconnected"));
+    runCleanupStep("liveVideoOutputManager.resetPlayer", () => {
+        if (
+            AppState.liveVideoOutputManager &&
+            typeof AppState.liveVideoOutputManager.resetPlayer === "function"
+        ) {
+            AppState.liveVideoOutputManager.resetPlayer();
+        }
+    });
 }
 
 function connectBtnClick() {

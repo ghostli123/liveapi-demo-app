@@ -163,6 +163,7 @@ function loadApp(globals = {}, { radios = [] } = {}) {
         "useStockAvatar",
         "removeFunctionDeclarations",
         "AppUI",
+        "ChatState",
         "toggleSchedulingDisable",
         "endSession",
         "refreshDeviceLists",
@@ -6030,4 +6031,238 @@ test("stopRecording recovers from MediaRecorder.stop() throws across Stop button
     assert.equal(element("processingSpinner").hidden, true);
     assert.equal(dialogs.length, 3);
     assert.ok(errors.length >= 3);
+});
+
+test("stopAudioInput(), endAudioStream(), and micBtnClick() isolate throwing steps so mic teardown always completes", () => {
+    const errors = [];
+    const { context, element } = loadApp({
+        console: { log() {}, warn() {}, error: (...args) => errors.push(args.map(String).join(" ")) },
+    });
+    const { AppState } = context;
+
+    // 1. Throwing recordChunk() still sends audio_stream_end and stops meter + both mics.
+    let streamEndCalls = 0;
+    let meterStopCalls = 0;
+    let webrtcStopCalls = 0;
+    let wsDisconnectCalls = 0;
+    AppState.geminiLiveApi.isSetupComplete = true;
+    AppState.geminiLiveApi.disableDetection = false;
+    AppState.geminiLiveApi.transportMode = "websocket";
+    AppState.geminiLiveApi.sendAudioStreamEnd = () => {
+        streamEndCalls++;
+    };
+    AppState.geminiLiveApi.webRtcManager = {
+        stopMicrophone() {
+            webrtcStopCalls++;
+        },
+    };
+    AppState.liveAudioInputManager.processor = {};
+    AppState.liveAudioInputManager.recordChunk = () => {
+        throw new Error("recordChunk boom");
+    };
+    AppState.liveAudioInputManager.disconnectMicrophone = () => {
+        wsDisconnectCalls++;
+    };
+    AppState.micLevelMeter.stop = () => {
+        meterStopCalls++;
+    };
+    AppState.wsAudioStreamActive = true;
+    AppState.turnStarting = true;
+    element("micBtn").hidden = false;
+    element("micLevel").hidden = false;
+    element("hearing").hidden = false;
+
+    const prevMicAttempt = AppState.micAttempt;
+    assert.doesNotThrow(() => context.stopAudioInput());
+    assert.equal(AppState.micAttempt, prevMicAttempt + 1);
+    assert.equal(AppState.turnStarting, false);
+    assert.equal(AppState.wsAudioStreamActive, false);
+    assert.equal(streamEndCalls, 1);
+    assert.equal(meterStopCalls, 1);
+    assert.equal(webrtcStopCalls, 1);
+    assert.equal(wsDisconnectCalls, 1);
+    assert.equal(element("micLevel").hidden, true);
+    assert.equal(element("hearing").hidden, true);
+
+    // 2. Throwing sendAudioStreamEnd(), micLevelMeter.stop(), and webRtcManager.stopMicrophone()
+    // still hide UI badges and disconnect the WebSocket microphone.
+    AppState.wsAudioStreamActive = true;
+    element("micBtn").hidden = false;
+    element("micLevel").hidden = false;
+    element("hearing").hidden = false;
+    AppState.geminiLiveApi.sendAudioStreamEnd = () => {
+        throw new Error("sendAudioStreamEnd boom");
+    };
+    AppState.micLevelMeter.stop = () => {
+        throw new Error("meter stop boom");
+    };
+    AppState.geminiLiveApi.webRtcManager = {
+        stopMicrophone() {
+            throw new Error("webrtc stop boom");
+        },
+    };
+    assert.doesNotThrow(() => context.stopAudioInput());
+    assert.equal(AppState.wsAudioStreamActive, false);
+    assert.equal(wsDisconnectCalls, 2);
+    assert.equal(element("micLevel").hidden, true);
+    assert.equal(element("hearing").hidden, true);
+
+    // 3. Throwing webRtcManager getter and null micLevelMeter still disconnect the WebSocket mic.
+    const savedApi = AppState.geminiLiveApi;
+    const savedMeter = AppState.micLevelMeter;
+    AppState.micLevelMeter = null;
+    AppState.geminiLiveApi = {
+        isSetupComplete: false,
+        get webRtcManager() {
+            throw new Error("webRtcManager getter boom");
+        },
+    };
+    assert.doesNotThrow(() => context.stopAudioInput());
+    assert.equal(wsDisconnectCalls, 3);
+    AppState.geminiLiveApi = savedApi;
+    AppState.micLevelMeter = savedMeter;
+
+    // 4. In micBtnClick(), throwing endUserTurn() steps still clear userTurnActive, stop audio, and flip mic UI.
+    AppState.userTurnActive = true;
+    AppState.geminiLiveApi.sendVoiceActivityMessage = () => {
+        throw new Error("activity_end boom");
+    };
+    element("micBtn").hidden = false;
+    element("micOffBtn").hidden = true;
+    assert.doesNotThrow(() => context.micBtnClick());
+    assert.equal(AppState.userTurnActive, false);
+    assert.equal(wsDisconnectCalls, 4);
+    assert.equal(element("micBtn").hidden, true);
+    assert.equal(element("micOffBtn").hidden, false);
+    assert.ok(errors.length >= 5);
+});
+
+test("endSession() isolates failing teardown steps so all media, timers, and UI controls reset", () => {
+    const errors = [];
+    const intervals = new Map();
+    let nextInterval = 1;
+    const { context, element, document } = loadApp({
+        console: { log() {}, warn() {}, error: (...args) => errors.push(args.map(String).join(" ")) },
+        performance: { now: () => 5000 },
+        setInterval: (fn, ms) => {
+            const id = nextInterval++;
+            intervals.set(id, { fn, ms });
+            return id;
+        },
+        clearInterval: (id) => intervals.delete(id),
+    });
+    const { AppState, ChatState } = context;
+
+    // Give each media button a querySelector returning a disableable icon button.
+    const iconBtns = {};
+    for (const id of ["micOffBtn", "cameraOffBtn", "screenBtn"]) {
+        iconBtns[id] = { disabled: false };
+        element(id).querySelector = () => iconBtns[id];
+    }
+
+    const calls = [];
+    AppState.geminiLiveApi.disconnect = () => {
+        calls.push("disconnect");
+        throw new Error("disconnect boom");
+    };
+    AppState.geminiLiveApi.latestResumptionHandle = "resume-handle-123";
+    AppState.geminiLiveApi.webRtcManager = {
+        stopMicrophone() {
+            calls.push("webrtcMic");
+            throw new Error("webrtcMic boom");
+        },
+    };
+    AppState.micLevelMeter.stop = () => {
+        calls.push("meter");
+        throw new Error("meter boom");
+    };
+    AppState.liveAudioInputManager.disconnectMicrophone = () => {
+        calls.push("wsMic");
+    };
+    AppState.liveVideoManager.stopWebcam = () => {
+        calls.push("webcam");
+        throw new Error("webcam boom");
+    };
+    AppState.liveScreenManager.stopCapture = () => {
+        calls.push("screen");
+    };
+    AppState.liveAudioOutputManager.close = () => {
+        calls.push("audioOut");
+        throw new Error("audioOut boom");
+    };
+    AppState.liveVideoOutputManager.getRecordings = () => [];
+    AppState.liveVideoOutputManager.clearRecordedChunks = () => {};
+    AppState.liveVideoOutputManager.resetPlayer = () => {
+        calls.push("videoOutReset");
+    };
+
+    // Start an active connection timer, active UI state, and active transcript lines.
+    context.startConnectionTimer();
+    assert.equal(intervals.size, 1);
+    AppState.videoOwner = "camera";
+    AppState.userTurnActive = true;
+    ChatState.transcriptLines.input = fakeElement("");
+    ChatState.transcriptLines.output = fakeElement("");
+    element("micBtn").hidden = false;
+    element("micOffBtn").hidden = true;
+    element("cameraBtn").hidden = false;
+    element("cameraOffBtn").hidden = true;
+    element("turnBtnWrap").hidden = false;
+    element("connectBtn").disabled = true;
+    element("disconnectBtn").disabled = false;
+    element("disconnected").hidden = true;
+    element("connected").hidden = false;
+    element("handle").value = "old-pasted-handle";
+    const chatLines = [];
+    document.createElement = (tag) => {
+        const el = fakeElement("");
+        el.tagName = tag.toUpperCase();
+        return el;
+    };
+    element("text-chat").appendChild = (line) => chatLines.push(line);
+
+    const prevVideoAttempt = AppState.videoAttempt;
+    assert.doesNotThrow(() => context.endSession());
+
+    assert.deepEqual(calls, ["disconnect", "meter", "webrtcMic", "wsMic", "webcam", "screen", "audioOut", "videoOutReset"]);
+    assert.equal(AppState.videoAttempt, prevVideoAttempt + 1);
+    assert.equal(AppState.videoOwner, null);
+    assert.equal(AppState.userTurnActive, false);
+    assert.equal(intervals.size, 0);
+    assert.equal(element("connection-age").textContent, "--");
+    assert.equal(element("turnBtnWrap").hidden, true);
+    assert.equal(element("micBtn").hidden, true);
+    assert.equal(element("micOffBtn").hidden, false);
+    assert.equal(element("cameraBtn").hidden, true);
+    assert.equal(element("cameraOffBtn").hidden, false);
+    assert.equal(iconBtns.micOffBtn.disabled, true);
+    assert.equal(iconBtns.cameraOffBtn.disabled, true);
+    assert.equal(iconBtns.screenBtn.disabled, true);
+    assert.equal(ChatState.transcriptLines.input, null);
+    assert.equal(ChatState.transcriptLines.output, null);
+    assert.equal(element("connectBtn").disabled, false);
+    assert.equal(element("disconnectBtn").disabled, true);
+    assert.equal(element("disconnected").hidden, false);
+    assert.equal(element("handle").value, "");
+    assert.equal(AppState.geminiLiveApi.latestResumptionHandle, "");
+    assert.ok(chatLines.some((line) => line.textContent.includes("resume-handle-123")));
+
+    // 2. Throwing resumption-handle posting and partial/null managers still reach resetPlayer().
+    let resetCalls = 0;
+    AppState.geminiLiveApi.latestResumptionHandle = "handle-with-chat-error";
+    element("text-chat").appendChild = () => {
+        throw new Error("chat append boom");
+    };
+    delete element("screenBtn").querySelector;
+    AppState.liveVideoManager = null;
+    AppState.liveScreenManager = null;
+    AppState.liveAudioOutputManager = null;
+    AppState.liveVideoOutputManager.resetPlayer = () => {
+        resetCalls++;
+    };
+    assert.doesNotThrow(() => context.endSession());
+    assert.equal(resetCalls, 1);
+    assert.equal(AppState.geminiLiveApi.latestResumptionHandle, "");
+    assert.equal(element("connectBtn").disabled, false);
+    assert.ok(errors.length >= 5);
 });
