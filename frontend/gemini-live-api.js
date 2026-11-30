@@ -1849,6 +1849,7 @@ class GeminiLiveAPI {
      */
     sendTextMessage(text) {
         if (!this.isSetupComplete) return false;
+        if (!normalizeTrimmedString(text)) return false;
         const textMessage = {
             client_content: {
                 turns: [
@@ -1900,36 +1901,44 @@ class GeminiLiveAPI {
      * @param {string} data - Base64 encoded media payload.
      * @param {string} mimeType - Media MIME type.
      * @param {boolean} [isVideo=false] - Whether the input should be formatted as a video frame or media chunk.
+     * @returns {boolean} Whether it was sent; see sendVoiceActivityMessage().
      */
     sendRealtimeInputMessage(data, mimeType, isVideo = false) {
         if (!this.isSetupComplete) {
             // The server rejects input before setup completes, e.g. while
             // reconnecting for session resumption. Drop it.
-            return;
+            return false;
+        }
+        const normalizedData = normalizeTrimmedString(data);
+        const normalizedMimeType = normalizeTrimmedString(mimeType);
+        if (!normalizedData || !normalizedMimeType || !normalizedMimeType.split(";", 1)[0].trim()) {
+            return false;
         }
         const message = {
             realtime_input: isVideo
-                ? { video: { mime_type: mimeType, data: data } }
-                : { media_chunks: [{ mime_type: mimeType, data: data }] },
+                ? { video: { mime_type: normalizedMimeType, data: normalizedData } }
+                : { media_chunks: [{ mime_type: normalizedMimeType, data: normalizedData }] },
         };
-        this.sendMessage(message);
+        return this.sendMessage(message);
     }
 
     /**
      * Sends a stream of PCM audio data.
      * @param {string} base64PCM - Base64 encoded 16kHz PCM audio chunk.
+     * @returns {boolean} Whether it was sent; see sendRealtimeInputMessage().
      */
     sendAudioMessage(base64PCM) {
-        this.sendRealtimeInputMessage(base64PCM, "audio/pcm;rate=16000");
+        return this.sendRealtimeInputMessage(base64PCM, "audio/pcm;rate=16000");
     }
 
     /**
      * Sends an image frame or picture message.
      * @param {string} base64Image - Base64 encoded image data.
      * @param {string} [mimeType="image/jpeg"] - Image MIME type.
+     * @returns {boolean} Whether it was sent; see sendRealtimeInputMessage().
      */
     sendImageMessage(base64Image, mimeType = "image/jpeg") {
-        this.sendRealtimeInputMessage(base64Image, mimeType, true);
+        return this.sendRealtimeInputMessage(base64Image, mimeType, true);
     }
 
     /**

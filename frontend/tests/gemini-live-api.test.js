@@ -4391,3 +4391,78 @@ test("setTransportMode() normalizes whitespace/case and sendMessage()/bytesOut g
     ws.send('{"stale":true}');
     assert.equal(api.bytesOut, 0);
 });
+
+test("sendRealtimeInputMessage() and sendTextMessage() reject invalid or blank inputs and return booleans", () => {
+    const api = new GeminiLiveAPI("ws://x/ws", "/api/control", "/api/post_endpoint");
+    api.webSocket = new FakeWebSocket();
+    api.lastActivityAt = null;
+
+    // Before setupComplete, all realtime helpers return false and send nothing.
+    assert.equal(api.sendRealtimeInputMessage("AAAA", "audio/pcm;rate=16000"), false);
+    assert.equal(api.sendAudioMessage("AAAA"), false);
+    assert.equal(api.sendImageMessage("AAAA"), false);
+    assert.equal(api.webSocket.sent.length, 0);
+
+    api.onReceiveResponse = () => {};
+    api.onReceiveMessage({ data: JSON.stringify({ setupComplete: {} }) });
+
+    const throwingStringify = {
+        toString() {
+            throw new Error("toString boom");
+        },
+    };
+    const badValues = ["", "   ", "\t\n", null, undefined, 123, {}, [], Symbol("x"), throwingStringify];
+
+    // Invalid/blank data or mimeType in sendRealtimeInputMessage / sendAudioMessage / sendImageMessage.
+    for (const bad of badValues) {
+        assert.equal(api.sendRealtimeInputMessage(bad, "audio/pcm;rate=16000"), false);
+        assert.equal(api.sendRealtimeInputMessage(bad, "image/jpeg", true), false);
+        assert.equal(api.sendRealtimeInputMessage("AAAA", bad), false);
+        assert.equal(api.sendRealtimeInputMessage("AAAA", bad, true), false);
+        assert.equal(api.sendAudioMessage(bad), false);
+        assert.equal(api.sendImageMessage(bad), false);
+        if (bad !== undefined) {
+            assert.equal(api.sendImageMessage("AAAA", bad), false);
+        }
+    }
+    for (const paramOnlyMime of [";rate=16000", " ; ", ";"]) {
+        assert.equal(api.sendRealtimeInputMessage("AAAA", paramOnlyMime), false);
+        assert.equal(api.sendImageMessage("AAAA", paramOnlyMime), false);
+    }
+    assert.equal(api.webSocket.sent.length, 0);
+
+    // Invalid/blank text in sendTextMessage() returns false, sends nothing, and does not advance lastActivityAt.
+    api.lastActivityAt = null;
+    for (const bad of badValues) {
+        assert.equal(api.sendTextMessage(bad), false);
+    }
+    assert.equal(api.webSocket.sent.length, 0);
+    assert.equal(api.lastActivityAt, null);
+
+    // Valid inputs trim base64 data / mimeType, preserve non-blank text whitespace, and return true.
+    assert.equal(api.sendRealtimeInputMessage("  AAAA  ", "  audio/pcm;rate=16000  "), true);
+    assert.equal(api.sendAudioMessage("  BBBB  "), true);
+    assert.equal(api.sendImageMessage("  CCCC  "), true);
+    assert.equal(api.sendImageMessage("  DDDD  ", "  image/png  "), true);
+    assert.equal(api.sendTextMessage("  hello  "), true);
+    assert.notEqual(api.lastActivityAt, null);
+
+    assert.deepEqual(plain(api.webSocket.sent), [
+        { realtime_input: { media_chunks: [{ mime_type: "audio/pcm;rate=16000", data: "AAAA" }] } },
+        { realtime_input: { media_chunks: [{ mime_type: "audio/pcm;rate=16000", data: "BBBB" }] } },
+        { realtime_input: { video: { mime_type: "image/jpeg", data: "CCCC" } } },
+        { realtime_input: { video: { mime_type: "image/png", data: "DDDD" } } },
+        {
+            client_content: {
+                turns: [{ role: "user", parts: [{ text: "  hello  " }] }],
+                turn_complete: true,
+            },
+        },
+    ]);
+
+    // Closed socket makes realtime helpers return false.
+    api.webSocket.readyState = FakeWebSocket.CLOSED;
+    assert.equal(api.sendRealtimeInputMessage("AAAA", "audio/pcm;rate=16000"), false);
+    assert.equal(api.sendAudioMessage("AAAA"), false);
+    assert.equal(api.sendImageMessage("AAAA"), false);
+});
