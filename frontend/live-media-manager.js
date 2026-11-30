@@ -1058,6 +1058,37 @@ function invokeMediaCallback(receiver, callback, label, ...args) {
 }
 
 /**
+ * Starts playback on a media element, routing synchronous throws and rejected
+ * promises/thenables through `onError` at most once and ignoring missing
+ * `.play()` methods or non-Promise return values.
+ * @param {HTMLVideoElement | null | undefined} video
+ * @param {(error: unknown) => void} onError
+ */
+function playVideoElement(video, onError) {
+    if (!video) return;
+    let handled = false;
+    /** @param {unknown} error */
+    const handleOnce = (error) => {
+        if (handled) return;
+        handled = true;
+        onError(error);
+    };
+    try {
+        const play = video.play;
+        if (typeof play !== "function") return;
+        const result = /** @type {unknown} */ (play.call(video));
+        if (result && (typeof result === "object" || typeof result === "function")) {
+            const then = /** @type {{then?: unknown}} */ (result).then;
+            if (typeof then === "function") {
+                then.call(result, undefined, handleOnce);
+            }
+        }
+    } catch (error) {
+        handleOnce(error);
+    }
+}
+
+/**
  * Looks up a DOM element by id when running in a browser document.
  * @param {string} id
  * @returns {HTMLElement | null}
@@ -1194,7 +1225,7 @@ class LiveVideoOutputManager {
         video.style.display = "block";
         video.src = this.objectUrl;
         this.attachVideoListeners(video);
-        video.play()?.catch((err) => {
+        playVideoElement(video, (err) => {
             if (this.mediaSource !== mediaSource || this.playbackFailed) return;
             if (mediaErrorName(err) === "NotAllowedError") {
                 invokeMediaCallback(this, this.onAutoplayBlocked, "onAutoplayBlocked");
@@ -1784,13 +1815,16 @@ class G3RtcWebRtcManager {
             // Leave `muted` alone: Connect unmutes in its click (script.js),
             // and a resume renegotiates, so unmuting here would undo a mute
             // the user set from the player's controls.
-            videoEl.play()?.catch((err) => {
+            playVideoElement(videoEl, (err) => {
                 if (this.pc !== pc) return;
                 console.warn("[WebRTC] Auto-play warning on video_player:", err);
                 if (mediaErrorName(err) === "NotAllowedError") {
                     invokeMediaCallback(this, this.onAutoplayBlocked, "onAutoplayBlocked");
                 }
             });
+            // A synchronous videoEl.play() throw can invoke onAutoplayBlocked
+            // synchronously, which may close() or replace this session.
+            if (this.pc !== pc) return;
         }
         this.startStatsPolling();
 

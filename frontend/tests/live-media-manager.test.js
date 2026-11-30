@@ -6465,3 +6465,297 @@ test("onNewAudioRecordingChunk and onConnectionFailed guard throwing, rejecting,
         process.off("unhandledRejection", onUnhandled);
     }
 });
+
+test("initMediaSource and completeSession guard sync video.play() throws, non-Promise returns, and bad thenables", async () => {
+    const unhandled = [];
+    const onUnhandled = (reason) => unhandled.push(reason);
+    process.on("unhandledRejection", onUnhandled);
+    const settle = () => new Promise((resolve) => setTimeout(resolve, 20));
+    const notAllowed = () => Object.assign(new Error("autoplay blocked"), { name: "NotAllowedError" });
+
+    try {
+        // 1. LiveVideoOutputManager.initMediaSource()
+        const makeMseEnv = (playImpl) => {
+            const warnings = [];
+            const errors = [];
+            let urlCounter = 0;
+            class FakeMediaSource {
+                static isTypeSupported() {
+                    return true;
+                }
+                addEventListener() {}
+            }
+            const video = {
+                style: { display: "" },
+                src: "",
+                addEventListener() {},
+                ...(playImpl !== "omit" ? { play: playImpl } : {}),
+            };
+            const { LiveVideoOutputManager } = loadScript(
+                "live-media-manager.js",
+                ["LiveVideoOutputManager"],
+                {
+                    window: { MediaSource: FakeMediaSource },
+                    URL: {
+                        createObjectURL: () => `blob:test-${++urlCounter}`,
+                        revokeObjectURL() {},
+                    },
+                    document: { getElementById: (id) => (id === "video_player" ? video : null) },
+                    console: {
+                        log() {},
+                        warn: (...args) => warnings.push(args.join(" ")),
+                        error: (...args) => errors.push(args.join(" ")),
+                    },
+                }
+            );
+            return { manager: new LiveVideoOutputManager(), video, warnings, errors };
+        };
+
+        // 1a. Sync NotAllowedError throw routes to onAutoplayBlocked without throwing.
+        {
+            const env = makeMseEnv(() => {
+                throw notAllowed();
+            });
+            let blocked = 0;
+            env.manager.onAutoplayBlocked = () => blocked++;
+            assert.doesNotThrow(() => env.manager.initMediaSource());
+            assert.equal(blocked, 1);
+            assert.ok(env.manager.mediaSource);
+            assert.equal(env.video.src, env.manager.objectUrl);
+        }
+
+        // 1b. Sync non-NotAllowedError throw and null throw don't trigger onAutoplayBlocked or escape.
+        for (const err of [new Error("sync play error"), null, "bad"]) {
+            const env = makeMseEnv(() => {
+                throw err;
+            });
+            let blocked = 0;
+            env.manager.onAutoplayBlocked = () => blocked++;
+            assert.doesNotThrow(() => env.manager.initMediaSource());
+            assert.equal(blocked, 0);
+            assert.ok(env.manager.mediaSource);
+        }
+
+        // 1c. Non-Promise truthy returns, undefined, and missing .play() don't throw.
+        for (const impl of [() => true, () => 42, () => ({}), () => undefined, "omit"]) {
+            const env = makeMseEnv(impl);
+            let blocked = 0;
+            env.manager.onAutoplayBlocked = () => blocked++;
+            assert.doesNotThrow(() => env.manager.initMediaSource());
+            assert.equal(blocked, 0);
+            assert.ok(env.manager.mediaSource);
+            assert.equal(env.video.src, env.manager.objectUrl);
+        }
+
+        // 1d. Throwing .then getter (read once) and double-rejecting/throwing thenables notify once.
+        {
+            let getterReads = 0;
+            const env = makeMseEnv(() => ({
+                get then() {
+                    getterReads++;
+                    throw notAllowed();
+                },
+            }));
+            let blocked = 0;
+            env.manager.onAutoplayBlocked = () => blocked++;
+            assert.doesNotThrow(() => env.manager.initMediaSource());
+            assert.equal(getterReads, 1);
+            assert.equal(blocked, 1);
+        }
+        {
+            const env = makeMseEnv(() => ({
+                then(_res, rej) {
+                    rej(notAllowed());
+                    rej(notAllowed());
+                    throw notAllowed();
+                },
+            }));
+            let blocked = 0;
+            env.manager.onAutoplayBlocked = () => blocked++;
+            assert.doesNotThrow(() => env.manager.initMediaSource());
+            assert.equal(blocked, 1);
+        }
+
+        // 1e. Stale session: resetPlayer() inside sync play() before throw suppresses onAutoplayBlocked.
+        {
+            let mgr;
+            const env = makeMseEnv(() => {
+                mgr.resetPlayer();
+                throw notAllowed();
+            });
+            mgr = env.manager;
+            let blocked = 0;
+            mgr.onAutoplayBlocked = () => blocked++;
+            assert.doesNotThrow(() => mgr.initMediaSource());
+            assert.equal(blocked, 0);
+        }
+
+        // 2. G3RtcWebRtcManager.completeSession()
+        const makeRtcEnv = (playImpl) => {
+            const warnings = [];
+            const errors = [];
+            const intervals = new Set();
+            const timeouts = new Map();
+            class FakePeerConnection {
+                constructor() {
+                    this.iceGatheringState = "complete";
+                    this.connectionState = "connecting";
+                    this.localDescription = { sdp: "v=0\r\n" };
+                }
+                addEventListener() {}
+                removeEventListener() {}
+                createDataChannel() {
+                    return { close() {} };
+                }
+                addTransceiver() {
+                    return { sender: { replaceTrack: async () => {} }, receiver: { track: {} }, mid: null };
+                }
+                async setLocalDescription() {}
+                async setRemoteDescription() {}
+                async getStats() {
+                    return new Map();
+                }
+                close() {}
+            }
+            const video = {
+                srcObject: null,
+                removeAttribute() {},
+                ...(playImpl !== "omit" ? { play: playImpl } : {}),
+            };
+            const { G3RtcWebRtcManager } = loadScript("live-media-manager.js", ["G3RtcWebRtcManager"], {
+                document: { getElementById: () => null },
+                RTCPeerConnection: FakePeerConnection,
+                MediaStream: class {
+                    addTrack() {}
+                },
+                randomId: () => "id",
+                setInterval: (fn) => {
+                    const id = { fn };
+                    intervals.add(id);
+                    return id;
+                },
+                clearInterval: (id) => intervals.delete(id),
+                setTimeout: (fn, ms) => {
+                    const id = {};
+                    timeouts.set(id, { fn, ms });
+                    return id;
+                },
+                clearTimeout: (id) => timeouts.delete(id),
+                performance: { now: () => 0 },
+                console: {
+                    log() {},
+                    warn: (...args) => warnings.push(args.join(" ")),
+                    error: (...args) => errors.push(args.join(" ")),
+                },
+            });
+            return { rtc: new G3RtcWebRtcManager(video), video, warnings, errors, intervals, timeouts };
+        };
+
+        // 2a. Sync NotAllowedError throw notifies onAutoplayBlocked and still arms stats + connectTimer.
+        {
+            const env = makeRtcEnv(() => {
+                throw notAllowed();
+            });
+            let blocked = 0;
+            env.rtc.onAutoplayBlocked = () => blocked++;
+            await env.rtc.initiateSession();
+            await assert.doesNotReject(() => env.rtc.completeSession("v=0\r\n"));
+            assert.equal(blocked, 1);
+            assert.equal(env.warnings.length, 1);
+            assert.equal(env.intervals.size, 1);
+            assert.ok(env.rtc.connectTimer);
+            env.rtc.close();
+        }
+
+        // 2b. Sync non-NotAllowedError / null throw still arms stats + connectTimer without notifying.
+        for (const err of [new Error("sync play error"), null]) {
+            const env = makeRtcEnv(() => {
+                throw err;
+            });
+            let blocked = 0;
+            env.rtc.onAutoplayBlocked = () => blocked++;
+            await env.rtc.initiateSession();
+            await assert.doesNotReject(() => env.rtc.completeSession("v=0\r\n"));
+            assert.equal(blocked, 0);
+            assert.equal(env.warnings.length, 1);
+            assert.equal(env.intervals.size, 1);
+            assert.ok(env.rtc.connectTimer);
+            env.rtc.close();
+        }
+
+        // 2c. Non-Promise truthy returns, undefined, and missing .play() still arm stats + connectTimer.
+        for (const impl of [() => true, () => 123, () => ({}), () => undefined, "omit"]) {
+            const env = makeRtcEnv(impl);
+            let blocked = 0;
+            env.rtc.onAutoplayBlocked = () => blocked++;
+            await env.rtc.initiateSession();
+            await assert.doesNotReject(() => env.rtc.completeSession("v=0\r\n"));
+            assert.equal(blocked, 0);
+            assert.equal(env.warnings.length, 0);
+            assert.equal(env.intervals.size, 1);
+            assert.ok(env.rtc.connectTimer);
+            env.rtc.close();
+        }
+
+        // 2d. Double-rejecting/throwing thenable warns and notifies onAutoplayBlocked once.
+        {
+            const env = makeRtcEnv(() => ({
+                then(_res, rej) {
+                    rej(notAllowed());
+                    rej(notAllowed());
+                    throw notAllowed();
+                },
+            }));
+            let blocked = 0;
+            env.rtc.onAutoplayBlocked = () => blocked++;
+            await env.rtc.initiateSession();
+            await assert.doesNotReject(() => env.rtc.completeSession("v=0\r\n"));
+            assert.equal(blocked, 1);
+            assert.equal(env.warnings.length, 1);
+            assert.equal(env.intervals.size, 1);
+            assert.ok(env.rtc.connectTimer);
+            env.rtc.close();
+        }
+
+        // 2e. close() inside sync video.play() before throw suppresses warning/callback and skips timers.
+        {
+            let rtc;
+            const env = makeRtcEnv(() => {
+                rtc.close();
+                throw notAllowed();
+            });
+            rtc = env.rtc;
+            let blocked = 0;
+            rtc.onAutoplayBlocked = () => blocked++;
+            await rtc.initiateSession();
+            await assert.doesNotReject(() => rtc.completeSession("v=0\r\n"));
+            assert.equal(blocked, 0);
+            assert.equal(env.warnings.length, 0);
+            assert.equal(env.intervals.size, 0);
+            assert.equal(rtc.connectTimer, null);
+        }
+
+        // 2f. close() inside sync onAutoplayBlocked prevents arming stats polling or connectTimer.
+        {
+            const env = makeRtcEnv(() => {
+                throw notAllowed();
+            });
+            let blocked = 0;
+            env.rtc.onAutoplayBlocked = function () {
+                blocked++;
+                this.close();
+            };
+            await env.rtc.initiateSession();
+            await assert.doesNotReject(() => env.rtc.completeSession("v=0\r\n"));
+            assert.equal(blocked, 1);
+            assert.equal(env.intervals.size, 0);
+            assert.equal(env.rtc.connectTimer, null);
+            assert.equal(env.timeouts.size, 0);
+        }
+
+        await settle();
+        assert.deepEqual(unhandled, []);
+    } finally {
+        process.off("unhandledRejection", onUnhandled);
+    }
+});
