@@ -466,7 +466,7 @@ class LiveAudioInputManager {
             throw error;
         }
         if (generation !== this.generation) {
-            stream.getTracks().forEach((track) => track.stop());
+            stopStreamTracks(stream, "microphone");
             if (this.audioContext === audioContext) this.audioContext = null;
             this._closeAudioContext(audioContext);
             return;
@@ -596,19 +596,7 @@ class LiveAudioInputManager {
         clearInterval(this.interval);
         this.interval = null;
 
-        if (stream) {
-            try {
-                for (const track of stream.getTracks()) {
-                    try {
-                        track.stop();
-                    } catch (error) {
-                        console.error("Error stopping microphone track", error);
-                    }
-                }
-            } catch (error) {
-                console.error("Error disconnecting microphone stream", error);
-            }
-        }
+        stopStreamTracks(stream, "microphone");
         if (processor) {
             // Messages the worklet posted before this are still queued; without
             // a handler they don't land in the next connection's pcmData.
@@ -1816,14 +1804,26 @@ class G3RtcWebRtcManager {
         }
     }
 
+    /**
+     * Clears a sender's track best-effort without letting a synchronous throw
+     * or non-Promise return abort stopMicrophone(), detachVideoStream(), or close().
+     * @param {RTCRtpSender | null} sender
+     */
+    _clearSenderTrack(sender) {
+        if (!sender || typeof sender.replaceTrack !== "function") return;
+        try {
+            Promise.resolve(sender.replaceTrack(null)).catch(() => {});
+        } catch {
+            // Clearing is best effort; the sender is detached or dropped either way.
+        }
+    }
+
     stopMicrophone() {
         this.micGeneration++; // Abandons a startMicrophone() still in flight.
         const micStream = this.micStream;
         this.micStream = null;
         stopStreamTracks(micStream, "microphone");
-        if (this.audioSender) {
-            this.audioSender.replaceTrack(null).catch(() => {});
-        }
+        this._clearSenderTrack(this.audioSender);
     }
 
     async attachVideoStream(stream) {
@@ -1848,9 +1848,7 @@ class G3RtcWebRtcManager {
     detachVideoStream() {
         this.videoGeneration++;
         this.videoTrack = null;
-        if (this.videoSender) {
-            this.videoSender.replaceTrack(null).catch(() => {});
-        }
+        this._clearSenderTrack(this.videoSender);
     }
 
     startStatsPolling() {

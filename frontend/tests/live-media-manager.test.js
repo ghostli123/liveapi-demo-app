@@ -5329,3 +5329,159 @@ test("throwing track.stop() in LiveFrameSource._detach() and G3RtcWebRtcManager.
     assert.deepEqual(replaced, [null]);
     assert.ok(errors.length >= 3);
 });
+
+test("G3RtcWebRtcManager stopMicrophone, detachVideoStream, and close survive sync throws and non-Promise replaceTrack(null)", async () => {
+    const { G3RtcWebRtcManager } = loadScript("live-media-manager.js", ["G3RtcWebRtcManager"]);
+
+    for (const mode of ["sync-throw", "undefined-return", "plain-return", "missing-fn", "async-reject"]) {
+        const videoEl = { srcObject: { id: "remote" } };
+        const rtc = new G3RtcWebRtcManager(videoEl);
+        let dataChannelClosed = false;
+        let pcClosed = false;
+        let sendersDroppedNotified = 0;
+        let videoSenderCalled = false;
+
+        rtc.dataChannel = { close() { dataChannelClosed = true; } };
+        rtc.pc = { close() { pcClosed = true; } };
+        rtc.remoteStream = { id: "remote" };
+        rtc.videoTrack = { id: "cam" };
+        rtc.onSendersDropped.add(() => sendersDroppedNotified++);
+
+        const makeSender = (onCall) => {
+            if (mode === "missing-fn") return {};
+            return {
+                replaceTrack(track) {
+                    assert.equal(track, null);
+                    if (onCall) onCall();
+                    if (mode === "sync-throw") throw new Error("InvalidStateError");
+                    if (mode === "undefined-return") return undefined;
+                    if (mode === "plain-return") return { ok: true };
+                    return Promise.reject(new Error("async reject"));
+                },
+            };
+        };
+
+        rtc.audioSender = makeSender();
+        rtc.videoSender = makeSender(() => { videoSenderCalled = true; });
+
+        assert.doesNotThrow(() => rtc.close(), `close() should not throw in mode ${mode}`);
+        if (mode !== "missing-fn") {
+            assert.equal(videoSenderCalled, true, `videoSender.replaceTrack(null) should still run in mode ${mode}`);
+        }
+        assert.equal(rtc.videoTrack, null, `videoTrack cleared in mode ${mode}`);
+        assert.equal(dataChannelClosed, true, `dataChannel.close() ran in mode ${mode}`);
+        assert.equal(pcClosed, true, `pc.close() ran in mode ${mode}`);
+        assert.equal(rtc.audioSender, null, `audioSender cleared in mode ${mode}`);
+        assert.equal(rtc.videoSender, null, `videoSender cleared in mode ${mode}`);
+        assert.equal(rtc.remoteStream, null, `remoteStream cleared in mode ${mode}`);
+        assert.equal(videoEl.srcObject, null, `videoEl.srcObject cleared in mode ${mode}`);
+        assert.equal(sendersDroppedNotified, 1, `onSendersDropped notified in mode ${mode}`);
+    }
+
+    // Flush microtasks so async-reject mode proves no unhandled rejection escapes.
+    await Promise.resolve();
+});
+
+test("LiveAudioInputManager.connectMicrophone() superseded grant finishes cleanup when track.stop() or getTracks() throws", async () => {
+    const errors = [];
+    const contexts = [];
+    const pendingGrants = [];
+
+    class FakeAudioContext {
+        constructor() {
+            this.state = "running";
+            this.closeCalls = 0;
+            this.audioWorklet = { addModule: async () => {} };
+            contexts.push(this);
+        }
+        close() {
+            this.closeCalls++;
+            this.state = "closed";
+            return Promise.resolve();
+        }
+    }
+
+    const { LiveAudioInputManager } = loadScript("live-media-manager.js", ["LiveAudioInputManager"], {
+        AudioContext: FakeAudioContext,
+        setInterval() {
+            return 1;
+        },
+        clearInterval() {},
+        navigator: {
+            mediaDevices: {
+                getUserMedia() {
+                    return new Promise((resolve) => pendingGrants.push(resolve));
+                },
+            },
+        },
+        console: {
+            error: (...args) => errors.push(args.join(" ")),
+            log() {},
+            warn() {},
+        },
+    });
+
+    // 1. First track throws in stop(): sibling track still stops, context closes, promise resolves cleanly.
+    const manager = new LiveAudioInputManager();
+    const first = manager.connectMicrophone();
+    // Bump generation while the AudioContext is still referenced to confirm
+    // the superseded branch also clears and closes audioContext after track.stop() throws.
+    manager.generation++;
+    const siblingStopped = [];
+    pendingGrants[0]({
+        getTracks: () => [
+            {
+                stop() {
+                    throw new Error("stop boom");
+                },
+            },
+            {
+                stop() {
+                    siblingStopped.push("second");
+                },
+            },
+        ],
+    });
+    await assert.doesNotReject(first);
+    assert.deepEqual(siblingStopped, ["second"]);
+    assert.equal(manager.audioContext, null);
+    assert.equal(contexts[0].state, "closed");
+    assert.equal(contexts[0].closeCalls, 1);
+
+    // 2. disconnectMicrophone() while getUserMedia is pending, then throwing track.stop():
+    // sibling track still stops and promise resolves cleanly without affecting later state.
+    const second = manager.connectMicrophone();
+    manager.disconnectMicrophone();
+    assert.equal(contexts[1].state, "closed");
+    const siblingStopped2 = [];
+    pendingGrants[1]({
+        getTracks: () => [
+            {
+                stop() {
+                    throw new Error("stop boom 2");
+                },
+            },
+            {
+                stop() {
+                    siblingStopped2.push("second-2");
+                },
+            },
+        ],
+    });
+    await assert.doesNotReject(second);
+    assert.deepEqual(siblingStopped2, ["second-2"]);
+
+    // 3. stream.getTracks() throws on a superseded grant: context still closes and promise resolves cleanly.
+    const third = manager.connectMicrophone();
+    manager.generation++;
+    pendingGrants[2]({
+        getTracks() {
+            throw new Error("getTracks boom");
+        },
+    });
+    await assert.doesNotReject(third);
+    assert.equal(manager.audioContext, null);
+    assert.equal(contexts[2].state, "closed");
+    assert.equal(contexts[2].closeCalls, 1);
+    assert.ok(errors.length >= 3);
+});
