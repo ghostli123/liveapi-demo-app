@@ -3213,16 +3213,16 @@ test("sendTextMessage() and sendVoiceActivityMessage() only note activity when s
         assert.equal(api.lastActivityAt, longAgo);
     }
 
-    // Throwing webSocket.send() must not postpone lastActivityAt either.
+    // Throwing webSocket.send() returns false and must not postpone lastActivityAt either.
     const throwingWs = new FakeWebSocket();
     throwingWs.send = () => {
         throw new Error("send failed");
     };
     api.webSocket = throwingWs;
     api.lastActivityAt = longAgo;
-    assert.throws(() => api.sendTextMessage("hi"), { message: "send failed" });
+    assert.equal(api.sendTextMessage("hi"), false);
     assert.equal(api.lastActivityAt, longAgo);
-    assert.throws(() => api.sendVoiceActivityMessage(true), { message: "send failed" });
+    assert.equal(api.sendVoiceActivityMessage(true), false);
     assert.equal(api.lastActivityAt, longAgo);
 
     // The idle timer still expires on schedule.
@@ -4276,4 +4276,118 @@ test("GeminiLiveAPI constructor initializes endPoint and initBackendService() re
     assert.equal(fresh.posts.at(-1).command, "connect");
     assert.equal(fresh.posts.at(-1).endpoint, "aiplatform.googleapis.com");
     fresh.api.disconnect();
+});
+
+test("setTransportMode() normalizes whitespace/case and sendMessage()/bytesOut guard send and serialization errors", () => {
+    const errors = [];
+    const warns = [];
+    class ControllableWebSocket extends FakeWebSocket {
+        constructor(url) {
+            super(url);
+            this.throwOnSend = null;
+        }
+        send(data) {
+            if (this.throwOnSend) throw this.throwOnSend;
+            super.send(data);
+        }
+    }
+    const { GeminiLiveAPI: API } = loadScript("gemini-live-api.js", ["GeminiLiveAPI"], {
+        WebSocket: ControllableWebSocket,
+        console: {
+            log() {},
+            warn: (...args) => warns.push(args.map(String).join(" ")),
+            error: (...args) => errors.push(args.map(String).join(" ")),
+        },
+        setTimeout: () => 1,
+        clearTimeout() {},
+        setInterval: () => 1,
+        clearInterval() {},
+    });
+
+    const api = new API("ws://x/ws", "/api/control", "/api/post_endpoint");
+
+    // 1. setTransportMode() trims whitespace and folds case for "websocket", defaulting everything else to "webrtc".
+    for (const wsMode of ["websocket", "WEBSOCKET", "  WebSocket \t\n", "\twebsocket "]) {
+        api.setTransportMode(wsMode);
+        assert.equal(api.transportMode, "websocket", `expected websocket for ${JSON.stringify(wsMode)}`);
+    }
+    const rtcModes = [
+        "webrtc",
+        "  WEBRTC  ",
+        "",
+        "   ",
+        "ws",
+        null,
+        undefined,
+        123,
+        true,
+        Symbol("ws"),
+        Object.create(null),
+        {
+            toString() {
+                throw new Error("boom");
+            },
+        },
+    ];
+    for (const mode of rtcModes) {
+        api.setTransportMode("websocket");
+        assert.doesNotThrow(() => api.setTransportMode(mode));
+        assert.equal(api.transportMode, "webrtc");
+    }
+
+    // 2. Successful sendMessage() increments bytesOut; throwing originalSend() returns false without inflating bytesOut.
+    api.setTransportMode("websocket");
+    api.setupWebSocketToService();
+    const ws = api.webSocket;
+    api.isSetupComplete = true;
+
+    assert.equal(api.sendMessage({ ok: 1 }), true);
+    assert.equal(ws.sent.length, 1);
+    assert.equal(api.bytesOut, Buffer.byteLength(JSON.stringify({ ok: 1 })));
+    const baselineBytesOut = api.bytesOut;
+
+    ws.throwOnSend = new Error("socket send boom");
+    assert.equal(api.sendMessage({ fail: true }), false);
+    assert.equal(api.bytesOut, baselineBytesOut);
+    assert.equal(ws.sent.length, 1);
+    assert.ok(errors.some((line) => line.includes("Failed to send message")));
+
+    // Callers depending on sendMessage()'s boolean (sendTextMessage / sendVoiceActivityMessage / sendAudioStreamEnd)
+    // do not throw or advance lastActivityAt when send() throws.
+    api.lastActivityAt = null;
+    assert.equal(api.sendTextMessage("hello"), false);
+    assert.equal(api.sendVoiceActivityMessage(true), false);
+    assert.equal(api.sendAudioStreamEnd(), false);
+    assert.equal(api.lastActivityAt, null);
+    assert.equal(api.bytesOut, baselineBytesOut);
+
+    // 3. Non-serializable payloads (circular object, BigInt, throwing toJSON, undefined, function, Symbol)
+    //    return false without throwing, sending, or incrementing bytesOut.
+    ws.throwOnSend = null;
+    const circular = {};
+    circular.self = circular;
+    const throwingToJson = {
+        toJSON() {
+            throw new Error("toJSON boom");
+        },
+    };
+    for (const bad of [circular, { n: 1n }, throwingToJson]) {
+        assert.equal(api.sendMessage(bad), false);
+        assert.equal(api.bytesOut, baselineBytesOut);
+        assert.equal(ws.sent.length, 1);
+    }
+    assert.ok(errors.some((line) => line.includes("Failed to serialize message")));
+
+    for (const nonJson of [undefined, () => {}, Symbol("x")]) {
+        assert.equal(api.sendMessage(nonJson), false);
+        assert.equal(api.bytesOut, baselineBytesOut);
+        assert.equal(ws.sent.length, 1);
+    }
+    assert.ok(warns.some((line) => line.includes("not JSON-serializable")));
+
+    // 4. A superseded socket's send() does not pollute the replacement connection's bytesOut.
+    api.disconnect();
+    api.bytesOut = 0;
+    ws.send('{"stale":true}');
+    assert.equal(api.bytesOut, 0);
 });

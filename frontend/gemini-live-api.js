@@ -547,7 +547,10 @@ class GeminiLiveAPI {
      * @param {string} mode - Transport mode ('webrtc' or 'websocket').
      */
     setTransportMode(mode) {
-        this.transportMode = mode === "websocket" ? "websocket" : "webrtc";
+        this.transportMode =
+            normalizeTrimmedString(mode).toLowerCase() === "websocket"
+                ? "websocket"
+                : "webrtc";
     }
 
     /**
@@ -1208,12 +1211,28 @@ class GeminiLiveAPI {
      * @returns {boolean} Whether the message was sent.
      */
     sendMessage(message) {
-        if (this.webSocket && this.webSocket.readyState === WebSocket.OPEN) {
-            this.webSocket.send(JSON.stringify(message));
-            return true;
+        if (!this.webSocket || this.webSocket.readyState !== WebSocket.OPEN) {
+            console.warn("sendMessage(): WebSocket is not open. Cannot send message:", message);
+            return false;
         }
-        console.warn("sendMessage(): WebSocket is not open. Cannot send message:", message);
-        return false;
+        let payload;
+        try {
+            payload = JSON.stringify(message);
+        } catch (error) {
+            console.error("sendMessage(): Failed to serialize message:", error);
+            return false;
+        }
+        if (typeof payload !== "string") {
+            console.warn("sendMessage(): Message is not JSON-serializable:", message);
+            return false;
+        }
+        try {
+            this.webSocket.send(payload);
+            return true;
+        } catch (error) {
+            console.error("sendMessage(): Failed to send message:", error);
+            return false;
+        }
     }
 
     /**
@@ -1462,8 +1481,10 @@ class GeminiLiveAPI {
         // Override send to track outbound bandwidth
         const originalSend = webSocket.send.bind(webSocket);
         webSocket.send = (data) => {
-            this.bytesOut += this.calculateByteSize(data);
             originalSend(data);
+            if (this.webSocket === webSocket) {
+                this.bytesOut += this.calculateByteSize(data);
+            }
         };
 
         // Start periodic bandwidth updates for WebSocket mode
