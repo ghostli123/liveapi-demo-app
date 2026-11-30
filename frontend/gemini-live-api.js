@@ -611,8 +611,8 @@ class GeminiLiveAPI {
      * @param {string} locale - Voice language/locale code (e.g., 'en-US').
      */
     setVoice(name, locale) {
-        this.voiceName = name;
-        this.voiceLocale = locale;
+        this.voiceName = normalizeTrimmedString(name);
+        this.voiceLocale = normalizeTrimmedString(locale);
     }
 
     /**
@@ -1653,13 +1653,13 @@ class GeminiLiveAPI {
             }
             : {
                 prebuilt_voice_config: {
-                    voice_name: this.voiceName,
+                    voice_name: normalizeTrimmedString(this.voiceName),
                 },
             };
 
         const languageCode = this.enableS2ST
             ? normalizeTrimmedString(this.s2stTargetLanguage)
-            : this.voiceLocale;
+            : normalizeTrimmedString(this.voiceLocale);
 
         return {
             response_modalities: this._responseModalities(),

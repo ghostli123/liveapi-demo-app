@@ -4129,3 +4129,81 @@ test("postWithRetry() and initBackendService() guard throwing error property get
     );
     assert.deepEqual(abandoned, []);
 });
+
+test("setVoice() and _buildGenerationConfig() trim whitespace and guard non-string voiceName/voiceLocale", async () => {
+    const api = new GeminiLiveAPI("ws://x/ws", "/api/control", "/api/post_endpoint");
+    api.webSocket = new FakeWebSocket();
+    api.transportMode = "websocket";
+    api.projectId = "p";
+    api.location = "us-central1";
+    api.model = "gemini-3.8-live";
+    api.responseModalities = ["AUDIO"];
+
+    // Padded strings are trimmed in setVoice(), _buildGenerationConfig(), and the setup payload.
+    api.setVoice("  Aoede \t\n", "\t en-US \n");
+    assert.equal(api.voiceName, "Aoede");
+    assert.equal(api.voiceLocale, "en-US");
+    let speech = api._buildGenerationConfig().speech_config;
+    assert.deepEqual(plain(speech), {
+        voice_config: { prebuilt_voice_config: { voice_name: "Aoede" } },
+        language_code: "en-US",
+    });
+    await api.sendInitialSetupMessages();
+    let setupSpeech = api.webSocket.sent.at(-1).setup.generation_config.speech_config;
+    assert.deepEqual(plain(setupSpeech), {
+        voice_config: { prebuilt_voice_config: { voice_name: "Aoede" } },
+        language_code: "en-US",
+    });
+
+    // Non-string and blank inputs normalize to "" without throwing or leaking non-strings into JSON.
+    const weirdValues = [
+        null,
+        undefined,
+        123,
+        true,
+        false,
+        Symbol("voice"),
+        Object.create(null),
+        { toString: null },
+        {
+            toString() {
+                throw new Error("boom");
+            },
+        },
+        {},
+        [],
+        "",
+        "   \t\n  ",
+    ];
+    for (const weird of weirdValues) {
+        assert.doesNotThrow(() => api.setVoice(weird, weird));
+        assert.equal(api.voiceName, "");
+        assert.equal(api.voiceLocale, "");
+        assert.deepEqual(plain(api._buildGenerationConfig().speech_config), {
+            voice_config: { prebuilt_voice_config: { voice_name: "" } },
+            language_code: "",
+        });
+    }
+
+    // Direct property mutations are also normalized when building generation_config and setup.
+    api.voiceName = "  puck  ";
+    api.voiceLocale = "\t de-DE \n";
+    assert.deepEqual(plain(api._buildGenerationConfig().speech_config), {
+        voice_config: { prebuilt_voice_config: { voice_name: "puck" } },
+        language_code: "de-DE",
+    });
+    for (const bad of ["   \t\n  ", null, undefined, 123, Symbol("v"), Object.create(null), { toString: null }]) {
+        api.voiceName = bad;
+        api.voiceLocale = bad;
+        assert.deepEqual(plain(api._buildGenerationConfig().speech_config), {
+            voice_config: { prebuilt_voice_config: { voice_name: "" } },
+            language_code: "",
+        });
+    }
+    await api.sendInitialSetupMessages();
+    setupSpeech = api.webSocket.sent.at(-1).setup.generation_config.speech_config;
+    assert.deepEqual(plain(setupSpeech), {
+        voice_config: { prebuilt_voice_config: { voice_name: "" } },
+        language_code: "",
+    });
+});
