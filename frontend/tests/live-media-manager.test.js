@@ -2995,6 +2995,122 @@ test("MicLevelMeter.start() does not leak an AudioContext when onLevel(0) re-ent
     assert.equal(queued.length, 0);
 });
 
+test("MicLevelMeter guards sync resume() throws, externally closed AudioContext, and missing onLevel", async () => {
+    const contexts = [];
+    let queued = [];
+    let nextId = 1;
+    let resumeBehavior = "throw";
+    let readCalls = 0;
+    class FakeAudioContext {
+        constructor() {
+            this.state = "suspended";
+            this.closed = 0;
+            this.resumed = 0;
+            contexts.push(this);
+        }
+        resume() {
+            this.resumed++;
+            if (resumeBehavior === "throw") throw new Error("resume blocked");
+            if (resumeBehavior === "non-promise") return 42;
+            if (resumeBehavior === "reject") return Promise.reject(new Error("resume rejected"));
+            this.state = "running";
+            return Promise.resolve();
+        }
+        createAnalyser() {
+            return {
+                fftSize: 512,
+                getFloatTimeDomainData(arr) {
+                    readCalls++;
+                    arr.fill(0.25);
+                },
+            };
+        }
+        createMediaStreamSource() {
+            return { connect() {} };
+        }
+        close() {
+            this.closed++;
+            this.state = "closed";
+            return Promise.resolve();
+        }
+    }
+    const { MicLevelMeter } = loadScript("live-media-manager.js", ["MicLevelMeter"], {
+        window: { AudioContext: FakeAudioContext },
+        requestAnimationFrame: (fn) => {
+            const id = nextId++;
+            queued.push({ id, fn });
+            return id;
+        },
+        cancelAnimationFrame: (id) => {
+            queued = queued.filter((entry) => entry.id !== id);
+        },
+    });
+
+    // 1. Sync throw, non-Promise return, and async rejection from context.resume() do not abort start().
+    for (const mode of ["throw", "non-promise", "reject"]) {
+        resumeBehavior = mode;
+        const levels = [];
+        const meter = new MicLevelMeter((level) => levels.push(level));
+        assert.doesNotThrow(() => meter.start({}));
+        assert.equal(contexts.at(-1).resumed, 1);
+        assert.equal(contexts.at(-1).closed, 0);
+        assert.equal(meter.context, contexts.at(-1));
+        assert.equal(queued.length, 1);
+        assert.ok(levels.at(-1) > 0);
+        meter.stop();
+        assert.equal(contexts.at(-1).closed, 1);
+        assert.equal(queued.length, 0);
+    }
+    await settle();
+
+    // 2. Externally closed AudioContext stops the rAF loop instead of polling forever.
+    resumeBehavior = "ok";
+    readCalls = 0;
+    const closedLevels = [];
+    const closedMeter = new MicLevelMeter((level) => closedLevels.push(level));
+    closedMeter.start({});
+    assert.equal(readCalls, 1);
+    assert.equal(queued.length, 1);
+    const activeCtx = closedMeter.context;
+    activeCtx.state = "closed";
+    queued.shift().fn();
+    assert.equal(readCalls, 1);
+    assert.equal(closedMeter.context, null);
+    assert.equal(closedMeter.frame, null);
+    assert.equal(activeCtx.closed, 0);
+    assert.equal(queued.length, 0);
+    assert.equal(closedLevels.at(-1), 0);
+
+    // Externally closing the AudioContext inside onLevel also stops the rAF loop immediately.
+    const selfCloseLevels = [];
+    const selfCloseMeter = new MicLevelMeter((level) => {
+        selfCloseLevels.push(level);
+        if (level > 0 && selfCloseMeter.context) {
+            selfCloseMeter.context.state = "closed";
+        }
+    });
+    selfCloseMeter.start({});
+    assert.equal(selfCloseMeter.context, null);
+    assert.equal(selfCloseMeter.frame, null);
+    assert.equal(queued.length, 0);
+    assert.equal(selfCloseLevels.at(-1), 0);
+
+    // 3. Omitted, non-function, or cleared onLevel does not throw in start(), tick(), or stop().
+    for (const badCallback of [undefined, null, "not-a-fn", 123]) {
+        const noCbMeter = new MicLevelMeter(badCallback);
+        assert.equal(typeof noCbMeter.onLevel, "function");
+        assert.doesNotThrow(() => noCbMeter.start({}));
+        assert.equal(queued.length, 1);
+        assert.doesNotThrow(() => queued.shift().fn());
+        assert.equal(queued.length, 1);
+        noCbMeter.onLevel = null;
+        assert.doesNotThrow(() => queued.shift().fn());
+        assert.doesNotThrow(() => noCbMeter.stop());
+        assert.equal(noCbMeter.context, null);
+        assert.equal(queued.length, 0);
+    }
+});
+
 test("recordChunk sends the buffered samples as base64 16-bit little-endian PCM", () => {
     const context = loadScript("live-media-manager.js", ["LiveAudioInputManager"], { btoa });
     const manager = new context.LiveAudioInputManager();

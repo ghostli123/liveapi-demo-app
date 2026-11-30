@@ -625,12 +625,19 @@ class LiveAudioInputManager {
 
 /** Reports a microphone stream's loudness (0-1) about 60 times a second. */
 class MicLevelMeter {
+    /** @param {((level: number) => void)=} onLevel */
     constructor(onLevel) {
-        this.onLevel = onLevel;
+        /** @type {(level: number) => void} */
+        this.onLevel = typeof onLevel === "function" ? onLevel : () => {};
         this.context = null;
         this.frame = null;
         this.stopping = false;
         this.generation = 0;
+    }
+
+    /** @param {number} level */
+    _emitLevel(level) {
+        if (typeof this.onLevel === "function") this.onLevel(level);
     }
 
     /** Throws if the browser refuses the audio context or the stream; nothing is left running then. */
@@ -640,27 +647,40 @@ class MicLevelMeter {
         if (!stream || this.generation !== generation) return;
         try {
             this.context = new (window.AudioContext || window.webkitAudioContext)();
+            const context = this.context;
             // Created after awaiting getUserMedia, i.e. possibly without a user
             // gesture, so it can start suspended (always in Safari).
-            if (this.context.state === "suspended") {
-                this.context.resume()?.catch(() => {});
+            if (context.state === "suspended") {
+                try {
+                    Promise.resolve(context.resume()).catch(() => {});
+                } catch {
+                    // Best effort; the meter still reads silence if resume is blocked.
+                }
             }
-            const analyser = this.context.createAnalyser();
+            if (this.context !== context) return;
+            const analyser = context.createAnalyser();
             analyser.fftSize = 512;
-            this.context.createMediaStreamSource(stream).connect(analyser);
-            const context = this.context;
+            context.createMediaStreamSource(stream).connect(analyser);
             const samples = new Float32Array(analyser.fftSize);
             const tick = () => {
                 if (this.context !== context) return;
+                if (context.state === "closed") {
+                    this.stop();
+                    return;
+                }
                 analyser.getFloatTimeDomainData(samples);
                 let sum = 0;
                 for (const sample of samples) sum += sample * sample;
                 // Map -60..0 dBFS to 0..1: perceived loudness is logarithmic,
                 // and a linear scale pins loud microphones at the top.
                 const dbfs = 10 * Math.log10(sum / samples.length + 1e-12);
-                this.onLevel(Math.min(1, Math.max(0, (dbfs + 60) / 60)));
+                this._emitLevel(Math.min(1, Math.max(0, (dbfs + 60) / 60)));
                 if (this.context === context) {
-                    this.frame = requestAnimationFrame(tick);
+                    if (this.context.state === "closed") {
+                        this.stop();
+                    } else {
+                        this.frame = requestAnimationFrame(tick);
+                    }
                 }
             };
             tick();
@@ -684,7 +704,7 @@ class MicLevelMeter {
             this.context = null;
             if (context.state !== "closed") {
                 try {
-                    context.close()?.catch(() => {});
+                    Promise.resolve(context.close()).catch(() => {});
                 } catch {
                     // Best effort; the meter is already stopped.
                 }
@@ -693,7 +713,7 @@ class MicLevelMeter {
         if (this.stopping) return;
         this.stopping = true;
         try {
-            this.onLevel(0);
+            this._emitLevel(0);
         } finally {
             this.stopping = false;
         }
