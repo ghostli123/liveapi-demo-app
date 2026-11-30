@@ -316,12 +316,21 @@ function normalizeAvatarMimeType(value) {
 /**
  * A random v4 UUID. `crypto.randomUUID` exists only in secure contexts (HTTPS
  * or localhost); over plain http from another machine the page builds one from
- * `crypto.getRandomValues`, which every context has.
+ * `crypto.getRandomValues`, which every context has, and falls back to
+ * `Math.random()` in minimal realms without Web Crypto.
  * @returns {string}
  */
 function randomId() {
-    if (typeof crypto.randomUUID === "function") return crypto.randomUUID();
-    const bytes = crypto.getRandomValues(new Uint8Array(16));
+    const webCrypto = typeof crypto === "object" && crypto !== null ? crypto : null;
+    if (webCrypto && typeof webCrypto.randomUUID === "function") return webCrypto.randomUUID();
+    let bytes = new Uint8Array(16);
+    if (webCrypto && typeof webCrypto.getRandomValues === "function") {
+        bytes = webCrypto.getRandomValues(bytes) || bytes;
+    } else {
+        for (let i = 0; i < bytes.length; i++) {
+            bytes[i] = Math.floor(Math.random() * 256);
+        }
+    }
     bytes[6] = (bytes[6] & 0x0f) | 0x40; // Version 4
     bytes[8] = (bytes[8] & 0x3f) | 0x80; // RFC 4122 variant
     const hex = Array.from(bytes, (byte) => byte.toString(16).padStart(2, "0")).join("");
@@ -396,6 +405,48 @@ function readErrorProp(error, key) {
     } catch {
         return undefined;
     }
+}
+
+/**
+ * Safely reads the `aborted` flag from an optional AbortSignal-like object.
+ * @param {unknown} signal
+ * @returns {boolean}
+ */
+function isSignalAborted(signal) {
+    return Boolean(readErrorProp(signal, "aborted"));
+}
+
+/**
+ * Attaches a one-shot `"abort"` listener to an optional AbortSignal-like
+ * object and returns an idempotent detach function. Ignores non-AbortSignal
+ * values (missing or throwing `addEventListener`/`removeEventListener`).
+ * @param {unknown} signal
+ * @param {() => void} onAbort
+ * @returns {() => void}
+ */
+function listenForAbort(signal, onAbort) {
+    const add = readErrorProp(signal, "addEventListener");
+    if (typeof add !== "function") {
+        return () => {};
+    }
+    try {
+        add.call(signal, "abort", onAbort, { once: true });
+    } catch {
+        return () => {};
+    }
+    let removed = false;
+    return () => {
+        if (removed) return;
+        removed = true;
+        try {
+            const remove = readErrorProp(signal, "removeEventListener");
+            if (typeof remove === "function") {
+                remove.call(signal, "abort", onAbort);
+            }
+        } catch {
+            // Ignore cleanup errors from custom or non-standard signal objects.
+        }
+    };
 }
 
 /**
@@ -2113,18 +2164,25 @@ class GeminiLiveAPI {
         // AbortSignal.any() and AbortSignal.timeout() would do this, but
         // any() needs Safari 17.4 and Firefox 124.
         const controller = new AbortController();
-        const forwardAbort = () => controller.abort(signal?.reason);
-        if (signal?.aborted) {
+        const forwardAbort = () => controller.abort(readErrorProp(signal, "reason"));
+        let removeAbortListener = () => {};
+        if (isSignalAborted(signal)) {
             forwardAbort();
         } else {
-            signal?.addEventListener("abort", forwardAbort, { once: true });
+            removeAbortListener = listenForAbort(signal, forwardAbort);
+            if (isSignalAborted(signal)) {
+                forwardAbort();
+                removeAbortListener();
+            }
         }
         let timedOut = false;
-        const timer = setTimeout(() => {
-            timedOut = true;
-            controller.abort();
-        }, effectiveTimeoutMs);
+        /** @type {ReturnType<typeof setTimeout> | null} */
+        let timer = null;
         try {
+            timer = setTimeout(() => {
+                timedOut = true;
+                controller.abort();
+            }, effectiveTimeoutMs);
             return await this.fetchJson(url, data, controller.signal);
         } catch (error) {
             if (timedOut) {
@@ -2137,8 +2195,10 @@ class GeminiLiveAPI {
             }
             throw error;
         } finally {
-            clearTimeout(timer);
-            signal?.removeEventListener("abort", forwardAbort);
+            if (timer !== null) {
+                clearTimeout(timer);
+            }
+            removeAbortListener();
         }
     }
 
@@ -2194,7 +2254,7 @@ class GeminiLiveAPI {
         try {
             receivedData = await response.json();
         } catch (error) {
-            if (signal?.aborted) throw error;
+            if (isSignalAborted(signal)) throw error;
             // Not JSON; fall through to the status check.
         }
         if (!response.ok) {
@@ -2266,7 +2326,7 @@ class GeminiLiveAPI {
             });
         };
         for (let attempt = 1; ; attempt++) {
-            if (!checkCurrent() || signal?.aborted) {
+            if (!checkCurrent() || isSignalAborted(signal)) {
                 throw Object.assign(new Error("cancelled"), { cancelled: true, timeouts });
             }
             try {
@@ -2285,7 +2345,7 @@ class GeminiLiveAPI {
                 const isSerializationError = Boolean(readErrorProp(error, "serializationError"));
                 const status = readErrorProp(error, "status");
                 if (isTimeout) timeouts++;
-                if (signal?.aborted) {
+                if (isSignalAborted(signal)) {
                     // An in-flight POST was aborted before we saw a network or
                     // HTTP failure: the server may still have created a record.
                     const abortedInFlight =
@@ -2309,19 +2369,33 @@ class GeminiLiveAPI {
                 console.warn(`POST ${url} failed (${formatErrorReason(error)}); retrying...`);
                 await /** @type {Promise<void>} */ (
                     new Promise((resolve) => {
-                        if (signal?.aborted) {
+                        if (isSignalAborted(signal)) {
                             resolve();
                             return;
                         }
-                        const onAbort = () => {
-                            clearTimeout(timer);
+                        let settled = false;
+                        /** @type {ReturnType<typeof setTimeout> | null} */
+                        let timer = null;
+                        let removeAbortListener = () => {};
+                        /** @param {boolean} clearTimer */
+                        const settle = (clearTimer) => {
+                            if (settled) return;
+                            settled = true;
+                            if (clearTimer && timer !== null) {
+                                clearTimeout(timer);
+                            }
+                            timer = null;
+                            removeAbortListener();
                             resolve();
                         };
-                        const timer = setTimeout(() => {
-                            signal?.removeEventListener("abort", onAbort);
-                            resolve();
-                        }, retryBackoffMs(attempt));
-                        signal?.addEventListener("abort", onAbort, { once: true });
+                        const onAbort = () => settle(true);
+                        timer = setTimeout(() => settle(false), retryBackoffMs(attempt));
+                        removeAbortListener = listenForAbort(signal, onAbort);
+                        if (settled) {
+                            removeAbortListener();
+                        } else if (isSignalAborted(signal)) {
+                            onAbort();
+                        }
                     })
                 );
             }

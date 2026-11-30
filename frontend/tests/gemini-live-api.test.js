@@ -6229,3 +6229,199 @@ test("calculateByteSize() guards throwing and invalid byteLength getters on Arra
     assert.equal(api.bytesOut, 0);
     api.disconnect();
 });
+
+test("randomId() falls back safely when crypto or getRandomValues is missing", () => {
+    const fs = require("node:fs");
+    const path = require("node:path");
+    const vm = require("node:vm");
+    const uuidV4 = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
+
+    // Minimal realm where `crypto` is not even declared on globalThis.
+    const source = fs.readFileSync(path.join(__dirname, "..", "gemini-live-api.js"), "utf8");
+    const minimalCtx = vm.createContext({
+        console: { log() {}, warn() {}, error() {}, debug() {} },
+        performance: globalThis.performance,
+        URL,
+        Blob,
+        AbortController,
+    });
+    vm.runInContext(`${source}\n;globalThis.GeminiLiveAPI = GeminiLiveAPI; globalThis.randomId = randomId;`, minimalCtx);
+    const minimalApi = new minimalCtx.GeminiLiveAPI("ws://host/ws", "/api/control", "/api/post_endpoint");
+    assert.match(minimalApi.sessionId, uuidV4);
+
+    for (const cryptoValue of [undefined, null, 123, {}, { randomUUID: null, getRandomValues: null }]) {
+        const ctx = loadScript("gemini-live-api.js", ["GeminiLiveAPI", "randomId"], { crypto: cryptoValue });
+        const api = new ctx.GeminiLiveAPI("ws://host/ws", "/api/control", "/api/post_endpoint");
+        assert.match(api.sessionId, uuidV4);
+        const ids = new Set(Array.from({ length: 50 }, () => ctx.randomId()));
+        assert.equal(ids.size, 50);
+        for (const id of ids) assert.match(id, uuidV4);
+    }
+
+    // getRandomValues() mutating in place while returning undefined still works.
+    const mutatingOnly = loadScript("gemini-live-api.js", ["randomId"], {
+        crypto: {
+            getRandomValues: (arr) => {
+                globalThis.crypto.getRandomValues(arr);
+                return undefined;
+            },
+        },
+    });
+    assert.match(mutatingOnly.randomId(), uuidV4);
+});
+
+test("sendPostRequest(), fetchJson(), and postWithRetry() guard non-AbortSignal and hostile signals", async () => {
+    // 1. Plain object without addEventListener/removeEventListener succeeds without
+    //    being misclassified as a transient network error or leaking timers.
+    {
+        const { api, posts, timers } = apiWithFetch(() => ({
+            type: "application/json",
+            text: '{"ok": true}',
+        }));
+        const direct = await api.sendPostRequest(
+            "/api/control",
+            { command: "connect" },
+            { signal: { aborted: false }, timeoutMs: 15000 }
+        );
+        assert.deepEqual(plain(direct), { ok: true });
+        assert.equal(posts.length, 1);
+        assert.equal(timers.length, 1);
+        assert.equal(timers[0].cleared, true);
+
+        const retried = await api.postWithRetry(
+            "/api/control",
+            { command: "connect" },
+            { attempts: 3, signal: { aborted: false } }
+        );
+        assert.deepEqual(plain(retried), { ok: true });
+        assert.equal(posts.length, 2);
+        assert.equal(timers.length, 2);
+        assert.equal(timers[1].cleared, true);
+
+        // Primitive signals with timeoutMs > 0 are also tolerated cleanly.
+        const primitive = await api.postWithRetry("/api/control", { command: "connect" }, { attempts: 2, signal: 42 });
+        assert.deepEqual(plain(primitive), { ok: true });
+        assert.equal(posts.length, 3);
+        assert.equal(timers[2].cleared, true);
+    }
+
+    // 2. Retry backoff with a non-AbortSignal object (and with throwing addEventListener /
+    //    missing or throwing removeEventListener) completes without leaking backoff timers.
+    for (const signal of [
+        { aborted: false },
+        {
+            aborted: false,
+            addEventListener() {
+                throw new Error("add boom");
+            },
+        },
+        {
+            aborted: false,
+            addEventListener() {},
+        },
+        {
+            aborted: false,
+            addEventListener() {},
+            removeEventListener() {
+                throw new Error("remove boom");
+            },
+        },
+    ]) {
+        let calls = 0;
+        const { api, timers } = apiWithFetch(() => {
+            calls++;
+            return calls === 1 ? "network" : { type: "application/json", text: '{"ok": true}' };
+        });
+        const pending = api.postWithRetry("/api/control", { command: "connect" }, { attempts: 2, signal });
+        await fireNextTimer(timers); // backoff timer after attempt 1's network failure
+        const result = await pending;
+        assert.deepEqual(plain(result), { ok: true });
+        assert.equal(calls, 2);
+        // Every scheduled timer was either cleared or fired; none leaked.
+        assert.ok(timers.every((t) => t.cleared || t.fired));
+    }
+
+    // 3. Pre-aborted plain object (without removeEventListener) forwards reason in
+    //    sendPostRequest() and cancels cleanly in postWithRetry() without throwing in finally.
+    {
+        const { api, posts, timers } = apiWithFetch(() => "hang");
+        await assert.rejects(
+            () =>
+                api.sendPostRequest(
+                    "/api/control",
+                    { command: "connect" },
+                    { signal: { aborted: true, reason: "manual-stop" }, timeoutMs: 15000 }
+                ),
+            (reason) => reason === "manual-stop"
+        );
+        assert.equal(timers.length, 1);
+        assert.equal(timers[0].cleared, true);
+
+        await assert.rejects(
+            () =>
+                api.postWithRetry(
+                    "/api/control",
+                    { command: "connect" },
+                    { attempts: 3, signal: { aborted: true } }
+                ),
+            { cancelled: true }
+        );
+        assert.equal(posts.length, 1); // Only sendPostRequest above hit fetch.
+    }
+
+    // 4. Signal whose addEventListener fires abort synchronously during backoff
+    //    clears the backoff timer and detaches the listener immediately.
+    {
+        let calls = 0;
+        let removed = 0;
+        const syncAbortSignal = {
+            aborted: false,
+            addEventListener(_event, fn) {
+                if (calls === 1) {
+                    this.aborted = true;
+                    fn();
+                }
+            },
+            removeEventListener() {
+                removed++;
+            },
+        };
+        const { api, timers } = apiWithFetch(() => {
+            calls++;
+            return "network";
+        });
+        await assert.rejects(
+            () => api.postWithRetry("/api/control", { command: "connect" }, { attempts: 3, signal: syncAbortSignal }),
+            { cancelled: true }
+        );
+        assert.equal(calls, 1);
+        assert.ok(removed >= 1);
+        assert.ok(timers.every((t) => t.cleared));
+    }
+
+    // 5. Throwing aborted/reason getters don't crash sendPostRequest(), fetchJson(), or postWithRetry().
+    {
+        const hostileSignal = {
+            get aborted() {
+                throw new Error("aborted getter boom");
+            },
+            get reason() {
+                throw new Error("reason getter boom");
+            },
+            addEventListener() {},
+            removeEventListener() {},
+        };
+        const { api, timers } = apiWithFetch(() => ({ type: "text/html", text: "<html>not json</html>" }));
+        await assert.rejects(
+            () => api.sendPostRequest("/api/control", { command: "connect" }, { signal: hostileSignal, timeoutMs: 15000 }),
+            /the server's reply wasn't JSON/
+        );
+        assert.equal(timers.length, 1);
+        assert.equal(timers[0].cleared, true);
+
+        await assert.rejects(
+            () => api.fetchJson("/api/control", { command: "connect" }, hostileSignal),
+            /the server's reply wasn't JSON/
+        );
+    }
+});
