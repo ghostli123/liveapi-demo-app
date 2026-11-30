@@ -5485,3 +5485,244 @@ test("LiveAudioInputManager.connectMicrophone() superseded grant finishes cleanu
     assert.equal(contexts[2].closeCalls, 1);
     assert.ok(errors.length >= 3);
 });
+
+test("LiveVideoOutputManager and G3RtcWebRtcManager catch throwing and ignore non-function callbacks", async () => {
+    const loggedErrors = [];
+    const unhandled = [];
+    const onUnhandled = (reason) => unhandled.push(reason);
+    process.on("unhandledRejection", onUnhandled);
+    try {
+        const chunkBytes = Buffer.from(VIDEO_CHUNK, "base64").length;
+        const makeMediaEnv = (playRejection = null) => {
+            const appended = [];
+            const msListeners = {};
+            class FakeMediaSource {
+                static isTypeSupported() {
+                    return true;
+                }
+                constructor() {
+                    this.readyState = "open";
+                }
+                addEventListener(type, fn) {
+                    (msListeners[type] ||= []).push(fn);
+                }
+                addSourceBuffer() {
+                    return {
+                        updating: false,
+                        buffered: { length: 0 },
+                        addEventListener() {},
+                        appendBuffer: (buf) => appended.push(buf),
+                    };
+                }
+                endOfStream() {}
+            }
+            const video = {
+                style: {},
+                src: null,
+                addEventListener() {},
+                play() {
+                    return playRejection ? Promise.reject(playRejection) : Promise.resolve();
+                },
+                pause() {},
+                load() {},
+                getAttribute: (name) => (name === "src" ? video.src : null),
+                removeAttribute: (name) => {
+                    if (name === "src") video.src = null;
+                },
+            };
+            const { LiveVideoOutputManager } = loadScript("live-media-manager.js", ["LiveVideoOutputManager"], {
+                window: { MediaSource: FakeMediaSource, atob },
+                document: { getElementById: (id) => (id === "video_player" ? video : null) },
+                URL: { createObjectURL: () => "blob:1", revokeObjectURL() {} },
+                console: {
+                    error: (...args) => loggedErrors.push(args.join(" ")),
+                    warn() {},
+                    log() {},
+                },
+            });
+            const manager = new LiveVideoOutputManager();
+            return {
+                manager,
+                appended,
+                open: () => (msListeners.sourceopen || []).forEach((fn) => fn()),
+            };
+        };
+
+        // 1. Throwing onRecordingLimit still finishes recording AND queues/appends the MP4 chunk.
+        const recThrow = makeMediaEnv();
+        recThrow.manager.recordingEnabled = true;
+        recThrow.manager.maxRecordedBytes = chunkBytes;
+        let recThis = null;
+        recThrow.manager.onRecordingLimit = function () {
+            recThis = this;
+            throw new Error("recording limit boom");
+        };
+        recThrow.manager.initMediaSource();
+        recThrow.open();
+        recThrow.manager.playVideoChunk(VIDEO_CHUNK, "video/mp4");
+        assert.doesNotThrow(() => recThrow.manager.playVideoChunk(VIDEO_CHUNK, "video/mp4"));
+        assert.equal(recThis, recThrow.manager);
+        assert.equal(recThrow.manager.recordingLimitReached, true);
+        assert.equal(recThrow.manager.getRecordings().length, 1);
+        assert.equal(recThrow.appended.length, 2);
+        assert.ok(loggedErrors.some((line) => line.includes("onRecordingLimit")));
+
+        // Non-function onRecordingLimit is ignored without blocking playback.
+        const recNull = makeMediaEnv();
+        recNull.manager.recordingEnabled = true;
+        recNull.manager.maxRecordedBytes = chunkBytes;
+        recNull.manager.onRecordingLimit = null;
+        recNull.manager.initMediaSource();
+        recNull.open();
+        recNull.manager.playVideoChunk(VIDEO_CHUNK, "video/mp4");
+        assert.doesNotThrow(() => recNull.manager.playVideoChunk(VIDEO_CHUNK, "video/mp4"));
+        assert.equal(recNull.manager.recordingLimitReached, true);
+        assert.equal(recNull.appended.length, 2);
+
+        // 2. Throwing and non-function onPlaybackError do not escape failPlayback().
+        const errThrow = makeMediaEnv();
+        errThrow.manager.onPlaybackError = () => {
+            throw new Error("playback error boom");
+        };
+        assert.doesNotThrow(() => errThrow.manager.failPlayback("detail", "user msg"));
+        assert.equal(errThrow.manager.playbackFailed, true);
+        assert.equal(errThrow.manager.chunkQueue.length, 0);
+        assert.ok(loggedErrors.some((line) => line.includes("onPlaybackError")));
+
+        const errNull = makeMediaEnv();
+        errNull.manager.onPlaybackError = "not-a-function";
+        assert.doesNotThrow(() => errNull.manager.failPlayback("detail", "user msg"));
+        assert.equal(errNull.manager.playbackFailed, true);
+
+        // 3. Throwing, async-rejecting, and non-function onAutoplayBlocked in LiveVideoOutputManager.
+        const notAllowed = () => Object.assign(new Error("autoplay blocked"), { name: "NotAllowedError" });
+        const settle = () => new Promise((resolve) => setTimeout(resolve, 20));
+        for (const cb of [
+            () => {
+                throw new Error("mse autoplay boom");
+            },
+            async () => {
+                throw new Error("mse autoplay async boom");
+            },
+            null,
+        ]) {
+            const env = makeMediaEnv(notAllowed());
+            env.manager.onAutoplayBlocked = cb;
+            env.manager.initMediaSource();
+        }
+        await settle();
+        assert.equal(unhandled.length, 0);
+        assert.ok(loggedErrors.some((line) => line.includes("mse autoplay boom")));
+        assert.ok(loggedErrors.some((line) => line.includes("mse autoplay async boom")));
+
+        // 4. Throwing, async-rejecting, and non-function onAutoplayBlocked in G3RtcWebRtcManager.
+        class FakePeerConnection {
+            constructor() {
+                this.iceGatheringState = "complete";
+                this.connectionState = "connected";
+                this.localDescription = { sdp: "v=0\r\n" };
+            }
+            addEventListener() {}
+            removeEventListener() {}
+            createDataChannel() {
+                return { close() {} };
+            }
+            addTransceiver(kind, { direction }) {
+                return { kind, direction, sender: { replaceTrack: async () => {} }, receiver: { track: {} }, mid: "0" };
+            }
+            async setLocalDescription() {}
+            async setRemoteDescription() {}
+            async getStats() {
+                return new Map();
+            }
+            close() {}
+        }
+        const rtcVideo = {
+            srcObject: null,
+            removeAttribute() {},
+            play: () => Promise.reject(notAllowed()),
+        };
+        const { G3RtcWebRtcManager } = loadScript("live-media-manager.js", ["G3RtcWebRtcManager"], {
+            document: { getElementById: () => null },
+            RTCPeerConnection: FakePeerConnection,
+            MediaStream: class {
+                addTrack() {}
+            },
+            randomId: () => "id",
+            console: {
+                log() {},
+                warn() {},
+                error: (...args) => loggedErrors.push(args.join(" ")),
+            },
+            setInterval: () => ({}),
+            clearInterval() {},
+            setTimeout: () => ({}),
+            clearTimeout() {},
+            performance: { now: () => 0 },
+        });
+        for (const cb of [
+            () => {
+                throw new Error("rtc autoplay boom");
+            },
+            async () => {
+                throw new Error("rtc autoplay async boom");
+            },
+            null,
+        ]) {
+            const rtc = new G3RtcWebRtcManager(rtcVideo);
+            rtc.onAutoplayBlocked = cb;
+            await rtc.initiateSession();
+            rtc.remoteStream = {};
+            await rtc.completeSession("v=0\r\n");
+            await settle();
+            rtc.close();
+        }
+        assert.equal(unhandled.length, 0);
+        assert.ok(loggedErrors.some((line) => line.includes("rtc autoplay boom")));
+        assert.ok(loggedErrors.some((line) => line.includes("rtc autoplay async boom")));
+    } finally {
+        process.off("unhandledRejection", onUnhandled);
+    }
+});
+
+test("LiveVideoOutputManager waiting listener clamps non-finite and negative download speeds", () => {
+    const downloadSpeed = { textContent: "0" };
+    const recommendedBitrate = { textContent: "--" };
+    const { LiveVideoOutputManager } = loadScript("live-media-manager.js", ["LiveVideoOutputManager"], {
+        document: {
+            getElementById: (id) =>
+                id === "download-speed"
+                    ? downloadSpeed
+                    : id === "recommended-video-bitrate"
+                      ? recommendedBitrate
+                      : null,
+        },
+    });
+    const listeners = {};
+    const video = {
+        addEventListener: (type, fn) => {
+            listeners[type] = fn;
+        },
+    };
+    const manager = new LiveVideoOutputManager();
+    manager.attachVideoListeners(video);
+
+    for (const badSpeed of ["Infinity", "-Infinity", "NaN", "--", "", null, "-10", "-0", "1e308", "0"]) {
+        downloadSpeed.textContent = badSpeed;
+        recommendedBitrate.textContent = "--";
+        listeners.waiting();
+        assert.equal(
+            recommendedBitrate.textContent,
+            "0.00",
+            `expected 0.00 for download-speed=${JSON.stringify(badSpeed)}`
+        );
+    }
+
+    downloadSpeed.textContent = "10";
+    listeners.waiting();
+    assert.equal(recommendedBitrate.textContent, "40960.00");
+
+    downloadSpeed.textContent = "12.5";
+    listeners.waiting();
+    assert.equal(recommendedBitrate.textContent, "51200.00");
+});

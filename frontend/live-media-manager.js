@@ -978,6 +978,28 @@ function parseByteLimit(value, fallback) {
 }
 
 /**
+ * Invokes an optional manager callback, logging and suppressing any throw or
+ * rejected promise so media playback continues cleanly if a handler fails.
+ * @param {object} receiver
+ * @param {unknown} callback
+ * @param {string} label
+ * @param {...*} args
+ */
+function invokeMediaCallback(receiver, callback, label, ...args) {
+    if (typeof callback !== "function") return;
+    try {
+        const result = callback.apply(receiver, args);
+        if (result && typeof result.then === "function") {
+            result.then(undefined, (error) => {
+                console.error(`Error in ${label} callback:`, error);
+            });
+        }
+    } catch (error) {
+        console.error(`Error in ${label} callback:`, error);
+    }
+}
+
+/**
  * Looks up a DOM element by id when running in a browser document.
  * @param {string} id
  * @returns {HTMLElement | null}
@@ -1116,7 +1138,9 @@ class LiveVideoOutputManager {
         this.attachVideoListeners(video);
         video.play()?.catch((err) => {
             if (this.mediaSource !== mediaSource || this.playbackFailed) return;
-            if (mediaErrorName(err) === "NotAllowedError") this.onAutoplayBlocked();
+            if (mediaErrorName(err) === "NotAllowedError") {
+                invokeMediaCallback(this, this.onAutoplayBlocked, "onAutoplayBlocked");
+            }
         });
     }
 
@@ -1126,8 +1150,13 @@ class LiveVideoOutputManager {
 
         video.addEventListener('waiting', () => {
             const downloadSpeedElement = getDocumentElementById('download-speed');
-            const downloadKBps = downloadSpeedElement ? Number(downloadSpeedElement.textContent) || 0 : 0;
-            const bitrate = downloadKBps * 1024 * 8 * 0.5;
+            const rawDownloadKBps = downloadSpeedElement
+                ? Number(downloadSpeedElement.textContent)
+                : 0;
+            const downloadKBps =
+                Number.isFinite(rawDownloadKBps) && rawDownloadKBps > 0 ? rawDownloadKBps : 0;
+            const rawBitrate = downloadKBps * 1024 * 8 * 0.5;
+            const bitrate = Number.isFinite(rawBitrate) ? rawBitrate : 0;
             const recommendedBitrateElement = getDocumentElementById('recommended-video-bitrate');
             if (recommendedBitrateElement) {
                 recommendedBitrateElement.textContent = bitrate.toFixed(2);
@@ -1252,7 +1281,9 @@ class LiveVideoOutputManager {
         if (this.playbackFailed) return;
         this.playbackFailed = true;
         console.error(detail);
-        if (userMessage) this.onPlaybackError(userMessage);
+        if (userMessage) {
+            invokeMediaCallback(this, this.onPlaybackError, "onPlaybackError", userMessage);
+        }
     }
 
     /**
@@ -1370,7 +1401,10 @@ class LiveVideoOutputManager {
             // stream's later chunks are all left out.
             this.finishRecording();
             const megabytes = Math.round(maxRecordedBytes / (1024 * 1024));
-            this.onRecordingLimit(
+            invokeMediaCallback(
+                this,
+                this.onRecordingLimit,
+                "onRecordingLimit",
                 `Stopped saving the avatar video at ${megabytes} MB to keep the page from running out of ` +
                     "memory. The video so far is saved when you disconnect."
             );
@@ -1703,7 +1737,9 @@ class G3RtcWebRtcManager {
             videoEl.play()?.catch((err) => {
                 if (this.pc !== pc) return;
                 console.warn("[WebRTC] Auto-play warning on video_player:", err);
-                if (mediaErrorName(err) === "NotAllowedError") this.onAutoplayBlocked();
+                if (mediaErrorName(err) === "NotAllowedError") {
+                    invokeMediaCallback(this, this.onAutoplayBlocked, "onAutoplayBlocked");
+                }
             });
         }
         this.startStatsPolling();
