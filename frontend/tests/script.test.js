@@ -139,6 +139,7 @@ function loadApp(globals = {}, { radios = [] } = {}) {
         "handleReceiveResponse",
         "bufferToWave",
         "handleRecordClick",
+        "stopRecording",
         "openModal",
         "closeModal",
         "loadSavedSettings",
@@ -5766,4 +5767,267 @@ test("connectBtnClick handles avatarVideo.play() and releaseSavedVideoLinks() fa
     } finally {
         context.URL = urlApi;
     }
+});
+
+test("setModalOpen, openModal, and closeModal recover from non-focusable or throwing openers and cancel throws", async () => {
+    const errors = [];
+    const activeTimers = new Map();
+    let nextTimer = 1;
+    const prompts = [];
+    let stopShouldThrow = false;
+    let streamGetterThrows = false;
+    class ControlledRecorder {
+        constructor(stream) {
+            this._stream = stream;
+            this.mimeType = "audio/webm";
+            this.ondataavailable = null;
+            this.onstop = null;
+        }
+        get stream() {
+            if (streamGetterThrows) throw new Error("stream getter boom");
+            return this._stream;
+        }
+        start() {}
+        stop() {
+            if (stopShouldThrow) throw Object.assign(new Error("inactive"), { name: "InvalidStateError" });
+            if (this.onstop) this.onstop();
+        }
+    }
+    const { stopStreamTracks: testStopStreamTracks } = loadScript(
+        "live-media-manager.js",
+        ["stopStreamTracks"],
+        {
+            console: { log() {}, warn() {}, error: (...args) => errors.push(args.map(String).join(" ")) },
+        }
+    );
+    const { context, element, document } = loadApp({
+        console: { log() {}, warn() {}, error: (...args) => errors.push(args.map(String).join(" ")) },
+        stopStreamTracks: testStopStreamTracks,
+        performance: { now: () => 0 },
+        setTimeout: (fn, ms) => {
+            const id = nextTimer++;
+            activeTimers.set(id, { fn, ms });
+            return id;
+        },
+        clearTimeout: (id) => activeTimers.delete(id),
+        MediaRecorder: ControlledRecorder,
+        navigator: {
+            mediaDevices: {
+                getUserMedia() {
+                    const deferred = Promise.withResolvers();
+                    prompts.push(deferred);
+                    return deferred.promise;
+                },
+            },
+        },
+    });
+    const makeStream = () => {
+        const track = { stopped: false, stop() { this.stopped = true; } };
+        return { track, getTracks: () => [track] };
+    };
+
+    // 1. Non-focusable document.activeElement (e.g. SVG/stub without .focus) still cancels recording on closeModal().
+    document.activeElement = { tagName: "svg" };
+    context.openModal();
+    element("newVoiceName").value = "SvgOpener";
+    const take1 = context.handleRecordClick();
+    const stream1 = makeStream();
+    prompts.shift().resolve(stream1);
+    await take1;
+    assert.equal(context.AppState.isRecording, true);
+    assert.equal(activeTimers.size, 1);
+    const attemptBefore1 = context.AppState.recordingAttempt;
+    assert.doesNotThrow(() => context.closeModal());
+    assert.equal(context.AppState.modalOpener, null);
+    assert.equal(context.AppState.recordingAttempt, attemptBefore1 + 1);
+    assert.equal(context.AppState.isRecording, false);
+    assert.equal(stream1.track.stopped, true);
+    assert.equal(activeTimers.size, 0);
+    assert.equal(context.AppState.cancelRecording, null);
+    assert.equal(context.AppState.cleanupRecording, null);
+    assert.equal(context.AppState.mediaRecorder, null);
+
+    // 2. Throwing modalOpener.focus() clears modalOpener and still cancels recording cleanly.
+    document.activeElement = {
+        focus() {
+            throw new Error("focus boom");
+        },
+    };
+    context.openModal();
+    element("newVoiceName").value = "ThrowOpener";
+    const take2 = context.handleRecordClick();
+    const stream2 = makeStream();
+    prompts.shift().resolve(stream2);
+    await take2;
+    assert.doesNotThrow(() => context.closeModal());
+    assert.equal(context.AppState.modalOpener, null);
+    assert.equal(context.AppState.isRecording, false);
+    assert.equal(stream2.track.stopped, true);
+    assert.equal(activeTimers.size, 0);
+
+    // 3. Throwing MediaRecorder.stop() and throwing activeRecorder.stream getter during closeModal() still clean up.
+    stopShouldThrow = true;
+    streamGetterThrows = true;
+    document.activeElement = null;
+    context.openModal();
+    element("newVoiceName").value = "CancelStopThrow";
+    const take3 = context.handleRecordClick();
+    const stream3 = makeStream();
+    prompts.shift().resolve(stream3);
+    await take3;
+    assert.equal(activeTimers.size, 1);
+    assert.doesNotThrow(() => context.closeModal());
+    assert.equal(context.AppState.isRecording, false);
+    assert.equal(stream3.track.stopped, true);
+    assert.equal(activeTimers.size, 0);
+    assert.equal(context.AppState.cancelRecording, null);
+    assert.equal(context.AppState.cleanupRecording, null);
+    assert.equal(context.AppState.mediaRecorder, null);
+
+    // 4. Direct throwing AppState.cancelRecording still cleans up active recording and clears AppState.
+    stopShouldThrow = false;
+    streamGetterThrows = false;
+    context.openModal();
+    element("newVoiceName").value = "CustomCancelThrow";
+    const take4 = context.handleRecordClick();
+    const stream4 = makeStream();
+    prompts.shift().resolve(stream4);
+    await take4;
+    context.AppState.cancelRecording = () => {
+        throw new Error("custom cancel boom");
+    };
+    assert.doesNotThrow(() => context.closeModal());
+    assert.equal(context.AppState.isRecording, false);
+    assert.equal(stream4.track.stopped, true);
+    assert.equal(activeTimers.size, 0);
+    assert.equal(context.AppState.cancelRecording, null);
+    assert.equal(context.AppState.cleanupRecording, null);
+    assert.equal(context.AppState.mediaRecorder, null);
+
+    // 5. Throwing nameInput.focus() in openModal() and empty-name handleRecordClick() does not abort UI reset.
+    const dialogs = recordDialogs(context);
+    element("newVoiceName").focus = () => {
+        throw new Error("input focus boom");
+    };
+    context.AppState.isRecording = true;
+    assert.doesNotThrow(() => context.openModal());
+    assert.equal(context.AppState.isRecording, false);
+    assert.equal(element("recordButton").disabled, false);
+    await assert.doesNotReject(() => context.handleRecordClick());
+    assert.deepEqual(dialogs, ["Please enter a name for the reference voice."]);
+    assert.ok(errors.length >= 4);
+});
+
+test("stopRecording recovers from MediaRecorder.stop() throws across Stop button, limitTimer, and direct calls", async () => {
+    const errors = [];
+    const activeTimers = new Map();
+    let nextTimer = 1;
+    let nowMs = 0;
+    const prompts = [];
+    const recorders = [];
+    class FailingStopRecorder {
+        constructor(stream) {
+            this.stream = stream;
+            this.mimeType = "audio/webm";
+            this.ondataavailable = null;
+            this.onstop = null;
+            recorders.push(this);
+        }
+        start() {}
+        stop() {
+            throw Object.assign(new Error("recorder inactive"), { name: "InvalidStateError" });
+        }
+    }
+    const { stopStreamTracks: testStopStreamTracks } = loadScript(
+        "live-media-manager.js",
+        ["stopStreamTracks"],
+        {
+            console: { log() {}, warn() {}, error: (...args) => errors.push(args.map(String).join(" ")) },
+        }
+    );
+    const { context, element } = loadApp({
+        console: { log() {}, warn() {}, error: (...args) => errors.push(args.map(String).join(" ")) },
+        stopStreamTracks: testStopStreamTracks,
+        performance: { now: () => nowMs },
+        setTimeout: (fn, ms) => {
+            const id = nextTimer++;
+            activeTimers.set(id, { fn, ms });
+            return id;
+        },
+        clearTimeout: (id) => activeTimers.delete(id),
+        MediaRecorder: FailingStopRecorder,
+        navigator: {
+            mediaDevices: {
+                getUserMedia() {
+                    const deferred = Promise.withResolvers();
+                    prompts.push(deferred);
+                    return deferred.promise;
+                },
+            },
+        },
+    });
+    const dialogs = recordDialogs(context);
+    const makeStream = () => {
+        const track = { stopped: false, stop() { this.stopped = true; } };
+        return { track, getTracks: () => [track] };
+    };
+
+    // 1. Clicking Stop Recording when MediaRecorder.stop() throws cleans up timer, stream, state, and resets UI.
+    context.openModal();
+    element("newVoiceName").value = "StopBtnThrow";
+    const start1 = context.handleRecordClick();
+    const stream1 = makeStream();
+    prompts.shift().resolve(stream1);
+    await start1;
+    assert.equal(activeTimers.size, 1);
+    nowMs = 12_000;
+    await assert.doesNotReject(() => context.handleRecordClick());
+    assert.equal(context.AppState.isRecording, false);
+    assert.equal(context.AppState.mediaRecorder, null);
+    assert.equal(context.AppState.cancelRecording, null);
+    assert.equal(context.AppState.cleanupRecording, null);
+    assert.equal(activeTimers.size, 0);
+    assert.equal(stream1.track.stopped, true);
+    assert.equal(element("recordButton").disabled, false);
+    assert.equal(element("processingSpinner").hidden, true);
+    assert.equal(element("recordStatus").textContent, "");
+    assert.deepEqual(dialogs, ["Could not stop recording: recorder inactive"]);
+    // A late onstop on the failed recorder is ignored as abandoned.
+    await assert.doesNotReject(() => recorders[0].onstop());
+    assert.equal(dialogs.length, 1);
+
+    // 2. Sample limitTimer firing when MediaRecorder.stop() throws cleans up and resets UI without uncaught error.
+    nowMs = 20_000;
+    element("newVoiceName").value = "LimitTimerThrow";
+    const start2 = context.handleRecordClick();
+    const stream2 = makeStream();
+    prompts.shift().resolve(stream2);
+    await start2;
+    assert.equal(activeTimers.size, 1);
+    const timerEntry = [...activeTimers.values()][0];
+    assert.doesNotThrow(() => timerEntry.fn());
+    assert.equal(context.AppState.isRecording, false);
+    assert.equal(context.AppState.mediaRecorder, null);
+    assert.equal(context.AppState.cancelRecording, null);
+    assert.equal(context.AppState.cleanupRecording, null);
+    assert.equal(activeTimers.size, 0);
+    assert.equal(stream2.track.stopped, true);
+    assert.equal(element("recordButton").disabled, false);
+    assert.equal(element("processingSpinner").hidden, true);
+    assert.equal(dialogs.length, 2);
+
+    // 3. Direct stopRecording() with a manually set mediaRecorder (no cleanupRecording hook) still cleans up.
+    const stream3 = makeStream();
+    context.AppState.isRecording = true;
+    context.AppState.mediaRecorder = new FailingStopRecorder(stream3);
+    context.AppState.cancelRecording = () => {};
+    assert.doesNotThrow(() => context.stopRecording());
+    assert.equal(context.AppState.isRecording, false);
+    assert.equal(context.AppState.mediaRecorder, null);
+    assert.equal(context.AppState.cancelRecording, null);
+    assert.equal(stream3.track.stopped, true);
+    assert.equal(element("recordButton").disabled, false);
+    assert.equal(element("processingSpinner").hidden, true);
+    assert.equal(dialogs.length, 3);
+    assert.ok(errors.length >= 3);
 });
