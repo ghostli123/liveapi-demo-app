@@ -5868,3 +5868,254 @@ test("LiveFrameSource.captureFrameB64() and newFrame() guard invalid dimensions,
         process.off("unhandledRejection", onUnhandled);
     }
 });
+
+test("onPlayerError, onMicrophoneEnded, onMicrophoneFailed, and onEnded guard throwing, rejecting, and non-function callbacks", async () => {
+    const loggedErrors = [];
+    const unhandled = [];
+    const onUnhandled = (reason) => unhandled.push(reason);
+    process.on("unhandledRejection", onUnhandled);
+    const settle = () => new Promise((resolve) => setTimeout(resolve, 20));
+
+    try {
+        const callbacksFor = (label) => [
+            null,
+            undefined,
+            "not-a-function",
+            () => {
+                throw new Error(`${label} sync boom`);
+            },
+            async () => {
+                throw new Error(`${label} async boom`);
+            },
+        ];
+
+        const makeEnv = (getUserMedia, onWorkletLoad = null) => {
+            const processors = [];
+            class FakeAudioContext {
+                constructor() {
+                    this.state = "running";
+                    this.audioWorklet = {
+                        addModule: async () => {
+                            if (onWorkletLoad) await onWorkletLoad();
+                        },
+                    };
+                }
+                createMediaStreamSource() {
+                    return { connect() {} };
+                }
+                close() {
+                    this.state = "closed";
+                    return Promise.resolve();
+                }
+            }
+            class FakeAudioWorkletNode {
+                constructor() {
+                    this.port = { onmessage: null, postMessage() {} };
+                    this.onprocessorerror = null;
+                    processors.push(this);
+                }
+                disconnect() {}
+            }
+            const loaded = loadScript(
+                "live-media-manager.js",
+                ["LiveAudioOutputManager", "LiveAudioInputManager", "LiveVideoManager", "G3RtcWebRtcManager"],
+                {
+                    AudioContext: FakeAudioContext,
+                    AudioWorkletNode: FakeAudioWorkletNode,
+                    navigator: { mediaDevices: { getUserMedia } },
+                    document: { getElementById: () => null },
+                    setInterval: () => ({}),
+                    clearInterval() {},
+                    setTimeout: () => ({}),
+                    clearTimeout() {},
+                    performance: { now: () => 1000 },
+                    console: {
+                        error: (...args) => loggedErrors.push(args.join(" ")),
+                        warn() {},
+                        log() {},
+                    },
+                }
+            );
+            return { ...loaded, processors };
+        };
+
+        // 1. LiveAudioOutputManager.reportFailure() / processorFailed() guards onPlayerError.
+        for (const cb of callbacksFor("onPlayerError")) {
+            const { LiveAudioOutputManager } = makeEnv(async () => null);
+            const out = new LiveAudioOutputManager();
+            out.onPlayerError = cb;
+            const fakeNode = { port: { postMessage() {} } };
+            out.workletNode = fakeNode;
+            assert.doesNotThrow(() => out.processorFailed(fakeNode, { type: "processorerror" }));
+            assert.equal(out.crashReported, true);
+            assert.equal(out.workletNode, null);
+        }
+        {
+            const { LiveAudioOutputManager } = makeEnv(async () => null);
+            const out = new LiveAudioOutputManager();
+            let gotThis = null;
+            let gotMsg = "";
+            out.onPlayerError = function (msg) {
+                gotThis = this;
+                gotMsg = msg;
+            };
+            out.reportFailure("Custom reason.");
+            assert.equal(gotThis, out);
+            assert.ok(gotMsg.startsWith("Custom reason."));
+        }
+
+        // 2. LiveAudioInputManager.connectMicrophone(): already-ended track before addModule,
+        // track ending during addModule, processor.onprocessorerror, and live track ended.
+        for (const cb of callbacksFor("ws-mic-pre")) {
+            const endedTrack = fakeTrack();
+            endedTrack.readyState = "ended";
+            const stream = { getTracks: () => [endedTrack], getAudioTracks: () => [endedTrack] };
+            const { LiveAudioInputManager } = makeEnv(async () => stream);
+            const input = new LiveAudioInputManager();
+            input.onMicrophoneEnded = cb;
+            await assert.doesNotReject(input.connectMicrophone());
+            assert.equal(input.stream, null);
+        }
+        for (const cb of callbacksFor("ws-mic-load")) {
+            const track = fakeTrack();
+            const stream = { getTracks: () => [track], getAudioTracks: () => [track] };
+            const { LiveAudioInputManager } = makeEnv(
+                async () => stream,
+                async () => {
+                    track.readyState = "ended";
+                }
+            );
+            const input = new LiveAudioInputManager();
+            input.onMicrophoneEnded = cb;
+            await assert.doesNotReject(input.connectMicrophone());
+            assert.equal(input.stream, null);
+        }
+        for (const cb of callbacksFor("ws-mic-live")) {
+            const track = fakeTrack();
+            const stream = { getTracks: () => [track], getAudioTracks: () => [track] };
+            const { LiveAudioInputManager, processors } = makeEnv(async () => stream);
+            const input = new LiveAudioInputManager();
+            input.onMicrophoneFailed = cb;
+            input.onMicrophoneEnded = cb;
+            await assert.doesNotReject(input.connectMicrophone());
+            assert.doesNotThrow(() => processors[0].onprocessorerror({ type: "processorerror" }));
+            assert.doesNotThrow(() => track.end());
+            input.disconnectMicrophone();
+        }
+        {
+            const track = fakeTrack();
+            const stream = { getTracks: () => [track], getAudioTracks: () => [track] };
+            const { LiveAudioInputManager, processors } = makeEnv(async () => stream);
+            const input = new LiveAudioInputManager();
+            let failedThis = null;
+            let endedThis = null;
+            input.onMicrophoneFailed = function () {
+                failedThis = this;
+            };
+            input.onMicrophoneEnded = function () {
+                endedThis = this;
+            };
+            await input.connectMicrophone();
+            processors[0].onprocessorerror({ type: "processorerror" });
+            track.end();
+            assert.equal(failedThis, input);
+            assert.equal(endedThis, input);
+            input.disconnectMicrophone();
+        }
+
+        // 3. LiveFrameSource._attach() (already-ended and live track ended) guards onEnded.
+        for (const cb of callbacksFor("frame-pre")) {
+            const { LiveVideoManager } = makeEnv(async () => null);
+            const videoEl = { srcObject: null };
+            const cam = new LiveVideoManager(videoEl, null);
+            cam.onEnded = cb;
+            const endedTrack = fakeTrack();
+            endedTrack.readyState = "ended";
+            const stream = { getTracks: () => [endedTrack], getVideoTracks: () => [endedTrack] };
+            assert.equal(cam._attach(stream, false), false);
+            assert.equal(cam.stream, null);
+        }
+        for (const cb of callbacksFor("frame-live")) {
+            const { LiveVideoManager } = makeEnv(async () => null);
+            const videoEl = { srcObject: null };
+            const cam = new LiveVideoManager(videoEl, null);
+            cam.onEnded = cb;
+            const track = fakeTrack();
+            const stream = { getTracks: () => [track], getVideoTracks: () => [track] };
+            assert.equal(cam._attach(stream, false), true);
+            assert.doesNotThrow(() => track.end());
+            assert.equal(cam.stream, null);
+            assert.equal(videoEl.srcObject, null);
+        }
+        {
+            const { LiveVideoManager } = makeEnv(async () => null);
+            const cam = new LiveVideoManager({ srcObject: null }, null);
+            let endedThis = null;
+            let endedArg = null;
+            cam.onEnded = function (t) {
+                endedThis = this;
+                endedArg = t;
+            };
+            const track = fakeTrack();
+            const stream = { getTracks: () => [track], getVideoTracks: () => [track] };
+            cam._attach(stream, false);
+            track.end();
+            assert.equal(endedThis, cam);
+            assert.equal(endedArg, track);
+        }
+
+        // 4. G3RtcWebRtcManager.startMicrophone(): already-ended and live track ended guard onMicrophoneEnded.
+        for (const cb of callbacksFor("rtc-mic-pre")) {
+            const endedTrack = fakeTrack();
+            endedTrack.readyState = "ended";
+            const stream = { getTracks: () => [endedTrack], getAudioTracks: () => [endedTrack] };
+            const { G3RtcWebRtcManager } = makeEnv(async () => stream);
+            const rtc = new G3RtcWebRtcManager(null);
+            rtc.onMicrophoneEnded = cb;
+            await assert.doesNotReject(rtc.startMicrophone());
+            assert.equal(rtc.micStream, null);
+        }
+        for (const cb of callbacksFor("rtc-mic-live")) {
+            const track = fakeTrack();
+            const stream = { getTracks: () => [track], getAudioTracks: () => [track] };
+            const { G3RtcWebRtcManager } = makeEnv(async () => stream);
+            const rtc = new G3RtcWebRtcManager(null);
+            rtc.onMicrophoneEnded = cb;
+            await assert.doesNotReject(rtc.startMicrophone());
+            assert.doesNotThrow(() => track.end());
+            rtc.stopMicrophone();
+        }
+        {
+            const track = fakeTrack();
+            const stream = { getTracks: () => [track], getAudioTracks: () => [track] };
+            const { G3RtcWebRtcManager } = makeEnv(async () => stream);
+            const rtc = new G3RtcWebRtcManager(null);
+            let endedThis = null;
+            rtc.onMicrophoneEnded = function () {
+                endedThis = this;
+            };
+            await rtc.startMicrophone();
+            track.end();
+            assert.equal(endedThis, rtc);
+            rtc.stopMicrophone();
+        }
+
+        await settle();
+        assert.equal(unhandled.length, 0);
+        for (const prefix of [
+            "onPlayerError",
+            "ws-mic-pre",
+            "ws-mic-load",
+            "ws-mic-live",
+            "frame-pre",
+            "frame-live",
+            "rtc-mic-pre",
+            "rtc-mic-live",
+        ]) {
+            assert.ok(loggedErrors.some((line) => line.includes(`${prefix} sync boom`)), `expected sync log for ${prefix}`);
+            assert.ok(loggedErrors.some((line) => line.includes(`${prefix} async boom`)), `expected async log for ${prefix}`);
+        }
+    } finally {
+        process.off("unhandledRejection", onUnhandled);
+    }
+});

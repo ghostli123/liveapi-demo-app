@@ -298,7 +298,12 @@ class LiveAudioOutputManager {
     reportFailure(reason = "The audio player couldn't start, so the model's speech isn't playing.") {
         if (this.crashReported) return;
         this.crashReported = true;
-        this.onPlayerError(`${reason} It restarts on its own; if the model stays silent, disconnect and connect again.`);
+        invokeMediaCallback(
+            this,
+            this.onPlayerError,
+            "onPlayerError",
+            `${reason} It restarts on its own; if the model stays silent, disconnect and connect again.`
+        );
     }
 
     /** @param {Promise<AudioWorkletNode>} failed */
@@ -479,7 +484,7 @@ class LiveAudioInputManager {
         // like a later unplug.
         if (stream.getAudioTracks().some((track) => track.readyState === "ended")) {
             this.disconnectMicrophone();
-            this.onMicrophoneEnded();
+            invokeMediaCallback(this, this.onMicrophoneEnded, "onMicrophoneEnded");
             return;
         }
         try {
@@ -497,7 +502,7 @@ class LiveAudioInputManager {
         // processor/interval and report it like a later unplug.
         if (stream.getAudioTracks().some((track) => track.readyState === "ended")) {
             this.disconnectMicrophone();
-            this.onMicrophoneEnded();
+            invokeMediaCallback(this, this.onMicrophoneEnded, "onMicrophoneEnded");
             return;
         }
         const intervalMs = parseIntervalMs(this.intervalMs, AUDIO_INTERVAL_MS);
@@ -519,7 +524,7 @@ class LiveAudioInputManager {
             processor.onprocessorerror = (event) => {
                 if (this.processor !== processor) return;
                 console.error("The microphone's audio processor stopped:", event);
-                this.onMicrophoneFailed();
+                invokeMediaCallback(this, this.onMicrophoneFailed, "onMicrophoneFailed");
             };
 
             // Listen for messages (the PCM data) from the worklet. These keep
@@ -539,7 +544,9 @@ class LiveAudioInputManager {
         }
 
         onTrackEnded(stream.getAudioTracks(), () => {
-            if (this.stream === stream) this.onMicrophoneEnded();
+            if (this.stream === stream) {
+                invokeMediaCallback(this, this.onMicrophoneEnded, "onMicrophoneEnded");
+            }
         });
 
         this.interval = setInterval(
@@ -749,7 +756,7 @@ class LiveFrameSource {
         if (endedTrack) {
             this._detach();
             stopStreamTracks(stream, "video");
-            this.onEnded(endedTrack);
+            invokeMediaCallback(this, this.onEnded, "onEnded", endedTrack);
             return false;
         }
         this.stream = stream;
@@ -762,7 +769,7 @@ class LiveFrameSource {
         onTrackEnded(videoTracks, (track) => {
             if (this.stream !== stream) return; // Already replaced or stopped.
             this._detach();
-            this.onEnded(track);
+            invokeMediaCallback(this, this.onEnded, "onEnded", track);
         });
         return true;
     }
@@ -1818,12 +1825,14 @@ class G3RtcWebRtcManager {
         // keeping or sending it.
         if (stream.getAudioTracks().some((track) => track.readyState === "ended")) {
             stopStreamTracks(stream, "microphone");
-            this.onMicrophoneEnded();
+            invokeMediaCallback(this, this.onMicrophoneEnded, "onMicrophoneEnded");
             return;
         }
         this.micStream = stream;
         onTrackEnded(stream.getAudioTracks(), () => {
-            if (this.micStream === stream) this.onMicrophoneEnded();
+            if (this.micStream === stream) {
+                invokeMediaCallback(this, this.onMicrophoneEnded, "onMicrophoneEnded");
+            }
         });
         const audioTrack = this.micStream.getAudioTracks()[0] || null;
         if (this.audioSender && audioTrack) {
