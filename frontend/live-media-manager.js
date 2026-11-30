@@ -8,6 +8,32 @@
 // new problem: the wait before rebuilding starts over at 1 s.
 const PLAYER_CRASH_RESET_MS = 60000;
 
+/**
+ * Decodes a base64 string into an ArrayBuffer, preferring `window.atob` when
+ * available and falling back to `globalThis.atob` in non-`window` realms.
+ * @param {string} base64
+ * @returns {ArrayBuffer}
+ */
+function decodeBase64ToArrayBuffer(base64) {
+    if (typeof base64 !== "string") {
+        throw new TypeError("Base64 data must be a string");
+    }
+    const binaryString =
+        typeof window !== "undefined" && window && typeof window.atob === "function"
+            ? window.atob(base64)
+            : typeof globalThis.atob === "function"
+              ? globalThis.atob(base64)
+              : null;
+    if (typeof binaryString !== "string") {
+        throw new TypeError("Base64 decoding (atob) is unavailable");
+    }
+    const bytes = new Uint8Array(binaryString.length);
+    for (let i = 0; i < binaryString.length; i++) {
+        bytes[i] = binaryString.charCodeAt(i);
+    }
+    return bytes.buffer;
+}
+
 class LiveAudioOutputManager {
     constructor() {
         this.audioContext = null;
@@ -314,15 +340,7 @@ class LiveAudioOutputManager {
     }
 
     static base64ToArrayBuffer(base64) {
-        if (typeof base64 !== "string") {
-            throw new TypeError("Base64 data must be a string");
-        }
-        const binaryString = window.atob(base64);
-        const bytes = new Uint8Array(binaryString.length);
-        for (let i = 0; i < binaryString.length; i++) {
-            bytes[i] = binaryString.charCodeAt(i);
-        }
-        return bytes.buffer;
+        return decodeBase64ToArrayBuffer(base64);
     }
 
     static convertPCM16LEToFloat32(pcmData) {
@@ -1506,15 +1524,7 @@ class LiveVideoOutputManager {
     }
 
     static base64ToArrayBuffer(base64) {
-        if (typeof base64 !== "string") {
-            throw new TypeError("Base64 data must be a string");
-        }
-        const binaryString = window.atob(base64);
-        const bytes = new Uint8Array(binaryString.length);
-        for (let i = 0; i < binaryString.length; i++) {
-            bytes[i] = binaryString.charCodeAt(i);
-        }
-        return bytes.buffer;
+        return decodeBase64ToArrayBuffer(base64);
     }
 }
 

@@ -6119,3 +6119,88 @@ test("onPlayerError, onMicrophoneEnded, onMicrophoneFailed, and onEnded guard th
         process.off("unhandledRejection", onUnhandled);
     }
 });
+
+test("base64ToArrayBuffer() falls back to globalThis.atob without window, honors window.atob, and guards missing atob", () => {
+    const sample = Buffer.from([1, 2, 3, 255]).toString("base64");
+
+    // 1. No `window` global at all: falls back to globalThis.atob for both managers.
+    {
+        let calls = 0;
+        const { LiveAudioOutputManager, LiveVideoOutputManager } = loadScript(
+            "live-media-manager.js",
+            ["LiveAudioOutputManager", "LiveVideoOutputManager"],
+            {
+                atob(value) {
+                    calls++;
+                    return atob(value);
+                },
+            }
+        );
+        const audioBytes = Array.from(new Uint8Array(LiveAudioOutputManager.base64ToArrayBuffer(sample)));
+        const videoBytes = Array.from(new Uint8Array(LiveVideoOutputManager.base64ToArrayBuffer(sample)));
+        assert.deepEqual(audioBytes, [1, 2, 3, 255]);
+        assert.deepEqual(videoBytes, [1, 2, 3, 255]);
+        assert.equal(calls, 2);
+    }
+
+    // 2. `window` present but null or lacking `atob`: still falls back to globalThis.atob.
+    for (const badWindow of [null, {}, { atob: "not-a-fn" }]) {
+        const { LiveAudioOutputManager, LiveVideoOutputManager } = loadScript(
+            "live-media-manager.js",
+            ["LiveAudioOutputManager", "LiveVideoOutputManager"],
+            { window: badWindow, atob }
+        );
+        assert.deepEqual(Array.from(new Uint8Array(LiveAudioOutputManager.base64ToArrayBuffer(sample))), [1, 2, 3, 255]);
+        assert.deepEqual(Array.from(new Uint8Array(LiveVideoOutputManager.base64ToArrayBuffer(sample))), [1, 2, 3, 255]);
+    }
+
+    // 3. `window.atob` override wins over globalThis.atob and keeps `window` as `this`.
+    {
+        let receiver = null;
+        let globalCalled = 0;
+        const win = {
+            atob(value) {
+                receiver = this;
+                return atob(value);
+            },
+        };
+        const { LiveAudioOutputManager, LiveVideoOutputManager } = loadScript(
+            "live-media-manager.js",
+            ["LiveAudioOutputManager", "LiveVideoOutputManager"],
+            {
+                window: win,
+                atob(value) {
+                    globalCalled++;
+                    return atob(value);
+                },
+            }
+        );
+        assert.deepEqual(Array.from(new Uint8Array(LiveAudioOutputManager.base64ToArrayBuffer(sample))), [1, 2, 3, 255]);
+        assert.equal(receiver, win);
+        receiver = null;
+        assert.deepEqual(Array.from(new Uint8Array(LiveVideoOutputManager.base64ToArrayBuffer(sample))), [1, 2, 3, 255]);
+        assert.equal(receiver, win);
+        assert.equal(globalCalled, 0);
+    }
+
+    // 4. Neither window.atob nor globalThis.atob available: throws TypeError cleanly.
+    {
+        const { LiveAudioOutputManager, LiveVideoOutputManager } = loadScript(
+            "live-media-manager.js",
+            ["LiveAudioOutputManager", "LiveVideoOutputManager"],
+            {}
+        );
+        assert.throws(() => LiveAudioOutputManager.base64ToArrayBuffer(sample), {
+            name: "TypeError",
+            message: /Base64 decoding \(atob\) is unavailable/,
+        });
+        assert.throws(() => LiveVideoOutputManager.base64ToArrayBuffer(sample), {
+            name: "TypeError",
+            message: /Base64 decoding \(atob\) is unavailable/,
+        });
+        assert.throws(() => LiveAudioOutputManager.base64ToArrayBuffer(123), {
+            name: "TypeError",
+            message: /Base64 data must be a string/,
+        });
+    }
+});

@@ -5053,3 +5053,76 @@ test("parseAll ignores whitespace-only inline mimeType and falls back to trimmed
     assert.equal(events[2].mimeType, "");
     assert.equal(events[3].mimeType, "audio/pcm;rate=24000");
 });
+
+test("fetchJson() guards missing, non-function, blank, or throwing response.headers without triggering retries", async () => {
+    const cases = [
+        { name: "missing headers", headers: undefined, expectedType: "no content type" },
+        { name: "null headers", headers: null, expectedType: "no content type" },
+        { name: "headers without get()", headers: {}, expectedType: "no content type" },
+        { name: "headers with non-function get", headers: { get: "nope" }, expectedType: "no content type" },
+        {
+            name: "headers.get() throws",
+            headers: {
+                get() {
+                    throw new Error("headers boom");
+                },
+            },
+            expectedType: "no content type",
+        },
+        {
+            name: "headers.get() returns whitespace",
+            headers: { get: () => "   \t\n " },
+            expectedType: "no content type",
+        },
+        {
+            name: "headers.get() returns non-string",
+            headers: { get: () => 42 },
+            expectedType: "no content type",
+        },
+        {
+            name: "headers.get() trims valid content type",
+            headers: { get: () => "  text/html; charset=utf-8  " },
+            expectedType: "text/html; charset=utf-8",
+        },
+    ];
+
+    for (const c of cases) {
+        let fetchCalls = 0;
+        const timers = [];
+        const { GeminiLiveAPI } = loadScript("gemini-live-api.js", ["GeminiLiveAPI"], {
+            fetch: async () => {
+                fetchCalls++;
+                return {
+                    ok: true,
+                    status: 200,
+                    statusText: "OK",
+                    headers: c.headers,
+                    json: async () => "not-an-object",
+                };
+            },
+            setTimeout: (fn, ms) => {
+                const id = timers.length + 1;
+                timers.push({ id, fn, ms, cleared: false });
+                return id;
+            },
+            clearTimeout: (id) => {
+                const entry = timers.find((t) => t.id === id);
+                if (entry) entry.cleared = true;
+            },
+        });
+        const api = new GeminiLiveAPI();
+        let caught = null;
+        try {
+            await api.postWithRetry("/api/control", { command: "connect" }, { attempts: 4 });
+        } catch (error) {
+            caught = error;
+        }
+        assert.ok(caught && caught.name === "Error", `expected Error for ${c.name}, got ${caught?.name}`);
+        assert.equal(
+            caught.message,
+            `the server's reply wasn't JSON (HTTP 200, ${c.expectedType}); a proxy or captive portal may be in the way`,
+            `unexpected message for ${c.name}`
+        );
+        assert.equal(fetchCalls, 1, `must not retry non-JSON reply for ${c.name}`);
+    }
+});

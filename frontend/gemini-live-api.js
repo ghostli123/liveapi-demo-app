@@ -2100,7 +2100,14 @@ class GeminiLiveAPI {
         // (e.g. a captive portal's HTML page) means the request never reached
         // it, so a "connect" must not be taken as a session the server created.
         if (typeof receivedData !== "object" || receivedData === null || Array.isArray(receivedData)) {
-            const type = response.headers.get("Content-Type") || "no content type";
+            let contentType = "";
+            try {
+                const rawType = response.headers?.get?.("Content-Type");
+                contentType = typeof rawType === "string" ? rawType.trim() : "";
+            } catch {
+                // Custom fetch mocks may omit headers or throw on get().
+            }
+            const type = contentType || "no content type";
             throw new Error(
                 `the server's reply wasn't JSON (HTTP ${response.status}, ${type}); ` +
                     "a proxy or captive portal may be in the way"
