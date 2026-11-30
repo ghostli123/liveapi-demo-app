@@ -3964,3 +3964,168 @@ test("setModel() and setProjectId() trim whitespace and guard non-string values 
         assert.equal(api.webSocket.sent.at(-1).setup.model, "models/");
     }
 });
+
+test("lifecycle and POST methods tolerate null options and null/malformed events", async () => {
+    const timers = [];
+    const context = loadScript("gemini-live-api.js", ["GeminiLiveAPI"], {
+        WebSocket: FakeWebSocket,
+        AbortController,
+        Blob,
+        URL,
+        document: { getElementById: () => null },
+        fetch: async () => ({
+            ok: true,
+            status: 200,
+            statusText: "OK",
+            headers: { get: () => "application/json" },
+            json: async () => ({ project_id: "p", idle_timeout_s: 0 }),
+        }),
+        setTimeout: (fn, ms) => {
+            timers.push({ fn, ms, cleared: false });
+            return timers.length;
+        },
+        clearTimeout: (id) => {
+            if (timers[id - 1]) timers[id - 1].cleared = true;
+        },
+        setInterval: () => 1,
+        clearInterval: () => {},
+    });
+    const api = new context.GeminiLiveAPI("ws://x/ws", "/api/control", "/api/post_endpoint");
+
+    // _teardownSession(null) defaults to abandoning CONNECTING sockets and closing WebRTC.
+    const abandoned = [];
+    api.abandonSession = (id) => abandoned.push(id);
+    api.sessionId = "s-null-opt";
+    const ws = new FakeWebSocket("ws://x/ws?session_id=s-null-opt");
+    ws.readyState = FakeWebSocket.CONNECTING;
+    api.webSocket = ws;
+    let rtcClosed = 0;
+    api.webRtcManager = { close: () => rtcClosed++ };
+    assert.doesNotThrow(() => api._teardownSession(null));
+    assert.deepEqual(abandoned, ["s-null-opt"]);
+    assert.equal(rtcClosed, 1);
+    assert.equal(api.webSocket, null);
+
+    // startIdleTimer(null) defaults to keepActivity=false and arms the timer.
+    api.idleTimeoutMs = 5000;
+    assert.doesNotThrow(() => api.startIdleTimer(null));
+    assert.ok(api.idleTimer !== null);
+    api.clearIdleTimer();
+
+    // sendPostRequest() and postWithRetry() tolerate null options.
+    assert.deepEqual(
+        plain(await api.sendPostRequest("/api/control", { command: "connect" }, null)),
+        { project_id: "p", idle_timeout_s: 0 }
+    );
+    assert.deepEqual(
+        plain(await api.postWithRetry("/api/control", { command: "connect" }, null)),
+        { project_id: "p", idle_timeout_s: 0 }
+    );
+
+    // onReceiveMessage() ignores null/undefined/primitive/missing-data events without throwing.
+    api.bytesIn = 0;
+    for (const badEvent of [null, undefined, "raw", 42, {}, { data: null }, { data: 123 }]) {
+        assert.doesNotThrow(() => api.onReceiveMessage(badEvent));
+    }
+    assert.equal(api.bytesIn, 0);
+
+    // describeClose() handles null, undefined, primitives, missing/non-finite codes, and non-string reasons.
+    assert.equal(context.GeminiLiveAPI.describeClose(null), "The session was closed by the server.");
+    assert.equal(context.GeminiLiveAPI.describeClose(undefined), "The session was closed by the server.");
+    assert.equal(context.GeminiLiveAPI.describeClose("closed"), "The session was closed by the server.");
+    assert.equal(context.GeminiLiveAPI.describeClose({}), "The session was closed by the server.");
+    assert.equal(
+        context.GeminiLiveAPI.describeClose({ reason: "Server shutting down" }),
+        "The session was closed by the server: Server shutting down"
+    );
+    assert.equal(
+        context.GeminiLiveAPI.describeClose({ code: NaN, reason: "oops" }),
+        "The session was closed by the server: oops"
+    );
+    assert.equal(
+        context.GeminiLiveAPI.describeClose({ code: Symbol("c"), reason: 42 }),
+        "The session was closed by the server."
+    );
+    assert.equal(
+        context.GeminiLiveAPI.describeClose({ code: 1008, reason: 42 }),
+        "Connection closed (code 1008)."
+    );
+
+    // webSocket.onclose tolerates a null close event without throwing.
+    const errors = [];
+    api.onErrorMessage = (msg) => errors.push(msg);
+    api.sessionId = "s-null-close";
+    api.setupWebSocketToService();
+    const activeWs = api.webSocket;
+    assert.doesNotThrow(() => activeWs.onclose(null));
+    assert.deepEqual(errors, ["The session was closed by the server."]);
+});
+
+test("postWithRetry() and initBackendService() guard throwing error property getters", async () => {
+    const context = loadScript("gemini-live-api.js", ["GeminiLiveAPI"], {
+        WebSocket: FakeWebSocket,
+        AbortController,
+        Error,
+        TypeError,
+        document: { getElementById: () => null },
+        setTimeout: () => 1,
+        clearTimeout: () => {},
+    });
+    const makeExploding = (keys, freeze = false) => {
+        const obj = { message: "bad response" };
+        for (const key of keys) {
+            Object.defineProperty(obj, key, {
+                enumerable: true,
+                get() {
+                    throw new Error(`${key} getter exploded`);
+                },
+            });
+        }
+        return freeze ? Object.freeze(obj) : obj;
+    };
+
+    const api = new context.GeminiLiveAPI("ws://x/ws", "/api/control", "/api/post_endpoint");
+
+    // Extensible error with throwing timeout/cancelled/status getters: preserved and tagged with timeouts.
+    const mutableErr = makeExploding(["timeout", "cancelled", "status"], false);
+    api.sendPostRequest = async () => {
+        throw mutableErr;
+    };
+    await assert.rejects(
+        () => api.postWithRetry("/api/control", {}, { attempts: 1 }),
+        (err) => err === mutableErr && err.timeouts === 0
+    );
+
+    // Frozen error with throwing getters: wrapped cleanly without throwing inside withTimeouts().
+    const frozenErr = makeExploding(["timeout", "cancelled", "status", "timeouts", "abortedInFlight"], true);
+    api.sendPostRequest = async () => {
+        throw frozenErr;
+    };
+    await assert.rejects(
+        () => api.postWithRetry("/api/control", {}, { attempts: 1 }),
+        (err) => err instanceof Error && err.message === "bad response" && err.cause === frozenErr && err.timeouts === 0
+    );
+
+    // Aborted signal while error getters throw: reports cancelled + abortedInFlight cleanly.
+    const controller = new AbortController();
+    api.sendPostRequest = async () => {
+        controller.abort();
+        throw makeExploding(["timeout", "cancelled", "status"], true);
+    };
+    await assert.rejects(
+        () => api.postWithRetry("/api/control", {}, { attempts: 2, signal: controller.signal }),
+        (err) => err instanceof Error && err.cancelled === true && err.abortedInFlight === true && err.timeouts === 0
+    );
+
+    // initBackendService() also guards throwing getters on rejected errors.
+    const abandoned = [];
+    api.abandonSession = (id) => abandoned.push(id);
+    api.postWithRetry = async () => {
+        throw makeExploding(["cancelled", "timeouts", "abortedInFlight"], true);
+    };
+    await assert.rejects(
+        () => api.initBackendService("s-throw-getter"),
+        (err) => err instanceof Error && err.message === "Could not start the session: bad response"
+    );
+    assert.deepEqual(abandoned, []);
+});
