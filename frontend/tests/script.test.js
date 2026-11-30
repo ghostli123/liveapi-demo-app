@@ -685,6 +685,109 @@ test("loadSavedSettings ignores non-object localStorage JSON and preserves cooki
     });
 });
 
+test("loadSavedSettings and restoreSettings survive throwing or non-string document.cookie", async () => {
+    const securityError = () => Object.assign(new Error("The document is sandboxed."), { name: "SecurityError" });
+
+    // 1. document.cookie getter throws SecurityError; localStorage values and listeners still restore.
+    const storage = fakeStorage(
+        new Map([
+            [
+                SETTINGS_KEY,
+                JSON.stringify({
+                    envApiHost: "prod",
+                    transportMode: "webrtc",
+                    systemInstructions: "Saved instructions",
+                }),
+            ],
+        ])
+    );
+    const getThrowApp = loadApp({ localStorage: storage });
+    Object.defineProperty(getThrowApp.document, "cookie", {
+        get() {
+            throw securityError();
+        },
+        set() {
+            throw securityError();
+        },
+    });
+    Object.assign(getThrowApp.element("envApiHost"), {
+        value: "prod-us-rep",
+        options: [{ value: "prod-us-rep" }, { value: "prod" }],
+    });
+    Object.assign(getThrowApp.element("transportMode"), {
+        value: "webrtc",
+        options: [{ value: "webrtc" }, { value: "websocket" }],
+    });
+    getThrowApp.element("systemInstructions").value = "Page default";
+
+    const fromStorage = getThrowApp.context.loadSavedSettings();
+    assert.deepEqual(JSON.parse(JSON.stringify(fromStorage)), {
+        envApiHost: "prod",
+        transportMode: "webrtc",
+        systemInstructions: "Saved instructions",
+    });
+
+    await getThrowApp.context.restoreSettings();
+    assert.equal(getThrowApp.element("systemInstructions").value, "Saved instructions");
+    assert.equal(getThrowApp.element("transportMode").value, "websocket");
+    assert.equal(getThrowApp.context.AppState.preferredTransport, "webrtc");
+    // Listeners were still attached, so later edits persist.
+    getThrowApp.element("systemInstructions").value = "Edited after restore";
+    for (const listener of getThrowApp.element("systemInstructions").listeners.input) listener();
+    assert.equal(JSON.parse(storage.getItem(SETTINGS_KEY)).systemInstructions, "Edited after restore");
+
+    // 2. Both localStorage and document.cookie throw SecurityError (sandboxed iframe without allow-same-origin).
+    const blockedStorage = {
+        getItem() {
+            throw securityError();
+        },
+        setItem() {
+            throw securityError();
+        },
+    };
+    const sandboxApp = loadApp({ localStorage: blockedStorage });
+    Object.defineProperty(sandboxApp.document, "cookie", {
+        get() {
+            throw securityError();
+        },
+    });
+    sandboxApp.element("systemInstructions").value = "Default instructions";
+    assert.deepEqual(JSON.parse(JSON.stringify(sandboxApp.context.loadSavedSettings())), {});
+    await sandboxApp.context.restoreSettings();
+    assert.equal(sandboxApp.element("systemInstructions").value, "Default instructions");
+    assert.ok(sandboxApp.element("systemInstructions").listeners.input.length > 0);
+
+    // 3. document.cookie getter succeeds with both legacy cookies, setter throws SecurityError.
+    const setThrowStorage = fakeStorage();
+    const setThrowApp = loadApp({ localStorage: setThrowStorage });
+    Object.defineProperty(setThrowApp.document, "cookie", {
+        get: () => "CookieJar_systemInstructions=Legacy%20sys; CookieJar_location=europe-west1",
+        set() {
+            throw securityError();
+        },
+    });
+    Object.assign(setThrowApp.element("location"), {
+        value: "us-central1",
+        options: [{ value: "us-central1" }, { value: "europe-west1" }],
+    });
+    setThrowApp.element("systemInstructions").value = "Page default";
+
+    await setThrowApp.context.restoreSettings();
+    assert.equal(setThrowApp.element("systemInstructions").value, "Legacy sys");
+    assert.equal(setThrowApp.element("location").value, "europe-west1");
+    const persisted = JSON.parse(setThrowStorage.getItem(SETTINGS_KEY));
+    assert.equal(persisted.systemInstructions, "Legacy sys");
+    assert.equal(persisted.location, "europe-west1");
+
+    // 4. Non-string document.cookie (e.g. undefined in partial DOM) returns localStorage values cleanly.
+    const partialStorage = fakeStorage(new Map([[SETTINGS_KEY, JSON.stringify({ location: "us-west1" })]]));
+    const partialApp = loadApp({ localStorage: partialStorage });
+    partialApp.document.cookie = undefined;
+    assert.deepEqual(JSON.parse(JSON.stringify(partialApp.context.loadSavedSettings())), {
+        location: "us-west1",
+    });
+});
+
 /** The "Start speaking" / text input path, with a microphone that starts when the test says. */
 function loadSession(globals = {}) {
     const mic = { starts: [], fails: [] };

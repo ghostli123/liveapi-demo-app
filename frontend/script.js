@@ -285,15 +285,28 @@ function loadSavedSettings() {
         // Missing or corrupt; start from the page defaults.
     }
     // One-time migration from the cookies earlier versions used.
-    for (const id of ["systemInstructions", "location"]) {
-        const match = document.cookie.match(new RegExp(`(?:^|;\\s*)CookieJar_${id}=([^;]*)`));
-        if (match) {
-            try {
-                if (saved[id] === undefined) saved[id] = decodeURIComponent(match[1]);
-            } catch {
-                // Not percent-encoded by us (any app on this host can set it); drop it.
+    let cookies = "";
+    try {
+        const raw = typeof document !== "undefined" ? document?.cookie : "";
+        if (typeof raw === "string") cookies = raw;
+    } catch {
+        // Cookies disabled or sandboxed document; keep localStorage/default values.
+    }
+    if (cookies) {
+        for (const id of ["systemInstructions", "location"]) {
+            const match = cookies.match(new RegExp(`(?:^|;\\s*)CookieJar_${id}=([^;]*)`));
+            if (match) {
+                try {
+                    if (saved[id] === undefined) saved[id] = decodeURIComponent(match[1]);
+                } catch {
+                    // Not percent-encoded by us (any app on this host can set it); drop it.
+                }
+                try {
+                    document.cookie = `CookieJar_${id}=; expires=Thu, 01 Jan 1970 00:00:00 GMT; path=/`;
+                } catch {
+                    // Cookie writes blocked; continue migrating any remaining cookies.
+                }
             }
-            document.cookie = `CookieJar_${id}=; expires=Thu, 01 Jan 1970 00:00:00 GMT; path=/`;
         }
     }
     return saved;
