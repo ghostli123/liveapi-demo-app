@@ -397,6 +397,41 @@ function readErrorProp(error, key) {
 }
 
 /**
+ * Invokes `fn` and routes both synchronous throws and async thenable rejections
+ * to `onError` at most once. Returns `false` if `onError` already ran
+ * synchronously (e.g. a synchronous throw or synchronous thenable rejection),
+ * `true` otherwise.
+ * @param {() => unknown} fn
+ * @param {(error: unknown) => void} onError
+ * @returns {boolean}
+ */
+function runWithErrorHandler(fn, onError) {
+    let handled = false;
+    /** @param {unknown} error */
+    const handleOnce = (error) => {
+        if (handled) return;
+        handled = true;
+        onError(error);
+    };
+    try {
+        const result = fn();
+        if (
+            result &&
+            (typeof result === "object" || typeof result === "function") &&
+            typeof (/** @type {{then?: unknown}} */ (result).then) === "function"
+        ) {
+            /** @type {{then: (onFulfilled: undefined, onRejected: (error: unknown) => void) => unknown}} */ (
+                result
+            ).then(undefined, handleOnce);
+        }
+        return !handled;
+    } catch (error) {
+        handleOnce(error);
+        return false;
+    }
+}
+
+/**
  * Calls a user-provided callback with `receiver` as `this`, ignoring
  * non-function overrides and catching synchronous throws or rejected promises
  * so callback failures cannot break cleanup or emit unhandled rejections.
@@ -407,16 +442,12 @@ function readErrorProp(error, key) {
  */
 function invokeApiCallback(receiver, callback, label, ...args) {
     if (typeof callback !== "function") return;
-    try {
-        const result = callback.apply(receiver, args);
-        if (result && typeof result.then === "function") {
-            result.then(undefined, (error) => {
-                console.error(`Error in ${label} callback:`, error);
-            });
+    runWithErrorHandler(
+        () => callback.apply(receiver, args),
+        (error) => {
+            console.error(`Error in ${label} callback:`, error);
         }
-    } catch (error) {
-        console.error(`Error in ${label} callback:`, error);
-    }
+    );
 }
 
 /** @type {typeof TextEncoder | null} */
@@ -1351,21 +1382,21 @@ class GeminiLiveAPI {
                 this.isSetupComplete = true;
                 this.clearSetupTimer();
                 if (this.transportMode === "webrtc" && !message.answerSdp) {
-                    // Like onConnectionStarted below: a throw here would skip
-                    // it and leave the UI "connecting" with the timer cleared.
-                    try {
-                        this.fallBackToWebSocketMedia();
-                    } catch (error) {
-                        console.error("Error switching media to the WebSocket:", error);
-                        if (!isCurrent()) return;
-                        // fallBackToWebSocketMedia() already closed webRtcManager.
-                        this._teardownSession({ closeWebRtc: false });
-                        this._reportError(
-                            `Could not switch media to the WebSocket: ${formatErrorReason(error)}`
-                        );
-                        return; // The session has ended; drop the rest.
-                    }
-                    if (!isCurrent()) return;
+                    // Like onConnectionStarted below: a throw or rejection here
+                    // would skip it and leave the UI "connecting" with the timer cleared.
+                    const ok = runWithErrorHandler(
+                        () => this.fallBackToWebSocketMedia(),
+                        (error) => {
+                            console.error("Error switching media to the WebSocket:", error);
+                            if (!isCurrent()) return;
+                            // fallBackToWebSocketMedia() already closed webRtcManager.
+                            this._teardownSession({ closeWebRtc: false });
+                            this._reportError(
+                                `Could not switch media to the WebSocket: ${formatErrorReason(error)}`
+                            );
+                        }
+                    );
+                    if (!ok || !isCurrent()) return; // The session has ended; drop the rest.
                 }
             } else if (message.type === "RESUMPTION") {
                 this.latestResumptionHandle = message.data;
@@ -1399,24 +1430,30 @@ class GeminiLiveAPI {
                         );
                     });
             }
-            try {
-                this.onReceiveResponse(message);
-            } catch (error) {
-                console.error(`Error handling ${message.type} event:`, error);
+            if (typeof this.onReceiveResponse === "function") {
+                runWithErrorHandler(
+                    () => this.onReceiveResponse(message),
+                    (error) => {
+                        console.error(`Error handling ${message.type} event:`, error);
+                    }
+                );
             }
             if (!isCurrent()) return;
-            if (message.type === "SETUP COMPLETE") {
+            if (message.type === "SETUP COMPLETE" && typeof this.onConnectionStarted === "function") {
                 // Only now does the server accept input. This runs even if
                 // the handler above failed, or the UI would stay "connecting".
-                try {
-                    this.onConnectionStarted();
-                } catch (error) {
-                    console.error("Error starting the connection:", error);
-                    if (!isCurrent()) return;
-                    this._teardownSession();
-                    this._reportError(`Could not start the session: ${formatErrorReason(error)}`);
-                    return; // The session has ended; drop the rest.
-                }
+                const ok = runWithErrorHandler(
+                    () => this.onConnectionStarted(),
+                    (error) => {
+                        console.error("Error starting the connection:", error);
+                        if (!isCurrent()) return;
+                        this._teardownSession();
+                        this._reportError(
+                            `Could not start the session: ${formatErrorReason(error)}`
+                        );
+                    }
+                );
+                if (!ok) return; // The session has ended; drop the rest.
             }
         }
     }
@@ -1425,6 +1462,7 @@ class GeminiLiveAPI {
      * Switches media to the WebSocket when the server ignored the WebRTC offer
      * (setupComplete without an SDP answer). It then streams audio and video
      * over the WebSocket, which would otherwise be dropped.
+     * @returns {unknown}
      */
     fallBackToWebSocketMedia() {
         console.warn("[WebRTC] setupComplete has no SDP answer; using WebSocket media.");
@@ -1433,7 +1471,10 @@ class GeminiLiveAPI {
             this.webRtcManager.close();
         }
         this.updateBandwidthUsage();
-        this.onTransportFallback();
+        if (typeof this.onTransportFallback === "function") {
+            return this.onTransportFallback();
+        }
+        return undefined;
     }
 
     /**
@@ -1519,17 +1560,26 @@ class GeminiLiveAPI {
                 });
             }
             if (resumable) {
-                try {
-                    this.onReconnectNeeded();
-                } catch (error) {
-                    console.error("Error resuming the session:", error);
-                    if (this.connectAttempt !== connectAttempt) return;
-                    this.clearIdleTimer();
-                    this.lastActivityAt = null;
-                    if (this.webRtcManager) {
-                        this.webRtcManager.close({ markClosed: this.transportMode === "webrtc" });
-                    }
-                    this._reportError(`Could not resume the session: ${formatErrorReason(error)}`);
+                if (typeof this.onReconnectNeeded === "function") {
+                    runWithErrorHandler(
+                        () => this.onReconnectNeeded(),
+                        (error) => {
+                            console.error("Error resuming the session:", error);
+                            if (this.connectAttempt !== connectAttempt || this.webSocket !== null) {
+                                return;
+                            }
+                            this.clearIdleTimer();
+                            this.lastActivityAt = null;
+                            if (this.webRtcManager) {
+                                this.webRtcManager.close({
+                                    markClosed: this.transportMode === "webrtc",
+                                });
+                            }
+                            this._reportError(
+                                `Could not resume the session: ${formatErrorReason(error)}`
+                            );
+                        }
+                    );
                 }
                 return;
             }

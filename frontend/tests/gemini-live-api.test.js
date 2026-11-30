@@ -5266,3 +5266,285 @@ test("calculateByteSize() prefers TextEncoder, falls back to Blob or length, and
     assert.equal(apiTextOnly.bytesIn, Buffer.byteLength(textPayload, "utf8"));
     apiTextOnly.disconnect();
 });
+
+test("onReceiveResponse, onConnectionStarted, onTransportFallback, and onReconnectNeeded guard non-function overrides and async rejections", async () => {
+    const unhandled = [];
+    const onUnhandled = (reason) => unhandled.push(reason);
+    process.on("unhandledRejection", onUnhandled);
+    try {
+        const loggedErrors = [];
+        const ctx = loadScript("gemini-live-api.js", ["GeminiLiveAPI"], {
+            WebSocket: FakeWebSocket,
+            document: { getElementById: () => null },
+            console: {
+                log: () => {},
+                warn: () => {},
+                error: (...args) => loggedErrors.push(args.map(String).join(" ")),
+            },
+            setInterval: () => 1,
+            clearInterval: () => {},
+            setTimeout: () => 1,
+            clearTimeout: () => {},
+            performance: { now: () => 1000 },
+        });
+
+        const makeApi = () => {
+            const api = new ctx.GeminiLiveAPI("ws://x/ws", "/api/control", "/api/post_endpoint");
+            api.errors = [];
+            api.onErrorMessage = (msg) => api.errors.push(msg);
+            api.sendPostRequest = async () => ({ project_id: "p", idle_timeout_s: 60 });
+            return api;
+        };
+
+        // 1. Non-function overrides are treated as optional without tearing down the session.
+        for (const bad of [null, undefined, 42, "not-a-fn"]) {
+            const api = makeApi();
+            let rtcCloses = 0;
+            api.transportMode = "webrtc";
+            api.webRtcManager = { close: () => rtcCloses++ };
+            api.onTransportFallback = bad;
+            api.onReceiveResponse = bad;
+            api.onConnectionStarted = bad;
+            api.setupWebSocketToService();
+            api.onReceiveMessage({
+                data: JSON.stringify({
+                    setupComplete: {},
+                    sessionResumptionUpdate: { newHandle: "h-opt" },
+                }),
+            });
+            assert.equal(api.transportMode, "websocket", `non-function fallback (${String(bad)})`);
+            assert.equal(rtcCloses, 1, `webRtcManager closed once (${String(bad)})`);
+            assert.ok(api.webSocket !== null, `session stays open (${String(bad)})`);
+            assert.equal(api.isSetupComplete, true);
+            assert.equal(api.latestResumptionHandle, "h-opt");
+            assert.deepEqual(plain(api.errors), []);
+
+            // Direct fallBackToWebSocketMedia() with non-function callback also succeeds.
+            assert.equal(api.fallBackToWebSocketMedia(), undefined);
+
+            // 1001 resumable close with non-function onReconnectNeeded does not throw or report error.
+            api.setResumption(true, "");
+            api.onReconnectNeeded = bad;
+            api.webSocket.onclose({ code: 1001, reason: "restarting" });
+            assert.deepEqual(plain(api.errors), []);
+        }
+
+        // 2. Async rejecting onReceiveResponse logs without unhandledRejection or teardown.
+        const apiResp = makeApi();
+        let startedAfterAsyncResp = 0;
+        apiResp.setTransportMode("websocket");
+        apiResp.onReceiveResponse = async () => {
+            throw new Error("async resp boom");
+        };
+        apiResp.onConnectionStarted = () => {
+            startedAfterAsyncResp++;
+        };
+        apiResp.setupWebSocketToService();
+        const beforeRespLogs = loggedErrors.length;
+        apiResp.onReceiveMessage({ data: JSON.stringify({ setupComplete: {} }) });
+        await new Promise((r) => setImmediate(r));
+        assert.equal(startedAfterAsyncResp, 1);
+        assert.ok(apiResp.webSocket !== null);
+        assert.deepEqual(plain(apiResp.errors), []);
+        assert.ok(
+            loggedErrors.slice(beforeRespLogs).some((l) => l.includes("Error handling SETUP COMPLETE event:")),
+            "async onReceiveResponse rejection logged"
+        );
+        apiResp.disconnect();
+
+        // 3. Async rejecting onConnectionStarted tears down & reports when still current.
+        const apiStartAsync = makeApi();
+        apiStartAsync.setTransportMode("websocket");
+        apiStartAsync.onReceiveResponse = () => {};
+        apiStartAsync.onConnectionStarted = async () => {
+            throw new Error("async start boom");
+        };
+        apiStartAsync.setupWebSocketToService();
+        apiStartAsync.onReceiveMessage({ data: JSON.stringify({ setupComplete: {} }) });
+        await new Promise((r) => setImmediate(r));
+        assert.equal(apiStartAsync.webSocket, null);
+        assert.equal(apiStartAsync.isSetupComplete, false);
+        assert.deepEqual(plain(apiStartAsync.errors), ["Could not start the session: async start boom"]);
+
+        // 4. Stale async onConnectionStarted rejection after disconnect/reconnect is ignored.
+        const apiStartStale = makeApi();
+        apiStartStale.setTransportMode("websocket");
+        apiStartStale.onReceiveResponse = () => {};
+        const startDeferred = Promise.withResolvers();
+        apiStartStale.onConnectionStarted = () => startDeferred.promise;
+        await apiStartStale.connect();
+        const wsOldStart = apiStartStale.webSocket;
+        apiStartStale.onReceiveMessage({ data: JSON.stringify({ setupComplete: {} }) });
+        await apiStartStale.connect();
+        const wsNewStart = apiStartStale.webSocket;
+        assert.notEqual(wsNewStart, wsOldStart);
+        startDeferred.reject(new Error("late start boom"));
+        await new Promise((r) => setImmediate(r));
+        assert.equal(apiStartStale.webSocket, wsNewStart);
+        assert.deepEqual(plain(apiStartStale.errors), []);
+        apiStartStale.disconnect();
+
+        // 5. Async rejecting onTransportFallback tears down (without double-closing WebRTC) & reports.
+        const apiFallbackAsync = makeApi();
+        let fallbackRtcCloses = 0;
+        apiFallbackAsync.transportMode = "webrtc";
+        apiFallbackAsync.webRtcManager = { close: () => fallbackRtcCloses++ };
+        apiFallbackAsync.onReceiveResponse = () => {};
+        apiFallbackAsync.onConnectionStarted = () => {};
+        apiFallbackAsync.onTransportFallback = async () => {
+            throw new Error("async fallback boom");
+        };
+        apiFallbackAsync.setupWebSocketToService();
+        apiFallbackAsync.onReceiveMessage({ data: JSON.stringify({ setupComplete: {} }) });
+        await new Promise((r) => setImmediate(r));
+        assert.equal(apiFallbackAsync.webSocket, null);
+        assert.equal(fallbackRtcCloses, 1);
+        assert.deepEqual(plain(apiFallbackAsync.errors), [
+            "Could not switch media to the WebSocket: async fallback boom",
+        ]);
+
+        // 6. Stale async onTransportFallback rejection after disconnect/reconnect is ignored.
+        const apiFallbackStale = makeApi();
+        apiFallbackStale.transportMode = "webrtc";
+        apiFallbackStale.webRtcManager = { close: () => {} };
+        apiFallbackStale.onReceiveResponse = () => {};
+        apiFallbackStale.onConnectionStarted = () => {};
+        const fallbackDeferred = Promise.withResolvers();
+        apiFallbackStale.onTransportFallback = () => fallbackDeferred.promise;
+        await apiFallbackStale.connect();
+        apiFallbackStale.onReceiveMessage({ data: JSON.stringify({ setupComplete: {} }) });
+        await apiFallbackStale.connect();
+        const wsNewFallback = apiFallbackStale.webSocket;
+        fallbackDeferred.reject(new Error("late fallback boom"));
+        await new Promise((r) => setImmediate(r));
+        assert.equal(apiFallbackStale.webSocket, wsNewFallback);
+        assert.deepEqual(plain(apiFallbackStale.errors), []);
+        apiFallbackStale.disconnect();
+
+        // 7. Async rejecting onReconnectNeeded clears idle timer, releases WebRTC media, and reports.
+        const apiResumeAsync = makeApi();
+        const resumeCloseOpts = [];
+        apiResumeAsync.transportMode = "webrtc";
+        apiResumeAsync.webRtcManager = {
+            close: (opts) => resumeCloseOpts.push(opts),
+            completeSession: async () => {},
+        };
+        apiResumeAsync.setResumption(true, "");
+        apiResumeAsync.onReceiveResponse = () => {};
+        apiResumeAsync.onConnectionStarted = () => {};
+        apiResumeAsync.onReconnectNeeded = async () => {
+            throw new Error("async resume boom");
+        };
+        await apiResumeAsync.connect();
+        apiResumeAsync.onReceiveMessage({
+            data: JSON.stringify({ setupComplete: { rtcSetupComplete: { answerSdp: "v=0" } } }),
+        });
+        apiResumeAsync.onReceiveMessage({
+            data: JSON.stringify({ sessionResumptionUpdate: { newHandle: "h-1" } }),
+        });
+        resumeCloseOpts.length = 0;
+        apiResumeAsync.webSocket.onclose({ code: 1001, reason: "restarting" });
+        await new Promise((r) => setImmediate(r));
+        assert.equal(apiResumeAsync.idleTimer, null);
+        assert.equal(apiResumeAsync.lastActivityAt, null);
+        assert.deepEqual(plain(resumeCloseOpts), [
+            { keepLocalMedia: true, markClosed: true },
+            { markClosed: true },
+        ]);
+        assert.deepEqual(plain(apiResumeAsync.errors), ["Could not resume the session: async resume boom"]);
+
+        // 8. Stale async onReconnectNeeded rejection after a new connect() is ignored.
+        const apiResumeStale = makeApi();
+        apiResumeStale.setTransportMode("websocket");
+        apiResumeStale.setResumption(true, "");
+        apiResumeStale.onReceiveResponse = () => {};
+        apiResumeStale.onConnectionStarted = () => {};
+        const resumeDeferred = Promise.withResolvers();
+        apiResumeStale.onReconnectNeeded = () => resumeDeferred.promise;
+        await apiResumeStale.connect();
+        apiResumeStale.onReceiveMessage({ data: JSON.stringify({ setupComplete: {} }) });
+        apiResumeStale.onReceiveMessage({
+            data: JSON.stringify({ sessionResumptionUpdate: { newHandle: "h-2" } }),
+        });
+        apiResumeStale.webSocket.onclose({ code: 1001, reason: "restarting" });
+        await apiResumeStale.connect();
+        const wsResumed = apiResumeStale.webSocket;
+        resumeDeferred.reject(new Error("late resume boom"));
+        await new Promise((r) => setImmediate(r));
+        assert.equal(apiResumeStale.webSocket, wsResumed);
+        assert.ok(apiResumeStale.idleTimer !== null);
+        assert.deepEqual(plain(apiResumeStale.errors), []);
+        apiResumeStale.disconnect();
+
+        // 9. Throwing .then getter and double-rejecting custom thenable are handled once.
+        const apiBadThen = makeApi();
+        const trailingHandled = [];
+        apiBadThen.setTransportMode("websocket");
+        apiBadThen.onReceiveResponse = (m) => trailingHandled.push(m.type);
+        apiBadThen.onConnectionStarted = () => ({
+            get then() {
+                throw new Error("then getter boom");
+            },
+        });
+        apiBadThen.setupWebSocketToService();
+        apiBadThen.onReceiveMessage({
+            data: JSON.stringify({
+                setupComplete: {},
+                sessionResumptionUpdate: { newHandle: "dropped" },
+            }),
+        });
+        assert.equal(apiBadThen.webSocket, null);
+        assert.deepEqual(plain(trailingHandled), ["SETUP COMPLETE"]);
+        assert.deepEqual(plain(apiBadThen.errors), ["Could not start the session: then getter boom"]);
+
+        const apiDoubleReject = makeApi();
+        apiDoubleReject.setTransportMode("websocket");
+        apiDoubleReject.onReceiveResponse = () => {};
+        apiDoubleReject.onConnectionStarted = () => ({
+            then(_onFulfilled, onRejected) {
+                onRejected(new Error("first boom"));
+                onRejected(new Error("second boom"));
+            },
+        });
+        apiDoubleReject.onReceiveMessage({
+            data: JSON.stringify({ setupComplete: {} }),
+        });
+        assert.deepEqual(plain(apiDoubleReject.errors), ["Could not start the session: first boom"]);
+
+        // 10. `this` binding is preserved on all four callbacks.
+        const apiThis = makeApi();
+        const receivers = {};
+        apiThis.transportMode = "webrtc";
+        apiThis.webRtcManager = { close: () => {} };
+        apiThis.setResumption(true, "");
+        apiThis.onTransportFallback = function () {
+            receivers.fallback = this;
+        };
+        apiThis.onReceiveResponse = function () {
+            receivers.response = this;
+        };
+        apiThis.onConnectionStarted = function () {
+            receivers.started = this;
+        };
+        apiThis.onReconnectNeeded = function () {
+            receivers.reconnect = this;
+        };
+        apiThis.setupWebSocketToService();
+        apiThis.onReceiveMessage({
+            data: JSON.stringify({
+                setupComplete: {},
+                sessionResumptionUpdate: { newHandle: "h-this" },
+            }),
+        });
+        apiThis.webSocket.onclose({ code: 1001, reason: "" });
+        assert.equal(receivers.fallback, apiThis);
+        assert.equal(receivers.response, apiThis);
+        assert.equal(receivers.started, apiThis);
+        assert.equal(receivers.reconnect, apiThis);
+
+        await new Promise((r) => setImmediate(r));
+        assert.deepEqual(unhandled, []);
+    } finally {
+        process.removeListener("unhandledRejection", onUnhandled);
+    }
+});
