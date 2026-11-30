@@ -344,6 +344,32 @@ function onTrackEnded(tracks, listener) {
     }
 }
 
+/**
+ * Stops every track on a MediaStream without letting one throwing track (or a
+ * malformed stream) abort cleanup of sibling tracks or caller state.
+ * @param {MediaStream | null | undefined} stream
+ * @param {string} label
+ */
+function stopStreamTracks(stream, label) {
+    if (!stream || typeof stream.getTracks !== "function") return;
+    let tracks;
+    try {
+        tracks = stream.getTracks();
+    } catch (error) {
+        console.error(`Error reading ${label} stream tracks:`, error);
+        return;
+    }
+    if (!tracks) return;
+    for (const track of tracks) {
+        if (!track || typeof track.stop !== "function") continue;
+        try {
+            track.stop();
+        } catch (error) {
+            console.error(`Error stopping ${label} track:`, error);
+        }
+    }
+}
+
 // How often WebSocket mode sends buffered microphone audio and camera or
 // screen frames, in ms. Below the minimums the app sends a frame per audio
 // render quantum or a 1024 px JPEG every few ms; above the audio maximum the
@@ -686,9 +712,12 @@ const FRAME_JPEG_QUALITY = 0.8;
  */
 class LiveFrameSource {
     constructor(previewVideoElement, previewCanvasElement) {
-        this.previewVideoElement = previewVideoElement;
-        this.previewCanvasElement = previewCanvasElement;
-        this.ctx = this.previewCanvasElement.getContext("2d");
+        this.previewVideoElement = previewVideoElement || null;
+        this.previewCanvasElement = previewCanvasElement || null;
+        this.ctx =
+            this.previewCanvasElement && typeof this.previewCanvasElement.getContext === "function"
+                ? this.previewCanvasElement.getContext("2d")
+                : null;
         this.stream = null;
         this.interval = null;
         this.intervalMs = 5000;
@@ -711,12 +740,14 @@ class LiveFrameSource {
         const endedTrack = videoTracks.find((track) => track.readyState === "ended");
         if (endedTrack) {
             this._detach();
-            stream.getTracks().forEach((track) => track.stop());
+            stopStreamTracks(stream, "video");
             this.onEnded(endedTrack);
             return false;
         }
         this.stream = stream;
-        this.previewVideoElement.srcObject = stream;
+        if (this.previewVideoElement) {
+            this.previewVideoElement.srcObject = stream;
+        }
         if (sendFrames) {
             this.startSendingFrames();
         }
@@ -746,36 +777,30 @@ class LiveFrameSource {
             this.interval = null;
         }
         if (!this.stream) return;
-        this.stream.getTracks().forEach((track) => track.stop());
-        if (this.previewVideoElement.srcObject === this.stream) {
+        const stream = this.stream;
+        this.stream = null;
+        if (this.previewVideoElement && this.previewVideoElement.srcObject === stream) {
             this.previewVideoElement.srcObject = null;
         }
-        this.stream = null;
+        stopStreamTracks(stream, "video");
     }
 
     /** @returns {string} A base64 JPEG of the current frame, or "" if none. */
     captureFrameB64() {
         const video = this.previewVideoElement;
-        if (!this.stream || !this.ctx || !video.videoWidth || !video.videoHeight) return "";
+        const canvas = this.previewCanvasElement;
+        if (!this.stream || !this.ctx || !canvas || !video || !video.videoWidth || !video.videoHeight) {
+            return "";
+        }
 
         const scale = Math.min(
             1,
             MAX_FRAME_DIMENSION / Math.max(video.videoWidth, video.videoHeight)
         );
-        this.previewCanvasElement.width = Math.max(1, Math.round(video.videoWidth * scale));
-        this.previewCanvasElement.height = Math.max(1, Math.round(video.videoHeight * scale));
-        this.ctx.drawImage(
-            video,
-            0,
-            0,
-            this.previewCanvasElement.width,
-            this.previewCanvasElement.height
-        );
-        return (
-            this.previewCanvasElement
-                .toDataURL("image/jpeg", FRAME_JPEG_QUALITY)
-                .split(",")[1] || ""
-        );
+        canvas.width = Math.max(1, Math.round(video.videoWidth * scale));
+        canvas.height = Math.max(1, Math.round(video.videoHeight * scale));
+        this.ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
+        return canvas.toDataURL("image/jpeg", FRAME_JPEG_QUALITY).split(",")[1] || "";
     }
 
     newFrame() {
@@ -798,11 +823,14 @@ class LiveVideoManager extends LiveFrameSource {
      * stopWebcam() ran while waiting for it.
      * @param {{sendFrames?: boolean} | null} [options] - sendFrames: send JPEG frames
      *     every intervalMs (WebSocket mode).
+     * @returns {Promise<boolean>} True if a camera stream is attached (including
+     *     when already started), false if stopWebcam() ran while waiting or the
+     *     video track had already ended.
      */
     async startWebcam(options = {}) {
         const { sendFrames = true } = options || {};
         if (this.stream) {
-            return; // Already started
+            return true; // Already started
         }
         const generation = ++this.generation;
         let stream;
@@ -812,15 +840,15 @@ class LiveVideoManager extends LiveFrameSource {
             });
         } catch (error) {
             // Abandoned (e.g. by a device change); the caller would stop the newer camera.
-            if (generation !== this.generation) return;
+            if (generation !== this.generation) return false;
             throw error;
         }
         if (generation !== this.generation) {
             // stopWebcam() was called while waiting for the camera.
-            stream.getTracks().forEach((track) => track.stop());
-            return;
+            stopStreamTracks(stream, "video");
+            return false;
         }
-        this._attach(stream, sendFrames);
+        return this._attach(stream, sendFrames);
     }
 
     stopWebcam() {
@@ -854,7 +882,7 @@ class LiveScreenManager extends LiveFrameSource {
         }
         if (generation !== this.generation) {
             // The session ended (or the camera took over) during the picker.
-            stream.getTracks().forEach((track) => track.stop());
+            stopStreamTracks(stream, "screen");
             return false;
         }
         this._detach(); // A share already running is replaced.
@@ -1460,14 +1488,23 @@ class G3RtcWebRtcManager {
         this.lastStatsTimeMs = 0;
     }
 
+    /**
+     * @param {string} sdp
+     * @param {Map<string, string> | null | undefined} midToGroupId
+     * @returns {string}
+     */
     static applyG3rtcAttributesToSdp(sdp, midToGroupId) {
+        if (typeof sdp !== "string") return "";
+        const lookup =
+            midToGroupId && typeof midToGroupId.get === "function" ? midToGroupId : null;
+        if (!lookup) return sdp;
         const lines = sdp.split("\r\n");
         const resultLines = [];
         for (const line of lines) {
             resultLines.push(line);
             if (line.startsWith("a=mid:")) {
                 const mid = line.substring(6).trim();
-                const groupId = midToGroupId.get(mid);
+                const groupId = lookup.get(mid);
                 if (groupId) {
                     resultLines.push(`a=g3rtc-attrs group-id:${groupId}`);
                 }
@@ -1484,6 +1521,7 @@ class G3RtcWebRtcManager {
      * @returns {string}
      */
     static fixAnswerSdp(sdp) {
+        if (typeof sdp !== "string") return "";
         return sdp.replace(/^a=candidate: /gm, "a=candidate:0 ");
     }
 
@@ -1708,14 +1746,14 @@ class G3RtcWebRtcManager {
         if (generation !== this.micGeneration) {
             // stopMicrophone() (mic off, Disconnect) or a newer start ran
             // while the permission prompt was open; don't send this one.
-            stream.getTracks().forEach((t) => t.stop());
+            stopStreamTracks(stream, "microphone");
             return;
         }
         // A track that ended before we attach won't fire "ended"; stop all
         // tracks on the stream and report it like a later unplug instead of
         // keeping or sending it.
         if (stream.getAudioTracks().some((track) => track.readyState === "ended")) {
-            stream.getTracks().forEach((t) => t.stop());
+            stopStreamTracks(stream, "microphone");
             this.onMicrophoneEnded();
             return;
         }
@@ -1731,7 +1769,7 @@ class G3RtcWebRtcManager {
                 if (this.micStream === stream) {
                     this.micStream = null;
                 }
-                stream.getTracks().forEach((t) => t.stop());
+                stopStreamTracks(stream, "microphone");
                 if (generation !== this.micGeneration) return;
                 throw error;
             }
@@ -1760,10 +1798,9 @@ class G3RtcWebRtcManager {
 
     stopMicrophone() {
         this.micGeneration++; // Abandons a startMicrophone() still in flight.
-        if (this.micStream) {
-            this.micStream.getTracks().forEach((t) => t.stop());
-            this.micStream = null;
-        }
+        const micStream = this.micStream;
+        this.micStream = null;
+        stopStreamTracks(micStream, "microphone");
         if (this.audioSender) {
             this.audioSender.replaceTrack(null).catch(() => {});
         }

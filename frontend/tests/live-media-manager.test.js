@@ -5012,3 +5012,204 @@ test("LiveVideoOutputManager falls back to default byte caps on NaN, non-finite,
         assert.match(limitMessages[0], /Stopped saving the avatar video at 512 MB/);
     }
 });
+
+test("G3RtcWebRtcManager.applyG3rtcAttributesToSdp and fixAnswerSdp tolerate non-string SDP and missing map", () => {
+    const { G3RtcWebRtcManager } = loadScript("live-media-manager.js", ["G3RtcWebRtcManager"], {});
+    const validSdp = "v=0\r\na=mid:0\r\na=candidate: 1 udp 1 1.2.3.4 9 typ host\r\n";
+
+    for (const badSdp of [null, undefined, 123, {}, []]) {
+        assert.equal(G3RtcWebRtcManager.fixAnswerSdp(badSdp), "");
+        assert.equal(G3RtcWebRtcManager.applyG3rtcAttributesToSdp(badSdp, new Map([["0", "g1"]])), "");
+    }
+    for (const badMap of [null, undefined, {}, "not-a-map", 42]) {
+        assert.equal(G3RtcWebRtcManager.applyG3rtcAttributesToSdp(validSdp, badMap), validSdp);
+    }
+    // Valid inputs keep working identically.
+    assert.equal(
+        G3RtcWebRtcManager.applyG3rtcAttributesToSdp("v=0\r\na=mid:0\r\n", new Map([["0", "g1"]])),
+        "v=0\r\na=mid:0\r\na=g3rtc-attrs group-id:g1\r\n"
+    );
+    assert.equal(
+        G3RtcWebRtcManager.fixAnswerSdp("a=candidate: 1 udp 1 1.2.3.4 9 typ host"),
+        "a=candidate:0 1 udp 1 1.2.3.4 9 typ host"
+    );
+});
+
+test("LiveFrameSource tolerates null preview elements and LiveVideoManager.startWebcam propagates boolean attach status", async () => {
+    const intervals = new Set();
+    const { LiveVideoManager, LiveScreenManager } = loadScript(
+        "live-media-manager.js",
+        ["LiveVideoManager", "LiveScreenManager"],
+        {
+            setInterval: (fn, ms) => {
+                const handle = { fn, ms };
+                intervals.add(handle);
+                return handle;
+            },
+            clearInterval: (handle) => intervals.delete(handle),
+        }
+    );
+
+    const fakeTrack = (readyState = "live") => ({
+        readyState,
+        stopped: false,
+        stop() {
+            this.stopped = true;
+            this.readyState = "ended";
+        },
+        addEventListener() {},
+    });
+    const makeStream = (...tracks) => ({
+        getVideoTracks: () => tracks,
+        getTracks: () => tracks,
+    });
+
+    // Null canvas element does not throw in constructor, _attach, captureFrameB64, or _detach.
+    const videoEl = { srcObject: null, videoWidth: 640, videoHeight: 480 };
+    const noCanvasCam = new LiveVideoManager(videoEl, null);
+    assert.equal(noCanvasCam.ctx, null);
+    const s1 = makeStream(fakeTrack());
+    assert.equal(noCanvasCam._attach(s1, true), true);
+    assert.equal(videoEl.srcObject, s1);
+    assert.equal(noCanvasCam.captureFrameB64(), "");
+    noCanvasCam.stopWebcam();
+    assert.equal(videoEl.srcObject, null);
+    assert.equal(noCanvasCam.stream, null);
+    assert.equal(intervals.size, 0);
+
+    // Null video element does not throw in _attach, captureFrameB64, or _detach.
+    const canvas = {
+        width: 0,
+        height: 0,
+        getContext: () => ({ drawImage() {} }),
+        toDataURL: () => "data:image/jpeg;base64,AA==",
+    };
+    const noVideoScreen = new LiveScreenManager(null, canvas);
+    const t2 = fakeTrack();
+    const s2 = makeStream(t2);
+    assert.equal(noVideoScreen._attach(s2, true), true);
+    assert.equal(noVideoScreen.captureFrameB64(), "");
+    noVideoScreen.stopCapture();
+    assert.equal(t2.stopped, true);
+    assert.equal(noVideoScreen.stream, null);
+    assert.equal(intervals.size, 0);
+
+    // LiveVideoManager.startWebcam() returns boolean matching _attach() / already-started / superseded states.
+    const devices = pendingMediaDevices();
+    const g = loadScript("live-media-manager.js", ["LiveVideoManager"], {
+        navigator: { mediaDevices: devices.mediaDevices },
+    });
+    const cam = new g.LiveVideoManager({ srcObject: null }, null);
+    const endedCalls = [];
+    cam.onEnded = (t) => endedCalls.push(t);
+
+    // Already-ended track -> returns false and invokes onEnded.
+    const endedReq = cam.startWebcam({ sendFrames: false });
+    devices.requests[0].track.readyState = "ended";
+    devices.requests[0].grant();
+    assert.equal(await endedReq, false);
+    assert.equal(cam.stream, null);
+    assert.equal(endedCalls.length, 1);
+
+    // Superseded before grant -> returns false and stops track.
+    const supersededReq = cam.startWebcam({ sendFrames: false });
+    cam.stopWebcam();
+    devices.requests[1].grant();
+    assert.equal(await supersededReq, false);
+    assert.equal(devices.requests[1].track.readyState, "ended");
+
+    // Superseded before denial -> returns false without throwing.
+    const deniedSupersededReq = cam.startWebcam({ sendFrames: false });
+    cam.stopWebcam();
+    devices.requests[2].deny("NotAllowedError");
+    assert.equal(await deniedSupersededReq, false);
+
+    // Live track -> returns true; second call while already started -> returns true.
+    const liveReq = cam.startWebcam({ sendFrames: false });
+    devices.requests[3].grant();
+    assert.equal(await liveReq, true);
+    assert.equal(await cam.startWebcam({ sendFrames: false }), true);
+    cam.stopWebcam();
+});
+
+test("throwing track.stop() in LiveFrameSource._detach() and G3RtcWebRtcManager.stopMicrophone() still finishes cleanup", async () => {
+    const errors = [];
+    const { LiveVideoManager, G3RtcWebRtcManager } = loadScript(
+        "live-media-manager.js",
+        ["LiveVideoManager", "G3RtcWebRtcManager"],
+        {
+            console: {
+                error: (...args) => errors.push(args.join(" ")),
+                log() {},
+                warn() {},
+            },
+        }
+    );
+
+    const throwingTrack = (readyState = "live") => ({
+        readyState,
+        stop() {
+            throw new Error("stop boom");
+        },
+        addEventListener() {},
+    });
+    const siblingTrack = (readyState = "live") => ({
+        readyState,
+        stopped: false,
+        stop() {
+            this.stopped = true;
+            this.readyState = "ended";
+        },
+        addEventListener() {},
+    });
+
+    // 1. LiveFrameSource._detach() clears stream, clears preview srcObject, and stops sibling tracks.
+    const videoEl = { srcObject: null };
+    const cam = new LiveVideoManager(videoEl, null);
+    const badVid = throwingTrack();
+    const okVid = siblingTrack();
+    const vidStream = {
+        getVideoTracks: () => [badVid, okVid],
+        getTracks: () => [badVid, okVid],
+    };
+    assert.equal(cam._attach(vidStream, false), true);
+    assert.equal(videoEl.srcObject, vidStream);
+    assert.doesNotThrow(() => cam.stopWebcam());
+    assert.equal(cam.stream, null);
+    assert.equal(videoEl.srcObject, null);
+    assert.equal(okVid.stopped, true);
+
+    // 2. LiveFrameSource._attach() with an already-ended track and throwing sibling stop() still calls onEnded and returns false.
+    const badEnded = throwingTrack("ended");
+    const okEnded = siblingTrack("live");
+    const endedCallbacks = [];
+    cam.onEnded = (t) => endedCallbacks.push(t);
+    const endedStream = {
+        getVideoTracks: () => [badEnded, okEnded],
+        getTracks: () => [badEnded, okEnded],
+    };
+    assert.equal(cam._attach(endedStream, false), false);
+    assert.equal(okEnded.stopped, true);
+    assert.deepEqual(endedCallbacks, [badEnded]);
+
+    // 3. G3RtcWebRtcManager.stopMicrophone() clears micStream, stops sibling tracks, and calls audioSender.replaceTrack(null).
+    const rtc = new G3RtcWebRtcManager(null);
+    const badMic = throwingTrack();
+    const okMic = siblingTrack();
+    rtc.micStream = {
+        getAudioTracks: () => [badMic, okMic],
+        getTracks: () => [badMic, okMic],
+    };
+    const replaced = [];
+    rtc.audioSender = {
+        replaceTrack(track) {
+            replaced.push(track);
+            return Promise.resolve();
+        },
+    };
+    assert.doesNotThrow(() => rtc.stopMicrophone());
+    assert.equal(rtc.micStream, null);
+    assert.equal(okMic.stopped, true);
+    assert.deepEqual(replaced, [null]);
+    assert.ok(errors.length >= 3);
+});
