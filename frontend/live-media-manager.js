@@ -574,7 +574,12 @@ class LiveAudioInputManager {
     }
 
     newAudioRecording(b64AudioData) {
-        this.onNewAudioRecordingChunk(b64AudioData);
+        invokeMediaCallback(
+            this,
+            this.onNewAudioRecordingChunk,
+            "onNewAudioRecordingChunk",
+            b64AudioData
+        );
     }
 
     recordChunk() {
@@ -1032,15 +1037,23 @@ function parseByteLimit(value, fallback) {
  */
 function invokeMediaCallback(receiver, callback, label, ...args) {
     if (typeof callback !== "function") return;
+    let handled = false;
+    /** @param {unknown} error */
+    const logOnce = (error) => {
+        if (handled) return;
+        handled = true;
+        console.error(`Error in ${label} callback:`, error);
+    };
     try {
         const result = callback.apply(receiver, args);
-        if (result && typeof result.then === "function") {
-            result.then(undefined, (error) => {
-                console.error(`Error in ${label} callback:`, error);
-            });
+        if (result && (typeof result === "object" || typeof result === "function")) {
+            const then = /** @type {{then?: unknown}} */ (result).then;
+            if (typeof then === "function") {
+                then.call(result, undefined, logOnce);
+            }
         }
     } catch (error) {
-        console.error(`Error in ${label} callback:`, error);
+        logOnce(error);
     }
 }
 
@@ -2056,7 +2069,7 @@ class G3RtcWebRtcManager {
         G3RtcWebRtcManager.showState("failed");
         this.inConnectionFailed = true;
         try {
-            this.onConnectionFailed();
+            invokeMediaCallback(this, this.onConnectionFailed, "onConnectionFailed");
         } finally {
             this.inConnectionFailed = false;
         }

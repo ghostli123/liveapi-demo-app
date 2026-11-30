@@ -1179,15 +1179,17 @@ test("onconnectionstatechange 'failed' keeps 'failed' shown across teardown clos
     assert.equal(stateEl.textContent, "failed");
     assert.deepEqual(transitions, ["connecting", "connected", "disconnected", "failed"]);
 
-    // Even if onConnectionFailed throws synchronously, inConnectionFailed resets so
-    // subsequent normal closes still mark "closed".
+    // Even if onConnectionFailed throws synchronously, the throw is suppressed
+    // and inConnectionFailed resets so subsequent normal closes still mark "closed".
     await manager.initiateSession();
     await manager.completeSession("v=0\r\n");
     manager.onConnectionFailed = () => {
+        manager.close({ markClosed: true });
         throw new Error("boom");
     };
-    assert.throws(() => setState("failed"), /boom/);
+    assert.doesNotThrow(() => setState("failed"));
     assert.equal(stateEl.textContent, "failed");
+    assert.equal(manager.inConnectionFailed, false);
     manager.close({ markClosed: true });
     assert.equal(stateEl.textContent, "closed");
     if (origDesc) Object.defineProperty(stateEl, "textContent", origDesc);
@@ -3127,17 +3129,25 @@ test("recordChunk sends the buffered samples as base64 16-bit little-endian PCM"
 });
 
 test("recordChunk clears pcmData before invoking onNewAudioRecordingChunk so a throw does not re-send stale audio", () => {
-    const context = loadScript("live-media-manager.js", ["LiveAudioInputManager"], { btoa });
+    const errors = [];
+    const context = loadScript("live-media-manager.js", ["LiveAudioInputManager"], {
+        btoa,
+        console: { error: (...args) => errors.push(args.join(" ")), warn() {}, log() {} },
+    });
     const manager = new context.LiveAudioInputManager();
     const sent = [];
     let shouldThrow = true;
+    let lengthDuringCallback = -1;
     manager.onNewAudioRecordingChunk = (b64AudioData) => {
+        lengthDuringCallback = manager.pcmData.length;
         if (shouldThrow) throw new Error("send failed");
         sent.push(b64AudioData);
     };
     manager.pcmData.push(100, 200);
-    assert.throws(() => manager.recordChunk(), /send failed/);
+    assert.doesNotThrow(() => manager.recordChunk());
+    assert.equal(lengthDuringCallback, 0);
     assert.equal(manager.pcmData.length, 0);
+    assert.ok(errors.some((line) => line.includes("onNewAudioRecordingChunk") && line.includes("send failed")));
 
     shouldThrow = false;
     manager.pcmData.push(300, 400);
@@ -6202,5 +6212,256 @@ test("base64ToArrayBuffer() falls back to globalThis.atob without window, honors
             name: "TypeError",
             message: /Base64 data must be a string/,
         });
+    }
+});
+
+test("onNewAudioRecordingChunk and onConnectionFailed guard throwing, rejecting, thenable, and non-function callbacks", async () => {
+    const loggedErrors = [];
+    const unhandled = [];
+    const onUnhandled = (reason) => unhandled.push(reason);
+    process.on("unhandledRejection", onUnhandled);
+    const settle = () => new Promise((resolve) => setTimeout(resolve, 20));
+
+    try {
+        const callbacksFor = (label) => [
+            null,
+            undefined,
+            "not-a-function",
+            () => {
+                throw new Error(`${label} sync boom`);
+            },
+            async () => {
+                throw new Error(`${label} async boom`);
+            },
+            () => {
+                let thenReads = 0;
+                return {
+                    get then() {
+                        thenReads++;
+                        if (thenReads > 1) throw new Error(`${label} double-read`);
+                        throw new Error(`${label} getter boom`);
+                    },
+                };
+            },
+            () => ({
+                then(_onFulfilled, onRejected) {
+                    onRejected(new Error(`${label} double-reject-1`));
+                    onRejected(new Error(`${label} double-reject-2`));
+                    throw new Error(`${label} sync-after-reject`);
+                },
+            }),
+        ];
+
+        // 1. LiveAudioInputManager.onNewAudioRecordingChunk across recordChunk(),
+        //    setInterval tick, and the worklet backstop flush.
+        {
+            const processors = [];
+            const intervals = [];
+            const track = fakeTrack();
+            const stream = { getTracks: () => [track], getAudioTracks: () => [track] };
+            class FakeAudioContext {
+                constructor() {
+                    this.state = "running";
+                    this.audioWorklet = { addModule: async () => {} };
+                }
+                createMediaStreamSource() {
+                    return { connect() {} };
+                }
+                close() {
+                    this.state = "closed";
+                    return Promise.resolve();
+                }
+            }
+            class FakeAudioWorkletNode {
+                constructor() {
+                    this.port = { onmessage: null, postMessage() {} };
+                    this.onprocessorerror = null;
+                    processors.push(this);
+                }
+                disconnect() {}
+            }
+            const { LiveAudioInputManager } = loadScript("live-media-manager.js", ["LiveAudioInputManager"], {
+                btoa,
+                AudioContext: FakeAudioContext,
+                AudioWorkletNode: FakeAudioWorkletNode,
+                navigator: { mediaDevices: { getUserMedia: async () => stream } },
+                setInterval: (fn) => {
+                    intervals.push(fn);
+                    return intervals.length;
+                },
+                clearInterval() {},
+                console: {
+                    error: (...args) => loggedErrors.push(args.join(" ")),
+                    warn() {},
+                    log() {},
+                },
+            });
+
+            const input = new LiveAudioInputManager();
+            input.intervalMs = 100;
+            await input.connectMicrophone();
+            const intervalTick = intervals.at(-1);
+            const processor = processors.at(-1);
+
+            for (const cb of callbacksFor("audio-direct")) {
+                input.onNewAudioRecordingChunk = cb;
+                input.pcmData.push(1, 2);
+                assert.doesNotThrow(() => input.recordChunk());
+                assert.equal(input.pcmData.length, 0);
+            }
+            for (const cb of callbacksFor("audio-interval")) {
+                input.onNewAudioRecordingChunk = cb;
+                input.pcmData.push(3, 4);
+                assert.doesNotThrow(() => intervalTick());
+                assert.equal(input.pcmData.length, 0);
+            }
+            for (const cb of callbacksFor("audio-backstop")) {
+                input.onNewAudioRecordingChunk = cb;
+                // 2 * (16000 * 100 / 1000) = 3200 samples triggers the backstop flush.
+                assert.doesNotThrow(() => processor.port.onmessage({ data: new Array(3200).fill(5) }));
+                assert.equal(input.pcmData.length, 0);
+            }
+
+            // Valid callback receives the manager as `this` and the encoded base64 PCM.
+            let gotThis = null;
+            let gotChunk = null;
+            input.onNewAudioRecordingChunk = function (chunk) {
+                gotThis = this;
+                gotChunk = chunk;
+            };
+            input.pcmData.push(100, 200);
+            input.recordChunk();
+            assert.equal(gotThis, input);
+            const expected = Buffer.alloc(4);
+            expected.writeInt16LE(100, 0);
+            expected.writeInt16LE(200, 2);
+            assert.equal(gotChunk, expected.toString("base64"));
+            input.disconnectMicrophone();
+        }
+
+        // 2. G3RtcWebRtcManager.onConnectionFailed via onconnectionstatechange and connectTimer.
+        {
+            const timeouts = new Map();
+            let pc;
+            class FakePeerConnection {
+                constructor() {
+                    pc = this;
+                    this.iceGatheringState = "complete";
+                    this.connectionState = "new";
+                    this.localDescription = { sdp: "v=0\r\n" };
+                }
+                createDataChannel() {
+                    return { close() {} };
+                }
+                addTransceiver() {
+                    return { sender: { replaceTrack: async () => {} }, receiver: { track: {} }, mid: null };
+                }
+                async setLocalDescription() {}
+                async setRemoteDescription() {}
+                close() {}
+            }
+            const stateEl = { textContent: "idle" };
+            const { G3RtcWebRtcManager } = loadScript("live-media-manager.js", ["G3RtcWebRtcManager"], {
+                document: { getElementById: (id) => (id === "webrtc-state" ? stateEl : null) },
+                RTCPeerConnection: FakePeerConnection,
+                MediaStream: class {
+                    addTrack() {}
+                },
+                randomId: () => "id",
+                setTimeout: (fn, ms) => {
+                    const id = {};
+                    timeouts.set(id, { fn, ms });
+                    return id;
+                },
+                clearTimeout: (id) => timeouts.delete(id),
+                setInterval: () => ({}),
+                clearInterval: () => {},
+                performance: { now: () => 0 },
+                console: {
+                    error: (...args) => loggedErrors.push(args.join(" ")),
+                    warn() {},
+                    log() {},
+                },
+            });
+
+            const fireConnectTimeout = () => {
+                for (const [id, { fn, ms }] of timeouts) {
+                    if (ms === 15000) {
+                        timeouts.delete(id);
+                        fn();
+                    }
+                }
+            };
+
+            const rtc = new G3RtcWebRtcManager(null);
+            for (const cb of callbacksFor("rtc-state")) {
+                await rtc.initiateSession();
+                await rtc.completeSession("v=0\r\n");
+                rtc.onConnectionFailed = cb;
+                pc.connectionState = "failed";
+                assert.doesNotThrow(() => pc.onconnectionstatechange());
+                assert.equal(stateEl.textContent, "failed");
+                assert.equal(rtc.inConnectionFailed, false);
+                rtc.close({ markClosed: true });
+                assert.equal(stateEl.textContent, "closed");
+            }
+            for (const cb of callbacksFor("rtc-timer")) {
+                await rtc.initiateSession();
+                await rtc.completeSession("v=0\r\n");
+                rtc.onConnectionFailed = cb;
+                pc.connectionState = "connecting";
+                pc.onconnectionstatechange();
+                assert.doesNotThrow(() => fireConnectTimeout());
+                assert.equal(stateEl.textContent, "failed");
+                assert.equal(rtc.inConnectionFailed, false);
+                rtc.close({ markClosed: true });
+                assert.equal(stateEl.textContent, "closed");
+            }
+
+            // Synchronous close() inside a throwing onConnectionFailed keeps "failed",
+            // then resets inConnectionFailed so a subsequent close() shows "closed".
+            await rtc.initiateSession();
+            await rtc.completeSession("v=0\r\n");
+            let gotRtcThis = null;
+            rtc.onConnectionFailed = function () {
+                gotRtcThis = this;
+                this.close({ markClosed: true });
+                throw new Error("rtc-close-then-throw boom");
+            };
+            pc.connectionState = "failed";
+            assert.doesNotThrow(() => pc.onconnectionstatechange());
+            assert.equal(gotRtcThis, rtc);
+            assert.equal(stateEl.textContent, "failed");
+            assert.equal(rtc.inConnectionFailed, false);
+            rtc.close({ markClosed: true });
+            assert.equal(stateEl.textContent, "closed");
+        }
+
+        await settle();
+        assert.deepEqual(unhandled, []);
+        for (const prefix of ["audio-direct", "audio-interval", "audio-backstop", "rtc-state", "rtc-timer"]) {
+            assert.ok(loggedErrors.some((line) => line.includes(`${prefix} sync boom`)), `expected sync log for ${prefix}`);
+            assert.ok(loggedErrors.some((line) => line.includes(`${prefix} async boom`)), `expected async log for ${prefix}`);
+            assert.ok(loggedErrors.some((line) => line.includes(`${prefix} getter boom`)), `expected getter log for ${prefix}`);
+            assert.ok(
+                loggedErrors.some((line) => line.includes(`${prefix} double-reject-1`)),
+                `expected first reject log for ${prefix}`
+            );
+            assert.ok(
+                !loggedErrors.some((line) => line.includes(`${prefix} double-reject-2`)),
+                `expected second reject suppressed for ${prefix}`
+            );
+            assert.ok(
+                !loggedErrors.some((line) => line.includes(`${prefix} sync-after-reject`)),
+                `expected post-reject throw suppressed for ${prefix}`
+            );
+            assert.ok(
+                !loggedErrors.some((line) => line.includes(`${prefix} double-read`)),
+                `expected .then getter read once for ${prefix}`
+            );
+        }
+        assert.ok(loggedErrors.some((line) => line.includes("rtc-close-then-throw boom")));
+    } finally {
+        process.off("unhandledRejection", onUnhandled);
     }
 });
