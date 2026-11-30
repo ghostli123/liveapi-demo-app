@@ -796,10 +796,11 @@ class LiveVideoManager extends LiveFrameSource {
     /**
      * Opens the camera. Throws if the camera can't be opened, unless
      * stopWebcam() ran while waiting for it.
-     * @param {{sendFrames?: boolean}} [options] - sendFrames: send JPEG frames
+     * @param {{sendFrames?: boolean} | null} [options] - sendFrames: send JPEG frames
      *     every intervalMs (WebSocket mode).
      */
-    async startWebcam({ sendFrames = true } = {}) {
+    async startWebcam(options = {}) {
+        const { sendFrames = true } = options || {};
         if (this.stream) {
             return; // Already started
         }
@@ -836,12 +837,13 @@ class LiveScreenManager extends LiveFrameSource {
 
     /**
      * Asks the user for a screen to share. Throws if they cancel.
-     * @param {{sendFrames?: boolean}} [options] - See LiveVideoManager.startWebcam.
+     * @param {{sendFrames?: boolean} | null} [options] - See LiveVideoManager.startWebcam.
      * @returns {Promise<boolean>} False if stopCapture() or a newer
      *     startCapture() ran while the picker was open, or the picked video
      *     track had already ended; the pick, or the picker's failure, is dropped.
      */
-    async startCapture({ sendFrames = true } = {}) {
+    async startCapture(options = {}) {
+        const { sendFrames = true } = options || {};
         const generation = ++this.generation;
         let stream;
         try {
@@ -927,14 +929,39 @@ function mediaErrorName(error) {
     }
 }
 
+/**
+ * Normalizes an in-memory byte cap. Non-numbers, non-finite values (NaN,
+ * Infinity), and non-positive values (<= 0) fall back to `fallback` so memory
+ * caps cannot be bypassed or report negative sizes.
+ * @param {unknown} value
+ * @param {number} fallback
+ * @returns {number}
+ */
+function parseByteLimit(value, fallback) {
+    return typeof value === "number" && Number.isFinite(value) && value > 0 ? value : fallback;
+}
+
+/**
+ * Looks up a DOM element by id when running in a browser document.
+ * @param {string} id
+ * @returns {HTMLElement | null}
+ */
+function getDocumentElementById(id) {
+    return typeof document !== "undefined" &&
+        document &&
+        typeof document.getElementById === "function"
+        ? document.getElementById(id)
+        : null;
+}
+
 /** @returns {HTMLVideoElement | null} The avatar's <video>, shared by both transports. */
 function getAvatarVideoElement() {
-    return /** @type {HTMLVideoElement | null} */ (document.getElementById("video_player"));
+    return /** @type {HTMLVideoElement | null} */ (getDocumentElementById("video_player"));
 }
 
 /** @returns {HTMLImageElement | null} Shows avatar JPEG frames (WebSocket mode). */
 function getAvatarFrameElement() {
-    return /** @type {HTMLImageElement | null} */ (document.getElementById("avatar_frame_img"));
+    return /** @type {HTMLImageElement | null} */ (getDocumentElementById("avatar_frame_img"));
 }
 
 /** Plays the avatar's fragmented-MP4 stream (WebSocket mode) through MSE. */
@@ -1058,21 +1085,21 @@ class LiveVideoOutputManager {
     }
 
     attachVideoListeners(video) {
-        if (this.videoListenersAttached) return;
+        if (!video || this.videoListenersAttached) return;
         this.videoListenersAttached = true;
 
         video.addEventListener('waiting', () => {
-            const downloadSpeedElement = document.getElementById('download-speed');
+            const downloadSpeedElement = getDocumentElementById('download-speed');
             const downloadKBps = downloadSpeedElement ? Number(downloadSpeedElement.textContent) || 0 : 0;
             const bitrate = downloadKBps * 1024 * 8 * 0.5;
-            const recommendedBitrateElement = document.getElementById('recommended-video-bitrate');
+            const recommendedBitrateElement = getDocumentElementById('recommended-video-bitrate');
             if (recommendedBitrateElement) {
                 recommendedBitrateElement.textContent = bitrate.toFixed(2);
             }
         });
 
         video.addEventListener('playing', () => {
-            const recommendedBitrateElement = document.getElementById('recommended-video-bitrate');
+            const recommendedBitrateElement = getDocumentElementById('recommended-video-bitrate');
             if (recommendedBitrateElement) {
                 recommendedBitrateElement.textContent = "0";
             }
@@ -1113,7 +1140,14 @@ class LiveVideoOutputManager {
         ) {
             let imgEl = getAvatarFrameElement();
             const video = getAvatarVideoElement();
-            if (!imgEl && video && video.parentElement) {
+            if (
+                !imgEl &&
+                video &&
+                video.parentElement &&
+                typeof document !== "undefined" &&
+                document &&
+                typeof document.createElement === "function"
+            ) {
                 imgEl = document.createElement("img");
                 imgEl.id = "avatar_frame_img";
                 imgEl.style.width = "100%";
@@ -1146,10 +1180,11 @@ class LiveVideoOutputManager {
             this.failPlayback(this.unplayableDetail, VIDEO_UNSUPPORTED_MESSAGE);
             return;
         }
-        if (this.queuedBytes + arrayBuffer.byteLength > this.maxQueuedBytes) {
+        const maxQueuedBytes = parseByteLimit(this.maxQueuedBytes, MAX_QUEUED_VIDEO_BYTES);
+        if (this.queuedBytes + arrayBuffer.byteLength > maxQueuedBytes) {
             const detail = this.initialized
-                ? `Video buffer queue exceeded ${this.maxQueuedBytes} bytes`
-                : `MediaSource did not open before queued video exceeded ${this.maxQueuedBytes} bytes`;
+                ? `Video buffer queue exceeded ${maxQueuedBytes} bytes`
+                : `MediaSource did not open before queued video exceeded ${maxQueuedBytes} bytes`;
             const userMessage = this.initialized ? VIDEO_STOPPED_MESSAGE : VIDEO_UNSUPPORTED_MESSAGE;
             this.failPlayback(detail, userMessage);
             return;
@@ -1292,12 +1327,13 @@ class LiveVideoOutputManager {
      * @param {ArrayBuffer} chunk
      */
     recordChunk(chunk) {
-        if (this.recordedBytes + chunk.byteLength > this.maxRecordedBytes) {
+        const maxRecordedBytes = parseByteLimit(this.maxRecordedBytes, MAX_RECORDED_VIDEO_BYTES);
+        if (this.recordedBytes + chunk.byteLength > maxRecordedBytes) {
             this.recordingLimitReached = true;
             // Ends the file like Disconnect does, between two chunks; this
             // stream's later chunks are all left out.
             this.finishRecording();
-            const megabytes = Math.round(this.maxRecordedBytes / (1024 * 1024));
+            const megabytes = Math.round(maxRecordedBytes / (1024 * 1024));
             this.onRecordingLimit(
                 `Stopped saving the avatar video at ${megabytes} MB to keep the page from running out of ` +
                     "memory. The video so far is saved when you disconnect."
@@ -1363,7 +1399,7 @@ class LiveVideoOutputManager {
         this.queuedBytes = 0;
         this.clearRecordedChunks();
         // Derived from the ended stream's stalls; the next one starts fresh.
-        const recommendedBitrateElement = document.getElementById("recommended-video-bitrate");
+        const recommendedBitrateElement = getDocumentElementById("recommended-video-bitrate");
         if (recommendedBitrateElement) recommendedBitrateElement.textContent = "--";
         this.sourceBuffer = null;
         this.mediaSource = null;
@@ -1956,11 +1992,7 @@ class G3RtcWebRtcManager {
      * @returns {HTMLElement | null}
      */
     static _getElementById(id) {
-        return typeof document !== "undefined" &&
-            document &&
-            typeof document.getElementById === "function"
-            ? document.getElementById(id)
-            : null;
+        return getDocumentElementById(id);
     }
 
     /** Shows the connection state in the metrics panel. */

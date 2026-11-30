@@ -4842,3 +4842,173 @@ test("LiveAudioOutputManager.resume() bumps generation when clearing backoff so 
         process.off("unhandledRejection", onUnhandled);
     }
 });
+
+test("LiveVideoOutputManager and avatar DOM helpers tolerate an absent or partial document", () => {
+    const errors = [];
+    const g = loadScript(
+        "live-media-manager.js",
+        ["LiveVideoOutputManager", "getAvatarVideoElement", "getAvatarFrameElement"],
+        {
+            window: {
+                MediaSource: class {
+                    static isTypeSupported() {
+                        return true;
+                    }
+                },
+                atob,
+            },
+            URL: { createObjectURL: () => "blob:1", revokeObjectURL() {} },
+            console: {
+                error: (...args) => errors.push(args.join(" ")),
+                warn() {},
+                log() {},
+            },
+        }
+    );
+
+    assert.equal(g.getAvatarVideoElement(), null);
+    assert.equal(g.getAvatarFrameElement(), null);
+
+    const manager = new g.LiveVideoOutputManager();
+    const userErrors = [];
+    manager.onPlaybackError = (message) => userErrors.push(message);
+
+    assert.doesNotThrow(() => manager.hideAvatarFrame());
+    assert.doesNotThrow(() => manager.initMediaSource());
+    assert.equal(manager.playbackFailed, true);
+    assert.deepEqual(userErrors, []);
+    assert.ok(errors.some((line) => line.includes("video_player element not found")));
+    assert.doesNotThrow(() => manager.playVideoChunk("AQID", "image/jpeg"));
+    assert.doesNotThrow(() => manager.resetPlayer());
+    assert.equal(manager.playbackFailed, false);
+
+    // attachVideoListeners(null) is a no-op and does not flip videoListenersAttached.
+    assert.doesNotThrow(() => manager.attachVideoListeners(null));
+    assert.equal(manager.videoListenersAttached, false);
+
+    const listeners = {};
+    const videoEl = {
+        addEventListener: (type, fn) => {
+            listeners[type] = fn;
+        },
+    };
+    manager.attachVideoListeners(videoEl);
+    assert.equal(manager.videoListenersAttached, true);
+    assert.doesNotThrow(() => listeners.waiting());
+    assert.doesNotThrow(() => listeners.playing());
+
+    // Partial document with getElementById returning a video element but no createElement().
+    const videoWithParent = { style: { display: "block" }, parentElement: { appendChild() {} } };
+    const partial = loadScript("live-media-manager.js", ["LiveVideoOutputManager"], {
+        document: {
+            getElementById: (id) => (id === "video_player" ? videoWithParent : null),
+        },
+        window: { atob },
+    });
+    const partialManager = new partial.LiveVideoOutputManager();
+    assert.doesNotThrow(() => partialManager.playVideoChunk("AQID", "image/jpeg"));
+    assert.equal(videoWithParent.style.display, "none");
+});
+
+test("LiveVideoManager.startWebcam(null) and LiveScreenManager.startCapture(null) fall back to default options", async () => {
+    const devices = pendingMediaDevices();
+    const intervals = new Set();
+    const { LiveVideoManager, LiveScreenManager } = loadScript(
+        "live-media-manager.js",
+        ["LiveVideoManager", "LiveScreenManager"],
+        {
+            navigator: {
+                mediaDevices: {
+                    getUserMedia: (c) => devices.mediaDevices.getUserMedia(c),
+                    getDisplayMedia: (c) => devices.mediaDevices.getUserMedia(c),
+                },
+            },
+            setInterval: (fn, ms) => {
+                const handle = { fn, ms };
+                intervals.add(handle);
+                return handle;
+            },
+            clearInterval: (handle) => intervals.delete(handle),
+        }
+    );
+    const canvas = { getContext: () => ({ drawImage() {} }) };
+    const camVideo = { srcObject: null };
+    const screenVideo = { srcObject: null };
+    const camera = new LiveVideoManager(camVideo, canvas);
+    const screen = new LiveScreenManager(screenVideo, canvas);
+
+    const camStarting = camera.startWebcam(null);
+    devices.requests[0].grant();
+    await camStarting;
+    assert.ok(camera.stream);
+    assert.equal(camVideo.srcObject, camera.stream);
+    assert.equal(intervals.size, 1);
+    camera.stopWebcam();
+    assert.equal(intervals.size, 0);
+
+    const screenStarting = screen.startCapture(null);
+    devices.requests[1].grant();
+    assert.equal(await screenStarting, true);
+    assert.ok(screen.stream);
+    assert.equal(screenVideo.srcObject, screen.stream);
+    assert.equal(intervals.size, 1);
+    screen.stopCapture();
+    assert.equal(intervals.size, 0);
+});
+
+test("LiveVideoOutputManager falls back to default byte caps on NaN, non-finite, non-positive, or non-numeric limits", () => {
+    const DEFAULT_QUEUE_CAP = 16 * 1024 * 1024;
+    const DEFAULT_RECORD_CAP = 512 * 1024 * 1024;
+    const badLimits = [NaN, Infinity, -Infinity, 0, -1, -2 * 1024 * 1024, null, undefined, "100", {}];
+
+    for (const bad of badLimits) {
+        // 1. maxQueuedBytes falls back to 16 MiB: small chunks don't fail prematurely,
+        //    and crossing 16 MiB still enforces the cap (no NaN/Infinity bypass).
+        const logged = [];
+        const { LiveVideoOutputManager } = loadScript("live-media-manager.js", ["LiveVideoOutputManager"], {
+            window: { atob },
+            console: {
+                error: (...args) => logged.push(args.join(" ")),
+                warn() {},
+                log() {},
+            },
+        });
+        const queueMgr = new LiveVideoOutputManager();
+        const queueErrors = [];
+        queueMgr.onPlaybackError = (message) => queueErrors.push(message);
+        queueMgr.maxQueuedBytes = bad;
+
+        queueMgr.playVideoChunk("AQIDBA==", "video/mp4"); // 4 bytes
+        assert.equal(queueMgr.playbackFailed, false, `maxQueuedBytes=${String(bad)} must not fail on 4 bytes`);
+        assert.equal(queueMgr.queuedBytes, 4);
+        assert.deepEqual(queueErrors, []);
+
+        queueMgr.queuedBytes = DEFAULT_QUEUE_CAP - 2;
+        queueMgr.playVideoChunk("AQIDBA==", "video/mp4"); // +4 bytes > 16 MiB
+        assert.equal(queueMgr.playbackFailed, true, `maxQueuedBytes=${String(bad)} must enforce 16 MiB cap`);
+        assert.equal(queueErrors.length, 1);
+        assert.ok(
+            logged.some((line) => line.includes(`exceeded ${DEFAULT_QUEUE_CAP} bytes`)),
+            `expected default cap in error log for maxQueuedBytes=${String(bad)}, got ${JSON.stringify(logged)}`
+        );
+
+        // 2. maxRecordedBytes falls back to 512 MiB: small chunks record normally without
+        //    negative MB messages, and crossing 512 MiB triggers the 512 MB limit notice.
+        const recMgr = new LiveVideoOutputManager();
+        const limitMessages = [];
+        recMgr.recordingEnabled = true;
+        recMgr.onRecordingLimit = (message) => limitMessages.push(message);
+        recMgr.maxRecordedBytes = bad;
+
+        recMgr.playVideoChunk("AQIDBA==", "video/mp4"); // 4 bytes
+        assert.equal(recMgr.recordingLimitReached, false, `maxRecordedBytes=${String(bad)} must not trip on 4 bytes`);
+        assert.equal(recMgr.recordedBytes, 4);
+        assert.deepEqual(limitMessages, []);
+
+        recMgr.recordedBytes = DEFAULT_RECORD_CAP - 2;
+        recMgr.playVideoChunk("AQIDBA==", "video/mp4"); // +4 bytes > 512 MiB
+        assert.equal(recMgr.recordingLimitReached, true, `maxRecordedBytes=${String(bad)} must enforce 512 MiB cap`);
+        assert.equal(limitMessages.length, 1);
+        assert.match(limitMessages[0], /Stopped saving the avatar video at 512 MB/);
+    }
+});
