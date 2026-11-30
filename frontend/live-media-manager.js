@@ -1111,6 +1111,22 @@ function getAvatarFrameElement() {
     return /** @type {HTMLImageElement | null} */ (getDocumentElementById("avatar_frame_img"));
 }
 
+/**
+ * Revokes an object URL when `URL.revokeObjectURL` is available, suppressing
+ * errors so player reset and re-initialization always complete.
+ * @param {string | null | undefined} url
+ */
+function revokeObjectUrl(url) {
+    if (!url || typeof URL === "undefined" || !URL || typeof URL.revokeObjectURL !== "function") {
+        return;
+    }
+    try {
+        URL.revokeObjectURL(url);
+    } catch (e) {
+        console.warn("Error revoking object URL:", e);
+    }
+}
+
 /** Plays the avatar's fragmented-MP4 stream (WebSocket mode) through MSE. */
 class LiveVideoOutputManager {
     constructor() {
@@ -1158,10 +1174,17 @@ class LiveVideoOutputManager {
     /** Hides and clears the JPEG avatar frame image, if one was created. */
     hideAvatarFrame() {
         const imgEl = getAvatarFrameElement();
-        if (imgEl) {
-            imgEl.style.display = "none";
+        if (!imgEl) return;
+        try {
+            if (imgEl.style) imgEl.style.display = "none";
+        } catch (e) {
+            console.warn("hideAvatarFrame style warning:", e);
+        }
+        try {
             // Not `src = ""`, which resolves to the page URL and fires an image error event.
-            imgEl.removeAttribute("src");
+            if (typeof imgEl.removeAttribute === "function") imgEl.removeAttribute("src");
+        } catch (e) {
+            console.warn("hideAvatarFrame removeAttribute warning:", e);
         }
     }
 
@@ -1177,10 +1200,9 @@ class LiveVideoOutputManager {
         this.initialized = false;
         this.playbackFailed = false;
         this.unplayableDetail = null;
-        if (this.objectUrl) {
-            URL.revokeObjectURL(this.objectUrl);
-            this.objectUrl = null;
-        }
+        const previousObjectUrl = this.objectUrl;
+        this.objectUrl = null;
+        revokeObjectUrl(previousObjectUrl);
         this.hideAvatarFrame();
 
         const video = getAvatarVideoElement();
@@ -1525,13 +1547,31 @@ class LiveVideoOutputManager {
     }
 
     resetPlayer() {
-        if (this.mediaSource && this.mediaSource.readyState === "open") {
+        const mediaSource = this.mediaSource;
+        const sourceBuffer = this.sourceBuffer;
+        const objectUrl = this.objectUrl;
+        // Clear player state before calling into MediaSource / DOM / URL APIs
+        // so synchronous event handlers or throws cannot leave stale MSE state
+        // or re-enter processQueue().
+        this.sourceBuffer = null;
+        this.mediaSource = null;
+        this.objectUrl = null;
+        this.initialized = false;
+        this.playbackFailed = false;
+        this.unplayableDetail = null;
+        this.chunkQueue = [];
+        this.queuedBytes = 0;
+        this.clearRecordedChunks();
+
+        if (mediaSource) {
             try {
                 // endOfStream() throws while an append is in progress.
-                if (this.sourceBuffer && this.sourceBuffer.updating) {
-                    this.sourceBuffer.abort();
+                if (mediaSource.readyState === "open") {
+                    if (sourceBuffer && sourceBuffer.updating) {
+                        sourceBuffer.abort();
+                    }
+                    mediaSource.endOfStream();
                 }
-                this.mediaSource.endOfStream();
             } catch (e) {
                 console.warn("resetPlayer endOfStream warning:", e);
             }
@@ -1539,32 +1579,53 @@ class LiveVideoOutputManager {
         this.hideAvatarFrame();
         const video = getAvatarVideoElement();
         if (video) {
-            video.style.display = "block";
+            try {
+                if (video.style) video.style.display = "block";
+            } catch (e) {
+                console.warn("resetPlayer video style warning:", e);
+            }
             // Ending the stream doesn't stop playback: without this, the
             // buffered tail keeps playing, sound included, after Disconnect.
             // A WebRTC stream is on srcObject, which the WebRTC manager clears.
-            if (this.objectUrl && video.getAttribute("src") === this.objectUrl) {
-                video.pause();
-                // Not `src = ""`, which makes Firefox try to load the page as media.
-                video.removeAttribute("src");
-                video.load();
+            let hasMatchingSrc = false;
+            if (objectUrl) {
+                try {
+                    hasMatchingSrc =
+                        typeof video.getAttribute === "function" &&
+                        video.getAttribute("src") === objectUrl;
+                } catch (e) {
+                    console.warn("resetPlayer video getAttribute warning:", e);
+                }
+            }
+            if (hasMatchingSrc) {
+                try {
+                    if (typeof video.pause === "function") video.pause();
+                } catch (e) {
+                    console.warn("resetPlayer video pause warning:", e);
+                }
+                try {
+                    // Not `src = ""`, which makes Firefox try to load the page as media.
+                    if (typeof video.removeAttribute === "function") video.removeAttribute("src");
+                } catch (e) {
+                    console.warn("resetPlayer video removeAttribute warning:", e);
+                }
+                try {
+                    if (typeof video.load === "function") video.load();
+                } catch (e) {
+                    console.warn("resetPlayer video load warning:", e);
+                }
             }
         }
-        if (this.objectUrl) {
-            URL.revokeObjectURL(this.objectUrl);
-            this.objectUrl = null;
-        }
-        this.chunkQueue = [];
-        this.queuedBytes = 0;
-        this.clearRecordedChunks();
+        revokeObjectUrl(objectUrl);
         // Derived from the ended stream's stalls; the next one starts fresh.
         const recommendedBitrateElement = getDocumentElementById("recommended-video-bitrate");
-        if (recommendedBitrateElement) recommendedBitrateElement.textContent = "--";
-        this.sourceBuffer = null;
-        this.mediaSource = null;
-        this.initialized = false;
-        this.playbackFailed = false;
-        this.unplayableDetail = null;
+        if (recommendedBitrateElement) {
+            try {
+                recommendedBitrateElement.textContent = "--";
+            } catch (e) {
+                console.warn("resetPlayer bitrate element warning:", e);
+            }
+        }
     }
 
     static base64ToArrayBuffer(base64) {

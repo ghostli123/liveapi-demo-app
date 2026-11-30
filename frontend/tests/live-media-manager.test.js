@@ -6759,3 +6759,292 @@ test("initMediaSource and completeSession guard sync video.play() throws, non-Pr
         process.off("unhandledRejection", onUnhandled);
     }
 });
+
+test("LiveVideoOutputManager resetPlayer() and initMediaSource() complete state reset when DOM/URL teardown throws", () => {
+    const makeEnv = ({
+        throwPause = false,
+        throwRemoveSrc = false,
+        throwLoad = false,
+        throwGetAttr = false,
+        throwVideoStyle = false,
+        throwImgRemove = false,
+        throwRevoke = false,
+        omitRevoke = false,
+        throwBitrate = false,
+        throwReadyState = false,
+        omitVideoMethods = false,
+        fireUpdateEndOnAbort = false,
+    } = {}) => {
+        let urls = 0;
+        const calls = {
+            pauses: 0,
+            removedVideoSrc: 0,
+            loads: 0,
+            revoked: [],
+            appended: [],
+            warnings: [],
+        };
+        let currentVideoSrc = null;
+        const imgEl = {
+            style: { display: "block" },
+            removeAttribute(attr) {
+                if (throwImgRemove) throw new Error(`img removeAttribute(${attr}) boom`);
+                if (attr === "src") this.src = null;
+            },
+            src: "data:image/jpeg;base64,AAAA",
+        };
+        const videoEl = {
+            src: "",
+            addEventListener() {},
+            play: () => Promise.resolve(),
+        };
+        let videoStyleObj = { display: "none" };
+        let armVideoStyleThrow = false;
+        Object.defineProperty(videoEl, "style", {
+            get() {
+                if (throwVideoStyle && armVideoStyleThrow) throw new Error("video.style boom");
+                return videoStyleObj;
+            },
+            set(v) {
+                videoStyleObj = v;
+            },
+            configurable: true,
+        });
+        Object.defineProperty(videoEl, "src", {
+            get: () => currentVideoSrc,
+            set: (v) => {
+                currentVideoSrc = v;
+            },
+            configurable: true,
+        });
+        if (!omitVideoMethods) {
+            videoEl.getAttribute = (attr) => {
+                if (throwGetAttr) throw new Error(`getAttribute(${attr}) boom`);
+                return attr === "src" ? currentVideoSrc : null;
+            };
+            videoEl.pause = () => {
+                calls.pauses++;
+                if (throwPause) throw new Error("pause boom");
+            };
+            videoEl.removeAttribute = (attr) => {
+                calls.removedVideoSrc++;
+                if (throwRemoveSrc) throw new Error(`removeAttribute(${attr}) boom`);
+                if (attr === "src") currentVideoSrc = null;
+            };
+            videoEl.load = () => {
+                calls.loads++;
+                if (throwLoad) throw new Error("load boom");
+            };
+        }
+
+        const bitrateEl = {};
+        let bitrateText = "12345.00";
+        Object.defineProperty(bitrateEl, "textContent", {
+            get: () => bitrateText,
+            set: (v) => {
+                if (throwBitrate) throw new Error("bitrate textContent boom");
+                bitrateText = v;
+            },
+            configurable: true,
+        });
+
+        const mediaSources = [];
+        class FakeMediaSource {
+            static isTypeSupported() {
+                return true;
+            }
+            constructor() {
+                this._readyState = "closed";
+                this.listeners = {};
+                this.sourceBuffer = null;
+                mediaSources.push(this);
+            }
+            get readyState() {
+                if (throwReadyState && this._throwReadyState) throw new Error("readyState boom");
+                return this._readyState;
+            }
+            addEventListener(type, fn) {
+                (this.listeners[type] ||= []).push(fn);
+            }
+            addSourceBuffer() {
+                const sbListeners = {};
+                const sb = {
+                    updating: false,
+                    buffered: { length: 0, start: () => 0, end: () => 0 },
+                    addEventListener(type, fn) {
+                        (sbListeners[type] ||= []).push(fn);
+                    },
+                    appendBuffer(chunk) {
+                        calls.appended.push(chunk);
+                        sb.updating = true;
+                    },
+                    abort() {
+                        sb.updating = false;
+                        if (fireUpdateEndOnAbort) {
+                            (sbListeners.updateend || []).forEach((fn) => fn());
+                        }
+                    },
+                };
+                this.sourceBuffer = sb;
+                return sb;
+            }
+            endOfStream() {
+                this._readyState = "ended";
+            }
+            open() {
+                this._readyState = "open";
+                (this.listeners.sourceopen || []).forEach((fn) => fn());
+            }
+        }
+
+        const urlObj = {
+            createObjectURL: () => `blob:test-${++urls}`,
+        };
+        if (!omitRevoke) {
+            urlObj.revokeObjectURL = (url) => {
+                calls.revoked.push(url);
+                if (throwRevoke) throw new Error(`revoke(${url}) boom`);
+            };
+        }
+
+        const elements = {
+            video_player: videoEl,
+            avatar_frame_img: imgEl,
+            "recommended-video-bitrate": bitrateEl,
+        };
+        const context = loadScript("live-media-manager.js", ["LiveVideoOutputManager"], {
+            window: { MediaSource: FakeMediaSource, atob },
+            document: { getElementById: (id) => elements[id] || null },
+            URL: urlObj,
+            console: {
+                log() {},
+                warn: (...args) => calls.warnings.push(args),
+                error() {},
+            },
+        });
+        const manager = new context.LiveVideoOutputManager();
+        manager.recordingEnabled = true;
+        manager.initMediaSource();
+        armVideoStyleThrow = true;
+        mediaSources[0].open();
+        manager.playVideoChunk(VIDEO_CHUNK, "video/mp4");
+        manager.playVideoChunk(VIDEO_CHUNK, "video/mp4"); // Queued while first append is updating.
+        assert.equal(manager.chunkQueue.length, 1);
+        assert.ok(manager.queuedBytes > 0);
+        assert.equal(manager.recordedChunks.length, 2);
+        return { manager, calls, mediaSources, bitrateEl, videoEl, imgEl };
+    };
+
+    const assertResetClean = (manager) => {
+        assert.equal(manager.objectUrl, null);
+        assert.equal(manager.sourceBuffer, null);
+        assert.equal(manager.mediaSource, null);
+        assert.equal(manager.initialized, false);
+        assert.equal(manager.playbackFailed, false);
+        assert.equal(manager.unplayableDetail, null);
+        assert.equal(manager.chunkQueue.length, 0);
+        assert.equal(manager.queuedBytes, 0);
+        assert.equal(manager.recordedChunks.length, 0);
+        assert.equal(manager.finishedRecordings.length, 0);
+        assert.equal(manager.recordedBytes, 0);
+        assert.equal(manager.recordingLimitReached, false);
+    };
+
+    // 1. Throwing video.pause() still runs removeAttribute("src"), load(), revokeObjectURL(), and state reset.
+    {
+        const { manager, calls, bitrateEl } = makeEnv({ throwPause: true });
+        assert.doesNotThrow(() => manager.resetPlayer());
+        assertResetClean(manager);
+        assert.equal(calls.pauses, 1);
+        assert.equal(calls.removedVideoSrc, 1);
+        assert.equal(calls.loads, 1);
+        assert.deepEqual(calls.revoked, ["blob:test-1"]);
+        assert.equal(bitrateEl.textContent, "--");
+    }
+
+    // 2. Throwing video.removeAttribute("src") still runs load(), revokeObjectURL(), and state reset.
+    {
+        const { manager, calls, bitrateEl } = makeEnv({ throwRemoveSrc: true });
+        assert.doesNotThrow(() => manager.resetPlayer());
+        assertResetClean(manager);
+        assert.equal(calls.pauses, 1);
+        assert.equal(calls.removedVideoSrc, 1);
+        assert.equal(calls.loads, 1);
+        assert.deepEqual(calls.revoked, ["blob:test-1"]);
+        assert.equal(bitrateEl.textContent, "--");
+    }
+
+    // 3. Throwing video.load() still revokes objectUrl and clears state.
+    {
+        const { manager, calls, bitrateEl } = makeEnv({ throwLoad: true });
+        assert.doesNotThrow(() => manager.resetPlayer());
+        assertResetClean(manager);
+        assert.equal(calls.loads, 1);
+        assert.deepEqual(calls.revoked, ["blob:test-1"]);
+        assert.equal(bitrateEl.textContent, "--");
+    }
+
+    // 4. Throwing img.removeAttribute() in hideAvatarFrame(), video.getAttribute(), video.style,
+    //    mediaSource.readyState, bitrate setter, or URL.revokeObjectURL() still resets all MSE state.
+    for (const opts of [
+        { throwImgRemove: true },
+        { throwGetAttr: true },
+        { throwVideoStyle: true },
+        { throwRevoke: true },
+        { omitRevoke: true },
+        { throwBitrate: true },
+        { omitVideoMethods: true },
+    ]) {
+        const { manager, calls, bitrateEl } = makeEnv(opts);
+        manager.playbackFailed = true;
+        manager.unplayableDetail = "bad";
+        assert.doesNotThrow(() => manager.resetPlayer());
+        assertResetClean(manager);
+        if (!opts.omitRevoke) {
+            assert.deepEqual(calls.revoked, ["blob:test-1"]);
+        }
+        if (!opts.throwBitrate) {
+            assert.equal(bitrateEl.textContent, "--");
+        }
+        if (opts.throwImgRemove) {
+            assert.equal(calls.pauses, 1);
+            assert.equal(calls.removedVideoSrc, 1);
+            assert.equal(calls.loads, 1);
+        }
+    }
+
+    // 5. Throwing mediaSource.readyState getter does not abort resetPlayer().
+    {
+        const { manager, calls, mediaSources, bitrateEl } = makeEnv({ throwReadyState: true });
+        mediaSources[0]._throwReadyState = true;
+        assert.doesNotThrow(() => manager.resetPlayer());
+        assertResetClean(manager);
+        assert.equal(calls.pauses, 1);
+        assert.equal(calls.removedVideoSrc, 1);
+        assert.equal(calls.loads, 1);
+        assert.deepEqual(calls.revoked, ["blob:test-1"]);
+        assert.equal(bitrateEl.textContent, "--");
+    }
+
+    // 6. Synchronous updateend fired by sourceBuffer.abort() must not re-enter processQueue().
+    {
+        const { manager, calls } = makeEnv({ fireUpdateEndOnAbort: true });
+        assert.equal(calls.appended.length, 1);
+        assert.doesNotThrow(() => manager.resetPlayer());
+        assertResetClean(manager);
+        assert.equal(calls.appended.length, 1);
+    }
+
+    // 7. initMediaSource() still replaces objectUrl and starts the new stream if revokeObjectURL()
+    //    or hideAvatarFrame() throws (or URL.revokeObjectURL is absent).
+    for (const opts of [{ throwRevoke: true }, { omitRevoke: true }, { throwImgRemove: true }]) {
+        const { manager, calls, mediaSources, videoEl } = makeEnv(opts);
+        assert.doesNotThrow(() => manager.initMediaSource());
+        assert.equal(manager.objectUrl, "blob:test-2");
+        assert.equal(videoEl.src, "blob:test-2");
+        assert.equal(mediaSources.length, 2);
+        if (!opts.omitRevoke) {
+            assert.deepEqual(calls.revoked, ["blob:test-1"]);
+        }
+    }
+});
