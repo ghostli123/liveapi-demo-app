@@ -5577,3 +5577,193 @@ test("downloadBlob and disconnected recording cleanup recover from click, DOM, a
     assert.equal(resetCalls, 5);
     assert.ok(errors.length >= 5);
 });
+
+test("connectBtnClick handles avatarVideo.play() and releaseSavedVideoLinks() failures without aborting connect", async () => {
+    const urls = { created: [], revoked: [] };
+    let revokeThrowOn = null;
+    let avatarVideo = null;
+    let connectCalls = 0;
+    const urlApi = {
+        createObjectURL(blob) {
+            urls.created.push(blob);
+            return `blob:${urls.created.length}`;
+        },
+        revokeObjectURL(url) {
+            urls.revoked.push(url);
+            if (revokeThrowOn && revokeThrowOn(url)) {
+                throw new Error(`revoke boom: ${url}`);
+            }
+        },
+    };
+    const { context, element, document } = loadApp({
+        clearInterval() {},
+        getAvatarVideoElement: () => avatarVideo,
+        URL: urlApi,
+        GeminiLiveAPI: class extends FakeGeminiLiveAPI {
+            constructor(...args) {
+                super(...args);
+                return new Proxy(this, {
+                    get: (target, name) => {
+                        if (name === "connect") {
+                            return () => {
+                                connectCalls++;
+                            };
+                        }
+                        return name in target ? target[name] : () => {};
+                    },
+                });
+            }
+        },
+    });
+    const createdLinks = [];
+    document.createElement = (tag) => {
+        const el = fakeElement("");
+        el.tagName = tag.toUpperCase();
+        el.removeAttribute = (name) => {
+            delete el[name];
+        };
+        if (tag === "a") createdLinks.push(el);
+        return el;
+    };
+    const lines = [];
+    element("text-chat").appendChild = (line) => {
+        line.children = [];
+        line.append = (...nodes) => line.children.push(...nodes.filter((n) => typeof n !== "string"));
+        lines.push(line);
+    };
+
+    const { AppState } = context;
+    let recordings = [];
+    AppState.liveVideoOutputManager.getRecordings = () => recordings;
+    AppState.liveVideoOutputManager.clearRecordedChunks = () => {
+        recordings = [];
+    };
+    AppState.liveAudioOutputManager.resume = () => {};
+    AppState.liveVideoOutputManager.initMediaSource = () => {};
+    element("location").value = "us-central1";
+
+    // 1. avatarVideo.play() edge cases: non-Promise return, missing/non-function play,
+    // synchronous throw, rejected Promise, throwing .then getter, and throwing .then().
+    const unhandled = [];
+    const onUnhandled = (reason) => unhandled.push(reason);
+    process.on("unhandledRejection", onUnhandled);
+    try {
+        const playCases = [
+            { muted: true, play: () => undefined },
+            { muted: true, play: () => 42 },
+            { muted: true, play: () => ({}) },
+            { muted: true },
+            { muted: true, play: null },
+            {
+                muted: true,
+                play() {
+                    throw new Error("sync play boom");
+                },
+            },
+            { muted: true, play: () => Promise.reject(new Error("autoplay blocked")) },
+            {
+                muted: true,
+                play: () => ({
+                    get then() {
+                        throw new Error("then getter boom");
+                    },
+                }),
+            },
+            {
+                muted: true,
+                play: () => ({
+                    then() {
+                        throw new Error("then call boom");
+                    },
+                }),
+            },
+            {
+                muted: true,
+                play: () => ({
+                    then(_onFulfilled, onRejected) {
+                        onRejected(new Error("thenable reject"));
+                    },
+                }),
+            },
+        ];
+        for (const video of playCases) {
+            avatarVideo = video;
+            const before = connectCalls;
+            assert.doesNotThrow(() => context.connectBtnClick());
+            assert.equal(video.muted, false);
+            assert.equal(connectCalls, before + 1);
+        }
+        await new Promise((resolve) => setImmediate(resolve));
+        assert.deepEqual(unhandled, []);
+    } finally {
+        process.off("unhandledRejection", onUnhandled);
+    }
+
+    // 2. URL.revokeObjectURL() throwing on link 1 still expires link 1, revokes + expires link 2,
+    // clears savedVideoLinks, and reaches api.connect().
+    avatarVideo = { muted: true, play: () => undefined };
+    recordings = ["mp4-1", "mp4-2"];
+    context.setAppStatus("disconnected");
+    const firstBatch = lines.at(-1).children;
+    assert.equal(firstBatch.length, 2);
+    revokeThrowOn = (url) => url === "blob:1";
+    const beforeThrowRevoke = connectCalls;
+    assert.doesNotThrow(() => context.connectBtnClick());
+    assert.equal(connectCalls, beforeThrowRevoke + 1);
+    assert.deepEqual(urls.revoked, ["blob:1", "blob:2"]);
+    assert.deepEqual(
+        firstBatch.map((link) => [link.href, link.download, link.textContent]),
+        [
+            [undefined, undefined, "part 1 (expired)"],
+            [undefined, undefined, "part 2 (expired)"],
+        ]
+    );
+    // Calling releaseSavedVideoLinks() again is a no-op because savedVideoLinks was cleared.
+    context.releaseSavedVideoLinks();
+    assert.deepEqual(urls.revoked, ["blob:1", "blob:2"]);
+    assert.equal(firstBatch[0].textContent, "part 1 (expired)");
+
+    // 3. Throwing link.href getter and link.removeAttribute() on link 1 still clean up link 2.
+    revokeThrowOn = null;
+    recordings = ["mp4-3", "mp4-4"];
+    context.setAppStatus("disconnected");
+    const secondBatch = lines.at(-1).children;
+    Object.defineProperty(secondBatch[0], "href", {
+        get() {
+            throw new Error("href getter boom");
+        },
+        configurable: true,
+    });
+    secondBatch[0].removeAttribute = () => {
+        throw new Error("removeAttribute boom");
+    };
+    const beforeDomThrow = connectCalls;
+    assert.doesNotThrow(() => context.connectBtnClick());
+    assert.equal(connectCalls, beforeDomThrow + 1);
+    assert.equal(urls.revoked.at(-1), "blob:4");
+    assert.deepEqual([secondBatch[1].href, secondBatch[1].download, secondBatch[1].textContent], [
+        undefined,
+        undefined,
+        "part 2 (expired)",
+    ]);
+
+    // 4. Missing URL.revokeObjectURL still expires links and clears savedVideoLinks cleanly.
+    recordings = ["mp4-5", "mp4-6"];
+    context.setAppStatus("disconnected");
+    const thirdBatch = lines.at(-1).children;
+    const revokedBefore = urls.revoked.length;
+    context.URL = undefined;
+    try {
+        assert.doesNotThrow(() => context.releaseSavedVideoLinks());
+        assert.equal(urls.revoked.length, revokedBefore);
+        assert.deepEqual(
+            thirdBatch.map((link) => [link.href, link.download, link.textContent]),
+            [
+                [undefined, undefined, "part 1 (expired)"],
+                [undefined, undefined, "part 2 (expired)"],
+            ]
+        );
+    } finally {
+        context.URL = urlApi;
+    }
+});

@@ -2097,13 +2097,28 @@ function setAppStatus(status) {
 
 /** Frees the last session's saved-video blobs; their links become plain text. */
 function releaseSavedVideoLinks() {
-    for (const link of ChatState.savedVideoLinks) {
-        URL.revokeObjectURL(link.href);
-        link.removeAttribute("href");
-        link.removeAttribute("download");
-        link.textContent += " (expired)";
-    }
+    const links = ChatState.savedVideoLinks;
     ChatState.savedVideoLinks = [];
+    if (!Array.isArray(links)) return;
+    for (const link of links) {
+        if (!link) continue;
+        try {
+            if (typeof URL !== "undefined" && URL && typeof URL.revokeObjectURL === "function") {
+                URL.revokeObjectURL(link.href);
+            }
+        } catch {
+            // Continue expiring links and releasing remaining blob URLs.
+        }
+        try {
+            if (typeof link.removeAttribute === "function") {
+                link.removeAttribute("href");
+                link.removeAttribute("download");
+            }
+            link.textContent = `${link.textContent ?? ""} (expired)`;
+        } catch {
+            // Ignore DOM errors on detached or stubbed link elements.
+        }
+    }
 }
 
 /** Switches between the "connected" and "model speaking" badges. */
@@ -2182,7 +2197,21 @@ function connectBtnClick() {
     const avatarVideo = getAvatarVideoElement();
     if (avatarVideo) {
         avatarVideo.muted = false;
-        avatarVideo.play().catch(() => {}); // No source yet; this only unlocks.
+        // No source yet; this only unlocks autoplay.
+        try {
+            const play = avatarVideo.play;
+            if (typeof play === "function") {
+                const result = /** @type {unknown} */ (play.call(avatarVideo));
+                if (result && (typeof result === "object" || typeof result === "function")) {
+                    const then = /** @type {{then?: unknown}} */ (result).then;
+                    if (typeof then === "function") {
+                        then.call(result, undefined, () => {});
+                    }
+                }
+            }
+        } catch {
+            // Autoplay unlock is best effort; proceed with connecting.
+        }
     }
     AppUI.setText("usage-tokens", "--");
     AppUI.setText("response-latency", "--");
