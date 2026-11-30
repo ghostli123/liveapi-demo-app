@@ -33,6 +33,7 @@ class GeminiLiveResponseMessage {
             events.push(new GeminiLiveResponseMessage(type, data, extra));
         const field = (obj, camel, snake) => obj?.[camel] ?? obj?.[snake];
         const str = (value) => (typeof value === "string" ? value : "");
+        const trimmedStr = (value) => (typeof value === "string" ? value.trim() : "");
         const nonBlankStr = (value) => (typeof value === "string" && value.trim() ? value : "");
         const list = (value) => (Array.isArray(value) ? value : []);
 
@@ -41,7 +42,7 @@ class GeminiLiveResponseMessage {
             const rtc = field(setupComplete, "rtcSetupComplete", "rtc_setup_complete");
             add("SETUP COMPLETE", "", {
                 answerSdp: nonBlankStr(rtc?.answerSdp) || nonBlankStr(rtc?.answer_sdp),
-                sessionId: str(field(setupComplete, "sessionId", "session_id")),
+                sessionId: trimmedStr(setupComplete?.sessionId) || trimmedStr(setupComplete?.session_id),
             });
         }
 
@@ -72,7 +73,7 @@ class GeminiLiveResponseMessage {
         const activityType = str(voiceActivity?.type);
         if (activityType) {
             add("VOICE_ACTIVITY", activityType, {
-                audioOffset: str(field(voiceActivity, "audioOffset", "audio_offset")),
+                audioOffset: trimmedStr(voiceActivity?.audioOffset) || trimmedStr(voiceActivity?.audio_offset),
             });
         }
 
@@ -95,7 +96,7 @@ class GeminiLiveResponseMessage {
                 const inline = part?.inlineData || part?.inline_data || part?.video;
                 const data = str(inline?.data).trim();
                 if (data) {
-                    const mimeType = str(inline.mimeType).trim() || str(inline.mime_type).trim();
+                    const mimeType = trimmedStr(inline.mimeType) || trimmedStr(inline.mime_type);
                     const baseMime = mimeType.split(";", 1)[0].trim().toLowerCase();
                     const isVideo = baseMime.startsWith("video/") || baseMime.startsWith("image/");
                     add(isVideo ? "VIDEO" : "AUDIO", data, { mimeType });
@@ -116,14 +117,14 @@ class GeminiLiveResponseMessage {
         }
 
         const resumption = field(raw, "sessionResumptionUpdate", "session_resumption_update");
-        const newHandle = str(field(resumption, "newHandle", "new_handle")).trim();
+        const newHandle = trimmedStr(resumption?.newHandle) || trimmedStr(resumption?.new_handle);
         if (newHandle) {
             add("RESUMPTION", newHandle);
         }
 
         const goAway = field(raw, "goAway", "go_away");
         if (goAway) {
-            add("GO_AWAY", str(field(goAway, "timeLeft", "time_left")));
+            add("GO_AWAY", trimmedStr(goAway?.timeLeft) || trimmedStr(goAway?.time_left));
         }
 
         const usage = field(raw, "usageMetadata", "usage_metadata");
@@ -1628,6 +1629,25 @@ class GeminiLiveAPI {
     }
 
     /**
+     * Updates a bandwidth readout element if the DOM is available.
+     * @param {string} id
+     * @param {string} text
+     */
+    _setBandwidthText(id, text) {
+        if (typeof document === "undefined" || !document || typeof document.getElementById !== "function") {
+            return;
+        }
+        try {
+            const element = document.getElementById(id);
+            if (element) {
+                element.textContent = text;
+            }
+        } catch (error) {
+            console.warn(`Could not update #${id}:`, error);
+        }
+    }
+
+    /**
      * Starts periodic calculation and DOM reporting of upload/download bandwidth usage.
      */
     updateBandwidthUsage() {
@@ -1649,17 +1669,8 @@ class GeminiLiveAPI {
             this.history.push(stats);
             if (this.history.length > 60) this.history.shift(); // Keep last minute of history
 
-            if (typeof document !== "undefined" && document) {
-                const uploadSpeedElement = document.getElementById("upload-speed");
-                const downloadSpeedElement = document.getElementById("download-speed");
-
-                if (uploadSpeedElement) {
-                    uploadSpeedElement.textContent = uploadSpeed.toFixed(2);
-                }
-                if (downloadSpeedElement) {
-                    downloadSpeedElement.textContent = downloadSpeed.toFixed(2);
-                }
-            }
+            this._setBandwidthText("upload-speed", uploadSpeed.toFixed(2));
+            this._setBandwidthText("download-speed", downloadSpeed.toFixed(2));
 
             // Reset counters for the next interval
             this.bytesIn = 0;
@@ -1680,11 +1691,8 @@ class GeminiLiveAPI {
         this.bytesIn = 0;
         this.bytesOut = 0;
         this.history = [];
-        if (typeof document !== "undefined" && document) {
-            for (const id of ["upload-speed", "download-speed"]) {
-                const element = document.getElementById(id);
-                if (element) element.textContent = "0.00";
-            }
+        for (const id of ["upload-speed", "download-speed"]) {
+            this._setBandwidthText(id, "0.00");
         }
     }
 
@@ -2163,6 +2171,11 @@ class GeminiLiveAPI {
                     serializationError: true,
                 })
             );
+        }
+        if (typeof body !== "string") {
+            throw Object.assign(new TypeError("Request body is not JSON-serializable"), {
+                serializationError: true,
+            });
         }
         const response = await fetch(url, {
             method: "POST",

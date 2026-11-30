@@ -5792,3 +5792,207 @@ test("parseAll ignores blank answerSdp and onReceiveMessage guards sync/non-Prom
         process.removeListener("unhandledRejection", onUnhandled);
     }
 });
+
+test("parseAll trims and falls back past blank or non-string camelCase sessionId, newHandle, audioOffset, and timeLeft", () => {
+    const events = GeminiLiveResponseMessage.parseAll({
+        setupComplete: { sessionId: "   \t\n ", session_id: "  srv-123 \n" },
+        voiceActivity: { type: "ACTIVITY_START", audioOffset: "  ", audio_offset: " 0.200s " },
+        sessionResumptionUpdate: { newHandle: "   \t\n ", new_handle: "  h-fallback " },
+        goAway: { timeLeft: "  \n ", time_left: " 10s " },
+    });
+    assert.deepEqual(types(events), ["SETUP COMPLETE", "VOICE_ACTIVITY", "RESUMPTION", "GO_AWAY"]);
+    assert.equal(events[0].sessionId, "srv-123");
+    assert.equal(events[1].audioOffset, "0.200s");
+    assert.equal(events[2].data, "h-fallback");
+    assert.equal(events[3].data, "10s");
+
+    // Non-string camelCase values also fall back to trimmed snake_case strings.
+    const nonStringFallback = GeminiLiveResponseMessage.parseAll({
+        setupComplete: { sessionId: 42, session_id: " srv-num " },
+        voiceActivity: { type: "ACTIVITY_END", audioOffset: 7, audio_offset: " 1.5s " },
+        sessionResumptionUpdate: { newHandle: { bad: 1 }, new_handle: " h-num " },
+        goAway: { timeLeft: 10, time_left: " 5s " },
+    });
+    assert.deepEqual(types(nonStringFallback), ["SETUP COMPLETE", "VOICE_ACTIVITY", "RESUMPTION", "GO_AWAY"]);
+    assert.equal(nonStringFallback[0].sessionId, "srv-num");
+    assert.equal(nonStringFallback[1].audioOffset, "1.5s");
+    assert.equal(nonStringFallback[2].data, "h-num");
+    assert.equal(nonStringFallback[3].data, "5s");
+
+    // Blank values with no valid fallback normalize to empty string (and skip RESUMPTION).
+    const blankOnly = GeminiLiveResponseMessage.parseAll({
+        setupComplete: { sessionId: "  \t " },
+        voiceActivity: { type: "ACTIVITY_START", audioOffset: "  " },
+        sessionResumptionUpdate: { newHandle: "   ", new_handle: "\t\n " },
+        goAway: { timeLeft: "   " },
+    });
+    assert.deepEqual(types(blankOnly), ["SETUP COMPLETE", "VOICE_ACTIVITY", "GO_AWAY"]);
+    assert.equal(blankOnly[0].sessionId, "");
+    assert.equal(blankOnly[1].audioOffset, "");
+    assert.equal(blankOnly[2].data, "");
+});
+
+test("updateBandwidthUsage() and stopUpdateBandwidthUsage() guard partial documents and DOM errors", () => {
+    // 1. Missing document, null document, or partial document lacking getElementById().
+    for (const docCase of [
+        { name: "missing document", globals: {} },
+        { name: "null document", globals: { document: null } },
+        { name: "empty document object", globals: { document: {} } },
+        { name: "non-function getElementById", globals: { document: { getElementById: "not-a-fn" } } },
+    ]) {
+        let tick = null;
+        let cleared = 0;
+        const warnings = [];
+        const ctx = loadScript("gemini-live-api.js", ["GeminiLiveAPI"], {
+            WebSocket: FakeWebSocket,
+            console: { log: () => {}, warn: (...args) => warnings.push(args.join(" ")), error: () => {} },
+            setInterval: (fn) => {
+                tick = fn;
+                return 7;
+            },
+            clearInterval: () => cleared++,
+            setTimeout: () => 1,
+            clearTimeout: () => {},
+            ...docCase.globals,
+        });
+        const api = new ctx.GeminiLiveAPI("ws://x/ws", "/api/control", "/api/post_endpoint");
+        api.bytesIn = 2048;
+        api.bytesOut = 1024;
+        assert.doesNotThrow(() => api.updateBandwidthUsage(), docCase.name);
+        assert.equal(typeof tick, "function", docCase.name);
+        assert.doesNotThrow(() => tick(), docCase.name);
+        assert.equal(api.history.length, 1, docCase.name);
+        assert.equal(api.bytesIn, 0, docCase.name);
+        assert.equal(api.bytesOut, 0, docCase.name);
+        assert.doesNotThrow(() => api.stopUpdateBandwidthUsage(), docCase.name);
+        assert.equal(cleared, 1, docCase.name);
+        assert.equal(api.history.length, 0, docCase.name);
+        assert.deepEqual(warnings, [], `${docCase.name}: no spurious warnings`);
+    }
+
+    // 2. Throwing getElementById or textContent setter on #upload-speed still updates #download-speed and resets counters.
+    for (const mode of ["getElementById throws", "textContent setter throws"]) {
+        let tick = null;
+        const warnings = [];
+        const downloadEl = { textContent: "" };
+        const uploadEl = {
+            set textContent(_v) {
+                throw new Error("setter boom");
+            },
+        };
+        const ctx = loadScript("gemini-live-api.js", ["GeminiLiveAPI"], {
+            WebSocket: FakeWebSocket,
+            document: {
+                getElementById: (id) => {
+                    if (id === "upload-speed") {
+                        if (mode === "getElementById throws") throw new Error("lookup boom");
+                        return uploadEl;
+                    }
+                    return id === "download-speed" ? downloadEl : null;
+                },
+            },
+            console: { log: () => {}, warn: (...args) => warnings.push(args.join(" ")), error: () => {} },
+            setInterval: (fn) => {
+                tick = fn;
+                return 9;
+            },
+            clearInterval: () => {},
+            setTimeout: () => 1,
+            clearTimeout: () => {},
+        });
+        const api = new ctx.GeminiLiveAPI("ws://x/ws", "/api/control", "/api/post_endpoint");
+        api.bytesIn = 4096;
+        api.bytesOut = 2048;
+        api.updateBandwidthUsage();
+        assert.doesNotThrow(() => tick(), mode);
+        assert.equal(downloadEl.textContent, "2.00", `${mode}: download updated on tick`);
+        assert.equal(api.bytesIn, 0, `${mode}: bytesIn reset`);
+        assert.equal(api.bytesOut, 0, `${mode}: bytesOut reset`);
+        assert.ok(warnings.length >= 1, `${mode}: warning logged on tick`);
+
+        assert.doesNotThrow(() => api.stopUpdateBandwidthUsage(), mode);
+        assert.equal(downloadEl.textContent, "0.00", `${mode}: download reset on stop`);
+    }
+});
+
+test("fetchJson() rejects values whose JSON.stringify() returns undefined with serializationError before fetch()", async () => {
+    let fetchCalls = 0;
+    const timers = [];
+    const ctx = loadScript("gemini-live-api.js", ["GeminiLiveAPI"], {
+        WebSocket: FakeWebSocket,
+        AbortController,
+        document: { getElementById: () => null },
+        fetch: async () => {
+            fetchCalls++;
+            return {
+                ok: true,
+                status: 200,
+                headers: { get: () => "application/json" },
+                json: async () => ({}),
+            };
+        },
+        setTimeout: (fn, ms) => {
+            const id = timers.length + 1;
+            timers.push({ id, fn, ms });
+            return id;
+        },
+        clearTimeout: () => {},
+    });
+    const api = new ctx.GeminiLiveAPI("ws://x/ws", "/api/control", "/api/post_endpoint");
+
+    const cases = [
+        { name: "undefined", value: undefined },
+        { name: "Symbol", value: Symbol("non-json") },
+        { name: "function", value: () => {} },
+        {
+            name: "toJSON returning undefined",
+            value: {
+                toJSON() {
+                    return undefined;
+                },
+            },
+        },
+    ];
+    for (const c of cases) {
+        await assert.rejects(
+            () => api.fetchJson("/api/control", c.value),
+            (err) => {
+                assert.equal(err.serializationError, true, `${c.name}: fetchJson tagged`);
+                assert.match(err.message, /not JSON-serializable/i, `${c.name}: message`);
+                return true;
+            }
+        );
+        await assert.rejects(
+            () => api.postWithRetry("/api/control", c.value, { attempts: 3 }),
+            (err) => {
+                assert.equal(err.serializationError, true, `${c.name}: postWithRetry tagged`);
+                assert.equal(err.timeouts, 0, `${c.name}: no timeouts`);
+                return true;
+            }
+        );
+    }
+    assert.equal(fetchCalls, 0, "fetch must not be called for undefined JSON.stringify output");
+
+    // If toJSON() aborts the caller's signal and returns undefined, postWithRetry() must report
+    // cancelled with abortedInFlight: false because fetch() was never started.
+    const controller = new AbortController();
+    await assert.rejects(
+        () =>
+            api.postWithRetry(
+                "/api/control",
+                {
+                    toJSON() {
+                        controller.abort();
+                        return undefined;
+                    },
+                },
+                { attempts: 3, signal: controller.signal }
+            ),
+        (err) => {
+            assert.equal(err.cancelled, true);
+            assert.equal(err.abortedInFlight, false);
+            return true;
+        }
+    );
+    assert.equal(fetchCalls, 0);
+});
