@@ -817,8 +817,14 @@ class LiveFrameSource {
         if (!this.stream) return;
         const stream = this.stream;
         this.stream = null;
-        if (this.previewVideoElement && this.previewVideoElement.srcObject === stream) {
-            this.previewVideoElement.srcObject = null;
+        if (this.previewVideoElement) {
+            try {
+                if (this.previewVideoElement.srcObject === stream) {
+                    this.previewVideoElement.srcObject = null;
+                }
+            } catch (error) {
+                console.warn("Error clearing preview video srcObject:", error);
+            }
         }
         stopStreamTracks(stream, "video");
     }
@@ -1864,14 +1870,26 @@ class G3RtcWebRtcManager {
         // start polling or a connect timer for a connection that's gone.
         if (this.pc !== pc) return;
 
-        const videoEl =
-            this.videoPlayerElement ||
-            /** @type {HTMLVideoElement | null} */ (
-                G3RtcWebRtcManager._getElementById("video_player")
-            );
+        /** @type {HTMLVideoElement | null} */
+        let videoEl = null;
+        try {
+            videoEl =
+                this.videoPlayerElement ||
+                /** @type {HTMLVideoElement | null} */ (
+                    G3RtcWebRtcManager._getElementById("video_player")
+                );
+        } catch (error) {
+            console.warn("[WebRTC] Error looking up video_player:", error);
+        }
         if (videoEl && this.remoteStream) {
-            // Not `src = ""`, which makes Firefox try to load the page as media.
-            videoEl.removeAttribute("src");
+            try {
+                // Not `src = ""`, which makes Firefox try to load the page as media.
+                if (typeof videoEl.removeAttribute === "function") {
+                    videoEl.removeAttribute("src");
+                }
+            } catch (error) {
+                console.warn("[WebRTC] Error removing video src attribute:", error);
+            }
             videoEl.srcObject = this.remoteStream;
             // Leave `muted` alone: Connect unmutes in its click (script.js),
             // and a resume renegotiates, so unmuting here would undo a mute
@@ -2188,39 +2206,51 @@ class G3RtcWebRtcManager {
             this.detachVideoStream();
         }
         if (this.dataChannel) {
+            const dataChannel = this.dataChannel;
+            this.dataChannel = null;
             try {
-                this.dataChannel.close();
+                if (typeof dataChannel.close === "function") dataChannel.close();
             } catch {
                 // Closing is best effort; the channel is dropped either way.
             }
-            this.dataChannel = null;
         }
         if (this.pc) {
+            const pc = this.pc;
+            this.pc = null;
             try {
-                this.pc.close();
+                if (typeof pc.close === "function") pc.close();
             } catch {
                 // Closing is best effort; the connection is dropped either way.
             }
-            this.pc = null;
         }
         this.audioSender = null;
         this.videoSender = null;
-        this.onSendersDropped.forEach((markDropped) => markDropped());
+        const droppedCallbacks = Array.from(this.onSendersDropped);
+        this.onSendersDropped.clear();
         this.remoteStream = null;
-        const videoEl =
-            this.videoPlayerElement ||
-            /** @type {HTMLVideoElement | null} */ (
-                G3RtcWebRtcManager._getElementById("video_player")
-            );
-        if (videoEl && videoEl.srcObject) {
-            videoEl.srcObject = null;
+        for (const markDropped of droppedCallbacks) {
+            try {
+                if (typeof markDropped === "function") markDropped();
+            } catch (error) {
+                console.warn("[WebRTC] Error in sender-dropped callback:", error);
+            }
+        }
+        try {
+            const videoEl =
+                this.videoPlayerElement ||
+                /** @type {HTMLVideoElement | null} */ (
+                    G3RtcWebRtcManager._getElementById("video_player")
+                );
+            if (videoEl && videoEl.srcObject) {
+                videoEl.srcObject = null;
+            }
+        } catch (error) {
+            console.warn("[WebRTC] Error clearing video srcObject:", error);
         }
         // The speed readouts are reset by GeminiLiveAPI, which owns them for
         // both transports; these two are WebRTC's alone.
-        const fpsEl = G3RtcWebRtcManager._getElementById("webrtc-fps");
-        if (fpsEl) fpsEl.textContent = "--";
-        const lossEl = G3RtcWebRtcManager._getElementById("webrtc-packet-loss");
-        if (lossEl) lossEl.textContent = "0";
+        G3RtcWebRtcManager._setElementText("webrtc-fps", "--");
+        G3RtcWebRtcManager._setElementText("webrtc-packet-loss", "0");
         if (markClosed && !this.inConnectionFailed) G3RtcWebRtcManager.showState("closed");
     }
 
@@ -2233,12 +2263,25 @@ class G3RtcWebRtcManager {
         return getDocumentElementById(id);
     }
 
+    /**
+     * Sets a metrics element's textContent when available without throwing on DOM errors.
+     * @param {string} id
+     * @param {string} text
+     */
+    static _setElementText(id, text) {
+        try {
+            const el = G3RtcWebRtcManager._getElementById(id);
+            if (el) {
+                el.textContent = text;
+            }
+        } catch (error) {
+            console.warn(`[WebRTC] Error updating #${id}:`, error);
+        }
+    }
+
     /** Shows the connection state in the metrics panel. */
     static showState(state) {
-        const stateEl = G3RtcWebRtcManager._getElementById("webrtc-state");
-        if (stateEl) {
-            stateEl.textContent = state;
-        }
+        G3RtcWebRtcManager._setElementText("webrtc-state", state);
     }
 }
 

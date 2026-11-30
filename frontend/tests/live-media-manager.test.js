@@ -7048,3 +7048,273 @@ test("LiveVideoOutputManager resetPlayer() and initMediaSource() complete state 
         }
     }
 });
+
+test("LiveFrameSource._detach() stops tracks when previewVideoElement.srcObject getter or setter throws", () => {
+    const warnings = [];
+    const { LiveVideoManager, LiveScreenManager } = loadScript(
+        "live-media-manager.js",
+        ["LiveVideoManager", "LiveScreenManager"],
+        {
+            setInterval: () => 1,
+            clearInterval: () => {},
+            console: {
+                log() {},
+                warn: (...args) => warnings.push(args),
+                error() {},
+            },
+        }
+    );
+
+    for (const mode of ["getter", "setter"]) {
+        for (const Manager of [LiveVideoManager, LiveScreenManager]) {
+            let stopped = 0;
+            let attached = null;
+            let armThrow = false;
+            const stream = {
+                getTracks: () => [{ stop: () => stopped++ }],
+                getVideoTracks: () => [{ readyState: "live", addEventListener() {}, stop: () => stopped++ }],
+            };
+            const preview = {};
+            Object.defineProperty(preview, "srcObject", {
+                get() {
+                    if (armThrow && mode === "getter") throw new Error("srcObject get boom");
+                    return attached;
+                },
+                set(v) {
+                    if (armThrow && mode === "setter") throw new Error("srcObject set boom");
+                    attached = v;
+                },
+            });
+            const manager = new Manager(preview, null);
+            assert.equal(manager._attach(stream, true), true);
+            assert.equal(attached, stream);
+            armThrow = true;
+
+            if (Manager === LiveVideoManager) {
+                assert.doesNotThrow(() => manager.stopWebcam());
+            } else {
+                assert.doesNotThrow(() => manager.stopCapture());
+            }
+            assert.equal(manager.stream, null);
+            assert.equal(manager.interval, null);
+            assert.equal(stopped, 1, `${Manager.name} ${mode} throw must still stop stream tracks`);
+        }
+    }
+    assert.equal(warnings.length, 4);
+});
+
+test("G3RtcWebRtcManager.close() isolates onSendersDropped, srcObject, and metrics DOM throws", () => {
+    const makeEnv = ({
+        throwSrcGet = false,
+        throwSrcSet = false,
+        throwVideoLookup = false,
+        throwFpsSet = false,
+        throwLossSet = false,
+        throwStateSet = false,
+    } = {}) => {
+        const warnings = [];
+        let fpsText = "24.0";
+        let lossText = "3";
+        let stateText = "connected";
+        let srcObj = { id: "remote" };
+        const elements = {
+            "webrtc-fps": {
+                get textContent() {
+                    return fpsText;
+                },
+                set textContent(v) {
+                    if (throwFpsSet) throw new Error("fps set boom");
+                    fpsText = v;
+                },
+            },
+            "webrtc-packet-loss": {
+                get textContent() {
+                    return lossText;
+                },
+                set textContent(v) {
+                    if (throwLossSet) throw new Error("loss set boom");
+                    lossText = v;
+                },
+            },
+            "webrtc-state": {
+                get textContent() {
+                    return stateText;
+                },
+                set textContent(v) {
+                    if (throwStateSet) throw new Error("state set boom");
+                    stateText = v;
+                },
+            },
+        };
+        const videoEl = {};
+        Object.defineProperty(videoEl, "srcObject", {
+            get() {
+                if (throwSrcGet) throw new Error("srcObject get boom");
+                return srcObj;
+            },
+            set(v) {
+                if (throwSrcSet) throw new Error("srcObject set boom");
+                srcObj = v;
+            },
+        });
+        const { G3RtcWebRtcManager } = loadScript("live-media-manager.js", ["G3RtcWebRtcManager"], {
+            clearInterval: () => {},
+            clearTimeout: () => {},
+            document: {
+                getElementById(id) {
+                    if (id === "video_player") {
+                        if (throwVideoLookup) throw new Error("video_player lookup boom");
+                        return videoEl;
+                    }
+                    return elements[id] || null;
+                },
+            },
+            console: {
+                log() {},
+                warn: (...args) => warnings.push(args),
+                error() {},
+            },
+        });
+        const rtc = new G3RtcWebRtcManager(throwVideoLookup ? null : videoEl);
+        rtc.remoteStream = { id: "remote" };
+        return {
+            rtc,
+            warnings,
+            getState: () => ({ fpsText, lossText, stateText, srcObj }),
+        };
+    };
+
+    // 1. Throwing onSendersDropped callback does not skip sibling callbacks, remoteStream clear,
+    //    srcObject clear, or metrics resets; onSendersDropped is cleared before callbacks run.
+    {
+        const { rtc, warnings, getState } = makeEnv();
+        let siblingCalled = false;
+        let seenSize = -1;
+        let seenRemote = "unset";
+        rtc.onSendersDropped.add(() => {
+            seenSize = rtc.onSendersDropped.size;
+            seenRemote = rtc.remoteStream;
+            throw new Error("sender callback boom");
+        });
+        rtc.onSendersDropped.add(/** @type {any} */ ("not-a-function"));
+        rtc.onSendersDropped.add(() => {
+            siblingCalled = true;
+        });
+
+        assert.doesNotThrow(() => rtc.close());
+        assert.equal(seenSize, 0);
+        assert.equal(seenRemote, null);
+        assert.equal(siblingCalled, true);
+        assert.equal(rtc.onSendersDropped.size, 0);
+        assert.equal(rtc.remoteStream, null);
+        assert.deepEqual(getState(), { fpsText: "--", lossText: "0", stateText: "closed", srcObj: null });
+        assert.ok(warnings.length >= 1);
+    }
+
+    // 2. Throwing videoEl.srcObject getter/setter or video_player lookup still resets metrics.
+    for (const opts of [{ throwSrcGet: true }, { throwSrcSet: true }, { throwVideoLookup: true }]) {
+        const { rtc, warnings, getState } = makeEnv(opts);
+        assert.doesNotThrow(() => rtc.close());
+        assert.equal(rtc.remoteStream, null);
+        const st = getState();
+        assert.equal(st.fpsText, "--");
+        assert.equal(st.lossText, "0");
+        assert.equal(st.stateText, "closed");
+        assert.ok(warnings.length >= 1);
+    }
+
+    // 3. Throwing metrics textContent setters are isolated from each other.
+    {
+        const { rtc, getState } = makeEnv({ throwFpsSet: true });
+        assert.doesNotThrow(() => rtc.close());
+        assert.equal(getState().lossText, "0");
+        assert.equal(getState().stateText, "closed");
+    }
+    {
+        const { rtc, getState } = makeEnv({ throwLossSet: true });
+        assert.doesNotThrow(() => rtc.close());
+        assert.equal(getState().fpsText, "--");
+        assert.equal(getState().stateText, "closed");
+    }
+    {
+        const { rtc, getState } = makeEnv({ throwStateSet: true });
+        assert.doesNotThrow(() => rtc.close());
+        assert.equal(getState().fpsText, "--");
+        assert.equal(getState().lossText, "0");
+    }
+
+    // 4. Re-entrant close() triggered by pc.close() or dataChannel.close() does not recurse.
+    {
+        const { rtc } = makeEnv();
+        let pcCloseCount = 0;
+        let dcCloseCount = 0;
+        rtc.dataChannel = {
+            close() {
+                dcCloseCount++;
+                rtc.close();
+            },
+        };
+        rtc.pc = {
+            close() {
+                pcCloseCount++;
+                rtc.close();
+            },
+        };
+        assert.doesNotThrow(() => rtc.close());
+        assert.equal(dcCloseCount, 1);
+        assert.equal(pcCloseCount, 1);
+        assert.equal(rtc.dataChannel, null);
+        assert.equal(rtc.pc, null);
+    }
+});
+
+test("G3RtcWebRtcManager.completeSession() guards missing or throwing videoEl.removeAttribute()", async () => {
+    for (const mode of ["missing", "throws"]) {
+        const warnings = [];
+        let intervals = 0;
+        let timeouts = 0;
+        let plays = 0;
+        const videoEl = {
+            srcObject: null,
+            play() {
+                plays++;
+                return Promise.resolve();
+            },
+            ...(mode === "throws"
+                ? {
+                      removeAttribute() {
+                          throw new Error("removeAttribute boom");
+                      },
+                  }
+                : {}),
+        };
+        const { G3RtcWebRtcManager } = loadScript("live-media-manager.js", ["G3RtcWebRtcManager"], {
+            setInterval: () => ++intervals,
+            clearInterval: () => {},
+            setTimeout: () => ++timeouts,
+            clearTimeout: () => {},
+            performance: { now: () => 1000 },
+            console: {
+                log() {},
+                warn: (...args) => warnings.push(args),
+                error() {},
+            },
+        });
+        const rtc = new G3RtcWebRtcManager(videoEl);
+        const remoteStream = { id: "remote-stream" };
+        rtc.pc = {
+            connectionState: "connecting",
+            setRemoteDescription: async () => {},
+        };
+        rtc.remoteStream = remoteStream;
+
+        await assert.doesNotReject(() => rtc.completeSession("v=0\r\n"));
+        assert.equal(videoEl.srcObject, remoteStream, `srcObject attached (${mode})`);
+        assert.equal(plays, 1, `play() called (${mode})`);
+        assert.equal(intervals, 1, `stats polling started (${mode})`);
+        assert.equal(timeouts, 1, `connectTimer armed (${mode})`);
+        if (mode === "throws") {
+            assert.equal(warnings.length, 1);
+        }
+    }
+});
