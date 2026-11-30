@@ -108,7 +108,7 @@ test("parseAll classifies inline media MIME types case-insensitively with parame
     });
     assert.deepEqual(types(events), ["VIDEO", "VIDEO", "VIDEO", "AUDIO"]);
     assert.equal(events[0].mimeType, "Image/JPEG; charset=binary");
-    assert.equal(events[1].mimeType, " Video/MP4 ; codecs=avc1");
+    assert.equal(events[1].mimeType, "Video/MP4 ; codecs=avc1");
     assert.equal(events[2].mimeType, "VIDEO/JPEG2000; rate=30");
     assert.equal(events[3].mimeType, "AUDIO/PCM; rate=24000");
 });
@@ -5032,4 +5032,24 @@ test("onErrorMessage and onIdleTimeout guard throwing, rejecting, and non-functi
     } finally {
         process.off("unhandledRejection", onUnhandled);
     }
+});
+
+test("parseAll ignores whitespace-only inline mimeType and falls back to trimmed mime_type", () => {
+    const events = GeminiLiveResponseMessage.parseAll({
+        serverContent: {
+            modelTurn: {
+                parts: [
+                    { inlineData: { mimeType: "   \t\n", mime_type: " video/mp4 ", data: "AAA=" } },
+                    { inlineData: { mimeType: "", mime_type: "\tImage/PNG; q=1 ", data: "BBB=" } },
+                    { inline_data: { mimeType: "  ", mime_type: "   ", data: "CCC=" } },
+                    { inlineData: { mimeType: "  audio/pcm;rate=24000  ", mime_type: "video/mp4", data: "DDD=" } },
+                ],
+            },
+        },
+    });
+    assert.deepEqual(types(events), ["VIDEO", "VIDEO", "AUDIO", "AUDIO"]);
+    assert.equal(events[0].mimeType, "video/mp4");
+    assert.equal(events[1].mimeType, "Image/PNG; q=1");
+    assert.equal(events[2].mimeType, "");
+    assert.equal(events[3].mimeType, "audio/pcm;rate=24000");
 });

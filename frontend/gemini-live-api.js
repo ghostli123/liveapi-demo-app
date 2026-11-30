@@ -94,7 +94,7 @@ class GeminiLiveResponseMessage {
                 const inline = part?.inlineData || part?.inline_data || part?.video;
                 const data = str(inline?.data).trim();
                 if (data) {
-                    const mimeType = str(inline.mimeType) || str(inline.mime_type);
+                    const mimeType = str(inline.mimeType).trim() || str(inline.mime_type).trim();
                     const baseMime = mimeType.split(";", 1)[0].trim().toLowerCase();
                     const isVideo = baseMime.startsWith("video/") || baseMime.startsWith("image/");
                     add(isVideo ? "VIDEO" : "AUDIO", data, { mimeType });

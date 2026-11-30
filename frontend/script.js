@@ -212,10 +212,13 @@ function initApplicationManagers() {
     };
 
     AppState.liveAudioInputManager.onNewAudioRecordingChunk = (audioData) => {
-        if (AppState.geminiLiveApi.isSetupComplete && !isWebRtcTransport()) {
+        if (
+            AppState.geminiLiveApi.sendAudioMessage(audioData) &&
+            AppState.geminiLiveApi.isSetupComplete &&
+            !isWebRtcTransport()
+        ) {
             AppState.wsAudioStreamActive = true;
         }
-        AppState.geminiLiveApi.sendAudioMessage(audioData);
     };
 
     const videoElement = AppState.liveVideoManager.previewVideoElement;

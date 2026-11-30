@@ -27,6 +27,7 @@ class FakeGeminiLiveAPI {
     }
     sendAudioMessage(data) {
         this.sent.push(["audio", data]);
+        return Boolean(this.isSetupComplete);
     }
     sendImageMessage(data) {
         this.sent.push(["image", data]);
@@ -5247,4 +5248,39 @@ test("script.js guards missing #video, startWebcam() false return, and throwing 
     assert.equal(recCtx.AppState.mediaRecorder, null);
     assert.deepEqual(recDialogs, ["Could not start recording: recorder start boom"]);
     assert.ok(errors.length >= 3);
+});
+
+test("onNewAudioRecordingChunk marks wsAudioStreamActive only when sendAudioMessage succeeds", () => {
+    const { context } = loadApp();
+    const api = context.AppState.geminiLiveApi;
+    api.transportMode = "websocket";
+
+    // Failed send (e.g. closed socket, blank payload, or send throw) must not mark the stream active.
+    api.isSetupComplete = true;
+    api.sendAudioMessage = () => false;
+    context.AppState.wsAudioStreamActive = false;
+    context.AppState.liveAudioInputManager.onNewAudioRecordingChunk("AAAA");
+    assert.equal(context.AppState.wsAudioStreamActive, false);
+
+    // Before setup completes, even a stub returning true does not mark the stream active.
+    api.isSetupComplete = false;
+    api.sendAudioMessage = () => true;
+    context.AppState.liveAudioInputManager.onNewAudioRecordingChunk("AAAA");
+    assert.equal(context.AppState.wsAudioStreamActive, false);
+
+    // Over WebRTC, a successful send does not mark the WebSocket audio stream active.
+    api.isSetupComplete = true;
+    api.transportMode = "webrtc";
+    context.AppState.liveAudioInputManager.onNewAudioRecordingChunk("AAAA");
+    assert.equal(context.AppState.wsAudioStreamActive, false);
+
+    // On WebSocket once setup is complete, a successful send marks the stream active.
+    api.transportMode = "websocket";
+    context.AppState.liveAudioInputManager.onNewAudioRecordingChunk("AAAA");
+    assert.equal(context.AppState.wsAudioStreamActive, true);
+
+    // A later failed chunk leaves an already-active stream marked active.
+    api.sendAudioMessage = () => false;
+    context.AppState.liveAudioInputManager.onNewAudioRecordingChunk("BBBB");
+    assert.equal(context.AppState.wsAudioStreamActive, true);
 });
