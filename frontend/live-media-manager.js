@@ -35,6 +35,28 @@ function decodeBase64ToArrayBuffer(base64) {
 }
 
 /**
+ * Encodes a binary string to base64, preferring `window.btoa` when available
+ * and falling back to `globalThis.btoa` in non-`window` realms.
+ * @param {string} binaryString
+ * @returns {string}
+ */
+function encodeBinaryStringToBase64(binaryString) {
+    if (typeof binaryString !== "string") {
+        throw new TypeError("Binary data must be a string");
+    }
+    const encoded =
+        typeof window !== "undefined" && window && typeof window.btoa === "function"
+            ? window.btoa(binaryString)
+            : typeof globalThis.btoa === "function"
+              ? globalThis.btoa(binaryString)
+              : null;
+    if (typeof encoded !== "string") {
+        throw new TypeError("Base64 encoding (btoa) is unavailable");
+    }
+    return encoded;
+}
+
+/**
  * Safely reads `audioContext.state`, returning `null` if the context is missing
  * or its `state` getter throws.
  * @param {AudioContext | null | undefined} audioContext
@@ -533,7 +555,14 @@ class LiveAudioInputManager {
         // A track that ended before we attach won't fire "ended"; tear down
         // before loading the worklet or starting the interval and report it
         // like a later unplug.
-        if (stream.getAudioTracks().some((track) => track.readyState === "ended")) {
+        let endedBeforeAttach;
+        try {
+            endedBeforeAttach = stream.getAudioTracks().some((track) => track.readyState === "ended");
+        } catch (error) {
+            if (generation === this.generation) this.disconnectMicrophone();
+            throw error;
+        }
+        if (endedBeforeAttach) {
             this.disconnectMicrophone();
             invokeMediaCallback(this, this.onMicrophoneEnded, "onMicrophoneEnded");
             return;
@@ -551,7 +580,16 @@ class LiveAudioInputManager {
         // A track that ended while the worklet module loaded fired "ended"
         // before the listener below existed; tear down before wiring the
         // processor/interval and report it like a later unplug.
-        if (stream.getAudioTracks().some((track) => track.readyState === "ended")) {
+        let audioTracks;
+        let endedDuringLoad;
+        try {
+            audioTracks = stream.getAudioTracks();
+            endedDuringLoad = audioTracks.some((track) => track.readyState === "ended");
+        } catch (error) {
+            if (generation === this.generation) this.disconnectMicrophone();
+            throw error;
+        }
+        if (endedDuringLoad) {
             this.disconnectMicrophone();
             invokeMediaCallback(this, this.onMicrophoneEnded, "onMicrophoneEnded");
             return;
@@ -583,27 +621,34 @@ class LiveAudioInputManager {
             // (Chrome: to once a second, once a minute after 5 minutes hidden), so
             // audio the timer hasn't sent within two intervals is sent from here.
             this.processor.port.onmessage = (event) => {
-                this.pcmData.push(...event.data);
+                if (this.processor !== processor) return;
+                const samples = event && event.data;
+                if (!samples || typeof samples !== "object" || !Number.isFinite(samples.length) || samples.length <= 0) {
+                    return;
+                }
+                for (let i = 0; i < samples.length; i++) {
+                    this.pcmData.push(samples[i]);
+                }
                 if (this.pcmData.length >= maxBufferedSamples) this.recordChunk();
             };
 
             // Connect the microphone source to the worklet.
             source.connect(this.processor);
+
+            onTrackEnded(audioTracks, () => {
+                if (this.stream === stream) {
+                    invokeMediaCallback(this, this.onMicrophoneEnded, "onMicrophoneEnded");
+                }
+            });
+
+            this.interval = setInterval(
+                this.recordChunk.bind(this),
+                intervalMs
+            );
         } catch (error) {
-            this.disconnectMicrophone();
+            if (generation === this.generation) this.disconnectMicrophone();
             throw error;
         }
-
-        onTrackEnded(stream.getAudioTracks(), () => {
-            if (this.stream === stream) {
-                invokeMediaCallback(this, this.onMicrophoneEnded, "onMicrophoneEnded");
-            }
-        });
-
-        this.interval = setInterval(
-            this.recordChunk.bind(this),
-            intervalMs
-        );
     }
 
     newAudioRecording(b64AudioData) {
@@ -631,7 +676,7 @@ class LiveAudioInputManager {
             binaryString += String.fromCharCode(...chunk);
         }
 
-        const base64 = btoa(binaryString);
+        const base64 = encodeBinaryStringToBase64(binaryString);
         this.pcmData = [];
         this.newAudioRecording(base64);
     }
@@ -811,8 +856,15 @@ class LiveFrameSource {
      * @returns {boolean} False if a video track was already ended and detached.
      */
     _attach(stream, sendFrames) {
-        const videoTracks = stream.getVideoTracks();
-        const endedTrack = videoTracks.find((track) => track.readyState === "ended");
+        let videoTracks;
+        let endedTrack;
+        try {
+            videoTracks = stream.getVideoTracks();
+            endedTrack = videoTracks.find((track) => track.readyState === "ended");
+        } catch (error) {
+            stopStreamTracks(stream, "video");
+            throw error;
+        }
         if (endedTrack) {
             this._detach();
             stopStreamTracks(stream, "video");
@@ -820,17 +872,26 @@ class LiveFrameSource {
             return false;
         }
         this.stream = stream;
-        if (this.previewVideoElement) {
-            this.previewVideoElement.srcObject = stream;
+        try {
+            if (this.previewVideoElement) {
+                this.previewVideoElement.srcObject = stream;
+            }
+            if (sendFrames) {
+                this.startSendingFrames();
+            }
+            onTrackEnded(videoTracks, (track) => {
+                if (this.stream !== stream) return; // Already replaced or stopped.
+                this._detach();
+                invokeMediaCallback(this, this.onEnded, "onEnded", track);
+            });
+        } catch (error) {
+            if (this.stream === stream) {
+                this._detach();
+            } else {
+                stopStreamTracks(stream, "video");
+            }
+            throw error;
         }
-        if (sendFrames) {
-            this.startSendingFrames();
-        }
-        onTrackEnded(videoTracks, (track) => {
-            if (this.stream !== stream) return; // Already replaced or stopped.
-            this._detach();
-            invokeMediaCallback(this, this.onEnded, "onEnded", track);
-        });
         return true;
     }
 

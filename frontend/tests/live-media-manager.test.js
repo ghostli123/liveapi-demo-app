@@ -7631,3 +7631,309 @@ test("Audio managers and MicLevelMeter guard throwing .state getters and non-Pro
     assert.equal(meterCtx.closed, 1);
     assert.equal(levels.at(-1), 0);
 });
+
+test("LiveAudioInputManager.connectMicrophone() cleans up context, stream, and processor on malformed stream or setup throws", async () => {
+    const contexts = [];
+    const worklets = [];
+    const intervals = [];
+    let throwSetInterval = false;
+    class FakeAudioContext {
+        constructor() {
+            this.state = "running";
+            this.closed = false;
+            this.audioWorklet = { addModule: async () => {} };
+            contexts.push(this);
+        }
+        createMediaStreamSource() {
+            return { connect() {} };
+        }
+        close() {
+            this.closed = true;
+            this.state = "closed";
+            return Promise.resolve();
+        }
+    }
+    class FakeWorkletNode {
+        constructor() {
+            this.port = { onmessage: null };
+            this.onprocessorerror = null;
+            this.disconnected = false;
+            worklets.push(this);
+        }
+        disconnect() {
+            this.disconnected = true;
+        }
+    }
+    let nextStream;
+    const { LiveAudioInputManager } = loadScript("live-media-manager.js", ["LiveAudioInputManager"], {
+        AudioContext: FakeAudioContext,
+        AudioWorkletNode: FakeWorkletNode,
+        navigator: {
+            mediaDevices: {
+                getUserMedia: async () => nextStream(),
+            },
+        },
+        setInterval: (fn, ms) => {
+            if (throwSetInterval) throw new Error("setInterval boom");
+            const id = intervals.length + 1;
+            intervals.push({ id, fn, ms });
+            return id;
+        },
+        clearInterval: (id) => {
+            const idx = intervals.findIndex((i) => i.id === id);
+            if (idx !== -1) intervals.splice(idx, 1);
+        },
+        btoa,
+    });
+
+    // 1. Malformed stream missing getAudioTracks() closes AudioContext and clears state.
+    const mgr = new LiveAudioInputManager();
+    nextStream = () => ({});
+    await assert.rejects(() => mgr.connectMicrophone(), { name: "TypeError" });
+    assert.equal(contexts[0].closed, true);
+    assert.equal(mgr.audioContext, null);
+    assert.equal(mgr.stream, null);
+
+    // 2. getAudioTracks() throwing on the post-addModule check stops tracks and closes AudioContext.
+    const track2 = fakeTrack("audio");
+    let getAudioCalls = 0;
+    nextStream = () => ({
+        getTracks: () => [track2],
+        getAudioTracks: () => {
+            getAudioCalls++;
+            if (getAudioCalls === 2) throw new Error("post-addModule getAudioTracks boom");
+            return [track2];
+        },
+    });
+    await assert.rejects(() => mgr.connectMicrophone(), /post-addModule getAudioTracks boom/);
+    assert.equal(contexts[1].closed, true);
+    assert.equal(track2.readyState, "ended");
+    assert.equal(mgr.audioContext, null);
+    assert.equal(mgr.stream, null);
+
+    // 3. track.addEventListener throwing inside onTrackEnded() disconnects processor and releases mic + context.
+    const track3 = fakeTrack("audio");
+    track3.addEventListener = () => {
+        throw new Error("addEventListener boom");
+    };
+    nextStream = () => ({ getTracks: () => [track3], getAudioTracks: () => [track3] });
+    await assert.rejects(() => mgr.connectMicrophone(), /addEventListener boom/);
+    assert.equal(contexts[2].closed, true);
+    assert.equal(track3.readyState, "ended");
+    assert.equal(worklets[0].disconnected, true);
+    assert.equal(worklets[0].port.onmessage, null);
+    assert.equal(mgr.audioContext, null);
+    assert.equal(mgr.stream, null);
+    assert.equal(mgr.processor, null);
+    assert.equal(mgr.interval, null);
+
+    // 4. setInterval throwing cleans up processor, stream, and context.
+    const track4 = fakeTrack("audio");
+    nextStream = () => ({ getTracks: () => [track4], getAudioTracks: () => [track4] });
+    throwSetInterval = true;
+    await assert.rejects(() => mgr.connectMicrophone(), /setInterval boom/);
+    assert.equal(contexts[3].closed, true);
+    assert.equal(track4.readyState, "ended");
+    assert.equal(worklets[1].disconnected, true);
+    assert.equal(mgr.audioContext, null);
+    assert.equal(mgr.stream, null);
+    assert.equal(mgr.processor, null);
+    assert.equal(mgr.interval, null);
+    assert.equal(intervals.length, 0);
+});
+
+test("LiveFrameSource._attach() cleans up stream, srcObject, and interval when attach steps throw", async () => {
+    const intervals = [];
+    let throwSetInterval = false;
+    let nextStream;
+    const { LiveVideoManager } = loadScript("live-media-manager.js", ["LiveVideoManager"], {
+        navigator: {
+            mediaDevices: {
+                getUserMedia: async () => nextStream(),
+            },
+        },
+        setInterval: (fn, ms) => {
+            if (throwSetInterval) throw new Error("setInterval boom");
+            const id = intervals.length + 1;
+            intervals.push({ id, fn, ms });
+            return id;
+        },
+        clearInterval: (id) => {
+            const idx = intervals.findIndex((i) => i.id === id);
+            if (idx !== -1) intervals.splice(idx, 1);
+        },
+    });
+
+    // 1. getVideoTracks() throw stops tracks and leaves this.stream null.
+    const track0 = fakeTrack("video");
+    const badStream = {
+        getTracks: () => [track0],
+        getVideoTracks: () => {
+            throw new Error("getVideoTracks boom");
+        },
+    };
+    const cam0 = new LiveVideoManager({ srcObject: null }, null);
+    assert.throws(() => cam0._attach(badStream, true), /getVideoTracks boom/);
+    assert.equal(track0.readyState, "ended");
+    assert.equal(cam0.stream, null);
+    assert.equal(intervals.length, 0);
+
+    // 2. previewVideoElement.srcObject setter throw stops tracks and does not wedge startWebcam().
+    const track1 = fakeTrack("video");
+    const track1Ok = fakeTrack("video");
+    let failSrcObject = true;
+    const videoEl = {
+        _srcObject: null,
+        get srcObject() {
+            return this._srcObject;
+        },
+        set srcObject(v) {
+            if (failSrcObject) throw new Error("srcObject setter boom");
+            this._srcObject = v;
+        },
+    };
+    const cam1 = new LiveVideoManager(videoEl, null);
+    nextStream = () => ({ getTracks: () => [track1], getVideoTracks: () => [track1] });
+    await assert.rejects(() => cam1.startWebcam({ sendFrames: true }), /srcObject setter boom/);
+    assert.equal(track1.readyState, "ended");
+    assert.equal(cam1.stream, null);
+    assert.equal(intervals.length, 0);
+
+    // Subsequent startWebcam() succeeds once srcObject works again.
+    failSrcObject = false;
+    nextStream = () => ({ getTracks: () => [track1Ok], getVideoTracks: () => [track1Ok] });
+    assert.equal(await cam1.startWebcam({ sendFrames: false }), true);
+    assert.equal(videoEl.srcObject, cam1.stream);
+    cam1.stopWebcam();
+
+    // 3. onTrackEnded() throw clears the armed send interval, srcObject, stream, and stops tracks.
+    const track2 = fakeTrack("video");
+    track2.addEventListener = () => {
+        throw new Error("addEventListener boom");
+    };
+    const preview2 = { srcObject: null };
+    const cam2 = new LiveVideoManager(preview2, null);
+    assert.throws(
+        () => cam2._attach({ getTracks: () => [track2], getVideoTracks: () => [track2] }, true),
+        /addEventListener boom/
+    );
+    assert.equal(track2.readyState, "ended");
+    assert.equal(cam2.stream, null);
+    assert.equal(cam2.interval, null);
+    assert.equal(preview2.srcObject, null);
+    assert.equal(intervals.length, 0);
+
+    // 4. startSendingFrames() setInterval throw clears srcObject and stops tracks.
+    const track3 = fakeTrack("video");
+    const preview3 = { srcObject: null };
+    const cam3 = new LiveVideoManager(preview3, null);
+    throwSetInterval = true;
+    assert.throws(
+        () => cam3._attach({ getTracks: () => [track3], getVideoTracks: () => [track3] }, true),
+        /setInterval boom/
+    );
+    assert.equal(track3.readyState, "ended");
+    assert.equal(cam3.stream, null);
+    assert.equal(cam3.interval, null);
+    assert.equal(preview3.srcObject, null);
+    assert.equal(intervals.length, 0);
+});
+
+test("LiveAudioInputManager handles large onmessage chunks without RangeError, ignores stale/invalid events, and supports window/globalThis btoa fallback", async () => {
+    const worklets = [];
+    class FakeAudioContext {
+        constructor() {
+            this.state = "running";
+            this.audioWorklet = { addModule: async () => {} };
+        }
+        createMediaStreamSource() {
+            return { connect() {} };
+        }
+        close() {
+            this.state = "closed";
+            return Promise.resolve();
+        }
+    }
+    class FakeWorkletNode {
+        constructor() {
+            this.port = { onmessage: null };
+            worklets.push(this);
+        }
+        disconnect() {}
+    }
+
+    // 1. Large 200k-sample chunk with globalThis.btoa (no window) works without RangeError.
+    const { LiveAudioInputManager } = loadScript("live-media-manager.js", ["LiveAudioInputManager"], {
+        AudioContext: FakeAudioContext,
+        AudioWorkletNode: FakeWorkletNode,
+        navigator: {
+            mediaDevices: {
+                getUserMedia: async () => {
+                    const t = fakeTrack("audio");
+                    return { getTracks: () => [t], getAudioTracks: () => [t] };
+                },
+            },
+        },
+        setInterval: () => 1,
+        clearInterval() {},
+        btoa,
+    });
+    const mgr = new LiveAudioInputManager();
+    const sent = [];
+    mgr.onNewAudioRecordingChunk = (b64) => sent.push(b64);
+    await mgr.connectMicrophone();
+
+    const handler = worklets[0].port.onmessage;
+    const huge = new Int16Array(200000);
+    huge[0] = 1234;
+    huge[199999] = -4321;
+    assert.doesNotThrow(() => handler({ data: huge }));
+    assert.equal(sent.length, 1);
+    const decoded = Buffer.from(sent[0], "base64");
+    assert.equal(decoded.length, 200000 * 2);
+    assert.equal(decoded.readInt16LE(0), 1234);
+    assert.equal(decoded.readInt16LE((200000 - 1) * 2), -4321);
+
+    // Invalid/empty event payloads are ignored safely.
+    for (const bad of [null, undefined, { data: null }, { data: "abc" }, { data: [] }, { data: { length: NaN } }]) {
+        assert.doesNotThrow(() => handler(bad));
+    }
+    assert.equal(mgr.pcmData.length, 0);
+
+    // Stale handler captured before disconnectMicrophone() is ignored.
+    mgr.disconnectMicrophone();
+    handler({ data: new Int16Array([42, 43]) });
+    assert.equal(mgr.pcmData.length, 0);
+    assert.equal(sent.length, 1);
+
+    // 2. window.btoa is used when bare/globalThis btoa is absent.
+    let windowBtoaCalls = 0;
+    const gWinOnly = loadScript("live-media-manager.js", ["LiveAudioInputManager"], {
+        window: {
+            btoa: (s) => {
+                windowBtoaCalls++;
+                return btoa(s);
+            },
+        },
+        btoa: undefined,
+    });
+    const winMgr = new gWinOnly.LiveAudioInputManager();
+    const winChunks = [];
+    winMgr.onNewAudioRecordingChunk = (b64) => winChunks.push(b64);
+    winMgr.pcmData = [100, -100];
+    winMgr.recordChunk();
+    assert.equal(windowBtoaCalls, 1);
+    assert.equal(winChunks.length, 1);
+    const winDecoded = Buffer.from(winChunks[0], "base64");
+    assert.equal(winDecoded.readInt16LE(0), 100);
+    assert.equal(winDecoded.readInt16LE(2), -100);
+
+    // 3. Missing window.btoa and globalThis.btoa throws a descriptive TypeError.
+    const gNoBtoa = loadScript("live-media-manager.js", ["LiveAudioInputManager"], {
+        window: {},
+        btoa: undefined,
+    });
+    const noBtoaMgr = new gNoBtoa.LiveAudioInputManager();
+    noBtoaMgr.pcmData = [1, 2];
+    assert.throws(() => noBtoaMgr.recordChunk(), /btoa.*unavailable/i);
+});
