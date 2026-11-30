@@ -5726,3 +5726,145 @@ test("LiveVideoOutputManager waiting listener clamps non-finite and negative dow
     listeners.waiting();
     assert.equal(recommendedBitrate.textContent, "51200.00");
 });
+
+test("LiveFrameSource.captureFrameB64() and newFrame() guard invalid dimensions, canvas errors, and callbacks", async () => {
+    const loggedErrors = [];
+    const unhandled = [];
+    const onUnhandled = (reason) => unhandled.push(reason);
+    process.on("unhandledRejection", onUnhandled);
+    try {
+        const { LiveVideoManager } = loadScript("live-media-manager.js", ["LiveVideoManager"], {
+            console: {
+                error: (...args) => loggedErrors.push(args.join(" ")),
+                warn() {},
+                log() {},
+            },
+        });
+
+        let drawCalls = 0;
+        let toDataURLCalls = 0;
+        let drawError = null;
+        let toDataURLError = null;
+        let toDataURLResult = "data:image/jpeg;base64,QUJD";
+        const videoEl = { srcObject: null, videoWidth: 640, videoHeight: 480 };
+        const canvasEl = {
+            width: 11,
+            height: 22,
+            getContext: () => ({
+                drawImage() {
+                    drawCalls++;
+                    if (drawError) throw drawError;
+                },
+            }),
+            toDataURL() {
+                toDataURLCalls++;
+                if (toDataURLError) throw toDataURLError;
+                return toDataURLResult;
+            },
+        };
+        const track = fakeTrack();
+        const stream = { getTracks: () => [track], getVideoTracks: () => [track] };
+        const camera = new LiveVideoManager(videoEl, canvasEl);
+        assert.equal(camera._attach(stream, false), true);
+
+        // 1. Non-finite, non-positive, and non-number dimensions are rejected before touching the canvas.
+        const badDims = [
+            [Infinity, 480],
+            [640, Infinity],
+            [-Infinity, 480],
+            [NaN, 480],
+            [-640, 480],
+            [640, -480],
+            [0, 480],
+            [640, 0],
+            ["640", 480],
+            [640, null],
+        ];
+        for (const [w, h] of badDims) {
+            videoEl.videoWidth = w;
+            videoEl.videoHeight = h;
+            assert.equal(camera.captureFrameB64(), "", `expected "" for ${String(w)}x${String(h)}`);
+        }
+        assert.equal(drawCalls, 0);
+        assert.equal(toDataURLCalls, 0);
+        assert.equal(canvasEl.width, 11);
+        assert.equal(canvasEl.height, 22);
+
+        // 2. drawImage() and toDataURL() throws are caught, logged, and return "".
+        videoEl.videoWidth = 1920;
+        videoEl.videoHeight = 1080;
+        drawError = new Error("drawImage boom");
+        assert.equal(camera.captureFrameB64(), "");
+        assert.equal(canvasEl.width, 1024);
+        assert.equal(canvasEl.height, 576);
+        assert.equal(toDataURLCalls, 0);
+        drawError = null;
+
+        toDataURLError = new Error("SecurityError: tainted canvas");
+        assert.equal(camera.captureFrameB64(), "");
+        assert.equal(toDataURLCalls, 1);
+        toDataURLError = null;
+
+        // 3. Non-string, comma-less, empty, and whitespace-only toDataURL() values return "".
+        let receivedFrames = [];
+        camera.onNewFrame = (frame) => receivedFrames.push(frame);
+        for (const badUrl of [null, undefined, 123, {}, "no-comma", "data:image/jpeg;base64,", "data:image/jpeg;base64,   "]) {
+            toDataURLResult = badUrl;
+            assert.equal(camera.captureFrameB64(), "", `expected "" for toDataURL=${String(badUrl)}`);
+            camera.newFrame();
+        }
+        assert.deepEqual(receivedFrames, []);
+
+        // 4. Valid capture scales within MAX_FRAME_DIMENSION and passes base64 to onNewFrame with receiver `this`.
+        toDataURLResult = "data:image/jpeg;base64,QUJD";
+        let receivedThis = null;
+        camera.onNewFrame = function (frame) {
+            receivedThis = this;
+            receivedFrames.push(frame);
+        };
+        camera.newFrame();
+        assert.deepEqual(receivedFrames, ["QUJD"]);
+        assert.equal(receivedThis, camera);
+
+        // 5. Non-function, synchronously throwing, and rejecting onNewFrame callbacks do not escape newFrame().
+        for (const badCallback of [null, undefined, "not-a-function", 42]) {
+            camera.onNewFrame = badCallback;
+            assert.doesNotThrow(() => camera.newFrame());
+        }
+        camera.onNewFrame = () => {
+            throw new Error("onNewFrame sync boom");
+        };
+        assert.doesNotThrow(() => camera.newFrame());
+
+        camera.onNewFrame = async () => {
+            throw new Error("onNewFrame async boom");
+        };
+        assert.doesNotThrow(() => camera.newFrame());
+        await settle();
+
+        // 6. Missing drawImage / toDataURL methods return "" without mutating canvas dimensions.
+        const noMethodCanvas = {
+            width: 33,
+            height: 44,
+            getContext: () => ({}),
+        };
+        const track2 = fakeTrack();
+        const stream2 = { getTracks: () => [track2], getVideoTracks: () => [track2] };
+        const camera2 = new LiveVideoManager(videoEl, noMethodCanvas);
+        assert.equal(camera2._attach(stream2, false), true);
+        assert.equal(camera2.captureFrameB64(), "");
+        assert.equal(noMethodCanvas.width, 33);
+        assert.equal(noMethodCanvas.height, 44);
+
+        camera.stopWebcam();
+        camera2.stopWebcam();
+
+        assert.equal(unhandled.length, 0);
+        assert.ok(loggedErrors.some((line) => line.includes("drawImage boom")));
+        assert.ok(loggedErrors.some((line) => line.includes("SecurityError: tainted canvas")));
+        assert.ok(loggedErrors.some((line) => line.includes("onNewFrame sync boom")));
+        assert.ok(loggedErrors.some((line) => line.includes("onNewFrame async boom")));
+    } finally {
+        process.off("unhandledRejection", onUnhandled);
+    }
+});

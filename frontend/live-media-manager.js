@@ -797,24 +797,44 @@ class LiveFrameSource {
     captureFrameB64() {
         const video = this.previewVideoElement;
         const canvas = this.previewCanvasElement;
-        if (!this.stream || !this.ctx || !canvas || !video || !video.videoWidth || !video.videoHeight) {
+        if (!this.stream || !this.ctx || !canvas || !video) {
+            return "";
+        }
+        const videoWidth = video.videoWidth;
+        const videoHeight = video.videoHeight;
+        if (
+            !Number.isFinite(videoWidth) ||
+            videoWidth <= 0 ||
+            !Number.isFinite(videoHeight) ||
+            videoHeight <= 0
+        ) {
+            return "";
+        }
+        if (typeof this.ctx.drawImage !== "function" || typeof canvas.toDataURL !== "function") {
             return "";
         }
 
-        const scale = Math.min(
-            1,
-            MAX_FRAME_DIMENSION / Math.max(video.videoWidth, video.videoHeight)
-        );
-        canvas.width = Math.max(1, Math.round(video.videoWidth * scale));
-        canvas.height = Math.max(1, Math.round(video.videoHeight * scale));
-        this.ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
-        return canvas.toDataURL("image/jpeg", FRAME_JPEG_QUALITY).split(",")[1] || "";
+        const scale = Math.min(1, MAX_FRAME_DIMENSION / Math.max(videoWidth, videoHeight));
+        const width = Math.max(1, Math.round(videoWidth * scale));
+        const height = Math.max(1, Math.round(videoHeight * scale));
+        try {
+            canvas.width = width;
+            canvas.height = height;
+            this.ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
+            const dataUrl = canvas.toDataURL("image/jpeg", FRAME_JPEG_QUALITY);
+            if (typeof dataUrl !== "string") return "";
+            const comma = dataUrl.indexOf(",");
+            return comma === -1 ? "" : dataUrl.slice(comma + 1).trim();
+        } catch (error) {
+            console.error("Error capturing video frame:", error);
+            return "";
+        }
     }
 
     newFrame() {
         const frameData = this.captureFrameB64();
         if (frameData) {
-            this.onNewFrame(frameData);
+            invokeMediaCallback(this, this.onNewFrame, "onNewFrame", frameData);
         }
     }
 }
