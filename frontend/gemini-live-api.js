@@ -412,8 +412,9 @@ class GeminiLiveAPI {
         this.proxyUrl = proxyUrl;
         this.controlUrl = controlUrl;
         this.frUrl = frUrl;
-        this.endPoint = null;
+        this.endPoint = "";
         this.environment = "prod";
+        this.setApiHost(this.environment);
 
         // Session and Context State
         this.sessionId = randomId();
@@ -1041,6 +1042,12 @@ class GeminiLiveAPI {
      * @returns {Promise<Object>} The server's reply: project_id, idle_timeout_s.
      */
     async initBackendService(sessionId = this.sessionId, isCurrent = () => true, signal = undefined) {
+        const endpoint = normalizeEnvironment(this.endPoint);
+        if (!endpoint) {
+            this.setApiHost(this.environment);
+        } else if (endpoint !== this.endPoint) {
+            this.endPoint = endpoint;
+        }
         if (normalizeTrimmedString(this.model) === "gemini-3.5-live-early-exp") {
             this.location = "us-central1";
             const env = normalizeEnvironment(this.environment);
@@ -1549,7 +1556,7 @@ class GeminiLiveAPI {
             // On prod mREP, gemini-3.8-live is served by the GRoot "bidi" pool,
             // which supports WebRTC; gemini-3.1 models go to "genai-rapid".
             resolvedModel =
-                this.endPoint === "aiplatform.us.rep.googleapis.com"
+                normalizeEnvironment(this.endPoint) === "aiplatform.us.rep.googleapis.com"
                     ? "gemini-3.8-live"
                     : "gemini-3.1-flash-live-preview-04-2026";
         }

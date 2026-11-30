@@ -4207,3 +4207,73 @@ test("setVoice() and _buildGenerationConfig() trim whitespace and guard non-stri
         language_code: "",
     });
 });
+
+test("GeminiLiveAPI constructor initializes endPoint and initBackendService() resolves unset or unnormalized endPoint", async () => {
+    const { api, posts } = apiWithFetch(() => ({
+        status: 200,
+        type: "application/json",
+        text: JSON.stringify({ project_id: "p", idle_timeout_s: 0 }),
+    }));
+
+    // Fresh instance has a valid default endpoint matching environment "prod".
+    assert.equal(api.environment, "prod");
+    assert.equal(api.endPoint, "aiplatform.googleapis.com");
+    await api.initBackendService("s-default");
+    assert.equal(posts.at(-1).endpoint, "aiplatform.googleapis.com");
+
+    // Unset, blank, and non-string endPoint values fall back to resolving this.environment.
+    const unsetEndpoints = [null, undefined, "", "   \t\n ", 123, false, Symbol("ep"), Object.create(null)];
+    for (const bad of unsetEndpoints) {
+        api.environment = "  STAGING-US-REP  ";
+        api.endPoint = bad;
+        await api.initBackendService("s-fallback");
+        assert.equal(api.environment, "staging-us-rep");
+        assert.equal(api.endPoint, "staging-aiplatform.us.rep.sandbox.googleapis.com");
+        assert.equal(posts.at(-1).endpoint, "staging-aiplatform.us.rep.sandbox.googleapis.com");
+    }
+
+    // When both endPoint and environment are unset/non-string, fallback still yields prod without throwing.
+    api.environment = Symbol("env");
+    api.endPoint = null;
+    await api.initBackendService("s-both-unset");
+    assert.equal(api.endPoint, "aiplatform.googleapis.com");
+    assert.equal(posts.at(-1).endpoint, "aiplatform.googleapis.com");
+
+    // Padded/uppercase endPoint is normalized and still triggers gemini-3.5-live-early-exp downgrade.
+    api.environment = "prod";
+    api.endPoint = "  AIPLATFORM.US.REP.GOOGLEAPIS.COM  ";
+    api.model = "gemini-3.5-live-early-exp";
+    await api.initBackendService("s-downgrade");
+    assert.equal(api.endPoint, "aiplatform.googleapis.com");
+    assert.equal(posts.at(-1).endpoint, "aiplatform.googleapis.com");
+
+    // An explicit custom endPoint is normalized and preserved without being overwritten by environment.
+    api.model = "gemini-3.8-live";
+    api.environment = "prod";
+    api.endPoint = "  Custom.Example.COM  ";
+    await api.initBackendService("s-custom");
+    assert.equal(api.endPoint, "custom.example.com");
+    assert.equal(posts.at(-1).endpoint, "custom.example.com");
+
+    // sendInitialSetupMessages() also matches padded/uppercase prod mREP endPoint.
+    api.webSocket = new FakeWebSocket();
+    api.transportMode = "websocket";
+    api.projectId = "p";
+    api.location = "us-central1";
+    api.environment = "prod";
+    api.endPoint = "  AIPLATFORM.US.REP.GOOGLEAPIS.COM  ";
+    api.model = "gemini_live_rev25";
+    await api.sendInitialSetupMessages();
+    assert.equal(api.resolvedModel, "gemini-3.8-live");
+
+    // Direct connect() on a fresh instance posts the default prod endpoint without calling setApiHost().
+    const fresh = apiWithFetch(() => ({
+        status: 200,
+        type: "application/json",
+        text: JSON.stringify({ project_id: "p", idle_timeout_s: 0 }),
+    }));
+    await fresh.api.connect();
+    assert.equal(fresh.posts.at(-1).command, "connect");
+    assert.equal(fresh.posts.at(-1).endpoint, "aiplatform.googleapis.com");
+    fresh.api.disconnect();
+});
