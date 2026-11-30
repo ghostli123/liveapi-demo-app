@@ -33,13 +33,14 @@ class GeminiLiveResponseMessage {
             events.push(new GeminiLiveResponseMessage(type, data, extra));
         const field = (obj, camel, snake) => obj?.[camel] ?? obj?.[snake];
         const str = (value) => (typeof value === "string" ? value : "");
+        const nonBlankStr = (value) => (typeof value === "string" && value.trim() ? value : "");
         const list = (value) => (Array.isArray(value) ? value : []);
 
         const setupComplete = field(raw, "setupComplete", "setup_complete");
         if (setupComplete) {
             const rtc = field(setupComplete, "rtcSetupComplete", "rtc_setup_complete");
             add("SETUP COMPLETE", "", {
-                answerSdp: str(field(rtc, "answerSdp", "answer_sdp")),
+                answerSdp: nonBlankStr(rtc?.answerSdp) || nonBlankStr(rtc?.answer_sdp),
                 sessionId: str(field(setupComplete, "sessionId", "session_id")),
             });
         }
@@ -415,14 +416,11 @@ function runWithErrorHandler(fn, onError) {
     };
     try {
         const result = fn();
-        if (
-            result &&
-            (typeof result === "object" || typeof result === "function") &&
-            typeof (/** @type {{then?: unknown}} */ (result).then) === "function"
-        ) {
-            /** @type {{then: (onFulfilled: undefined, onRejected: (error: unknown) => void) => unknown}} */ (
-                result
-            ).then(undefined, handleOnce);
+        if (result && (typeof result === "object" || typeof result === "function")) {
+            const then = /** @type {{then?: unknown}} */ (result).then;
+            if (typeof then === "function") {
+                then.call(result, undefined, handleOnce);
+            }
         }
         return !handled;
     } catch (error) {
@@ -1416,9 +1414,10 @@ class GeminiLiveAPI {
                 console.log(
                     "[WebRTC] Received answerSdp in setupComplete, completing WebRTC session..."
                 );
-                this.webRtcManager
-                    .completeSession(message.answerSdp)
-                    .catch((err) => {
+                const webRtcManager = this.webRtcManager;
+                const ok = runWithErrorHandler(
+                    () => webRtcManager.completeSession(message.answerSdp),
+                    (err) => {
                         if (!isCurrent()) return;
                         console.error(
                             "[WebRTC] Failed to complete session with answerSdp:",
@@ -1428,7 +1427,9 @@ class GeminiLiveAPI {
                         this._reportError(
                             `WebRTC answer negotiation failed: ${formatErrorReason(err)}`
                         );
-                    });
+                    }
+                );
+                if (!ok || !isCurrent()) return;
             }
             if (typeof this.onReceiveResponse === "function") {
                 runWithErrorHandler(

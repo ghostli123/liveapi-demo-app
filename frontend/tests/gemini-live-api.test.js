@@ -5548,3 +5548,247 @@ test("onReceiveResponse, onConnectionStarted, onTransportFallback, and onReconne
         process.removeListener("unhandledRejection", onUnhandled);
     }
 });
+
+test("parseAll ignores blank answerSdp and onReceiveMessage guards sync/non-Promise completeSession()", async () => {
+    const unhandled = [];
+    const onUnhandled = (reason) => unhandled.push(reason);
+    process.on("unhandledRejection", onUnhandled);
+    try {
+        const { GeminiLiveAPI, GeminiLiveResponseMessage } = loadScript(
+            "gemini-live-api.js",
+            ["GeminiLiveAPI", "GeminiLiveResponseMessage"],
+            {
+                WebSocket: FakeWebSocket,
+                setTimeout,
+                clearTimeout,
+                setInterval: () => 1,
+                clearInterval: () => {},
+                fetch: async () => ({
+                    ok: true,
+                    status: 200,
+                    json: async () => ({ status: "ok", project_id: "p1", idle_timeout_s: 0 }),
+                }),
+                AbortController,
+                performance,
+            }
+        );
+
+        // 1. Blank or non-string answerSdp falls back to answer_sdp, preserving SDP line endings.
+        const fallbackSdp = GeminiLiveResponseMessage.parseAll({
+            setupComplete: {
+                rtcSetupComplete: { answerSdp: "  \t\r\n ", answer_sdp: "v=0\r\nm=audio 9\r\n" },
+            },
+        });
+        assert.equal(fallbackSdp[0].answerSdp, "v=0\r\nm=audio 9\r\n");
+
+        const nonStringSdp = GeminiLiveResponseMessage.parseAll({
+            setupComplete: {
+                rtcSetupComplete: { answerSdp: 123, answer_sdp: "v=0\r\n" },
+            },
+        });
+        assert.equal(nonStringSdp[0].answerSdp, "v=0\r\n");
+
+        const blankOnly = GeminiLiveResponseMessage.parseAll({
+            setupComplete: { rtcSetupComplete: { answerSdp: "   " } },
+        });
+        assert.equal(blankOnly[0].answerSdp, "");
+
+        const blankBoth = GeminiLiveResponseMessage.parseAll({
+            setup_complete: { rtc_setup_complete: { answerSdp: "\n", answer_sdp: " \t " } },
+        });
+        assert.equal(blankBoth[0].answerSdp, "");
+
+        // 2. Blank answerSdp triggers WebSocket fallback instead of calling completeSession("   ").
+        const makeApi = () => {
+            const api = new GeminiLiveAPI("ws://x/ws", "/api/control", "/api/post_endpoint");
+            api.errors = [];
+            api.onErrorMessage = (msg) => api.errors.push(msg);
+            api.setTransportMode("webrtc");
+            return api;
+        };
+
+        const apiBlank = makeApi();
+        let blankCompleteCalls = 0;
+        let blankFallbacks = 0;
+        let blankStarted = 0;
+        apiBlank.webRtcManager = {
+            close: () => {},
+            completeSession: () => {
+                blankCompleteCalls++;
+                return Promise.resolve();
+            },
+        };
+        apiBlank.onTransportFallback = () => blankFallbacks++;
+        apiBlank.onReceiveResponse = () => {};
+        apiBlank.onConnectionStarted = () => blankStarted++;
+        apiBlank.setupWebSocketToService();
+        apiBlank.onReceiveMessage({
+            data: JSON.stringify({ setupComplete: { rtcSetupComplete: { answerSdp: "   " } } }),
+        });
+        assert.equal(blankCompleteCalls, 0);
+        assert.equal(blankFallbacks, 1);
+        assert.equal(blankStarted, 1);
+        assert.equal(apiBlank.transportMode, "websocket");
+        apiBlank.disconnect();
+
+        // 3. Synchronous throw in completeSession() tears down, reports once, and skips callbacks/trailing events.
+        const apiSyncThrow = makeApi();
+        const syncEvents = [];
+        let syncStarted = 0;
+        let syncCloses = 0;
+        apiSyncThrow.webRtcManager = {
+            close: () => syncCloses++,
+            completeSession: () => {
+                throw new Error("sync complete boom");
+            },
+        };
+        apiSyncThrow.onReceiveResponse = (m) => syncEvents.push(m.type);
+        apiSyncThrow.onConnectionStarted = () => syncStarted++;
+        apiSyncThrow.setupWebSocketToService();
+        apiSyncThrow.onReceiveMessage({
+            data: JSON.stringify({
+                setupComplete: { rtcSetupComplete: { answerSdp: "v=0\r\n" } },
+                sessionResumptionUpdate: { newHandle: "dropped" },
+            }),
+        });
+        assert.equal(apiSyncThrow.webSocket, null);
+        assert.equal(syncCloses, 1);
+        assert.deepEqual(plain(syncEvents), []);
+        assert.equal(syncStarted, 0);
+        assert.equal(apiSyncThrow.latestResumptionHandle, "");
+        assert.deepEqual(plain(apiSyncThrow.errors), [
+            "WebRTC answer negotiation failed: sync complete boom",
+        ]);
+
+        // 4. Non-Promise return from completeSession() proceeds without throwing.
+        const apiVoid = makeApi();
+        const voidEvents = [];
+        let voidStarted = 0;
+        let receivedSdp = null;
+        apiVoid.webRtcManager = {
+            close: () => {},
+            completeSession: (sdp) => {
+                receivedSdp = sdp;
+                return undefined;
+            },
+        };
+        apiVoid.onReceiveResponse = (m) => voidEvents.push(m.type);
+        apiVoid.onConnectionStarted = () => voidStarted++;
+        apiVoid.setupWebSocketToService();
+        apiVoid.onReceiveMessage({
+            data: JSON.stringify({
+                setupComplete: { rtcSetupComplete: { answerSdp: "v=0\r\n" } },
+            }),
+        });
+        assert.equal(receivedSdp, "v=0\r\n");
+        assert.deepEqual(plain(voidEvents), ["SETUP COMPLETE"]);
+        assert.equal(voidStarted, 1);
+        assert.deepEqual(plain(apiVoid.errors), []);
+        apiVoid.disconnect();
+
+        // 5. Faulty thenable: .then read once (second read would throw) and double-reject handled once.
+        const apiOnceThen = makeApi();
+        let thenReads = 0;
+        let onceStarted = 0;
+        apiOnceThen.webRtcManager = {
+            close: () => {},
+            completeSession: () => ({
+                get then() {
+                    thenReads++;
+                    if (thenReads > 1) throw new Error("read then twice");
+                    return (onFulfilled) => {
+                        if (onFulfilled) onFulfilled();
+                    };
+                },
+            }),
+        };
+        apiOnceThen.onReceiveResponse = () => {};
+        apiOnceThen.onConnectionStarted = () => onceStarted++;
+        apiOnceThen.setupWebSocketToService();
+        apiOnceThen.onReceiveMessage({
+            data: JSON.stringify({
+                setupComplete: { rtcSetupComplete: { answerSdp: "v=0\r\n" } },
+            }),
+        });
+        assert.equal(thenReads, 1);
+        assert.equal(onceStarted, 1);
+        assert.deepEqual(plain(apiOnceThen.errors), []);
+        apiOnceThen.disconnect();
+
+        const apiDoubleReject = makeApi();
+        let doubleStarted = 0;
+        apiDoubleReject.webRtcManager = {
+            close: () => {},
+            completeSession: () => ({
+                then(_onFulfilled, onRejected) {
+                    onRejected(new Error("first rtc boom"));
+                    onRejected(new Error("second rtc boom"));
+                },
+            }),
+        };
+        apiDoubleReject.onReceiveResponse = () => {};
+        apiDoubleReject.onConnectionStarted = () => doubleStarted++;
+        apiDoubleReject.setupWebSocketToService();
+        apiDoubleReject.onReceiveMessage({
+            data: JSON.stringify({
+                setupComplete: { rtcSetupComplete: { answerSdp: "v=0\r\n" } },
+            }),
+        });
+        assert.equal(apiDoubleReject.webSocket, null);
+        assert.equal(doubleStarted, 0);
+        assert.deepEqual(plain(apiDoubleReject.errors), [
+            "WebRTC answer negotiation failed: first rtc boom",
+        ]);
+
+        // 6. Re-entrant disconnect() inside synchronous completeSession() stops callbacks without error.
+        const apiReentrant = makeApi();
+        let reentrantStarted = 0;
+        const reentrantEvents = [];
+        apiReentrant.webRtcManager = {
+            close: () => {},
+            completeSession: () => {
+                apiReentrant.disconnect();
+            },
+        };
+        apiReentrant.onReceiveResponse = (m) => reentrantEvents.push(m.type);
+        apiReentrant.onConnectionStarted = () => reentrantStarted++;
+        apiReentrant.setupWebSocketToService();
+        apiReentrant.onReceiveMessage({
+            data: JSON.stringify({
+                setupComplete: { rtcSetupComplete: { answerSdp: "v=0\r\n" } },
+                sessionResumptionUpdate: { newHandle: "dropped" },
+            }),
+        });
+        assert.equal(apiReentrant.webSocket, null);
+        assert.deepEqual(plain(reentrantEvents), []);
+        assert.equal(reentrantStarted, 0);
+        assert.deepEqual(plain(apiReentrant.errors), []);
+
+        // 7. Async rejection still tears down & reports when current, and is ignored when stale.
+        const apiAsyncErr = makeApi();
+        apiAsyncErr.webRtcManager = {
+            close: () => {},
+            completeSession: async () => {
+                throw new Error("async sdp boom");
+            },
+        };
+        apiAsyncErr.onReceiveResponse = () => {};
+        apiAsyncErr.onConnectionStarted = () => {};
+        apiAsyncErr.setupWebSocketToService();
+        apiAsyncErr.onReceiveMessage({
+            data: JSON.stringify({
+                setupComplete: { rtcSetupComplete: { answerSdp: "v=0\r\n" } },
+            }),
+        });
+        await new Promise((r) => setImmediate(r));
+        assert.equal(apiAsyncErr.webSocket, null);
+        assert.deepEqual(plain(apiAsyncErr.errors), [
+            "WebRTC answer negotiation failed: async sdp boom",
+        ]);
+
+        await new Promise((r) => setImmediate(r));
+        assert.deepEqual(unhandled, []);
+    } finally {
+        process.removeListener("unhandledRejection", onUnhandled);
+    }
+});
