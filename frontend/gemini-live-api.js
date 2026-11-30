@@ -419,6 +419,47 @@ function invokeApiCallback(receiver, callback, label, ...args) {
     }
 }
 
+/** @type {typeof TextEncoder | null} */
+let cachedTextEncoderCtor = null;
+/** @type {TextEncoder | null} */
+let cachedTextEncoder = null;
+
+/**
+ * Measures the UTF-8 byte length of a string using `TextEncoder` when
+ * available, falling back to `Blob` and finally UTF-16 code unit length when
+ * neither global is usable (e.g. non-DOM realms).
+ * @param {string} value
+ * @returns {number}
+ */
+function stringByteSize(value) {
+    if (typeof TextEncoder === "function") {
+        try {
+            if (cachedTextEncoderCtor !== TextEncoder || !cachedTextEncoder) {
+                cachedTextEncoder = new TextEncoder();
+                cachedTextEncoderCtor = TextEncoder;
+            }
+            const byteLength = cachedTextEncoder.encode(value)?.byteLength;
+            if (typeof byteLength === "number" && Number.isFinite(byteLength) && byteLength >= 0) {
+                return byteLength;
+            }
+        } catch {
+            cachedTextEncoder = null;
+            cachedTextEncoderCtor = null;
+        }
+    }
+    if (typeof Blob === "function") {
+        try {
+            const size = new Blob([value]).size;
+            if (typeof size === "number" && Number.isFinite(size) && size >= 0) {
+                return size;
+            }
+        } catch {
+            // Fall through when Blob is not a working constructor.
+        }
+    }
+    return value.length;
+}
+
 /**
  * Main Client API class for interacting with Gemini Live Realtime connections.
  * Manages WebSocket connections, HTTP backend control requests, tool declarations,
@@ -2227,13 +2268,33 @@ class GeminiLiveAPI {
      */
     calculateByteSize(data) {
         if (typeof data === "string") {
-            return new Blob([data]).size;
+            return stringByteSize(data);
+        }
+        if (!data || typeof data !== "object") {
+            return 0;
         }
         if (data instanceof ArrayBuffer || ArrayBuffer.isView(data)) {
             return data.byteLength;
         }
-        if (data instanceof Blob) {
-            return data.size;
+        try {
+            if (Object.prototype.toString.call(data) === "[object ArrayBuffer]") {
+                const byteLength = /** @type {ArrayBuffer} */ (/** @type {unknown} */ (data)).byteLength;
+                return typeof byteLength === "number" && Number.isFinite(byteLength) && byteLength >= 0
+                    ? byteLength
+                    : 0;
+            }
+        } catch {
+            // Ignore objects with throwing Symbol.toStringTag or byteLength getters.
+        }
+        if (typeof Blob === "function") {
+            try {
+                if (data instanceof Blob) {
+                    const size = data.size;
+                    return typeof size === "number" && Number.isFinite(size) && size >= 0 ? size : 0;
+                }
+            } catch {
+                // Ignore non-constructible or broken Blob globals (e.g. arrow function).
+            }
         }
         return 0;
     }

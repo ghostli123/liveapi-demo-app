@@ -5126,3 +5126,143 @@ test("fetchJson() guards missing, non-function, blank, or throwing response.head
         assert.equal(fetchCalls, 1, `must not retry non-JSON reply for ${c.name}`);
     }
 });
+
+test("calculateByteSize() prefers TextEncoder, falls back to Blob or length, and guards missing/broken Blob", () => {
+    const sample = "héllo 🌍";
+    const expectedUtf8Bytes = Buffer.byteLength(sample, "utf8");
+    assert.equal(expectedUtf8Bytes, 11);
+
+    // 1. Prefers TextEncoder when available even if Blob is absent or throws.
+    let blobConstructs = 0;
+    const withTextEncoder = loadScript("gemini-live-api.js", ["GeminiLiveAPI"], {
+        TextEncoder,
+        Blob: function BrokenBlob() {
+            blobConstructs++;
+            throw new Error("should not call Blob when TextEncoder works");
+        },
+        WebSocket: FakeWebSocket,
+        document: { getElementById: () => null },
+        setInterval: () => 1,
+        clearInterval: () => {},
+        setTimeout: () => 1,
+        clearTimeout: () => {},
+    });
+    const apiEncoder = new withTextEncoder.GeminiLiveAPI("ws://x/ws", "/api/control", "/api/post_endpoint");
+    assert.equal(apiEncoder.calculateByteSize(sample), expectedUtf8Bytes);
+    assert.equal(apiEncoder.calculateByteSize(""), 0);
+    assert.equal(blobConstructs, 0);
+
+    // 2. Falls back to Blob when TextEncoder is absent or throws, and still measures Blob instances.
+    const withBlobOnly = loadScript("gemini-live-api.js", ["GeminiLiveAPI"], {
+        TextEncoder: function FailingEncoder() {
+            throw new Error("encoder broken");
+        },
+        Blob,
+    });
+    const apiBlob = new withBlobOnly.GeminiLiveAPI();
+    assert.equal(apiBlob.calculateByteSize(sample), expectedUtf8Bytes);
+    assert.equal(apiBlob.calculateByteSize(new Blob(["abc", "é"])), 5);
+    assert.equal(apiBlob.calculateByteSize(new Uint8Array(7)), 7);
+    assert.equal(apiBlob.calculateByteSize(new ArrayBuffer(9)), 9);
+
+    // 3. When Blob and TextEncoder are undeclared, undefined, non-constructible, or plain objects,
+    //    calculateByteSize(), onReceiveMessage(), and sendMessage() never throw.
+    const brokenBlobCases = [
+        { name: "undeclared", setup: (ctx) => { delete ctx.Blob; delete ctx.TextEncoder; } },
+        { name: "undefined", globals: { Blob: undefined, TextEncoder: undefined } },
+        { name: "arrow function", globals: { Blob: () => {}, TextEncoder: () => {} } },
+        { name: "plain object", globals: { Blob: {}, TextEncoder: {} } },
+        {
+            name: "throwing constructors",
+            globals: {
+                Blob: class {
+                    constructor() {
+                        throw new Error("blob boom");
+                    }
+                    static [Symbol.hasInstance]() {
+                        throw new Error("hasInstance boom");
+                    }
+                },
+                TextEncoder: class {
+                    encode() {
+                        throw new Error("encode boom");
+                    }
+                },
+            },
+        },
+    ];
+
+    for (const c of brokenBlobCases) {
+        const ctx = loadScript("gemini-live-api.js", ["GeminiLiveAPI", "ArrayBuffer"], {
+            WebSocket: FakeWebSocket,
+            document: { getElementById: () => null },
+            setInterval: () => 1,
+            clearInterval: () => {},
+            setTimeout: () => 1,
+            clearTimeout: () => {},
+            ...(c.globals || {}),
+        });
+        if (c.setup) c.setup(ctx);
+
+        const api = new ctx.GeminiLiveAPI("ws://x/ws", "/api/control", "/api/post_endpoint");
+        api.setTransportMode("websocket");
+        assert.equal(api.calculateByteSize(sample), sample.length, `${c.name}: string fallback`);
+        assert.equal(api.calculateByteSize(new Uint8Array(6)), 6, `${c.name}: ArrayBufferView`);
+        assert.equal(api.calculateByteSize(new ctx.ArrayBuffer(12)), 12, `${c.name}: same-realm ArrayBuffer`);
+        assert.equal(api.calculateByteSize(new ArrayBuffer(14)), 14, `${c.name}: cross-realm ArrayBuffer`);
+        assert.equal(api.calculateByteSize({ a: 1 }), 0, `${c.name}: plain object`);
+        assert.equal(api.calculateByteSize(null), 0, `${c.name}: null`);
+        assert.equal(api.calculateByteSize(undefined), 0, `${c.name}: undefined`);
+        assert.equal(api.calculateByteSize(42), 0, `${c.name}: number`);
+        assert.equal(
+            api.calculateByteSize({
+                get [Symbol.toStringTag]() {
+                    throw new Error("tag boom");
+                },
+            }),
+            0,
+            `${c.name}: throwing Symbol.toStringTag`
+        );
+
+        let started = 0;
+        api.onConnectionStarted = () => {
+            started++;
+        };
+        api.setupWebSocketToService();
+        const setupJson = '{"setupComplete":{}}';
+        api.onReceiveMessage({ data: setupJson });
+        assert.equal(started, 1, `${c.name}: setupComplete dispatched`);
+        assert.equal(api.bytesIn, setupJson.length, `${c.name}: bytesIn updated`);
+        assert.equal(api.sendMessage({ ping: sample }), true, `${c.name}: sendMessage succeeds`);
+        assert.equal(
+            api.bytesOut,
+            JSON.stringify({ ping: sample }).length,
+            `${c.name}: bytesOut updated`
+        );
+        api.disconnect();
+    }
+
+    // 4. With TextEncoder present and Blob undeclared, onReceiveMessage() uses UTF-8 byte length.
+    const ctxTextOnly = loadScript("gemini-live-api.js", ["GeminiLiveAPI"], {
+        TextEncoder,
+        WebSocket: FakeWebSocket,
+        document: { getElementById: () => null },
+        setInterval: () => 1,
+        clearInterval: () => {},
+        setTimeout: () => 1,
+        clearTimeout: () => {},
+    });
+    delete ctxTextOnly.Blob;
+    const apiTextOnly = new ctxTextOnly.GeminiLiveAPI("ws://x/ws", "/api/control", "/api/post_endpoint");
+    apiTextOnly.setTransportMode("websocket");
+    let receivedText = "";
+    apiTextOnly.onReceiveResponse = (msg) => {
+        if (msg.type === "TEXT") receivedText += msg.data;
+    };
+    apiTextOnly.setupWebSocketToService();
+    const textPayload = JSON.stringify({ serverContent: { modelTurn: { parts: [{ text: sample }] } } });
+    apiTextOnly.onReceiveMessage({ data: textPayload });
+    assert.equal(receivedText, sample);
+    assert.equal(apiTextOnly.bytesIn, Buffer.byteLength(textPayload, "utf8"));
+    apiTextOnly.disconnect();
+});
