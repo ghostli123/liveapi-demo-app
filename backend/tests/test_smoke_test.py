@@ -151,6 +151,45 @@ class SmokeTestHelpersTest(unittest.TestCase):
         self.assertEqual("".join(stats["text"]), "ok")
         self.assertEqual("".join(stats["transcript"]), "")
 
+    def test_summarize_and_format_error_replace_lone_surrogates(self):
+        stats = {
+            "text": [],
+            "transcript": [],
+            "audio_chunks": 0,
+            "audio_bytes": 0,
+            "video_chunks": 0,
+            "video_bytes": 0,
+        }
+        smoke_test.summarize(
+            {
+                "serverContent": {
+                    "modelTurn": {
+                        "parts": [
+                            {"text": "hello \ud800 café 😀"},
+                            {"text": "\udc00 world"},
+                        ]
+                    },
+                    "outputTranscription": {"text": "spoken \ud800 中文"},
+                }
+            },
+            stats,
+        )
+        smoke_test.summarize(
+            {
+                "server_content": {
+                    "output_transcription": {"text": "\udfff"},
+                }
+            },
+            stats,
+        )
+        self.assertEqual(stats["text"], ["hello ? café 😀", "? world"])
+        self.assertEqual(stats["transcript"], ["spoken ? 中文", "?"])
+        "".join(stats["text"]).encode("utf-8")
+        "".join(stats["transcript"]).encode("utf-8")
+        self.assertEqual(
+            smoke_test._format_error(OSError("bad \ud800 path")), "bad ? path"
+        )
+
     def test_ws_url_converts_case_insensitive_schemes_and_rejects_invalid(self):
         for server, expected in [
             ("http://localhost:8080", "ws://localhost:8080/ws?session_id=s1"),
@@ -1386,6 +1425,91 @@ class SmokeTestRunTest(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(rc, 0, out)
                 self.assertEqual(seen_models, [expected_model])
                 self.assertIn("PASS", out)
+
+    async def test_lone_surrogates_in_server_output_do_not_crash_utf8_stdout(self):
+        async def run_strict_utf8(args: argparse.Namespace) -> tuple[int, str]:
+            raw = io.BytesIO()
+            strict_out = io.TextIOWrapper(raw, encoding="utf-8", errors="strict")
+            with contextlib.redirect_stdout(strict_out):
+                rc = await smoke_test.run(args)
+            strict_out.flush()
+            return rc, raw.getvalue().decode("utf-8")
+
+        for label, ws_payload, expected_line in [
+            (
+                "modelTurn.parts.text",
+                '{"serverContent": {"modelTurn": {"parts": [{"text": "hello \\ud800 \\ud83d\\ude00"}]}, "turnComplete": true}}',
+                "text: hello ? 😀",
+            ),
+            (
+                "outputTranscription.text",
+                '{"serverContent": {"outputTranscription": {"text": "hi \\udc00"}, "turnComplete": true}}',
+                "transcript: hi ?",
+            ),
+        ]:
+            with self.subTest(case=label):
+                app = web.Application()
+
+                async def control(_request: web.Request) -> web.Response:
+                    return web.json_response(
+                        {"status": "ok", "project_id": "test-proj"}
+                    )
+
+                async def ws_handler(
+                    request: web.Request, payload: str = ws_payload
+                ) -> web.WebSocketResponse:
+                    ws = web.WebSocketResponse()
+                    await ws.prepare(request)
+                    await ws.receive_str()
+                    await ws.send_str(json.dumps({"setupComplete": {}}))
+                    await ws.receive_str()
+                    await ws.send_str(payload)
+                    async for _ in ws:
+                        pass
+                    return ws
+
+                app.router.add_post("/api/control", control)
+                app.router.add_get("/ws", ws_handler)
+                server = await self._start_app(app)
+
+                rc, out = await run_strict_utf8(
+                    _make_args(str(server.make_url("")), timeout=1.5)
+                )
+                self.assertEqual(rc, 0, out)
+                self.assertIn(expected_line, out)
+                self.assertIn("PASS", out)
+
+        with self.subTest(case="json string control response"):
+            app = web.Application()
+
+            async def string_control(_request: web.Request) -> web.Response:
+                return web.Response(
+                    status=200,
+                    text='"bad \\ud800 control"',
+                    content_type="application/json",
+                )
+
+            app.router.add_post("/api/control", string_control)
+            server = await self._start_app(app)
+
+            rc, out = await run_strict_utf8(
+                _make_args(str(server.make_url("")), timeout=1.5)
+            )
+            self.assertEqual(rc, 1, out)
+            self.assertIn("control: HTTP 200 bad ? control", out)
+            self.assertIn("FAIL: /api/control did not return a JSON object", out)
+
+        with self.subTest(case="os error with surrogate"):
+            with mock.patch.object(
+                smoke_test.aiohttp.ClientSession,
+                "post",
+                side_effect=OSError("boom \ud800"),
+            ):
+                rc, out = await run_strict_utf8(
+                    _make_args("http://127.0.0.1:8080", timeout=1.5)
+                )
+            self.assertEqual(rc, 1, out)
+            self.assertIn("FAIL: /api/control failed: boom ?", out)
 
 
 if __name__ == "__main__":

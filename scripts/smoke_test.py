@@ -167,9 +167,16 @@ def _validate_model(model: object) -> str:
     return stripped
 
 
+def _sanitize_text(text: str) -> str:
+    """Replaces lone UTF-16 surrogates so strict UTF-8 output never fails."""
+    if text.isascii():
+        return text
+    return text.encode("utf-8", errors="replace").decode("utf-8")
+
+
 def _format_error(err: BaseException) -> str:
     """Formats an exception as a single non-empty line for FAIL output."""
-    detail = " ".join(str(err).split())
+    detail = _sanitize_text(" ".join(str(err).split()))
     return detail or type(err).__name__
 
 
@@ -195,7 +202,7 @@ def summarize(message: dict, stats: dict) -> None:
                 continue
             text = part.get("text")
             if isinstance(text, str):
-                stats["text"].append(text)
+                stats["text"].append(_sanitize_text(text))
             inline = part.get("inlineData") or part.get("inline_data")
             if isinstance(inline, dict):
                 raw_mime = inline.get("mimeType") or inline.get("mime_type")
@@ -210,7 +217,7 @@ def summarize(message: dict, stats: dict) -> None:
         if isinstance(transcription, dict):
             text = transcription.get("text")
             if isinstance(text, str) and text:
-                stats["transcript"].append(text)
+                stats["transcript"].append(_sanitize_text(text))
 
 
 _DISCONNECT_TIMEOUT_S = 2.0
@@ -295,7 +302,11 @@ async def run(args: argparse.Namespace) -> int:
                     except (ValueError, RecursionError):
                         body = None
                     display = body if body is not None else raw.strip()[:300]
-                    print(f"control: HTTP {resp.status} {display}".rstrip())
+                    print(
+                        _sanitize_text(
+                            f"control: HTTP {resp.status} {display}".rstrip()
+                        )
+                    )
                     if resp.status != 200 or not isinstance(body, dict):
                         if resp.status == 200:
                             print("FAIL: /api/control did not return a JSON object")
@@ -342,7 +353,7 @@ async def run(args: argparse.Namespace) -> int:
                                 )
                                 return 1
                             if msg.type == aiohttp.WSMsgType.CLOSE:
-                                close_reason = msg.extra or ""
+                                close_reason = _sanitize_text(msg.extra or "")
                                 break
                             if msg.type == aiohttp.WSMsgType.ERROR:
                                 err = (
@@ -360,7 +371,7 @@ async def run(args: argparse.Namespace) -> int:
                             except (ValueError, RecursionError):
                                 print(
                                     f"FAIL: received non-JSON text frame: "
-                                    f"{msg.data.strip()[:300]}"
+                                    f"{_sanitize_text(msg.data.strip()[:300])}"
                                 )
                                 return 1
                             if not isinstance(data, dict):
@@ -429,9 +440,9 @@ async def run(args: argparse.Namespace) -> int:
         if first_media_s is not None:
             print(f"first media after {first_media_s:.2f}s")
         if stats["text"]:
-            print("text:", "".join(stats["text"])[:300])
+            print("text:", _sanitize_text("".join(stats["text"])[:300]))
         if stats["transcript"]:
-            print("transcript:", "".join(stats["transcript"])[:300])
+            print("transcript:", _sanitize_text("".join(stats["transcript"])[:300]))
 
     if ws_error is not None:
         print(f"FAIL: {ws_error}")
