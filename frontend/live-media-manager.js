@@ -34,6 +34,37 @@ function decodeBase64ToArrayBuffer(base64) {
     return bytes.buffer;
 }
 
+/**
+ * Safely reads `audioContext.state`, returning `null` if the context is missing
+ * or its `state` getter throws.
+ * @param {AudioContext | null | undefined} audioContext
+ * @returns {AudioContextState | null}
+ */
+function readAudioContextState(audioContext) {
+    if (!audioContext) return null;
+    try {
+        return audioContext.state;
+    } catch {
+        return null;
+    }
+}
+
+/**
+ * Best-effort close of an AudioContext. Tolerates throwing `.state` getters,
+ * missing/throwing `close()`, non-Promise return values, and rejections.
+ * @param {AudioContext | null | undefined} audioContext
+ * @param {string} [errorMessage]
+ */
+function closeAudioContext(audioContext, errorMessage) {
+    if (!audioContext || readAudioContextState(audioContext) === "closed") return;
+    try {
+        if (typeof audioContext.close !== "function") return;
+        Promise.resolve(audioContext.close()).catch(() => {});
+    } catch (error) {
+        if (errorMessage) console.error(errorMessage, error);
+    }
+}
+
 class LiveAudioOutputManager {
     constructor() {
         this.audioContext = null;
@@ -86,7 +117,7 @@ class LiveAudioOutputManager {
         ready
             .then(
                 (workletNode) => {
-                    if (this.generation !== generation || audioContext?.state === "closed") return;
+                    if (this.generation !== generation || readAudioContextState(audioContext) === "closed") return;
                     workletNode.port.postMessage(float32Data, [float32Data.buffer]);
                 },
                 // Logged once per attempt by initializeAudioContext(); the
@@ -106,12 +137,12 @@ class LiveAudioOutputManager {
     clear() {
         // Through the same promise as playAudioChunk(), so chunks queued
         // before this call are posted (and dropped) before the clear.
-        if (this.ready && this.audioContext?.state !== "closed") {
+        if (this.ready && readAudioContextState(this.audioContext) !== "closed") {
             const generation = this.generation;
             const audioContext = this.audioContext;
             this.ready
                 .then((workletNode) => {
-                    if (this.generation !== generation || audioContext?.state === "closed") return;
+                    if (this.generation !== generation || readAudioContextState(audioContext) === "closed") return;
                     workletNode.port.postMessage("clear");
                 })
                 .catch(() => {}); // The worklet failed to load; nothing to clear.
@@ -138,20 +169,24 @@ class LiveAudioOutputManager {
         this.startedAt = 0;
         this.crashReported = false;
         if (workletNode) {
-            workletNode.onprocessorerror = null;
-            if (audioContext && audioContext.state !== "closed") {
+            try {
+                workletNode.onprocessorerror = null;
+            } catch (error) {
+                console.error("Error clearing audio output error handler:", error);
+            }
+            if (audioContext && readAudioContextState(audioContext) !== "closed") {
                 try {
                     workletNode.port.postMessage("clear");
                 } catch {
                     // Best effort; the context is closing below.
                 }
             }
-            if (typeof workletNode.disconnect === "function") {
-                try {
+            try {
+                if (typeof workletNode.disconnect === "function") {
                     workletNode.disconnect();
-                } catch (error) {
-                    console.error("Error disconnecting audio output node:", error);
                 }
+            } catch (error) {
+                console.error("Error disconnecting audio output node:", error);
             }
         }
         this._closeAudioContext(audioContext);
@@ -159,12 +194,7 @@ class LiveAudioOutputManager {
 
     /** @param {AudioContext | null} audioContext */
     _closeAudioContext(audioContext) {
-        if (!audioContext || audioContext.state === "closed") return;
-        try {
-            audioContext.close()?.catch(() => {});
-        } catch (error) {
-            console.error("Error closing audio output context:", error);
-        }
+        closeAudioContext(audioContext, "Error closing audio output context:");
     }
 
     /**
@@ -175,7 +205,7 @@ class LiveAudioOutputManager {
         // A new Connect retries a player that failed to start right away, and
         // abandons an in-flight worklet load or externally closed context from
         // a prior connection so it starts cleanly.
-        if (this.audioContext?.state === "closed" || (this.ready && !this.workletNode)) {
+        if (readAudioContextState(this.audioContext) === "closed" || (this.ready && !this.workletNode)) {
             this.close();
         } else {
             if (this.failed) this.generation++;
@@ -191,11 +221,14 @@ class LiveAudioOutputManager {
     resumeContext() {
         // Failures are logged where they happen; Connect goes on without sound.
         this.initializeAudioContext().catch(() => {});
-        if (this.audioContext?.state === "suspended") {
+        const audioContext = this.audioContext;
+        if (readAudioContextState(audioContext) === "suspended") {
             try {
-                this.audioContext.resume()?.catch((error) => {
-                    console.warn("Could not resume audio playback:", error);
-                });
+                if (audioContext && typeof audioContext.resume === "function") {
+                    Promise.resolve(audioContext.resume()).catch((error) => {
+                        console.warn("Could not resume audio playback:", error);
+                    });
+                }
             } catch (error) {
                 console.warn("Could not resume audio playback:", error);
             }
@@ -211,7 +244,7 @@ class LiveAudioOutputManager {
      * the worklet; the first call after that, or a resume(), starts over.
      */
     initializeAudioContext() {
-        if (this.audioContext?.state === "closed") {
+        if (readAudioContextState(this.audioContext) === "closed") {
             this.close();
         }
         if (this.ready) return this.ready;
@@ -251,7 +284,7 @@ class LiveAudioOutputManager {
                 this._closeAudioContext(audioContext);
                 throw new Error("Audio player initialization superseded");
             }
-            if (audioContext.state === "closed") {
+            if (readAudioContextState(audioContext) === "closed") {
                 this.generation++;
                 this.audioContext = null;
                 this.ready = null;
@@ -605,12 +638,7 @@ class LiveAudioInputManager {
 
     /** @param {AudioContext | null} audioContext */
     _closeAudioContext(audioContext) {
-        if (!audioContext || audioContext.state === "closed") return;
-        try {
-            audioContext.close()?.catch(() => {});
-        } catch (error) {
-            console.error("Error closing microphone audio context", error);
-        }
+        closeAudioContext(audioContext, "Error closing microphone audio context");
     }
 
     disconnectMicrophone() {
@@ -630,9 +658,15 @@ class LiveAudioInputManager {
         if (processor) {
             // Messages the worklet posted before this are still queued; without
             // a handler they don't land in the next connection's pcmData.
-            if (processor.port) processor.port.onmessage = null;
             try {
-                processor.disconnect();
+                if (processor.port) processor.port.onmessage = null;
+            } catch (error) {
+                console.error("Error clearing microphone processor message handler", error);
+            }
+            try {
+                if (typeof processor.disconnect === "function") {
+                    processor.disconnect();
+                }
             } catch (error) {
                 console.error("Error disconnecting microphone processor", error);
             }
@@ -668,9 +702,11 @@ class MicLevelMeter {
             const context = this.context;
             // Created after awaiting getUserMedia, i.e. possibly without a user
             // gesture, so it can start suspended (always in Safari).
-            if (context.state === "suspended") {
+            if (readAudioContextState(context) === "suspended") {
                 try {
-                    Promise.resolve(context.resume()).catch(() => {});
+                    if (typeof context.resume === "function") {
+                        Promise.resolve(context.resume()).catch(() => {});
+                    }
                 } catch {
                     // Best effort; the meter still reads silence if resume is blocked.
                 }
@@ -682,7 +718,7 @@ class MicLevelMeter {
             const samples = new Float32Array(analyser.fftSize);
             const tick = () => {
                 if (this.context !== context) return;
-                if (context.state === "closed") {
+                if (readAudioContextState(context) === "closed") {
                     this.stop();
                     return;
                 }
@@ -694,7 +730,7 @@ class MicLevelMeter {
                 const dbfs = 10 * Math.log10(sum / samples.length + 1e-12);
                 this._emitLevel(Math.min(1, Math.max(0, (dbfs + 60) / 60)));
                 if (this.context === context) {
-                    if (this.context.state === "closed") {
+                    if (readAudioContextState(this.context) === "closed") {
                         this.stop();
                     } else {
                         this.frame = requestAnimationFrame(tick);
@@ -715,18 +751,19 @@ class MicLevelMeter {
     }
 
     stop() {
-        cancelAnimationFrame(this.frame);
+        const frame = this.frame;
         this.frame = null;
+        if (frame !== null) {
+            try {
+                cancelAnimationFrame(frame);
+            } catch {
+                // Best effort; continue teardown even if cancelAnimationFrame throws.
+            }
+        }
         if (this.context) {
             const context = this.context;
             this.context = null;
-            if (context.state !== "closed") {
-                try {
-                    Promise.resolve(context.close()).catch(() => {});
-                } catch {
-                    // Best effort; the meter is already stopped.
-                }
-            }
+            closeAudioContext(context);
         }
         if (this.stopping) return;
         this.stopping = true;

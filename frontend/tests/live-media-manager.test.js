@@ -7318,3 +7318,316 @@ test("G3RtcWebRtcManager.completeSession() guards missing or throwing videoEl.re
         }
     }
 });
+
+test("LiveAudioOutputManager.close() isolates throwing onprocessorerror, state, and disconnect", () => {
+    const errors = [];
+    const { LiveAudioOutputManager } = loadScript("live-media-manager.js", ["LiveAudioOutputManager"], {
+        console: {
+            log() {},
+            warn() {},
+            error: (...args) => errors.push(args),
+        },
+    });
+
+    // 1. Throwing workletNode.onprocessorerror setter still clears, disconnects, and closes context.
+    {
+        let cleared = false;
+        let disconnected = false;
+        let ctxClosed = false;
+        const mgr = new LiveAudioOutputManager();
+        mgr.workletNode = {
+            set onprocessorerror(_) {
+                throw new Error("onprocessorerror setter throw");
+            },
+            port: {
+                postMessage(msg) {
+                    if (msg === "clear") cleared = true;
+                },
+            },
+            disconnect() {
+                disconnected = true;
+            },
+        };
+        mgr.audioContext = {
+            state: "running",
+            close() {
+                ctxClosed = true;
+                return Promise.resolve();
+            },
+        };
+
+        assert.doesNotThrow(() => mgr.close());
+        assert.equal(cleared, true);
+        assert.equal(disconnected, true);
+        assert.equal(ctxClosed, true);
+        assert.equal(mgr.workletNode, null);
+        assert.equal(mgr.audioContext, null);
+    }
+
+    // 2. Throwing audioContext.state getter still disconnects workletNode and attempts close().
+    {
+        let cleared = false;
+        let disconnected = false;
+        let ctxClosed = false;
+        const mgr = new LiveAudioOutputManager();
+        mgr.workletNode = {
+            onprocessorerror: () => {},
+            port: {
+                postMessage(msg) {
+                    if (msg === "clear") cleared = true;
+                },
+            },
+            disconnect() {
+                disconnected = true;
+            },
+        };
+        mgr.audioContext = {
+            get state() {
+                throw new Error("state getter throw");
+            },
+            close() {
+                ctxClosed = true;
+                return Promise.resolve();
+            },
+        };
+
+        assert.doesNotThrow(() => mgr.close());
+        assert.equal(cleared, true);
+        assert.equal(disconnected, true);
+        assert.equal(ctxClosed, true);
+        assert.equal(mgr.workletNode, null);
+        assert.equal(mgr.audioContext, null);
+    }
+
+    // 3. Throwing workletNode.disconnect getter still closes audioContext.
+    {
+        let ctxClosed = false;
+        const mgr = new LiveAudioOutputManager();
+        mgr.workletNode = {
+            onprocessorerror: () => {},
+            get disconnect() {
+                throw new Error("disconnect getter throw");
+            },
+        };
+        mgr.audioContext = {
+            state: "running",
+            close() {
+                ctxClosed = true;
+                return Promise.resolve();
+            },
+        };
+
+        assert.doesNotThrow(() => mgr.close());
+        assert.equal(ctxClosed, true);
+        assert.ok(errors.length >= 2);
+    }
+});
+
+test("LiveAudioInputManager.disconnectMicrophone() isolates throwing processor.port, onmessage, and disconnect", () => {
+    const errors = [];
+    const { LiveAudioInputManager } = loadScript("live-media-manager.js", ["LiveAudioInputManager"], {
+        clearInterval: () => {},
+        console: {
+            log() {},
+            warn() {},
+            error: (...args) => errors.push(args),
+        },
+    });
+
+    for (const mode of ["port-getter", "onmessage-setter", "disconnect-getter"]) {
+        let disconnected = false;
+        let ctxClosed = false;
+        const track = fakeTrack();
+        const mgr = new LiveAudioInputManager();
+        mgr.stream = { getTracks: () => [track] };
+        if (mode === "port-getter") {
+            mgr.processor = {
+                get port() {
+                    throw new Error("port getter throw");
+                },
+                disconnect() {
+                    disconnected = true;
+                },
+            };
+        } else if (mode === "onmessage-setter") {
+            mgr.processor = {
+                port: {
+                    set onmessage(_) {
+                        throw new Error("onmessage setter throw");
+                    },
+                },
+                disconnect() {
+                    disconnected = true;
+                },
+            };
+        } else {
+            mgr.processor = {
+                port: { onmessage: () => {} },
+                get disconnect() {
+                    throw new Error("disconnect getter throw");
+                },
+            };
+        }
+        mgr.audioContext = {
+            state: "running",
+            close() {
+                ctxClosed = true;
+                return Promise.resolve();
+            },
+        };
+
+        assert.doesNotThrow(() => mgr.disconnectMicrophone(), `disconnectMicrophone (${mode})`);
+        assert.equal(track.readyState, "ended", `track stopped (${mode})`);
+        if (mode !== "disconnect-getter") {
+            assert.equal(disconnected, true, `processor disconnected (${mode})`);
+        }
+        assert.equal(ctxClosed, true, `audioContext closed (${mode})`);
+        assert.equal(mgr.stream, null);
+        assert.equal(mgr.processor, null);
+        assert.equal(mgr.audioContext, null);
+    }
+    assert.equal(errors.length, 3);
+});
+
+test("Audio managers and MicLevelMeter guard throwing .state getters and non-Promise close()/resume() returns", async () => {
+    const errors = [];
+    const warnings = [];
+    let queued = [];
+    let nextId = 1;
+    let throwCancel = false;
+    class ThrowingStateAudioContext {
+        constructor() {
+            this.closed = 0;
+            this.resumed = 0;
+        }
+        get state() {
+            throw new Error("state boom");
+        }
+        resume() {
+            this.resumed++;
+            return { ok: true };
+        }
+        createAnalyser() {
+            return {
+                fftSize: 512,
+                getFloatTimeDomainData(arr) {
+                    arr.fill(0.2);
+                },
+            };
+        }
+        createMediaStreamSource() {
+            return { connect() {} };
+        }
+        close() {
+            this.closed++;
+            return { ok: true };
+        }
+    }
+    const { LiveAudioOutputManager, LiveAudioInputManager, MicLevelMeter } = loadScript(
+        "live-media-manager.js",
+        ["LiveAudioOutputManager", "LiveAudioInputManager", "MicLevelMeter"],
+        {
+            window: { AudioContext: ThrowingStateAudioContext },
+            requestAnimationFrame: (fn) => {
+                const id = nextId++;
+                queued.push({ id, fn });
+                return id;
+            },
+            cancelAnimationFrame: (id) => {
+                if (throwCancel) throw new Error("cancelAnimationFrame boom");
+                queued = queued.filter((entry) => entry.id !== id);
+            },
+            console: {
+                log() {},
+                warn: (...args) => warnings.push(args),
+                error: (...args) => errors.push(args),
+            },
+        }
+    );
+
+    const out = new LiveAudioOutputManager();
+    const inp = new LiveAudioInputManager();
+
+    // 1. Non-Promise truthy return from close()/resume() does not trigger TypeError logs.
+    let outClosed = 0;
+    let inpClosed = 0;
+    let resumed = 0;
+    out._closeAudioContext({
+        state: "running",
+        close() {
+            outClosed++;
+            return { ok: true };
+        },
+    });
+    inp._closeAudioContext({
+        state: "running",
+        close() {
+            inpClosed++;
+            return { ok: true };
+        },
+    });
+    assert.equal(outClosed, 1);
+    assert.equal(inpClosed, 1);
+    assert.equal(errors.length, 0);
+
+    out.ready = Promise.resolve({ port: { postMessage() {} } });
+    out.workletNode = {};
+    out.audioContext = {
+        state: "suspended",
+        resume() {
+            resumed++;
+            return { ok: true };
+        },
+    };
+    assert.doesNotThrow(() => out.resumeContext());
+    assert.equal(resumed, 1);
+    assert.equal(warnings.length, 0);
+
+    // Non-function close()/resume() are skipped cleanly.
+    assert.doesNotThrow(() => out._closeAudioContext({ state: "running", close: null }));
+    assert.doesNotThrow(() => inp._closeAudioContext({ state: "running", close: "bad" }));
+    out.audioContext = { state: "suspended", resume: null };
+    assert.doesNotThrow(() => out.resumeContext());
+    assert.equal(errors.length, 0);
+    assert.equal(warnings.length, 0);
+
+    // 2. Throwing .state getter does not escape _closeAudioContext, resumeContext, resume, initializeAudioContext, or clear.
+    let closeAttempted = 0;
+    const throwingStateCtx = {
+        get state() {
+            throw new Error("state boom");
+        },
+        close() {
+            closeAttempted++;
+            return Promise.resolve();
+        },
+    };
+    assert.doesNotThrow(() => out._closeAudioContext(throwingStateCtx));
+    assert.doesNotThrow(() => inp._closeAudioContext(throwingStateCtx));
+    assert.equal(closeAttempted, 2);
+
+    out.audioContext = throwingStateCtx;
+    assert.doesNotThrow(() => out.clear());
+    assert.doesNotThrow(() => out.initializeAudioContext());
+    assert.doesNotThrow(() => out.resumeContext());
+    assert.doesNotThrow(() => out.resume());
+    await Promise.resolve();
+
+    // 3. MicLevelMeter tolerates throwing context.state in start(), tick(), and stop(),
+    //    and throwing cancelAnimationFrame in stop().
+    const levels = [];
+    const meter = new MicLevelMeter((level) => levels.push(level));
+    assert.doesNotThrow(() => meter.start({}));
+    assert.equal(queued.length, 1);
+    assert.ok(levels.at(-1) > 0);
+    const meterCtx = meter.context;
+    assert.doesNotThrow(() => queued.shift().fn());
+    assert.equal(queued.length, 1);
+
+    throwCancel = true;
+    assert.doesNotThrow(() => meter.stop());
+    assert.equal(meter.frame, null);
+    assert.equal(meter.context, null);
+    assert.equal(meterCtx.closed, 1);
+    assert.equal(levels.at(-1), 0);
+});
