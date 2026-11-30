@@ -2035,26 +2035,45 @@ function setAppStatus(status) {
             AppUI.setDisabled("disconnectBtn", true);
 
             if (AppState.liveVideoOutputManager) {
-                const recordings = AppState.liveVideoOutputManager.getRecordings();
-                const stamp = Date.now();
-                if (recordings.length === 1) {
-                    downloadBlob(recordings[0], `received_video_${stamp}.mp4`);
-                } else if (recordings.length > 1) {
-                    // Several automatic downloads trigger the browser's
-                    // "download multiple files" prompt; offer links instead.
-                    // Not newSystemMessage: collapsing into an earlier such
-                    // line would replace its text, links included.
-                    const line = addMessageToChat("Saved avatar video:", "system");
-                    recordings.forEach((blob, i) => {
-                        const link = document.createElement("a");
-                        link.href = URL.createObjectURL(blob);
-                        link.download = `received_video_${stamp}_part${i + 1}.mp4`;
-                        link.textContent = `part ${i + 1}`;
-                        if (line) line.append(" ", link);
-                        ChatState.savedVideoLinks.push(link);
-                    });
+                try {
+                    const recordings = AppState.liveVideoOutputManager.getRecordings();
+                    const stamp = Date.now();
+                    if (Array.isArray(recordings) && recordings.length === 1) {
+                        downloadBlob(recordings[0], `received_video_${stamp}.mp4`);
+                    } else if (Array.isArray(recordings) && recordings.length > 1) {
+                        // Several automatic downloads trigger the browser's
+                        // "download multiple files" prompt; offer links instead.
+                        // Not newSystemMessage: collapsing into an earlier such
+                        // line would replace its text, links included.
+                        const line = addMessageToChat("Saved avatar video:", "system");
+                        for (let i = 0; i < recordings.length; i++) {
+                            const link = document.createElement("a");
+                            const url = URL.createObjectURL(recordings[i]);
+                            try {
+                                link.href = url;
+                                link.download = `received_video_${stamp}_part${i + 1}.mp4`;
+                                link.textContent = `part ${i + 1}`;
+                                if (line) line.append(" ", link);
+                                ChatState.savedVideoLinks.push(link);
+                            } catch (error) {
+                                try {
+                                    URL.revokeObjectURL(url);
+                                } catch {
+                                    // Ignore revocation errors during cleanup.
+                                }
+                                throw error;
+                            }
+                        }
+                    }
+                } catch (error) {
+                    console.error("Failed to save avatar video:", error);
+                } finally {
+                    try {
+                        AppState.liveVideoOutputManager.clearRecordedChunks();
+                    } catch (error) {
+                        console.error("Failed to clear recorded video chunks:", error);
+                    }
                 }
-                AppState.liveVideoOutputManager.clearRecordedChunks();
             }
             break;
         case "connecting":
@@ -2539,15 +2558,33 @@ function bufferToWave(abuffer) {
 }
 
 function downloadBlob(blob, filename) {
-    const url = URL.createObjectURL(blob);
     const a = document.createElement("a");
-    a.style.display = "none";
-    a.href = url;
-    a.download = filename;
-    document.body.appendChild(a);
-    a.click();
-    window.URL.revokeObjectURL(url);
-    document.body.removeChild(a);
+    const url = URL.createObjectURL(blob);
+    const body = document.body;
+    let appended = false;
+    try {
+        if (a.style) a.style.display = "none";
+        a.href = url;
+        a.download = filename;
+        if (body && typeof body.appendChild === "function") {
+            body.appendChild(a);
+            appended = true;
+        }
+        a.click();
+    } finally {
+        if (appended && a.parentNode !== null && body && typeof body.removeChild === "function") {
+            try {
+                body.removeChild(a);
+            } catch {
+                // Element may already have been detached or moved.
+            }
+        }
+        try {
+            URL.revokeObjectURL(url);
+        } catch {
+            // Ignore revocation errors so cleanup still completes.
+        }
+    }
 }
 
 function toggleSchedulingDisable() {

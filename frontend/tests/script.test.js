@@ -5387,3 +5387,193 @@ test("onNewAudioRecordingChunk marks wsAudioStreamActive only when sendAudioMess
     context.AppState.liveAudioInputManager.onNewAudioRecordingChunk("BBBB");
     assert.equal(context.AppState.wsAudioStreamActive, true);
 });
+
+test("downloadBlob and disconnected recording cleanup recover from click, DOM, and URL errors", () => {
+    const errors = [];
+    const urls = { created: [], revoked: [] };
+    let revokeShouldThrow = false;
+    let createShouldThrowOn = null;
+    const bodyChildren = [];
+    let removeShouldThrow = false;
+    const { context, element, document } = loadApp({
+        clearInterval() {},
+        console: {
+            log() {},
+            warn() {},
+            error: (...args) => errors.push(args),
+        },
+        URL: {
+            createObjectURL(blob) {
+                if (createShouldThrowOn === blob) throw new Error("createObjectURL boom");
+                urls.created.push(blob);
+                return `blob:${urls.created.length}`;
+            },
+            revokeObjectURL(url) {
+                urls.revoked.push(url);
+                if (revokeShouldThrow) throw new Error("revokeObjectURL boom");
+            },
+        },
+    });
+    // Explicitly omit window.URL to verify downloadBlob uses bare URL.revokeObjectURL.
+    assert.equal(context.window.URL, undefined);
+
+    document.body = {
+        appendChild(node) {
+            bodyChildren.push(node);
+            node.parentNode = document.body;
+            return node;
+        },
+        removeChild(node) {
+            if (removeShouldThrow) throw new Error("removeChild boom");
+            const idx = bodyChildren.indexOf(node);
+            if (idx === -1) throw new Error("NotFoundError");
+            bodyChildren.splice(idx, 1);
+            node.parentNode = null;
+            return node;
+        },
+    };
+
+    let clickHandler = () => {};
+    let createdAnchors = [];
+    document.createElement = (tag) => {
+        const el = fakeElement("");
+        el.tagName = tag.toUpperCase();
+        el.removeAttribute = (name) => {
+            delete el[name];
+        };
+        if (tag === "a") {
+            el.click = () => clickHandler(el);
+            createdAnchors.push(el);
+        }
+        return el;
+    };
+
+    // 1. Happy path works without window.URL and detaches + revokes cleanly.
+    context.downloadBlob("blob-ok", "clip.mp4");
+    assert.equal(bodyChildren.length, 0);
+    assert.deepEqual(urls.revoked, ["blob:1"]);
+    assert.equal(createdAnchors.at(-1).download, "clip.mp4");
+
+    // 2. Throwing a.click() still removes the anchor and revokes the URL.
+    clickHandler = () => {
+        throw new Error("click boom");
+    };
+    assert.throws(() => context.downloadBlob("blob-click", "fail.mp4"), /click boom/);
+    assert.equal(bodyChildren.length, 0);
+    assert.deepEqual(urls.revoked, ["blob:1", "blob:2"]);
+
+    // 3. Throwing removeChild() still revokes the URL, and already-detached anchors don't fail.
+    clickHandler = () => {};
+    removeShouldThrow = true;
+    context.downloadBlob("blob-rm", "rm.mp4");
+    assert.deepEqual(urls.revoked, ["blob:1", "blob:2", "blob:3"]);
+    removeShouldThrow = false;
+    bodyChildren.length = 0;
+
+    clickHandler = (a) => {
+        // Simulate a click listener detaching the anchor before finally runs.
+        bodyChildren.splice(bodyChildren.indexOf(a), 1);
+        a.parentNode = null;
+    };
+    context.downloadBlob("blob-detached", "detached.mp4");
+    assert.equal(bodyChildren.length, 0);
+    assert.deepEqual(urls.revoked, ["blob:1", "blob:2", "blob:3", "blob:4"]);
+
+    // 4. Throwing URL.revokeObjectURL() still leaves the anchor detached without throwing.
+    clickHandler = () => {};
+    revokeShouldThrow = true;
+    context.downloadBlob("blob-revoke", "revoke.mp4");
+    assert.equal(bodyChildren.length, 0);
+    assert.deepEqual(urls.revoked, ["blob:1", "blob:2", "blob:3", "blob:4", "blob:5"]);
+    revokeShouldThrow = false;
+
+    // 5. Missing document.body still clicks and revokes cleanly.
+    const savedBody = document.body;
+    document.body = null;
+    let clickedWithoutBody = false;
+    clickHandler = () => {
+        clickedWithoutBody = true;
+    };
+    context.downloadBlob("blob-nobody", "nobody.mp4");
+    assert.equal(clickedWithoutBody, true);
+    assert.deepEqual(urls.revoked, ["blob:1", "blob:2", "blob:3", "blob:4", "blob:5", "blob:6"]);
+    document.body = savedBody;
+
+    // 6. In endSession(), a throwing single-part download still clears recorded chunks and resets the player.
+    let cleared = 0;
+    let resetCalls = 0;
+    let recordings = ["single-mp4"];
+    const { AppState } = context;
+    AppState.geminiLiveApi.disconnect = () => {};
+    AppState.liveAudioInputManager.disconnectMicrophone = () => {};
+    AppState.micLevelMeter.stop = () => {};
+    AppState.liveVideoManager.stopWebcam = () => {};
+    AppState.liveScreenManager.stopCapture = () => {};
+    AppState.liveAudioOutputManager.close = () => {};
+    AppState.liveVideoOutputManager.getRecordings = () => recordings;
+    AppState.liveVideoOutputManager.clearRecordedChunks = () => {
+        cleared++;
+        recordings = [];
+    };
+    AppState.liveVideoOutputManager.resetPlayer = () => {
+        resetCalls++;
+    };
+    clickHandler = () => {
+        throw new Error("single click boom");
+    };
+    assert.doesNotThrow(() => context.endSession());
+    assert.equal(bodyChildren.length, 0);
+    assert.equal(cleared, 1);
+    assert.equal(resetCalls, 1);
+    assert.equal(urls.revoked.at(-1), "blob:7");
+
+    // 7. In multi-part save, a throwing line.append() on part 2 revokes part 2's orphan URL,
+    // keeps part 1 tracked for releaseSavedVideoLinks(), clears chunks, and resets the player.
+    let appendCount = 0;
+    element("text-chat").appendChild = (line) => {
+        line.children = [];
+        line.append = (...nodes) => {
+            appendCount++;
+            if (appendCount === 2) throw new Error("append boom");
+            line.children.push(...nodes.filter((n) => typeof n !== "string"));
+        };
+    };
+    recordings = ["part-1", "part-2"];
+    assert.doesNotThrow(() => context.endSession());
+    assert.equal(cleared, 2);
+    assert.equal(resetCalls, 2);
+    // blob:8 is part-1 (kept in savedVideoLinks), blob:9 is part-2 (revoked immediately on append error).
+    assert.equal(urls.revoked.at(-1), "blob:9");
+    assert.equal(urls.revoked.includes("blob:8"), false);
+    context.releaseSavedVideoLinks();
+    assert.equal(urls.revoked.at(-1), "blob:8");
+
+    // 8. Throwing getRecordings(), non-array return, and throwing clearRecordedChunks() never abort endSession().
+    AppState.liveVideoOutputManager.getRecordings = () => {
+        throw new Error("getRecordings boom");
+    };
+    assert.doesNotThrow(() => context.endSession());
+    assert.equal(cleared, 3);
+    assert.equal(resetCalls, 3);
+
+    AppState.liveVideoOutputManager.getRecordings = () => null;
+    AppState.liveVideoOutputManager.clearRecordedChunks = () => {
+        throw new Error("clearRecordedChunks boom");
+    };
+    assert.doesNotThrow(() => context.endSession());
+    assert.equal(resetCalls, 4);
+
+    // 9. Throwing URL.createObjectURL() during multi-part save still clears chunks and resets player.
+    AppState.liveVideoOutputManager.clearRecordedChunks = () => {
+        cleared++;
+        recordings = [];
+    };
+    AppState.liveVideoOutputManager.getRecordings = () => recordings;
+    recordings = ["ok-part", "bad-part"];
+    createShouldThrowOn = "bad-part";
+    appendCount = 10;
+    assert.doesNotThrow(() => context.endSession());
+    assert.equal(cleared, 4);
+    assert.equal(resetCalls, 5);
+    assert.ok(errors.length >= 5);
+});
