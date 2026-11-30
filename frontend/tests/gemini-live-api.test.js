@@ -4786,3 +4786,250 @@ test("postWithRetry() does not retry JSON.stringify() failures and normalizes no
     });
     assert.equal(fetchCalls, 1);
 });
+
+test("onErrorMessage and onIdleTimeout guard throwing, rejecting, and non-function overrides across error paths", async () => {
+    const timers = [];
+    const intervals = [];
+    const loggedErrors = [];
+    const unhandled = [];
+    const onUnhandled = (reason) => unhandled.push(reason);
+    process.on("unhandledRejection", onUnhandled);
+    try {
+        let now = 1000;
+        let lastRtc = null;
+        class FakeWebRtc {
+            constructor() {
+                this.closed = 0;
+                this.onConnectionFailed = () => {};
+                this.completeImpl = async () => {};
+                lastRtc = this;
+            }
+            async initiateSession() {
+                return "v=0\r\n";
+            }
+            completeSession(sdp) {
+                return this.completeImpl(sdp);
+            }
+            close() {
+                this.closed++;
+            }
+        }
+        class Socket extends FakeWebSocket {
+            constructor(url) {
+                super(url);
+                this.closedWith = null;
+            }
+            close(code) {
+                this.closedWith = code;
+                this.readyState = Socket.CLOSED;
+            }
+        }
+        const { GeminiLiveAPI: API } = loadScript("gemini-live-api.js", ["GeminiLiveAPI"], {
+            WebSocket: Socket,
+            G3RtcWebRtcManager: FakeWebRtc,
+            performance: { now: () => now },
+            console: {
+                log() {},
+                warn() {},
+                error: (...args) => loggedErrors.push(args.map((a) => String(a)).join(" ")),
+            },
+            setTimeout: (fn, ms) => timers.push({ fn, ms, cleared: false }),
+            clearTimeout: (id) => {
+                if (timers[id - 1]) timers[id - 1].cleared = true;
+            },
+            setInterval: (fn) => intervals.push({ fn, cleared: false }),
+            clearInterval: (id) => {
+                if (intervals[id - 1]) intervals[id - 1].cleared = true;
+            },
+        });
+
+        const makeApi = () => {
+            const api = new API("ws://x/ws", "/api/control", "/api/post_endpoint");
+            api.abandonSession = () => {};
+            return api;
+        };
+        const modes = [
+            {
+                name: "sync-throw",
+                fn: () => {
+                    throw new Error("callback boom");
+                },
+                expectLog: true,
+            },
+            {
+                name: "async-reject",
+                fn: async () => {
+                    throw new Error("callback async boom");
+                },
+                expectLog: true,
+            },
+            { name: "null", fn: null, expectLog: false },
+            { name: "string", fn: "not-a-fn", expectLog: false },
+        ];
+
+        for (const mode of modes) {
+            const beforeLogs = loggedErrors.length;
+
+            // 1. prepare() still rethrows the original preparation error.
+            const prepErr = new Error(`prepare fail ${mode.name}`);
+            const apiPrep = makeApi();
+            apiPrep.onErrorMessage = mode.fn;
+            apiPrep.initBackendService = async () => {
+                throw prepErr;
+            };
+            await assert.rejects(() => apiPrep.prepare(apiPrep.connectAttempt), (err) => err === prepErr);
+
+            // 2. openPreparedWebSocket() still rethrows the original socket open error.
+            const openErr = new Error(`open fail ${mode.name}`);
+            const apiOpen = makeApi();
+            apiOpen.onErrorMessage = mode.fn;
+            apiOpen.setupWebSocketToService = () => {
+                throw openErr;
+            };
+            assert.throws(() => apiOpen.openPreparedWebSocket("s-open"), (err) => err === openErr);
+
+            // 3. webRtcManager.onConnectionFailed tears down without throwing.
+            const apiRtcFail = makeApi();
+            const rtc = lastRtc;
+            apiRtcFail.onErrorMessage = mode.fn;
+            apiRtcFail.setupWebSocketToService();
+            rtc.onConnectionFailed();
+            assert.equal(apiRtcFail.webSocket, null);
+
+            // 4. setupTimer expiration tears down without throwing.
+            const apiTimeout = makeApi();
+            apiTimeout.onErrorMessage = mode.fn;
+            apiTimeout.setupWebSocketToService();
+            timers.at(-1).fn();
+            assert.equal(apiTimeout.webSocket, null);
+
+            // 5. webSocket.onopen setup failure tears down without unhandled rejection.
+            const apiOnOpen = makeApi();
+            apiOnOpen.onErrorMessage = mode.fn;
+            apiOnOpen.setupWebSocketToService();
+            apiOnOpen.sendInitialSetupMessages = async () => {
+                throw new Error("setup boom");
+            };
+            await apiOnOpen.webSocket.onopen();
+            assert.equal(apiOnOpen.webSocket, null);
+
+            // 6. completeSession() rejection tears down without unhandled rejection.
+            const apiComplete = makeApi();
+            const completeRtc = lastRtc;
+            completeRtc.completeImpl = async () => {
+                throw new Error("sdp boom");
+            };
+            apiComplete.onErrorMessage = mode.fn;
+            apiComplete.setTransportMode("webrtc");
+            apiComplete.setupWebSocketToService();
+            apiComplete.onReceiveMessage({
+                data: JSON.stringify({
+                    setupComplete: { rtcSetupComplete: { answerSdp: "v=0\r\n" } },
+                }),
+            });
+            await new Promise((r) => setImmediate(r));
+            assert.equal(apiComplete.webSocket, null);
+
+            // 7. onTransportFallback throw tears down without throwing out of onReceiveMessage.
+            const apiFallback = makeApi();
+            apiFallback.onErrorMessage = mode.fn;
+            apiFallback.setTransportMode("webrtc");
+            apiFallback.onTransportFallback = () => {
+                throw new Error("fallback boom");
+            };
+            apiFallback.setupWebSocketToService();
+            apiFallback.onReceiveMessage({ data: JSON.stringify({ setupComplete: {} }) });
+            assert.equal(apiFallback.webSocket, null);
+
+            // 8. onConnectionStarted throw tears down without throwing out of onReceiveMessage.
+            const apiStart = makeApi();
+            apiStart.onErrorMessage = mode.fn;
+            apiStart.setTransportMode("websocket");
+            apiStart.onConnectionStarted = () => {
+                throw new Error("start boom");
+            };
+            apiStart.setupWebSocketToService();
+            apiStart.onReceiveMessage({ data: JSON.stringify({ setupComplete: {} }) });
+            assert.equal(apiStart.webSocket, null);
+
+            // 9. webSocket.onclose (non-resumable and throwing onReconnectNeeded).
+            const apiClose = makeApi();
+            apiClose.onErrorMessage = mode.fn;
+            apiClose.setupWebSocketToService();
+            apiClose.webSocket.onclose({ code: 1006, reason: "" });
+            assert.equal(apiClose.webSocket, null);
+
+            const apiResumeThrow = makeApi();
+            apiResumeThrow.onErrorMessage = mode.fn;
+            apiResumeThrow.setResumption(true);
+            apiResumeThrow.onReconnectNeeded = () => {
+                throw new Error("resume boom");
+            };
+            apiResumeThrow.setupWebSocketToService();
+            apiResumeThrow.isSetupComplete = true;
+            apiResumeThrow.latestResumptionHandle = "h-1";
+            apiResumeThrow.webSocket.onclose({ code: 1001, reason: "restarting" });
+            assert.equal(apiResumeThrow.webSocket, null);
+
+            // 10. startIdleTimer() with overridden onIdleTimeout and with default delegating to onErrorMessage.
+            const apiIdle = makeApi();
+            apiIdle.onIdleTimeout = mode.fn;
+            apiIdle.idleTimeoutMs = 5000;
+            apiIdle.setupWebSocketToService();
+            apiIdle.startIdleTimer();
+            now += 6000;
+            timers.at(-1).fn();
+            assert.equal(apiIdle.webSocket, null);
+
+            const apiIdleDefault = makeApi();
+            apiIdleDefault.onErrorMessage = mode.fn;
+            apiIdleDefault.idleTimeoutMs = 5000;
+            apiIdleDefault.setupWebSocketToService();
+            apiIdleDefault.startIdleTimer();
+            now += 6000;
+            timers.at(-1).fn();
+            assert.equal(apiIdleDefault.webSocket, null);
+
+            await new Promise((r) => setImmediate(r));
+            if (mode.expectLog) {
+                assert.ok(
+                    loggedErrors.slice(beforeLogs).some((line) => line.includes("Error in onErrorMessage callback:")),
+                    `expected onErrorMessage error log for ${mode.name}`
+                );
+                assert.ok(
+                    loggedErrors.slice(beforeLogs).some((line) => line.includes("Error in onIdleTimeout callback:")),
+                    `expected onIdleTimeout error log for ${mode.name}`
+                );
+            }
+        }
+
+        // Verify `this` binding is preserved for normal callbacks.
+        const apiThis = makeApi();
+        let errorReceiver = null;
+        let idleReceiver = null;
+        const received = [];
+        apiThis.onErrorMessage = function (msg) {
+            errorReceiver = this;
+            received.push(`err:${msg}`);
+        };
+        apiThis.onIdleTimeout = function (msg) {
+            idleReceiver = this;
+            received.push(`idle:${msg}`);
+        };
+        apiThis.setupWebSocketToService();
+        apiThis.webSocket.onclose({ code: 1006, reason: "" });
+        apiThis.idleTimeoutMs = 5000;
+        apiThis.startIdleTimer();
+        now += 6000;
+        timers.at(-1).fn();
+        assert.equal(errorReceiver, apiThis);
+        assert.equal(idleReceiver, apiThis);
+        assert.deepEqual(received, [
+            "err:Lost the connection to the server.",
+            "idle:Disconnected after 5 seconds without activity.",
+        ]);
+        assert.deepEqual(unhandled, []);
+    } finally {
+        process.off("unhandledRejection", onUnhandled);
+    }
+});
