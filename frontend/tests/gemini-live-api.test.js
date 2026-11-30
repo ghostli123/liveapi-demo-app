@@ -4466,3 +4466,139 @@ test("sendRealtimeInputMessage() and sendTextMessage() reject invalid or blank i
     assert.equal(api.sendAudioMessage("AAAA"), false);
     assert.equal(api.sendImageMessage("AAAA"), false);
 });
+
+test("sendInitialSetupMessages() fails fast when sendMessage() returns false and ignores superseded sockets", async () => {
+    const errors = [];
+    const warns = [];
+    const timers = [];
+    const intervals = [];
+    class ControllableWebSocket extends FakeWebSocket {
+        static CLOSING = 2;
+        constructor(url) {
+            super(url);
+            this.throwOnSend = null;
+            this.closedWith = null;
+        }
+        send(data) {
+            if (this.throwOnSend) throw this.throwOnSend;
+            super.send(data);
+        }
+        close(code) {
+            this.closedWith = code;
+            this.readyState = ControllableWebSocket.CLOSED;
+        }
+    }
+    const { GeminiLiveAPI: API } = loadScript("gemini-live-api.js", ["GeminiLiveAPI"], {
+        WebSocket: ControllableWebSocket,
+        console: {
+            log() {},
+            warn: (...args) => warns.push(args.map(String).join(" ")),
+            error: (...args) => errors.push(args.map(String).join(" ")),
+        },
+        setTimeout: (fn, ms) => timers.push({ fn, ms, cleared: false }),
+        clearTimeout: (id) => {
+            if (timers[id - 1]) timers[id - 1].cleared = true;
+        },
+        setInterval: (fn) => intervals.push({ fn, cleared: false }),
+        clearInterval: (id) => {
+            if (intervals[id - 1]) intervals[id - 1].cleared = true;
+        },
+    });
+
+    // 1. Synchronous webSocket.send() throw during onopen tears down immediately (no 30 s setup timeout wait).
+    const api = new API("ws://x/ws", "/api/control", "/api/post_endpoint");
+    const reported = [];
+    api.onErrorMessage = (msg) => reported.push(msg);
+    api.setTransportMode("websocket");
+    api.setupWebSocketToService();
+    const ws1 = api.webSocket;
+    ws1.throwOnSend = new Error("socket send boom");
+    const setupTimer1 = timers.at(-1);
+    const interval1 = intervals.at(-1);
+    assert.equal(setupTimer1.cleared, false);
+    assert.equal(interval1.cleared, false);
+
+    await ws1.onopen();
+    assert.equal(api.webSocket, null);
+    assert.equal(api.setupTimer, null);
+    assert.equal(setupTimer1.cleared, true);
+    assert.equal(interval1.cleared, true);
+    assert.equal(ws1.closedWith, 1000);
+    assert.equal(api.bytesOut, 0);
+    assert.deepEqual(reported, ["Setup failed: Could not send the initial setup message."]);
+
+    // 2. Socket becoming CLOSING while WebRTC ICE gathering runs fails fast and closes webRtcManager.
+    const rtcClosed = [];
+    const { promise: iceWait, resolve: resolveIce } = Promise.withResolvers();
+    api.setTransportMode("webrtc");
+    api.webRtcManager = {
+        initiateSession: () => iceWait,
+        close: (opts) => rtcClosed.push(plain(opts || {})),
+    };
+    api.setupWebSocketToService();
+    const ws2 = api.webSocket;
+    const setupTimer2 = timers.at(-1);
+    const openDone = ws2.onopen();
+    ws2.readyState = ControllableWebSocket.CLOSING;
+    resolveIce("v=0\r\n");
+    await openDone;
+    assert.equal(api.webSocket, null);
+    assert.equal(setupTimer2.cleared, true);
+    assert.equal(ws2.closedWith, 1000);
+    assert.deepEqual(rtcClosed, [{ markClosed: true }]);
+    assert.equal(reported.at(-1), "Setup failed: Could not send the initial setup message.");
+
+    // 3. Non-serializable setup payload (e.g. circular function declaration) warns on log and fails fast.
+    const circular = { name: "bad_fn" };
+    circular.self = circular;
+    api.setTransportMode("websocket");
+    api.webRtcManager = null;
+    api.setFunctionCall([circular]);
+    api.setupWebSocketToService();
+    const ws3 = api.webSocket;
+    const setupTimer3 = timers.at(-1);
+    await ws3.onopen();
+    assert.equal(api.webSocket, null);
+    assert.equal(setupTimer3.cleared, true);
+    assert.equal(ws3.closedWith, 1000);
+    assert.equal(reported.at(-1), "Setup failed: Could not send the initial setup message.");
+    assert.ok(warns.some((line) => line.includes("Could not log setup message")));
+    assert.ok(errors.some((line) => line.includes("Failed to serialize message")));
+
+    // 4. Superseded onopen does not start WebRTC, send on a replacement socket, or report errors.
+    api.setFunctionCall(null);
+    let initiateCalls = 0;
+    api.setTransportMode("webrtc");
+    api.webRtcManager = {
+        initiateSession: async () => {
+            initiateCalls++;
+            return "v=0\r\n";
+        },
+        close() {},
+    };
+    api.setupWebSocketToService();
+    const staleWs = api.webSocket;
+    const staleOnOpen = staleWs.onopen;
+    api.setupWebSocketToService();
+    const freshWs = api.webSocket;
+    const reportedBefore = reported.length;
+    await staleOnOpen();
+    assert.equal(initiateCalls, 0);
+    assert.equal(freshWs.sent.length, 0);
+    assert.equal(api.webSocket, freshWs);
+    assert.equal(reported.length, reportedBefore);
+    api.disconnect();
+
+    // 5. Direct sendInitialSetupMessages() rejects when the socket is missing or not OPEN.
+    api.setTransportMode("websocket");
+    api.webSocket = null;
+    await assert.rejects(() => api.sendInitialSetupMessages(), {
+        message: "Could not send the initial setup message.",
+    });
+    const closedWs = new ControllableWebSocket("ws://x/ws");
+    closedWs.readyState = ControllableWebSocket.CLOSED;
+    api.webSocket = closedWs;
+    await assert.rejects(() => api.sendInitialSetupMessages(), {
+        message: "Could not send the initial setup message.",
+    });
+});

@@ -1460,6 +1460,7 @@ class GeminiLiveAPI {
         };
 
         webSocket.onopen = async () => {
+            if (this.webSocket !== webSocket) return; // Superseded by disconnect() or resume().
             opened = true;
             console.log("websocket open");
             try {
@@ -1651,15 +1652,22 @@ class GeminiLiveAPI {
         }
 
         // Abbreviate base64 payloads (voice sample, avatar image) in the log.
-        console.log(
-            "setup message: ",
-            JSON.stringify(sessionSetupMessage, (key, value) =>
-                typeof value === "string" && value.length > 500
-                    ? `<${value.length} chars>`
-                    : value
-            )
-        );
-        this.sendMessage(sessionSetupMessage);
+        try {
+            console.log(
+                "setup message: ",
+                JSON.stringify(sessionSetupMessage, (key, value) =>
+                    typeof value === "string" && value.length > 500
+                        ? `<${value.length} chars>`
+                        : value
+                )
+            );
+        } catch (error) {
+            console.warn("Could not log setup message:", error);
+        }
+        if (this.webSocket !== webSocket) return;
+        if (!this.sendMessage(sessionSetupMessage)) {
+            throw new Error("Could not send the initial setup message.");
+        }
     }
 
     /**
