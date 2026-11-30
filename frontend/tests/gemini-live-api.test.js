@@ -5996,3 +5996,236 @@ test("fetchJson() rejects values whose JSON.stringify() returns undefined with s
     );
     assert.equal(fetchCalls, 0);
 });
+
+test("describeClose() and webSocket.onclose trim blank reasons and guard throwing getters", () => {
+    const clearedTimeoutIds = [];
+    const ctx = loadScript("gemini-live-api.js", ["GeminiLiveAPI"], {
+        WebSocket: FakeWebSocket,
+        document: { getElementById: () => null },
+        setInterval: () => 1,
+        clearInterval: () => {},
+        setTimeout: () => 42,
+        clearTimeout: (id) => {
+            clearedTimeoutIds.push(id);
+        },
+    });
+    const { GeminiLiveAPI } = ctx;
+
+    // Blank reasons fall back to default messages; surrounding whitespace is trimmed.
+    assert.equal(GeminiLiveAPI.describeClose({ code: 1000, reason: "   " }), "The session was closed by the server.");
+    assert.equal(GeminiLiveAPI.describeClose({ code: 1000, reason: "  Bye \n" }), "Connection closed (code 1000): Bye");
+    assert.equal(
+        GeminiLiveAPI.describeClose({ code: 1009, reason: "  \n\t " }),
+        "Connection closed (code 1009): a message was larger than the server accepts (64 MB)."
+    );
+    assert.equal(
+        GeminiLiveAPI.describeClose({ code: 1009, reason: "  Too big  " }),
+        "Connection closed (code 1009): Too big"
+    );
+    assert.equal(GeminiLiveAPI.describeClose({ code: 1008, reason: "   " }), "Connection closed (code 1008).");
+    assert.equal(
+        GeminiLiveAPI.describeClose({ code: 1008, reason: "  Quota exceeded  " }),
+        "Connection closed (code 1008): Quota exceeded"
+    );
+    assert.equal(GeminiLiveAPI.describeClose({ code: NaN, reason: "   " }), "The session was closed by the server.");
+    assert.equal(
+        GeminiLiveAPI.describeClose({ code: undefined, reason: "  Shutdown  " }),
+        "The session was closed by the server: Shutdown"
+    );
+
+    // Throwing getters never escape describeClose().
+    assert.equal(
+        GeminiLiveAPI.describeClose({
+            get code() {
+                throw new Error("code boom");
+            },
+            reason: "  bye  ",
+        }),
+        "The session was closed by the server: bye"
+    );
+    assert.equal(
+        GeminiLiveAPI.describeClose({
+            code: 1008,
+            get reason() {
+                throw new Error("reason boom");
+            },
+        }),
+        "Connection closed (code 1008)."
+    );
+    assert.equal(
+        GeminiLiveAPI.describeClose({
+            get code() {
+                throw new Error("code boom");
+            },
+            get reason() {
+                throw new Error("reason boom");
+            },
+        }),
+        "The session was closed by the server."
+    );
+
+    // webSocket.onclose completes full teardown when close-event getters throw.
+    const api = new GeminiLiveAPI("ws://x/ws", "/api/control", "/api/post_endpoint");
+    const errors = [];
+    const abandoned = [];
+    const rtcCloses = [];
+    api.onErrorMessage = (msg) => errors.push(msg);
+    api.abandonSession = (id) => abandoned.push(id);
+    api.webRtcManager = { close: (opts) => rtcCloses.push(opts) };
+    api.sessionId = "s-throw-close";
+    api.setupWebSocketToService();
+    const ws1 = api.webSocket;
+    clearedTimeoutIds.length = 0;
+
+    assert.doesNotThrow(() =>
+        ws1.onclose({
+            get code() {
+                throw new Error("onclose code boom");
+            },
+            get reason() {
+                throw new Error("onclose reason boom");
+            },
+        })
+    );
+    assert.equal(api.webSocket, null);
+    assert.equal(api.setupTimer, null);
+    assert.equal(clearedTimeoutIds.includes(42), true);
+    assert.deepEqual(abandoned, ["s-throw-close"]);
+    assert.equal(rtcCloses.length, 1);
+    assert.deepEqual(errors, ["The session was closed by the server."]);
+
+    // webSocket.onclose still auto-resumes on 1001 when reason getter throws.
+    let reconnects = 0;
+    api.onReconnectNeeded = () => reconnects++;
+    api.setResumption(true);
+    api.latestResumptionHandle = "resume-handle";
+    api.sessionId = "s-1001-throw-reason";
+    api.setupWebSocketToService();
+    const ws2 = api.webSocket;
+    ws2.onopen();
+    api.isSetupComplete = true;
+    assert.doesNotThrow(() =>
+        ws2.onclose({
+            code: 1001,
+            get reason() {
+                throw new Error("1001 reason boom");
+            },
+        })
+    );
+    assert.equal(reconnects, 1);
+    assert.equal(errors.length, 1);
+
+    // webSocket.onclose reads code/reason once and surfaces the 64 MB message for blank 1009 reasons.
+    let codeReads = 0;
+    let reasonReads = 0;
+    api.sessionId = "s-1009-blank";
+    api.setupWebSocketToService();
+    const ws3 = api.webSocket;
+    ws3.onopen();
+    ws3.onclose({
+        get code() {
+            codeReads++;
+            return 1009;
+        },
+        get reason() {
+            reasonReads++;
+            return "  \n ";
+        },
+    });
+    assert.equal(codeReads, 1);
+    assert.equal(reasonReads, 1);
+    assert.equal(
+        errors[1],
+        "Connection closed (code 1009): a message was larger than the server accepts (64 MB)."
+    );
+});
+
+test("calculateByteSize() guards throwing and invalid byteLength getters on ArrayBuffer/views", () => {
+    class BinaryWebSocket {
+        constructor() {
+            this.sent = [];
+        }
+        send(data) {
+            this.sent.push(data);
+        }
+        close() {}
+    }
+    const ctx = loadScript("gemini-live-api.js", ["GeminiLiveAPI", "ArrayBuffer", "Uint8Array"], {
+        WebSocket: BinaryWebSocket,
+        document: { getElementById: () => null },
+        setInterval: () => 1,
+        clearInterval: () => {},
+        setTimeout: () => 1,
+        clearTimeout: () => {},
+    });
+    const api = new ctx.GeminiLiveAPI("ws://x/ws", "/api/control", "/api/post_endpoint");
+
+    class SameRealmThrowingAB extends ctx.ArrayBuffer {
+        get byteLength() {
+            throw new Error("same-realm ab boom");
+        }
+    }
+    class CrossRealmThrowingAB extends ArrayBuffer {
+        get byteLength() {
+            throw new Error("cross-realm ab boom");
+        }
+    }
+    class SameRealmThrowingView extends ctx.Uint8Array {
+        get byteLength() {
+            throw new Error("same-realm view boom");
+        }
+    }
+    class CrossRealmThrowingView extends Uint8Array {
+        get byteLength() {
+            throw new Error("cross-realm view boom");
+        }
+    }
+
+    assert.equal(api.calculateByteSize(new SameRealmThrowingAB(8)), 0);
+    assert.equal(api.calculateByteSize(new CrossRealmThrowingAB(8)), 0);
+    assert.equal(api.calculateByteSize(new SameRealmThrowingView(8)), 0);
+    assert.equal(api.calculateByteSize(new CrossRealmThrowingView(8)), 0);
+
+    for (const badLength of [NaN, -5, Infinity, -Infinity, "10", null, undefined]) {
+        class WeirdAB extends ctx.ArrayBuffer {
+            get byteLength() {
+                return badLength;
+            }
+        }
+        class WeirdView extends ctx.Uint8Array {
+            get byteLength() {
+                return badLength;
+            }
+        }
+        assert.equal(api.calculateByteSize(new WeirdAB(4)), 0, `WeirdAB(${String(badLength)})`);
+        assert.equal(api.calculateByteSize(new WeirdView(4)), 0, `WeirdView(${String(badLength)})`);
+    }
+
+    const throwingProtoProxy = new Proxy(
+        {},
+        {
+            getPrototypeOf() {
+                throw new Error("proto boom");
+            },
+        }
+    );
+    assert.equal(api.calculateByteSize(throwingProtoProxy), 0);
+
+    // Valid buffers/views keep exact byte lengths.
+    assert.equal(api.calculateByteSize(new ctx.ArrayBuffer(11)), 11);
+    assert.equal(api.calculateByteSize(new ArrayBuffer(13)), 13);
+    assert.equal(api.calculateByteSize(new ctx.Uint8Array(15)), 15);
+    assert.equal(api.calculateByteSize(new Uint8Array(17)), 17);
+
+    // Inbound and outbound WebSocket paths survive throwing byteLength getters without poisoning counters.
+    api.sessionId = "s-bad-bytes";
+    api.setupWebSocketToService();
+    const ws = api.webSocket;
+    api.bytesIn = 0;
+    api.bytesOut = 0;
+    assert.doesNotThrow(() => api.onReceiveMessage({ data: new SameRealmThrowingView(6) }));
+    assert.doesNotThrow(() => ws.send(new SameRealmThrowingAB(6)));
+    assert.equal(api.bytesIn, 0);
+    assert.equal(api.bytesOut, 0);
+    api.disconnect();
+});

@@ -1481,15 +1481,16 @@ class GeminiLiveAPI {
 
     /**
      * Describes why the server closed the connection, for showing to the user.
-     * @param {CloseEvent | null | undefined} event
+     * @param {{ code?: unknown, reason?: unknown } | null | undefined} event
      * @returns {string}
      */
     static describeClose(event) {
         if (!event || typeof event !== "object") {
             return "The session was closed by the server.";
         }
-        const code = event.code;
-        const reason = typeof event.reason === "string" ? event.reason : "";
+        const code = readErrorProp(event, "code");
+        const rawReason = readErrorProp(event, "reason");
+        const reason = typeof rawReason === "string" ? rawReason.trim() : "";
         if (code === 1000 && !reason) {
             return "The session was closed by the server.";
         }
@@ -1532,7 +1533,9 @@ class GeminiLiveAPI {
         }, SETUP_TIMEOUT_MS);
 
         webSocket.onclose = (event) => {
-            console.log("websocket closed: ", event?.code, event?.reason);
+            const code = readErrorProp(event, "code");
+            const reason = readErrorProp(event, "reason");
+            console.log("websocket closed: ", code, reason);
             if (this.webSocket !== webSocket) {
                 return; // Superseded by disconnect() or resume().
             }
@@ -1550,7 +1553,7 @@ class GeminiLiveAPI {
             // for a deploy); resume the session on a new connection if this
             // one worked and we aren't already resuming in a loop.
             const resumable =
-                event?.code === 1001 && wasSetUp && this.canResume() && this.takeAutoResume();
+                code === 1001 && wasSetUp && this.canResume() && this.takeAutoResume();
             if (!resumable) {
                 this.clearIdleTimer();
                 this.lastActivityAt = null;
@@ -1585,7 +1588,7 @@ class GeminiLiveAPI {
                 }
                 return;
             }
-            this._reportError(GeminiLiveAPI.describeClose(event));
+            this._reportError(GeminiLiveAPI.describeClose({ code, reason }));
         };
 
         // An error is always followed by a close event, which reports it.
@@ -2337,18 +2340,21 @@ class GeminiLiveAPI {
         if (!data || typeof data !== "object") {
             return 0;
         }
-        if (data instanceof ArrayBuffer || ArrayBuffer.isView(data)) {
-            return data.byteLength;
-        }
         try {
-            if (Object.prototype.toString.call(data) === "[object ArrayBuffer]") {
-                const byteLength = /** @type {ArrayBuffer} */ (/** @type {unknown} */ (data)).byteLength;
+            if (
+                data instanceof ArrayBuffer ||
+                ArrayBuffer.isView(data) ||
+                Object.prototype.toString.call(data) === "[object ArrayBuffer]"
+            ) {
+                const byteLength = /** @type {ArrayBuffer | ArrayBufferView} */ (
+                    /** @type {unknown} */ (data)
+                ).byteLength;
                 return typeof byteLength === "number" && Number.isFinite(byteLength) && byteLength >= 0
                     ? byteLength
                     : 0;
             }
         } catch {
-            // Ignore objects with throwing Symbol.toStringTag or byteLength getters.
+            // Ignore objects with throwing instanceof, Symbol.toStringTag, or byteLength getters.
         }
         if (typeof Blob === "function") {
             try {
