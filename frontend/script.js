@@ -7,7 +7,7 @@
 
 /* global GeminiLiveAPI, LiveAudioOutputManager, LiveVideoOutputManager, LiveAudioInputManager,
    MicLevelMeter, LiveVideoManager, LiveScreenManager, getAvatarVideoElement, parseIntervalMs,
-   AUDIO_INTERVAL_MS, VIDEO_INTERVAL_MS -- from
+   stopStreamTracks, AUDIO_INTERVAL_MS, VIDEO_INTERVAL_MS -- from
    gemini-live-api.js and live-media-manager.js, loaded before this script (see index.html) */
 
 // --- Application Configuration ---
@@ -220,8 +220,10 @@ function initApplicationManagers() {
 
     const videoElement = AppState.liveVideoManager.previewVideoElement;
     // Covers both camera and screen sharing, which share this element.
-    videoElement.addEventListener("loadedmetadata", () => AppUI.setHidden("previewPlaceholder", true));
-    videoElement.addEventListener("emptied", () => AppUI.setHidden("previewPlaceholder", false));
+    if (videoElement) {
+        videoElement.addEventListener("loadedmetadata", () => AppUI.setHidden("previewPlaceholder", true));
+        videoElement.addEventListener("emptied", () => AppUI.setHidden("previewPlaceholder", false));
+    }
 
     AppState.liveVideoManager.onNewFrame = (b64Image) => {
         AppState.geminiLiveApi.sendImageMessage(b64Image);
@@ -1774,8 +1776,17 @@ async function startCameraCapture() {
     camera.intervalMs = videoIntervalMs();
     try {
         // WebRTC sends the camera track itself; WebSocket sends JPEG frames.
-        await camera.startWebcam({ sendFrames: !webRtcManagerIfActive() });
+        const started = await camera.startWebcam({ sendFrames: !webRtcManagerIfActive() });
         if (attempt !== AppState.videoAttempt) return;
+        if (started === false) {
+            AppState.videoOwner = null;
+            showCameraState(false);
+            const webRtcManager = webRtcManagerIfActive();
+            if (webRtcManager) {
+                webRtcManager.detachVideoStream();
+            }
+            return;
+        }
         // Re-check after the prompt: media may have fallen back to WebSocket
         // while the user answered it, so don't attach to a closed manager.
         const webRtcManager = webRtcManagerIfActive();
@@ -2324,7 +2335,7 @@ async function handleRecordClick() {
             stream = await navigator.mediaDevices.getUserMedia({ audio: true });
             if (attempt !== AppState.recordingAttempt) {
                 // The dialog was closed, or Record clicked again, meanwhile.
-                stream.getTracks().forEach((track) => track.stop());
+                stopStreamTracks(stream, "voice recording");
                 return;
             }
             // Let the browser choose the format (Safari records audio/mp4,
@@ -2358,7 +2369,7 @@ async function handleRecordClick() {
             recorder.onstop = async () => {
                 // Release the microphone; otherwise the browser keeps showing
                 // it as in use.
-                activeRecorder.stream.getTracks().forEach((track) => track.stop());
+                stopStreamTracks(activeRecorder.stream, "voice recording");
                 if (limitTimer !== null) clearTimeout(limitTimer);
                 if (AppState.cancelRecording === cancel) AppState.cancelRecording = null;
                 if (AppState.mediaRecorder === activeRecorder) AppState.mediaRecorder = null;
@@ -2426,7 +2437,7 @@ async function handleRecordClick() {
             if (limitTimer !== null) clearTimeout(limitTimer);
             if (cancel && AppState.cancelRecording === cancel) AppState.cancelRecording = null;
             if (recorder && AppState.mediaRecorder === recorder) AppState.mediaRecorder = null;
-            if (stream) stream.getTracks().forEach((track) => track.stop());
+            stopStreamTracks(stream, "voice recording");
             if (attempt !== AppState.recordingAttempt) return;
             AppUI.showModal(
                 errorName(error) === "NotAllowedError"

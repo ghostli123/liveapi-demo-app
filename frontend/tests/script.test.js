@@ -3,11 +3,19 @@ const assert = require("node:assert/strict");
 const { loadScript } = require("./load-script");
 
 // script.js uses these live-media-manager.js helpers as they are.
-const intervalHelpers = (({ parseIntervalMs, AUDIO_INTERVAL_MS, VIDEO_INTERVAL_MS }) => ({
+const mediaHelpers = (({ parseIntervalMs, stopStreamTracks, AUDIO_INTERVAL_MS, VIDEO_INTERVAL_MS }) => ({
     parseIntervalMs,
+    stopStreamTracks,
     AUDIO_INTERVAL_MS,
     VIDEO_INTERVAL_MS,
-}))(loadScript("live-media-manager.js", ["parseIntervalMs", "AUDIO_INTERVAL_MS", "VIDEO_INTERVAL_MS"]));
+}))(
+    loadScript("live-media-manager.js", [
+        "parseIntervalMs",
+        "stopStreamTracks",
+        "AUDIO_INTERVAL_MS",
+        "VIDEO_INTERVAL_MS",
+    ])
+);
 
 // Stand-ins for the classes gemini-live-api.js and live-media-manager.js
 // define; they record what script.js does with them.
@@ -169,7 +177,7 @@ function loadApp(globals = {}, { radios = [] } = {}) {
         MicLevelMeter: FakeMicLevelMeter,
         LiveVideoManager: class extends FakeFrameSource {},
         LiveScreenManager: class extends FakeFrameSource {},
-        ...intervalHelpers,
+        ...mediaHelpers,
         ...globals,
     });
     return { context, element: getElementById, document };
@@ -5071,4 +5079,172 @@ test("deviceErrorReason, startScreenCapture, and handleRecordClick handle throwi
     assert.deepEqual(dialogs.splice(0), [
         "Could not access the microphone. Please check your browser permissions.",
     ]);
+});
+
+test("script.js guards missing #video, startWebcam() false return, and throwing track.stop() in handleRecordClick()", async () => {
+    // 1. Missing #video element does not throw during initApplicationManagers().
+    const partialDoc = {
+        getElementById: () => null,
+        addEventListener() {},
+        querySelector: () => null,
+        querySelectorAll: () => [],
+        createElement: () => fakeElement(""),
+        createTextNode: () => ({}),
+        cookie: "",
+        activeElement: null,
+    };
+    const partial = loadApp({ document: partialDoc });
+    assert.equal(partial.context.AppState.liveVideoManager.previewVideoElement, null);
+
+    // 2. startCameraCapture() resets camera UI, videoOwner, and WebRTC video track when startWebcam() returns false.
+    let webcamDeferred;
+    const { context: camCtx, element: camEl, webRtc } = loadWithWebRtcManager({
+        navigator: {},
+        requestAnimationFrame: () => 0,
+        LiveVideoManager: class extends FakeFrameSource {
+            stopWebcam() {
+                this.stream = null;
+            }
+            async startWebcam() {
+                webcamDeferred = Promise.withResolvers();
+                return webcamDeferred.promise;
+            }
+        },
+        LiveScreenManager: class extends FakeFrameSource {
+            stopCapture() {
+                this.stream = null;
+            }
+        },
+    });
+    camCtx.AppState.geminiLiveApi.transportMode = "webrtc";
+    const oldTrack = { kind: "video", readyState: "ended" };
+    webRtc.videoTrack = oldTrack;
+    let attachCalls = 0;
+    webRtc.attachVideoStream = async () => {
+        attachCalls++;
+    };
+    camEl("cameraBtn").hidden = false;
+    camEl("cameraOffBtn").hidden = true;
+    const camPromise = camCtx.startCameraCapture();
+    assert.equal(camCtx.AppState.videoOwner, "camera");
+    webcamDeferred.resolve(false);
+    await camPromise;
+    assert.equal(attachCalls, 0);
+    assert.equal(camCtx.AppState.videoOwner, null);
+    assert.equal(camEl("cameraBtn").hidden, true);
+    assert.equal(camEl("cameraOffBtn").hidden, false);
+    assert.deepEqual(webRtc.detached, [oldTrack]);
+    assert.equal(webRtc.videoTrack, null);
+
+    // 3. Throwing track.stop() in handleRecordClick() (onstop, superseded grant, and recorder.start() throw)
+    // still stops sibling tracks and clears limitTimer, cancelRecording, and mediaRecorder.
+    const errors = [];
+    const activeTimers = new Map();
+    let nextTimer = 1;
+    let startShouldThrow = false;
+    const recorders = [];
+    const prompts = [];
+    const makeThrowingStream = () => {
+        const siblingStopped = [];
+        return {
+            siblingStopped,
+            getTracks: () => [
+                {
+                    stop() {
+                        throw new Error("track stop boom");
+                    },
+                },
+                {
+                    stop() {
+                        siblingStopped.push("stopped");
+                    },
+                },
+            ],
+        };
+    };
+    class ControlledRecorder {
+        constructor(stream) {
+            this.stream = stream;
+            this.mimeType = "audio/webm";
+            this.ondataavailable = null;
+            this.onstop = null;
+            recorders.push(this);
+        }
+        start() {
+            if (startShouldThrow) throw new Error("recorder start boom");
+        }
+        stop() {
+            if (this.onstop) this.onstop();
+        }
+    }
+    const { stopStreamTracks: testStopStreamTracks } = loadScript(
+        "live-media-manager.js",
+        ["stopStreamTracks"],
+        {
+            console: { log() {}, warn() {}, error: (...args) => errors.push(args.map(String).join(" ")) },
+        }
+    );
+    const { context: recCtx, element: recEl } = loadApp({
+        console: { log() {}, warn() {}, error: (...args) => errors.push(args.map(String).join(" ")) },
+        stopStreamTracks: testStopStreamTracks,
+        performance: { now: () => 0 },
+        setTimeout: (fn, ms) => {
+            const id = nextTimer++;
+            activeTimers.set(id, { fn, ms });
+            return id;
+        },
+        clearTimeout: (id) => activeTimers.delete(id),
+        MediaRecorder: ControlledRecorder,
+        navigator: {
+            mediaDevices: {
+                getUserMedia() {
+                    const deferred = Promise.withResolvers();
+                    prompts.push(deferred);
+                    return deferred.promise;
+                },
+            },
+        },
+    });
+    const recDialogs = recordDialogs(recCtx);
+
+    // 3a. recorder.onstop with throwing track.stop() still clears limitTimer, cancelRecording, and mediaRecorder.
+    recCtx.openModal();
+    recEl("newVoiceName").value = "ThrowingOnStop";
+    const take1 = recCtx.handleRecordClick();
+    const stream1 = makeThrowingStream();
+    prompts.shift().resolve(stream1);
+    await take1;
+    assert.equal(activeTimers.size, 1);
+    assert.ok(recCtx.AppState.cancelRecording);
+    assert.ok(recCtx.AppState.mediaRecorder);
+    recCtx.closeModal();
+    assert.deepEqual(stream1.siblingStopped, ["stopped"]);
+    assert.equal(activeTimers.size, 0);
+    assert.equal(recCtx.AppState.cancelRecording, null);
+    assert.equal(recCtx.AppState.mediaRecorder, null);
+
+    // 3b. Superseded getUserMedia grant with throwing track.stop() stops sibling tracks cleanly.
+    recCtx.openModal();
+    recEl("newVoiceName").value = "SupersededThrowing";
+    const take2 = recCtx.handleRecordClick();
+    recCtx.closeModal();
+    const stream2 = makeThrowingStream();
+    prompts.shift().resolve(stream2);
+    await assert.doesNotReject(take2);
+    assert.deepEqual(stream2.siblingStopped, ["stopped"]);
+
+    // 3c. recorder.start() throw with throwing track.stop() still stops sibling tracks and shows dialog.
+    startShouldThrow = true;
+    recCtx.openModal();
+    recEl("newVoiceName").value = "StartThrow";
+    const take3 = recCtx.handleRecordClick();
+    const stream3 = makeThrowingStream();
+    prompts.shift().resolve(stream3);
+    await assert.doesNotReject(take3);
+    assert.deepEqual(stream3.siblingStopped, ["stopped"]);
+    assert.equal(activeTimers.size, 0);
+    assert.equal(recCtx.AppState.cancelRecording, null);
+    assert.equal(recCtx.AppState.mediaRecorder, null);
+    assert.deepEqual(recDialogs, ["Could not start recording: recorder start boom"]);
+    assert.ok(errors.length >= 3);
 });

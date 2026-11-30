@@ -2,7 +2,7 @@
 /* global randomId -- from gemini-live-api.js (see index.html) */
 /* exported LiveAudioOutputManager, LiveAudioInputManager, MicLevelMeter, LiveVideoManager,
    LiveScreenManager, LiveVideoOutputManager, G3RtcWebRtcManager, parseIntervalMs,
-   AUDIO_INTERVAL_MS, VIDEO_INTERVAL_MS */
+   stopStreamTracks, AUDIO_INTERVAL_MS, VIDEO_INTERVAL_MS */
 
 // A playback worklet crash this long after the player started is treated as a
 // new problem: the wait before rebuilding starts over at 1 s.
