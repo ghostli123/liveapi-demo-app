@@ -4602,3 +4602,187 @@ test("sendInitialSetupMessages() fails fast when sendMessage() returns false and
         message: "Could not send the initial setup message.",
     });
 });
+
+test("postWithRetry() does not retry JSON.stringify() failures and normalizes non-function isCurrent", async () => {
+    const timers = [];
+    let fetchCalls = 0;
+    let fetchHandler = async () => ({
+        ok: true,
+        status: 200,
+        statusText: "OK",
+        headers: { get: () => "application/json" },
+        json: async () => ({ ok: true }),
+    });
+    const context = loadScript("gemini-live-api.js", ["GeminiLiveAPI", "TypeError", "Error"], {
+        WebSocket: FakeWebSocket,
+        AbortController,
+        fetch: async (url, init) => {
+            fetchCalls++;
+            return fetchHandler(url, init);
+        },
+        document: { getElementById: () => null },
+        setInterval: () => 1,
+        clearInterval: () => {},
+        setTimeout: (fn, ms) => {
+            timers.push({ fn, ms, cleared: false, fired: false });
+            return timers.length;
+        },
+        clearTimeout: (id) => {
+            if (timers[id - 1]) timers[id - 1].cleared = true;
+        },
+    });
+    const liveTimers = () => timers.filter((t) => !t.cleared && !t.fired);
+    const api = new context.GeminiLiveAPI("ws://x/ws", "/api/control", "/api/post_endpoint");
+
+    // 1. Circular object fails immediately without calling fetch() or scheduling a retry timer.
+    const circular = {};
+    circular.self = circular;
+    await assert.rejects(
+        () => api.postWithRetry("/api/control", circular, { attempts: 3 }),
+        (err) => err instanceof context.TypeError && err.serializationError === true && err.timeouts === 0
+    );
+    assert.equal(fetchCalls, 0);
+    assert.deepEqual(liveTimers(), []);
+
+    // 2. BigInt payload also fails immediately without retries.
+    await assert.rejects(
+        () => api.postWithRetry("/api/control", { n: 1n }, { attempts: 3 }),
+        (err) => err instanceof context.TypeError && err.serializationError === true && err.timeouts === 0
+    );
+    assert.equal(fetchCalls, 0);
+    assert.deepEqual(liveTimers(), []);
+
+    // 3. Frozen TypeError or primitive thrown by toJSON() is wrapped as non-transient serializationError.
+    const frozenTypeError = Object.freeze(new context.TypeError("frozen toJSON error"));
+    await assert.rejects(
+        () =>
+            api.postWithRetry(
+                "/api/control",
+                {
+                    toJSON() {
+                        throw frozenTypeError;
+                    },
+                },
+                { attempts: 3 }
+            ),
+        (err) =>
+            err instanceof context.Error &&
+            err.serializationError === true &&
+            err.cause === frozenTypeError &&
+            err.timeouts === 0
+    );
+    await assert.rejects(
+        () =>
+            api.postWithRetry(
+                "/api/control",
+                {
+                    toJSON() {
+                        throw "primitive toJSON error";
+                    },
+                },
+                { attempts: 3 }
+            ),
+        (err) =>
+            err instanceof context.Error &&
+            err.message === "primitive toJSON error" &&
+            err.serializationError === true &&
+            err.cause === "primitive toJSON error" &&
+            err.timeouts === 0
+    );
+    assert.equal(fetchCalls, 0);
+    assert.deepEqual(liveTimers(), []);
+
+    // 4. Signal aborted inside toJSON() reports cancelled with abortedInFlight === false (fetch never ran).
+    const controller = new AbortController();
+    await assert.rejects(
+        () =>
+            api.postWithRetry(
+                "/api/control",
+                {
+                    toJSON() {
+                        controller.abort();
+                        throw new context.Error("aborted during serialize");
+                    },
+                },
+                { attempts: 3, signal: controller.signal }
+            ),
+        (err) => err.cancelled === true && err.abortedInFlight === false && err.timeouts === 0
+    );
+    assert.equal(fetchCalls, 0);
+    assert.deepEqual(liveTimers(), []);
+
+    // 5. Genuine fetch() network TypeError still retries with backoff and succeeds.
+    let attempt = 0;
+    fetchHandler = async () => {
+        attempt++;
+        if (attempt === 1) throw new context.TypeError("Failed to fetch");
+        return {
+            ok: true,
+            status: 200,
+            statusText: "OK",
+            headers: { get: () => "application/json" },
+            json: async () => ({ recovered: true }),
+        };
+    };
+    const retryPromise = api.postWithRetry("/api/control", { ok: 1 }, { attempts: 3 });
+    assert.equal(await fireNextTimer(timers), 1000);
+    assert.deepEqual(plain(await retryPromise), { recovered: true });
+    assert.equal(fetchCalls, 2);
+
+    // 6. Non-function options.isCurrent defaults to () => true on success, retry, and error paths.
+    for (const badIsCurrent of [null, false, 0, "yes", {}]) {
+        fetchCalls = 0;
+        fetchHandler = async () => ({
+            ok: true,
+            status: 200,
+            statusText: "OK",
+            headers: { get: () => "application/json" },
+            json: async () => ({ ok: true }),
+        });
+        assert.deepEqual(
+            plain(await api.postWithRetry("/api/control", { ok: 1 }, { isCurrent: badIsCurrent })),
+            { ok: true }
+        );
+        assert.equal(fetchCalls, 1);
+
+        fetchHandler = async () => ({
+            ok: false,
+            status: 400,
+            statusText: "Bad Request",
+            headers: { get: () => "application/json" },
+            json: async () => ({ error: "bad payload" }),
+        });
+        await assert.rejects(
+            () => api.postWithRetry("/api/control", { ok: 1 }, { attempts: 2, isCurrent: badIsCurrent }),
+            (err) => err.status === 400 && err.timeouts === 0
+        );
+    }
+
+    // 7. Non-function isCurrent still retries transient network errors and applies withTimeouts on exhaustion.
+    fetchCalls = 0;
+    fetchHandler = async () => {
+        throw new context.TypeError("Failed to fetch");
+    };
+    const exhausted = api.postWithRetry("/api/control", { ok: 1 }, { attempts: 2, isCurrent: null });
+    assert.equal(await fireNextTimer(timers), 1000);
+    await assert.rejects(
+        () => exhausted,
+        (err) => err instanceof context.TypeError && err.timeouts === 0
+    );
+    assert.equal(fetchCalls, 2);
+
+    // 8. initBackendService() tolerates a non-function isCurrent argument.
+    fetchCalls = 0;
+    fetchHandler = async () => ({
+        ok: true,
+        status: 200,
+        statusText: "OK",
+        headers: { get: () => "application/json" },
+        json: async () => ({ project_id: "p1", idle_timeout_s: 0 }),
+    });
+    assert.deepEqual(plain(await api.initBackendService("s-null-current", null)), {
+        project_id: "p1",
+        idle_timeout_s: 0,
+    });
+    assert.equal(fetchCalls, 1);
+});

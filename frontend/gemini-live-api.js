@@ -2006,12 +2006,37 @@ class GeminiLiveAPI {
      * @returns {Promise<Object>}
      */
     async fetchJson(url, data, signal) {
+        let body;
+        try {
+            body = JSON.stringify(data);
+        } catch (error) {
+            // Tag pre-fetch serialization failures (circular refs, BigInt,
+            // throwing toJSON) so postWithRetry() does not confuse a
+            // JSON.stringify TypeError with a transient fetch() network error.
+            let tagged = null;
+            if (error && typeof error === "object") {
+                try {
+                    const candidate = Object.assign(error, { serializationError: true });
+                    if (readErrorProp(candidate, "serializationError") === true) {
+                        tagged = candidate;
+                    }
+                } catch {
+                    // Frozen or non-extensible error thrown by toJSON(); wrap below.
+                }
+            }
+            throw (
+                tagged ||
+                Object.assign(new Error(formatErrorReason(error), { cause: error }), {
+                    serializationError: true,
+                })
+            );
+        }
         const response = await fetch(url, {
             method: "POST",
             headers: {
                 "Content-Type": "application/json",
             },
-            body: JSON.stringify(data),
+            body,
             signal,
         });
 
@@ -2046,22 +2071,24 @@ class GeminiLiveAPI {
 
     /**
      * Like sendPostRequest() with CONTROL_TIMEOUT_MS, but retries network
-     * failures (not HTTP errors), e.g. while the backend restarts. The
-     * request must be safe to repeat.
+     * failures (not HTTP errors or pre-fetch JSON serialization errors), e.g.
+     * while the backend restarts. The request must be safe to repeat.
      * @param {string} url
      * @param {Object} data
      * @param {{attempts?: number, isCurrent?: () => boolean, signal?: AbortSignal} | null} [options] -
      *     `attempts` is the maximum number of tries (positive finite integer,
      *     default 4; invalid or `< 1` values fall back to 1). `isCurrent`
-     *     returning false or `signal` aborting (e.g. after disconnect()) stops
-     *     the request and retries; the error then has `cancelled` set, and
-     *     `abortedInFlight` if an active request was aborted.
+     *     (non-function values default to `() => true`) returning false or
+     *     `signal` aborting (e.g. after disconnect()) stops the request and
+     *     retries; the error then has `cancelled` set, and `abortedInFlight`
+     *     if an active request was aborted.
      * @returns {Promise<Object>} Rejects with the last error, whose `timeouts`
      *     counts the attempts that timed out (the server may still act on
      *     those).
      */
     async postWithRetry(url, data, options = {}) {
-        const { attempts = 4, isCurrent = () => true, signal } = options || {};
+        const { attempts = 4, isCurrent, signal } = options || {};
+        const checkCurrent = typeof isCurrent === "function" ? isCurrent : () => true;
         const maxAttempts = parseRetryAttempts(attempts);
         let timeouts = 0;
         const withTimeouts = (error) => {
@@ -2074,17 +2101,19 @@ class GeminiLiveAPI {
             }
             const cancelled = Boolean(readErrorProp(error, "cancelled"));
             const status = readErrorProp(error, "status");
+            const serializationError = Boolean(readErrorProp(error, "serializationError"));
             return Object.assign(new Error(formatErrorReason(error), { cause: error }), {
                 timeouts,
                 ...(cancelled ? { cancelled: true } : {}),
                 ...(status !== undefined ? { status } : {}),
+                ...(serializationError ? { serializationError: true } : {}),
             });
         };
         for (let attempt = 1; ; attempt++) {
+            if (!checkCurrent() || signal?.aborted) {
+                throw Object.assign(new Error("cancelled"), { cancelled: true, timeouts });
+            }
             try {
-                if (!isCurrent() || signal?.aborted) {
-                    throw Object.assign(new Error("cancelled"), { cancelled: true });
-                }
                 return await this.sendPostRequest(url, data, { signal, timeoutMs: CONTROL_TIMEOUT_MS });
             } catch (error) {
                 if (readErrorProp(error, "cancelled")) {
@@ -2094,14 +2123,17 @@ class GeminiLiveAPI {
                 // unreachable; a proxy in front of it answers 502-504. A
                 // timeout is retried once, since a new connection can get past
                 // a dead one, but a server that is up and stuck would only
-                // make the user wait longer.
+                // make the user wait longer. Pre-fetch JSON.stringify()
+                // TypeErrors are marked serializationError and never retried.
                 const isTimeout = Boolean(readErrorProp(error, "timeout"));
+                const isSerializationError = Boolean(readErrorProp(error, "serializationError"));
                 const status = readErrorProp(error, "status");
                 if (isTimeout) timeouts++;
                 if (signal?.aborted) {
                     // An in-flight POST was aborted before we saw a network or
                     // HTTP failure: the server may still have created a record.
-                    const abortedInFlight = !isTimeout && !status && !(error instanceof TypeError);
+                    const abortedInFlight =
+                        !isTimeout && !status && !isSerializationError && !(error instanceof TypeError);
                     throw Object.assign(new Error("cancelled"), {
                         cancelled: true,
                         abortedInFlight,
@@ -2109,13 +2141,13 @@ class GeminiLiveAPI {
                     });
                 }
                 const transient =
-                    error instanceof TypeError ||
+                    (!isSerializationError && error instanceof TypeError) ||
                     [502, 503, 504].includes(status) ||
                     (isTimeout && timeouts < 2);
                 if (!transient || attempt >= maxAttempts) {
                     throw withTimeouts(error);
                 }
-                if (!isCurrent()) {
+                if (!checkCurrent()) {
                     throw Object.assign(new Error("cancelled"), { cancelled: true, timeouts });
                 }
                 console.warn(`POST ${url} failed (${formatErrorReason(error)}); retrying...`);
