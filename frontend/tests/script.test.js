@@ -6638,3 +6638,190 @@ test("startAudioInput(), startCameraCapture(), and startScreenCapture() run clea
     assert.ok(errors.some((e) => e.includes("stopWebcam boom")));
     assert.ok(errors.some((e) => e.includes("stopCapture boom")));
 });
+
+test("handleRecordClick filters invalid/empty chunks and catches mimeType/Blob throws in onstop", async () => {
+    const errors = [];
+    const seenBuffers = [];
+    const OfflineAudioContext = class extends fakeOfflineAudioContext(12) {
+        decodeAudioData(buffer) {
+            seenBuffers.push(Buffer.from(buffer).toString("utf8"));
+            return super.decodeAudioData(buffer);
+        }
+    };
+
+    // 1. Throwing mimeType getter falls back to "" and ondataavailable ignores null/undefined/empty/primitive chunks.
+    let rec1 = null;
+    class HostileMimeRecorder {
+        constructor(stream) {
+            this.stream = stream;
+            this.state = "inactive";
+            rec1 = this;
+        }
+        get mimeType() {
+            throw new Error("mimeType boom");
+        }
+        start() {
+            this.state = "recording";
+        }
+        stop() {
+            this.state = "inactive";
+        }
+    }
+    const devices1 = fakeRecordingDevices();
+    const { context: ctx1, element: el1 } = loadApp({
+        ...devices1.globals,
+        MediaRecorder: HostileMimeRecorder,
+        OfflineAudioContext,
+        FileReader: FakeFileReader,
+        Blob,
+        console: { error: (...a) => errors.push(a.map(String).join(" ")), log() {}, warn() {} },
+    });
+    const voices1 = [];
+    el1("voice-dropdown").appendChild = (option) => voices1.push(option.textContent);
+    ctx1.openModal();
+    el1("newVoiceName").value = "FilteredVoice";
+    const start1 = ctx1.handleRecordClick();
+    devices1.prompts[0].grant();
+    await start1;
+
+    rec1.ondataavailable(null);
+    rec1.ondataavailable({ data: undefined });
+    rec1.ondataavailable({ data: null });
+    rec1.ondataavailable({ data: "not-a-blob" });
+    rec1.ondataavailable({ data: new Blob([]) });
+    rec1.ondataavailable({ data: new Blob(["valid-"]) });
+    rec1.ondataavailable({ data: new Blob(["audio"]) });
+    ctx1.AppState.recordingStartTime -= 11000;
+    await ctx1.handleRecordClick();
+    await assert.doesNotReject(() => rec1.onstop());
+
+    assert.deepEqual(seenBuffers, ["valid-audio"]);
+    assert.deepEqual(voices1, ["FilteredVoice"]);
+    assert.equal(ctx1.AppState.isRecording, false);
+    assert.match(el1("dialogMessage").textContent, /^New branded voice "FilteredVoice" has been created/);
+    assert.ok(errors.some((e) => e.includes("mimeType boom")));
+
+    // 2. Throwing Blob constructor in onstop resets UI and shows an error instead of rejecting uncaught.
+    let rec2 = null;
+    class PlainRecorder {
+        constructor(stream) {
+            this.stream = stream;
+            this.mimeType = "audio/webm";
+            this.state = "inactive";
+            rec2 = this;
+        }
+        start() {
+            this.state = "recording";
+        }
+        stop() {
+            this.state = "inactive";
+        }
+    }
+    function ThrowingBlob() {
+        throw new Error("Blob boom");
+    }
+    const devices2 = fakeRecordingDevices();
+    const { context: ctx2, element: el2 } = loadApp({
+        ...devices2.globals,
+        MediaRecorder: PlainRecorder,
+        OfflineAudioContext,
+        FileReader: FakeFileReader,
+        Blob: ThrowingBlob,
+        console: { error: (...a) => errors.push(a.map(String).join(" ")), log() {}, warn() {} },
+    });
+    ctx2.openModal();
+    el2("newVoiceName").value = "BrokenBlobVoice";
+    const start2 = ctx2.handleRecordClick();
+    devices2.prompts[0].grant();
+    await start2;
+    rec2.ondataavailable({ data: { size: 4 } });
+    ctx2.AppState.recordingStartTime -= 11000;
+    await ctx2.handleRecordClick();
+    assert.equal(el2("recordButton").disabled, true);
+    assert.equal(el2("processingSpinner").hidden, false);
+
+    await assert.doesNotReject(() => rec2.onstop());
+    assert.equal(el2("recordButton").disabled, false);
+    assert.equal(el2("processingSpinner").hidden, true);
+    assert.equal(el2("recordStatus").textContent, "");
+    assert.equal(el2("dialogMessage").textContent, "Could not process the recording: Blob boom");
+    assert.ok(errors.some((e) => e.includes("Blob boom")));
+});
+
+test("handleRecordClick recovers when UI updates throw after recorder.start()", async () => {
+    const errors = [];
+    const stoppedRecorders = [];
+    class TrackedRecorder {
+        constructor(stream) {
+            this.stream = stream;
+            this.mimeType = "audio/webm";
+            this.state = "inactive";
+            this.stopCalls = 0;
+        }
+        start() {
+            this.state = "recording";
+        }
+        stop() {
+            this.stopCalls++;
+            this.state = "inactive";
+            stoppedRecorders.push(this);
+        }
+    }
+
+    const devices = fakeRecordingDevices();
+    const { context, element } = loadApp({
+        ...devices.globals,
+        MediaRecorder: TrackedRecorder,
+        Blob,
+        console: { error: (...a) => errors.push(a.map(String).join(" ")), log() {}, warn() {} },
+    });
+    context.openModal();
+    element("newVoiceName").value = "UiThrowVoice";
+
+    // 1. Throw in setButtonWithIcon() after recorder.start().
+    const origReplaceChildren = element("recordButton").replaceChildren;
+    let throwReplace = true;
+    element("recordButton").replaceChildren = function (...args) {
+        if (throwReplace) throw new Error("replaceChildren boom");
+        return origReplaceChildren.apply(this, args);
+    };
+
+    const start1 = context.handleRecordClick();
+    devices.prompts[0].grant();
+    await assert.doesNotReject(() => start1);
+
+    assert.equal(context.AppState.isRecording, false);
+    assert.equal(context.AppState.mediaRecorder, null);
+    assert.equal(context.AppState.cancelRecording, null);
+    assert.equal(context.AppState.cleanupRecording, null);
+    assert.equal(devices.prompts[0].track.stopped, true);
+    assert.equal(devices.timers[0].cleared, true);
+    assert.equal(stoppedRecorders.length, 1);
+    assert.equal(stoppedRecorders[0].stopCalls, 1);
+    assert.equal(element("recordButton").disabled, false);
+    assert.equal(element("processingSpinner").hidden, true);
+    assert.equal(element("recordStatus").textContent, "");
+    assert.equal(element("dialogMessage").textContent, "Could not start recording: replaceChildren boom");
+
+    // Late async onstop from the aborted recorder must be ignored and not overwrite the dialog.
+    element("dialogMessage").textContent = "keep";
+    await assert.doesNotReject(() => stoppedRecorders[0].onstop());
+    assert.equal(element("dialogMessage").textContent, "keep");
+
+    // Next click enters Start branch (not Stop branch) once DOM recovers.
+    throwReplace = false;
+    const start2 = context.handleRecordClick();
+    devices.prompts[1].grant();
+    await assert.doesNotReject(() => start2);
+    assert.equal(context.AppState.isRecording, true);
+    assert.equal(devices.prompts.length, 2);
+
+    // 2. Throw in showRecordingProcessing() (replaceChildren fails during Stop) still clears isRecording.
+    throwReplace = true;
+    context.AppState.recordingStartTime -= 11000;
+    await assert.doesNotReject(() => context.handleRecordClick());
+    assert.equal(context.AppState.isRecording, false);
+    assert.equal(element("recordButton").disabled, true);
+    assert.equal(element("processingSpinner").hidden, false);
+    assert.ok(errors.some((e) => e.includes("replaceChildren boom")));
+});

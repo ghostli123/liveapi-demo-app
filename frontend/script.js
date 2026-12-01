@@ -2521,6 +2521,22 @@ function recorderStream(recorder) {
 }
 
 /**
+ * Reads a MediaRecorder's MIME type without letting a throwing getter or
+ * non-string value abort recording processing.
+ * @param {MediaRecorder | null | undefined} recorder
+ * @returns {string}
+ */
+function recorderMimeType(recorder) {
+    if (!recorder) return "";
+    try {
+        return typeof recorder.mimeType === "string" ? recorder.mimeType : "";
+    } catch (error) {
+        console.error("Error reading voice recording MIME type:", error);
+        return "";
+    }
+}
+
+/**
  * Runs the active take's cleanup hook (stopping its stream, clearing its limit
  * timer, and clearing AppState references), falling back to stopping the
  * recorder's stream directly if no hook is installed or the hook throws.
@@ -2578,10 +2594,12 @@ function openModal() {
 
 /** Shows the Record button ready for a new take. */
 function resetRecordButton() {
-    AppUI.setDisabled("recordButton", false);
-    AppUI.setButtonWithIcon("recordButton", "mic", "Record reference voice");
-    AppUI.setText("recordStatus", "");
-    AppUI.setHidden("processingSpinner", true);
+    runCleanupStep("enable recordButton", () => AppUI.setDisabled("recordButton", false));
+    runCleanupStep("reset recordButton label", () =>
+        AppUI.setButtonWithIcon("recordButton", "mic", "Record reference voice")
+    );
+    runCleanupStep("clear recordStatus", () => AppUI.setText("recordStatus", ""));
+    runCleanupStep("hide processingSpinner", () => AppUI.setHidden("processingSpinner", true));
 }
 
 function closeModal() {
@@ -2634,6 +2652,8 @@ async function handleRecordClick() {
         let cancel = null;
         /** @type {(() => void) | null} */
         let cleanupTake = null;
+        let cancelled = false;
+        let recorderStarted = false;
         // A second click while the first waits for the microphone supersedes it.
         const attempt = ++AppState.recordingAttempt;
         try {
@@ -2651,7 +2671,6 @@ async function handleRecordClick() {
             // / onstop can neither mix chunks into nor clear a newer take.
             /** @type {Blob[]} */
             const chunks = [];
-            let cancelled = false;
             let reachedLimit = false;
             // Stop at the sample limit rather than refuse the whole recording
             // once the user stops it.
@@ -2688,7 +2707,10 @@ async function handleRecordClick() {
             AppState.cancelRecording = cancel;
 
             recorder.ondataavailable = (event) => {
-                chunks.push(event.data);
+                const chunk = event && event.data;
+                if (chunk && typeof chunk === "object" && typeof chunk.size === "number" && chunk.size > 0) {
+                    chunks.push(chunk);
+                }
             };
 
             recorder.onstop = async () => {
@@ -2708,9 +2730,9 @@ async function handleRecordClick() {
                 // turned off) and the recorder stopped by itself.
                 const micEnded = AppState.isRecording;
                 if (micEnded) showRecordingProcessing();
-                const audioBlob = new Blob(chunks, { type: activeRecorder.mimeType });
-                chunks.length = 0;
+                const takenChunks = chunks.splice(0);
                 try {
+                    const audioBlob = new Blob(takenChunks, { type: recorderMimeType(activeRecorder) });
                     // The encoder can add a few milliseconds past the limit.
                     const { base64, durationS } = await toVoiceSample(await audioBlob.arrayBuffer(), { clip: true });
                     if (abandoned()) return;
@@ -2746,6 +2768,7 @@ async function handleRecordClick() {
             };
 
             recorder.start();
+            recorderStarted = true;
             AppState.recordingStartTime = performance.now();
             AppState.isRecording = true;
 
@@ -2756,6 +2779,11 @@ async function handleRecordClick() {
             );
         } catch (error) {
             console.error("Could not start the reference voice recording:", error);
+            cancelled = true;
+            if (attempt === AppState.recordingAttempt) AppState.isRecording = false;
+            if (recorderStarted && cancel) {
+                cancel();
+            }
             if (cleanupTake) {
                 cleanupTake();
             } else {
@@ -2765,6 +2793,7 @@ async function handleRecordClick() {
                 stopStreamTracks(stream, "voice recording");
             }
             if (attempt !== AppState.recordingAttempt) return;
+            if (recorderStarted) resetRecordButton();
             AppUI.showModal(
                 errorName(error) === "NotAllowedError"
                     ? "Could not access the microphone. Please check your browser permissions."
@@ -2795,12 +2824,13 @@ function stopRecording() {
 
 /** The take is over; its onstop handler is processing it. */
 function showRecordingProcessing() {
-    AppUI.setDisabled("recordButton", true);
-    AppUI.setText("recordStatus", "Processing recorded sample...");
-    AppUI.setHidden("processingSpinner", false);
-    AppUI.setButtonWithIcon("recordButton", "hourglass_empty", "Processing...");
-
     AppState.isRecording = false;
+    runCleanupStep("disable recordButton", () => AppUI.setDisabled("recordButton", true));
+    runCleanupStep("set processing recordStatus", () => AppUI.setText("recordStatus", "Processing recorded sample..."));
+    runCleanupStep("show processingSpinner", () => AppUI.setHidden("processingSpinner", false));
+    runCleanupStep("set processing recordButton label", () =>
+        AppUI.setButtonWithIcon("recordButton", "hourglass_empty", "Processing...")
+    );
 }
 
 function bufferToWave(abuffer) {
