@@ -137,6 +137,8 @@ function loadApp(globals = {}, { radios = [] } = {}) {
     const exportNames = [
         "AppState",
         "handleReceiveResponse",
+        "appendTranscript",
+        "setMaterialSelect",
         "bufferToWave",
         "handleRecordClick",
         "stopRecording",
@@ -7008,4 +7010,207 @@ test("newUserMessage ignores non-string values and guards missing geminiLiveApi"
     assert.equal(element("text-message").value, "hello");
     assert.equal(dialogs.length, 1);
     assert.match(dialogs[0], /Connect before sending a message/);
+});
+
+test("handleReceiveResponse and appendTranscript guard null/non-string payloads and empty TEXT frames", () => {
+    const clock = { now: 0 };
+    const session = loadSession({
+        performance: { now: () => clock.now },
+        setInterval: () => 1,
+        clearInterval: () => {},
+    });
+    session.api.isSetupComplete = true;
+    const { context, element } = session;
+    const at = (ms, type, data = "", extra = {}) => {
+        clock.now = ms;
+        context.handleReceiveResponse({ type, data, ...extra });
+    };
+    const latency = () => element("response-latency").textContent;
+    const chat = [];
+    element("text-chat").appendChild = (line) => {
+        line.isConnected = true;
+        chat.push(line);
+    };
+
+    // Non-object responses are ignored safely.
+    for (const bad of [null, undefined, "TEXT", 42]) {
+        assert.doesNotThrow(() => context.handleReceiveResponse(bad));
+    }
+
+    // Empty or non-string TEXT frames must not mark the model speaking or consume response latency.
+    element("speaking").hidden = true;
+    at(0, "VOICE_ACTIVITY", "ACTIVITY_START");
+    at(1000, "VOICE_ACTIVITY", "ACTIVITY_END");
+    for (const badData of ["", null, undefined, 123, Object.create(null)]) {
+        assert.doesNotThrow(() => at(1100, "TEXT", badData));
+    }
+    assert.equal(element("speaking").hidden, true);
+    assert.equal(latency(), undefined);
+
+    // Real TEXT still computes latency, marks model speaking, and appends without extra spacing.
+    at(1400, "TEXT", "Hi.");
+    at(1450, "TEXT", "There");
+    assert.equal(element("speaking").hidden, false);
+    assert.equal(latency(), "400 ms after end of speech");
+    assert.equal(chat.at(-1).textContent, "Gemini: Hi.There");
+
+    // Non-string transcription payloads don't throw or mark turn/speaking, while finished still closes lines.
+    at(1500, "END_OF_TURN");
+    element("speaking").hidden = true;
+    assert.doesNotThrow(() => at(1600, "INPUT_TRANSCRIPTION", Object.create(null), { finished: true }));
+    assert.doesNotThrow(() => at(1700, "OUTPUT_TRANSCRIPTION", Object.create(null), { finished: true }));
+    assert.equal(element("speaking").hidden, true);
+
+    // Non-string/empty RESUMPTION payloads don't flip the checkbox or overwrite the handle.
+    element("resumption").checked = false;
+    element("handle").value = "existing-handle";
+    for (const badHandle of ["", null, undefined, 99, Object.create(null)]) {
+        context.handleReceiveResponse({ type: "RESUMPTION", data: badHandle });
+    }
+    assert.equal(element("resumption").checked, false);
+    assert.equal(element("handle").value, "existing-handle");
+    context.handleReceiveResponse({ type: "RESUMPTION", data: "new-handle" });
+    assert.equal(element("resumption").checked, true);
+    assert.equal(element("handle").value, "new-handle");
+
+    // Direct appendTranscript guards: invalid stream, non-string/null-prototype text, null options.
+    const chatCount = chat.length;
+    assert.doesNotThrow(() => context.appendTranscript("other", "ignored"));
+    assert.doesNotThrow(() => context.appendTranscript("output", Object.create(null)));
+    assert.doesNotThrow(() => context.appendTranscript("output", 123));
+    assert.doesNotThrow(() => context.appendTranscript("output", ""));
+    assert.equal(chat.length, chatCount);
+
+    assert.doesNotThrow(() => context.appendTranscript("output", "Done.", null));
+    assert.doesNotThrow(() => context.appendTranscript("output", "Next", null));
+    assert.equal(chat.at(-1).textContent, "Gemini: Done. Next");
+
+    // SETUP COMPLETE, GO_AWAY, and VOICE_ACTIVITY survive missing AppState.geminiLiveApi.
+    const savedApi = context.AppState.geminiLiveApi;
+    context.AppState.geminiLiveApi = null;
+    try {
+        assert.doesNotThrow(() =>
+            context.handleReceiveResponse({ type: "SETUP COMPLETE", sessionId: Object.create(null) })
+        );
+        assert.equal(element("server-session-id").textContent, "--");
+        assert.doesNotThrow(() => context.handleReceiveResponse({ type: "GO_AWAY", data: "10s" }));
+        element("micBtn").hidden = false;
+        assert.doesNotThrow(() => context.handleReceiveResponse({ type: "VOICE_ACTIVITY", data: "ACTIVITY_START" }));
+    } finally {
+        context.AppState.geminiLiveApi = savedApi;
+    }
+});
+
+test("file input handlers ignore missing or malformed events and tolerate read-only target.value", async () => {
+    const { context, element } = loadApp({
+        FileReader: FakeFileReader,
+        GeminiLiveAPI: class extends FakeGeminiLiveAPI {
+            static toFunctionDeclarations = (json) => (Array.isArray(json) ? json : [json]);
+        },
+    });
+    const dialogs = recordDialogs(context);
+    const throwingTarget = {
+        get target() {
+            throw new Error("target boom");
+        },
+    };
+    const throwingFiles = {
+        target: {
+            get files() {
+                throw new Error("files boom");
+            },
+        },
+    };
+    const badEvents = [
+        null,
+        undefined,
+        "change",
+        {},
+        { target: null },
+        { target: {} },
+        { target: { files: null } },
+        { target: { files: [] } },
+        { target: { files: [null] } },
+        throwingTarget,
+        throwingFiles,
+    ];
+
+    for (const event of badEvents) {
+        await context.handleAvatarFileInputChange(event);
+        await context.handleAudioFileInputChange(event);
+        await context.handleFcFileInputChange(event);
+    }
+    assert.equal(context.AppState.avatarAttempt, 0);
+    assert.equal(context.AppState.voiceAttempt, 0);
+    assert.equal(context.AppState.fcAttempt, 0);
+    assert.deepEqual(dialogs, []);
+
+    // A target whose value setter throws still processes the selected file.
+    const readonlyInput = {
+        files: [
+            {
+                name: "tools.json",
+                size: 32,
+                text: async () => JSON.stringify([{ name: "get_weather" }]),
+            },
+        ],
+        set value(_) {
+            throw new TypeError("read-only");
+        },
+    };
+    await context.handleFcFileInputChange({ target: readonlyInput });
+    assert.equal(context.AppState.fcAttempt, 1);
+    assert.equal(element("fcFileName").textContent, "File: tools.json (get_weather)");
+});
+
+test("setMaterialSelect works without requestAnimationFrame and filters invalid options", () => {
+    // Without requestAnimationFrame in globals, setMaterialSelect must still populate options cleanly.
+    const { context } = loadApp();
+    const makeSelect = (initialValue = "") => {
+        const children = [];
+        const valueWrites = [];
+        let val = initialValue;
+        return {
+            children,
+            valueWrites,
+            get value() {
+                return val;
+            },
+            set value(next) {
+                val = next;
+                valueWrites.push(next);
+            },
+            replaceChildren() {
+                children.length = 0;
+            },
+            appendChild(child) {
+                children.push(child);
+            },
+        };
+    };
+
+    const select = makeSelect("cam-2");
+    assert.doesNotThrow(() =>
+        context.setMaterialSelect(
+            [null, { id: "cam-1", name: "Front" }, undefined, { id: "cam-2", name: "Rear" }],
+            select
+        )
+    );
+    assert.equal(select.children.length, 2);
+    assert.equal(select.value, "cam-2");
+
+    // Non-array allOptions clears the select without throwing.
+    assert.doesNotThrow(() => context.setMaterialSelect(null, select));
+    assert.equal(select.children.length, 0);
+    assert.equal(select.value, "");
+
+    // When requestAnimationFrame exists, it re-applies selectedId if unchanged.
+    const rafCallbacks = [];
+    const withRaf = loadApp({ requestAnimationFrame: (cb) => rafCallbacks.push(cb) });
+    const select2 = makeSelect("missing");
+    withRaf.context.setMaterialSelect([{ id: "mic-1", name: "Built-in" }], select2);
+    assert.equal(select2.value, "mic-1");
+    assert.equal(rafCallbacks.length, 1);
+    rafCallbacks[0]();
+    assert.deepEqual(select2.valueWrites, ["mic-1", "mic-1"]);
 });

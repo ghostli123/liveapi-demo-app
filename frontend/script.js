@@ -933,10 +933,34 @@ async function setAvatarImage(blob, name, attempt) {
     AppUI.setHidden("avatarStockLink", false);
 }
 
+/**
+ * Extracts the first selected file from a file-input change event and clears
+ * the input value so picking the same file again still fires change.
+ * @param {Event | null | undefined} event
+ * @returns {File | null}
+ */
+function takeSelectedFile(event) {
+    if (!event || typeof event !== "object") return null;
+    try {
+        const target = /** @type {HTMLInputElement | null | undefined} */ (event.target);
+        if (!target || typeof target !== "object") return null;
+        const files = target.files;
+        const file = files && typeof files === "object" ? files[0] : null;
+        if (!file || typeof file !== "object") return null;
+        try {
+            target.value = ""; // So choosing the same file again fires change.
+        } catch {
+            // Synthetic or read-only targets may reject value resets.
+        }
+        return file;
+    } catch {
+        return null;
+    }
+}
+
 async function handleAvatarFileInputChange(event) {
-    const file = event.target.files[0];
+    const file = takeSelectedFile(event);
     if (!file) return;
-    event.target.value = ""; // So choosing the same file again fires change.
     const attempt = ++AppState.avatarAttempt;
     try {
         await setAvatarImage(file, file.name, attempt);
@@ -966,9 +990,8 @@ function useStockAvatar() {
 }
 
 async function handleAudioFileInputChange(event) {
-    const file = event.target.files[0];
+    const file = takeSelectedFile(event);
     if (!file) return;
-    event.target.value = ""; // So choosing the same file again fires change.
     const attempt = ++AppState.voiceAttempt;
 
     try {
@@ -998,9 +1021,8 @@ async function handleAudioFileInputChange(event) {
 }
 
 async function handleFcFileInputChange(event) {
-    const file = event.target.files[0];
+    const file = takeSelectedFile(event);
     if (!file) return;
-    event.target.value = ""; // So choosing the same file again fires change.
     const attempt = ++AppState.fcAttempt;
 
     try {
@@ -1063,16 +1085,18 @@ function isWebRtcTransport() {
 }
 
 function handleReceiveResponse(messageResponse) {
+    if (!messageResponse || typeof messageResponse !== "object") return;
     switch (messageResponse.type) {
         case "SETUP COMPLETE": {
             const api = AppState.geminiLiveApi;
             const transport = isWebRtcTransport() ? "WebRTC" : "WebSocket";
             // The server's session ID finds this session in server-side logs.
-            const session = messageResponse.sessionId ? `, session ${messageResponse.sessionId}` : "";
-            newSystemMessage(
-                `Setup complete: ${api.resolvedModel || api.model} on ${api.endPoint} over ${transport}${session}.`
-            );
-            AppUI.setText("server-session-id", messageResponse.sessionId || "--");
+            const sessionId = typeof messageResponse.sessionId === "string" ? messageResponse.sessionId : "";
+            const session = sessionId ? `, session ${sessionId}` : "";
+            const model = api ? api.resolvedModel || api.model : "";
+            const endPoint = api ? api.endPoint : "";
+            newSystemMessage(`Setup complete: ${model} on ${endPoint} over ${transport}${session}.`);
+            AppUI.setText("server-session-id", sessionId || "--");
             startConnectionTimer();
             break;
         }
@@ -1107,24 +1131,28 @@ function handleReceiveResponse(messageResponse) {
             }
             break;
         case "TEXT":
-            markModelResponse();
-            closeTranscriptLine("input");
-            setModelSpeaking(true);
-            // Model text is exact, unlike transcripts; leave its spacing alone.
-            appendTranscript("output", messageResponse.data, { fixSpacing: false });
+            if (typeof messageResponse.data === "string" && messageResponse.data) {
+                markModelResponse();
+                closeTranscriptLine("input");
+                setModelSpeaking(true);
+                // Model text is exact, unlike transcripts; leave its spacing alone.
+                appendTranscript("output", messageResponse.data, { fixSpacing: false });
+            }
             break;
         case "RESUMPTION": {
-            console.log("Resumption handle received: ", messageResponse.data);
+            const handle = typeof messageResponse.data === "string" ? messageResponse.data : "";
+            if (!handle) break;
+            console.log("Resumption handle received: ", handle);
             const enableResumption = AppUI.getControl("resumption");
             if (enableResumption) enableResumption.checked = true;
 
             const resumptionHandle = AppUI.getControl("handle");
-            if (resumptionHandle) resumptionHandle.value = messageResponse.data;
+            if (resumptionHandle) resumptionHandle.value = handle;
             break;
         }
         case "GO_AWAY":
             console.log("GoAway message received. Time left: ", messageResponse.data);
-            switch (AppState.geminiLiveApi.goAwayAction()) {
+            switch (AppState.geminiLiveApi?.goAwayAction?.()) {
                 case "resume":
                     newSystemMessage("Connection expiring. Reconnecting for session resumption...");
                     handleSessionResumptionReconnect();
@@ -1143,12 +1171,14 @@ function handleReceiveResponse(messageResponse) {
             }
             break;
         case "INPUT_TRANSCRIPTION":
-            if (messageResponse.data) markUserTurnEnd("speech");
-            appendTranscript("input", messageResponse.data);
+            if (typeof messageResponse.data === "string" && messageResponse.data) {
+                markUserTurnEnd("speech");
+                appendTranscript("input", messageResponse.data);
+            }
             if (messageResponse.finished) closeTranscriptLine("input");
             break;
         case "OUTPUT_TRANSCRIPTION":
-            if (messageResponse.data) {
+            if (typeof messageResponse.data === "string" && messageResponse.data) {
                 markModelResponse();
                 closeTranscriptLine("input");
                 setModelSpeaking(true);
@@ -1178,7 +1208,7 @@ function handleReceiveResponse(messageResponse) {
                 // A frame in flight when the mic stopped or a manual turn ended
                 // would clear the turn's end time and bring "hearing you" back
                 // with no ACTIVITY_END to clear it (e.g. over WebRTC).
-                if (isMicOn() && (!AppState.geminiLiveApi.disableDetection || AppState.userTurnActive)) {
+                if (isMicOn() && (!AppState.geminiLiveApi?.disableDetection || AppState.userTurnActive)) {
                     markUserSpeechStart();
                     showHearingUser(true);
                 }
@@ -1597,9 +1627,10 @@ function newErrorMessage(message) {
  * @param {{fixSpacing?: boolean}} [options] - fixSpacing: add the space that
  *     transcript fragments sometimes omit after a sentence.
  */
-function appendTranscript(stream, text, { fixSpacing = true } = {}) {
+function appendTranscript(stream, text, options = {}) {
     const textChat = AppUI.getElement("text-chat");
-    if (!text || !textChat) return;
+    if ((stream !== "input" && stream !== "output") || typeof text !== "string" || !text || !textChat) return;
+    const fixSpacing = !options || options.fixSpacing !== false;
     let line = ChatState.transcriptLines[stream];
     if (!line || !line.isConnected) {
         line = addMessageToChat(TRANSCRIPT_LABELS[stream], stream === "input" ? "user" : "model");
@@ -1607,11 +1638,12 @@ function appendTranscript(stream, text, { fixSpacing = true } = {}) {
     }
     if (!line) return;
     const atBottom = textChat.scrollHeight - textChat.scrollTop - textChat.clientHeight < 24;
+    const existingText = typeof line.textContent === "string" ? line.textContent : "";
     // Fragments don't always carry the space after a sentence ("dog.She").
-    if (fixSpacing && /[.!?]$/.test(line.textContent) && /^\p{L}/u.test(text)) {
+    if (fixSpacing && /[.!?]$/.test(existingText) && /^\p{L}/u.test(text)) {
         text = " " + text;
     }
-    line.textContent += text;
+    line.textContent = existingText + text;
     if (atBottom) {
         textChat.scrollTop = textChat.scrollHeight;
     }
@@ -2104,15 +2136,16 @@ async function getAvailableDevices(deviceType, fallbackName) {
 
 function setMaterialSelect(allOptions, selectElement) {
     if (!selectElement) return;
+    const options = Array.isArray(allOptions) ? allOptions.filter((o) => o && typeof o === "object") : [];
     // Keep the current choice if it still exists; otherwise show the first.
     const previousValue = selectElement.value;
-    const selectedId = allOptions.some((o) => o.id === previousValue)
+    const selectedId = options.some((o) => o.id === previousValue)
         ? previousValue
-        : allOptions.length > 0
-            ? allOptions[0].id
+        : options.length > 0
+            ? options[0].id
             : "";
     selectElement.replaceChildren(); // Clean old options securely
-    allOptions.forEach((optionData) => {
+    options.forEach((optionData) => {
         const option = /** @type {FormControl} */ (document.createElement("md-select-option"));
         option.value = optionData.id;
 
@@ -2126,9 +2159,11 @@ function setMaterialSelect(allOptions, selectElement) {
     // The select registers new options asynchronously; setting its value
     // after that updates the displayed text too.
     selectElement.value = selectedId;
-    requestAnimationFrame(() => {
-        if (selectElement.value === selectedId) selectElement.value = selectedId;
-    });
+    if (typeof requestAnimationFrame === "function") {
+        requestAnimationFrame(() => {
+            if (selectElement.value === selectedId) selectElement.value = selectedId;
+        });
+    }
 }
 
 async function refreshDeviceLists() {
