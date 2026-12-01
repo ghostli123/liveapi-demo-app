@@ -7214,3 +7214,142 @@ test("setMaterialSelect works without requestAnimationFrame and filters invalid 
     rafCallbacks[0]();
     assert.deepEqual(select2.valueWrites, ["mic-1", "mic-1"]);
 });
+
+test("cameraBtnClick() isolates throwing teardown steps and missing managers/methods", () => {
+    const errors = [];
+    const { context, element } = loadApp({
+        console: { log() {}, warn() {}, error: (...args) => errors.push(args.map(String).join(" ")) },
+    });
+    const { AppState } = context;
+
+    // 1. Throwing webRtcManager.detachVideoStream() still stops the webcam and flips camera UI off.
+    let stopWebcamCalls = 0;
+    AppState.geminiLiveApi.transportMode = "webrtc";
+    AppState.geminiLiveApi.webRtcManager = {
+        detachVideoStream() {
+            throw new Error("detachVideoStream boom");
+        },
+    };
+    AppState.liveVideoManager.stopWebcam = () => {
+        stopWebcamCalls++;
+    };
+    AppState.videoOwner = "camera";
+    element("cameraBtn").hidden = false;
+    element("cameraOffBtn").hidden = true;
+
+    const prevAttempt = AppState.videoAttempt;
+    assert.doesNotThrow(() => context.cameraBtnClick());
+    assert.equal(AppState.videoAttempt, prevAttempt + 1);
+    assert.equal(AppState.videoOwner, null);
+    assert.equal(stopWebcamCalls, 1);
+    assert.equal(element("cameraBtn").hidden, true);
+    assert.equal(element("cameraOffBtn").hidden, false);
+
+    // 2. Throwing stopWebcam() still flips camera UI off, and missing detachVideoStream/liveVideoManager never throw.
+    AppState.geminiLiveApi.webRtcManager = {};
+    AppState.liveVideoManager.stopWebcam = () => {
+        throw new Error("stopWebcam boom");
+    };
+    AppState.videoOwner = "camera";
+    element("cameraBtn").hidden = false;
+    element("cameraOffBtn").hidden = true;
+    assert.doesNotThrow(() => context.cameraBtnClick());
+    assert.equal(AppState.videoOwner, null);
+    assert.equal(element("cameraBtn").hidden, true);
+    assert.equal(element("cameraOffBtn").hidden, false);
+
+    // 3. Throwing webRtcManager getter and null liveVideoManager still flip camera UI off.
+    const savedApi = AppState.geminiLiveApi;
+    const savedVideo = AppState.liveVideoManager;
+    AppState.geminiLiveApi = {
+        transportMode: "webrtc",
+        get webRtcManager() {
+            throw new Error("webRtcManager getter boom");
+        },
+    };
+    AppState.liveVideoManager = null;
+    element("cameraBtn").hidden = false;
+    element("cameraOffBtn").hidden = true;
+    assert.doesNotThrow(() => context.cameraBtnClick());
+    assert.equal(element("cameraBtn").hidden, true);
+    assert.equal(element("cameraOffBtn").hidden, false);
+    AppState.geminiLiveApi = savedApi;
+    AppState.liveVideoManager = savedVideo;
+    assert.ok(errors.length >= 3);
+});
+
+test("stopSendingVideoTrack(), liveVideoManager.onEnded, and liveScreenManager.onEnded isolate teardown throws", () => {
+    const errors = [];
+    const { context, element } = loadApp({
+        console: { log() {}, warn() {}, error: (...args) => errors.push(args.map(String).join(" ")) },
+    });
+    const { AppState } = context;
+
+    // 1. Throwing detachVideoStream() during liveVideoManager.onEnded still hides camera UI and shows the modal.
+    const camTrack = { kind: "video", readyState: "ended" };
+    AppState.geminiLiveApi.webRtcManager = {
+        videoTrack: camTrack,
+        detachVideoStream() {
+            throw new Error("onEnded detach boom");
+        },
+    };
+    AppState.videoOwner = "camera";
+    element("cameraBtn").hidden = false;
+    element("cameraOffBtn").hidden = true;
+    const prevAttempt = AppState.videoAttempt;
+
+    assert.doesNotThrow(() => AppState.liveVideoManager.onEnded(camTrack));
+    assert.equal(AppState.videoAttempt, prevAttempt + 1);
+    assert.equal(AppState.videoOwner, null);
+    assert.equal(element("cameraBtn").hidden, true);
+    assert.equal(element("cameraOffBtn").hidden, false);
+    assert.match(element("dialogMessage").textContent, /camera stopped/i);
+
+    // 2. Throwing detachVideoStream() during liveScreenManager.onEnded still clears screen ownership without throwing.
+    const screenTrack = { kind: "video", readyState: "ended" };
+    AppState.geminiLiveApi.webRtcManager = {
+        videoTrack: screenTrack,
+        detachVideoStream() {
+            throw new Error("screen detach boom");
+        },
+    };
+    AppState.videoOwner = "screen";
+    const beforeScreenAttempt = AppState.videoAttempt;
+    assert.doesNotThrow(() => AppState.liveScreenManager.onEnded(screenTrack));
+    assert.equal(AppState.videoAttempt, beforeScreenAttempt + 1);
+    assert.equal(AppState.videoOwner, null);
+
+    // 3. Missing geminiLiveApi, missing detachVideoStream, or throwing videoTrack getter do not throw.
+    const savedApi = AppState.geminiLiveApi;
+    AppState.geminiLiveApi = null;
+    assert.doesNotThrow(() => context.stopSendingVideoTrack(camTrack, "camera"));
+    AppState.geminiLiveApi = {
+        webRtcManager: {
+            get videoTrack() {
+                throw new Error("videoTrack getter boom");
+            },
+        },
+    };
+    assert.doesNotThrow(() => context.stopSendingVideoTrack(camTrack, "camera"));
+    AppState.geminiLiveApi = {
+        webRtcManager: { videoTrack: camTrack },
+    };
+    assert.doesNotThrow(() => context.stopSendingVideoTrack(camTrack, "camera"));
+    AppState.geminiLiveApi = savedApi;
+
+    // 4. Throwing showCameraState() (e.g. broken cameraBtn.hidden setter) in onEnded still shows the modal.
+    element("dialogMessage").textContent = "";
+    const cameraBtn = element("cameraBtn");
+    Object.defineProperty(cameraBtn, "hidden", {
+        configurable: true,
+        get() {
+            return false;
+        },
+        set() {
+            throw new Error("cameraBtn hidden boom");
+        },
+    });
+    assert.doesNotThrow(() => AppState.liveVideoManager.onEnded(camTrack));
+    assert.match(element("dialogMessage").textContent, /camera stopped/i);
+    assert.ok(errors.length >= 4);
+});

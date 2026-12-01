@@ -252,13 +252,13 @@ function initApplicationManagers() {
         AppState.geminiLiveApi.webRtcManager.onMicrophoneEnded = () => microphoneEnded();
     }
     AppState.liveVideoManager.onEnded = (track) => {
-        stopSendingVideoTrack(track, "camera");
-        showCameraState(false);
+        runCleanupStep("stopSendingVideoTrack", () => stopSendingVideoTrack(track, "camera"));
+        runCleanupStep("showCameraState", () => showCameraState(false));
         AppUI.showModal(CAMERA_ENDED_MESSAGE);
     };
     // The user ended the share with the browser's "Stop sharing" button.
     AppState.liveScreenManager.onEnded = (track) => {
-        stopSendingVideoTrack(track, "screen");
+        runCleanupStep("stopSendingVideoTrack", () => stopSendingVideoTrack(track, "screen"));
     };
 }
 
@@ -2069,25 +2069,34 @@ function stopSendingVideoTrack(track, source) {
         AppState.videoAttempt++;
         AppState.videoOwner = null;
     }
-    const webRtcManager = AppState.geminiLiveApi.webRtcManager;
-    if (
-        webRtcManager &&
-        webRtcManager.videoTrack &&
-        (webRtcManager.videoTrack === track || webRtcManager.videoTrack.readyState === "ended")
-    ) {
-        webRtcManager.detachVideoStream();
-    }
+    runCleanupStep("webRtcManager.detachVideoStream", () => {
+        const webRtcManager = AppState.geminiLiveApi?.webRtcManager;
+        if (
+            webRtcManager &&
+            webRtcManager.videoTrack &&
+            (webRtcManager.videoTrack === track || webRtcManager.videoTrack.readyState === "ended") &&
+            typeof webRtcManager.detachVideoStream === "function"
+        ) {
+            webRtcManager.detachVideoStream();
+        }
+    });
 }
 
 function cameraBtnClick() {
     AppState.videoAttempt++;
     AppState.videoOwner = null;
-    const webRtcManager = webRtcManagerIfActive();
-    if (webRtcManager) {
-        webRtcManager.detachVideoStream();
-    }
-    AppState.liveVideoManager.stopWebcam();
-    showCameraState(false);
+    runCleanupStep("webRtcManager.detachVideoStream", () => {
+        const webRtcManager = webRtcManagerIfActive();
+        if (webRtcManager && typeof webRtcManager.detachVideoStream === "function") {
+            webRtcManager.detachVideoStream();
+        }
+    });
+    runCleanupStep("liveVideoManager.stopWebcam", () => {
+        if (AppState.liveVideoManager && typeof AppState.liveVideoManager.stopWebcam === "function") {
+            AppState.liveVideoManager.stopWebcam();
+        }
+    });
+    runCleanupStep("showCameraState", () => showCameraState(false));
 }
 
 function cameraOffBtnClick() {
