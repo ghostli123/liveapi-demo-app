@@ -336,36 +336,69 @@ function saveSettings() {
 
 async function restoreSettings() {
     const saved = loadSavedSettings();
-    await Promise.all(
-        ["md-outlined-select", "md-outlined-text-field", "md-checkbox", "md-radio"].map((name) =>
-            customElements.whenDefined(name)
-        )
-    );
+    /** @type {((name: string) => Promise<unknown>) | null} */
+    let whenDefined = null;
+    try {
+        if (
+            typeof customElements !== "undefined" &&
+            customElements &&
+            typeof customElements.whenDefined === "function"
+        ) {
+            whenDefined = (/** @type {string} */ name) => customElements.whenDefined(name);
+        }
+    } catch (error) {
+        console.warn("Could not inspect customElements:", error);
+    }
+    if (whenDefined) {
+        await Promise.all(
+            ["md-outlined-select", "md-outlined-text-field", "md-checkbox", "md-radio"].map(async (name) => {
+                try {
+                    await whenDefined(name);
+                } catch (error) {
+                    console.warn(`Waiting for custom element "${name}" failed:`, error);
+                }
+            })
+        );
+    }
     for (const id of PERSISTED_CHECKBOXES) {
         const element = AppUI.getControl(id);
         if (!element) continue;
         if (typeof saved[id] === "boolean") element.checked = saved[id];
-        element.addEventListener("change", saveSettings);
+        if (typeof element.addEventListener === "function") {
+            element.addEventListener("change", saveSettings);
+        }
     }
     const radios = [...getResponseModalityRadios()];
     // An unknown saved value would leave every radio unchecked.
     const restoreModality = radios.some((radio) => radio.value === saved.responseModality);
     for (const radio of radios) {
         if (restoreModality) radio.checked = radio.value === saved.responseModality;
-        radio.addEventListener("change", saveSettings);
+        if (typeof radio.addEventListener === "function") {
+            radio.addEventListener("change", saveSettings);
+        }
     }
     toggleAvatarMode(); // Apply the restored avatar-mode layout.
     for (const id of PERSISTED_FIELDS) {
         const element = AppUI.getControl(id);
         if (!element) continue;
-        await element.updateComplete;
-        const value = saved[id];
-        // Skip choices the page no longer offers, e.g. a retired model.
-        if (typeof value === "string" && offersValue(element, value)) {
-            element.value = value;
+        try {
+            await element.updateComplete;
+            const value = saved[id];
+            // Skip choices the page no longer offers, e.g. a retired model.
+            if (typeof value === "string" && offersValue(element, value)) {
+                element.value = value;
+            }
+        } catch (error) {
+            console.warn(`Could not restore setting "${id}":`, error);
         }
-        element.addEventListener("input", saveSettings);
-        element.addEventListener("change", saveSettings);
+        try {
+            if (typeof element.addEventListener === "function") {
+                element.addEventListener("input", saveSettings);
+                element.addEventListener("change", saveSettings);
+            }
+        } catch (error) {
+            console.warn(`Could not listen for changes on "${id}":`, error);
+        }
     }
     // The default or restored transport counts as the user's choice, so leaving
     // a WebSocket-only environment returns to it without a change event.
@@ -407,14 +440,47 @@ window.addEventListener("load", () => {
     console.log("Hello Gemini Realtime Demo!");
 
     if (window.isSecureContext === false) {
-        customElements.whenDefined("md-dialog").then(() => AppUI.showModal(INSECURE_PAGE_MESSAGE));
+        const showInsecureNotice = () => {
+            try {
+                AppUI.showModal(INSECURE_PAGE_MESSAGE);
+            } catch (error) {
+                console.warn("Could not show insecure-context notice:", error);
+            }
+        };
+        let waitingForDialog = false;
+        try {
+            if (
+                typeof customElements !== "undefined" &&
+                customElements &&
+                typeof customElements.whenDefined === "function"
+            ) {
+                waitingForDialog = true;
+                Promise.resolve(customElements.whenDefined("md-dialog"))
+                    .then(showInsecureNotice)
+                    .catch((error) => console.warn("Could not wait for md-dialog:", error));
+            }
+        } catch (error) {
+            console.warn("Could not wait for md-dialog:", error);
+        }
+        if (!waitingForDialog) {
+            showInsecureNotice();
+        }
     }
 
     initDOMEventListeners();
-    restoreSettings();
-    refreshDeviceLists();
-    if (navigator.mediaDevices) {
-        navigator.mediaDevices.addEventListener("devicechange", refreshDeviceLists);
+    restoreSettings().catch((error) => console.warn("Could not restore settings:", error));
+    refreshDeviceLists().catch((error) => console.warn("Could not refresh device lists:", error));
+    try {
+        if (
+            typeof navigator !== "undefined" &&
+            navigator &&
+            navigator.mediaDevices &&
+            typeof navigator.mediaDevices.addEventListener === "function"
+        ) {
+            navigator.mediaDevices.addEventListener("devicechange", refreshDeviceLists);
+        }
+    } catch (error) {
+        console.warn("Could not listen for media device changes:", error);
     }
     toggleAvatarMode();
 });
@@ -1299,11 +1365,16 @@ let endSessionCount = 0;
 
 /** Aborts every in-flight function-simulator request for the current session. */
 function abortPendingFunctionCalls(reason) {
-    for (const controller of activeFunctionCalls) {
-        controller.abort(reason);
-    }
+    const controllers = [...activeFunctionCalls];
     activeFunctionCalls.clear();
     pendingFunctionCalls.clear();
+    for (const controller of controllers) {
+        try {
+            controller.abort(reason);
+        } catch (error) {
+            console.error("Failed to abort pending function call:", error);
+        }
+    }
 }
 
 /** Handles a toolCallCancellation: the calls with these IDs get no response. */
@@ -1315,7 +1386,11 @@ function cancelFunctionCalls(ids) {
         const call = pendingFunctionCalls.get(id);
         if (call) {
             call.cancelled = true;
-            call.controller.abort("cancelled");
+            try {
+                call.controller.abort("cancelled");
+            } catch (error) {
+                console.error(`Failed to cancel function call "${id}":`, error);
+            }
         }
     }
     newSystemMessage("Function calls cancelled: " + validIds.join(", "));
@@ -1329,7 +1404,13 @@ function cancelFunctionCalls(ids) {
  */
 async function simulateFunctionResponse(funcCall, sessionId, webSocket, call) {
     const { controller } = call;
-    const timer = setTimeout(() => controller.abort("timeout"), FUNCTION_RESPONSE_TIMEOUT_MS);
+    const timer = setTimeout(() => {
+        try {
+            controller.abort("timeout");
+        } catch (error) {
+            console.error(`Failed to abort timed-out function call "${funcCall.name}":`, error);
+        }
+    }, FUNCTION_RESPONSE_TIMEOUT_MS);
     try {
         return {
             result: await AppState.geminiLiveApi.sendPostRequest(

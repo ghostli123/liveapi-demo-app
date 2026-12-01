@@ -167,6 +167,10 @@ function loadApp(globals = {}, { radios = [] } = {}) {
         "toggleSchedulingDisable",
         "endSession",
         "refreshDeviceLists",
+        "abortPendingFunctionCalls",
+        "cancelFunctionCalls",
+        "activeFunctionCalls",
+        "pendingFunctionCalls",
     ];
     const context = loadScript("script.js", exportNames, {
         window: { location: { protocol: "http:", host: "localhost:1234" }, addEventListener() {} },
@@ -6265,4 +6269,178 @@ test("endSession() isolates failing teardown steps so all media, timers, and UI 
     assert.equal(AppState.geminiLiveApi.latestResumptionHandle, "");
     assert.equal(element("connectBtn").disabled, false);
     assert.ok(errors.length >= 5);
+});
+
+test("restoreSettings() isolates rejecting updateComplete and customElements.whenDefined failures", async () => {
+    const warnings = [];
+    const storage = fakeStorage(
+        new Map([
+            [
+                SETTINGS_KEY,
+                JSON.stringify({
+                    transportMode: "webrtc",
+                    location: "europe-west4",
+                    envApiHost: "prod",
+                    liveApiModel: "gemini-live-2.5-flash-native-audio",
+                    systemInstructions: "Be concise.",
+                    preferredTransport: "webrtc",
+                    enableAvatarMode: false,
+                }),
+            ],
+        ])
+    );
+    const app = loadApp({
+        localStorage: storage,
+        customElements: {
+            whenDefined: (name) =>
+                name === "md-checkbox" ? Promise.reject(new Error("checkbox registry boom")) : Promise.resolve(),
+        },
+        console: {
+            log() {},
+            warn: (...args) => warnings.push(args.map(String).join(" ")),
+            error() {},
+        },
+    });
+    const { context, element } = app;
+    element("transportMode").options = [{ value: "webrtc" }, { value: "websocket" }];
+    element("transportMode").value = "webrtc";
+    element("envApiHost").options = [{ value: "prod-us-rep" }, { value: "prod" }];
+    element("envApiHost").value = "prod-us-rep";
+    element("liveApiModel").options = [{ value: "gemini-live-2.5-flash-native-audio" }];
+    element("liveApiModel").value = "gemini-live-2.5-flash-native-audio";
+    element("location").value = "us-central1";
+    Object.defineProperty(element("location"), "updateComplete", {
+        get() {
+            return Promise.reject(new Error("location upgrade failed"));
+        },
+    });
+    element("systemInstructions").value = "default";
+    element("enableAvatarMode").checked = true;
+
+    await context.restoreSettings();
+
+    // Failing location.updateComplete must not block later fields, listeners, preferredTransport, or env sync.
+    assert.equal(element("location").value, "us-central1");
+    assert.equal(element("location").listeners.change.length, 1);
+    assert.equal(element("envApiHost").value, "prod");
+    assert.equal(element("systemInstructions").value, "Be concise.");
+    assert.equal(element("systemInstructions").listeners.input.length, 1);
+    assert.equal(element("enableAvatarMode").checked, false);
+    assert.equal(context.AppState.preferredTransport, "webrtc");
+    assert.equal(element("transportMode").value, "websocket");
+    assert.ok(warnings.some((w) => w.includes("md-checkbox")));
+    assert.ok(warnings.some((w) => w.includes('setting "location"')));
+
+    // Also works when customElements is absent.
+    const noCeStorage = fakeStorage(
+        new Map([[SETTINGS_KEY, JSON.stringify({ systemInstructions: "Hello without CE" })]])
+    );
+    const noCe = loadApp({ localStorage: noCeStorage, customElements: undefined });
+    await noCe.context.restoreSettings();
+    assert.equal(noCe.element("systemInstructions").value, "Hello without CE");
+});
+
+test("window load handler survives partial mediaDevices and rejecting customElements without skipping avatar layout", async () => {
+    const unhandled = [];
+    const onUnhandled = (reason) => unhandled.push(reason);
+    process.on("unhandledRejection", onUnhandled);
+    try {
+        const loadHandlers = [];
+        const warnings = [];
+        const window = {
+            location: { protocol: "http:", host: "192.168.1.5:8080" },
+            isSecureContext: false,
+            addEventListener: (type, handler) => type === "load" && loadHandlers.push(handler),
+        };
+        const { element } = loadApp({
+            window,
+            navigator: { mediaDevices: {} }, // Partial object without addEventListener or enumerateDevices
+            customElements: { whenDefined: () => Promise.reject(new Error("whenDefined boom")) },
+            requestAnimationFrame: () => 0,
+            console: {
+                log() {},
+                warn: (...args) => warnings.push(args.map(String).join(" ")),
+                error() {},
+            },
+        });
+        element("enableAvatarMode").checked = true;
+        assert.equal(loadHandlers.length, 1);
+        assert.doesNotThrow(() => loadHandlers[0]());
+        await new Promise((resolve) => setImmediate(resolve));
+        await new Promise((resolve) => setImmediate(resolve));
+
+        assert.equal(element("video-preview-container").classList.contains("avatar-mode"), true);
+        assert.deepEqual(unhandled, []);
+        assert.ok(warnings.some((w) => w.includes("md-dialog")));
+
+        // Throwing mediaDevices.addEventListener also does not skip toggleAvatarMode().
+        loadHandlers.length = 0;
+        const throwLoad = loadApp({
+            window: { ...window, isSecureContext: true },
+            navigator: {
+                mediaDevices: {
+                    addEventListener() {
+                        throw new Error("devicechange boom");
+                    },
+                },
+            },
+            requestAnimationFrame: () => 0,
+            console: {
+                log() {},
+                warn: (...args) => warnings.push(args.map(String).join(" ")),
+                error() {},
+            },
+        });
+        throwLoad.element("enableAvatarMode").checked = true;
+        assert.doesNotThrow(() => loadHandlers[0]());
+        await new Promise((resolve) => setImmediate(resolve));
+        assert.equal(throwLoad.element("video-preview-container").classList.contains("avatar-mode"), true);
+        assert.deepEqual(unhandled, []);
+        assert.ok(warnings.some((w) => w.includes("media device changes")));
+    } finally {
+        process.off("unhandledRejection", onUnhandled);
+    }
+});
+
+test("abortPendingFunctionCalls() and cancelFunctionCalls() isolate throwing controller.abort() and clear tracking", async () => {
+    const { context, posts, timers, chat, errors, controllers } = loadFunctionCalls();
+    const done1 = context.handleFunctionCallRequest([
+        { id: "c1", name: "first", args: {} },
+        { id: "c2", name: "second", args: {} },
+    ]);
+    assert.equal(posts.length, 1);
+    assert.equal(controllers.length, 2);
+
+    // First controller throws on abort(); second must still abort, maps must clear.
+    controllers[0].abort = () => {
+        throw new Error("abort-1 boom");
+    };
+    assert.doesNotThrow(() => context.abortPendingFunctionCalls("disconnected"));
+    assert.equal(controllers[1].signal.aborted, true);
+    assert.equal(controllers[1].signal.reason, "disconnected");
+    assert.equal(context.activeFunctionCalls.size, 0);
+    assert.equal(context.pendingFunctionCalls.size, 0);
+    // Timeout callback must also isolate throwing controller.abort("timeout").
+    assert.doesNotThrow(() => timers[0].callback());
+    posts[0].reject(new Error("done"));
+    await done1;
+
+    // In cancelFunctionCalls(), a throwing abort() on c3 must still cancel and abort c4 and post the system message.
+    const startIdx = controllers.length;
+    const done2 = context.handleFunctionCallRequest([
+        { id: "c3", name: "third", args: {} },
+        { id: "c4", name: "fourth", args: {} },
+    ]);
+    assert.equal(controllers.length, startIdx + 2);
+    controllers[startIdx].abort = () => {
+        throw new Error("abort-3 boom");
+    };
+    assert.doesNotThrow(() => context.cancelFunctionCalls(["c3", "c4"]));
+    assert.equal(controllers[startIdx + 1].signal.aborted, true);
+    assert.equal(controllers[startIdx + 1].signal.reason, "cancelled");
+    assert.equal(chat[chat.length - 1], "Function calls cancelled: c3, c4");
+    posts[posts.length - 1].reject(new Error("cancelled"));
+    await done2;
+    assert.ok(errors.some((e) => e.includes("abort-1 boom")));
+    assert.ok(errors.some((e) => e.includes("abort-3 boom")));
 });
