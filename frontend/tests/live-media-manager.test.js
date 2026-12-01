@@ -8354,3 +8354,50 @@ test("G3RtcWebRtcManager.completeSession() guards throwing videoEl.srcObject and
         assert.equal(timeouts, 0, `connectTimer skipped (${hook})`);
     }
 });
+
+test("LiveAudioInputManager.recordChunk() clears pcmData before encoding so btoa failures cannot accumulate stale samples", () => {
+    // 1. Missing btoa clears buffered samples instead of retaining them across chunks.
+    const gNoBtoa = loadScript("live-media-manager.js", ["LiveAudioInputManager"], {
+        window: {},
+        btoa: undefined,
+    });
+    const noBtoaMgr = new gNoBtoa.LiveAudioInputManager();
+    noBtoaMgr.pcmData.push(100, 200);
+    assert.throws(() => noBtoaMgr.recordChunk(), /btoa.*unavailable/i);
+    assert.equal(noBtoaMgr.pcmData.length, 0);
+
+    // 2. A transient btoa throw discards the failed chunk and does not replay it on recovery.
+    let failOnce = true;
+    const sent = [];
+    const gFlakyBtoa = loadScript("live-media-manager.js", ["LiveAudioInputManager"], {
+        window: {
+            btoa: (s) => {
+                if (failOnce) {
+                    failOnce = false;
+                    throw new Error("btoa boom");
+                }
+                return btoa(s);
+            },
+        },
+        btoa: undefined,
+    });
+    const flakyMgr = new gFlakyBtoa.LiveAudioInputManager();
+    flakyMgr.onNewAudioRecordingChunk = (b64) => sent.push(b64);
+    flakyMgr.pcmData.push(111, 222);
+    assert.throws(() => flakyMgr.recordChunk(), /btoa boom/);
+    assert.equal(flakyMgr.pcmData.length, 0);
+    assert.equal(sent.length, 0);
+
+    flakyMgr.pcmData.push(333, -444);
+    assert.doesNotThrow(() => flakyMgr.recordChunk());
+    assert.equal(flakyMgr.pcmData.length, 0);
+    assert.equal(sent.length, 1);
+    const decoded = Buffer.from(sent[0], "base64");
+    assert.equal(decoded.byteLength, 4);
+    assert.equal(decoded.readInt16LE(0), 333);
+    assert.equal(decoded.readInt16LE(2), -444);
+
+    // 3. Non-array pcmData is ignored without throwing.
+    flakyMgr.pcmData = null;
+    assert.doesNotThrow(() => flakyMgr.recordChunk());
+});

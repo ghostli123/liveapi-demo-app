@@ -661,10 +661,12 @@ class LiveAudioInputManager {
     }
 
     recordChunk() {
-        if (this.pcmData.length === 0) return;
-        const buffer = new ArrayBuffer(this.pcmData.length * 2);
+        const pcmData = this.pcmData;
+        if (!Array.isArray(pcmData) || pcmData.length === 0) return;
+        this.pcmData = [];
+        const buffer = new ArrayBuffer(pcmData.length * 2);
         const view = new DataView(buffer);
-        this.pcmData.forEach((value, index) => {
+        pcmData.forEach((value, index) => {
             view.setInt16(index * 2, value, true);
         });
 
@@ -677,7 +679,6 @@ class LiveAudioInputManager {
         }
 
         const base64 = encodeBinaryStringToBase64(binaryString);
-        this.pcmData = [];
         this.newAudioRecording(base64);
     }
 
