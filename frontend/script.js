@@ -73,11 +73,11 @@ const AppUI = {
     },
     getValue(id, fallback = "") {
         const el = this.getControl(id);
-        return el ? el.value : fallback;
+        return el && typeof el.value === "string" ? el.value : fallback;
     },
     getChecked(id, fallback = false) {
         const el = this.getControl(id);
-        return el ? el.checked : fallback;
+        return el && typeof el.checked === "boolean" ? el.checked : fallback;
     },
     showModal(message) {
         const dialog = /** @type {(HTMLElement & {show?: () => void}) | null} */ (
@@ -1049,7 +1049,7 @@ function getResponseModalityRadios() {
 function getSelectedResponseModality() {
     let selectedValue = "VIDEO";
     for (const radioButton of getResponseModalityRadios()) {
-        if (radioButton.checked) {
+        if (radioButton.checked && typeof radioButton.value === "string" && radioButton.value) {
             selectedValue = radioButton.value;
             break;
         }
@@ -1370,6 +1370,7 @@ const activeFunctionCalls = new Set();
 // rather than being replaced by a resume, even if the user reconnects quickly
 // or a call had already timed out before Disconnect.
 let endSessionCount = 0;
+let connectAttempt = 0;
 
 /** Aborts every in-flight function-simulator request for the current session. */
 function abortPendingFunctionCalls(reason) {
@@ -1636,11 +1637,11 @@ function newUserMessage() {
     const textMessage = AppUI.getControl("text-message");
     if (!textMessage) return;
 
-    const val = textMessage.value;
+    const val = typeof textMessage.value === "string" ? textMessage.value : "";
     if (val.trim() === "") return;
 
     const api = AppState.geminiLiveApi;
-    if (!api.sendTextMessage(val)) {
+    if (!api || typeof api.sendTextMessage !== "function" || !api.sendTextMessage(val)) {
         AppUI.showModal(notReadyMessage("sending a message"));
         return; // The text stays in the box to send later.
     }
@@ -2368,115 +2369,155 @@ function endSession() {
 }
 
 function connectBtnClick() {
-    setAppStatus("connecting");
-    console.log("Connecting...");
-    releaseSavedVideoLinks();
-    // Runs inside the click, so the browser's autoplay policy allows audio.
-    // Safari also needs play() on the video element during the click, or it
-    // refuses to start the avatar's sound when the stream arrives later.
-    AppState.liveAudioOutputManager.resume();
-    const avatarVideo = getAvatarVideoElement();
-    if (avatarVideo) {
-        avatarVideo.muted = false;
-        // No source yet; this only unlocks autoplay.
-        try {
-            const play = avatarVideo.play;
-            if (typeof play === "function") {
-                const result = /** @type {unknown} */ (play.call(avatarVideo));
-                if (result && (typeof result === "object" || typeof result === "function")) {
-                    const then = /** @type {{then?: unknown}} */ (result).then;
-                    if (typeof then === "function") {
-                        then.call(result, undefined, () => {});
+    const sessionAtConnect = endSessionCount;
+    const attempt = ++connectAttempt;
+    const reportConnectFailure = (/** @type {unknown} */ error) => {
+        console.error("Failed to start session:", error);
+        const message = `Could not start the session: ${errorReason(error)}`;
+        endSession();
+        runCleanupStep("report connect error in chat", () => newErrorMessage(message));
+        AppUI.showModal(message);
+    };
+
+    try {
+        setAppStatus("connecting");
+        console.log("Connecting...");
+        const api = AppState.geminiLiveApi;
+        if (!api || typeof api.connect !== "function") {
+            throw new Error("Live API client is unavailable");
+        }
+        releaseSavedVideoLinks();
+        // Runs inside the click, so the browser's autoplay policy allows audio.
+        // Safari also needs play() on the video element during the click, or it
+        // refuses to start the avatar's sound when the stream arrives later.
+        if (
+            AppState.liveAudioOutputManager &&
+            typeof AppState.liveAudioOutputManager.resume === "function"
+        ) {
+            AppState.liveAudioOutputManager.resume();
+        }
+        const avatarVideo = getAvatarVideoElement();
+        if (avatarVideo) {
+            avatarVideo.muted = false;
+            // No source yet; this only unlocks autoplay.
+            try {
+                const play = avatarVideo.play;
+                if (typeof play === "function") {
+                    const result = /** @type {unknown} */ (play.call(avatarVideo));
+                    if (result && (typeof result === "object" || typeof result === "function")) {
+                        const then = /** @type {{then?: unknown}} */ (result).then;
+                        if (typeof then === "function") {
+                            then.call(result, undefined, () => {});
+                        }
                     }
                 }
+            } catch {
+                // Autoplay unlock is best effort; proceed with connecting.
             }
-        } catch {
-            // Autoplay unlock is best effort; proceed with connecting.
         }
-    }
-    AppUI.setText("usage-tokens", "--");
-    AppUI.setText("response-latency", "--");
-    AppUI.setText("server-session-id", "--");
-    resetLatencyTurn();
+        AppUI.setText("usage-tokens", "--");
+        AppUI.setText("response-latency", "--");
+        AppUI.setText("server-session-id", "--");
+        resetLatencyTurn();
 
-    handleModelChange();
+        handleModelChange();
 
-    let transportMode = AppUI.getValue("transportMode", "webrtc");
-    if (
-        isWebSocketOnlyEnvironment(AppUI.getValue("envApiHost")) &&
-        transportMode === "webrtc"
-    ) {
-        transportMode = "websocket";
-        const transportSelect = AppUI.getControl("transportMode");
-        if (transportSelect) {
-            transportSelect.value = "websocket";
+        let transportMode = AppUI.getValue("transportMode", "webrtc");
+        if (
+            isWebSocketOnlyEnvironment(AppUI.getValue("envApiHost")) &&
+            transportMode === "webrtc"
+        ) {
+            transportMode = "websocket";
+            const transportSelect = AppUI.getControl("transportMode");
+            if (transportSelect) {
+                transportSelect.value = "websocket";
+            }
         }
+        api.setTransportMode(transportMode);
+        AppUI.setText(
+            "active-transport",
+            transportMode === "webrtc" ? "WebRTC" : "WebSocket"
+        );
+        AppUI.setText(
+            "webrtc-state",
+            transportMode === "webrtc" ? "negotiating" : "n/a"
+        );
+
+        if (AppState.liveVideoOutputManager) {
+            AppState.liveVideoOutputManager.recordingEnabled = AppUI.getChecked("saveAvatarVideo");
+            if (
+                transportMode === "websocket" &&
+                typeof AppState.liveVideoOutputManager.initMediaSource === "function"
+            ) {
+                AppState.liveVideoOutputManager.initMediaSource();
+            }
+        }
+
+        api.responseModalities = [getSelectedResponseModality()];
+        api.systemInstructions = AppUI.getValue("systemInstructions");
+
+        api.setModel(AppUI.getValue("liveApiModel"));
+        api.setTranscript(
+            AppUI.getChecked("inputTranscript"),
+            AppUI.getChecked("outputTranscript")
+        );
+        api.setResumption(
+            AppUI.getChecked("resumption"),
+            AppUI.getValue("handle")
+        );
+        api.setBitrates(
+            AppUI.getValue("audioBitrate"),
+            AppUI.getValue("videoBitrate")
+        );
+        api.setVoice(
+            AppUI.getValue("voiceName"),
+            AppUI.getValue("voiceLocale")
+        );
+        api.setVad(
+            AppUI.getChecked("disableInterruption"),
+            AppUI.getChecked("disableDetection"),
+            AppUI.getValue("startSensitivity"),
+            AppUI.getValue("endSensitivity")
+        );
+        api.setCustomVoice(AppState.customVoiceBase64);
+        api.setCustomizedAvatar(AppState.customAvatar.image, AppState.customAvatar.mimeType);
+        api.setFunctionCall(AppState.functionCallDefinition);
+        api.toolBehavior = AppUI.getValue("toolBehavior", "BLOCKING");
+        api.fcScheduling = AppUI.getValue("fcScheduling", "WHEN_IDLE");
+        api.setProactiveVideo(AppUI.getChecked("proactiveVideo"));
+        api.setS2ST(
+            AppUI.getChecked("enableS2ST"),
+            AppUI.getValue("s2stTargetLanguage")
+        );
+        // The backend normalizes the location for the host; use the same value in
+        // the model URI.
+        const locationInput = AppUI.getControl("location");
+        if (locationInput && typeof locationInput.value === "string") {
+            locationInput.value = locationInput.value.trim().toLowerCase();
+        }
+        api.setLocation(AppUI.getValue("location"));
+        api.setApiHost(AppUI.getValue("envApiHost"));
+        api.googleSearchEnabled = AppUI.getChecked("enableGoogleSearch");
+
+        api.onConnectionStarted = () => {
+            setMediaButtonsEnabled(true);
+            AppUI.setHidden("turnBtnWrap", !AppState.geminiLiveApi.disableDetection);
+            setAppStatus("connected");
+        };
+        const connectResult = /** @type {unknown} */ (api.connect());
+        if (connectResult && (typeof connectResult === "object" || typeof connectResult === "function")) {
+            const then = /** @type {{then?: unknown}} */ (connectResult).then;
+            if (typeof then === "function") {
+                then.call(connectResult, undefined, (/** @type {unknown} */ error) => {
+                    if (endSessionCount === sessionAtConnect && attempt === connectAttempt) {
+                        reportConnectFailure(error);
+                    }
+                });
+            }
+        }
+    } catch (error) {
+        reportConnectFailure(error);
     }
-    AppState.geminiLiveApi.setTransportMode(transportMode);
-    AppUI.setText(
-        "active-transport",
-        transportMode === "webrtc" ? "WebRTC" : "WebSocket"
-    );
-    AppUI.setText(
-        "webrtc-state",
-        transportMode === "webrtc" ? "negotiating" : "n/a"
-    );
-
-    AppState.liveVideoOutputManager.recordingEnabled = AppUI.getChecked("saveAvatarVideo");
-    if (transportMode === "websocket") {
-        AppState.liveVideoOutputManager.initMediaSource();
-    }
-
-    AppState.geminiLiveApi.responseModalities = [getSelectedResponseModality()];
-    AppState.geminiLiveApi.systemInstructions = AppUI.getValue("systemInstructions");
-
-    AppState.geminiLiveApi.setModel(AppUI.getValue("liveApiModel"));
-    AppState.geminiLiveApi.setTranscript(
-        AppUI.getChecked("inputTranscript"),
-        AppUI.getChecked("outputTranscript")
-    );
-    AppState.geminiLiveApi.setResumption(
-        AppUI.getChecked("resumption"),
-        AppUI.getValue("handle")
-    );
-    AppState.geminiLiveApi.setBitrates(
-        AppUI.getValue("audioBitrate"),
-        AppUI.getValue("videoBitrate")
-    );
-    AppState.geminiLiveApi.setVoice(
-        AppUI.getValue("voiceName"),
-        AppUI.getValue("voiceLocale")
-    );
-    AppState.geminiLiveApi.setVad(
-        AppUI.getChecked("disableInterruption"),
-        AppUI.getChecked("disableDetection"),
-        AppUI.getValue("startSensitivity"),
-        AppUI.getValue("endSensitivity")
-    );
-    AppState.geminiLiveApi.setCustomVoice(AppState.customVoiceBase64);
-    AppState.geminiLiveApi.setCustomizedAvatar(AppState.customAvatar.image, AppState.customAvatar.mimeType);
-    AppState.geminiLiveApi.setFunctionCall(AppState.functionCallDefinition);
-    AppState.geminiLiveApi.toolBehavior = AppUI.getValue("toolBehavior", "BLOCKING");
-    AppState.geminiLiveApi.fcScheduling = AppUI.getValue("fcScheduling", "WHEN_IDLE");
-    AppState.geminiLiveApi.setProactiveVideo(AppUI.getChecked("proactiveVideo"));
-    AppState.geminiLiveApi.setS2ST(
-        AppUI.getChecked("enableS2ST"),
-        AppUI.getValue("s2stTargetLanguage")
-    );
-    // The backend normalizes the location for the host; use the same value in
-    // the model URI.
-    const locationInput = AppUI.getControl("location");
-    if (locationInput) locationInput.value = locationInput.value.trim().toLowerCase();
-    AppState.geminiLiveApi.setLocation(AppUI.getValue("location"));
-    AppState.geminiLiveApi.setApiHost(AppUI.getValue("envApiHost"));
-    AppState.geminiLiveApi.googleSearchEnabled = AppUI.getChecked("enableGoogleSearch");
-
-    AppState.geminiLiveApi.onConnectionStarted = () => {
-        setMediaButtonsEnabled(true);
-        AppUI.setHidden("turnBtnWrap", !AppState.geminiLiveApi.disableDetection);
-        setAppStatus("connected");
-    };
-    AppState.geminiLiveApi.connect();
 }
 
 function disconnectBtnClick() {

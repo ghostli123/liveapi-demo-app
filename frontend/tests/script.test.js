@@ -6825,3 +6825,187 @@ test("handleRecordClick recovers when UI updates throw after recorder.start()", 
     assert.equal(element("processingSpinner").hidden, false);
     assert.ok(errors.some((e) => e.includes("replaceChildren boom")));
 });
+
+test("connectBtnClick handles non-string control values and recovers from setup or connect failures", async () => {
+    const errors = [];
+    const connectCalls = [];
+    const seen = { locations: [], transports: [], modalities: [], transcripts: [] };
+    let connectAction = () => undefined;
+
+    const { context, element } = loadApp({
+        clearInterval() {},
+        getAvatarVideoElement: () => null,
+        console: { error: (...a) => errors.push(a.map(String).join(" ")), log() {}, warn() {} },
+        GeminiLiveAPI: class extends FakeGeminiLiveAPI {
+            constructor(...args) {
+                super(...args);
+                return new Proxy(this, {
+                    get: (target, name) => {
+                        if (name === "connect") {
+                            return () => {
+                                connectCalls.push(seen.locations.length);
+                                return connectAction();
+                            };
+                        }
+                        if (name === "setLocation") {
+                            return (loc) => seen.locations.push(loc);
+                        }
+                        if (name === "setTransportMode") {
+                            return (mode) => seen.transports.push(mode);
+                        }
+                        if (name === "setTranscript") {
+                            return (inT, outT) => seen.transcripts.push([inT, outT]);
+                        }
+                        return name in target ? target[name] : () => {};
+                    },
+                });
+            }
+        },
+    }, {
+        radios: [
+            { checked: true, value: undefined },
+            { checked: false, value: "AUDIO" },
+        ],
+    });
+    const chat = [];
+    element("text-chat").appendChild = (line) => chat.push(line.textContent);
+    const dialogs = recordDialogs(context);
+
+    const { AppState } = context;
+    AppState.liveAudioOutputManager.resume = () => {};
+    AppState.liveAudioOutputManager.close = () => {};
+    AppState.liveVideoOutputManager.initMediaSource = () => {};
+    AppState.liveVideoOutputManager.resetPlayer = () => {};
+    AppState.liveVideoOutputManager.getRecordings = () => [];
+    AppState.liveVideoOutputManager.clearRecordedChunks = () => {};
+
+    // 1. Un-upgraded custom elements (undefined/non-string .value, non-boolean .checked) still connect cleanly.
+    element("location").value = undefined;
+    element("transportMode").value = undefined;
+    element("inputTranscript").checked = undefined;
+    element("outputTranscript").checked = "yes";
+    assert.doesNotThrow(() => context.connectBtnClick());
+    assert.equal(connectCalls.length, 1);
+    assert.equal(element("connecting").hidden, false);
+    assert.equal(element("connectBtn").disabled, true);
+    assert.deepEqual(plainJson(seen.locations), [""]);
+    assert.deepEqual(plainJson(seen.transports), ["webrtc"]);
+    assert.deepEqual(plainJson(seen.transcripts), [[false, false]]);
+    assert.deepEqual(plainJson(AppState.geminiLiveApi.responseModalities), ["VIDEO"]);
+
+    // 2. Throwing liveAudioOutputManager.resume() ends the session, re-enables Connect, and reports the error.
+    element("location").value = "  US-CENTRAL1  ";
+    AppState.liveAudioOutputManager.resume = () => {
+        throw new Error("audio resume boom");
+    };
+    assert.doesNotThrow(() => context.connectBtnClick());
+    assert.equal(connectCalls.length, 1, "api.connect() must not run after resume() throws");
+    assert.equal(element("connecting").hidden, true);
+    assert.equal(element("disconnected").hidden, false);
+    assert.equal(element("connectBtn").disabled, false);
+    assert.equal(dialogs.at(-1), "Could not start the session: audio resume boom");
+    assert.equal(chat.at(-1), "Could not start the session: audio resume boom");
+
+    // 3. Throwing liveVideoOutputManager.initMediaSource() on WebSocket ends the session and reports the error.
+    AppState.liveAudioOutputManager.resume = () => {};
+    element("transportMode").value = "websocket";
+    AppState.liveVideoOutputManager.initMediaSource = () => {
+        throw new Error("mse init boom");
+    };
+    assert.doesNotThrow(() => context.connectBtnClick());
+    assert.equal(connectCalls.length, 1, "api.connect() must not run after initMediaSource() throws");
+    assert.equal(element("connecting").hidden, true);
+    assert.equal(element("disconnected").hidden, false);
+    assert.equal(element("connectBtn").disabled, false);
+    assert.equal(dialogs.at(-1), "Could not start the session: mse init boom");
+
+    // 4. Synchronous throw from api.connect() ends the session and reports the error.
+    AppState.liveVideoOutputManager.initMediaSource = () => {};
+    connectAction = () => {
+        throw new Error("sync connect boom");
+    };
+    assert.doesNotThrow(() => context.connectBtnClick());
+    assert.equal(connectCalls.length, 2);
+    assert.equal(element("location").value, "us-central1");
+    assert.equal(element("connecting").hidden, true);
+    assert.equal(element("disconnected").hidden, false);
+    assert.equal(element("connectBtn").disabled, false);
+    assert.equal(dialogs.at(-1), "Could not start the session: sync connect boom");
+
+    // 5. Async rejection from api.connect() reports when active, and is ignored if superseded or disconnected.
+    const unhandled = [];
+    const onUnhandled = (reason) => unhandled.push(reason);
+    process.on("unhandledRejection", onUnhandled);
+    try {
+        const first = Promise.withResolvers();
+        connectAction = () => first.promise;
+        context.connectBtnClick();
+        assert.equal(element("connecting").hidden, false);
+        first.reject(new Error("async connect boom"));
+        await new Promise((resolve) => setImmediate(resolve));
+        assert.equal(element("disconnected").hidden, false);
+        assert.equal(element("connectBtn").disabled, false);
+        assert.equal(dialogs.at(-1), "Could not start the session: async connect boom");
+
+        // Stale rejection after a newer connectBtnClick() must not tear down the newer attempt.
+        const stale = Promise.withResolvers();
+        const newer = Promise.withResolvers();
+        connectAction = () => stale.promise;
+        context.connectBtnClick();
+        connectAction = () => newer.promise;
+        context.connectBtnClick();
+        const dialogCountBeforeStale = dialogs.length;
+        stale.reject(new Error("stale connect boom"));
+        await new Promise((resolve) => setImmediate(resolve));
+        assert.equal(element("connecting").hidden, false);
+        assert.equal(element("connectBtn").disabled, true);
+        assert.equal(dialogs.length, dialogCountBeforeStale);
+
+        // Stale rejection after endSession() must not re-report.
+        context.endSession();
+        newer.reject(new Error("after disconnect boom"));
+        await new Promise((resolve) => setImmediate(resolve));
+        assert.equal(dialogs.length, dialogCountBeforeStale);
+        assert.deepEqual(unhandled, []);
+    } finally {
+        process.off("unhandledRejection", onUnhandled);
+    }
+
+    // 6. Missing AppState.geminiLiveApi recovers cleanly instead of sticking in connecting.
+    const savedApi = AppState.geminiLiveApi;
+    AppState.geminiLiveApi = null;
+    try {
+        assert.doesNotThrow(() => context.connectBtnClick());
+        assert.equal(element("connecting").hidden, true);
+        assert.equal(element("disconnected").hidden, false);
+        assert.equal(element("connectBtn").disabled, false);
+        assert.equal(dialogs.at(-1), "Could not start the session: Live API client is unavailable");
+    } finally {
+        AppState.geminiLiveApi = savedApi;
+    }
+    assert.ok(errors.some((e) => e.includes("audio resume boom")));
+});
+
+test("newUserMessage ignores non-string values and guards missing geminiLiveApi", () => {
+    const sent = [];
+    const { context, element } = loadApp();
+    const dialogs = recordDialogs(context);
+    context.AppState.geminiLiveApi.sendTextMessage = (text) => {
+        sent.push(text);
+        return true;
+    };
+
+    for (const value of [undefined, null, 42, {}]) {
+        element("text-message").value = value;
+        assert.doesNotThrow(() => context.newUserMessage());
+    }
+    assert.deepEqual(sent, []);
+    assert.deepEqual(dialogs, []);
+
+    element("text-message").value = "hello";
+    context.AppState.geminiLiveApi = null;
+    assert.doesNotThrow(() => context.newUserMessage());
+    assert.equal(element("text-message").value, "hello");
+    assert.equal(dialogs.length, 1);
+    assert.match(dialogs[0], /Connect before sending a message/);
+});
