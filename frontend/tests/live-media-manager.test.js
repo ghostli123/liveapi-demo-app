@@ -8150,3 +8150,207 @@ test("LiveVideoOutputManager.attachVideoListeners() guards missing addEventListe
     assert.doesNotThrow(() => listeners.play());
     assert.equal(videoEl.currentTime, 9.7);
 });
+
+test("G3RtcWebRtcManager.startMicrophone() clears micStream and stops tracks when getAudioTracks or onTrackEnded throws", async () => {
+    for (const mode of [
+        "getAudioTracks-throws",
+        "readyState-throws",
+        "missing-addEventListener",
+        "addEventListener-throws",
+        "index0-throws",
+    ]) {
+        let stopped = 0;
+        const replacedTracks = [];
+        const makeTrack = () => {
+            const base = {
+                readyState: "live",
+                stop() {
+                    stopped++;
+                },
+                addEventListener() {},
+            };
+            if (mode === "readyState-throws") {
+                Object.defineProperty(base, "readyState", {
+                    get() {
+                        throw new Error("readyState boom");
+                    },
+                });
+            } else if (mode === "missing-addEventListener") {
+                delete base.addEventListener;
+            } else if (mode === "addEventListener-throws") {
+                base.addEventListener = () => {
+                    throw new Error("addEventListener boom");
+                };
+            }
+            return base;
+        };
+        const track = makeTrack();
+        const stream = {
+            getTracks: () => [track],
+            getAudioTracks: () => {
+                if (mode === "getAudioTracks-throws") {
+                    throw new Error("getAudioTracks boom");
+                }
+                if (mode === "index0-throws") {
+                    let reads = 0;
+                    const arr = [track];
+                    Object.defineProperty(arr, 0, {
+                        enumerable: true,
+                        get() {
+                            reads++;
+                            // First read is in some(), second is in onTrackEnded(), third is audioTracks[0].
+                            if (reads >= 3) throw new Error("index0 boom");
+                            return track;
+                        },
+                    });
+                    return arr;
+                }
+                return [track];
+            },
+        };
+        const { G3RtcWebRtcManager } = loadScript("live-media-manager.js", ["G3RtcWebRtcManager"], {
+            navigator: {
+                mediaDevices: {
+                    getUserMedia: async () => stream,
+                },
+            },
+            performance: { now: () => 1000 },
+        });
+        const rtc = new G3RtcWebRtcManager();
+        rtc.audioSender = {
+            replaceTrack: async (nextTrack) => {
+                replacedTracks.push(nextTrack);
+            },
+        };
+
+        await assert.rejects(() => rtc.startMicrophone(), undefined, `rejects (${mode})`);
+        assert.equal(rtc.micStream, null, `micStream cleared (${mode})`);
+        assert.equal(stopped, 1, `track stopped (${mode})`);
+        assert.deepStrictEqual(replacedTracks, [null], `only initial stopMicrophone cleared sender (${mode})`);
+    }
+
+    // Re-entrant stopMicrophone() fired synchronously during onTrackEnded skips replaceTrack().
+    {
+        let stopped = 0;
+        let replaced = 0;
+        let rtc;
+        const track = {
+            readyState: "live",
+            stop() {
+                stopped++;
+            },
+            addEventListener(_type, fn) {
+                fn();
+            },
+        };
+        const stream = {
+            getTracks: () => [track],
+            getAudioTracks: () => [track],
+        };
+        const { G3RtcWebRtcManager } = loadScript("live-media-manager.js", ["G3RtcWebRtcManager"], {
+            navigator: {
+                mediaDevices: {
+                    getUserMedia: async () => stream,
+                },
+            },
+            performance: { now: () => 1000 },
+        });
+        rtc = new G3RtcWebRtcManager();
+        rtc.audioSender = {
+            replaceTrack: async (nextTrack) => {
+                if (nextTrack) replaced++;
+            },
+        };
+        rtc.onMicrophoneEnded = () => {
+            rtc.stopMicrophone();
+        };
+
+        await assert.doesNotReject(() => rtc.startMicrophone());
+        assert.equal(rtc.micStream, null);
+        assert.equal(stopped, 1);
+        assert.equal(replaced, 0);
+    }
+});
+
+test("G3RtcWebRtcManager.completeSession() guards throwing videoEl.srcObject and re-entrant close()", async () => {
+    // 1. Throwing videoEl.srcObject setter warns, skips play(), and still starts stats + connectTimer.
+    {
+        const warnings = [];
+        let intervals = 0;
+        let timeouts = 0;
+        let plays = 0;
+        const videoEl = {
+            removeAttribute() {},
+            set srcObject(_) {
+                throw new Error("srcObject setter boom");
+            },
+            play() {
+                plays++;
+                return Promise.resolve();
+            },
+        };
+        const { G3RtcWebRtcManager } = loadScript("live-media-manager.js", ["G3RtcWebRtcManager"], {
+            setInterval: () => ++intervals,
+            clearInterval: () => {},
+            setTimeout: () => ++timeouts,
+            clearTimeout: () => {},
+            performance: { now: () => 1000 },
+            console: {
+                log() {},
+                warn: (...args) => warnings.push(args),
+                error() {},
+            },
+        });
+        const rtc = new G3RtcWebRtcManager(videoEl);
+        rtc.pc = {
+            connectionState: "connecting",
+            setRemoteDescription: async () => {},
+        };
+        rtc.remoteStream = { id: "remote-stream" };
+
+        await assert.doesNotReject(() => rtc.completeSession("v=0\r\n"));
+        assert.equal(warnings.length, 1);
+        assert.equal(plays, 0);
+        assert.equal(intervals, 1);
+        assert.equal(timeouts, 1);
+    }
+
+    // 2. Re-entrant close() inside removeAttribute() or srcObject setter skips play(), stats, and connectTimer.
+    for (const hook of ["removeAttribute", "srcObject"]) {
+        let intervals = 0;
+        let timeouts = 0;
+        let plays = 0;
+        let rtc;
+        const videoEl = {
+            removeAttribute() {
+                if (hook === "removeAttribute") rtc.close();
+            },
+            set srcObject(_) {
+                if (hook === "srcObject") rtc.close();
+            },
+            play() {
+                plays++;
+                return Promise.resolve();
+            },
+        };
+        const { G3RtcWebRtcManager } = loadScript("live-media-manager.js", ["G3RtcWebRtcManager"], {
+            setInterval: () => ++intervals,
+            clearInterval: () => {},
+            setTimeout: () => ++timeouts,
+            clearTimeout: () => {},
+            performance: { now: () => 1000 },
+        });
+        rtc = new G3RtcWebRtcManager(videoEl);
+        rtc.pc = {
+            connectionState: "connecting",
+            setRemoteDescription: async () => {},
+            close() {},
+        };
+        rtc.remoteStream = { id: "remote-stream" };
+
+        await assert.doesNotReject(() => rtc.completeSession("v=0\r\n"));
+        assert.equal(plays, 0, `play skipped (${hook})`);
+        assert.equal(intervals, 0, `stats polling skipped (${hook})`);
+        assert.equal(timeouts, 0, `connectTimer skipped (${hook})`);
+    }
+});

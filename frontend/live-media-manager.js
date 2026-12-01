@@ -2040,20 +2040,30 @@ class G3RtcWebRtcManager {
             } catch (error) {
                 console.warn("[WebRTC] Error removing video src attribute:", error);
             }
-            videoEl.srcObject = this.remoteStream;
-            // Leave `muted` alone: Connect unmutes in its click (script.js),
-            // and a resume renegotiates, so unmuting here would undo a mute
-            // the user set from the player's controls.
-            playVideoElement(videoEl, (err) => {
-                if (this.pc !== pc) return;
-                console.warn("[WebRTC] Auto-play warning on video_player:", err);
-                if (mediaErrorName(err) === "NotAllowedError") {
-                    invokeMediaCallback(this, this.onAutoplayBlocked, "onAutoplayBlocked");
-                }
-            });
-            // A synchronous videoEl.play() throw can invoke onAutoplayBlocked
-            // synchronously, which may close() or replace this session.
             if (this.pc !== pc) return;
+            let attachedStream = false;
+            try {
+                videoEl.srcObject = this.remoteStream;
+                attachedStream = true;
+            } catch (error) {
+                console.warn("[WebRTC] Error setting video srcObject:", error);
+            }
+            if (this.pc !== pc) return;
+            if (attachedStream) {
+                // Leave `muted` alone: Connect unmutes in its click (script.js),
+                // and a resume renegotiates, so unmuting here would undo a mute
+                // the user set from the player's controls.
+                playVideoElement(videoEl, (err) => {
+                    if (this.pc !== pc) return;
+                    console.warn("[WebRTC] Auto-play warning on video_player:", err);
+                    if (mediaErrorName(err) === "NotAllowedError") {
+                        invokeMediaCallback(this, this.onAutoplayBlocked, "onAutoplayBlocked");
+                    }
+                });
+                // A synchronous videoEl.play() throw can invoke onAutoplayBlocked
+                // synchronously, which may close() or replace this session.
+                if (this.pc !== pc) return;
+            }
         }
         this.startStatsPolling();
 
@@ -2109,18 +2119,37 @@ class G3RtcWebRtcManager {
         // A track that ended before we attach won't fire "ended"; stop all
         // tracks on the stream and report it like a later unplug instead of
         // keeping or sending it.
-        if (stream.getAudioTracks().some((track) => track.readyState === "ended")) {
+        let audioTracks;
+        let endedBeforeAttach;
+        try {
+            audioTracks = stream.getAudioTracks();
+            endedBeforeAttach = audioTracks.some((track) => track.readyState === "ended");
+        } catch (error) {
+            stopStreamTracks(stream, "microphone");
+            throw error;
+        }
+        if (endedBeforeAttach) {
             stopStreamTracks(stream, "microphone");
             invokeMediaCallback(this, this.onMicrophoneEnded, "onMicrophoneEnded");
             return;
         }
         this.micStream = stream;
-        onTrackEnded(stream.getAudioTracks(), () => {
+        let audioTrack;
+        try {
+            onTrackEnded(audioTracks, () => {
+                if (this.micStream === stream) {
+                    invokeMediaCallback(this, this.onMicrophoneEnded, "onMicrophoneEnded");
+                }
+            });
+            audioTrack = audioTracks[0] || null;
+        } catch (error) {
             if (this.micStream === stream) {
-                invokeMediaCallback(this, this.onMicrophoneEnded, "onMicrophoneEnded");
+                this.micStream = null;
             }
-        });
-        const audioTrack = this.micStream.getAudioTracks()[0] || null;
+            stopStreamTracks(stream, "microphone");
+            throw error;
+        }
+        if (generation !== this.micGeneration || this.micStream !== stream) return;
         if (this.audioSender && audioTrack) {
             try {
                 await this._replaceTrack(this.audioSender, audioTrack);
