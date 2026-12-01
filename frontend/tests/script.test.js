@@ -4294,12 +4294,15 @@ test("a throw before api.resume() during resumption ends the session instead of 
     assert.equal(element("disconnected").hidden, false);
 });
 
-test("onErrorMessage and onIdleTimeout end the session even if showModal throws", () => {
+test("onErrorMessage and onIdleTimeout end the session even if dialog.show() or showModal throws", () => {
     for (const [callback, expectedClass] of [
         ["onErrorMessage", "chat-error"],
         ["onIdleTimeout", "chat-system"],
     ]) {
-        const app = loadSession();
+        const errors = [];
+        const app = loadSession({
+            console: { log() {}, warn() {}, error: (...args) => errors.push(args.map(String).join(" ")) },
+        });
         const { context, element, api } = app;
         const chat = [];
         element("text-chat").appendChild = (line) => chat.push([line.className, line.textContent]);
@@ -4314,13 +4317,28 @@ test("onErrorMessage and onIdleTimeout end the session even if showModal throws"
             throw new Error("dialog broken");
         };
 
-        assert.throws(() => api[callback]("session ended"), /dialog broken/);
+        // AppUI.showModal() catches dialog.show() throws and logs them.
+        assert.doesNotThrow(() => api[callback]("session ended"));
         assert.equal(disconnected, 1, `${callback} should disconnect before showModal`);
         assert.equal(element("disconnected").hidden, false, `${callback} should show disconnected`);
         assert.equal(element("connectBtn").disabled, false, `${callback} should re-enable Connect`);
         assert.ok(
             chat.some(([cls, text]) => cls.includes(expectedClass) && text === "session ended"),
             `${callback} should log message in chat before showModal`
+        );
+        assert.ok(errors.some((e) => e.includes("dialog broken")));
+
+        // Even if AppUI.showModal itself is overridden to throw, cleanup and chat logging still run first.
+        context.setAppStatus("connected");
+        context.AppUI.showModal = () => {
+            throw new Error("showModal override boom");
+        };
+        assert.throws(() => api[callback]("session ended again"), /showModal override boom/);
+        assert.equal(disconnected, 2, `${callback} should still disconnect before showModal override`);
+        assert.equal(element("disconnected").hidden, false);
+        assert.ok(
+            chat.some(([cls, text]) => cls.includes(expectedClass) && text === "session ended again"),
+            `${callback} should still log message in chat before showModal override`
         );
     }
 });
@@ -6443,4 +6461,180 @@ test("abortPendingFunctionCalls() and cancelFunctionCalls() isolate throwing con
     await done2;
     assert.ok(errors.some((e) => e.includes("abort-1 boom")));
     assert.ok(errors.some((e) => e.includes("abort-3 boom")));
+});
+
+test("AppUI.showModal() catches dialog.show() and dialogMessage setter throws without aborting callers", () => {
+    const errors = [];
+    const { context, element } = loadApp({
+        console: { log() {}, warn() {}, error: (...args) => errors.push(args.map(String).join(" ")) },
+    });
+
+    // 1. dialog.show() throws (e.g. InvalidStateError) — text is still updated and no throw escapes.
+    element("dialog").show = () => {
+        throw new Error("InvalidStateError: dialog already open");
+    };
+    assert.doesNotThrow(() => context.AppUI.showModal("First alert"));
+    assert.equal(element("dialogMessage").textContent, "First alert");
+    assert.ok(errors.some((e) => e.includes("InvalidStateError: dialog already open")));
+
+    // 2. dialog.show getter throws — no throw escapes.
+    Object.defineProperty(element("dialog"), "show", {
+        configurable: true,
+        get() {
+            throw new Error("show getter boom");
+        },
+    });
+    assert.doesNotThrow(() => context.AppUI.showModal("Second alert"));
+    assert.equal(element("dialogMessage").textContent, "Second alert");
+    assert.ok(errors.some((e) => e.includes("show getter boom")));
+
+    // 3. dialogMessage.textContent setter throws — dialog.show() still runs and no throw escapes.
+    let showCalls = 0;
+    Object.defineProperty(element("dialog"), "show", {
+        configurable: true,
+        value: () => {
+            showCalls++;
+        },
+    });
+    Object.defineProperty(element("dialogMessage"), "textContent", {
+        configurable: true,
+        set() {
+            throw new Error("textContent setter boom");
+        },
+    });
+    assert.doesNotThrow(() => context.AppUI.showModal("Third alert"));
+    assert.equal(showCalls, 1);
+    assert.ok(errors.some((e) => e.includes("textContent setter boom")));
+});
+
+test("startAudioInput(), startCameraCapture(), and startScreenCapture() run cleanup before showModal() and survive dialog.show() throws", async () => {
+    const errors = [];
+    const { context, element, api } = loadSession({
+        console: { log() {}, warn() {}, error: (...args) => errors.push(args.map(String).join(" ")) },
+    });
+    const { AppState } = context;
+
+    // Force dialog.show() to throw on every call.
+    element("dialog").show = () => {
+        throw new Error("dialog.show InvalidStateError");
+    };
+
+    // 1. startAudioInput() failure cleans up turn, mic, and UI BEFORE calling showModal().
+    const audioOrder = [];
+    let micDisconnected = 0;
+    let vaEndCalls = 0;
+    api.transportMode = "websocket";
+    api.isSetupComplete = true;
+    api.sendVoiceActivityMessage = (start) => {
+        if (!start) {
+            vaEndCalls++;
+            audioOrder.push("endUserTurn");
+        }
+        return true;
+    };
+    AppState.userTurnActive = true;
+    AppState.liveAudioInputManager.updateAudioInterval = async () => {
+        throw new Error("mic denied");
+    };
+    AppState.liveAudioInputManager.disconnectMicrophone = () => {
+        micDisconnected++;
+        audioOrder.push("disconnectMicrophone");
+    };
+    element("micBtn").hidden = false;
+    element("micOffBtn").hidden = true;
+    const origShowModal = context.AppUI.showModal;
+    context.AppUI.showModal = function (msg) {
+        audioOrder.push(`showModal:${element("micBtn").hidden ? "off" : "on"}`);
+        return origShowModal.call(this, msg);
+    };
+
+    const started = await context.startAudioInput();
+    assert.equal(started, false);
+    assert.equal(vaEndCalls, 1);
+    assert.equal(AppState.userTurnActive, false);
+    assert.equal(micDisconnected, 1);
+    assert.equal(element("micBtn").hidden, true);
+    assert.equal(element("micOffBtn").hidden, false);
+    assert.deepEqual(audioOrder, ["endUserTurn", "disconnectMicrophone", "showModal:off"]);
+    assert.equal(element("dialogMessage").textContent, "Could not start the microphone: mic denied");
+
+    // 2. startCameraCapture() failure stops camera, resets button, and detaches WebRTC BEFORE showModal().
+    const camOrder = [];
+    let camStopped = 0;
+    let camDetached = 0;
+    api.transportMode = "webrtc";
+    api.isSetupComplete = true;
+    api.webRtcManager = {
+        pc: {},
+        attachVideoStream: async () => {
+            throw new Error("camera attach failed");
+        },
+        detachVideoStream: () => {
+            camDetached++;
+            camOrder.push("detachVideoStream");
+        },
+        stopMicrophone() {},
+    };
+    AppState.liveScreenManager.stopCapture = () => {};
+    AppState.liveVideoManager.startWebcam = async () => {
+        AppState.liveVideoManager.stream = { id: "cam-stream" };
+        return true;
+    };
+    AppState.liveVideoManager.stopWebcam = () => {
+        camStopped++;
+        camOrder.push("stopWebcam");
+        if (camStopped === 2) throw new Error("stopWebcam boom");
+    };
+    element("cameraBtn").hidden = false;
+    element("cameraOffBtn").hidden = true;
+    context.AppUI.showModal = function (msg) {
+        camOrder.push(`showModal:${element("cameraBtn").hidden ? "off" : "on"}`);
+        return origShowModal.call(this, msg);
+    };
+
+    await context.startCameraCapture();
+    assert.equal(camStopped, 2); // Once at start, once in catch.
+    assert.equal(camDetached, 1);
+    assert.equal(AppState.videoOwner, null);
+    assert.equal(element("cameraBtn").hidden, true);
+    assert.equal(element("cameraOffBtn").hidden, false);
+    assert.deepEqual(camOrder, ["stopWebcam", "stopWebcam", "detachVideoStream", "showModal:off"]);
+    assert.equal(element("dialogMessage").textContent, "Could not start the camera: camera attach failed");
+
+    // 3. startScreenCapture() attach failure stops screen and detaches WebRTC BEFORE showModal(),
+    //    even if screen.stopCapture() throws.
+    const screenOrder = [];
+    let screenStopped = 0;
+    let screenDetached = 0;
+    api.webRtcManager.attachVideoStream = async () => {
+        throw new Error("screen attach failed");
+    };
+    api.webRtcManager.detachVideoStream = () => {
+        screenDetached++;
+        screenOrder.push("detachVideoStream");
+    };
+    AppState.liveVideoManager.stopWebcam = () => {};
+    AppState.liveScreenManager.startCapture = async () => {
+        AppState.liveScreenManager.stream = { id: "screen-stream" };
+        return true;
+    };
+    AppState.liveScreenManager.stopCapture = () => {
+        screenStopped++;
+        screenOrder.push("stopCapture");
+        throw new Error("stopCapture boom");
+    };
+    context.AppUI.showModal = function (msg) {
+        screenOrder.push("showModal");
+        return origShowModal.call(this, msg);
+    };
+
+    await context.startScreenCapture();
+    assert.equal(screenStopped, 1);
+    assert.equal(screenDetached, 1);
+    assert.equal(AppState.videoOwner, null);
+    assert.deepEqual(screenOrder, ["stopCapture", "detachVideoStream", "showModal"]);
+    assert.equal(element("dialogMessage").textContent, "Could not share the screen: screen attach failed");
+    assert.ok(errors.some((e) => e.includes("dialog.show InvalidStateError")));
+    assert.ok(errors.some((e) => e.includes("stopWebcam boom")));
+    assert.ok(errors.some((e) => e.includes("stopCapture boom")));
 });

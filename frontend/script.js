@@ -85,10 +85,18 @@ const AppUI = {
         );
         const dialogMessage = this.getElement("dialogMessage");
         if (dialogMessage) {
-            dialogMessage.textContent = message; // Secure against XSS
+            try {
+                dialogMessage.textContent = message; // Secure against XSS
+            } catch (error) {
+                console.error("Failed to set modal dialog message:", error);
+            }
         }
-        if (dialog && typeof dialog.show === "function") {
-            dialog.show();
+        try {
+            if (dialog && typeof dialog.show === "function") {
+                dialog.show();
+            }
+        } catch (error) {
+            console.error("Failed to show modal dialog:", error);
         }
     },
     setButtonWithIcon(id, iconName, text) {
@@ -1713,12 +1721,12 @@ async function startAudioInput() {
     } catch (err) {
         if (attempt !== AppState.micAttempt) return false;
         console.error("Failed to start microphone:", err);
-        AppUI.showModal(`Could not start the microphone: ${deviceErrorReason(err)}`);
         // E.g. switching to another mic mid-turn: like turning the mic off,
         // this ends the turn, or it stays open with nothing being sent.
-        endUserTurn();
+        runCleanupStep("endUserTurn", () => endUserTurn());
         stopAudioInput();
-        showMicState(false);
+        runCleanupStep("showMicState", () => showMicState(false));
+        AppUI.showModal(`Could not start the microphone: ${deviceErrorReason(err)}`);
         return false;
     }
 }
@@ -1946,15 +1954,17 @@ async function startCameraCapture() {
         if (attempt !== AppState.videoAttempt) return;
         AppState.videoOwner = null;
         console.error("Failed to start camera:", err);
-        AppUI.showModal(`Could not start the camera: ${deviceErrorReason(err)}`);
-        camera.stopWebcam();
-        showCameraState(false);
+        runCleanupStep("camera.stopWebcam", () => camera.stopWebcam());
+        runCleanupStep("showCameraState", () => showCameraState(false));
         // The screen share or previous camera was stopped above; the WebRTC
         // sender still holds its ended track, and no "ended" event will come.
-        const webRtcManager = webRtcManagerIfActive();
-        if (webRtcManager) {
-            webRtcManager.detachVideoStream();
-        }
+        runCleanupStep("webRtcManager.detachVideoStream", () => {
+            const webRtcManager = webRtcManagerIfActive();
+            if (webRtcManager && typeof webRtcManager.detachVideoStream === "function") {
+                webRtcManager.detachVideoStream();
+            }
+        });
+        AppUI.showModal(`Could not start the camera: ${deviceErrorReason(err)}`);
     }
 }
 
@@ -1989,13 +1999,15 @@ async function startScreenCapture() {
             if (attempt !== AppState.videoAttempt) return;
             AppState.videoOwner = null;
             console.error("Failed to attach screen share:", err);
-            AppUI.showModal(`Could not share the screen: ${deviceErrorReason(err)}`);
-            screen.stopCapture();
+            runCleanupStep("screen.stopCapture", () => screen.stopCapture());
             // The camera stopped above may still sit on the WebRTC sender.
-            const activeWebRtc = webRtcManagerIfActive();
-            if (activeWebRtc) {
-                activeWebRtc.detachVideoStream();
-            }
+            runCleanupStep("webRtcManager.detachVideoStream", () => {
+                const activeWebRtc = webRtcManagerIfActive();
+                if (activeWebRtc && typeof activeWebRtc.detachVideoStream === "function") {
+                    activeWebRtc.detachVideoStream();
+                }
+            });
+            AppUI.showModal(`Could not share the screen: ${deviceErrorReason(err)}`);
             return;
         }
         if (attempt !== AppState.videoAttempt) return;
