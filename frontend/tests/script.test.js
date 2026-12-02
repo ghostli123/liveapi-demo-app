@@ -187,6 +187,8 @@ function loadApp(globals = {}, { radios = [] } = {}) {
         "simulateFunctionResponse",
         "getResponseModalityRadios",
         "getSelectedResponseModality",
+        "getOfflineAudioContextConstructor",
+        "formatMinutes",
         "formatMegabytes",
         "formatKilobytes",
         "blobToBase64",
@@ -8438,31 +8440,31 @@ test("addBrandedVoice() does not leave orphan BrandedVoices entries when option 
     const { context, document, element } = loadApp();
     const dropdown = element("voice-dropdown");
 
-    // 1. Missing document.createElement returns without mutating BrandedVoices or voiceAttempt.
+    // 1. Missing document.createElement returns false without mutating BrandedVoices or voiceAttempt.
     const origCreateElement = document.createElement;
     document.createElement = undefined;
     const attemptBefore = context.AppState.voiceAttempt;
-    assert.doesNotThrow(() => context.addBrandedVoice("NoDoc", "QUJD"));
+    assert.equal(context.addBrandedVoice("NoDoc", "QUJD"), false);
     assert.equal(context.BrandedVoices.size, 0);
     assert.equal(context.AppState.voiceAttempt, attemptBefore);
     document.createElement = origCreateElement;
 
-    // 2. Throwing dropdown.appendChild() leaves BrandedVoices and voiceAttempt unchanged.
+    // 2. Throwing dropdown.appendChild() returns false and leaves BrandedVoices and voiceAttempt unchanged.
     const origAppendChild = dropdown.appendChild;
     dropdown.appendChild = () => {
         throw new Error("append failed");
     };
-    assert.throws(() => context.addBrandedVoice("Broken", "QUJD"), /append failed/);
+    assert.equal(context.addBrandedVoice("Broken", "QUJD"), false);
     assert.equal(context.BrandedVoices.size, 0);
     assert.equal(context.AppState.voiceAttempt, attemptBefore);
 
-    // 3. Successful append registers the voice and selects it.
+    // 3. Successful append returns true, registers the voice, and selects it.
     const appended = [];
     dropdown.appendChild = (node) => {
         appended.push(node);
         return origAppendChild.call(dropdown, node);
     };
-    context.addBrandedVoice("Working", "QUJD");
+    assert.equal(context.addBrandedVoice("Working", "QUJD"), true);
     assert.equal(appended.length, 1);
     assert.equal(appended[0].value, "custom-1");
     assert.equal(appended[0].textContent, "Working");
@@ -12321,4 +12323,182 @@ test("handleReceiveResponse() TEXT, GO_AWAY, INTERRUPT and cancelFunctionCalls()
     assert.equal(fc.controllers[0].signal.aborted, true);
     assert.equal(fc.controllers[0].signal.reason, "cancelled");
     assert.ok(fc.errors.some((e) => e.includes("report cancelled function calls in chat")));
+});
+
+test("addBrandedVoice() catches DOM creation/setter/append throws and hostile names without mutating state", () => {
+    const errors = [];
+    const { context, document, element } = loadApp({
+        console: { error: (...args) => errors.push(args.map(String).join(" ")), warn() {}, log() {} },
+    });
+    const dropdown = element("voice-dropdown");
+    const origCreateElement = document.createElement;
+    const origAppendChild = dropdown.appendChild;
+    const attemptBefore = context.AppState.voiceAttempt;
+
+    // 1. Throwing document.createElement() returns false.
+    document.createElement = () => {
+        throw new Error("createElement boom");
+    };
+    assert.equal(context.addBrandedVoice("BadCreate", "QUJD"), false);
+    assert.equal(context.BrandedVoices.size, 0);
+    assert.equal(context.AppState.voiceAttempt, attemptBefore);
+    assert.ok(errors.some((e) => e.includes("createElement boom")));
+
+    // 2. Throwing option.value setter returns false.
+    errors.length = 0;
+    document.createElement = () => ({
+        set value(_) {
+            throw new Error("option value boom");
+        },
+        textContent: "",
+    });
+    assert.equal(context.addBrandedVoice("BadVal", "QUJD"), false);
+    assert.equal(context.BrandedVoices.size, 0);
+    assert.equal(context.AppState.voiceAttempt, attemptBefore);
+    assert.ok(errors.some((e) => e.includes("option value boom")));
+
+    // 3. Throwing option.textContent setter returns false.
+    errors.length = 0;
+    document.createElement = () => ({
+        value: "",
+        set textContent(_) {
+            throw new Error("option text boom");
+        },
+    });
+    assert.equal(context.addBrandedVoice("BadText", "QUJD"), false);
+    assert.equal(context.BrandedVoices.size, 0);
+    assert.equal(context.AppState.voiceAttempt, attemptBefore);
+    assert.ok(errors.some((e) => e.includes("option text boom")));
+
+    // 4. Throwing dropdown.appendChild getter returns false.
+    errors.length = 0;
+    document.createElement = origCreateElement;
+    Object.defineProperty(dropdown, "appendChild", {
+        configurable: true,
+        get() {
+            throw new Error("appendChild getter boom");
+        },
+    });
+    assert.equal(context.addBrandedVoice("BadAppendGetter", "QUJD"), false);
+    assert.equal(context.BrandedVoices.size, 0);
+    assert.equal(context.AppState.voiceAttempt, attemptBefore);
+    assert.ok(errors.some((e) => e.includes("appendChild getter boom")));
+
+    // 5. Hostile name with throwing toString() falls back to empty label and still registers cleanly.
+    const appended = [];
+    Object.defineProperty(dropdown, "appendChild", {
+        configurable: true,
+        writable: true,
+        value: (node) => {
+            appended.push(node);
+            return origAppendChild.call(dropdown, node);
+        },
+    });
+    const hostileName = {
+        toString() {
+            throw new Error("name toString boom");
+        },
+    };
+    assert.equal(context.addBrandedVoice(hostileName, "QUJD"), true);
+    assert.equal(appended.length, 1);
+    assert.equal(appended[0].textContent, "");
+    assert.equal(context.BrandedVoices.get("custom-1"), "QUJD");
+    assert.equal(context.AppState.customVoiceBase64, "QUJD");
+    assert.equal(context.AppState.voiceAttempt, attemptBefore + 1);
+});
+
+test("handleAudioFileInputChange() and handleRecordClick() report an error when addBrandedVoice() cannot register", async () => {
+    // 1. Upload path when #voice-dropdown is missing.
+    const { context, document, element } = loadApp({
+        OfflineAudioContext: fakeOfflineAudioContext(12),
+        FileReader: FakeFileReader,
+        Blob,
+    });
+    const origGetById = document.getElementById;
+    document.getElementById = (id) => (id === "voice-dropdown" ? null : origGetById(id));
+    element("fileName").textContent = "Original";
+    const voiceFile = {
+        name: "voice.wav",
+        size: 1024,
+        arrayBuffer: async () => new ArrayBuffer(16),
+    };
+    await context.handleAudioFileInputChange({ target: { value: "voice.wav", files: [voiceFile] } });
+    assert.equal(context.BrandedVoices.size, 0);
+    assert.equal(context.AppState.customVoiceBase64, "");
+    assert.equal(element("fileName").textContent, "Original");
+    assert.match(element("dialogMessage").textContent, /Could not use "voice\.wav" as a voice sample: the voice menu is unavailable/);
+
+    // 2. Recording path when #voice-dropdown.appendChild throws.
+    const devices = fakeRecordingDevices({ deferStop: true });
+    const rec = loadApp({
+        ...devices.globals,
+        OfflineAudioContext: fakeOfflineAudioContext(12),
+        FileReader: FakeFileReader,
+        Blob,
+    });
+    rec.element("voice-dropdown").appendChild = () => {
+        throw new Error("appendChild boom");
+    };
+    rec.context.openModal();
+    rec.element("newVoiceName").value = "RecordedVoice";
+    const start = rec.context.handleRecordClick();
+    devices.prompts[0].grant();
+    await start;
+    const recorder = devices.recorders[0];
+    recorder.ondataavailable({ data: new Blob(["ok-chunk"]) });
+    rec.context.AppState.recordingStartTime -= 11000;
+    await rec.context.handleRecordClick();
+    await assert.doesNotReject(() => recorder.onstop());
+    assert.equal(rec.context.BrandedVoices.size, 0);
+    assert.equal(rec.context.AppState.customVoiceBase64, "");
+    assert.equal(rec.element("brandedVoiceModal").style.display, "flex");
+    assert.equal(rec.element("recordButton").disabled, false);
+    assert.match(rec.element("dialogMessage").textContent, /Could not process the recording: the voice menu is unavailable/);
+});
+
+test("getOfflineAudioContextConstructor() guards throwing window getters and formatMinutes() clamps non-finite/negative inputs", () => {
+    // 1. Throwing window.OfflineAudioContext falls back to window.webkitOfflineAudioContext.
+    const FakeWebkitOffline = function FakeWebkitOffline() {};
+    const winFallback = { location: { protocol: "http:", host: "localhost:1234" }, addEventListener() {} };
+    Object.defineProperty(winFallback, "OfflineAudioContext", {
+        configurable: true,
+        get() {
+            throw new Error("OfflineAudioContext getter boom");
+        },
+    });
+    winFallback.webkitOfflineAudioContext = FakeWebkitOffline;
+    const app1 = loadApp({ OfflineAudioContext: undefined, window: winFallback });
+    assert.equal(app1.context.getOfflineAudioContextConstructor(), FakeWebkitOffline);
+
+    // 2. Both window getters throwing returns null without escaping.
+    const winBothThrow = { location: { protocol: "http:", host: "localhost:1234" }, addEventListener() {} };
+    Object.defineProperty(winBothThrow, "OfflineAudioContext", {
+        configurable: true,
+        get() {
+            throw new Error("OfflineAudioContext getter boom");
+        },
+    });
+    Object.defineProperty(winBothThrow, "webkitOfflineAudioContext", {
+        configurable: true,
+        get() {
+            throw new Error("webkitOfflineAudioContext getter boom");
+        },
+    });
+    const app2 = loadApp({ OfflineAudioContext: undefined, window: winBothThrow });
+    assert.equal(app2.context.getOfflineAudioContextConstructor(), null);
+
+    // 3. formatMinutes() clamps non-numeric, non-finite, zero, and negative inputs to "0 min".
+    assert.equal(app1.context.formatMinutes(Number.NaN), "0 min");
+    assert.equal(app1.context.formatMinutes(Number.POSITIVE_INFINITY), "0 min");
+    assert.equal(app1.context.formatMinutes(Number.NEGATIVE_INFINITY), "0 min");
+    assert.equal(app1.context.formatMinutes(-60), "0 min");
+    assert.equal(app1.context.formatMinutes(-0), "0 min");
+    assert.equal(app1.context.formatMinutes(0), "0 min");
+    assert.equal(app1.context.formatMinutes("60"), "0 min");
+    assert.equal(app1.context.formatMinutes(null), "0 min");
+    assert.equal(app1.context.formatMinutes(undefined), "0 min");
+    assert.equal(app1.context.formatMinutes(1), "0.1 min");
+    assert.equal(app1.context.formatMinutes(60), "1 min");
+    assert.equal(app1.context.formatMinutes(60.1), "1.1 min");
+    assert.equal(app1.context.formatMinutes(120), "2 min");
 });

@@ -1242,10 +1242,26 @@ function blobToBase64(blob) {
  * @returns {typeof OfflineAudioContext | null}
  */
 function getOfflineAudioContextConstructor() {
-    if (typeof OfflineAudioContext === "function") return OfflineAudioContext;
-    if (typeof window !== "undefined" && window) {
-        if (typeof window.OfflineAudioContext === "function") return window.OfflineAudioContext;
-        if (typeof window.webkitOfflineAudioContext === "function") return window.webkitOfflineAudioContext;
+    try {
+        if (typeof OfflineAudioContext === "function") return OfflineAudioContext;
+    } catch {
+        // Fall through to window-scoped lookup.
+    }
+    try {
+        if (typeof window !== "undefined" && window) {
+            const ctor = window.OfflineAudioContext;
+            if (typeof ctor === "function") return ctor;
+        }
+    } catch {
+        // Fall through to WebKit-prefixed lookup.
+    }
+    try {
+        if (typeof window !== "undefined" && window) {
+            const webkitCtor = window.webkitOfflineAudioContext;
+            if (typeof webkitCtor === "function") return webkitCtor;
+        }
+    } catch {
+        // Fall through to null.
     }
     return null;
 }
@@ -1307,8 +1323,12 @@ async function toVoiceSample(audioData, options) {
     return { base64, durationS };
 }
 
-/** Rounds up, so a duration over a limit never reads as equal to it. */
+/**
+ * Rounds up, so a duration over a limit never reads as equal to it.
+ * @param {number} seconds
+ */
 function formatMinutes(seconds) {
+    if (typeof seconds !== "number" || !Number.isFinite(seconds) || seconds <= 0) return "0 min";
     return `${Math.ceil(seconds / 6) / 10} min`;
 }
 
@@ -1348,24 +1368,37 @@ function validateUploadSize(size, { maxBytes, kind, formatLimit, allowEmpty = fa
     }
 }
 
-/** Adds a voice to the Branded Voice dropdown and selects it. */
+/**
+ * Adds a voice to the Branded Voice dropdown and selects it.
+ * @param {unknown} name
+ * @param {unknown} base64
+ * @returns {boolean} True when the voice was added to the dropdown and registered.
+ */
 function addBrandedVoice(name, base64) {
     const dropdown = AppUI.getControl("voice-dropdown");
-    if (
-        !dropdown ||
-        typeof dropdown.appendChild !== "function" ||
-        typeof document === "undefined" ||
-        !document ||
-        typeof document.createElement !== "function"
-    ) {
-        return;
+    if (!dropdown || typeof document === "undefined" || !document) {
+        return false;
     }
     const id = `custom-${BrandedVoices.size + 1}`;
-    const option = document.createElement("option");
-    if (!option || typeof option !== "object") return;
-    option.value = id;
-    option.textContent = typeof name === "string" ? name : String(name ?? "");
-    dropdown.appendChild(option);
+    let label;
+    try {
+        label = typeof name === "string" ? name : String(name ?? "");
+    } catch {
+        label = "";
+    }
+    try {
+        if (typeof dropdown.appendChild !== "function" || typeof document.createElement !== "function") {
+            return false;
+        }
+        const option = document.createElement("option");
+        if (!option || typeof option !== "object") return false;
+        option.value = id;
+        option.textContent = label;
+        dropdown.appendChild(option);
+    } catch (error) {
+        console.error("Could not add branded voice option:", error);
+        return false;
+    }
     AppState.voiceAttempt++; // Supersedes voice files still being read.
     BrandedVoices.set(id, typeof base64 === "string" ? base64 : "");
     try {
@@ -1374,6 +1407,7 @@ function addBrandedVoice(name, base64) {
         // Keep the registered voice and sync selection from the dropdown's current value.
     }
     selectBrandedVoice();
+    return true;
 }
 
 function selectBrandedVoice() {
@@ -1492,7 +1526,9 @@ async function handleAudioFileInputChange(event) {
         });
         const { base64, durationS } = await toVoiceSample(await file.arrayBuffer());
         if (attempt !== AppState.voiceAttempt) return;
-        addBrandedVoice(fileName, base64);
+        if (!addBrandedVoice(fileName, base64)) {
+            throw new Error("the voice menu is unavailable.");
+        }
         AppUI.setText("fileName", `File: ${fileName} (${durationS.toFixed(1)} s)`);
         AppUI.showModal(
             durationS < MIN_VOICE_SAMPLE_S
@@ -3856,7 +3892,9 @@ async function handleRecordClick() {
                         );
                         return;
                     }
-                    addBrandedVoice(voiceName, base64);
+                    if (!addBrandedVoice(voiceName, base64)) {
+                        throw new Error("the voice menu is unavailable.");
+                    }
                     // Close first, so the message dialog returns focus to the page.
                     closeModal();
                     AppUI.showModal(
