@@ -6342,7 +6342,8 @@ test("sendPostRequest(), fetchJson(), and postWithRetry() guard non-AbortSignal 
     }
 
     // 3. Pre-aborted plain object (without removeEventListener) forwards reason in
-    //    sendPostRequest() and cancels cleanly in postWithRetry() without throwing in finally.
+    //    sendPostRequest() without arming a timeout timer, and cancels cleanly in
+    //    postWithRetry() without throwing in finally.
     {
         const { api, posts, timers } = apiWithFetch(() => "hang");
         await assert.rejects(
@@ -6354,8 +6355,7 @@ test("sendPostRequest(), fetchJson(), and postWithRetry() guard non-AbortSignal 
                 ),
             (reason) => reason === "manual-stop"
         );
-        assert.equal(timers.length, 1);
-        assert.equal(timers[0].cleared, true);
+        assert.equal(timers.length, 0);
 
         await assert.rejects(
             () =>
@@ -6423,5 +6423,250 @@ test("sendPostRequest(), fetchJson(), and postWithRetry() guard non-AbortSignal 
             () => api.fetchJson("/api/control", { command: "connect" }, hostileSignal),
             /the server's reply wasn't JSON/
         );
+    }
+});
+
+test("setupFuncDeclarationToService() guards hostile signal.aborted getters and sendPostRequest() clears timeout on caller abort", async () => {
+    // 1. setupFuncDeclarationToService() uses isSignalAborted() rather than signal?.aborted.
+    {
+        const errors = [];
+        const timers = [];
+        const { GeminiLiveAPI: API } = loadScript("gemini-live-api.js", ["GeminiLiveAPI"], {
+            WebSocket: FakeWebSocket,
+            fetch: async () => {
+                throw new Error("network down");
+            },
+            setTimeout: (fn, ms) => {
+                timers.push({ fn, ms, cleared: false });
+                return timers.length;
+            },
+            clearTimeout: (id) => {
+                if (timers[id - 1]) timers[id - 1].cleared = true;
+            },
+            console: {
+                log() {},
+                warn() {},
+                error: (...args) => errors.push(args.map(String).join(" ")),
+            },
+        });
+        const api = new API("ws://x/ws", "/api/control", "/api/post_endpoint");
+        api.setFunctionCall([{ name: "fn" }]);
+        const badSignal = {
+            get aborted() {
+                throw new Error("aborted getter boom");
+            },
+        };
+        await assert.rejects(
+            () => api.setupFuncDeclarationToService("sid-hostile", badSignal),
+            { message: "Could not set up function declarations: network down" }
+        );
+        assert.ok(errors.some((line) => line.includes("Error in setupFuncDeclarationToService:")));
+    }
+
+    // 2. Caller abort clears the timeout timer immediately so a slow-aborting fetch()
+    //    cannot be misclassified as a timeout even if the timer would otherwise have elapsed.
+    {
+        const timers = [];
+        let rejectFetch;
+        const { GeminiLiveAPI: API } = loadScript("gemini-live-api.js", ["GeminiLiveAPI"], {
+            WebSocket: FakeWebSocket,
+            fetch: () =>
+                new Promise((_, reject) => {
+                    rejectFetch = reject;
+                }),
+            setTimeout: (fn, ms) => {
+                timers.push({ fn, ms, cleared: false, fired: false });
+                return timers.length;
+            },
+            clearTimeout: (id) => {
+                if (timers[id - 1]) timers[id - 1].cleared = true;
+            },
+        });
+        const api = new API("ws://x/ws", "/api/control", "/api/post_endpoint");
+        const ac = new AbortController();
+        const pending = api.sendPostRequest("/api/control", { a: 1 }, { signal: ac.signal, timeoutMs: 15000 });
+        await new Promise((resolve) => setImmediate(resolve));
+        assert.equal(timers.length, 1);
+        assert.equal(timers[0].cleared, false);
+
+        // Caller aborts before fetch() settles: timer must be cleared immediately.
+        ac.abort(new Error("caller aborted"));
+        assert.equal(timers[0].cleared, true);
+
+        // Even if a stalled timer callback were somehow invoked later, caller abort wins.
+        timers[0].fn();
+        const abortErr = new Error("fetch rejected after abort");
+        rejectFetch(abortErr);
+        await assert.rejects(
+            () => pending,
+            (err) => err === abortErr && err.timeout !== true
+        );
+
+        // A pre-aborted signal with a slow-aborting fetch() arms no timeout timer at all.
+        let rejectPreAborted;
+        const preAbortedApi = new API("ws://x/ws", "/api/control", "/api/post_endpoint");
+        preAbortedApi.fetchJson = () =>
+            new Promise((_, reject) => {
+                rejectPreAborted = reject;
+            });
+        const prePending = preAbortedApi.sendPostRequest(
+            "/api/control",
+            { a: 1 },
+            { signal: AbortSignal.abort("already-stopped"), timeoutMs: 15000 }
+        );
+        await new Promise((resolve) => setImmediate(resolve));
+        assert.equal(timers.length, 1);
+        const preErr = new Error("pre-aborted fetch settled");
+        rejectPreAborted(preErr);
+        await assert.rejects(
+            () => prePending,
+            (err) => err === preErr && err.timeout !== true
+        );
+    }
+});
+
+test("throwing webRtcManager.close() is isolated across teardown, resume, fallback, and close, and onReceiveMessage() guards throwing messageEvent.data", async () => {
+    const errors = [];
+    const warns = [];
+    const timers = [];
+    const intervals = [];
+    class ClosingWebSocket extends FakeWebSocket {
+        constructor(url) {
+            super(url);
+            this.closedWith = null;
+        }
+        close(code) {
+            this.closedWith = code;
+            this.readyState = ClosingWebSocket.CLOSED;
+            this.onclose?.({ code, reason: "" });
+        }
+    }
+    const { GeminiLiveAPI: API } = loadScript("gemini-live-api.js", ["GeminiLiveAPI"], {
+        WebSocket: ClosingWebSocket,
+        console: {
+            log() {},
+            warn: (...args) => warns.push(args.map(String).join(" ")),
+            error: (...args) => errors.push(args.map(String).join(" ")),
+        },
+        setTimeout: (fn, ms) => {
+            timers.push({ fn, ms, cleared: false });
+            return timers.length;
+        },
+        clearTimeout: (id) => {
+            if (timers[id - 1]) timers[id - 1].cleared = true;
+        },
+        setInterval: (fn) => {
+            intervals.push({ fn, cleared: false });
+            return intervals.length;
+        },
+        clearInterval: (id) => {
+            if (intervals[id - 1]) intervals[id - 1].cleared = true;
+        },
+    });
+
+    const throwingRtc = {
+        close() {
+            throw new Error("webrtc close boom");
+        },
+    };
+
+    // 1. _teardownSession() / disconnect() still detaches and closes WebSocket and clears isSetupComplete.
+    {
+        const api = new API("ws://x/ws", "/api/control", "/api/post_endpoint");
+        api.setTransportMode("webrtc");
+        api.sessionId = "sid-teardown";
+        api.setupWebSocketToService();
+        const ws = api.webSocket;
+        api.isSetupComplete = true;
+        api.webRtcManager = throwingRtc;
+
+        assert.doesNotThrow(() => api.disconnect());
+        assert.equal(api.webSocket, null);
+        assert.equal(api.isSetupComplete, false);
+        assert.equal(ws.closedWith, 1000);
+        assert.equal(ws.readyState, ClosingWebSocket.CLOSED);
+    }
+
+    // 2. resume() still closes oldWebSocket and proceeds to prepare() when webRtcManager.close() throws.
+    {
+        const api = new API("ws://x/ws", "/api/control", "/api/post_endpoint");
+        api.setTransportMode("webrtc");
+        api.sessionId = "sid-old";
+        api.setupWebSocketToService();
+        const oldWs = api.webSocket;
+        api.isSetupComplete = true;
+        api.webRtcManager = throwingRtc;
+        let prepared = 0;
+        api.prepare = async () => {
+            prepared++;
+            return false; // Stop before opening a replacement socket.
+        };
+
+        await api.resume("handle-1");
+        assert.equal(oldWs.closedWith, 1000);
+        assert.equal(prepared, 1);
+    }
+
+    // 3. fallBackToWebSocketMedia() still completes fallback callback when webRtcManager.close() throws.
+    {
+        const api = new API("ws://x/ws", "/api/control", "/api/post_endpoint");
+        api.setTransportMode("webrtc");
+        api.webRtcManager = throwingRtc;
+        let fallbackCalled = 0;
+        api.onTransportFallback = () => fallbackCalled++;
+        assert.doesNotThrow(() => api.fallBackToWebSocketMedia());
+        assert.equal(api.transportMode, "websocket");
+        assert.equal(fallbackCalled, 1);
+        api.stopUpdateBandwidthUsage();
+    }
+
+    // 4. webSocket.onclose still reports close errors (and 1001 reconnect failures) when webRtcManager.close() throws.
+    {
+        const api = new API("ws://x/ws", "/api/control", "/api/post_endpoint");
+        api.setTransportMode("webrtc");
+        api.webRtcManager = throwingRtc;
+        const reported = [];
+        api.onErrorMessage = (msg) => reported.push(msg);
+        api.setupWebSocketToService();
+        api.webSocket.onclose({ code: 1006, reason: "" });
+        assert.deepEqual(reported, ["Lost the connection to the server."]);
+
+        // 1001 resumable close whose onReconnectNeeded throws also runs the catch's close and reports error.
+        api.setResumption(true, "");
+        api.latestResumptionHandle = "h-1001";
+        api.setupWebSocketToService();
+        api.isSetupComplete = true;
+        api.onReconnectNeeded = () => {
+            throw new Error("reconnect failed");
+        };
+        api.webSocket.onclose({ code: 1001, reason: "restart" });
+        assert.equal(reported.at(-1), "Could not resume the session: reconnect failed");
+    }
+
+    // 5. Non-function or throwing webRtcManager.close getter is ignored safely.
+    {
+        const api = new API("ws://x/ws", "/api/control", "/api/post_endpoint");
+        api.webRtcManager = {
+            get close() {
+                throw new Error("close getter boom");
+            },
+        };
+        assert.doesNotThrow(() => api.disconnect());
+        api.webRtcManager = { close: "not-a-function" };
+        assert.doesNotThrow(() => api.disconnect());
+    }
+
+    // 6. onReceiveMessage() catches a throwing messageEvent.data getter without mutating bytesIn.
+    {
+        const api = new API("ws://x/ws", "/api/control", "/api/post_endpoint");
+        const badEvent = {
+            get data() {
+                throw new Error("event.data boom");
+            },
+        };
+        assert.doesNotThrow(() => api.onReceiveMessage(badEvent));
+        assert.equal(api.bytesIn, 0);
+        assert.ok(warns.some((line) => line.includes("Received unreadable WebSocket message event")));
+        assert.ok(errors.some((line) => line.includes("Error closing WebRTC manager:")));
     }
 });

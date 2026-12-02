@@ -974,6 +974,27 @@ class GeminiLiveAPI {
     }
 
     /**
+     * Best-effort close of `this.webRtcManager`, isolating missing or throwing
+     * `close()` implementations so teardown, resume, fallback, and close paths
+     * still finish cleaning up the WebSocket and timers.
+     * @param {{keepLocalMedia?: boolean, markClosed?: boolean}} [options]
+     */
+    _closeWebRtcManager(options) {
+        const manager = this.webRtcManager;
+        if (!manager) return;
+        try {
+            if (typeof manager.close !== "function") return;
+            if (options === undefined) {
+                manager.close();
+            } else {
+                manager.close(options);
+            }
+        } catch (error) {
+            console.error("Error closing WebRTC manager:", error);
+        }
+    }
+
+    /**
      * Tears down local session resources (timers, bandwidth meter, WebRTC, and
      * WebSocket) so standalone callers whose `onErrorMessage` does not call
      * `disconnect()` cannot leak them.
@@ -985,8 +1006,8 @@ class GeminiLiveAPI {
         this.stopUpdateBandwidthUsage();
         this.clearIdleTimer();
         this.lastActivityAt = null;
-        if (closeWebRtc && this.webRtcManager) {
-            this.webRtcManager.close({ markClosed: this.transportMode === "webrtc" });
+        if (closeWebRtc) {
+            this._closeWebRtcManager({ markClosed: this.transportMode === "webrtc" });
         }
         const webSocket = this.webSocket;
         this.webSocket = null;
@@ -1126,15 +1147,13 @@ class GeminiLiveAPI {
         this.isSetupComplete = false;
         this.clearSetupTimer();
         this.stopUpdateBandwidthUsage();
-        if (this.webRtcManager) {
-            // Drop the old peer connection now (while keeping local mic/camera
-            // for renegotiation) so its stats polling and ICE failure can't
-            // overwrite metrics or abort the resume while prepare() runs.
-            this.webRtcManager.close({
-                keepLocalMedia: true,
-                markClosed: this.transportMode === "webrtc",
-            });
-        }
+        // Drop the old peer connection now (while keeping local mic/camera
+        // for renegotiation) so its stats polling and ICE failure can't
+        // overwrite metrics or abort the resume while prepare() runs.
+        this._closeWebRtcManager({
+            keepLocalMedia: true,
+            markClosed: this.transportMode === "webrtc",
+        });
         this.setResumption(true, handle);
         // A new session ID keeps the backend from mixing up the two connections.
         const sessionId = randomId();
@@ -1281,7 +1300,7 @@ class GeminiLiveAPI {
                 timeoutMs: CONTROL_TIMEOUT_MS,
             });
         } catch (error) {
-            if (!signal?.aborted) {
+            if (!isSignalAborted(signal)) {
                 console.error("Error in setupFuncDeclarationToService:", error);
             }
             throw new Error(`Could not set up function declarations: ${formatErrorReason(error)}`, {
@@ -1407,7 +1426,13 @@ class GeminiLiveAPI {
             console.warn("Received invalid WebSocket message event, ignoring:", messageEvent);
             return;
         }
-        const data = messageEvent.data;
+        let data;
+        try {
+            data = messageEvent.data;
+        } catch (error) {
+            console.warn("Received unreadable WebSocket message event, ignoring:", error);
+            return;
+        }
         this.bytesIn += this.calculateByteSize(data);
 
         if (typeof data !== "string") {
@@ -1520,9 +1545,7 @@ class GeminiLiveAPI {
     fallBackToWebSocketMedia() {
         console.warn("[WebRTC] setupComplete has no SDP answer; using WebSocket media.");
         this.transportMode = "websocket";
-        if (this.webRtcManager) {
-            this.webRtcManager.close();
-        }
+        this._closeWebRtcManager();
         this.updateBandwidthUsage();
         if (typeof this.onTransportFallback === "function") {
             return this.onTransportFallback();
@@ -1609,12 +1632,10 @@ class GeminiLiveAPI {
                 this.clearIdleTimer();
                 this.lastActivityAt = null;
             }
-            if (this.webRtcManager) {
-                this.webRtcManager.close({
-                    keepLocalMedia: resumable,
-                    markClosed: this.transportMode === "webrtc",
-                });
-            }
+            this._closeWebRtcManager({
+                keepLocalMedia: resumable,
+                markClosed: this.transportMode === "webrtc",
+            });
             if (resumable) {
                 if (typeof this.onReconnectNeeded === "function") {
                     runWithErrorHandler(
@@ -1626,11 +1647,9 @@ class GeminiLiveAPI {
                             }
                             this.clearIdleTimer();
                             this.lastActivityAt = null;
-                            if (this.webRtcManager) {
-                                this.webRtcManager.close({
-                                    markClosed: this.transportMode === "webrtc",
-                                });
-                            }
+                            this._closeWebRtcManager({
+                                markClosed: this.transportMode === "webrtc",
+                            });
                             this._reportError(
                                 `Could not resume the session: ${formatErrorReason(error)}`
                             );
@@ -2164,7 +2183,21 @@ class GeminiLiveAPI {
         // AbortSignal.any() and AbortSignal.timeout() would do this, but
         // any() needs Safari 17.4 and Firefox 124.
         const controller = new AbortController();
-        const forwardAbort = () => controller.abort(readErrorProp(signal, "reason"));
+        let timedOut = false;
+        let callerAborted = false;
+        /** @type {ReturnType<typeof setTimeout> | null} */
+        let timer = null;
+        const clearTimer = () => {
+            if (timer !== null) {
+                clearTimeout(timer);
+                timer = null;
+            }
+        };
+        const forwardAbort = () => {
+            callerAborted = true;
+            clearTimer();
+            controller.abort(readErrorProp(signal, "reason"));
+        };
         let removeAbortListener = () => {};
         if (isSignalAborted(signal)) {
             forwardAbort();
@@ -2175,14 +2208,16 @@ class GeminiLiveAPI {
                 removeAbortListener();
             }
         }
-        let timedOut = false;
-        /** @type {ReturnType<typeof setTimeout> | null} */
-        let timer = null;
         try {
-            timer = setTimeout(() => {
-                timedOut = true;
-                controller.abort();
-            }, effectiveTimeoutMs);
+            if (!callerAborted) {
+                timer = setTimeout(() => {
+                    timer = null;
+                    if (!callerAborted) {
+                        timedOut = true;
+                        controller.abort();
+                    }
+                }, effectiveTimeoutMs);
+            }
             return await this.fetchJson(url, data, controller.signal);
         } catch (error) {
             if (timedOut) {
@@ -2195,9 +2230,7 @@ class GeminiLiveAPI {
             }
             throw error;
         } finally {
-            if (timer !== null) {
-                clearTimeout(timer);
-            }
+            clearTimer();
             removeAbortListener();
         }
     }
