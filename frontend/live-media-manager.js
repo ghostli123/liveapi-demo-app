@@ -895,10 +895,16 @@ class LiveFrameSource {
     constructor(previewVideoElement, previewCanvasElement) {
         this.previewVideoElement = previewVideoElement || null;
         this.previewCanvasElement = previewCanvasElement || null;
-        this.ctx =
-            this.previewCanvasElement && typeof this.previewCanvasElement.getContext === "function"
-                ? this.previewCanvasElement.getContext("2d")
-                : null;
+        this.ctx = null;
+        if (this.previewCanvasElement) {
+            try {
+                if (typeof this.previewCanvasElement.getContext === "function") {
+                    this.ctx = this.previewCanvasElement.getContext("2d") || null;
+                }
+            } catch (error) {
+                console.warn("Error initializing preview canvas context:", error);
+            }
+        }
         this.stream = null;
         this.interval = null;
         this.intervalMs = 5000;
@@ -1426,10 +1432,10 @@ class LiveVideoOutputManager {
                 }
                 try {
                     const sourceBuffer = mediaSource.addSourceBuffer(this.codec);
-                    this.sourceBuffer = sourceBuffer;
                     sourceBuffer.addEventListener('updateend', () => {
                         if (this.sourceBuffer === sourceBuffer) this.processQueue();
                     });
+                    this.sourceBuffer = sourceBuffer;
                     this.initialized = true;
                     this.processQueue();
                 } catch (e) {
@@ -1680,15 +1686,15 @@ class LiveVideoOutputManager {
     processQueue() {
         // mediaSource is set whenever sourceBuffer is.
         if (this.playbackFailed || !this.initialized || !this.sourceBuffer || !this.mediaSource) return;
-        if (this.sourceBuffer.updating) return;
-        // Once open, a MediaSource only leaves "open" on a playback error
-        // (e.g. a decode error ends it); resetPlayer() clears it first.
-        if (this.mediaSource.readyState !== "open") {
-            this.failPlayback(`MediaSource is ${this.mediaSource.readyState}`, VIDEO_STOPPED_MESSAGE);
-            return;
-        }
-
         try {
+            if (this.sourceBuffer.updating) return;
+            // Once open, a MediaSource only leaves "open" on a playback error
+            // (e.g. a decode error ends it); resetPlayer() clears it first.
+            const readyState = this.mediaSource.readyState;
+            if (readyState !== "open") {
+                this.failPlayback(`MediaSource is ${readyState}`, VIDEO_STOPPED_MESSAGE);
+                return;
+            }
             // Trim in batches of VIDEO_BACK_BUFFER_S rather than on every append.
             if (this.trimBufferIfLarge()) return;
             if (this.chunkQueue.length > 0) this.appendNextChunk(this.sourceBuffer);
@@ -1765,8 +1771,13 @@ class LiveVideoOutputManager {
      * @param {ArrayBuffer} chunk
      */
     recordChunk(chunk) {
+        if (!chunk || !Number.isFinite(chunk.byteLength) || chunk.byteLength <= 0) return;
+        if (!Array.isArray(this.recordedChunks)) this.recordedChunks = [];
+        const recordedBytes =
+            Number.isFinite(this.recordedBytes) && this.recordedBytes >= 0 ? this.recordedBytes : 0;
         const maxRecordedBytes = parseByteLimit(this.maxRecordedBytes, MAX_RECORDED_VIDEO_BYTES);
-        if (this.recordedBytes + chunk.byteLength > maxRecordedBytes) {
+        if (recordedBytes + chunk.byteLength > maxRecordedBytes) {
+            this.recordedBytes = recordedBytes;
             this.recordingLimitReached = true;
             // Ends the file like Disconnect does, between two chunks; this
             // stream's later chunks are all left out.
@@ -1782,7 +1793,7 @@ class LiveVideoOutputManager {
             return;
         }
         this.recordedChunks.push(chunk);
-        this.recordedBytes += chunk.byteLength;
+        this.recordedBytes = recordedBytes + chunk.byteLength;
     }
 
     /** Closes the current stream's recording; each stream is its own MP4. */
@@ -1806,6 +1817,7 @@ class LiveVideoOutputManager {
     /** @returns {Blob[]} One MP4 per stream received since the last clear. */
     getRecordings() {
         this.finishRecording();
+        if (!Array.isArray(this.finishedRecordings)) this.finishedRecordings = [];
         return this.finishedRecordings;
     }
 

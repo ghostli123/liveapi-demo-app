@@ -9305,3 +9305,182 @@ test("LiveAudioOutputManager and MicLevelMeter resolve AudioContext via getAudio
         assert.equal(meterMissing.context, null);
     }
 });
+
+test("LiveFrameSource constructor tolerates throwing previewCanvasElement.getContext accessors and calls", () => {
+    const warnings = [];
+    const context = loadScript("live-media-manager.js", ["LiveVideoManager", "LiveScreenManager"], {
+        console: { log() {}, warn: (...args) => warnings.push(args), error() {} },
+    });
+
+    const throwingGetterCanvas = {
+        get getContext() {
+            throw new Error("getContext getter boom");
+        },
+    };
+    const throwingCallCanvas = {
+        getContext() {
+            throw new Error("getContext('2d') failed");
+        },
+    };
+    const nullContextCanvas = {
+        getContext() {
+            return undefined;
+        },
+    };
+
+    const videoMgr = new context.LiveVideoManager(null, throwingGetterCanvas);
+    assert.equal(videoMgr.ctx, null);
+    videoMgr.stream = { getVideoTracks: () => [] };
+    assert.equal(videoMgr.captureFrameB64(), "");
+
+    const screenMgr = new context.LiveScreenManager(null, throwingCallCanvas);
+    assert.equal(screenMgr.ctx, null);
+    screenMgr.stream = { getVideoTracks: () => [] };
+    assert.equal(screenMgr.captureFrameB64(), "");
+
+    const nullMgr = new context.LiveVideoManager(null, nullContextCanvas);
+    assert.equal(nullMgr.ctx, null);
+    assert.equal(warnings.length, 2);
+});
+
+test("LiveVideoOutputManager.processQueue calls failPlayback when sourceBuffer.updating or mediaSource.readyState throws", () => {
+    const errors = [];
+    const context = loadScript("live-media-manager.js", ["LiveVideoOutputManager"], {
+        atob,
+        console: { log() {}, warn() {}, error: (...args) => errors.push(args) },
+    });
+
+    // 1. Throwing sourceBuffer.updating getter during playVideoChunk() fails playback cleanly.
+    const mgr1 = new context.LiveVideoOutputManager();
+    const userErrors1 = [];
+    mgr1.onPlaybackError = (msg) => userErrors1.push(msg);
+    mgr1.initialized = true;
+    mgr1.mediaSource = { readyState: "open" };
+    mgr1.sourceBuffer = {
+        get updating() {
+            throw new Error("InvalidStateError: SourceBuffer removed");
+        },
+    };
+    assert.doesNotThrow(() => mgr1.playVideoChunk("AQID", "video/mp4"));
+    assert.equal(mgr1.playbackFailed, true);
+    assert.equal(mgr1.chunkQueue.length, 0);
+    assert.equal(mgr1.queuedBytes, 0);
+    assert.equal(userErrors1.length, 1);
+
+    // 2. Throwing mediaSource.readyState getter fails playback cleanly (including from updateend/processQueue).
+    const mgr2 = new context.LiveVideoOutputManager();
+    const userErrors2 = [];
+    mgr2.onPlaybackError = (msg) => userErrors2.push(msg);
+    mgr2.initialized = true;
+    mgr2.sourceBuffer = { updating: false };
+    mgr2.mediaSource = {
+        get readyState() {
+            throw new Error("readyState getter boom");
+        },
+    };
+    assert.doesNotThrow(() => mgr2.playVideoChunk("AQID", "video/mp4"));
+    assert.equal(mgr2.playbackFailed, true);
+    assert.equal(mgr2.chunkQueue.length, 0);
+    assert.equal(mgr2.queuedBytes, 0);
+    assert.equal(userErrors2.length, 1);
+
+    // 3. Normal non-open readyState reads the getter once and reports the state.
+    const mgr3 = new context.LiveVideoOutputManager();
+    const userErrors3 = [];
+    let readyStateReads = 0;
+    mgr3.onPlaybackError = (msg) => userErrors3.push(msg);
+    mgr3.initialized = true;
+    mgr3.sourceBuffer = { updating: false };
+    mgr3.mediaSource = {
+        get readyState() {
+            readyStateReads++;
+            return "ended";
+        },
+    };
+    assert.doesNotThrow(() => mgr3.playVideoChunk("AQID", "video/mp4"));
+    assert.equal(readyStateReads, 1);
+    assert.equal(mgr3.playbackFailed, true);
+    assert.equal(userErrors3.length, 1);
+    assert.ok(errors.some((args) => String(args[0]).includes("MediaSource is ended")));
+});
+
+test("LiveVideoOutputManager.initMediaSource leaves sourceBuffer null if updateend addEventListener throws", () => {
+    let sourceOpenHandler = null;
+    const partialSourceBuffer = {
+        buffered: { length: 0 },
+        addEventListener() {
+            throw new Error("updateend listener boom");
+        },
+    };
+    const context = loadScript("live-media-manager.js", ["LiveVideoOutputManager"], {
+        atob,
+        URL: { createObjectURL: () => "blob:s1", revokeObjectURL() {} },
+        document: {
+            getElementById: (id) =>
+                id === "video_player" ? { style: {}, addEventListener() {}, play: () => Promise.resolve() } : null,
+        },
+        window: {
+            MediaSource: class {
+                static isTypeSupported() {
+                    return true;
+                }
+                addEventListener(ev, fn) {
+                    if (ev === "sourceopen") sourceOpenHandler = fn;
+                }
+                addSourceBuffer() {
+                    return partialSourceBuffer;
+                }
+            },
+        },
+    });
+
+    const mgr = new context.LiveVideoOutputManager();
+    const playbackErrors = [];
+    mgr.onPlaybackError = (msg) => playbackErrors.push(msg);
+    mgr.initMediaSource();
+    assert.doesNotThrow(() => sourceOpenHandler());
+    assert.equal(mgr.initialized, false);
+    assert.equal(mgr.sourceBuffer, null);
+    assert.ok(mgr.unplayableDetail.includes("updateend listener boom"));
+    assert.equal(mgr.playbackFailed, false);
+
+    // First arriving chunk triggers failPlayback cleanly.
+    assert.doesNotThrow(() => mgr.playVideoChunk("AQID", "video/mp4"));
+    assert.equal(mgr.playbackFailed, true);
+    assert.equal(playbackErrors.length, 1);
+});
+
+test("LiveVideoOutputManager.recordChunk and getRecordings tolerate corrupted recording fields and invalid chunks", () => {
+    const context = loadScript("live-media-manager.js", ["LiveVideoOutputManager"], {
+        atob,
+        Blob,
+    });
+    const mgr = new context.LiveVideoOutputManager();
+    mgr.recordingEnabled = true;
+    mgr.recordedChunks = null;
+    mgr.recordedBytes = Number.NaN;
+    mgr.finishedRecordings = null;
+
+    // Invalid chunks are ignored without throwing.
+    assert.doesNotThrow(() => mgr.recordChunk(null));
+    assert.doesNotThrow(() => mgr.recordChunk({ byteLength: 0 }));
+    assert.doesNotThrow(() => mgr.recordChunk({ byteLength: Number.NaN }));
+    assert.equal(mgr.recordedChunks, null);
+
+    // Valid chunk recovers recordedChunks and recordedBytes cleanly.
+    assert.doesNotThrow(() => mgr.playVideoChunk("AQID", "video/mp4"));
+    assert.ok(Array.isArray(mgr.recordedChunks));
+    assert.equal(mgr.recordedChunks.length, 1);
+    assert.equal(mgr.recordedBytes, 3);
+
+    const recordings = mgr.getRecordings();
+    assert.ok(Array.isArray(recordings));
+    assert.equal(recordings.length, 1);
+    assert.equal(recordings[0].size, 3);
+
+    // Corrupted finishedRecordings with no pending chunks still returns an array.
+    mgr.finishedRecordings = "corrupted";
+    const emptyRecordings = mgr.getRecordings();
+    assert.ok(Array.isArray(emptyRecordings));
+    assert.equal(emptyRecordings.length, 0);
+});
