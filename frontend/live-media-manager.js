@@ -9,6 +9,36 @@
 const PLAYER_CRASH_RESET_MS = 60000;
 
 /**
+ * Safely resolves a base64 codec (`atob` or `btoa`), preferring `window` when
+ * available and falling back to `globalThis` if `window` is absent, lacks the
+ * function, or throws from a host getter.
+ * @param {"atob" | "btoa"} name
+ * @returns {{ fn: (input: string) => string, receiver: unknown } | null}
+ */
+function resolveBase64Codec(name) {
+    try {
+        const win = window;
+        if (win) {
+            const fn = win[name];
+            if (typeof fn === "function") {
+                return { fn, receiver: win };
+            }
+        }
+    } catch {
+        // Fall through to globalThis lookup.
+    }
+    try {
+        const fn = globalThis[name];
+        if (typeof fn === "function") {
+            return { fn, receiver: globalThis };
+        }
+    } catch {
+        // Fall through to null.
+    }
+    return null;
+}
+
+/**
  * Decodes a base64 string into an ArrayBuffer, preferring `window.atob` when
  * available and falling back to `globalThis.atob` in non-`window` realms.
  * @param {string} base64
@@ -18,12 +48,11 @@ function decodeBase64ToArrayBuffer(base64) {
     if (typeof base64 !== "string") {
         throw new TypeError("Base64 data must be a string");
     }
-    const binaryString =
-        typeof window !== "undefined" && window && typeof window.atob === "function"
-            ? window.atob(base64)
-            : typeof globalThis.atob === "function"
-              ? globalThis.atob(base64)
-              : null;
+    const codec = resolveBase64Codec("atob");
+    if (!codec) {
+        throw new TypeError("Base64 decoding (atob) is unavailable");
+    }
+    const binaryString = codec.fn.call(codec.receiver, base64);
     if (typeof binaryString !== "string") {
         throw new TypeError("Base64 decoding (atob) is unavailable");
     }
@@ -44,12 +73,11 @@ function encodeBinaryStringToBase64(binaryString) {
     if (typeof binaryString !== "string") {
         throw new TypeError("Binary data must be a string");
     }
-    const encoded =
-        typeof window !== "undefined" && window && typeof window.btoa === "function"
-            ? window.btoa(binaryString)
-            : typeof globalThis.btoa === "function"
-              ? globalThis.btoa(binaryString)
-              : null;
+    const codec = resolveBase64Codec("btoa");
+    if (!codec) {
+        throw new TypeError("Base64 encoding (btoa) is unavailable");
+    }
+    const encoded = codec.fn.call(codec.receiver, binaryString);
     if (typeof encoded !== "string") {
         throw new TypeError("Base64 encoding (btoa) is unavailable");
     }

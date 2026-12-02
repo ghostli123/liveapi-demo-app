@@ -10230,3 +10230,251 @@ test("LiveFrameSource and G3RtcWebRtcManager track and clear timer ID 0 without 
     rtcMgr.clearConnectTimer();
     assert.deepEqual(timeoutsCleared, [0]);
 });
+
+test("decodeBase64ToArrayBuffer and encodeBinaryStringToBase64 guard throwing window/globalThis atob/btoa getters", () => {
+    const sampleBytes = [1, 2, 3, 255];
+    const sampleB64 = Buffer.from(sampleBytes).toString("base64");
+    const samplePcm = [0x0102, -0x0201];
+    const expectedPcmB64 = Buffer.from(new Int16Array(samplePcm).buffer).toString("base64");
+
+    // 1. Throwing window.atob getter falls back to globalThis.atob for both audio and video managers.
+    {
+        let globalCalls = 0;
+        let globalThisReceiver = null;
+        const win = {};
+        Object.defineProperty(win, "atob", {
+            get() {
+                throw new Error("win.atob getter boom");
+            },
+        });
+        const ctx = loadScript("live-media-manager.js", ["LiveAudioOutputManager", "LiveVideoOutputManager"], {
+            window: win,
+            atob(value) {
+                globalCalls++;
+                globalThisReceiver = this;
+                return atob(value);
+            },
+        });
+        assert.deepEqual(
+            Array.from(new Uint8Array(ctx.LiveAudioOutputManager.base64ToArrayBuffer(sampleB64))),
+            sampleBytes
+        );
+        assert.deepEqual(
+            Array.from(new Uint8Array(ctx.LiveVideoOutputManager.base64ToArrayBuffer(sampleB64))),
+            sampleBytes
+        );
+        assert.equal(globalCalls, 2);
+        assert.notEqual(globalThisReceiver, win);
+        assert.equal(globalThisReceiver.atob, ctx.atob);
+    }
+
+    // 2. Throwing global window getter falls back to globalThis.atob (read once).
+    {
+        let globalReads = 0;
+        const ctx = loadScript("live-media-manager.js", ["LiveAudioOutputManager", "LiveVideoOutputManager"], {});
+        Object.defineProperty(ctx, "window", {
+            configurable: true,
+            get() {
+                throw new Error("global.window getter boom");
+            },
+        });
+        Object.defineProperty(ctx, "atob", {
+            configurable: true,
+            get() {
+                globalReads++;
+                if (globalReads > 2) throw new Error("unexpected extra globalThis.atob read");
+                return atob;
+            },
+        });
+        assert.deepEqual(
+            Array.from(new Uint8Array(ctx.LiveAudioOutputManager.base64ToArrayBuffer(sampleB64))),
+            sampleBytes
+        );
+        assert.deepEqual(
+            Array.from(new Uint8Array(ctx.LiveVideoOutputManager.base64ToArrayBuffer(sampleB64))),
+            sampleBytes
+        );
+        assert.equal(globalReads, 2);
+    }
+
+    // 3. window.atob is read once, keeps window as `this`, and still surfaces decode errors when invoked.
+    {
+        let reads = 0;
+        let receiver = null;
+        const win = {};
+        Object.defineProperty(win, "atob", {
+            get() {
+                reads++;
+                if (reads > 1) throw new Error("second window.atob read");
+                return function (value) {
+                    receiver = this;
+                    return atob(value);
+                };
+            },
+        });
+        const ctx = loadScript("live-media-manager.js", ["LiveAudioOutputManager"], { window: win });
+        assert.deepEqual(
+            Array.from(new Uint8Array(ctx.LiveAudioOutputManager.base64ToArrayBuffer(sampleB64))),
+            sampleBytes
+        );
+        assert.equal(reads, 1);
+        assert.equal(receiver, win);
+
+        const throwingCallWin = {
+            atob() {
+                throw new Error("invalid base64 payload");
+            },
+        };
+        let fallbackCalled = 0;
+        const ctx2 = loadScript("live-media-manager.js", ["LiveAudioOutputManager"], {
+            window: throwingCallWin,
+            atob(value) {
+                fallbackCalled++;
+                return atob(value);
+            },
+        });
+        assert.throws(() => ctx2.LiveAudioOutputManager.base64ToArrayBuffer(sampleB64), /invalid base64 payload/);
+        assert.equal(fallbackCalled, 0);
+    }
+
+    // 4. Throwing both window.atob and globalThis.atob getters surfaces unavailable TypeError.
+    {
+        const win = {};
+        Object.defineProperty(win, "atob", {
+            get() {
+                throw new Error("win.atob boom");
+            },
+        });
+        const ctx = loadScript("live-media-manager.js", ["LiveAudioOutputManager"], { window: win });
+        Object.defineProperty(ctx, "atob", {
+            configurable: true,
+            get() {
+                throw new Error("global.atob boom");
+            },
+        });
+        assert.throws(() => ctx.LiveAudioOutputManager.base64ToArrayBuffer(sampleB64), {
+            name: "TypeError",
+            message: /Base64 decoding \(atob\) is unavailable/,
+        });
+    }
+
+    // 5. Throwing window.btoa and global window getters fall back to globalThis.btoa in recordChunk().
+    {
+        let globalCalls = 0;
+        let globalThisReceiver = null;
+        const win = {};
+        Object.defineProperty(win, "btoa", {
+            get() {
+                throw new Error("win.btoa getter boom");
+            },
+        });
+        const ctx = loadScript("live-media-manager.js", ["LiveAudioInputManager"], {
+            window: win,
+            btoa(value) {
+                globalCalls++;
+                globalThisReceiver = this;
+                return btoa(value);
+            },
+        });
+        const sent = [];
+        const mgr = new ctx.LiveAudioInputManager();
+        mgr.onNewAudioRecordingChunk = (chunk) => sent.push(chunk);
+        mgr.pcmData = [...samplePcm];
+        mgr.recordChunk();
+        assert.deepEqual(sent, [expectedPcmB64]);
+        assert.equal(globalCalls, 1);
+        assert.notEqual(globalThisReceiver, win);
+        assert.equal(globalThisReceiver.btoa, ctx.btoa);
+
+        let globalBtoaReads = 0;
+        const ctxWinThrow = loadScript("live-media-manager.js", ["LiveAudioInputManager"], {});
+        Object.defineProperty(ctxWinThrow, "window", {
+            configurable: true,
+            get() {
+                throw new Error("global.window btoa boom");
+            },
+        });
+        Object.defineProperty(ctxWinThrow, "btoa", {
+            configurable: true,
+            get() {
+                globalBtoaReads++;
+                if (globalBtoaReads > 1) throw new Error("unexpected extra globalThis.btoa read");
+                return btoa;
+            },
+        });
+        const sent2 = [];
+        const mgr2 = new ctxWinThrow.LiveAudioInputManager();
+        mgr2.onNewAudioRecordingChunk = (chunk) => sent2.push(chunk);
+        mgr2.pcmData = [...samplePcm];
+        mgr2.recordChunk();
+        assert.deepEqual(sent2, [expectedPcmB64]);
+        assert.equal(globalBtoaReads, 1);
+    }
+
+    // 6. window.btoa is read once, keeps window as `this`, surfaces encode errors, and handles throwing globalThis.btoa.
+    {
+        let reads = 0;
+        let receiver = null;
+        const win = {};
+        Object.defineProperty(win, "btoa", {
+            get() {
+                reads++;
+                if (reads > 1) throw new Error("second window.btoa read");
+                return function (value) {
+                    receiver = this;
+                    return btoa(value);
+                };
+            },
+        });
+        const ctx = loadScript("live-media-manager.js", ["LiveAudioInputManager"], { window: win });
+        const sent = [];
+        const mgr = new ctx.LiveAudioInputManager();
+        mgr.onNewAudioRecordingChunk = (chunk) => sent.push(chunk);
+        mgr.pcmData = [...samplePcm];
+        mgr.recordChunk();
+        assert.deepEqual(sent, [expectedPcmB64]);
+        assert.equal(reads, 1);
+        assert.equal(receiver, win);
+
+        let fallbackCalled = 0;
+        const ctxCallThrow = loadScript("live-media-manager.js", ["LiveAudioInputManager"], {
+            window: {
+                btoa() {
+                    throw new Error("encode failed");
+                },
+            },
+            btoa(value) {
+                fallbackCalled++;
+                return btoa(value);
+            },
+        });
+        const mgrCallThrow = new ctxCallThrow.LiveAudioInputManager();
+        mgrCallThrow.pcmData = [...samplePcm];
+        assert.throws(() => mgrCallThrow.recordChunk(), /encode failed/);
+        assert.equal(fallbackCalled, 0);
+        assert.equal(mgrCallThrow.pcmData.length, 0);
+
+        const throwingWin = {};
+        Object.defineProperty(throwingWin, "btoa", {
+            get() {
+                throw new Error("win.btoa boom");
+            },
+        });
+        const ctxAllThrow = loadScript("live-media-manager.js", ["LiveAudioInputManager"], {
+            window: throwingWin,
+        });
+        Object.defineProperty(ctxAllThrow, "btoa", {
+            configurable: true,
+            get() {
+                throw new Error("global.btoa boom");
+            },
+        });
+        const mgrAllThrow = new ctxAllThrow.LiveAudioInputManager();
+        mgrAllThrow.pcmData = [...samplePcm];
+        assert.throws(() => mgrAllThrow.recordChunk(), {
+            name: "TypeError",
+            message: /Base64 encoding \(btoa\) is unavailable/,
+        });
+        assert.equal(mgrAllThrow.pcmData.length, 0);
+    }
+});
