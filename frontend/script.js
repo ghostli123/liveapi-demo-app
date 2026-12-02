@@ -821,8 +821,7 @@ function initDOMEventListeners() {
     const transportSelect = AppUI.getControl("transportMode");
     if (transportSelect) {
         addElementListener(transportSelect, "change", () => {
-            AppState.preferredTransport =
-                typeof transportSelect.value === "string" ? transportSelect.value : "";
+            AppState.preferredTransport = AppUI.getValue("transportMode", "");
         });
     }
 
@@ -844,12 +843,21 @@ function setMetricsOpen(open) {
     const isOpen = Boolean(open);
     const panel = AppUI.getElement("metrics-panel");
     const classMethod = isOpen ? "add" : "remove";
-    if (panel?.classList && typeof panel.classList[classMethod] === "function") {
-        panel.classList[classMethod]("open");
+    try {
+        const classList = panel?.classList;
+        if (classList && typeof classList[classMethod] === "function") {
+            classList[classMethod]("open");
+        }
+    } catch {
+        // Partial or hostile DOM nodes may throw on classList access or mutation.
     }
     const icon = AppUI.getElement("metrics-icon");
-    if (icon && typeof icon.setAttribute === "function") {
-        icon.setAttribute("aria-expanded", String(isOpen));
+    try {
+        if (icon && typeof icon.setAttribute === "function") {
+            icon.setAttribute("aria-expanded", String(isOpen));
+        }
+    } catch {
+        // Partial or hostile DOM nodes may throw on setAttribute.
     }
 }
 
@@ -860,40 +868,66 @@ function setMetricsOpen(open) {
 function initMetricsDisclosure() {
     const icon = AppUI.getElement("metrics-icon");
     const panel = AppUI.getElement("metrics-panel");
-    const container = icon?.parentElement;
+    /** @type {HTMLElement | null} */
+    let container = null;
+    try {
+        container = icon?.parentElement ?? null;
+    } catch {
+        return;
+    }
     if (!icon || !panel || !container) return;
-    const isPanelOpen = () =>
-        Boolean(
-            panel.classList &&
-                typeof panel.classList.contains === "function" &&
-                panel.classList.contains("open")
-        );
+    const isPanelOpen = () => {
+        try {
+            const classList = panel.classList;
+            return Boolean(classList && typeof classList.contains === "function" && classList.contains("open"));
+        } catch {
+            return false;
+        }
+    };
     const toggle = () => setMetricsOpen(!isPanelOpen());
     addElementListener(icon, "click", toggle);
     addElementListener(icon, "keydown", (event) => {
-        if (event && (event.key === "Enter" || event.key === " ")) {
-            if (typeof event.preventDefault === "function") event.preventDefault(); // Space would scroll the page.
-            toggle();
+        try {
+            if (event && (event.key === "Enter" || event.key === " ")) {
+                if (typeof event.preventDefault === "function") event.preventDefault(); // Space would scroll the page.
+                toggle();
+            }
+        } catch {
+            // Ignore hostile or partial keydown events.
         }
     });
     addElementListener(container, "keydown", (event) => {
-        if (event && event.key === "Escape" && isPanelOpen()) {
-            if (typeof event.preventDefault === "function") event.preventDefault();
-            setMetricsOpen(false);
-            if (typeof icon.focus === "function") icon.focus();
+        try {
+            if (event && event.key === "Escape" && isPanelOpen()) {
+                if (typeof event.preventDefault === "function") event.preventDefault();
+                setMetricsOpen(false);
+                try {
+                    if (typeof icon.focus === "function") icon.focus();
+                } catch {
+                    // Focus restoration is best-effort on partial/hostile DOMs.
+                }
+            }
+        } catch {
+            // Ignore hostile or partial keydown events.
         }
     });
     // The panel is focusable (tabindex -1), so selecting the session ID in it
     // keeps focus inside and the panel open.
     addElementListener(container, "focusout", (event) => {
-        const target = /** @type {Node | null} */ (event ? event.relatedTarget : null);
+        /** @type {Node | null} */
+        let target = null;
+        try {
+            target = /** @type {Node | null} */ (event ? event.relatedTarget : null);
+        } catch {
+            // Keep target null when reading relatedTarget throws.
+        }
         let stillInside = false;
-        if (typeof container.contains === "function") {
-            try {
+        try {
+            if (typeof container.contains === "function") {
                 stillInside = Boolean(container.contains(target));
-            } catch {
-                stillInside = false;
             }
+        } catch {
+            // Treat throwing contains() as focus leaving the panel.
         }
         if (!stillInside) setMetricsOpen(false);
     });
@@ -2281,13 +2315,11 @@ function webRtcManagerIfActive() {
 }
 
 function isMicOn() {
-    const micBtn = AppUI.getElement("micBtn");
-    return !!micBtn && !micBtn.hidden;
+    return !AppUI.isHidden("micBtn");
 }
 
 function isCameraOn() {
-    const cameraBtn = AppUI.getElement("cameraBtn");
-    return !!cameraBtn && !cameraBtn.hidden;
+    return !AppUI.isHidden("cameraBtn");
 }
 
 function showMicState(on) {

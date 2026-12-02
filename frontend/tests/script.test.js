@@ -11126,3 +11126,163 @@ test("toggleAvatarMode() tolerates throwing classList getters and add/remove met
     assert.equal(modelSelect.value, "model-b");
     assert.doesNotThrow(() => windowListeners.load[0]());
 });
+
+test("#transportMode change listener tolerates a throwing .value getter via AppUI.getValue()", () => {
+    const { context, element } = loadApp();
+    const transportSelect = element("transportMode");
+    context.initDOMEventListeners();
+
+    context.AppState.preferredTransport = "webrtc";
+    Object.defineProperty(transportSelect, "value", {
+        configurable: true,
+        get() {
+            throw new Error("transport value getter boom");
+        },
+    });
+    assert.doesNotThrow(() => transportSelect.listeners.change[0]());
+    assert.equal(context.AppState.preferredTransport, "");
+
+    Object.defineProperty(transportSelect, "value", {
+        configurable: true,
+        value: "websocket",
+    });
+    assert.doesNotThrow(() => transportSelect.listeners.change[0]());
+    assert.equal(context.AppState.preferredTransport, "websocket");
+});
+
+test("setMetricsOpen() and initMetricsDisclosure() tolerate throwing DOM and event accessors", () => {
+    const { context, element } = loadApp();
+    const icon = element("metrics-icon");
+    const panel = element("metrics-panel");
+    const container = {
+        listeners: {},
+        addEventListener(type, fn) {
+            (this.listeners[type] ||= []).push(fn);
+        },
+        contains() {
+            throw new Error("contains boom");
+        },
+    };
+    const attrs = new Map();
+    icon.setAttribute = (name, val) => attrs.set(name, val);
+    icon.parentElement = container;
+
+    // 1. Throwing panel.classList getter/methods still updates icon aria-expanded in setMetricsOpen().
+    panel.classList = {
+        add() {
+            throw new Error("classList add boom");
+        },
+        remove() {
+            throw new Error("classList remove boom");
+        },
+        contains() {
+            throw new Error("classList contains boom");
+        },
+    };
+    assert.doesNotThrow(() => context.setMetricsOpen(true));
+    assert.equal(attrs.get("aria-expanded"), "true");
+    assert.doesNotThrow(() => context.setMetricsOpen(false));
+    assert.equal(attrs.get("aria-expanded"), "false");
+
+    Object.defineProperty(panel, "classList", {
+        configurable: true,
+        get() {
+            throw new Error("classList getter boom");
+        },
+    });
+    assert.doesNotThrow(() => context.setMetricsOpen(true));
+    assert.equal(attrs.get("aria-expanded"), "true");
+
+    // 2. Throwing icon.setAttribute is isolated too.
+    icon.setAttribute = () => {
+        throw new Error("setAttribute boom");
+    };
+    assert.doesNotThrow(() => context.setMetricsOpen(false));
+
+    // 3. initMetricsDisclosure() guards panel.classList, icon.focus(), and hostile events.
+    let isOpen = true;
+    const removed = [];
+    Object.defineProperty(panel, "classList", {
+        configurable: true,
+        value: {
+            add(cls) {
+                if (cls === "open") isOpen = true;
+            },
+            remove(cls) {
+                if (cls === "open") {
+                    isOpen = false;
+                    removed.push(cls);
+                }
+            },
+            contains(cls) {
+                return cls === "open" && isOpen;
+            },
+        },
+    });
+    icon.focus = () => {
+        throw new Error("focus boom");
+    };
+    context.initMetricsDisclosure();
+
+    // Escape closes the panel even if icon.focus() throws.
+    assert.doesNotThrow(() => container.listeners.keydown[0]({ key: "Escape", preventDefault() {} }));
+    assert.equal(isOpen, false);
+    assert.deepEqual(removed, ["open"]);
+
+    // Hostile event getters on icon keydown, container keydown, and focusout do not throw.
+    const hostileEvent = {
+        get key() {
+            throw new Error("key getter boom");
+        },
+        get relatedTarget() {
+            throw new Error("relatedTarget getter boom");
+        },
+    };
+    assert.doesNotThrow(() => icon.listeners.keydown[0](hostileEvent));
+    assert.doesNotThrow(() => container.listeners.keydown[0](hostileEvent));
+    assert.doesNotThrow(() => container.listeners.focusout[0](hostileEvent));
+
+    // Throwing panel.classList during click toggle does not escape.
+    Object.defineProperty(panel, "classList", {
+        configurable: true,
+        get() {
+            throw new Error("panel classList boom");
+        },
+    });
+    assert.doesNotThrow(() => icon.listeners.click[0]());
+
+    // 4. Throwing icon.parentElement getter does not abort initMetricsDisclosure().
+    const { context: ctx2, element: el2 } = loadApp();
+    Object.defineProperty(el2("metrics-icon"), "parentElement", {
+        configurable: true,
+        get() {
+            throw new Error("parentElement boom");
+        },
+    });
+    assert.doesNotThrow(() => ctx2.initMetricsDisclosure());
+});
+
+test("isMicOn() and isCameraOn() return false when button .hidden getters throw", () => {
+    const { context, element } = loadSession();
+    const micBtn = element("micBtn");
+    const cameraBtn = element("cameraBtn");
+
+    Object.defineProperty(micBtn, "hidden", {
+        configurable: true,
+        get() {
+            throw new Error("micBtn hidden boom");
+        },
+    });
+    Object.defineProperty(cameraBtn, "hidden", {
+        configurable: true,
+        get() {
+            throw new Error("cameraBtn hidden boom");
+        },
+    });
+
+    assert.equal(context.isMicOn(), false);
+    assert.equal(context.isCameraOn(), false);
+
+    // Fallback teardown/restart paths calling isMicOn()/isCameraOn() do not abort.
+    assert.doesNotThrow(() => context.AppState.geminiLiveApi.onTransportFallback());
+});
