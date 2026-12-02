@@ -712,8 +712,12 @@ function initDOMEventListeners() {
     // (backend/main.py) blocks them.
     const clickToOpen = (inputId) => () => {
         const input = AppUI.getElement(inputId);
-        if (input && typeof input.click === "function") {
-            input.click();
+        try {
+            if (input && typeof input.click === "function") {
+                input.click();
+            }
+        } catch (error) {
+            console.warn(`Could not open file picker for #${inputId}:`, error);
         }
     };
     /** @type {[string, string, (event: any) => void][]} */
@@ -740,21 +744,38 @@ function initDOMEventListeners() {
         [
             "#audioInterval",
             "change",
-            (event) => showIntervalUsed(event && event.target, AUDIO_INTERVAL_MS),
+            (event) => {
+                try {
+                    showIntervalUsed(event && event.target, AUDIO_INTERVAL_MS);
+                } catch {
+                    // Ignore hostile or partial change events.
+                }
+            },
         ],
         [
             "#videoInterval",
             "change",
-            (event) => showIntervalUsed(event && event.target, VIDEO_INTERVAL_MS),
+            (event) => {
+                try {
+                    showIntervalUsed(event && event.target, VIDEO_INTERVAL_MS);
+                } catch {
+                    // Ignore hostile or partial change events.
+                }
+            },
         ],
         [
             "#enableS2ST",
             "change",
-            (event) =>
-                AppUI.setSelectDisabled(
-                    "s2stTargetLanguage",
-                    !(event && event.target && event.target.checked)
-                ),
+            (event) => {
+                try {
+                    AppUI.setSelectDisabled(
+                        "s2stTargetLanguage",
+                        !(event && event.target && event.target.checked)
+                    );
+                } catch {
+                    // Ignore hostile or partial change events.
+                }
+            },
         ],
     ];
     if (typeof document !== "undefined" && document && typeof document.querySelector === "function") {
@@ -789,22 +810,45 @@ function initDOMEventListeners() {
         let pressOnBackdrop = false;
         let releaseOnBackdrop = false;
         addElementListener(brandedVoiceModal, "pointerdown", (event) => {
-            pressOnBackdrop = Boolean(event && event.target === brandedVoiceModal);
+            try {
+                pressOnBackdrop = Boolean(event && event.target === brandedVoiceModal);
+            } catch {
+                pressOnBackdrop = false;
+            }
         });
         addElementListener(brandedVoiceModal, "pointerup", (event) => {
-            releaseOnBackdrop = Boolean(event && event.target === brandedVoiceModal);
+            try {
+                releaseOnBackdrop = Boolean(event && event.target === brandedVoiceModal);
+            } catch {
+                releaseOnBackdrop = false;
+            }
         });
         addElementListener(brandedVoiceModal, "click", (event) => {
-            const close = Boolean(
-                event && event.target === brandedVoiceModal && pressOnBackdrop && releaseOnBackdrop
-            );
+            let close;
+            try {
+                close = Boolean(
+                    event && event.target === brandedVoiceModal && pressOnBackdrop && releaseOnBackdrop
+                );
+            } catch {
+                close = false;
+            }
             pressOnBackdrop = releaseOnBackdrop = false;
             if (close) closeModal();
         });
         // Escape in the message dialog on top of it doesn't reach here.
         addElementListener(brandedVoiceModal, "keydown", (event) => {
-            if (event && event.key === "Escape") {
-                if (typeof event.preventDefault === "function") event.preventDefault();
+            let isEscape;
+            try {
+                isEscape = Boolean(event && event.key === "Escape");
+            } catch {
+                return;
+            }
+            if (isEscape) {
+                try {
+                    if (typeof event.preventDefault === "function") event.preventDefault();
+                } catch {
+                    // Ignore hostile or partial keydown events.
+                }
                 closeModal();
             }
         });
@@ -833,8 +877,20 @@ function initDOMEventListeners() {
     const textMessage = AppUI.getControl("text-message");
     if (textMessage) {
         addElementListener(textMessage, "keydown", (event) => {
-            if (event && event.key === "Enter" && !event.shiftKey && !event.isComposing) {
-                if (typeof event.preventDefault === "function") event.preventDefault();
+            let shouldSend;
+            try {
+                shouldSend = Boolean(
+                    event && event.key === "Enter" && !event.shiftKey && !event.isComposing
+                );
+            } catch {
+                return;
+            }
+            if (shouldSend) {
+                try {
+                    if (typeof event.preventDefault === "function") event.preventDefault();
+                } catch {
+                    // Ignore hostile or partial keydown events.
+                }
                 newUserMessage();
             }
         });
@@ -3911,14 +3967,29 @@ function bufferToWave(abuffer) {
 }
 
 function downloadBlob(blob, filename) {
-    if (typeof document === "undefined" || !document || typeof document.createElement !== "function") return;
+    if (typeof document === "undefined" || !document) return;
     if (typeof URL === "undefined" || !URL || typeof URL.createObjectURL !== "function") return;
-    const a = document.createElement("a");
-    if (!a || typeof a.click !== "function") return;
+    /** @type {HTMLAnchorElement | null} */
+    let a;
+    try {
+        if (typeof document.createElement !== "function") return;
+        a = document.createElement("a");
+        if (!a || typeof a.click !== "function") return;
+    } catch (error) {
+        console.warn("Could not create download link:", error);
+        return;
+    }
+    if (!a) return;
     const url = URL.createObjectURL(blob);
-    const body = document.body;
+    /** @type {HTMLElement | null} */
+    let body = null;
     let appended = false;
     try {
+        try {
+            body = document.body;
+        } catch {
+            // Fall back to clicking the detached anchor when document.body throws.
+        }
         if (a.style) a.style.display = "none";
         a.href = url;
         a.download = filename;
@@ -3928,19 +3999,21 @@ function downloadBlob(blob, filename) {
         }
         a.click();
     } finally {
-        if (appended && a.parentNode !== null && body && typeof body.removeChild === "function") {
+        if (appended && body) {
             try {
-                body.removeChild(a);
+                if (a.parentNode !== null && typeof body.removeChild === "function") {
+                    body.removeChild(a);
+                }
             } catch {
                 // Element may already have been detached or moved.
             }
         }
-        if (typeof URL.revokeObjectURL === "function") {
-            try {
+        try {
+            if (typeof URL.revokeObjectURL === "function") {
                 URL.revokeObjectURL(url);
-            } catch {
-                // Ignore revocation errors so cleanup still completes.
             }
+        } catch {
+            // Ignore revocation errors so cleanup still completes.
         }
     }
 }

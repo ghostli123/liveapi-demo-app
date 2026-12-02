@@ -11601,3 +11601,281 @@ test("simulateFunctionResponse() returns { error } and delivers toolResponse whe
         },
     ]);
 });
+
+test("initDOMEventListeners() guards throwing clickToOpen(), #audioInterval/#videoInterval, and #enableS2ST callbacks", () => {
+    const warnings = [];
+    const bySelector = new Map();
+    const { context, document, element } = loadApp({
+        console: {
+            log() {},
+            warn: (...args) => warnings.push(args.map(String).join(" ")),
+            error() {},
+        },
+    });
+    const audioUploadBtn = fakeElement("audioUploadBtn");
+    const fcUploadBtn = fakeElement("fcUploadBtn");
+    const audioField = element("audioInterval");
+    const videoField = element("videoInterval");
+    const s2stToggle = element("enableS2ST");
+    const s2stLang = element("s2stTargetLanguage");
+    bySelector.set("#audioUploadBtn", audioUploadBtn);
+    bySelector.set("#fcUploadBtn", fcUploadBtn);
+    bySelector.set("#audioInterval", audioField);
+    bySelector.set("#videoInterval", videoField);
+    bySelector.set("#enableS2ST", s2stToggle);
+    document.querySelector = (selector) => bySelector.get(selector) ?? null;
+
+    context.initDOMEventListeners();
+
+    // 1. clickToOpen() catches throwing input.click() and throwing click getters.
+    element("audioFileInput").click = () => {
+        throw new Error("picker boom");
+    };
+    Object.defineProperty(element("fcFileInput"), "click", {
+        configurable: true,
+        get() {
+            throw new Error("click getter boom");
+        },
+    });
+    assert.doesNotThrow(() => audioUploadBtn.listeners.click[0]());
+    assert.doesNotThrow(() => fcUploadBtn.listeners.click[0]());
+    assert.ok(warnings.some((w) => w.includes("Could not open file picker for #audioFileInput")));
+    assert.ok(warnings.some((w) => w.includes("Could not open file picker for #fcFileInput")));
+
+    let opened = 0;
+    element("audioFileInput").click = () => {
+        opened++;
+    };
+    audioUploadBtn.listeners.click[0]();
+    assert.equal(opened, 1);
+
+    // 2. #audioInterval and #videoInterval listeners catch throwing event.target getters.
+    const throwingTargetEvent = {
+        get target() {
+            throw new Error("target boom");
+        },
+    };
+    assert.doesNotThrow(() => audioField.listeners.change[0](throwingTargetEvent));
+    assert.doesNotThrow(() => videoField.listeners.change[0](throwingTargetEvent));
+    audioField.value = "99999";
+    audioField.listeners.change[0]({ target: audioField });
+    assert.equal(audioField.value, "1000");
+
+    // 3. #enableS2ST catches throwing event.target and event.target.checked without flipping state.
+    s2stToggle.listeners.change[0]({ target: { checked: true } });
+    assert.equal(s2stLang.disabled, false);
+    assert.doesNotThrow(() => s2stToggle.listeners.change[0](throwingTargetEvent));
+    assert.doesNotThrow(() =>
+        s2stToggle.listeners.change[0]({
+            target: {
+                get checked() {
+                    throw new Error("checked boom");
+                },
+            },
+        })
+    );
+    assert.equal(s2stLang.disabled, false);
+    s2stToggle.listeners.change[0]({ target: { checked: false } });
+    assert.equal(s2stLang.disabled, true);
+});
+
+test("initDOMEventListeners() guards throwing #brandedVoiceModal and #text-message event accessors and preventDefault()", () => {
+    const { context, element } = loadApp();
+    context.initDOMEventListeners();
+
+    const modal = element("brandedVoiceModal");
+    const throwingTargetEvent = {
+        get target() {
+            throw new Error("target boom");
+        },
+    };
+
+    // 1. Throwing pointerdown/pointerup/click targets reset backdrop state without closing the modal.
+    context.openModal();
+    assert.equal(modal.style.display, "flex");
+    modal.listeners.pointerdown[0]({ target: modal });
+    modal.listeners.pointerup[0]({ target: modal });
+    assert.doesNotThrow(() => modal.listeners.click[0](throwingTargetEvent));
+    assert.equal(modal.style.display, "flex");
+    // Stale press/release flags must be cleared after the throwing click.
+    modal.listeners.click[0]({ target: modal });
+    assert.equal(modal.style.display, "flex");
+
+    modal.listeners.pointerdown[0]({ target: modal });
+    assert.doesNotThrow(() => modal.listeners.pointerdown[0](throwingTargetEvent));
+    modal.listeners.pointerup[0]({ target: modal });
+    modal.listeners.click[0]({ target: modal });
+    assert.equal(modal.style.display, "flex");
+
+    modal.listeners.pointerdown[0]({ target: modal });
+    modal.listeners.pointerup[0]({ target: modal });
+    assert.doesNotThrow(() => modal.listeners.pointerup[0](throwingTargetEvent));
+    modal.listeners.click[0]({ target: modal });
+    assert.equal(modal.style.display, "flex");
+
+    // 2. Modal keydown catches throwing key getters and still closes on Escape when preventDefault throws.
+    assert.doesNotThrow(() =>
+        modal.listeners.keydown[0]({
+            get key() {
+                throw new Error("key boom");
+            },
+        })
+    );
+    assert.equal(modal.style.display, "flex");
+    assert.doesNotThrow(() =>
+        modal.listeners.keydown[0]({
+            key: "Escape",
+            preventDefault() {
+                throw new Error("preventDefault boom");
+            },
+        })
+    );
+    assert.equal(modal.style.display, "none");
+
+    // 3. #text-message keydown catches throwing key/modifier getters and still sends when preventDefault throws.
+    const textMessage = element("text-message");
+    context.AppState.geminiLiveApi.isSetupComplete = true;
+    textMessage.value = "hello";
+    for (const badEvent of [
+        {
+            get key() {
+                throw new Error("key boom");
+            },
+        },
+        {
+            key: "Enter",
+            get shiftKey() {
+                throw new Error("shiftKey boom");
+            },
+        },
+        {
+            key: "Enter",
+            shiftKey: false,
+            get isComposing() {
+                throw new Error("isComposing boom");
+            },
+        },
+    ]) {
+        assert.doesNotThrow(() => textMessage.listeners.keydown[0](badEvent));
+    }
+    assert.equal(context.AppState.geminiLiveApi.sent.length, 0);
+
+    assert.doesNotThrow(() =>
+        textMessage.listeners.keydown[0]({
+            key: "Enter",
+            shiftKey: false,
+            isComposing: false,
+            preventDefault() {
+                throw new Error("preventDefault boom");
+            },
+        })
+    );
+    assert.deepEqual(context.AppState.geminiLiveApi.sent, [["text", "hello"]]);
+});
+
+test("downloadBlob() guards throwing document.createElement(), document.body, parentNode, and URL.revokeObjectURL getters without leaking URLs", () => {
+    const warnings = [];
+    const urls = { created: [], revoked: [] };
+    const { context, document } = loadApp({
+        console: {
+            log() {},
+            warn: (...args) => warnings.push(args.map(String).join(" ")),
+            error() {},
+        },
+        URL: {
+            createObjectURL(blob) {
+                urls.created.push(blob);
+                return `blob:${urls.created.length}`;
+            },
+            revokeObjectURL(url) {
+                urls.revoked.push(url);
+            },
+        },
+    });
+
+    // 1. Throwing document.createElement() and throwing a.click getter return before creating a blob URL.
+    document.createElement = () => {
+        throw new Error("createElement boom");
+    };
+    assert.doesNotThrow(() => context.downloadBlob("blob-create-err", "a.mp4"));
+    assert.equal(urls.created.length, 0);
+
+    document.createElement = () => ({
+        get click() {
+            throw new Error("click getter boom");
+        },
+    });
+    assert.doesNotThrow(() => context.downloadBlob("blob-click-getter-err", "a.mp4"));
+    assert.equal(urls.created.length, 0);
+    assert.ok(warnings.filter((w) => w.includes("Could not create download link")).length >= 2);
+
+    // 2. Throwing document.body getter still clicks the detached anchor and revokes the blob URL.
+    let detachedClicks = 0;
+    document.createElement = () => {
+        const a = fakeElement("");
+        a.click = () => {
+            detachedClicks++;
+        };
+        return a;
+    };
+    Object.defineProperty(document, "body", {
+        configurable: true,
+        get() {
+            throw new Error("body getter boom");
+        },
+    });
+    assert.doesNotThrow(() => context.downloadBlob("blob-body-err", "b.mp4"));
+    assert.equal(detachedClicks, 1);
+    assert.deepEqual(urls.revoked, ["blob:1"]);
+
+    // 3. Throwing a.parentNode getter in finally still revokes the blob URL.
+    const bodyChildren = [];
+    Object.defineProperty(document, "body", {
+        configurable: true,
+        writable: true,
+        value: {
+            appendChild(node) {
+                bodyChildren.push(node);
+                return node;
+            },
+            removeChild(node) {
+                const idx = bodyChildren.indexOf(node);
+                if (idx !== -1) bodyChildren.splice(idx, 1);
+                return node;
+            },
+        },
+    });
+    document.createElement = () => {
+        const a = fakeElement("");
+        a.click = () => {};
+        Object.defineProperty(a, "parentNode", {
+            configurable: true,
+            get() {
+                throw new Error("parentNode getter boom");
+            },
+        });
+        return a;
+    };
+    assert.doesNotThrow(() => context.downloadBlob("blob-parent-err", "c.mp4"));
+    assert.deepEqual(urls.revoked, ["blob:1", "blob:2"]);
+
+    // 4. Throwing URL.revokeObjectURL getter still detaches the anchor without throwing.
+    document.createElement = () => {
+        const a = fakeElement("");
+        a.click = () => {};
+        a.parentNode = document.body;
+        return a;
+    };
+    bodyChildren.length = 0;
+    context.URL = {
+        createObjectURL(blob) {
+            urls.created.push(blob);
+            return `blob:${urls.created.length}`;
+        },
+        get revokeObjectURL() {
+            throw new Error("revoke getter boom");
+        },
+    };
+    assert.doesNotThrow(() => context.downloadBlob("blob-revoke-getter-err", "d.mp4"));
+    assert.equal(bodyChildren.length, 0);
+});
