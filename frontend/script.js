@@ -1520,7 +1520,9 @@ function handleReceiveResponse(messageResponse) {
             const model = resolvedModel || configuredModel || "unknown model";
             const endPoint =
                 (api && typeof api.endPoint === "string" ? api.endPoint.trim() : "") || "unknown endpoint";
-            newSystemMessage(`Setup complete: ${model} on ${endPoint} over ${transport}${session}.`);
+            runCleanupStep("report setup complete in chat", () =>
+                newSystemMessage(`Setup complete: ${model} on ${endPoint} over ${transport}${session}.`)
+            );
             AppUI.setText("server-session-id", sessionId || "--");
             startConnectionTimer();
             break;
@@ -2016,7 +2018,9 @@ async function simulateFunctionResponse(funcCall, sessionId, webSocket, call) {
             currentApi.webSocket === webSocket &&
             currentApi.sessionId === sessionId
         ) {
-            newErrorMessage(`Function ${funcCall.name} failed: ${message}`);
+            runCleanupStep("report function error in chat", () =>
+                newErrorMessage(`Function ${funcCall.name} failed: ${message}`)
+            );
         }
         // Answer anyway: with BLOCKING tools the model waits for a response.
         return { error: message };
@@ -2072,7 +2076,9 @@ async function handleFunctionCallRequest(functionCalls) {
             } catch {
                 argsText = "{}";
             }
-            newSystemMessage(`Function call: ${funcCall.name}(${argsText})`);
+            runCleanupStep("report function call in chat", () =>
+                newSystemMessage(`Function call: ${funcCall.name}(${argsText})`)
+            );
             const call = { controller: new AbortController(), cancelled: false };
             calls.push(call);
             activeFunctionCalls.add(call.controller);
@@ -2122,9 +2128,11 @@ async function handleFunctionCallRequest(functionCalls) {
         if (!disconnected && !allCancelled) {
             console.warn("Dropping responses to calls from a previous connection.");
             if (AppUI.isHidden("disconnected")) {
-                newSystemMessage(
-                    "The connection was replaced while function calls were running, so their " +
-                    "results weren't sent. Ask again if the model is waiting for them."
+                runCleanupStep("report dropped function calls in chat", () =>
+                    newSystemMessage(
+                        "The connection was replaced while function calls were running, so their " +
+                        "results weren't sent. Ask again if the model is waiting for them."
+                    )
                 );
             }
         }

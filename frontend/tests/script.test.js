@@ -4492,7 +4492,7 @@ test("handleFunctionCallRequest ignores malformed entries and runs valid ones wi
 });
 
 test("handleReceiveResponse catches unexpected rejections from handleFunctionCallRequest and cleans up", async () => {
-    const { context, api, posts, errors, element, controllers } = loadFunctionCalls();
+    const { context, api, posts, errors, controllers } = loadFunctionCalls();
     const unhandled = [];
     const onUnhandled = (reason) => unhandled.push(reason);
     process.on("unhandledRejection", onUnhandled);
@@ -4514,10 +4514,14 @@ test("handleReceiveResponse catches unexpected rejections from handleFunctionCal
             `expected logged error, got ${JSON.stringify(errors)}`
         );
 
-        // If chat rendering throws mid-batch, already-registered calls are still cleaned up.
-        let calls = 0;
-        element("text-chat").appendChild = () => {
-            if (++calls === 2) throw new Error("dom boom");
+        // If an unexpected setup error throws mid-batch, already-registered calls are still cleaned up.
+        const BaseAbortController = context.AbortController;
+        let created = 0;
+        context.AbortController = class FailingAbortController extends BaseAbortController {
+            constructor() {
+                if (++created === 2) throw new Error("controller boom");
+                super();
+            }
         };
         context.handleReceiveResponse({
             type: "FUNCTION_CALL",
@@ -4530,8 +4534,11 @@ test("handleReceiveResponse catches unexpected rejections from handleFunctionCal
         assert.equal(posts.length, 1, "failed setup must not start simulator requests");
         assert.equal(controllers.length, 2);
         assert.ok(
-            errors.some((line) => line.includes("Failed to handle function call request:") && line.includes("dom boom")),
-            `expected logged dom boom error, got ${JSON.stringify(errors)}`
+            errors.some(
+                (line) =>
+                    line.includes("Failed to handle function call request:") && line.includes("controller boom")
+            ),
+            `expected logged controller boom error, got ${JSON.stringify(errors)}`
         );
         // Neither cancellation nor endSession should touch c2's controller if it was cleaned up.
         context.handleReceiveResponse({ type: "FUNCTION_CALL_CANCELLATION", data: ["c2"] });
@@ -11477,4 +11484,120 @@ test("addMessageToChat() and appendTranscript() isolate throwing scrollHeight/sc
         throw new Error("appendChild boom");
     };
     assert.throws(() => context.addMessageToChat("fail", "error"), /appendChild boom/);
+});
+
+test("handleReceiveResponse() SETUP COMPLETE updates #server-session-id and starts connection timer when chat writes throw", () => {
+    const errors = [];
+    const clock = { now: 1000 };
+    const intervals = new Map();
+    let nextId = 1;
+    const { context, element } = loadApp({
+        performance: { now: () => clock.now },
+        setInterval: (fn) => {
+            const id = nextId++;
+            intervals.set(id, fn);
+            return id;
+        },
+        clearInterval: (id) => intervals.delete(id),
+        console: {
+            log() {},
+            warn() {},
+            error: (...args) => errors.push(args.map(String).join(" ")),
+        },
+    });
+    element("text-chat").appendChild = () => {
+        throw new Error("chat append boom");
+    };
+
+    assert.doesNotThrow(() =>
+        context.handleReceiveResponse({ type: "SETUP COMPLETE", sessionId: "  sess-99  " })
+    );
+    assert.equal(element("server-session-id").textContent, "sess-99");
+    assert.equal(element("connection-age").textContent, "0:00");
+    assert.equal(intervals.size, 1);
+
+    clock.now = 65000;
+    for (const run of intervals.values()) run();
+    assert.equal(element("connection-age").textContent, "1:04");
+    assert.ok(errors.some((e) => e.includes("report setup complete in chat")));
+});
+
+test("handleFunctionCallRequest() executes calls and resolves cleanly on replaced connections when chat writes throw", async () => {
+    const { context, api, posts, errors, element } = loadFunctionCalls();
+    element("text-chat").appendChild = () => {
+        throw new Error("chat append boom");
+    };
+
+    // 1. Throwing chat write does not abort function-call registration, simulation, or toolResponse.
+    const done = context.handleFunctionCallRequest([
+        { id: "c1", name: "lookup", args: { q: 1 } },
+        { id: "c2", name: "save", args: { x: 2 } },
+    ]);
+    assert.equal(posts.length, 1);
+    assert.equal(posts[0].name, "lookup");
+    posts[0].resolve({ value: "ok-1" });
+    await settle();
+    assert.equal(posts.length, 2);
+    assert.equal(posts[1].name, "save");
+    posts[1].resolve({ value: "ok-2" });
+    await assert.doesNotReject(() => done);
+
+    assert.deepEqual(JSON.parse(JSON.stringify(api.sent)), [
+        {
+            toolResponse: {
+                functionResponses: [
+                    { id: "c1", name: "lookup", response: { result: { value: "ok-1" } } },
+                    { id: "c2", name: "save", response: { result: { value: "ok-2" } } },
+                ],
+            },
+        },
+    ]);
+    assert.ok(errors.some((e) => e.includes("report function call in chat")));
+
+    // 2. Throwing chat write on a replaced connection still resolves cleanly without rejecting.
+    element("disconnected").hidden = true;
+    const replaced = context.handleFunctionCallRequest([{ id: "c3", name: "slow", args: {} }]);
+    assert.equal(posts.length, 3);
+    api.webSocket = {};
+    posts[2].resolve({ value: "late" });
+    await assert.doesNotReject(() => replaced);
+    assert.equal(api.sent.length, 1, "replaced connection must not send stale toolResponse");
+    assert.ok(errors.some((e) => e.includes("report dropped function calls in chat")));
+});
+
+test("simulateFunctionResponse() returns { error } and delivers toolResponse when error chat write throws", async () => {
+    const { context, api, posts, timers, errors, element } = loadFunctionCalls();
+    element("text-chat").appendChild = () => {
+        throw new Error("chat append boom");
+    };
+
+    // 1. Direct call returns { error } instead of rejecting when newErrorMessage() throws.
+    const directCall = { controller: new context.AbortController(), cancelled: false };
+    const directPromise = context.simulateFunctionResponse(
+        { id: "c1", name: "lookup", args: {} },
+        api.sessionId,
+        api.webSocket,
+        directCall
+    );
+    assert.equal(posts.length, 1);
+    posts[0].reject(new Error("backend 500"));
+    const directResult = await directPromise;
+    assert.deepEqual(JSON.parse(JSON.stringify(directResult)), { error: "backend 500" });
+    assert.equal(timers[0].cleared, true);
+    assert.ok(errors.some((e) => e.includes("report function error in chat")));
+
+    // 2. Through handleFunctionCallRequest(), the BLOCKING tool still receives its error toolResponse.
+    const batch = context.handleFunctionCallRequest([{ id: "c2", name: "failCall", args: {} }]);
+    assert.equal(posts.length, 2);
+    posts[1].reject(new Error("simulator unavailable"));
+    await assert.doesNotReject(() => batch);
+    assert.deepEqual(JSON.parse(JSON.stringify(api.sent)), [
+        {
+            toolResponse: {
+                functionResponses: [
+                    { id: "c2", name: "failCall", response: { error: "simulator unavailable" } },
+                ],
+            },
+        },
+    ]);
 });
