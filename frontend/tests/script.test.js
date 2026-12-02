@@ -148,7 +148,9 @@ function loadApp(globals = {}, { radios = [] } = {}) {
         "restoreSettings",
         "handleEnvironmentChange",
         "handleModelChange",
+        "newSystemMessage",
         "newUserMessage",
+        "startAudioInput",
         "turnBtnClick",
         "micOffBtnClick",
         "handleFunctionCallRequest",
@@ -7925,4 +7927,179 @@ test("getResponseModalityRadios() and setAvatarImage() guard missing querySelect
         element("dialogMessage").textContent,
         /Could not load the sample avatar image: use a PNG, JPEG or WebP image\./
     );
+});
+
+test("startAudioInput() isolates throwing recordChunk(), missing geminiLiveApi, and missing audio managers", async () => {
+    // 1. Throwing recordChunk() does not abort switching to the new microphone.
+    const errors = [];
+    const startedStreams = [];
+    const intervals = [];
+    const { context, element } = loadApp({
+        console: { error: (...args) => errors.push(args.join(" ")), warn() {}, log() {} },
+    });
+    const api = context.AppState.geminiLiveApi;
+    api.transportMode = "websocket";
+    api.isSetupComplete = true;
+    const fakeStream = { id: "new-mic-stream" };
+    context.AppState.liveAudioInputManager.processor = { id: "old-proc" };
+    context.AppState.liveAudioInputManager.stream = fakeStream;
+    context.AppState.liveAudioInputManager.recordChunk = () => {
+        throw new Error("flush boom");
+    };
+    context.AppState.liveAudioInputManager.updateAudioInterval = async (value) => {
+        intervals.push(value);
+        context.AppState.liveAudioInputManager.processor = { id: "new-proc" };
+    };
+    context.AppState.micLevelMeter.start = (stream) => startedStreams.push(stream);
+    element("micBtn").hidden = false;
+    element("audioSource").value = "mic-2";
+    element("audioInterval").value = "250";
+    element("dialogMessage").textContent = "";
+
+    const switched = await context.startAudioInput();
+    assert.equal(switched, true);
+    assert.equal(context.AppState.liveAudioInputManager.deviceId, "mic-2");
+    assert.deepEqual(intervals, ["250"]);
+    assert.equal(context.AppState.wsAudioStreamActive, true);
+    assert.deepEqual(startedStreams, [fakeStream]);
+    assert.equal(element("dialogMessage").textContent, "");
+    assert.ok(errors.some((line) => /Cleanup step failed \(startAudioInput recordChunk\)/.test(line)));
+
+    // 2. Re-entrant mic stop during recordChunk() aborts before updateAudioInterval().
+    let updateCalled = false;
+    context.AppState.liveAudioInputManager.recordChunk = () => {
+        context.AppState.micAttempt++;
+    };
+    context.AppState.liveAudioInputManager.updateAudioInterval = async () => {
+        updateCalled = true;
+    };
+    assert.equal(await context.startAudioInput(), false);
+    assert.equal(updateCalled, false);
+
+    // 3. Missing AppState.geminiLiveApi before and after updateAudioInterval() does not throw.
+    context.AppState.geminiLiveApi = null;
+    context.AppState.wsAudioStreamActive = false;
+    context.AppState.liveAudioInputManager.processor = { id: "proc" };
+    context.AppState.liveAudioInputManager.recordChunk = () => {};
+    context.AppState.liveAudioInputManager.updateAudioInterval = async () => {};
+    assert.equal(await context.startAudioInput(), true);
+    assert.equal(context.AppState.wsAudioStreamActive, false);
+
+    // 4. Clearing AppState.liveAudioInputManager mid-await does not throw reading processor or stream.
+    const capturedManager = context.AppState.liveAudioInputManager;
+    capturedManager.updateAudioInterval = async () => {
+        context.AppState.liveAudioInputManager = null;
+    };
+    assert.equal(await context.startAudioInput(), true);
+
+    // 5. Missing liveAudioInputManager fails cleanly with a modal and mic-off state.
+    element("dialogMessage").textContent = "";
+    element("micBtn").hidden = false;
+    assert.equal(await context.startAudioInput(), false);
+    assert.equal(element("micBtn").hidden, true);
+    assert.match(element("dialogMessage").textContent, /Microphone input is not available/);
+
+    // 6. WebRTC manager without startMicrophone fails cleanly with a modal.
+    context.AppState.geminiLiveApi = { transportMode: "webrtc", webRtcManager: {} };
+    element("dialogMessage").textContent = "";
+    element("micBtn").hidden = false;
+    assert.equal(await context.startAudioInput(), false);
+    assert.equal(element("micBtn").hidden, true);
+    assert.match(element("dialogMessage").textContent, /Microphone input is not available/);
+});
+
+test("handleEnvironmentChange() and handleModelChange() still sync transport and save settings on partial DOM", () => {
+    // 1. Missing #liveApiModel: handleEnvironmentChange() still syncs transportMode and saves settings.
+    const items1 = new Map();
+    const app1 = loadApp({ localStorage: fakeStorage(items1) });
+    app1.element("envApiHost").value = "prod";
+    app1.element("transportMode").value = "webrtc";
+    const origGetControl1 = app1.context.AppUI.getControl.bind(app1.context.AppUI);
+    app1.context.AppUI.getControl = (id) => (id === "liveApiModel" ? null : origGetControl1(id));
+
+    app1.context.handleEnvironmentChange();
+    assert.equal(app1.element("transportMode").value, "websocket");
+    assert.equal(app1.context.AppState.preferredTransport, "webrtc");
+    const savedProd = JSON.parse(items1.get("liveapi-demo-settings"));
+    assert.equal(savedProd.envApiHost, "prod");
+    assert.equal(savedProd.transportMode, "websocket");
+    assert.equal(savedProd.preferredTransport, "webrtc");
+
+    // Switching back restores preferredTransport and saves again even without #liveApiModel.
+    app1.element("envApiHost").value = "autopush";
+    app1.context.handleEnvironmentChange();
+    assert.equal(app1.element("transportMode").value, "webrtc");
+    const savedAutopush = JSON.parse(items1.get("liveapi-demo-settings"));
+    assert.equal(savedAutopush.envApiHost, "autopush");
+    assert.equal(savedAutopush.transportMode, "webrtc");
+
+    // 2. Missing #envApiHost: handleModelChange() updates #location and still calls saveSettings().
+    const items2 = new Map();
+    const app2 = loadApp({ localStorage: fakeStorage(items2) });
+    app2.element("liveApiModel").value = "gemini-3.5-live-early-exp";
+    app2.element("location").value = "europe-west1";
+    const origGetControl2 = app2.context.AppUI.getControl.bind(app2.context.AppUI);
+    app2.context.AppUI.getControl = (id) => (id === "envApiHost" ? null : origGetControl2(id));
+
+    app2.context.handleModelChange();
+    assert.equal(app2.element("location").value, "us-central1");
+    const savedModel = JSON.parse(items2.get("liveapi-demo-settings"));
+    assert.equal(savedModel.location, "us-central1");
+    assert.equal(savedModel.liveApiModel, "gemini-3.5-live-early-exp");
+});
+
+test("newSystemMessage() guards malformed repeat counts and partial-DOM chat elements", () => {
+    const { context, document, element } = loadApp();
+    const textChat = element("text-chat");
+    const children = [];
+    textChat.appendChild = (node) => {
+        children.push(node);
+        textChat.lastElementChild = node;
+    };
+    const origCreate = document.createElement;
+    document.createElement = (tag) => {
+        const el = origCreate(tag);
+        Object.defineProperty(el, "className", {
+            get() {
+                return [...el.classList.names].join(" ");
+            },
+            set(value) {
+                el.classList.names = new Set(String(value).split(/\s+/).filter(Boolean));
+            },
+        });
+        return el;
+    };
+
+    // 1. Normal repeat collapses and increments count.
+    const first = context.newSystemMessage("Interrupted.");
+    assert.equal(first.textContent, "Interrupted.");
+    assert.equal(context.newSystemMessage("Interrupted."), first);
+    assert.equal(first.dataset.count, "2");
+    assert.equal(first.textContent, "Interrupted. (×2)");
+    assert.equal(context.newSystemMessage("Interrupted."), first);
+    assert.equal(first.dataset.count, "3");
+    assert.equal(first.textContent, "Interrupted. (×3)");
+
+    // 2. Malformed dataset.count values fall back to 1 -> 2 instead of producing NaN/Infinity/invalid counts.
+    for (const badCount of ["NaN", "abc", "", "0", "-3", "1.5", "Infinity", "1e300"]) {
+        first.dataset.count = badCount;
+        assert.equal(context.newSystemMessage("Interrupted."), first);
+        assert.equal(first.dataset.count, "2", `malformed count ${JSON.stringify(badCount)} should reset to 2`);
+        assert.equal(first.textContent, "Interrupted. (×2)");
+    }
+
+    // 3. Partial-DOM lastElementChild lacking classList, classList.contains, or dataset appends cleanly.
+    textChat.lastElementChild = {};
+    const afterEmpty = context.newSystemMessage("Reconnected.");
+    assert.equal(afterEmpty.textContent, "Reconnected.");
+    textChat.lastElementChild = { classList: {} };
+    const afterNoContains = context.newSystemMessage("Reconnected.");
+    assert.equal(afterNoContains.textContent, "Reconnected.");
+    textChat.lastElementChild = { classList: { contains: () => true } };
+    const afterNoDataset = context.newSystemMessage("Reconnected.");
+    assert.equal(afterNoDataset.textContent, "Reconnected.");
+
+    // 4. Partial-DOM created element without dataset does not throw.
+    document.createElement = () => ({ className: "", textContent: "" });
+    assert.doesNotThrow(() => context.newSystemMessage("No dataset."));
 });

@@ -713,20 +713,21 @@ const PROD_US_REP_MODEL = "gemini-3.8-live";
 function handleEnvironmentChange() {
     const envVal = AppUI.getValue("envApiHost");
     const modelSelect = AppUI.getControl("liveApiModel");
-    if (!modelSelect) return;
-    const isCommon = isCommonEnvironment(envVal);
-    const currentModel = modelSelect.value;
-    if (envVal === "prod-us-rep") {
-        modelSelect.value = PROD_US_REP_MODEL;
-    } else if (!isCommon && COMMON_ONLY_MODELS.has(currentModel)) {
-        modelSelect.value = "gemini-3.1-flash-live-preview-04-2026";
-    } else if (isCommon && !COMMON_ONLY_MODELS.has(currentModel)) {
-        modelSelect.value = "live_avatar_v2_rev25_rc2";
-    } else if (
-        US_CENTRAL1_REGIONAL_ONLY_MODELS.has(currentModel) &&
-        (envVal === "autopush-us-rep" || envVal === "staging-us-rep")
-    ) {
-        modelSelect.value = "gemini-3.1-flash-live-preview-04-2026";
+    if (modelSelect) {
+        const isCommon = isCommonEnvironment(envVal);
+        const currentModel = typeof modelSelect.value === "string" ? modelSelect.value : "";
+        if (envVal === "prod-us-rep") {
+            modelSelect.value = PROD_US_REP_MODEL;
+        } else if (!isCommon && COMMON_ONLY_MODELS.has(currentModel)) {
+            modelSelect.value = "gemini-3.1-flash-live-preview-04-2026";
+        } else if (isCommon && !COMMON_ONLY_MODELS.has(currentModel)) {
+            modelSelect.value = "live_avatar_v2_rev25_rc2";
+        } else if (
+            US_CENTRAL1_REGIONAL_ONLY_MODELS.has(currentModel) &&
+            (envVal === "autopush-us-rep" || envVal === "staging-us-rep")
+        ) {
+            modelSelect.value = "gemini-3.1-flash-live-preview-04-2026";
+        }
     }
     syncTransportForEnvironment(envVal);
     saveSettings(); // Programmatic changes don't fire change events.
@@ -744,16 +745,17 @@ function handleModelChange() {
     }
 
     const envSelect = AppUI.getControl("envApiHost");
-    if (!envSelect) return;
-    const envVal = envSelect.value;
-    if (envVal === "staging-us-rep" || envVal === "staging-common") {
-        envSelect.value = "staging";
-    } else if (envVal === "autopush-us-rep" || isCommonEnvironment(envVal)) {
-        envSelect.value = "autopush";
-    } else if (envVal === "prod-us-rep") {
-        envSelect.value = "prod";
+    if (envSelect) {
+        const envVal = typeof envSelect.value === "string" ? envSelect.value : "";
+        if (envVal === "staging-us-rep" || envVal === "staging-common") {
+            envSelect.value = "staging";
+        } else if (envVal === "autopush-us-rep" || isCommonEnvironment(envVal)) {
+            envSelect.value = "autopush";
+        } else if (envVal === "prod-us-rep") {
+            envSelect.value = "prod";
+        }
+        syncTransportForEnvironment(typeof envSelect.value === "string" ? envSelect.value : "");
     }
-    syncTransportForEnvironment(envSelect.value);
     saveSettings(); // Programmatic changes don't fire change events.
 }
 
@@ -1677,13 +1679,23 @@ function newSystemMessage(message) {
     // Collapse repeats (e.g. several interruptions in a row) into a count.
     const textChat = AppUI.getElement("text-chat");
     const last = /** @type {HTMLElement | null} */ (textChat && textChat.lastElementChild);
-    if (last && last.classList.contains("chat-system") && last.dataset.message === message) {
-        last.dataset.count = String(Number(last.dataset.count || 1) + 1);
-        last.textContent = `${message} (×${last.dataset.count})`;
+    if (
+        last &&
+        last.classList &&
+        typeof last.classList.contains === "function" &&
+        last.classList.contains("chat-system") &&
+        last.dataset &&
+        last.dataset.message === message
+    ) {
+        const rawCount = Number(last.dataset.count);
+        const prevCount = Number.isSafeInteger(rawCount) && rawCount >= 1 ? rawCount : 1;
+        const nextCount = prevCount + 1;
+        last.dataset.count = String(nextCount);
+        last.textContent = `${message} (×${nextCount})`;
         return last;
     }
     const line = addMessageToChat(message, "system");
-    if (line) line.dataset.message = message;
+    if (line && line.dataset) line.dataset.message = message;
     return line;
 }
 
@@ -1800,24 +1812,37 @@ async function startAudioInput() {
     try {
         const webRtcManager = webRtcManagerIfActive();
         if (webRtcManager) {
+            if (typeof webRtcManager.startMicrophone !== "function") {
+                throw new Error("Microphone input is not available");
+            }
             await webRtcManager.startMicrophone(deviceId);
         } else {
+            const audioInput = AppState.liveAudioInputManager;
+            if (!audioInput || typeof audioInput.updateAudioInterval !== "function") {
+                throw new Error("Microphone input is not available");
+            }
             // Switching mics: keep the open WebSocket stream marked active
             // across disconnectMicrophone() and send what the old mic captured.
-            if (AppState.liveAudioInputManager.processor && AppState.geminiLiveApi.isSetupComplete) {
+            if (audioInput.processor && AppState.geminiLiveApi?.isSetupComplete) {
                 AppState.wsAudioStreamActive = true;
             }
-            AppState.liveAudioInputManager.recordChunk();
-            AppState.liveAudioInputManager.deviceId = deviceId;
-            await AppState.liveAudioInputManager.updateAudioInterval(AppUI.getValue("audioInterval"));
+            runCleanupStep("startAudioInput recordChunk", () => {
+                if (typeof audioInput.recordChunk === "function") {
+                    audioInput.recordChunk();
+                }
+            });
             if (attempt !== AppState.micAttempt) return false;
-            if (AppState.liveAudioInputManager.processor && AppState.geminiLiveApi.isSetupComplete) {
+            audioInput.deviceId = deviceId;
+            await audioInput.updateAudioInterval(AppUI.getValue("audioInterval"));
+            if (attempt !== AppState.micAttempt) return false;
+            if (AppState.liveAudioInputManager?.processor && AppState.geminiLiveApi?.isSetupComplete) {
                 AppState.wsAudioStreamActive = true;
             }
         }
         if (attempt !== AppState.micAttempt) return false;
         if (isMicOn()) {
-            startMicLevelMeter(webRtcManager ? webRtcManager.micStream : AppState.liveAudioInputManager.stream);
+            const stream = webRtcManager ? webRtcManager.micStream : AppState.liveAudioInputManager?.stream;
+            startMicLevelMeter(stream);
         }
         // Device names are only visible once the user has granted access.
         refreshDeviceLists();
