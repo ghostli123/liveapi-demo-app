@@ -1187,8 +1187,9 @@ function addBrandedVoice(name, base64) {
 }
 
 function selectBrandedVoice() {
-    const dropdown = AppUI.getControl("voice-dropdown");
-    AppState.customVoiceBase64 = (dropdown && BrandedVoices.get(dropdown.value)) || "";
+    const selected = AppUI.getValue("voice-dropdown");
+    const voice = selected ? BrandedVoices.get(selected) : "";
+    AppState.customVoiceBase64 = typeof voice === "string" ? voice : "";
 }
 
 // --- Custom avatar image ---
@@ -1383,9 +1384,18 @@ function getResponseModalityRadios() {
 function getSelectedResponseModality() {
     let selectedValue = "VIDEO";
     for (const radioButton of getResponseModalityRadios()) {
-        if (radioButton.checked && typeof radioButton.value === "string" && radioButton.value) {
-            selectedValue = radioButton.value;
-            break;
+        try {
+            if (!radioButton.checked) continue;
+            const value = radioButton.value;
+            if (typeof value === "string") {
+                const trimmed = value.trim();
+                if (trimmed) {
+                    selectedValue = trimmed;
+                    break;
+                }
+            }
+        } catch {
+            // Skip radio controls whose checked/value getters throw.
         }
     }
     return selectedValue;
@@ -1740,7 +1750,11 @@ async function handleSessionResumptionReconnect() {
         AppState.wsAudioStreamActive = false; // The new connection has no audio stream yet.
         showHearingUser(false); // Nor the speech: its ACTIVITY_END won't come.
         resetLatencyTurn();
-        if (api.transportMode !== "webrtc" && AppState.liveVideoOutputManager) {
+        if (
+            api.transportMode !== "webrtc" &&
+            AppState.liveVideoOutputManager &&
+            typeof AppState.liveVideoOutputManager.initMediaSource === "function"
+        ) {
             // The new connection streams a new MP4, which needs a fresh MediaSource.
             AppState.liveVideoOutputManager.initMediaSource();
         }

@@ -142,6 +142,7 @@ function loadApp(globals = {}, { radios = [] } = {}) {
         "bufferToWave",
         "toVoiceSample",
         "addBrandedVoice",
+        "selectBrandedVoice",
         "BrandedVoices",
         "handleRecordClick",
         "stopRecording",
@@ -9431,8 +9432,8 @@ test("saveSettings() isolates throwing control getters and ignores non-string or
     assert.ok(warnings.some((msg) => msg.includes("envApiHost")));
     assert.ok(warnings.some((msg) => msg.includes("enableAvatarMode")));
 
-    // Throwing radio getter inside getSelectedResponseModality() is also isolated,
-    // while a valid string preferredTransport is persisted.
+    // Throwing radio getter inside getSelectedResponseModality() is skipped and
+    // falls back to "VIDEO", while a valid string preferredTransport is persisted.
     Object.defineProperty(radioNodes[0], "checked", {
         configurable: true,
         get() {
@@ -9442,7 +9443,7 @@ test("saveSettings() isolates throwing control getters and ignores non-string or
     context.AppState.preferredTransport = "websocket";
     assert.doesNotThrow(() => context.saveSettings());
     const saved2 = JSON.parse(items.get("liveapi-demo-settings"));
-    assert.equal(Object.hasOwn(saved2, "responseModality"), false);
+    assert.equal(saved2.responseModality, "VIDEO");
     assert.equal(saved2.preferredTransport, "websocket");
     assert.equal(saved2.liveApiModel, "gemini-3.8-live");
 });
@@ -9839,4 +9840,154 @@ test("blobToBase64() rejects instead of hanging when reader.result or reader.err
         const { context } = loadApp({ FileReader: makeThrowingReader(mode) });
         await assert.rejects(() => context.blobToBase64({}), expected);
     }
+});
+
+test("getSelectedResponseModality() skips throwing radio getters and trims or ignores whitespace values", () => {
+    const throwingChecked = {
+        get checked() {
+            throw new Error("checked boom");
+        },
+        value: "VIDEO",
+    };
+    const throwingValue = {
+        checked: true,
+        get value() {
+            throw new Error("value boom");
+        },
+    };
+    const whitespaceRadio = { checked: true, value: "  \t\n  " };
+    const paddedAudio = { checked: true, value: "  AUDIO \t" };
+    let radios = [throwingChecked, paddedAudio];
+    let connectCalls = 0;
+
+    const { context, element } = loadApp(
+        {
+            getAvatarVideoElement: () => null,
+            GeminiLiveAPI: class {
+                constructor() {
+                    return new Proxy(this, {
+                        get(target, name) {
+                            if (name === "connect") {
+                                return () => {
+                                    connectCalls++;
+                                };
+                            }
+                            return name in target ? target[name] : () => {};
+                        },
+                    });
+                }
+            },
+        },
+        {
+            radios: {
+                [Symbol.iterator]() {
+                    return radios[Symbol.iterator]();
+                },
+            },
+        }
+    );
+
+    // 1. Skips throwing .checked and trims the next checked radio's value.
+    assert.equal(context.getSelectedResponseModality(), "AUDIO");
+
+    // 2. Skips throwing .value and whitespace-only values, then takes the next valid radio.
+    radios = [throwingValue, whitespaceRadio, { checked: true, value: " TEXT " }];
+    assert.equal(context.getSelectedResponseModality(), "TEXT");
+
+    // 3. Falls back to "VIDEO" when only whitespace or throwing radios exist.
+    radios = [throwingChecked, throwingValue, whitespaceRadio];
+    assert.equal(context.getSelectedResponseModality(), "VIDEO");
+
+    // 4. connectBtnClick() succeeds instead of aborting when a radio getter throws.
+    radios = [throwingChecked, paddedAudio];
+    element("transportMode").value = "webrtc";
+    context.AppState.liveAudioOutputManager.resume = () => {};
+    assert.doesNotThrow(() => context.connectBtnClick());
+    assert.equal(connectCalls, 1);
+    assert.deepEqual(plainJson(context.AppState.geminiLiveApi.responseModalities), ["AUDIO"]);
+});
+
+test("selectBrandedVoice() tolerates throwing voice-dropdown getters and non-string entries", () => {
+    const { context, element } = loadApp();
+    context.initDOMEventListeners();
+    const dropdown = element("voice-dropdown");
+
+    // 1. Valid voice selection works, and non-string BrandedVoices values fall back to "".
+    context.BrandedVoices.set("custom-1", "QUJD");
+    context.BrandedVoices.set("custom-bad", 12345);
+    dropdown.value = "custom-1";
+    context.selectBrandedVoice();
+    assert.equal(context.AppState.customVoiceBase64, "QUJD");
+
+    dropdown.value = "custom-bad";
+    context.selectBrandedVoice();
+    assert.equal(context.AppState.customVoiceBase64, "");
+
+    // 2. Throwing dropdown.value getter does not escape selectBrandedVoice(), change listener, or addBrandedVoice().
+    dropdown.value = "custom-1";
+    context.selectBrandedVoice();
+    assert.equal(context.AppState.customVoiceBase64, "QUJD");
+
+    let storedValue = "";
+    Object.defineProperty(dropdown, "value", {
+        configurable: true,
+        get() {
+            throw new Error("dropdown value boom");
+        },
+        set(v) {
+            storedValue = v;
+        },
+    });
+    assert.doesNotThrow(() => context.selectBrandedVoice());
+    assert.equal(context.AppState.customVoiceBase64, "");
+
+    assert.doesNotThrow(() => dropdown.listeners.change[0]());
+    assert.equal(context.AppState.customVoiceBase64, "");
+
+    assert.doesNotThrow(() => context.addBrandedVoice("Hostile", "RVFG"));
+    assert.equal(storedValue, "custom-3");
+    assert.equal(context.AppState.customVoiceBase64, "");
+});
+
+test("handleSessionResumptionReconnect() tolerates partial liveVideoOutputManager without initMediaSource", async () => {
+    const { context, api } = loadSession();
+    const resumedHandles = [];
+    const errorMessages = [];
+    api.transportMode = "websocket";
+    api.latestResumptionHandle = "resume-handle-1";
+    api.resume = async (handle) => {
+        resumedHandles.push(handle);
+    };
+    api.onErrorMessage = (msg) => {
+        errorMessages.push(msg);
+    };
+
+    // 1. Partial liveVideoOutputManager missing initMediaSource still resumes cleanly.
+    context.AppState.liveVideoOutputManager = {};
+    await assert.doesNotReject(() => context.handleSessionResumptionReconnect());
+    assert.deepEqual(resumedHandles, ["resume-handle-1"]);
+    assert.deepEqual(errorMessages, []);
+
+    // 2. Normal initMediaSource() is still invoked on WebSocket resume.
+    let initCalls = 0;
+    context.AppState.liveVideoOutputManager = {
+        initMediaSource() {
+            initCalls++;
+        },
+    };
+    await context.handleSessionResumptionReconnect();
+    assert.equal(initCalls, 1);
+    assert.deepEqual(resumedHandles, ["resume-handle-1", "resume-handle-1"]);
+    assert.deepEqual(errorMessages, []);
+
+    // 3. Throwing initMediaSource() still reports the resumption setup error.
+    context.AppState.liveVideoOutputManager = {
+        initMediaSource() {
+            throw new Error("mse boom");
+        },
+    };
+    await context.handleSessionResumptionReconnect();
+    assert.equal(resumedHandles.length, 2);
+    assert.equal(errorMessages.length, 1);
+    assert.match(errorMessages[0], /mse boom/);
 });
