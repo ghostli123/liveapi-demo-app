@@ -9484,3 +9484,261 @@ test("LiveVideoOutputManager.recordChunk and getRecordings tolerate corrupted re
     assert.ok(Array.isArray(emptyRecordings));
     assert.equal(emptyRecordings.length, 0);
 });
+
+test("AudioWorkletNode lookup resolves window.AudioWorkletNode and rejects cleanly when absent", async () => {
+    class FakeAC {
+        constructor() {
+            this.state = "running";
+            this.audioWorklet = { addModule: async () => {} };
+            this.destination = {};
+        }
+        createMediaStreamSource() {
+            return { connect() {} };
+        }
+        close() {
+            this.state = "closed";
+            return Promise.resolve();
+        }
+    }
+    const created = [];
+    class FakeWorkletNode {
+        constructor(ctx, name, opts) {
+            created.push({ ctx, name, opts });
+            this.port = { postMessage() {}, onmessage: null };
+        }
+        connect() {}
+        disconnect() {}
+    }
+
+    const makeAudioStream = () => {
+        const track = fakeTrack();
+        return { getTracks: () => [track], getAudioTracks: () => [track] };
+    };
+
+    // 1. Realm with AudioContext and AudioWorkletNode only on window.
+    const winCtx = loadScript("live-media-manager.js", ["LiveAudioOutputManager", "LiveAudioInputManager"], {
+        window: { AudioContext: FakeAC, AudioWorkletNode: FakeWorkletNode },
+        AudioContext: undefined,
+        AudioWorkletNode: undefined,
+        navigator: {
+            mediaDevices: {
+                getUserMedia: async () => makeAudioStream(),
+            },
+        },
+        performance: { now: () => 100 },
+        setInterval: () => 1,
+        clearInterval() {},
+    });
+    const outMgr = new winCtx.LiveAudioOutputManager();
+    const outNode = await outMgr.initializeAudioContext();
+    assert.ok(outNode instanceof FakeWorkletNode);
+    outMgr.close();
+
+    const inMgr = new winCtx.LiveAudioInputManager();
+    await inMgr.connectMicrophone();
+    assert.ok(inMgr.processor instanceof FakeWorkletNode);
+    inMgr.disconnectMicrophone();
+    assert.deepEqual(
+        created.map((c) => c.name),
+        ["pcm-processor", "input-processor"]
+    );
+
+    // 2. Realm missing AudioWorkletNode everywhere (or throwing window getter) rejects with clear error.
+    for (const badWindow of [{ AudioContext: FakeAC }, { AudioContext: FakeAC, get AudioWorkletNode() { throw new Error("getter boom"); } }]) {
+        const missingCtx = loadScript("live-media-manager.js", ["LiveAudioOutputManager", "LiveAudioInputManager"], {
+            window: badWindow,
+            AudioContext: undefined,
+            AudioWorkletNode: undefined,
+            navigator: {
+                mediaDevices: {
+                    getUserMedia: async () => makeAudioStream(),
+                },
+            },
+            performance: { now: () => 100 },
+            setInterval: () => 1,
+            clearInterval() {},
+        });
+        const outMissing = new missingCtx.LiveAudioOutputManager();
+        await assert.rejects(() => outMissing.initializeAudioContext(), /AudioWorkletNode is not supported/);
+        outMissing.close();
+
+        const inMissing = new missingCtx.LiveAudioInputManager();
+        await assert.rejects(() => inMissing.connectMicrophone(), /AudioWorkletNode is not supported/);
+        assert.equal(inMissing.stream, null);
+        assert.equal(inMissing.audioContext, null);
+    }
+});
+
+test("G3RtcWebRtcManager.completeSession skips stats polling and connectTimer when failed, closed, or connectionState throws", async () => {
+    let intervals = [];
+    let timeouts = [];
+    let nextId = 1;
+    const warnings = [];
+    const context = loadScript("live-media-manager.js", ["G3RtcWebRtcManager"], {
+        console: { log() {}, warn: (...args) => warnings.push(args), error() {} },
+        setInterval: () => {
+            const id = nextId++;
+            intervals.push(id);
+            return id;
+        },
+        clearInterval: (id) => {
+            intervals = intervals.filter((x) => x !== id);
+        },
+        setTimeout: (fn) => {
+            const id = nextId++;
+            timeouts.push({ id, fn });
+            return id;
+        },
+        clearTimeout: (id) => {
+            timeouts = timeouts.filter((x) => x.id !== id);
+        },
+        performance: { now: () => 100 },
+    });
+
+    // 1. Already failed or closed during setRemoteDescription starts neither statsInterval nor connectTimer.
+    for (const terminalState of ["failed", "closed"]) {
+        const rtc = new context.G3RtcWebRtcManager(null);
+        rtc.pc = {
+            connectionState: "new",
+            async setRemoteDescription() {
+                this.connectionState = terminalState;
+            },
+        };
+        await rtc.completeSession("v=0\r\n");
+        assert.equal(rtc.statsInterval, null);
+        assert.equal(rtc.connectTimer, null);
+        assert.equal(intervals.length, 0);
+        assert.equal(timeouts.length, 0);
+        rtc.close();
+    }
+
+    // 2. Throwing pc.connectionState getter returns cleanly without starting or leaking statsInterval/connectTimer.
+    const rtcThrow = new context.G3RtcWebRtcManager(null);
+    rtcThrow.pc = {
+        get connectionState() {
+            throw new Error("connectionState getter boom");
+        },
+        async setRemoteDescription() {},
+    };
+    await assert.doesNotReject(() => rtcThrow.completeSession("v=0\r\n"));
+    assert.equal(rtcThrow.statsInterval, null);
+    assert.equal(rtcThrow.connectTimer, null);
+    assert.equal(intervals.length, 0);
+    assert.equal(timeouts.length, 0);
+    assert.ok(warnings.some((args) => String(args[0]).includes("Error reading connectionState")));
+    rtcThrow.close();
+
+    // 3. Throwing pc.connectionState inside the connectTimer callback still fails the connection cleanly.
+    let failCount = 0;
+    let reads = 0;
+    const rtcLateThrow = new context.G3RtcWebRtcManager(null);
+    rtcLateThrow.onConnectionFailed = () => failCount++;
+    rtcLateThrow.pc = {
+        get connectionState() {
+            reads++;
+            if (reads === 1) return "connecting";
+            throw new Error("late connectionState boom");
+        },
+        async setRemoteDescription() {},
+    };
+    await rtcLateThrow.completeSession("v=0\r\n");
+    assert.equal(intervals.length, 1);
+    assert.equal(timeouts.length, 1);
+    assert.doesNotThrow(() => timeouts[0].fn());
+    assert.equal(failCount, 1);
+    rtcLateThrow.close();
+});
+
+test("G3RtcWebRtcManager.waitForIceGathering resolves cleanly when pc.iceGatheringState throws on entry", async () => {
+    const context = loadScript("live-media-manager.js", ["G3RtcWebRtcManager"], {});
+    const rtc = new context.G3RtcWebRtcManager(null);
+    rtc.pc = {
+        get iceGatheringState() {
+            throw new Error("iceGatheringState entry boom");
+        },
+    };
+    await assert.doesNotReject(() => rtc.waitForIceGathering(50));
+});
+
+test("LiveAudioInputManager port.onmessage ignores throwing event.data, samples.length, and element getters", async () => {
+    let onMessage = null;
+    const sent = [];
+    const warnings = [];
+    const context = loadScript("live-media-manager.js", ["LiveAudioInputManager"], {
+        console: { log() {}, warn: (...args) => warnings.push(args), error() {} },
+        AudioContext: class {
+            constructor() {
+                this.state = "running";
+                this.audioWorklet = { addModule: async () => {} };
+            }
+            createMediaStreamSource() {
+                return { connect() {} };
+            }
+            close() {
+                this.state = "closed";
+                return Promise.resolve();
+            }
+        },
+        AudioWorkletNode: class {
+            constructor() {
+                this.port = {
+                    set onmessage(fn) {
+                        onMessage = fn;
+                    },
+                };
+            }
+            disconnect() {}
+        },
+        navigator: {
+            mediaDevices: {
+                getUserMedia: async () => {
+                    const track = fakeTrack();
+                    return { getTracks: () => [track], getAudioTracks: () => [track] };
+                },
+            },
+        },
+        btoa,
+        setInterval: () => 1,
+        clearInterval() {},
+    });
+
+    const mgr = new context.LiveAudioInputManager();
+    mgr.onNewAudioRecordingChunk = (b64) => sent.push(b64);
+    await mgr.connectMicrophone();
+    assert.equal(typeof onMessage, "function");
+
+    assert.doesNotThrow(() =>
+        onMessage({
+            get data() {
+                throw new Error("event.data getter boom");
+            },
+        })
+    );
+    assert.doesNotThrow(() =>
+        onMessage({
+            data: {
+                get length() {
+                    throw new Error("samples.length getter boom");
+                },
+            },
+        })
+    );
+    assert.doesNotThrow(() =>
+        onMessage({
+            data: {
+                length: 2,
+                0: 100,
+                get 1() {
+                    throw new Error("sample index getter boom");
+                },
+            },
+        })
+    );
+    assert.equal(warnings.length, 3);
+
+    // Subsequent valid chunk still buffers and sends normally.
+    assert.doesNotThrow(() => onMessage({ data: new Int16Array([1000, -1000]) }));
+    mgr.recordChunk();
+    assert.equal(sent.length, 1);
+    mgr.disconnectMicrophone();
+});

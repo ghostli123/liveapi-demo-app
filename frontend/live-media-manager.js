@@ -71,6 +71,38 @@ function getAudioContextConstructor() {
 }
 
 /**
+ * Resolves the browser's AudioWorkletNode constructor across global and
+ * `window` realms.
+ * @returns {typeof AudioWorkletNode | null}
+ */
+function getAudioWorkletNodeConstructor() {
+    if (typeof AudioWorkletNode === "function") return AudioWorkletNode;
+    try {
+        if (typeof window !== "undefined" && window && typeof window.AudioWorkletNode === "function") {
+            return window.AudioWorkletNode;
+        }
+    } catch {
+        return null;
+    }
+    return null;
+}
+
+/**
+ * Safely reads `pc.connectionState`, returning `null` if the peer connection
+ * is missing or its `connectionState` getter throws.
+ * @param {RTCPeerConnection | null | undefined} pc
+ * @returns {RTCPeerConnectionState | null}
+ */
+function readPeerConnectionState(pc) {
+    if (!pc) return null;
+    try {
+        return pc.connectionState ?? null;
+    } catch {
+        return null;
+    }
+}
+
+/**
  * Safely reads `audioContext.state`, returning `null` if the context is missing
  * or its `state` getter throws.
  * @param {AudioContext | null | undefined} audioContext
@@ -329,7 +361,11 @@ class LiveAudioOutputManager {
                 this.ready = null;
                 throw new Error("Audio context closed during initialization");
             }
-            const workletNode = new AudioWorkletNode(audioContext, "pcm-processor", {
+            const AudioWorkletNodeCtor = getAudioWorkletNodeConstructor();
+            if (!AudioWorkletNodeCtor) {
+                throw new Error("AudioWorkletNode is not supported in this browser");
+            }
+            const workletNode = new AudioWorkletNodeCtor(audioContext, "pcm-processor", {
                 outputChannelCount: [1],
             });
             workletNode.onprocessorerror = (event) => this.processorFailed(workletNode, event);
@@ -642,7 +678,11 @@ class LiveAudioInputManager {
             // Force mono downmix at the node input: input-processor.js reads only
             // channel 0, so a stereo mic whose left channel is silent would send
             // silence under the default channelCountMode ("max").
-            const processor = new AudioWorkletNode(this.audioContext, "input-processor", {
+            const AudioWorkletNodeCtor = getAudioWorkletNodeConstructor();
+            if (!AudioWorkletNodeCtor) {
+                throw new Error("AudioWorkletNode is not supported in this browser");
+            }
+            const processor = new AudioWorkletNodeCtor(this.audioContext, "input-processor", {
                 channelCount: 1,
                 channelCountMode: "explicit",
             });
@@ -661,13 +701,20 @@ class LiveAudioInputManager {
             // audio the timer hasn't sent within two intervals is sent from here.
             this.processor.port.onmessage = (event) => {
                 if (this.processor !== processor) return;
-                const samples = event && event.data;
-                if (!samples || typeof samples !== "object" || !Number.isFinite(samples.length) || samples.length <= 0) {
+                let samples;
+                let length;
+                try {
+                    samples = event && event.data;
+                    if (!samples || typeof samples !== "object") return;
+                    length = samples.length;
+                    if (!Number.isFinite(length) || length <= 0) return;
+                    if (!Array.isArray(this.pcmData)) this.pcmData = [];
+                    for (let i = 0; i < length; i++) {
+                        this.pcmData.push(samples[i]);
+                    }
+                } catch (error) {
+                    console.warn("Ignoring unreadable microphone audio chunk:", error);
                     return;
-                }
-                if (!Array.isArray(this.pcmData)) this.pcmData = [];
-                for (let i = 0; i < samples.length; i++) {
-                    this.pcmData.push(samples[i]);
                 }
                 if (this.pcmData.length >= maxBufferedSamples) this.recordChunk();
             };
@@ -2013,7 +2060,8 @@ class G3RtcWebRtcManager {
             // close() above showed "closed"; this connection is still being set up.
             G3RtcWebRtcManager.showState("negotiating");
             pc.onconnectionstatechange = () => {
-                const state = pc.connectionState;
+                const state = readPeerConnectionState(pc);
+                if (!state) return;
                 console.log("[WebRTC] connectionState:", state);
                 if (this.pc !== pc) return; // A newer session replaced this one.
                 if (state === "failed") {
@@ -2108,14 +2156,23 @@ class G3RtcWebRtcManager {
      * @param {number} [timeoutMs]
      */
     waitForIceGathering(timeoutMs = WEBRTC_ICE_GATHERING_TIMEOUT_MS) {
-        if (!this.pc || this.pc.iceGatheringState === "complete") {
+        if (!this.pc) {
+            return Promise.resolve();
+        }
+        const pc = this.pc;
+        let initialState;
+        try {
+            initialState = pc.iceGatheringState;
+        } catch {
+            return Promise.resolve();
+        }
+        if (initialState === "complete") {
             return Promise.resolve();
         }
         const effectiveTimeoutMs =
             typeof timeoutMs === "number" && Number.isFinite(timeoutMs) && timeoutMs > 0
                 ? Math.min(timeoutMs, WEBRTC_MAX_TIMEOUT_MS)
                 : WEBRTC_ICE_GATHERING_TIMEOUT_MS;
-        const pc = this.pc;
         return /** @type {Promise<void>} */ (new Promise((resolve) => {
             let settled = false;
             /** @type {ReturnType<typeof setTimeout> | null} */
@@ -2229,6 +2286,20 @@ class G3RtcWebRtcManager {
                 if (this.pc !== pc) return;
             }
         }
+        let connectionState;
+        try {
+            connectionState = pc.connectionState ?? null;
+        } catch (error) {
+            console.warn("[WebRTC] Error reading connectionState:", error);
+            this.stopStatsPolling();
+            this.clearConnectTimer();
+            return;
+        }
+        if (connectionState === "failed" || connectionState === "closed") {
+            this.stopStatsPolling();
+            this.clearConnectTimer();
+            return;
+        }
         this.startStatsPolling();
 
         // If no candidate pair works, the connection can sit in "connecting"
@@ -2236,15 +2307,10 @@ class G3RtcWebRtcManager {
         // once connected (see onconnectionstatechange above), and skipped if
         // the connection already connected or ended during setRemoteDescription.
         this.clearConnectTimer();
-        if (
-            !this.hasConnected &&
-            pc.connectionState !== "connected" &&
-            pc.connectionState !== "failed" &&
-            pc.connectionState !== "closed"
-        ) {
+        if (!this.hasConnected && connectionState !== "connected") {
             this.connectTimer = setTimeout(() => {
                 this.connectTimer = null;
-                if (this.pc === pc && !this.hasConnected && pc.connectionState !== "connected") {
+                if (this.pc === pc && !this.hasConnected && readPeerConnectionState(pc) !== "connected") {
                     console.warn("[WebRTC] Not connected after", WEBRTC_CONNECT_TIMEOUT_MS, "ms");
                     this._failConnection();
                 }
