@@ -9375,3 +9375,161 @@ test("addMessageToChat() and downloadBlob() tolerate missing DOM and URL methods
 
     context.URL = savedUrl;
 });
+
+test("saveSettings() isolates throwing control getters and ignores non-string or non-boolean values", () => {
+    const warnings = [];
+    const items = new Map();
+    const { context, element, radios } = loadApp(
+        {
+            localStorage: fakeStorage(items),
+            console: { log() {}, warn: (...args) => warnings.push(args.map(String).join(" ")), error() {} },
+        },
+        {
+            radios: [
+                { value: "VIDEO", checked: true },
+                { value: "AUDIO", checked: false },
+            ],
+        }
+    );
+
+    const envSelect = element("envApiHost");
+    Object.defineProperty(envSelect, "value", {
+        configurable: true,
+        get() {
+            throw new Error("env value boom");
+        },
+    });
+    element("liveApiModel").value = "gemini-3.8-live";
+    element("location").value = 12345; // non-string must not be persisted
+
+    const avatarCheckbox = element("enableAvatarMode");
+    Object.defineProperty(avatarCheckbox, "checked", {
+        configurable: true,
+        get() {
+            throw new Error("checkbox boom");
+        },
+    });
+    element("inputTranscript").checked = true;
+    element("outputTranscript").checked = "yes"; // non-boolean must not be persisted
+
+    context.AppState.preferredTransport = { bad: true };
+    assert.doesNotThrow(() => context.saveSettings());
+
+    const saved1 = JSON.parse(items.get("liveapi-demo-settings"));
+    assert.equal(Object.hasOwn(saved1, "envApiHost"), false);
+    assert.equal(saved1.liveApiModel, "gemini-3.8-live");
+    assert.equal(Object.hasOwn(saved1, "location"), false);
+    assert.equal(Object.hasOwn(saved1, "enableAvatarMode"), false);
+    assert.equal(saved1.inputTranscript, true);
+    assert.equal(Object.hasOwn(saved1, "outputTranscript"), false);
+    assert.equal(saved1.responseModality, "VIDEO");
+    assert.equal(Object.hasOwn(saved1, "preferredTransport"), false);
+    assert.ok(warnings.some((msg) => msg.includes("envApiHost")));
+    assert.ok(warnings.some((msg) => msg.includes("enableAvatarMode")));
+
+    // Throwing radio getter inside getSelectedResponseModality() is also isolated,
+    // while a valid string preferredTransport is persisted.
+    Object.defineProperty(radios[0], "checked", {
+        configurable: true,
+        get() {
+            throw new Error("radio boom");
+        },
+    });
+    context.AppState.preferredTransport = "websocket";
+    assert.doesNotThrow(() => context.saveSettings());
+    const saved2 = JSON.parse(items.get("liveapi-demo-settings"));
+    assert.equal(Object.hasOwn(saved2, "responseModality"), false);
+    assert.equal(saved2.preferredTransport, "websocket");
+    assert.equal(saved2.liveApiModel, "gemini-3.8-live");
+});
+
+test("showUsage() clamps negative token counts and isolates throwing usage getters", () => {
+    const { context, element } = loadSession();
+    const usageText = () => element("usage-tokens").textContent;
+
+    assert.doesNotThrow(() =>
+        context.handleReceiveResponse({
+            type: "USAGE",
+            data: { promptTokenCount: -5, totalTokenCount: -10 },
+        })
+    );
+    assert.equal(usageText(), "0 in / 0 total");
+
+    assert.doesNotThrow(() =>
+        context.handleReceiveResponse({
+            type: "USAGE",
+            data: { promptTokenCount: -0, totalTokenCount: -1 },
+        })
+    );
+    assert.equal(usageText(), "0 in / 0 total");
+
+    // Throwing camelCase getter falls back to snake_case without throwing.
+    const fallbackUsage = {
+        get promptTokenCount() {
+            throw new Error("prompt boom");
+        },
+        prompt_token_count: 14,
+        get totalTokenCount() {
+            throw new Error("total boom");
+        },
+        total_token_count: 30,
+    };
+    assert.doesNotThrow(() => context.handleReceiveResponse({ type: "USAGE", data: fallbackUsage }));
+    assert.equal(usageText(), "14 in / 30 total");
+
+    // Throwing getters on both camelCase and snake_case fall back to 0 cleanly.
+    const allThrowing = {
+        get promptTokenCount() {
+            throw new Error("prompt boom");
+        },
+        get prompt_token_count() {
+            throw new Error("prompt snake boom");
+        },
+        get totalTokenCount() {
+            throw new Error("total boom");
+        },
+        get total_token_count() {
+            throw new Error("total snake boom");
+        },
+    };
+    assert.doesNotThrow(() => context.handleReceiveResponse({ type: "USAGE", data: allThrowing }));
+    assert.equal(usageText(), "0 in / 0 total");
+});
+
+test("handleReceiveResponse() case VIDEO guards missing playVideoChunk() and non-string mimeType", () => {
+    const { context } = loadSession();
+    context.AppState.geminiLiveApi.transportMode = "websocket";
+
+    // Missing or non-function playVideoChunk does not throw.
+    context.AppState.liveVideoOutputManager = {};
+    assert.doesNotThrow(() =>
+        context.handleReceiveResponse({ type: "VIDEO", data: "AAAA", mimeType: "image/jpeg" })
+    );
+    context.AppState.liveVideoOutputManager = { playVideoChunk: "not-a-function" };
+    assert.doesNotThrow(() =>
+        context.handleReceiveResponse({ type: "VIDEO", data: "AAAA", mimeType: "image/jpeg" })
+    );
+    context.AppState.liveVideoOutputManager = null;
+    assert.doesNotThrow(() =>
+        context.handleReceiveResponse({ type: "VIDEO", data: "AAAA", mimeType: "image/jpeg" })
+    );
+
+    // Non-string truthy mimeType is normalized to "" while string mimeType is preserved.
+    const received = [];
+    context.AppState.liveVideoOutputManager = {
+        playVideoChunk(data, mimeType) {
+            received.push([data, mimeType]);
+        },
+    };
+    context.handleReceiveResponse({ type: "VIDEO", data: "BBBB", mimeType: 123 });
+    context.handleReceiveResponse({ type: "VIDEO", data: "CCCC", mimeType: "image/jpeg" });
+    assert.deepEqual(received, [
+        ["BBBB", ""],
+        ["CCCC", "image/jpeg"],
+    ]);
+
+    // WebRTC transport still skips playVideoChunk.
+    context.AppState.geminiLiveApi.transportMode = "webrtc";
+    context.handleReceiveResponse({ type: "VIDEO", data: "DDDD", mimeType: "image/jpeg" });
+    assert.equal(received.length, 2);
+});

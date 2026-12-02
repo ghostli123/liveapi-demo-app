@@ -397,15 +397,33 @@ function saveSettings() {
     const settings = {};
     for (const id of PERSISTED_FIELDS) {
         const element = AppUI.getControl(id);
-        if (element) settings[id] = element.value;
+        if (!element) continue;
+        try {
+            const value = element.value;
+            if (typeof value === "string") settings[id] = value;
+        } catch (error) {
+            console.warn(`Could not read setting "${id}":`, error);
+        }
     }
     for (const id of PERSISTED_CHECKBOXES) {
         const element = AppUI.getControl(id);
-        if (element) settings[id] = element.checked;
+        if (!element) continue;
+        try {
+            const checked = element.checked;
+            if (typeof checked === "boolean") settings[id] = checked;
+        } catch (error) {
+            console.warn(`Could not read setting "${id}":`, error);
+        }
     }
-    settings.responseModality = getSelectedResponseModality();
+    try {
+        settings.responseModality = getSelectedResponseModality();
+    } catch (error) {
+        console.warn("Could not read response modality:", error);
+    }
     // Kept apart from transportMode, which a WebSocket-only environment overrides.
-    if (AppState.preferredTransport) settings.preferredTransport = AppState.preferredTransport;
+    if (typeof AppState.preferredTransport === "string" && AppState.preferredTransport) {
+        settings.preferredTransport = AppState.preferredTransport;
+    }
     try {
         localStorage.setItem(SETTINGS_KEY, JSON.stringify(settings));
     } catch (error) {
@@ -1333,10 +1351,13 @@ function handleReceiveResponse(messageResponse) {
             if (isWebRtcTransport()) {
                 break;
             }
-            if (AppState.liveVideoOutputManager) {
+            if (
+                AppState.liveVideoOutputManager &&
+                typeof AppState.liveVideoOutputManager.playVideoChunk === "function"
+            ) {
                 AppState.liveVideoOutputManager.playVideoChunk(
                     messageResponse.data,
-                    messageResponse.mimeType || ""
+                    typeof messageResponse.mimeType === "string" ? messageResponse.mimeType : ""
                 );
             }
             break;
@@ -1579,12 +1600,32 @@ function stopConnectionTimer() {
     }
 }
 
+/**
+ * Reads a non-negative finite token count from a usage payload.
+ * @param {Record<string, unknown>} usage
+ * @param {string} camelKey
+ * @param {string} snakeKey
+ * @returns {number}
+ */
+function readUsageCount(usage, camelKey, snakeKey) {
+    for (const key of [camelKey, snakeKey]) {
+        let value;
+        try {
+            value = usage[key];
+        } catch {
+            continue;
+        }
+        if (value != null) {
+            return typeof value === "number" && Number.isFinite(value) && value > 0 ? value : 0;
+        }
+    }
+    return 0;
+}
+
 function showUsage(usage) {
     if (!usage || typeof usage !== "object" || Array.isArray(usage)) return;
-    const rawPrompt = usage.promptTokenCount ?? usage.prompt_token_count;
-    const rawTotal = usage.totalTokenCount ?? usage.total_token_count;
-    const prompt = typeof rawPrompt === "number" && Number.isFinite(rawPrompt) ? rawPrompt : 0;
-    const total = typeof rawTotal === "number" && Number.isFinite(rawTotal) ? rawTotal : 0;
+    const prompt = readUsageCount(usage, "promptTokenCount", "prompt_token_count");
+    const total = readUsageCount(usage, "totalTokenCount", "total_token_count");
     AppUI.setText("usage-tokens", `${prompt.toLocaleString()} in / ${total.toLocaleString()} total`);
 }
 
