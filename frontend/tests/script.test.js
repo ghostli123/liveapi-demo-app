@@ -8781,9 +8781,12 @@ test("startAudioInput(), startCameraCapture(), and devicechange catch refreshDev
             },
         });
 
-        // Break replaceChildren on both selects so setMaterialSelect() inside refreshDeviceLists() throws.
-        delete app.element("audioSource").replaceChildren;
-        delete app.element("cameraSource").replaceChildren;
+        // Make replaceChildren throw on both selects so setMaterialSelect() inside refreshDeviceLists() rejects.
+        const throwReplace = () => {
+            throw new Error("replaceChildren boom");
+        };
+        app.element("audioSource").replaceChildren = throwReplace;
+        app.element("cameraSource").replaceChildren = throwReplace;
 
         // 1. startAudioInput() catches refreshDeviceLists() rejection.
         app.element("micBtn").hidden = false;
@@ -9013,4 +9016,184 @@ test("announceConnectionStatus() ignores inherited Object.prototype keys and non
     context.announceConnectionStatus("connected");
     context.announceConnectionStatus("disconnected");
     assert.deepEqual(announced, ["Connecting", "Connected", "Disconnected"]);
+});
+
+test("AppUI.setSelectDisabled(), AppUI.setButtonWithIcon(), toggleAvatarMode(), and setMaterialSelect() tolerate partial-DOM method gaps", () => {
+    const { context, element, document } = loadApp();
+
+    // 1. AppUI.setSelectDisabled() without setAttribute still updates .disabled.
+    const selectCtrl = element("fcScheduling");
+    delete selectCtrl.setAttribute;
+    assert.doesNotThrow(() => context.AppUI.setSelectDisabled("fcScheduling", true));
+    assert.equal(selectCtrl.disabled, true);
+    assert.doesNotThrow(() => context.AppUI.setSelectDisabled("fcScheduling", false));
+    assert.equal(selectCtrl.disabled, false);
+
+    // 2. AppUI.setButtonWithIcon() tolerates missing replaceChildren, appendChild, createElement, createTextNode, and span.setAttribute.
+    const button = element("recordButton");
+    const appended = [];
+    button.appendChild = (node) => appended.push(node);
+    const origCreateElement = document.createElement;
+    const origCreateTextNode = document.createTextNode;
+    document.createTextNode = (text) => ({ textContent: text });
+
+    delete button.replaceChildren;
+    document.createElement = () => {
+        const el = fakeElement("span");
+        delete el.setAttribute;
+        return el;
+    };
+    assert.doesNotThrow(() => context.AppUI.setButtonWithIcon("recordButton", "mic", "Record"));
+    assert.equal(appended.length, 2);
+    assert.equal(appended[0].textContent, "mic");
+    assert.equal(appended[1].textContent, " Record");
+
+    appended.length = 0;
+    delete document.createElement;
+    assert.doesNotThrow(() => context.AppUI.setButtonWithIcon("recordButton", "stop", "Stop"));
+    assert.equal(appended.length, 1);
+    assert.equal(appended[0].textContent, " Stop");
+
+    delete document.createTextNode;
+    assert.doesNotThrow(() => context.AppUI.setButtonWithIcon("recordButton", "mic", "Fallback"));
+    assert.equal(button.textContent, "Fallback");
+
+    delete button.appendChild;
+    document.createTextNode = origCreateTextNode;
+    assert.doesNotThrow(() => context.AppUI.setButtonWithIcon("recordButton", "mic", "NoAppend"));
+    assert.equal(button.textContent, "NoAppend");
+
+    // 3. toggleAvatarMode() tolerates missing classList or missing add/remove methods.
+    const videoContainer = element("video-preview-container");
+    delete videoContainer.classList;
+    element("enableAvatarMode").checked = true;
+    assert.doesNotThrow(() => context.toggleAvatarMode());
+    element("enableAvatarMode").checked = false;
+    assert.doesNotThrow(() => context.toggleAvatarMode());
+
+    videoContainer.classList = {};
+    element("enableAvatarMode").checked = true;
+    assert.doesNotThrow(() => context.toggleAvatarMode());
+    element("enableAvatarMode").checked = false;
+    assert.doesNotThrow(() => context.toggleAvatarMode());
+
+    // 4. setMaterialSelect() tolerates missing replaceChildren, appendChild, createElement, and option.appendChild.
+    document.createElement = origCreateElement;
+    const partialSelect = { value: "cam-2" };
+    assert.doesNotThrow(() =>
+        context.setMaterialSelect(
+            [
+                { id: "cam-1", name: "Front" },
+                { id: "cam-2", name: "Rear" },
+            ],
+            partialSelect
+        )
+    );
+    assert.equal(partialSelect.value, "cam-2");
+
+    const appendedOpts = [];
+    const noReplaceSelect = {
+        value: "",
+        appendChild: (opt) => appendedOpts.push(opt),
+    };
+    document.createElement = (tag) => {
+        const el = fakeElement(tag);
+        if (tag === "md-select-option") delete el.appendChild;
+        return el;
+    };
+    assert.doesNotThrow(() => context.setMaterialSelect([{ id: "mic-1", name: "USB Mic" }], noReplaceSelect));
+    assert.equal(noReplaceSelect.value, "mic-1");
+    assert.equal(appendedOpts.length, 1);
+    assert.equal(appendedOpts[0].value, "mic-1");
+
+    delete document.createElement;
+    assert.doesNotThrow(() => context.setMaterialSelect([{ id: "mic-2", name: "Built-in" }], noReplaceSelect));
+    assert.equal(noReplaceSelect.value, "mic-2");
+});
+
+test("markModelResponse() guards prototype-key latency sources and clamps negative or non-finite durations", () => {
+    let now = 1000;
+    const { context, element } = loadApp({
+        performance: { now: () => now },
+    });
+    const { LatencyState } = context;
+
+    // 1. Backward clock + inherited Object.prototype key ("toString").
+    LatencyState.turnEndedAt = 1500;
+    LatencyState.source = "toString";
+    LatencyState.responding = false;
+    now = 1000;
+    context.markModelResponse();
+    assert.equal(element("response-latency").textContent, "0 ms");
+    assert.equal(LatencyState.turnEndedAt, null);
+
+    // 2. Unknown source with valid duration and `what` suffix.
+    LatencyState.turnEndedAt = 1000;
+    LatencyState.source = "constructor";
+    LatencyState.responding = false;
+    now = 1234;
+    context.markModelResponse("generation start");
+    assert.equal(element("response-latency").textContent, "234 ms (to generation start)");
+
+    // 3. Negative duration with known source clamps to 0 ms.
+    LatencyState.turnEndedAt = 2000;
+    LatencyState.source = "text";
+    LatencyState.responding = false;
+    now = 1500;
+    context.markModelResponse();
+    assert.equal(element("response-latency").textContent, "0 ms after text");
+
+    // 4. Non-finite clocks (NaN, Infinity, -Infinity) and non-number turnEndedAt clamp to 0 ms.
+    for (const [start, end] of [
+        [1000, Number.NaN],
+        [1000, Number.POSITIVE_INFINITY],
+        [1000, Number.NEGATIVE_INFINITY],
+        [Number.NaN, 1500],
+        ["bad", 1500],
+    ]) {
+        LatencyState.turnEndedAt = start;
+        LatencyState.source = "end of speech";
+        LatencyState.responding = false;
+        now = end;
+        context.markModelResponse();
+        assert.equal(element("response-latency").textContent, "0 ms after end of speech");
+    }
+});
+
+test("startConnectionTimer() clamps backward and non-finite clocks to 0:00", () => {
+    let now = 5000;
+    const intervals = [];
+    const { context, element } = loadApp({
+        performance: { now: () => now },
+        setInterval: (fn) => {
+            intervals.push(fn);
+            return intervals.length;
+        },
+        clearInterval() {},
+    });
+
+    context.startConnectionTimer();
+    assert.equal(element("connection-age").textContent, "0:00");
+    assert.equal(intervals.length, 1);
+
+    // Backward clock must not format "-1:-1" or "-2:-1".
+    now = 4500;
+    intervals[0]();
+    assert.equal(element("connection-age").textContent, "0:00");
+
+    now = -61000;
+    intervals[0]();
+    assert.equal(element("connection-age").textContent, "0:00");
+
+    // Non-finite clocks must not format "NaN:NaN" or "Infinity:NaN".
+    for (const badNow of [Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY]) {
+        now = badNow;
+        intervals[0]();
+        assert.equal(element("connection-age").textContent, "0:00");
+    }
+
+    // Forward clock still formats normally.
+    now = 70000;
+    intervals[0]();
+    assert.equal(element("connection-age").textContent, "1:05");
 });

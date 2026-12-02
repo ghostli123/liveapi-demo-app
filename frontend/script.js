@@ -64,8 +64,11 @@ const AppUI = {
     setSelectDisabled(id, disabled) {
         const el = this.getControl(id);
         if (!el) return;
-        el.disabled = disabled;
-        el.setAttribute("aria-disabled", String(disabled));
+        const isDisabled = Boolean(disabled);
+        el.disabled = isDisabled;
+        if (typeof el.setAttribute === "function") {
+            el.setAttribute("aria-disabled", String(isDisabled));
+        }
     },
     setText(id, text) {
         const el = this.getElement(id);
@@ -102,15 +105,26 @@ const AppUI = {
     setButtonWithIcon(id, iconName, text) {
         const button = this.getElement(id);
         if (!button) return;
-        button.replaceChildren(); // Safe DOM construction
-        if (iconName) {
-            const span = document.createElement("span");
-            span.className = "material-icons";
-            span.setAttribute("aria-hidden", "true"); // The ligature name isn't a label.
-            span.textContent = iconName;
-            button.appendChild(span);
+        const label = text == null ? "" : String(text);
+        if (typeof button.replaceChildren === "function") {
+            button.replaceChildren(); // Safe DOM construction
         }
-        button.appendChild(document.createTextNode(" " + text));
+        if (typeof button.appendChild !== "function" || typeof document.createTextNode !== "function") {
+            button.textContent = label;
+            return;
+        }
+        if (iconName && typeof document.createElement === "function") {
+            const span = document.createElement("span");
+            if (span) {
+                span.className = "material-icons";
+                if (typeof span.setAttribute === "function") {
+                    span.setAttribute("aria-hidden", "true"); // The ligature name isn't a label.
+                }
+                span.textContent = iconName;
+                button.appendChild(span);
+            }
+        }
+        button.appendChild(document.createTextNode(" " + label));
     },
 };
 
@@ -1454,6 +1468,12 @@ const LatencyState = {
 // recorded: transcripts trail the end of speech, and with manual activity the
 // server echoes ACTIVITY_END ~200 ms after the Done speaking click.
 const TURN_END_RANK = { speech: 0, "end of speech": 1, "end of turn": 2, text: 2 };
+const TURN_END_LABELS = {
+    text: "after text",
+    speech: "after last transcript",
+    "end of speech": "after end of speech",
+    "end of turn": "after Done speaking",
+};
 
 /**
  * Records (or moves) the end of the user's turn. Once the model is answering,
@@ -1483,16 +1503,18 @@ function markModelResponse(what = "") {
     if (LatencyState.responding) return; // A later part of the same response.
     LatencyState.responding = true;
     LatencyState.speechOverModel = false;
-    if (LatencyState.turnEndedAt === null) return;
-    const ms = Math.round(performance.now() - LatencyState.turnEndedAt);
+    const turnEndedAt = LatencyState.turnEndedAt;
+    if (turnEndedAt === null) return;
     LatencyState.turnEndedAt = null;
-    const after = {
-        text: "after text",
-        speech: "after last transcript",
-        "end of speech": "after end of speech",
-        "end of turn": "after Done speaking",
-    }[LatencyState.source];
-    AppUI.setText("response-latency", `${ms.toLocaleString()} ms ${after}${what ? ` (to ${what})` : ""}`);
+    const elapsedMs = typeof turnEndedAt === "number" ? performance.now() - turnEndedAt : NaN;
+    const ms = Number.isFinite(elapsedMs) ? Math.max(0, Math.round(elapsedMs)) : 0;
+    const source = typeof LatencyState.source === "string" ? LatencyState.source : "";
+    const after = Object.hasOwn(TURN_END_LABELS, source) ? TURN_END_LABELS[source] : "";
+    const whatText = typeof what === "string" ? what : "";
+    AppUI.setText(
+        "response-latency",
+        `${ms.toLocaleString()} ms${after ? ` ${after}` : ""}${whatText ? ` (to ${whatText})` : ""}`
+    );
 }
 
 function resetLatencyTurn() {
@@ -1522,7 +1544,8 @@ function startConnectionTimer() {
     stopConnectionTimer();
     const startedAt = performance.now();
     const tick = () => {
-        const seconds = Math.floor((performance.now() - startedAt) / 1000);
+        const elapsedMs = performance.now() - startedAt;
+        const seconds = Number.isFinite(elapsedMs) ? Math.max(0, Math.floor(elapsedMs / 1000)) : 0;
         AppUI.setText(
             "connection-age",
             `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, "0")}`
@@ -2515,18 +2538,25 @@ function setMaterialSelect(allOptions, selectElement) {
         : options.length > 0
             ? options[0].id
             : "";
-    selectElement.replaceChildren(); // Clean old options securely
-    options.forEach((optionData) => {
-        const option = /** @type {FormControl} */ (document.createElement("md-select-option"));
-        option.value = optionData.id;
+    if (typeof selectElement.replaceChildren === "function") {
+        selectElement.replaceChildren(); // Clean old options securely
+    }
+    if (typeof document.createElement === "function" && typeof selectElement.appendChild === "function") {
+        options.forEach((optionData) => {
+            const option = /** @type {FormControl | null} */ (document.createElement("md-select-option"));
+            if (!option) return;
+            option.value = optionData.id;
 
-        const slotDiv = document.createElement("div");
-        slotDiv.slot = "headline";
-        slotDiv.textContent = optionData.name; // Secure against XSS
-        option.appendChild(slotDiv);
+            const slotDiv = document.createElement("div");
+            if (slotDiv && typeof option.appendChild === "function") {
+                slotDiv.slot = "headline";
+                slotDiv.textContent = optionData.name; // Secure against XSS
+                option.appendChild(slotDiv);
+            }
 
-        selectElement.appendChild(option);
-    });
+            selectElement.appendChild(option);
+        });
+    }
     // The select registers new options asynchronously; setting its value
     // after that updates the displayed text too.
     selectElement.value = selectedId;
@@ -3422,12 +3452,9 @@ function toggleSchedulingDisable() {
 function toggleAvatarMode() {
     const isChecked = AppUI.getChecked("enableAvatarMode", true);
     const videoContainer = AppUI.getElement("video-preview-container");
-    if (!videoContainer) return;
-
-    if (isChecked) {
-        videoContainer.classList.add("avatar-mode");
-    } else {
-        videoContainer.classList.remove("avatar-mode");
+    const classMethod = isChecked ? "add" : "remove";
+    if (videoContainer?.classList && typeof videoContainer.classList[classMethod] === "function") {
+        videoContainer.classList[classMethod]("avatar-mode");
     }
 }
 
