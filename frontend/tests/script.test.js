@@ -171,6 +171,10 @@ function loadApp(globals = {}, { radios = [] } = {}) {
         "refreshDeviceLists",
         "abortPendingFunctionCalls",
         "cancelFunctionCalls",
+        "simulateFunctionResponse",
+        "getResponseModalityRadios",
+        "getSelectedResponseModality",
+        "setAvatarImage",
         "activeFunctionCalls",
         "pendingFunctionCalls",
     ];
@@ -7715,4 +7719,210 @@ test("newCameraSelected() and newMicSelected() guard missing media managers", as
 
     AppState.liveVideoManager = savedVideo;
     AppState.liveAudioInputManager = savedAudio;
+});
+
+test("handleFunctionCallRequest() and simulateFunctionResponse() guard missing/cleared geminiLiveApi and missing methods", async () => {
+    // 1. Missing AppState.geminiLiveApi at entry resolves without throwing or posting chat lines.
+    const missing = loadFunctionCalls();
+    missing.context.AppState.geminiLiveApi = null;
+    await assert.doesNotReject(() => missing.context.handleFunctionCallRequest([{ id: "c1", name: "lookup", args: {} }]));
+    assert.deepEqual(missing.chat, []);
+    assert.equal(missing.context.pendingFunctionCalls.size, 0);
+    assert.equal(missing.context.activeFunctionCalls.size, 0);
+    assert.equal(
+        await missing.context.simulateFunctionResponse(
+            { name: "lookup", args: {} },
+            "s-1",
+            {},
+            { controller: new AbortController(), cancelled: false }
+        ),
+        null
+    );
+    assert.equal(missing.timers.length, 0);
+
+    // 2. Clearing AppState.geminiLiveApi mid-simulation (both on rejection and on resolve) never throws
+    //    and drops subsequent calls and toolResponse without posting a stale failure line.
+    const clearedReject = loadFunctionCalls({ abortRejects: false });
+    const done1 = clearedReject.context.handleFunctionCallRequest([
+        { id: "c1", name: "first", args: {} },
+        { id: "c2", name: "second", args: {} },
+    ]);
+    assert.equal(clearedReject.posts.length, 1);
+    clearedReject.context.AppState.geminiLiveApi = null;
+    clearedReject.posts[0].reject(new Error("network down"));
+    await assert.doesNotReject(() => done1);
+    assert.equal(clearedReject.posts.length, 1, "must not start second call after api was cleared");
+    assert.deepEqual(clearedReject.api.sent, []);
+    assert.deepEqual(
+        clearedReject.chat.filter((line) => /failed:/i.test(line)),
+        []
+    );
+    assert.equal(clearedReject.context.pendingFunctionCalls.size, 0);
+    assert.equal(clearedReject.context.activeFunctionCalls.size, 0);
+
+    const clearedResolve = loadFunctionCalls({ abortRejects: false });
+    const done2 = clearedResolve.context.handleFunctionCallRequest([{ id: "c1", name: "first", args: {} }]);
+    clearedResolve.context.AppState.geminiLiveApi = null;
+    clearedResolve.posts[0].resolve({ ok: true });
+    await assert.doesNotReject(() => done2);
+    assert.deepEqual(clearedResolve.api.sent, []);
+
+    // 3. Missing sendPostRequest produces an error response cleanly; missing sendMessage does not throw.
+    const missingMethods = loadFunctionCalls();
+    missingMethods.api.sendPostRequest = null;
+    missingMethods.api.sendMessage = null;
+    await assert.doesNotReject(() =>
+        missingMethods.context.handleFunctionCallRequest([{ id: "c1", name: "lookup", args: {} }])
+    );
+    assert.ok(
+        missingMethods.chat.some((line) => /Function lookup failed: Function simulator client is unavailable/.test(line)),
+        `expected simulator-unavailable error, got: ${JSON.stringify(missingMethods.chat)}`
+    );
+    assert.equal(missingMethods.context.pendingFunctionCalls.size, 0);
+    assert.equal(missingMethods.context.activeFunctionCalls.size, 0);
+});
+
+test("cancelFunctionCalls() cancels every entry sharing a duplicate call ID in one or overlapping batches", async () => {
+    // 1. Same-batch duplicate ID: first finishes simulating, then cancellation arrives while second runs.
+    const app = loadFunctionCalls();
+    const done = app.context.handleFunctionCallRequest([
+        { id: "dup", name: "first", args: { n: 1 } },
+        { id: "dup", name: "second", args: { n: 2 } },
+        { id: "keep", name: "third", args: { n: 3 } },
+    ]);
+    assert.equal(app.posts.length, 1);
+    app.posts[0].resolve({ value: 1 });
+    await settle();
+    assert.equal(app.posts.length, 2);
+
+    app.context.cancelFunctionCalls(["dup"]);
+    await settle();
+    assert.equal(app.posts[1].signal.aborted, true);
+    assert.equal(app.posts[1].signal.reason, "cancelled");
+    assert.equal(app.posts.length, 3);
+    app.posts[2].resolve({ value: 3 });
+    await done;
+
+    // Neither "first" nor "second" (both id="dup") may be sent; only "keep" is answered.
+    assert.deepEqual(
+        plainJson(app.api.sent.map((m) => m.toolResponse.functionResponses.map((r) => [r.id, r.name]))),
+        [[["keep", "third"]]]
+    );
+    assert.equal(app.context.pendingFunctionCalls.size, 0);
+    assert.equal(app.context.activeFunctionCalls.size, 0);
+
+    // 2. Overlapping batches reusing the same ID: finishing batch 1 must not drop batch 2's cancel tracking.
+    const overlap = loadFunctionCalls();
+    const batch1 = overlap.context.handleFunctionCallRequest([{ id: "shared", name: "b1", args: {} }]);
+    const batch2 = overlap.context.handleFunctionCallRequest([{ id: "shared", name: "b2", args: {} }]);
+    assert.equal(overlap.posts.length, 2);
+
+    overlap.posts[0].resolve({ ok: 1 });
+    await batch1;
+    assert.equal(overlap.api.sent.length, 1);
+
+    // Batch 2 is still in flight under "shared" and must still be cancellable.
+    overlap.context.cancelFunctionCalls(["shared"]);
+    await batch2;
+    assert.equal(overlap.posts[1].signal.aborted, true);
+    assert.equal(overlap.api.sent.length, 1, "cancelled batch 2 must not send a toolResponse");
+    assert.equal(overlap.context.pendingFunctionCalls.size, 0);
+    assert.equal(overlap.context.activeFunctionCalls.size, 0);
+});
+
+test("handleSessionResumptionReconnect() guards non-function/throwing/rejecting onErrorMessage and missing resume()", async () => {
+    // 1. Non-function api.onErrorMessage falls back to endSession(), chat error, and modal.
+    const app1 = loadFunctionCalls();
+    app1.context.AppState.liveVideoOutputManager.initMediaSource = () => {
+        throw new Error("mse setup boom");
+    };
+    app1.api.onErrorMessage = null;
+    app1.element("disconnected").hidden = true;
+    app1.element("dialogMessage").textContent = "";
+    await assert.doesNotReject(() => app1.context.handleSessionResumptionReconnect());
+    assert.equal(app1.element("disconnected").hidden, false);
+    assert.ok(app1.chat.some((line) => /Could not resume the session: mse setup boom/.test(line)));
+    assert.match(app1.element("dialogMessage").textContent, /Could not resume the session: mse setup boom/);
+
+    // 2. Synchronously throwing api.onErrorMessage is isolated and still ends the session and shows the error.
+    const app2 = loadFunctionCalls();
+    app2.context.AppState.liveVideoOutputManager.initMediaSource = () => {
+        throw new Error("mse boom 2");
+    };
+    app2.api.onErrorMessage = () => {
+        throw new Error("callback boom");
+    };
+    app2.element("disconnected").hidden = true;
+    app2.element("dialogMessage").textContent = "";
+    await assert.doesNotReject(() => app2.context.handleSessionResumptionReconnect());
+    assert.equal(app2.element("disconnected").hidden, false);
+    assert.ok(app2.errors.some((line) => /Session resumption error callback failed/.test(line)));
+    assert.match(app2.element("dialogMessage").textContent, /Could not resume the session: mse boom 2/);
+
+    // 3. Asynchronously rejecting api.onErrorMessage is caught without an unhandled rejection.
+    const app3 = loadFunctionCalls();
+    app3.context.AppState.liveVideoOutputManager.initMediaSource = () => {
+        throw new Error("mse boom 3");
+    };
+    const seenMessages = [];
+    app3.api.onErrorMessage = async (msg) => {
+        seenMessages.push(msg);
+        throw new Error("async callback boom");
+    };
+    await assert.doesNotReject(() => app3.context.handleSessionResumptionReconnect());
+    await settle();
+    assert.deepEqual(seenMessages, ["Could not resume the session: mse boom 3"]);
+    assert.ok(app3.errors.some((line) => /Session resumption error callback rejected/.test(line)));
+
+    // 4. Missing api.resume reports an error and disconnects instead of staying stuck in connecting.
+    const app4 = loadFunctionCalls();
+    app4.api.resume = null;
+    app4.api.onErrorMessage = null;
+    app4.element("disconnected").hidden = true;
+    app4.element("dialogMessage").textContent = "";
+    await assert.doesNotReject(() => app4.context.handleSessionResumptionReconnect());
+    assert.equal(app4.element("disconnected").hidden, false);
+    assert.match(app4.element("dialogMessage").textContent, /Could not resume the session: Live API client cannot resume/);
+});
+
+test("getResponseModalityRadios() and setAvatarImage() guard missing querySelectorAll, malformed nodes, and non-object blobs", async () => {
+    const { context, document, element } = loadApp({
+        fetch: async () => ({
+            ok: true,
+            status: 200,
+            async blob() {
+                return null;
+            },
+        }),
+    });
+
+    // 1. Missing document.querySelectorAll returns [] and leaves getSelectedResponseModality() working.
+    const savedQsa = document.querySelectorAll;
+    document.querySelectorAll = undefined;
+    assert.deepEqual(plainJson(context.getResponseModalityRadios()), []);
+    assert.equal(context.getSelectedResponseModality(), "VIDEO");
+
+    // 2. Throwing or null/non-iterable querySelectorAll returns [], and null entries are filtered out.
+    document.querySelectorAll = () => {
+        throw new Error("qsa boom");
+    };
+    assert.deepEqual(plainJson(context.getResponseModalityRadios()), []);
+    document.querySelectorAll = () => null;
+    assert.deepEqual(plainJson(context.getResponseModalityRadios()), []);
+    document.querySelectorAll = () => [null, undefined, "bad", { checked: true, value: "AUDIO" }];
+    assert.deepEqual(plainJson(context.getResponseModalityRadios()), [{ checked: true, value: "AUDIO" }]);
+    assert.equal(context.getSelectedResponseModality(), "AUDIO");
+    document.querySelectorAll = savedQsa;
+
+    // 3. setAvatarImage(null) and primitive blobs throw the image-type Error instead of TypeError.
+    await assert.rejects(() => context.setAvatarImage(null, "bad.png", 0), /use a PNG, JPEG or WebP image\./);
+    await assert.rejects(() => context.setAvatarImage("png", "bad.png", 0), /use a PNG, JPEG or WebP image\./);
+
+    // 4. useSampleAvatar() reports the descriptive error when response.blob() resolves to null.
+    element("dialogMessage").textContent = "";
+    await context.useSampleAvatar();
+    assert.match(
+        element("dialogMessage").textContent,
+        /Could not load the sample avatar image: use a PNG, JPEG or WebP image\./
+    );
 });

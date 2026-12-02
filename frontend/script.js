@@ -911,6 +911,9 @@ function selectBrandedVoice() {
 // --- Custom avatar image ---
 /** Sets the avatar image, unless a later avatar choice than `attempt` was made meanwhile. */
 async function setAvatarImage(blob, name, attempt) {
+    if (!blob || typeof blob !== "object") {
+        throw new Error("use a PNG, JPEG or WebP image.");
+    }
     const mimeType = typeof blob.type === "string" ? blob.type.split(";", 1)[0].trim().toLowerCase() : "";
     if (!AVATAR_IMAGE_TYPES.has(mimeType)) {
         throw new Error("use a PNG, JPEG or WebP image.");
@@ -1063,9 +1066,23 @@ function removeFunctionDeclarations() {
     AppUI.setHidden("fcRemove", true);
 }
 
-/** @returns {NodeListOf<FormControl>} */
+/** @returns {FormControl[]} */
 function getResponseModalityRadios() {
-    return document.querySelectorAll('md-radio[name="responseModality"]');
+    if (typeof document === "undefined" || !document || typeof document.querySelectorAll !== "function") {
+        return [];
+    }
+    try {
+        const nodes = /** @type {unknown} */ (document.querySelectorAll('md-radio[name="responseModality"]'));
+        if (!nodes || typeof nodes !== "object") return [];
+        const list =
+            typeof /** @type {Iterable<unknown>} */ (nodes)[Symbol.iterator] === "function" ||
+            typeof /** @type {{length?: unknown}} */ (nodes).length === "number"
+                ? Array.from(/** @type {ArrayLike<unknown>} */ (nodes))
+                : [];
+        return /** @type {FormControl[]} */ (list.filter((node) => Boolean(node && typeof node === "object")));
+    } catch {
+        return [];
+    }
 }
 
 function getSelectedResponseModality() {
@@ -1370,9 +1387,34 @@ async function handleSessionResumptionReconnect() {
             // The new connection streams a new MP4, which needs a fresh MediaSource.
             AppState.liveVideoOutputManager.initMediaSource();
         }
+        if (typeof api.resume !== "function") {
+            throw new Error("Live API client cannot resume");
+        }
     } catch (error) {
         console.error("Session resumption setup failed:", error);
-        api.onErrorMessage(`Could not resume the session: ${errorReason(error)}`);
+        const message = `Could not resume the session: ${errorReason(error)}`;
+        let reported = false;
+        if (typeof api.onErrorMessage === "function") {
+            try {
+                const result = /** @type {unknown} */ (api.onErrorMessage(message));
+                reported = true;
+                if (result && (typeof result === "object" || typeof result === "function")) {
+                    const then = /** @type {{then?: unknown}} */ (result).then;
+                    if (typeof then === "function") {
+                        then.call(result, undefined, (callbackError) => {
+                            console.error("Session resumption error callback rejected:", callbackError);
+                        });
+                    }
+                }
+            } catch (callbackError) {
+                console.error("Session resumption error callback failed:", callbackError);
+            }
+        }
+        if (!reported) {
+            endSession();
+            runCleanupStep("report resume error in chat", () => newErrorMessage(message));
+            AppUI.showModal(message);
+        }
         return;
     }
     try {
@@ -1387,12 +1429,14 @@ async function handleSessionResumptionReconnect() {
 const FUNCTION_RESPONSE_TIMEOUT_MS = 30000;
 
 // Function calls waiting for or running their simulation: keyed by call ID so
-// toolCallCancellation can stop specific calls, plus every active controller
-// (including calls without an ID) so endSession() and resume stop all of them.
-// Cancellation is tracked on the entry because AbortController.abort() is a
-// no-op once a call has already been aborted by its timeout.
+// toolCallCancellation can stop specific calls (using a Set per ID so duplicate
+// IDs in one batch or overlapping batches are all cancelled), plus every active
+// controller (including calls without an ID) so endSession() and resume stop
+// all of them. Cancellation is tracked on the entry because
+// AbortController.abort() is a no-op once a call has already been aborted by
+// its timeout.
 /** @typedef {{controller: AbortController, cancelled: boolean}} PendingFunctionCall */
-/** @type {Map<string, PendingFunctionCall>} */
+/** @type {Map<string, Set<PendingFunctionCall>>} */
 const pendingFunctionCalls = new Map();
 /** @type {Set<AbortController>} */
 const activeFunctionCalls = new Set();
@@ -1422,8 +1466,9 @@ function cancelFunctionCalls(ids) {
     const validIds = ids.filter((id) => typeof id === "string" && id.length > 0);
     if (!validIds.length) return;
     for (const id of validIds) {
-        const call = pendingFunctionCalls.get(id);
-        if (call) {
+        const pending = pendingFunctionCalls.get(id);
+        if (!pending) continue;
+        for (const call of [...pending]) {
             call.cancelled = true;
             try {
                 call.controller.abort("cancelled");
@@ -1442,6 +1487,8 @@ function cancelFunctionCalls(ids) {
  *     "cancelled", "disconnected", "replaced", or "timeout".
  */
 async function simulateFunctionResponse(funcCall, sessionId, webSocket, call) {
+    const api = AppState.geminiLiveApi;
+    if (!api || !funcCall || !call || !call.controller) return null;
     const { controller } = call;
     const timer = setTimeout(() => {
         try {
@@ -1451,9 +1498,12 @@ async function simulateFunctionResponse(funcCall, sessionId, webSocket, call) {
         }
     }, FUNCTION_RESPONSE_TIMEOUT_MS);
     try {
+        if (typeof api.sendPostRequest !== "function") {
+            throw new Error("Function simulator client is unavailable");
+        }
         return {
-            result: await AppState.geminiLiveApi.sendPostRequest(
-                AppState.geminiLiveApi.frUrl,
+            result: await api.sendPostRequest(
+                api.frUrl,
                 {
                     objective: "fr_generate",
                     session_id: sessionId,
@@ -1464,7 +1514,7 @@ async function simulateFunctionResponse(funcCall, sessionId, webSocket, call) {
             ),
         };
     } catch (error) {
-        const reason = controller.signal.reason;
+        const reason = controller.signal ? controller.signal.reason : undefined;
         if (call.cancelled || reason === "cancelled" || reason === "disconnected" || reason === "replaced") {
             return null;
         }
@@ -1474,7 +1524,13 @@ async function simulateFunctionResponse(funcCall, sessionId, webSocket, call) {
                 : errorReason(error);
         console.error(`Simulating ${funcCall.name} failed:`, error);
         // After a disconnect or reconnect the old session is gone; that isn't the function's fault.
-        if (AppState.geminiLiveApi.webSocket === webSocket && AppState.geminiLiveApi.sessionId === sessionId) {
+        const currentApi = AppState.geminiLiveApi;
+        if (
+            currentApi &&
+            currentApi === api &&
+            currentApi.webSocket === webSocket &&
+            currentApi.sessionId === sessionId
+        ) {
             newErrorMessage(`Function ${funcCall.name} failed: ${message}`);
         }
         // Answer anyway: with BLOCKING tools the model waits for a response.
@@ -1495,8 +1551,9 @@ async function handleFunctionCallRequest(functionCalls) {
             call.name.trim().length > 0
     );
     if (!validCalls.length) return;
-    console.log("Function call requested: ", validCalls);
     const api = AppState.geminiLiveApi;
+    if (!api) return;
+    console.log("Function call requested: ", validCalls);
     const webSocket = api.webSocket;
     const sessionId = api.sessionId;
     const endCount = endSessionCount;
@@ -1522,11 +1579,16 @@ async function handleFunctionCallRequest(functionCalls) {
             calls.push(call);
             activeFunctionCalls.add(call.controller);
             if (typeof funcCall.id === "string" && funcCall.id.length > 0) {
-                pendingFunctionCalls.set(funcCall.id, call);
+                let pending = pendingFunctionCalls.get(funcCall.id);
+                if (!pending) {
+                    pending = new Set();
+                    pendingFunctionCalls.set(funcCall.id, pending);
+                }
+                pending.add(call);
             }
         }
         for (const [i, funcCall] of validCalls.entries()) {
-            if (api.webSocket !== webSocket) break;
+            if (AppState.geminiLiveApi !== api || api.webSocket !== webSocket) break;
             if (calls[i].cancelled || calls[i].controller.signal.aborted) continue; // Cancelled before it started.
             const response = await simulateFunctionResponse(funcCall, sessionId, webSocket, calls[i]);
             if (!response) continue;
@@ -1538,8 +1600,14 @@ async function handleFunctionCallRequest(functionCalls) {
         for (const [i, call] of calls.entries()) {
             const funcCall = validCalls[i];
             activeFunctionCalls.delete(call.controller);
-            if (typeof funcCall.id === "string" && pendingFunctionCalls.get(funcCall.id) === call) {
-                pendingFunctionCalls.delete(funcCall.id);
+            if (typeof funcCall.id === "string" && funcCall.id.length > 0) {
+                const pending = pendingFunctionCalls.get(funcCall.id);
+                if (pending) {
+                    pending.delete(call);
+                    if (pending.size === 0) {
+                        pendingFunctionCalls.delete(funcCall.id);
+                    }
+                }
             }
         }
     }
@@ -1547,7 +1615,8 @@ async function handleFunctionCallRequest(functionCalls) {
     const functionResponses = responses
         .filter(({ call }) => !call.cancelled)
         .map(({ item }) => item);
-    if (AppState.geminiLiveApi.webSocket !== webSocket) {
+    const currentApi = AppState.geminiLiveApi;
+    if (!currentApi || currentApi !== api || currentApi.webSocket !== webSocket) {
         // The connection that made these calls has closed or been replaced;
         // the new one doesn't know their IDs.
         const disconnected = endSessionCount !== endCount;
@@ -1564,7 +1633,9 @@ async function handleFunctionCallRequest(functionCalls) {
         return;
     }
     if (!functionResponses.length) return; // All cancelled.
-    AppState.geminiLiveApi.sendMessage({ toolResponse: { functionResponses } });
+    if (typeof currentApi.sendMessage === "function") {
+        currentApi.sendMessage({ toolResponse: { functionResponses } });
+    }
 }
 
 // --- Chat Interface Helpers ---
