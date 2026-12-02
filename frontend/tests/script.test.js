@@ -140,6 +140,9 @@ function loadApp(globals = {}, { radios = [] } = {}) {
         "appendTranscript",
         "setMaterialSelect",
         "bufferToWave",
+        "toVoiceSample",
+        "addBrandedVoice",
+        "BrandedVoices",
         "handleRecordClick",
         "stopRecording",
         "openModal",
@@ -8285,4 +8288,169 @@ test("endSession() clears latestResumptionHandle without #handle and setAppStatu
     assert.deepEqual(urls.created, []);
     assert.equal(ChatState.savedVideoLinks.length, 0);
     assert.equal(cleared, 1);
+});
+
+test("toVoiceSample() tolerates null options, falls back to webkitOfflineAudioContext, and rejects null decoded/rendered buffers", async () => {
+    const validRendered = {
+        numberOfChannels: 1,
+        length: 2,
+        sampleRate: 24000,
+        getChannelData: () => Float32Array.from([0.25, -0.25]),
+    };
+    let nextDecoded = { duration: 12 };
+    let nextRendered = validRendered;
+    const createdContexts = [];
+
+    class FakeWebkitOfflineAudioContext {
+        constructor(channels, length, sampleRate) {
+            createdContexts.push({ channels, length, sampleRate });
+            this.destination = {};
+        }
+        decodeAudioData() {
+            return Promise.resolve(nextDecoded);
+        }
+        createBufferSource() {
+            return { buffer: null, connect() {}, start() {} };
+        }
+        startRendering() {
+            return Promise.resolve(nextRendered);
+        }
+    }
+    class FakeFileReader {
+        readAsDataURL() {
+            this.result = "data:audio/wav;base64,UklGRg==";
+            queueMicrotask(() => this.onload && this.onload());
+        }
+    }
+
+    // 1. Falls back to window.webkitOfflineAudioContext and accepts null options.
+    const app1 = loadApp({
+        window: {
+            location: { protocol: "http:", host: "localhost:1234" },
+            addEventListener() {},
+            webkitOfflineAudioContext: FakeWebkitOfflineAudioContext,
+        },
+        FileReader: FakeFileReader,
+    });
+    const sample = await app1.context.toVoiceSample(new ArrayBuffer(8), null);
+    assert.equal(sample.base64, "UklGRg==");
+    assert.equal(sample.durationS, 12);
+    assert.equal(createdContexts.length, 2);
+
+    // 2. Rejects cleanly when decodeAudioData() or startRendering() resolves to null.
+    nextDecoded = null;
+    await assert.rejects(() => app1.context.toVoiceSample(new ArrayBuffer(8)), /contains no audio/i);
+
+    nextDecoded = { duration: 5 };
+    nextRendered = null;
+    await assert.rejects(() => app1.context.toVoiceSample(new ArrayBuffer(8)), /contains no audio/i);
+
+    // 3. Rejects with a clear error when OfflineAudioContext is unavailable everywhere.
+    const appNoCtx = loadApp({
+        window: { location: { protocol: "http:", host: "localhost:1234" }, addEventListener() {} },
+        FileReader: FakeFileReader,
+    });
+    await assert.rejects(
+        () => appNoCtx.context.toVoiceSample(new ArrayBuffer(8)),
+        /OfflineAudioContext is not supported/i
+    );
+});
+
+test("bufferToWave() validates malformed audio buffers and clamps non-finite samples", async () => {
+    const { context } = loadApp();
+
+    assert.throws(() => context.bufferToWave(null), /invalid audio buffer/i);
+    assert.throws(() => context.bufferToWave({}), /invalid audio buffer/i);
+    assert.throws(
+        () =>
+            context.bufferToWave({
+                numberOfChannels: 0,
+                length: 4,
+                sampleRate: 24000,
+                getChannelData: () => new Float32Array(4),
+            }),
+        /contains no audio/i
+    );
+    assert.throws(
+        () =>
+            context.bufferToWave({
+                numberOfChannels: 1,
+                length: 0,
+                sampleRate: 24000,
+                getChannelData: () => new Float32Array(0),
+            }),
+        /contains no audio/i
+    );
+    assert.throws(
+        () =>
+            context.bufferToWave({
+                numberOfChannels: 1,
+                length: 4,
+                sampleRate: 0,
+                getChannelData: () => new Float32Array(4),
+            }),
+        /contains no audio/i
+    );
+    assert.throws(
+        () =>
+            context.bufferToWave({
+                numberOfChannels: 1,
+                length: 4,
+                sampleRate: 24000,
+                getChannelData: () => new Float32Array(2),
+            }),
+        /contains no audio/i
+    );
+
+    // Non-finite samples (NaN, Infinity) become 0 instead of corrupting WAV output.
+    const blob = context.bufferToWave({
+        numberOfChannels: 1,
+        length: 3,
+        sampleRate: 24000,
+        getChannelData: () => Float32Array.from([NaN, Infinity, 0.5]),
+    });
+    const view = new DataView(await blob.arrayBuffer());
+    assert.equal(view.byteLength, 44 + 6);
+    assert.deepEqual(
+        [0, 1, 2].map((i) => view.getInt16(44 + 2 * i, true)),
+        [0, 0, 16383]
+    );
+});
+
+test("addBrandedVoice() does not leave orphan BrandedVoices entries when option creation or appendChild fails", () => {
+    const { context, document, element } = loadApp();
+    const dropdown = element("voice-dropdown");
+
+    // 1. Missing document.createElement returns without mutating BrandedVoices or voiceAttempt.
+    const origCreateElement = document.createElement;
+    document.createElement = undefined;
+    const attemptBefore = context.AppState.voiceAttempt;
+    assert.doesNotThrow(() => context.addBrandedVoice("NoDoc", "QUJD"));
+    assert.equal(context.BrandedVoices.size, 0);
+    assert.equal(context.AppState.voiceAttempt, attemptBefore);
+    document.createElement = origCreateElement;
+
+    // 2. Throwing dropdown.appendChild() leaves BrandedVoices and voiceAttempt unchanged.
+    const origAppendChild = dropdown.appendChild;
+    dropdown.appendChild = () => {
+        throw new Error("append failed");
+    };
+    assert.throws(() => context.addBrandedVoice("Broken", "QUJD"), /append failed/);
+    assert.equal(context.BrandedVoices.size, 0);
+    assert.equal(context.AppState.voiceAttempt, attemptBefore);
+
+    // 3. Successful append registers the voice and selects it.
+    const appended = [];
+    dropdown.appendChild = (node) => {
+        appended.push(node);
+        return origAppendChild.call(dropdown, node);
+    };
+    context.addBrandedVoice("Working", "QUJD");
+    assert.equal(appended.length, 1);
+    assert.equal(appended[0].value, "custom-1");
+    assert.equal(appended[0].textContent, "Working");
+    assert.equal(context.BrandedVoices.size, 1);
+    assert.equal(context.BrandedVoices.get("custom-1"), "QUJD");
+    assert.equal(context.AppState.customVoiceBase64, "QUJD");
+    assert.equal(context.AppState.voiceAttempt, attemptBefore + 1);
 });

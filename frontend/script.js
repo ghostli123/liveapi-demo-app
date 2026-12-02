@@ -865,19 +865,43 @@ function blobToBase64(blob) {
 }
 
 /**
+ * Resolves the browser's OfflineAudioContext constructor across global and
+ * WebKit-prefixed realms.
+ * @returns {typeof OfflineAudioContext | null}
+ */
+function getOfflineAudioContextConstructor() {
+    if (typeof OfflineAudioContext === "function") return OfflineAudioContext;
+    if (typeof window !== "undefined" && window) {
+        if (typeof window.OfflineAudioContext === "function") return window.OfflineAudioContext;
+        if (typeof window.webkitOfflineAudioContext === "function") return window.webkitOfflineAudioContext;
+    }
+    return null;
+}
+
+/**
  * Converts any audio the browser can decode to a 24 kHz mono WAV sample.
  * Audio longer than MAX_VOICE_SAMPLE_S is refused, or with `clip` cut to it.
  * @param {ArrayBuffer} audioData
- * @param {{clip?: boolean}} [options]
+ * @param {{clip?: boolean} | null} [options]
  * @returns {Promise<{base64: string, durationS: number}>}
  */
-async function toVoiceSample(audioData, { clip = false } = {}) {
+async function toVoiceSample(audioData, options) {
+    const clip = Boolean(options && typeof options === "object" && options.clip);
+    const OfflineAudioContextCtor = getOfflineAudioContextConstructor();
+    if (!OfflineAudioContextCtor) {
+        throw new Error("OfflineAudioContext is not supported in this browser.");
+    }
     // Offline contexts can decode too, and need no closing; Chrome limits how
     // many realtime AudioContexts a page may hold.
-    const decoded = await new OfflineAudioContext(1, 1, VOICE_SAMPLE_RATE).decodeAudioData(
+    const decoded = await new OfflineAudioContextCtor(1, 1, VOICE_SAMPLE_RATE).decodeAudioData(
         audioData
     );
-    if (!Number.isFinite(decoded.duration) || decoded.duration <= 0) {
+    if (
+        !decoded ||
+        typeof decoded !== "object" ||
+        !Number.isFinite(decoded.duration) ||
+        decoded.duration <= 0
+    ) {
         throw new Error("it contains no audio.");
     }
     if (decoded.duration > MAX_VOICE_SAMPLE_S && !clip) {
@@ -887,9 +911,13 @@ async function toVoiceSample(audioData, { clip = false } = {}) {
         );
     }
     const durationS = Math.min(decoded.duration, MAX_VOICE_SAMPLE_S);
-    const offline = new OfflineAudioContext(
+    const frameCount = Math.ceil(durationS * VOICE_SAMPLE_RATE);
+    if (!Number.isSafeInteger(frameCount) || frameCount <= 0) {
+        throw new Error("it contains no audio.");
+    }
+    const offline = new OfflineAudioContextCtor(
         1, // Mixing to a mono destination downmixes stereo input.
-        Math.ceil(durationS * VOICE_SAMPLE_RATE), // Rendering stops here, cutting longer audio.
+        frameCount, // Rendering stops here, cutting longer audio.
         VOICE_SAMPLE_RATE
     );
     const source = offline.createBufferSource();
@@ -897,6 +925,9 @@ async function toVoiceSample(audioData, { clip = false } = {}) {
     source.connect(offline.destination);
     source.start();
     const rendered = await offline.startRendering();
+    if (!rendered || typeof rendered !== "object") {
+        throw new Error("it contains no audio.");
+    }
     const base64 = await blobToBase64(bufferToWave(rendered));
     if (!base64) {
         throw new Error("it contains no audio.");
@@ -922,14 +953,23 @@ function formatKilobytes(bytes) {
 /** Adds a voice to the Branded Voice dropdown and selects it. */
 function addBrandedVoice(name, base64) {
     const dropdown = AppUI.getControl("voice-dropdown");
-    if (!dropdown) return;
-    AppState.voiceAttempt++; // Supersedes voice files still being read.
+    if (
+        !dropdown ||
+        typeof dropdown.appendChild !== "function" ||
+        typeof document === "undefined" ||
+        !document ||
+        typeof document.createElement !== "function"
+    ) {
+        return;
+    }
     const id = `custom-${BrandedVoices.size + 1}`;
-    BrandedVoices.set(id, base64);
     const option = document.createElement("option");
+    if (!option || typeof option !== "object") return;
     option.value = id;
-    option.textContent = name;
+    option.textContent = typeof name === "string" ? name : String(name ?? "");
     dropdown.appendChild(option);
+    AppState.voiceAttempt++; // Supersedes voice files still being read.
+    BrandedVoices.set(id, typeof base64 === "string" ? base64 : "");
     dropdown.value = id;
     selectBrandedVoice();
 }
@@ -3126,15 +3166,53 @@ function showRecordingProcessing() {
     );
 }
 
+/**
+ * Encodes a Web Audio AudioBuffer into a 16-bit little-endian PCM WAV Blob.
+ * @param {AudioBuffer} abuffer
+ * @returns {Blob}
+ */
 function bufferToWave(abuffer) {
+    if (!abuffer || typeof abuffer !== "object" || typeof abuffer.getChannelData !== "function") {
+        throw new Error("invalid audio buffer.");
+    }
     const numOfChan = abuffer.numberOfChannels;
-    const length = abuffer.length * numOfChan * 2 + 44;
+    const sampleCount = abuffer.length;
+    const sampleRate = abuffer.sampleRate;
+    const headerSampleRate = Math.round(sampleRate);
+    if (
+        !Number.isInteger(numOfChan) ||
+        numOfChan <= 0 ||
+        numOfChan > 0xffff ||
+        !Number.isSafeInteger(sampleCount) ||
+        sampleCount <= 0 ||
+        !Number.isFinite(sampleRate) ||
+        headerSampleRate <= 0 ||
+        headerSampleRate > 0xffffffff
+    ) {
+        throw new Error("it contains no audio.");
+    }
+    const byteRate = headerSampleRate * 2 * numOfChan;
+    const dataBytes = sampleCount * numOfChan * 2;
+    const length = dataBytes + 44;
+    if (
+        !Number.isSafeInteger(length) ||
+        length > 0xffffffff ||
+        !Number.isFinite(byteRate) ||
+        byteRate > 0xffffffff
+    ) {
+        throw new Error("audio sample is too large to encode.");
+    }
+    const channels = [];
+    for (let i = 0; i < numOfChan; i++) {
+        const channel = abuffer.getChannelData(i);
+        if (!channel || typeof channel !== "object" || !Number.isFinite(channel.length) || channel.length < sampleCount) {
+            throw new Error("it contains no audio.");
+        }
+        channels.push(channel);
+    }
+
     const buffer = new ArrayBuffer(length);
     const view = new DataView(buffer);
-    const channels = [];
-    let i;
-    let sample;
-    let offset = 0;
     let pos = 0;
 
     function setUint16(data) {
@@ -3156,27 +3234,23 @@ function bufferToWave(abuffer) {
     setUint32(16); // length = 16
     setUint16(1); // PCM (uncompressed)
     setUint16(numOfChan);
-    setUint32(abuffer.sampleRate);
-    setUint32(abuffer.sampleRate * 2 * numOfChan); // avg. bytes/sec
+    setUint32(headerSampleRate);
+    setUint32(byteRate); // avg. bytes/sec
     setUint16(numOfChan * 2); // block-align
     setUint16(16); // 16-bit
 
     setUint32(0x61746164); // "data" - chunk
-    setUint32(length - pos - 4); // chunk length
+    setUint32(dataBytes); // chunk length
 
     // write interleaved data
-    for (i = 0; i < abuffer.numberOfChannels; i++) {
-        channels.push(abuffer.getChannelData(i));
-    }
-
-    while (pos < length) {
-        for (i = 0; i < numOfChan; i++) {
-            sample = Math.max(-1, Math.min(1, channels[i][offset])); // clamp
-            sample = (sample < 0 ? sample * 32768 : sample * 32767) | 0;
+    for (let offset = 0; offset < sampleCount; offset++) {
+        for (let i = 0; i < numOfChan; i++) {
+            const raw = channels[i][offset];
+            const clamped = Number.isFinite(raw) ? Math.max(-1, Math.min(1, raw)) : 0;
+            const sample = (clamped < 0 ? clamped * 32768 : clamped * 32767) | 0;
             view.setInt16(pos, sample, true);
             pos += 2;
         }
-        offset++;
     }
 
     return new Blob([view], { type: "audio/wav" });
