@@ -9742,3 +9742,84 @@ test("LiveAudioInputManager port.onmessage ignores throwing event.data, samples.
     assert.equal(sent.length, 1);
     mgr.disconnectMicrophone();
 });
+
+test("LiveAudioInputManager.connectMicrophone() tears down stream and rejects when AudioContext closes externally mid-setup", async () => {
+    const devices = pendingMediaDevices();
+    const contexts = [];
+    const intervals = new Set();
+    let addModuleCalls = 0;
+    let workletNodesCreated = 0;
+    let nextId = 1;
+
+    class FakeAudioContext {
+        constructor() {
+            this.state = "running";
+            this.moduleGate = Promise.withResolvers();
+            this.audioWorklet = {
+                addModule: () => {
+                    addModuleCalls++;
+                    return this.moduleGate.promise;
+                },
+            };
+            contexts.push(this);
+        }
+        createMediaStreamSource() {
+            return { connect() {} };
+        }
+        close() {
+            this.state = "closed";
+            return Promise.resolve();
+        }
+    }
+    class FakeWorkletNode {
+        constructor() {
+            workletNodesCreated++;
+            this.port = { onmessage: null };
+        }
+        disconnect() {}
+    }
+
+    const context = loadScript("live-media-manager.js", ["LiveAudioInputManager"], {
+        AudioContext: FakeAudioContext,
+        AudioWorkletNode: FakeWorkletNode,
+        navigator: { mediaDevices: devices.mediaDevices },
+        btoa,
+        setInterval: () => {
+            const id = nextId++;
+            intervals.add(id);
+            return id;
+        },
+        clearInterval: (id) => intervals.delete(id),
+    });
+
+    const mgr = new context.LiveAudioInputManager();
+
+    // 1. AudioContext closes externally while getUserMedia() is pending.
+    const p1 = mgr.connectMicrophone();
+    await Promise.resolve();
+    contexts[0].state = "closed";
+    devices.requests[0].grant();
+    await assert.rejects(p1, /Audio context closed during initialization/);
+    assert.equal(devices.requests[0].track.readyState, "ended");
+    assert.equal(addModuleCalls, 0);
+    assert.equal(workletNodesCreated, 0);
+    assert.equal(intervals.size, 0);
+    assert.equal(mgr.stream, null);
+    assert.equal(mgr.audioContext, null);
+
+    // 2. AudioContext closes externally while audioWorklet.addModule() is pending.
+    const p2 = mgr.connectMicrophone();
+    await Promise.resolve();
+    devices.requests[1].grant();
+    await Promise.resolve();
+    await Promise.resolve();
+    assert.equal(addModuleCalls, 1);
+    contexts[1].state = "closed";
+    contexts[1].moduleGate.resolve();
+    await assert.rejects(p2, /Audio context closed during initialization/);
+    assert.equal(devices.requests[1].track.readyState, "ended");
+    assert.equal(workletNodesCreated, 0);
+    assert.equal(intervals.size, 0);
+    assert.equal(mgr.stream, null);
+    assert.equal(mgr.audioContext, null);
+});

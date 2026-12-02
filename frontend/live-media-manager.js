@@ -627,6 +627,10 @@ class LiveAudioInputManager {
         // Held before the worklet module loads, so a disconnectMicrophone()
         // during the load releases the mic at once, not when the load ends.
         this.stream = stream;
+        if (readAudioContextState(audioContext) === "closed") {
+            this.disconnectMicrophone();
+            throw new Error("Audio context closed during initialization");
+        }
         // A track that ended before we attach won't fire "ended"; tear down
         // before loading the worklet or starting the interval and report it
         // like a later unplug.
@@ -652,6 +656,10 @@ class LiveAudioInputManager {
             throw error;
         }
         if (generation !== this.generation) return;
+        if (readAudioContextState(audioContext) === "closed") {
+            this.disconnectMicrophone();
+            throw new Error("Audio context closed during initialization");
+        }
         // A track that ended while the worklet module loaded fired "ended"
         // before the listener below existed; tear down before wiring the
         // processor/interval and report it like a later unplug.
