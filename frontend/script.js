@@ -1662,7 +1662,9 @@ function handleReceiveResponse(messageResponse) {
                 closeTranscriptLine("input");
                 setModelSpeaking(true);
                 // Model text is exact, unlike transcripts; leave its spacing alone.
-                appendTranscript("output", messageResponse.data, { fixSpacing: false });
+                runCleanupStep("append model text to chat", () =>
+                    appendTranscript("output", messageResponse.data, { fixSpacing: false })
+                );
             }
             break;
         case "RESUMPTION": {
@@ -1698,22 +1700,28 @@ function handleReceiveResponse(messageResponse) {
                     handleSessionResumptionReconnect();
                     break;
                 case "limited":
-                    newErrorMessage(
-                        "The server keeps closing connections, so the session won't be resumed " +
-                        "again; it ends when the server closes this connection."
+                    runCleanupStep("report go-away limit in chat", () =>
+                        newErrorMessage(
+                            "The server keeps closing connections, so the session won't be resumed " +
+                            "again; it ends when the server closes this connection."
+                        )
                     );
                     break;
                 default:
-                    newSystemMessage(
-                        "The server will close this connection soon. Enable session resumption " +
-                        "to continue the conversation on a new connection."
+                    runCleanupStep("report go-away notice in chat", () =>
+                        newSystemMessage(
+                            "The server will close this connection soon. Enable session resumption " +
+                            "to continue the conversation on a new connection."
+                        )
                     );
             }
             break;
         case "INPUT_TRANSCRIPTION":
             if (typeof messageResponse.data === "string" && messageResponse.data) {
                 markUserTurnEnd("speech");
-                appendTranscript("input", messageResponse.data);
+                runCleanupStep("append input transcript to chat", () =>
+                    appendTranscript("input", messageResponse.data)
+                );
             }
             if (messageResponse.finished) closeTranscriptLine("input");
             break;
@@ -1722,7 +1730,9 @@ function handleReceiveResponse(messageResponse) {
                 markModelResponse();
                 closeTranscriptLine("input");
                 setModelSpeaking(true);
-                appendTranscript("output", messageResponse.data);
+                runCleanupStep("append output transcript to chat", () =>
+                    appendTranscript("output", messageResponse.data)
+                );
             }
             if (messageResponse.finished) closeTranscriptLine("output");
             break;
@@ -1743,7 +1753,7 @@ function handleReceiveResponse(messageResponse) {
             endModelResponse();
             closeTranscriptLine("output");
             setModelSpeaking(false);
-            newSystemMessage("Interrupted.");
+            runCleanupStep("report interruption in chat", () => newSystemMessage("Interrupted."));
             break;
         case "VAD_SIGNAL":
             console.log("VAD signal");
@@ -2054,7 +2064,9 @@ function cancelFunctionCalls(ids) {
             }
         }
     }
-    newSystemMessage("Function calls cancelled: " + validIds.join(", "));
+    runCleanupStep("report cancelled function calls in chat", () =>
+        newSystemMessage("Function calls cancelled: " + validIds.join(", "))
+    );
 }
 
 /**
@@ -2425,7 +2437,7 @@ function newUserMessage() {
     }
     closeTranscriptLine("input");
     closeTranscriptLine("output");
-    addMessageToChat("You: " + val, "user");
+    runCleanupStep("add user message to chat", () => addMessageToChat("You: " + val, "user"));
     markUserTurnEnd("text", { force: true });
 
     try {

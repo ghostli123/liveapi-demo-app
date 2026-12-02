@@ -12181,3 +12181,144 @@ test("AppUI.setButtonWithIcon() isolates DOM throws and keeps handleRecordClick(
     assert.ok(errors.some((e) => e.includes("record button replaceChildren boom")));
     context.closeModal();
 });
+
+test("newUserMessage() still marks turn end and clears input when chat writes throw", () => {
+    const errors = [];
+    const clock = { now: 1000 };
+    const sent = [];
+    const { context, element } = loadApp({
+        performance: { now: () => clock.now },
+        console: { error: (...args) => errors.push(args.map(String).join(" ")), warn() {}, log() {} },
+    });
+    context.AppState.geminiLiveApi.sendTextMessage = (val) => {
+        sent.push(val);
+        return true;
+    };
+    context.ChatState.transcriptLines.input = { isConnected: true, textContent: "You: old" };
+    context.ChatState.transcriptLines.output = { isConnected: true, textContent: "Gemini: old" };
+    element("text-chat").appendChild = () => {
+        throw new Error("chat append boom");
+    };
+    element("text-message").value = "Hello world";
+
+    assert.doesNotThrow(() => context.newUserMessage());
+    assert.deepEqual(sent, ["Hello world"]);
+    assert.equal(element("text-message").value, "");
+    assert.equal(context.ChatState.transcriptLines.input, null);
+    assert.equal(context.ChatState.transcriptLines.output, null);
+    assert.ok(errors.some((e) => e.includes("add user message to chat") && e.includes("chat append boom")));
+
+    // Confirm markUserTurnEnd("text", { force: true }) actually ran by measuring latency on model response.
+    clock.now = 1250;
+    context.markModelResponse();
+    assert.equal(element("response-latency").textContent, "250 ms after text");
+});
+
+test("handleReceiveResponse() INPUT_TRANSCRIPTION and OUTPUT_TRANSCRIPTION still close finished lines when chat writes throw", () => {
+    const errors = [];
+    const { context, element } = loadApp({
+        console: { error: (...args) => errors.push(args.map(String).join(" ")), warn() {}, log() {} },
+    });
+    context.setAppStatus("connected");
+    element("text-chat").appendChild = () => {
+        throw new Error("transcript append boom");
+    };
+
+    // 1. New-line appendChild throw still runs closeTranscriptLine on finished=true.
+    context.ChatState.transcriptLines.input = { isConnected: false, textContent: "You: stale" };
+    assert.doesNotThrow(() =>
+        context.handleReceiveResponse({ type: "INPUT_TRANSCRIPTION", data: "hi", finished: true })
+    );
+    assert.equal(context.ChatState.transcriptLines.input, null);
+    assert.ok(errors.some((e) => e.includes("append input transcript to chat")));
+
+    errors.length = 0;
+    context.ChatState.transcriptLines.output = { isConnected: false, textContent: "Gemini: stale" };
+    assert.doesNotThrow(() =>
+        context.handleReceiveResponse({ type: "OUTPUT_TRANSCRIPTION", data: "hello", finished: true })
+    );
+    assert.equal(context.ChatState.transcriptLines.output, null);
+    assert.equal(element("speaking").hidden, false);
+    assert.ok(errors.some((e) => e.includes("append output transcript to chat")));
+
+    // 2. Existing connected line throwing on textContent setter still closes when finished=true.
+    errors.length = 0;
+    const throwingLine = (initial) => ({
+        isConnected: true,
+        get textContent() {
+            return initial;
+        },
+        set textContent(_) {
+            throw new Error("textContent setter boom");
+        },
+    });
+    context.ChatState.transcriptLines.input = throwingLine("You: a");
+    assert.doesNotThrow(() =>
+        context.handleReceiveResponse({ type: "INPUT_TRANSCRIPTION", data: "b", finished: true })
+    );
+    assert.equal(context.ChatState.transcriptLines.input, null);
+    assert.ok(errors.some((e) => e.includes("textContent setter boom")));
+
+    errors.length = 0;
+    context.ChatState.transcriptLines.output = throwingLine("Gemini: a");
+    assert.doesNotThrow(() =>
+        context.handleReceiveResponse({ type: "OUTPUT_TRANSCRIPTION", data: "b", finished: true })
+    );
+    assert.equal(context.ChatState.transcriptLines.output, null);
+    assert.ok(errors.some((e) => e.includes("textContent setter boom")));
+});
+
+test("handleReceiveResponse() TEXT, GO_AWAY, INTERRUPT and cancelFunctionCalls() isolate throwing chat writes", () => {
+    const errors = [];
+    let audioCleared = 0;
+    const { context, element } = loadApp({
+        console: { error: (...args) => errors.push(args.map(String).join(" ")), warn() {}, log() {} },
+    });
+    context.setAppStatus("connected");
+    context.AppState.liveAudioOutputManager.clear = () => {
+        audioCleared += 1;
+    };
+    element("text-chat").appendChild = () => {
+        throw new Error("chat write boom");
+    };
+
+    // 1. TEXT updates speaking state and closes input transcript even when appendTranscript throws.
+    context.ChatState.transcriptLines.input = { isConnected: true, textContent: "You: q" };
+    assert.doesNotThrow(() => context.handleReceiveResponse({ type: "TEXT", data: "answer" }));
+    assert.equal(context.ChatState.transcriptLines.input, null);
+    assert.equal(element("speaking").hidden, false);
+    assert.ok(errors.some((e) => e.includes("append model text to chat")));
+
+    // 2. GO_AWAY limited and default branches do not throw when chat writes fail.
+    errors.length = 0;
+    context.AppState.geminiLiveApi.goAwayAction = () => "limited";
+    assert.doesNotThrow(() => context.handleReceiveResponse({ type: "GO_AWAY", data: "5s" }));
+    assert.ok(errors.some((e) => e.includes("report go-away limit in chat")));
+
+    errors.length = 0;
+    context.AppState.geminiLiveApi.goAwayAction = () => "warn";
+    assert.doesNotThrow(() => context.handleReceiveResponse({ type: "GO_AWAY", data: "5s" }));
+    assert.ok(errors.some((e) => e.includes("report go-away notice in chat")));
+
+    // 3. INTERRUPT clears audio, closes output transcript, clears speaking indicator, and catches chat throw.
+    errors.length = 0;
+    context.ChatState.transcriptLines.output = { isConnected: true, textContent: "Gemini: partial" };
+    assert.doesNotThrow(() => context.handleReceiveResponse({ type: "INTERRUPT" }));
+    assert.equal(audioCleared, 1);
+    assert.equal(context.ChatState.transcriptLines.output, null);
+    assert.equal(element("speaking").hidden, true);
+    assert.equal(element("connected").hidden, false);
+    assert.ok(errors.some((e) => e.includes("report interruption in chat")));
+
+    // 4. cancelFunctionCalls() aborts pending calls and catches chat throw.
+    const fc = loadFunctionCalls();
+    fc.element("text-chat").appendChild = () => {
+        throw new Error("cancel chat boom");
+    };
+    fc.context.handleFunctionCallRequest([{ id: "c1", name: "lookup", args: {} }]);
+    assert.equal(fc.controllers.length, 1);
+    assert.doesNotThrow(() => fc.context.cancelFunctionCalls(["c1"]));
+    assert.equal(fc.controllers[0].signal.aborted, true);
+    assert.equal(fc.controllers[0].signal.reason, "cancelled");
+    assert.ok(fc.errors.some((e) => e.includes("report cancelled function calls in chat")));
+});
