@@ -1043,7 +1043,7 @@ class LiveFrameSource {
      * started for WebRTC when media moves to the WebSocket. No-op if stopped.
      */
     startSendingFrames() {
-        if (this.stream && !this.interval) {
+        if (this.stream && (this.interval === null || this.interval === undefined)) {
             const intervalMs = parseIntervalMs(this.intervalMs, VIDEO_INTERVAL_MS);
             this.intervalMs = intervalMs;
             this.interval = setInterval(() => this.newFrame(), intervalMs);
@@ -1051,9 +1051,10 @@ class LiveFrameSource {
     }
 
     _detach() {
-        if (this.interval) {
-            clearInterval(this.interval);
+        if (this.interval !== null && this.interval !== undefined) {
+            const interval = this.interval;
             this.interval = null;
+            clearInterval(interval);
         }
         if (!this.stream) return;
         const stream = this.stream;
@@ -2624,16 +2625,18 @@ class G3RtcWebRtcManager {
     }
 
     stopStatsPolling() {
-        if (this.statsInterval) {
-            clearInterval(this.statsInterval);
+        if (this.statsInterval !== null && this.statsInterval !== undefined) {
+            const interval = this.statsInterval;
             this.statsInterval = null;
+            clearInterval(interval);
         }
     }
 
     clearConnectTimer() {
-        if (this.connectTimer !== null) {
-            clearTimeout(this.connectTimer);
+        if (this.connectTimer !== null && this.connectTimer !== undefined) {
+            const timer = this.connectTimer;
             this.connectTimer = null;
+            clearTimeout(timer);
         }
     }
 

@@ -10104,3 +10104,129 @@ test("live-media-manager global, DOM, URL, and MediaSource helpers tolerate thro
     assert.equal(vid8.playbackFailed, true);
     assert.equal(errors8.length, 1);
 });
+
+test("LiveFrameSource and G3RtcWebRtcManager track and clear timer ID 0 without duplicating or leaking", async () => {
+    // 1. LiveVideoManager: timer ID 0 blocks duplicate startSendingFrames() and is cleared on stopWebcam().
+    let nextId = 0;
+    const setIntervals = [];
+    const clearedIntervals = [];
+    const preview = { srcObject: null, videoWidth: 16, videoHeight: 16 };
+    const canvas = {
+        width: 0,
+        height: 0,
+        getContext: () => ({ drawImage() {} }),
+        toDataURL: () => "data:image/jpeg;base64,AQID",
+    };
+    const makeVideoStream = () => {
+        const track = fakeTrack();
+        return { getTracks: () => [track], getVideoTracks: () => [track] };
+    };
+    const ctx1 = loadScript("live-media-manager.js", ["LiveVideoManager", "LiveScreenManager"], {
+        setInterval: (fn, ms) => {
+            const id = nextId++;
+            setIntervals.push({ id, fn, ms });
+            return id;
+        },
+        clearInterval: (id) => {
+            clearedIntervals.push(id);
+        },
+        navigator: {
+            mediaDevices: {
+                getUserMedia: async () => makeVideoStream(),
+                getDisplayMedia: async () => makeVideoStream(),
+            },
+        },
+    });
+
+    const videoMgr = new ctx1.LiveVideoManager(preview, canvas);
+    await videoMgr.startWebcam({ sendFrames: true });
+    assert.equal(videoMgr.interval, 0);
+    assert.equal(setIntervals.length, 1);
+
+    // Second startSendingFrames() must be a no-op while timer ID 0 is active.
+    videoMgr.startSendingFrames();
+    assert.equal(setIntervals.length, 1);
+    assert.equal(videoMgr.interval, 0);
+
+    videoMgr.stopWebcam();
+    assert.equal(videoMgr.interval, null);
+    assert.deepEqual(clearedIntervals, [0]);
+
+    // undefined interval is treated as unset (starts cleanly, _detach doesn't clear undefined).
+    nextId = 0;
+    setIntervals.length = 0;
+    clearedIntervals.length = 0;
+    const screenMgr = new ctx1.LiveScreenManager(preview, canvas);
+    await screenMgr.startCapture({ sendFrames: false });
+    screenMgr.interval = undefined;
+    screenMgr.startSendingFrames();
+    assert.equal(screenMgr.interval, 0);
+    assert.equal(setIntervals.length, 1);
+    screenMgr.startSendingFrames();
+    assert.equal(setIntervals.length, 1);
+    screenMgr.stopCapture();
+    assert.equal(screenMgr.interval, null);
+    assert.deepEqual(clearedIntervals, [0]);
+
+    screenMgr.interval = undefined;
+    screenMgr._detach();
+    assert.deepEqual(clearedIntervals, [0]);
+
+    // 2. G3RtcWebRtcManager: stopStatsPolling() and restart clear timer ID 0, and clearConnectTimer() handles 0/undefined.
+    let nextStatsId = 0;
+    const statsSet = [];
+    const statsCleared = [];
+    const timeoutsCleared = [];
+    const ctx2 = loadScript("live-media-manager.js", ["G3RtcWebRtcManager"], {
+        performance: { now: () => 1000 },
+        setInterval: (fn, ms) => {
+            const id = nextStatsId++;
+            statsSet.push({ id, fn, ms });
+            return id;
+        },
+        clearInterval: (id) => {
+            statsCleared.push(id);
+        },
+        clearTimeout: (id) => {
+            timeoutsCleared.push(id);
+        },
+    });
+
+    const rtcMgr = new ctx2.G3RtcWebRtcManager();
+    rtcMgr.startStatsPolling();
+    assert.equal(rtcMgr.statsInterval, 0);
+    assert.equal(statsSet.length, 1);
+
+    // Restarting stats polling clears timer ID 0 before starting ID 1.
+    rtcMgr.startStatsPolling();
+    assert.deepEqual(statsCleared, [0]);
+    assert.equal(rtcMgr.statsInterval, 1);
+    assert.equal(statsSet.length, 2);
+
+    rtcMgr.stopStatsPolling();
+    assert.deepEqual(statsCleared, [0, 1]);
+    assert.equal(rtcMgr.statsInterval, null);
+
+    // Direct close() clears timer ID 0 as well.
+    nextStatsId = 0;
+    statsCleared.length = 0;
+    rtcMgr.startStatsPolling();
+    assert.equal(rtcMgr.statsInterval, 0);
+    rtcMgr.close();
+    assert.deepEqual(statsCleared, [0]);
+    assert.equal(rtcMgr.statsInterval, null);
+
+    // undefined statsInterval / connectTimer are ignored without calling clear*.
+    rtcMgr.statsInterval = undefined;
+    rtcMgr.stopStatsPolling();
+    assert.deepEqual(statsCleared, [0]);
+
+    rtcMgr.connectTimer = 0;
+    rtcMgr.clearConnectTimer();
+    assert.deepEqual(timeoutsCleared, [0]);
+    assert.equal(rtcMgr.connectTimer, null);
+
+    rtcMgr.connectTimer = undefined;
+    rtcMgr.clearConnectTimer();
+    assert.deepEqual(timeoutsCleared, [0]);
+});
