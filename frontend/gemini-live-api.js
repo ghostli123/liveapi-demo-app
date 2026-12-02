@@ -167,6 +167,13 @@ const TRANSCRIPTION_EVENTS = new Set([
 // Voice activity values that mean the user is speaking, for the idle timeout
 // (even with input transcription off). Unknown values are ignored by the UI too.
 const VOICE_ACTIVITY_EVENTS = new Set(["ACTIVITY_START", "ACTIVITY_END"]);
+// Local Common BAG / Vertex Bidi gateway endpoints (mirrored in backend/main.py).
+const COMMON_BAG_ENVIRONMENTS = new Set([
+    "autopush-common",
+    "staging-common",
+    "autopush-vertex-bidi",
+    "autopush-vertex-us-bidi",
+]);
 
 /**
  * Formats a duration for messages, e.g. "15 minutes" or "90 seconds".
@@ -663,12 +670,11 @@ class GeminiLiveAPI {
     }
 
     /**
-     * Sets the location/region and updates the corresponding API host endpoint.
+     * Sets the location/region.
      * @param {string} location - Google Cloud location (e.g., 'us-central1').
      */
     setLocation(location) {
         this.location = normalizeLocation(location);
-        this.setApiHost(this.environment);
     }
 
     /**
@@ -749,9 +755,14 @@ class GeminiLiveAPI {
      * @param {boolean} output - Whether to enable output transcripts.
      */
     setTranscript(input, output) {
-        console.log("input transcript: ", input, "output transcript: ", output);
-        this.enableInputTranscript = input;
-        this.enableOutputTranscript = output;
+        this.enableInputTranscript = Boolean(input);
+        this.enableOutputTranscript = Boolean(output);
+        console.log(
+            "input transcript: ",
+            this.enableInputTranscript,
+            "output transcript: ",
+            this.enableOutputTranscript
+        );
     }
 
     /**
@@ -849,8 +860,8 @@ class GeminiLiveAPI {
      * @param {string} endSen - Speech end sensitivity ('low', 'high', or empty).
      */
     setVad(disableInterruption, disableDetection, startSen = "", endSen = "") {
-        this.disableInterruption = disableInterruption;
-        this.disableDetection = disableDetection;
+        this.disableInterruption = Boolean(disableInterruption);
+        this.disableDetection = Boolean(disableDetection);
         this.startSensitivity = normalizeVadSensitivity(startSen);
         this.endSensitivity = normalizeVadSensitivity(endSen);
     }
@@ -860,7 +871,7 @@ class GeminiLiveAPI {
      * @param {boolean} enable - Whether to enable proactive video.
      */
     setProactiveVideo(enable) {
-        this.enableProactiveVideo = enable;
+        this.enableProactiveVideo = Boolean(enable);
     }
 
     /**
@@ -1235,25 +1246,19 @@ class GeminiLiveAPI {
         }
         if (normalizeTrimmedString(this.model) === "gemini-3.5-live-early-exp") {
             this.location = "us-central1";
-            const env = normalizeEnvironment(this.environment);
             if (
-                env === "staging-us-rep" ||
                 this.endPoint === "staging-aiplatform.us.rep.sandbox.googleapis.com" ||
-                env === "staging-common"
+                this.endPoint === "staging-common"
             ) {
                 this.setApiHost("staging");
             } else if (
-                env === "autopush-us-rep" ||
                 this.endPoint === "autopush-aiplatform.us.rep.sandbox.googleapis.com" ||
-                env === "autopush-common" ||
-                env === "autopush-vertex-bidi" ||
-                env === "autopush-vertex-us-bidi"
+                this.endPoint === "autopush-common" ||
+                this.endPoint === "autopush-vertex-bidi" ||
+                this.endPoint === "autopush-vertex-us-bidi"
             ) {
                 this.setApiHost("autopush");
-            } else if (
-                env === "prod-us-rep" ||
-                this.endPoint === "aiplatform.us.rep.googleapis.com"
-            ) {
+            } else if (this.endPoint === "aiplatform.us.rep.googleapis.com") {
                 this.setApiHost("prod");
             }
         }
@@ -1775,12 +1780,8 @@ class GeminiLiveAPI {
     async sendInitialSetupMessages(webSocket = this.webSocket) {
         console.log("start setting up");
 
-        const env = normalizeEnvironment(this.environment);
-        const isCommonBag =
-            env === "autopush-common" ||
-            env === "staging-common" ||
-            env === "autopush-vertex-bidi" ||
-            env === "autopush-vertex-us-bidi";
+        const endPoint = normalizeEnvironment(this.endPoint) || normalizeEnvironment(this.environment);
+        const isCommonBag = COMMON_BAG_ENVIRONMENTS.has(endPoint);
         let resolvedModel = normalizeTrimmedString(this.model);
         if (
             !isCommonBag &&
@@ -1792,7 +1793,7 @@ class GeminiLiveAPI {
             // On prod mREP, gemini-3.8-live is served by the GRoot "bidi" pool,
             // which supports WebRTC; gemini-3.1 models go to "genai-rapid".
             resolvedModel =
-                normalizeEnvironment(this.endPoint) === "aiplatform.us.rep.googleapis.com"
+                endPoint === "aiplatform.us.rep.googleapis.com"
                     ? "gemini-3.8-live"
                     : "gemini-3.1-flash-live-preview-04-2026";
         }
@@ -2175,13 +2176,17 @@ class GeminiLiveAPI {
      *     or a reply that isn't a JSON object.
      */
     async sendPostRequest(url, data, options = {}) {
-        const { signal, timeoutMs = 0 } = options || {};
-        if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) {
-            return this.fetchJson(url, data, signal);
+        const signal = readErrorProp(options, "signal");
+        const timeoutMs = readErrorProp(options, "timeoutMs") ?? 0;
+        const hasTimeout = typeof timeoutMs === "number" && Number.isFinite(timeoutMs) && timeoutMs > 0;
+        if (!hasTimeout && (signal === undefined || signal === null)) {
+            return this.fetchJson(url, data, undefined);
         }
-        const effectiveTimeoutMs = Math.min(timeoutMs, MAX_TIMEOUT_MS);
+        const effectiveTimeoutMs = hasTimeout ? Math.min(timeoutMs, MAX_TIMEOUT_MS) : 0;
         // AbortSignal.any() and AbortSignal.timeout() would do this, but
-        // any() needs Safari 17.4 and Firefox 124.
+        // any() needs Safari 17.4 and Firefox 124. Bridging through a local
+        // AbortController also shields fetch() from non-AbortSignal or hostile
+        // caller signals even when no timeout is configured.
         const controller = new AbortController();
         let timedOut = false;
         let callerAborted = false;
@@ -2209,7 +2214,7 @@ class GeminiLiveAPI {
             }
         }
         try {
-            if (!callerAborted) {
+            if (hasTimeout && !callerAborted) {
                 timer = setTimeout(() => {
                     timer = null;
                     if (!callerAborted) {
@@ -2463,15 +2468,25 @@ class GeminiLiveAPI {
         } catch {
             // Ignore objects with throwing instanceof, Symbol.toStringTag, or byteLength getters.
         }
-        if (typeof Blob === "function") {
-            try {
-                if (data instanceof Blob) {
-                    const size = data.size;
-                    return typeof size === "number" && Number.isFinite(size) && size >= 0 ? size : 0;
+        try {
+            let isBlob = false;
+            if (typeof Blob === "function") {
+                try {
+                    isBlob = data instanceof Blob;
+                } catch {
+                    // Ignore non-constructible or broken Blob globals (e.g. arrow function).
                 }
-            } catch {
-                // Ignore non-constructible or broken Blob globals (e.g. arrow function).
             }
+            if (!isBlob) {
+                const tag = Object.prototype.toString.call(data);
+                isBlob = tag === "[object Blob]" || tag === "[object File]";
+            }
+            if (isBlob) {
+                const size = /** @type {Blob} */ (/** @type {unknown} */ (data)).size;
+                return typeof size === "number" && Number.isFinite(size) && size >= 0 ? size : 0;
+            }
+        } catch {
+            // Ignore objects with throwing Symbol.toStringTag or size getters.
         }
         return 0;
     }

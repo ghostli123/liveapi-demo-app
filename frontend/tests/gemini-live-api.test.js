@@ -6670,3 +6670,300 @@ test("throwing webRtcManager.close() is isolated across teardown, resume, fallba
         assert.ok(errors.some((line) => line.includes("Error closing WebRTC manager:")));
     }
 });
+
+test("sendInitialSetupMessages() routes Common BAG by endPoint and setLocation() preserves direct endPoint", async () => {
+    const { api, posts } = apiWithFetch(() => ({
+        status: 200,
+        type: "application/json",
+        text: JSON.stringify({ project_id: "p", idle_timeout_s: 0 }),
+    }));
+    api.webSocket = new FakeWebSocket();
+    api.transportMode = "websocket";
+    api.projectId = "p";
+    api.location = "us-central1";
+    api.responseModalities = ["AUDIO"];
+
+    // 1. Direct endPoint set to a Common BAG environment routes as Common BAG even when environment is "prod".
+    for (const rawEndPoint of [
+        "  AUTOPUSH-COMMON  ",
+        "staging-common",
+        "autopush-vertex-bidi",
+        "AUTOPUSH-VERTEX-US-BIDI",
+    ]) {
+        api.environment = "prod";
+        api.endPoint = rawEndPoint;
+        api.setModel("live_avatar_v2_rev25_rc2");
+        await api.sendInitialSetupMessages();
+        const setup = api.webSocket.sent.at(-1).setup;
+        assert.equal(api.resolvedModel, "live_avatar_v2_rev25_rc2", rawEndPoint);
+        assert.equal(setup.model, "models/live_avatar_v2_rev25_rc2", rawEndPoint);
+    }
+
+    // 2. Unset endPoint still falls back to this.environment for Common BAG routing.
+    api.environment = "  AUTOPUSH-COMMON  ";
+    api.endPoint = null;
+    api.setModel("live_avatar_v2_rev25_rc2");
+    await api.sendInitialSetupMessages();
+    assert.equal(api.webSocket.sent.at(-1).setup.model, "models/live_avatar_v2_rev25_rc2");
+
+    // 3. initBackendService() also downgrades direct Common BAG endPoints for gemini-3.5-live-early-exp.
+    api.environment = "prod";
+    api.endPoint = "  STAGING-COMMON  ";
+    api.setModel("gemini-3.5-live-early-exp");
+    await api.initBackendService("s-early-exp");
+    assert.equal(api.endPoint, "staging-aiplatform.sandbox.googleapis.com");
+    assert.equal(posts.at(-1).endpoint, "staging-aiplatform.sandbox.googleapis.com");
+
+    // 4. setLocation() updates location without overwriting a directly assigned endPoint.
+    api.environment = "prod";
+    api.endPoint = "autopush-common";
+    api.setLocation("  EU  ");
+    assert.equal(api.location, "eu");
+    assert.equal(api.endPoint, "autopush-common");
+
+    api.endPoint = "custom.example.com";
+    api.setLocation("us-central1");
+    assert.equal(api.location, "us-central1");
+    assert.equal(api.endPoint, "custom.example.com");
+});
+
+test("sendPostRequest() without a timeout still bridges non-AbortSignal, hostile, and aborting signals", async () => {
+    const passedSignals = [];
+    const reqTimers = [];
+    let hangFetch = false;
+    const { GeminiLiveAPI: StrictAPI } = loadScript("gemini-live-api.js", ["GeminiLiveAPI"], {
+        AbortController,
+        AbortSignal,
+        setTimeout: (fn, ms) => {
+            const entry = { fn, ms, cleared: false };
+            reqTimers.push(entry);
+            return entry;
+        },
+        clearTimeout: (entry) => {
+            if (entry) entry.cleared = true;
+        },
+        fetch: (_url, init) => {
+            passedSignals.push(init.signal);
+            if (init.signal !== undefined && !(init.signal instanceof AbortSignal)) {
+                return Promise.reject(
+                    new TypeError("Failed to execute 'fetch': member signal is not of type AbortSignal.")
+                );
+            }
+            if (init.signal?.aborted) {
+                return Promise.reject(init.signal.reason ?? new Error("Aborted"));
+            }
+            if (hangFetch) {
+                return new Promise((_resolve, reject) => {
+                    init.signal.addEventListener("abort", () => reject(init.signal.reason ?? new Error("Aborted")), {
+                        once: true,
+                    });
+                });
+            }
+            return Promise.resolve({
+                ok: true,
+                status: 200,
+                statusText: "OK",
+                headers: { get: () => "application/json" },
+                json: async () => ({ ok: true }),
+            });
+        },
+    });
+    const api = new StrictAPI("ws://x/ws", "/api/control", "/api/post_endpoint");
+
+    // 1. Omitted/null signal takes the fast path with signal === undefined and arms no timer.
+    assert.deepEqual(plain(await api.sendPostRequest("/api/control", { a: 1 })), { ok: true });
+    assert.equal(passedSignals.at(-1), undefined);
+    assert.deepEqual(plain(await api.sendPostRequest("/api/control", { a: 2 }, { signal: null, timeoutMs: 0 })), {
+        ok: true,
+    });
+    assert.equal(passedSignals.at(-1), undefined);
+
+    // 2. Non-AbortSignal, primitive, and hostile signals are bridged to a real AbortSignal with no timer.
+    const hostileSignal = {
+        get aborted() {
+            throw new Error("aborted boom");
+        },
+        get reason() {
+            throw new Error("reason boom");
+        },
+        addEventListener() {
+            throw new Error("add boom");
+        },
+        removeEventListener() {
+            throw new Error("remove boom");
+        },
+    };
+    const hostileOptions = {
+        get signal() {
+            throw new Error("options.signal boom");
+        },
+        get timeoutMs() {
+            throw new Error("options.timeoutMs boom");
+        },
+    };
+    for (const options of [
+        { signal: {} },
+        { signal: { aborted: false }, timeoutMs: 0 },
+        { signal: 42, timeoutMs: -5 },
+        { signal: hostileSignal, timeoutMs: NaN },
+        hostileOptions,
+    ]) {
+        const res = await api.sendPostRequest("/api/control", { a: 3 }, options);
+        assert.deepEqual(plain(res), { ok: true });
+    }
+    assert.ok(passedSignals[2] instanceof AbortSignal);
+    assert.ok(passedSignals[3] instanceof AbortSignal);
+    assert.ok(passedSignals[4] instanceof AbortSignal);
+    assert.ok(passedSignals[5] instanceof AbortSignal);
+    assert.equal(passedSignals[6], undefined);
+    assert.equal(reqTimers.length, 0);
+
+    // 3. Pre-aborted non-AbortSignal forwards its abort reason with no timer.
+    await assert.rejects(
+        () => api.sendPostRequest("/api/control", { a: 4 }, { signal: { aborted: true, reason: "manual-stop" } }),
+        (reason) => reason === "manual-stop"
+    );
+    assert.equal(reqTimers.length, 0);
+
+    // 4. Mid-flight abort on a custom AbortSignal-like target aborts fetch and cleans up listeners.
+    hangFetch = true;
+    let added = 0;
+    let removed = 0;
+    let abortHandler = null;
+    const customSignal = {
+        aborted: false,
+        reason: undefined,
+        addEventListener(type, fn) {
+            if (type === "abort") {
+                added++;
+                abortHandler = fn;
+            }
+        },
+        removeEventListener(type, fn) {
+            if (type === "abort" && fn === abortHandler) {
+                removed++;
+                abortHandler = null;
+            }
+        },
+    };
+    const pending = api.sendPostRequest("/api/control", { a: 5 }, { signal: customSignal, timeoutMs: 0 });
+    assert.equal(added, 1);
+    assert.equal(reqTimers.length, 0);
+    customSignal.aborted = true;
+    customSignal.reason = "caller-cancelled";
+    abortHandler();
+    await assert.rejects(pending, (reason) => reason === "caller-cancelled");
+    assert.equal(removed, 1);
+});
+
+test("setTranscript(), setVad(), and setProactiveVideo() coerce flag arguments to booleans", async () => {
+    const api = new GeminiLiveAPI("ws://x/ws", "/api/control", "/api/post_endpoint");
+    api.webSocket = new FakeWebSocket();
+    api.transportMode = "websocket";
+    api.projectId = "p";
+    api.location = "us-central1";
+    api.model = "gemini-3.8-live";
+    api.responseModalities = ["AUDIO"];
+
+    const samples = [
+        false,
+        true,
+        0,
+        1,
+        "",
+        "false",
+        "0",
+        null,
+        undefined,
+        {},
+        Symbol("flag"),
+    ];
+    for (const value of samples) {
+        const expected = Boolean(value);
+        api.setTranscript(value, value);
+        assert.strictEqual(api.enableInputTranscript, expected);
+        assert.strictEqual(api.enableOutputTranscript, expected);
+
+        api.setVad(value, value, "low", "high");
+        assert.strictEqual(api.disableInterruption, expected);
+        assert.strictEqual(api.disableDetection, expected);
+
+        api.setProactiveVideo(value);
+        assert.strictEqual(api.enableProactiveVideo, expected);
+    }
+
+    // Falsy values turn off transcription, VAD disable flags, and proactivity in setup messages.
+    api.setTranscript(0, "");
+    api.setVad(0, null, "", "");
+    api.setProactiveVideo(undefined);
+    await api.sendInitialSetupMessages();
+    let setup = api.webSocket.sent.at(-1).setup;
+    assert.equal(setup.input_audio_transcription, undefined);
+    assert.equal(setup.output_audio_transcription, undefined);
+    assert.equal(setup.realtime_input_config, undefined);
+    assert.equal(setup.proactivity, undefined);
+
+    // Truthy non-boolean values emit clean boolean/object setup fields.
+    api.setTranscript(1, "yes");
+    api.setVad(1, "yes", "low", "high");
+    api.setProactiveVideo(1);
+    await api.sendInitialSetupMessages();
+    setup = api.webSocket.sent.at(-1).setup;
+    assert.deepEqual(plain(setup.input_audio_transcription), {});
+    assert.deepEqual(plain(setup.output_audio_transcription), {});
+    assert.equal(setup.realtime_input_config.automatic_activity_detection.disabled, true);
+    assert.equal(setup.realtime_input_config.activity_handling, "NO_INTERRUPTION");
+    assert.deepEqual(plain(setup.proactivity), { proactive_video: true });
+});
+
+test("calculateByteSize() measures cross-realm Blob and File instances and guards throwing getters", () => {
+    const vm = require("node:vm");
+    const otherRealm = vm.createContext({});
+    const foreignBlob = vm.runInContext(
+        `class ForeignBlob { get size() { return 42; } get [Symbol.toStringTag]() { return "Blob"; } } new ForeignBlob();`,
+        otherRealm
+    );
+    const foreignFile = vm.runInContext(
+        `class ForeignFile { get size() { return 128; } get [Symbol.toStringTag]() { return "File"; } } new ForeignFile();`,
+        otherRealm
+    );
+    const badSizeBlob = vm.runInContext(
+        `class BadSizeBlob { get size() { throw new Error("size boom"); } get [Symbol.toStringTag]() { return "Blob"; } } new BadSizeBlob();`,
+        otherRealm
+    );
+    const negSizeBlob = vm.runInContext(
+        `class NegBlob { get size() { return -5; } get [Symbol.toStringTag]() { return "Blob"; } } new NegBlob();`,
+        otherRealm
+    );
+    const nanSizeBlob = vm.runInContext(
+        `class NanBlob { get size() { return NaN; } get [Symbol.toStringTag]() { return "Blob"; } } new NanBlob();`,
+        otherRealm
+    );
+
+    // 1. Realm with real Blob global measures same-realm and cross-realm Blob/File instances.
+    {
+        const { GeminiLiveAPI: API } = loadScript("gemini-live-api.js", ["GeminiLiveAPI"], {
+            Blob,
+            TextEncoder,
+        });
+        const api = new API("ws://x/ws", "/api/control", "/api/post_endpoint");
+        assert.equal(api.calculateByteSize(new Blob(["hello"])), 5);
+        assert.equal(api.calculateByteSize(foreignBlob), 42);
+        assert.equal(api.calculateByteSize(foreignFile), 128);
+        assert.equal(api.calculateByteSize(badSizeBlob), 0);
+        assert.equal(api.calculateByteSize(negSizeBlob), 0);
+        assert.equal(api.calculateByteSize(nanSizeBlob), 0);
+    }
+
+    // 2. Realm with broken (arrow-function) or missing Blob global still measures cross-realm Blob/File safely.
+    for (const blobGlobal of [undefined, () => {}]) {
+        const { GeminiLiveAPI: API } = loadScript("gemini-live-api.js", ["GeminiLiveAPI"], {
+            Blob: blobGlobal,
+            TextEncoder,
+        });
+        const api = new API("ws://x/ws", "/api/control", "/api/post_endpoint");
+        assert.equal(api.calculateByteSize(foreignBlob), 42);
+        assert.equal(api.calculateByteSize(foreignFile), 128);
+        assert.equal(api.calculateByteSize(badSizeBlob), 0);
+    }
+});
