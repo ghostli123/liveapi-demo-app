@@ -578,10 +578,21 @@ window.addEventListener("load", () => {
 });
 
 // --- DOM Event Listeners Setup ---
+function addElementListener(element, type, handler) {
+    if (element && typeof element.addEventListener === "function") {
+        element.addEventListener(type, handler);
+    }
+}
+
 function initDOMEventListeners() {
     // index.html has no inline on* handlers: the Content-Security-Policy
     // (backend/main.py) blocks them.
-    const clickToOpen = (inputId) => () => AppUI.getElement(inputId)?.click();
+    const clickToOpen = (inputId) => () => {
+        const input = AppUI.getElement(inputId);
+        if (input && typeof input.click === "function") {
+            input.click();
+        }
+    };
     /** @type {[string, string, (event: any) => void][]} */
     const listeners = [
         ["#cameraSource", "change", newCameraSelected],
@@ -623,39 +634,28 @@ function initDOMEventListeners() {
                 ),
         ],
     ];
-    for (const [selector, type, handler] of listeners) {
-        const element = document.querySelector(selector);
-        if (element) {
-            element.addEventListener(type, handler);
-        } else {
-            console.warn(`No element for ${selector}`);
+    if (typeof document !== "undefined" && document && typeof document.querySelector === "function") {
+        for (const [selector, type, handler] of listeners) {
+            let element;
+            try {
+                element = document.querySelector(selector);
+            } catch (error) {
+                console.warn(`Could not query ${selector}:`, error);
+                continue;
+            }
+            if (element) {
+                addElementListener(element, type, handler);
+            } else {
+                console.warn(`No element for ${selector}`);
+            }
         }
     }
 
-    const audioFileInput = AppUI.getElement("audioFileInput");
-    if (audioFileInput) {
-        audioFileInput.addEventListener("change", handleAudioFileInputChange);
-    }
-
-    const fcFileInput = AppUI.getElement("fcFileInput");
-    if (fcFileInput) {
-        fcFileInput.addEventListener("change", handleFcFileInputChange);
-    }
-
-    const avatarFileInput = AppUI.getElement("avatarFileInput");
-    if (avatarFileInput) {
-        avatarFileInput.addEventListener("change", handleAvatarFileInputChange);
-    }
-
-    const createVoiceBtn = AppUI.getElement("createVoiceBtn");
-    if (createVoiceBtn) {
-        createVoiceBtn.addEventListener("click", openModal);
-    }
-
-    const closeModalBtn = AppUI.getElement("closeModalBtn");
-    if (closeModalBtn) {
-        closeModalBtn.addEventListener("click", closeModal);
-    }
+    addElementListener(AppUI.getElement("audioFileInput"), "change", handleAudioFileInputChange);
+    addElementListener(AppUI.getElement("fcFileInput"), "change", handleFcFileInputChange);
+    addElementListener(AppUI.getElement("avatarFileInput"), "change", handleAvatarFileInputChange);
+    addElementListener(AppUI.getElement("createVoiceBtn"), "click", openModal);
+    addElementListener(AppUI.getElement("closeModalBtn"), "click", closeModal);
 
     const brandedVoiceModal = AppUI.getElement("brandedVoiceModal");
     if (brandedVoiceModal) {
@@ -665,61 +665,54 @@ function initDOMEventListeners() {
         // ancestor, the backdrop, and must not cancel a recording.
         let pressOnBackdrop = false;
         let releaseOnBackdrop = false;
-        brandedVoiceModal.addEventListener("pointerdown", (event) => {
-            pressOnBackdrop = event.target === brandedVoiceModal;
+        addElementListener(brandedVoiceModal, "pointerdown", (event) => {
+            pressOnBackdrop = Boolean(event && event.target === brandedVoiceModal);
         });
-        brandedVoiceModal.addEventListener("pointerup", (event) => {
-            releaseOnBackdrop = event.target === brandedVoiceModal;
+        addElementListener(brandedVoiceModal, "pointerup", (event) => {
+            releaseOnBackdrop = Boolean(event && event.target === brandedVoiceModal);
         });
-        brandedVoiceModal.addEventListener("click", (event) => {
-            const close = event.target === brandedVoiceModal && pressOnBackdrop && releaseOnBackdrop;
+        addElementListener(brandedVoiceModal, "click", (event) => {
+            const close = Boolean(
+                event && event.target === brandedVoiceModal && pressOnBackdrop && releaseOnBackdrop
+            );
             pressOnBackdrop = releaseOnBackdrop = false;
             if (close) closeModal();
         });
         // Escape in the message dialog on top of it doesn't reach here.
-        brandedVoiceModal.addEventListener("keydown", (event) => {
-            if (event.key === "Escape") {
-                event.preventDefault();
+        addElementListener(brandedVoiceModal, "keydown", (event) => {
+            if (event && event.key === "Escape") {
+                if (typeof event.preventDefault === "function") event.preventDefault();
                 closeModal();
             }
         });
     }
 
-    const recordButton = AppUI.getElement("recordButton");
-    if (recordButton) {
-        recordButton.addEventListener("click", handleRecordClick);
-    }
+    addElementListener(AppUI.getElement("recordButton"), "click", handleRecordClick);
 
     const voiceDropdown = AppUI.getElement("voice-dropdown");
     if (voiceDropdown) {
-        voiceDropdown.addEventListener("change", () => {
+        addElementListener(voiceDropdown, "change", () => {
             AppState.voiceAttempt++; // A voice file still being read doesn't replace this choice.
             selectBrandedVoice();
         });
     }
 
-    const envSelect = AppUI.getControl("envApiHost");
-    if (envSelect) {
-        envSelect.addEventListener("change", handleEnvironmentChange);
-    }
-
-    const modelSelect = AppUI.getControl("liveApiModel");
-    if (modelSelect) {
-        modelSelect.addEventListener("change", handleModelChange);
-    }
+    addElementListener(AppUI.getControl("envApiHost"), "change", handleEnvironmentChange);
+    addElementListener(AppUI.getControl("liveApiModel"), "change", handleModelChange);
 
     const transportSelect = AppUI.getControl("transportMode");
     if (transportSelect) {
-        transportSelect.addEventListener("change", () => {
-            AppState.preferredTransport = typeof transportSelect.value === "string" ? transportSelect.value : "";
+        addElementListener(transportSelect, "change", () => {
+            AppState.preferredTransport =
+                typeof transportSelect.value === "string" ? transportSelect.value : "";
         });
     }
 
     const textMessage = AppUI.getControl("text-message");
     if (textMessage) {
-        textMessage.addEventListener("keydown", (event) => {
-            if (event.key === "Enter" && !event.shiftKey && !event.isComposing) {
-                event.preventDefault();
+        addElementListener(textMessage, "keydown", (event) => {
+            if (event && event.key === "Enter" && !event.shiftKey && !event.isComposing) {
+                if (typeof event.preventDefault === "function") event.preventDefault();
                 newUserMessage();
             }
         });
@@ -730,8 +723,16 @@ function initDOMEventListeners() {
 
 /** Opens or closes the metrics panel and tells assistive technology which. */
 function setMetricsOpen(open) {
-    AppUI.getElement("metrics-panel")?.classList[open ? "add" : "remove"]("open");
-    AppUI.getElement("metrics-icon")?.setAttribute("aria-expanded", String(open));
+    const isOpen = Boolean(open);
+    const panel = AppUI.getElement("metrics-panel");
+    const classMethod = isOpen ? "add" : "remove";
+    if (panel?.classList && typeof panel.classList[classMethod] === "function") {
+        panel.classList[classMethod]("open");
+    }
+    const icon = AppUI.getElement("metrics-icon");
+    if (icon && typeof icon.setAttribute === "function") {
+        icon.setAttribute("aria-expanded", String(isOpen));
+    }
 }
 
 /**
@@ -743,25 +744,40 @@ function initMetricsDisclosure() {
     const panel = AppUI.getElement("metrics-panel");
     const container = icon?.parentElement;
     if (!icon || !panel || !container) return;
-    const toggle = () => setMetricsOpen(!panel.classList.contains("open"));
-    icon.addEventListener("click", toggle);
-    icon.addEventListener("keydown", (event) => {
-        if (event.key === "Enter" || event.key === " ") {
-            event.preventDefault(); // Space would scroll the page.
+    const isPanelOpen = () =>
+        Boolean(
+            panel.classList &&
+                typeof panel.classList.contains === "function" &&
+                panel.classList.contains("open")
+        );
+    const toggle = () => setMetricsOpen(!isPanelOpen());
+    addElementListener(icon, "click", toggle);
+    addElementListener(icon, "keydown", (event) => {
+        if (event && (event.key === "Enter" || event.key === " ")) {
+            if (typeof event.preventDefault === "function") event.preventDefault(); // Space would scroll the page.
             toggle();
         }
     });
-    container.addEventListener("keydown", (event) => {
-        if (event.key === "Escape" && panel.classList.contains("open")) {
-            event.preventDefault();
+    addElementListener(container, "keydown", (event) => {
+        if (event && event.key === "Escape" && isPanelOpen()) {
+            if (typeof event.preventDefault === "function") event.preventDefault();
             setMetricsOpen(false);
-            icon.focus();
+            if (typeof icon.focus === "function") icon.focus();
         }
     });
     // The panel is focusable (tabindex -1), so selecting the session ID in it
     // keeps focus inside and the panel open.
-    container.addEventListener("focusout", (event) => {
-        if (!container.contains(/** @type {Node | null} */ (event.relatedTarget))) setMetricsOpen(false);
+    addElementListener(container, "focusout", (event) => {
+        const target = /** @type {Node | null} */ (event ? event.relatedTarget : null);
+        let stillInside = false;
+        if (typeof container.contains === "function") {
+            try {
+                stillInside = Boolean(container.contains(target));
+            } catch {
+                stillInside = false;
+            }
+        }
+        if (!stillInside) setMetricsOpen(false);
     });
 }
 
@@ -2552,7 +2568,9 @@ let lastConnectionAnnouncement = "";
  * talk over the model.
  */
 function announceConnectionStatus(status) {
-    const text = CONNECTION_ANNOUNCEMENTS[status === "speaking" ? "connected" : status];
+    const key = status === "speaking" ? "connected" : status;
+    if (typeof key !== "string" || !Object.hasOwn(CONNECTION_ANNOUNCEMENTS, key)) return;
+    const text = CONNECTION_ANNOUNCEMENTS[key];
     if (!text || text === lastConnectionAnnouncement) return;
     lastConnectionAnnouncement = text;
     AppUI.setText("connection-announcer", text);

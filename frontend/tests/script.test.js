@@ -161,6 +161,9 @@ function loadApp(globals = {}, { radios = [] } = {}) {
         "handleSessionResumptionReconnect",
         "initApplicationManagers",
         "initDOMEventListeners",
+        "setMetricsOpen",
+        "initMetricsDisclosure",
+        "announceConnectionStatus",
         "showIntervalUsed",
         "startCameraCapture",
         "startScreenCapture",
@@ -8827,4 +8830,187 @@ test("startAudioInput(), startCameraCapture(), and devicechange catch refreshDev
     } finally {
         process.off("unhandledRejection", onUnhandled);
     }
+});
+
+test("initDOMEventListeners() survives missing/throwing document.querySelector and guards partial-DOM listeners and events", () => {
+    // 1. Missing document.querySelector still wires ID-based controls and metrics disclosure.
+    const app1 = loadApp();
+    delete app1.document.querySelector;
+    const icon1 = app1.element("metrics-icon");
+    app1.element("metrics-panel");
+    const container1 = fakeElement("metrics-container");
+    container1.contains = () => false;
+    icon1.parentElement = container1;
+
+    assert.doesNotThrow(() => app1.context.initDOMEventListeners());
+    for (const [id, type] of [
+        ["audioFileInput", "change"],
+        ["fcFileInput", "change"],
+        ["avatarFileInput", "change"],
+        ["createVoiceBtn", "click"],
+        ["closeModalBtn", "click"],
+        ["brandedVoiceModal", "pointerdown"],
+        ["brandedVoiceModal", "pointerup"],
+        ["brandedVoiceModal", "click"],
+        ["brandedVoiceModal", "keydown"],
+        ["recordButton", "click"],
+        ["voice-dropdown", "change"],
+        ["envApiHost", "change"],
+        ["liveApiModel", "change"],
+        ["transportMode", "change"],
+        ["text-message", "keydown"],
+        ["metrics-icon", "click"],
+    ]) {
+        assert.ok(
+            (app1.element(id).listeners[type] || []).length >= 1,
+            `expected ${id} to register ${type} listener`
+        );
+    }
+    assert.ok((container1.listeners.keydown || []).length >= 1);
+    assert.ok((container1.listeners.focusout || []).length >= 1);
+
+    // 2. brandedVoiceModal and text-message listeners tolerate null events and missing preventDefault().
+    const modal = app1.element("brandedVoiceModal");
+    app1.context.openModal();
+    assert.equal(modal.style.display, "flex");
+    assert.doesNotThrow(() => {
+        for (const fn of modal.listeners.pointerdown) fn(null);
+        for (const fn of modal.listeners.pointerup) fn(undefined);
+        for (const fn of modal.listeners.click) fn(null);
+        for (const fn of modal.listeners.keydown) fn(null);
+        for (const fn of modal.listeners.keydown) fn({ key: "Escape" });
+    });
+    assert.equal(modal.style.display, "none");
+
+    const textMessage = app1.element("text-message");
+    textMessage.value = "hello";
+    app1.context.AppState.geminiLiveApi.isSetupComplete = true;
+    assert.doesNotThrow(() => {
+        for (const fn of textMessage.listeners.keydown) fn(null);
+        for (const fn of textMessage.listeners.keydown) fn({ key: "Enter", shiftKey: false, isComposing: false });
+    });
+    assert.deepEqual(app1.context.AppState.geminiLiveApi.sent, [["text", "hello"]]);
+
+    // 3. Throwing document.querySelector and partial-DOM elements without addEventListener/click do not throw.
+    const warnings = [];
+    const app2 = loadApp({
+        console: {
+            log() {},
+            warn: (...args) => warnings.push(args.map(String).join(" ")),
+            error() {},
+        },
+    });
+    const audioUploadBtn = fakeElement("audioUploadBtn");
+    app2.document.querySelector = (selector) => {
+        if (selector === "#audioUploadBtn") return audioUploadBtn;
+        if (selector === "#cameraSource") throw new Error("selector boom");
+        return {}; // Partial DOM object lacking addEventListener.
+    };
+    delete app2.element("audioFileInput").click;
+    delete app2.element("recordButton").addEventListener;
+
+    assert.doesNotThrow(() => app2.context.initDOMEventListeners());
+    assert.ok(warnings.some((w) => w.includes("Could not query #cameraSource")));
+    assert.doesNotThrow(() => {
+        for (const fn of audioUploadBtn.listeners.click) fn();
+    });
+    assert.ok((app2.element("text-message").listeners.keydown || []).length >= 1);
+});
+
+test("setMetricsOpen() and initMetricsDisclosure() tolerate missing classList, setAttribute, contains, focus, and event fields", () => {
+    const { context, element } = loadApp();
+    const icon = element("metrics-icon");
+    const panel = element("metrics-panel");
+    const container = fakeElement("metrics-container");
+    icon.parentElement = container;
+
+    // 1. setMetricsOpen() tolerates missing classList / add / remove and missing setAttribute.
+    delete panel.classList;
+    delete icon.setAttribute;
+    assert.doesNotThrow(() => context.setMetricsOpen(true));
+    assert.doesNotThrow(() => context.setMetricsOpen(false));
+    panel.classList = {};
+    assert.doesNotThrow(() => context.setMetricsOpen(true));
+    assert.doesNotThrow(() => context.setMetricsOpen(false));
+
+    // 2. initMetricsDisclosure() guards partial-DOM methods and null/minimal events.
+    const attrCalls = [];
+    icon.setAttribute = (name, value) => attrCalls.push([name, value]);
+    delete icon.focus;
+    delete container.contains;
+    let isOpen = false;
+    panel.classList = {
+        add(name) {
+            if (name === "open") isOpen = true;
+        },
+        remove(name) {
+            if (name === "open") isOpen = false;
+        },
+        contains(name) {
+            return name === "open" && isOpen;
+        },
+    };
+    assert.doesNotThrow(() => context.initMetricsDisclosure());
+
+    assert.doesNotThrow(() => {
+        for (const fn of icon.listeners.keydown) fn(null);
+        for (const fn of icon.listeners.keydown) fn({ key: "Enter" });
+    });
+    assert.equal(isOpen, true);
+    assert.deepEqual(attrCalls.at(-1), ["aria-expanded", "true"]);
+
+    // Escape closes without throwing when icon.focus and event.preventDefault are absent.
+    assert.doesNotThrow(() => {
+        for (const fn of container.listeners.keydown) fn(null);
+        for (const fn of container.listeners.keydown) fn({ key: "Escape" });
+    });
+    assert.equal(isOpen, false);
+    assert.deepEqual(attrCalls.at(-1), ["aria-expanded", "false"]);
+
+    // focusout closes cleanly when container.contains is absent or throws, or event is null.
+    context.setMetricsOpen(true);
+    assert.equal(isOpen, true);
+    assert.doesNotThrow(() => {
+        for (const fn of container.listeners.focusout) fn(null);
+    });
+    assert.equal(isOpen, false);
+
+    context.setMetricsOpen(true);
+    container.contains = () => {
+        throw new TypeError("not a Node");
+    };
+    assert.doesNotThrow(() => {
+        for (const fn of container.listeners.focusout) fn({ relatedTarget: {} });
+    });
+    assert.equal(isOpen, false);
+
+    // Panel without classList.contains still allows click/Escape/keydown without throwing.
+    delete panel.classList;
+    assert.doesNotThrow(() => {
+        for (const fn of icon.listeners.click) fn();
+        for (const fn of container.listeners.keydown) fn({ key: "Escape" });
+    });
+});
+
+test("announceConnectionStatus() ignores inherited Object.prototype keys and non-string values", () => {
+    const { context, element } = loadApp();
+    const announcer = element("connection-announcer");
+    const announced = [];
+    Object.defineProperty(announcer, "textContent", {
+        set: (text) => {
+            announced.push(text);
+        },
+    });
+
+    for (const bogus of ["toString", "constructor", "valueOf", "__proto__", "hasOwnProperty", "", null, undefined, 42, {}]) {
+        assert.doesNotThrow(() => context.announceConnectionStatus(bogus));
+    }
+    assert.deepEqual(announced, []);
+
+    context.announceConnectionStatus("connecting");
+    context.announceConnectionStatus("toString");
+    context.announceConnectionStatus("speaking");
+    context.announceConnectionStatus("connected");
+    context.announceConnectionStatus("disconnected");
+    assert.deepEqual(announced, ["Connecting", "Connected", "Disconnected"]);
 });
