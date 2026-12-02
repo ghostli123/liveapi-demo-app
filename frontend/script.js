@@ -889,14 +889,19 @@ function isWebSocketOnlyEnvironment(envVal) {
 function syncTransportForEnvironment(envVal) {
     const transportSelect = AppUI.getControl("transportMode");
     if (!transportSelect) return;
-    if (isWebSocketOnlyEnvironment(envVal)) {
-        if (!AppState.preferredTransport && typeof transportSelect.value === "string") {
-            AppState.preferredTransport = transportSelect.value;
+    try {
+        if (isWebSocketOnlyEnvironment(envVal)) {
+            const currentTransport = transportSelect.value;
+            if (!AppState.preferredTransport && typeof currentTransport === "string") {
+                AppState.preferredTransport = currentTransport;
+            }
+            if (currentTransport === "webrtc") transportSelect.value = "websocket";
+        } else if (AppState.preferredTransport) {
+            // Back from a WebSocket-only environment: restore the user's choice.
+            transportSelect.value = AppState.preferredTransport;
         }
-        if (transportSelect.value === "webrtc") transportSelect.value = "websocket";
-    } else if (AppState.preferredTransport) {
-        // Back from a WebSocket-only environment: restore the user's choice.
-        transportSelect.value = AppState.preferredTransport;
+    } catch (error) {
+        console.error("Failed to sync transport mode:", error);
     }
 }
 
@@ -908,19 +913,23 @@ function handleEnvironmentChange() {
     const envVal = AppUI.getValue("envApiHost");
     const modelSelect = AppUI.getControl("liveApiModel");
     if (modelSelect) {
-        const isCommon = isCommonEnvironment(envVal);
-        const currentModel = typeof modelSelect.value === "string" ? modelSelect.value : "";
-        if (envVal === "prod-us-rep") {
-            modelSelect.value = PROD_US_REP_MODEL;
-        } else if (!isCommon && COMMON_ONLY_MODELS.has(currentModel)) {
-            modelSelect.value = "gemini-3.1-flash-live-preview-04-2026";
-        } else if (isCommon && !COMMON_ONLY_MODELS.has(currentModel)) {
-            modelSelect.value = "live_avatar_v2_rev25_rc2";
-        } else if (
-            US_CENTRAL1_REGIONAL_ONLY_MODELS.has(currentModel) &&
-            (envVal === "autopush-us-rep" || envVal === "staging-us-rep")
-        ) {
-            modelSelect.value = "gemini-3.1-flash-live-preview-04-2026";
+        try {
+            const isCommon = isCommonEnvironment(envVal);
+            const currentModel = typeof modelSelect.value === "string" ? modelSelect.value : "";
+            if (envVal === "prod-us-rep") {
+                modelSelect.value = PROD_US_REP_MODEL;
+            } else if (!isCommon && COMMON_ONLY_MODELS.has(currentModel)) {
+                modelSelect.value = "gemini-3.1-flash-live-preview-04-2026";
+            } else if (isCommon && !COMMON_ONLY_MODELS.has(currentModel)) {
+                modelSelect.value = "live_avatar_v2_rev25_rc2";
+            } else if (
+                US_CENTRAL1_REGIONAL_ONLY_MODELS.has(currentModel) &&
+                (envVal === "autopush-us-rep" || envVal === "staging-us-rep")
+            ) {
+                modelSelect.value = "gemini-3.1-flash-live-preview-04-2026";
+            }
+        } catch (error) {
+            console.error("Failed to update model for environment:", error);
         }
     }
     syncTransportForEnvironment(envVal);
@@ -934,21 +943,31 @@ function handleModelChange() {
     }
 
     const locationInput = AppUI.getControl("location");
-    if (locationInput && locationInput.value !== "us-central1") {
-        locationInput.value = "us-central1";
+    if (locationInput) {
+        try {
+            if (locationInput.value !== "us-central1") {
+                locationInput.value = "us-central1";
+            }
+        } catch (error) {
+            console.error("Failed to update location for model:", error);
+        }
     }
 
     const envSelect = AppUI.getControl("envApiHost");
     if (envSelect) {
-        const envVal = typeof envSelect.value === "string" ? envSelect.value : "";
-        if (envVal === "staging-us-rep" || envVal === "staging-common") {
-            envSelect.value = "staging";
-        } else if (envVal === "autopush-us-rep" || isCommonEnvironment(envVal)) {
-            envSelect.value = "autopush";
-        } else if (envVal === "prod-us-rep") {
-            envSelect.value = "prod";
+        try {
+            const envVal = typeof envSelect.value === "string" ? envSelect.value : "";
+            if (envVal === "staging-us-rep" || envVal === "staging-common") {
+                envSelect.value = "staging";
+            } else if (envVal === "autopush-us-rep" || isCommonEnvironment(envVal)) {
+                envSelect.value = "autopush";
+            } else if (envVal === "prod-us-rep") {
+                envSelect.value = "prod";
+            }
+        } catch (error) {
+            console.error("Failed to update environment for model:", error);
         }
-        syncTransportForEnvironment(typeof envSelect.value === "string" ? envSelect.value : "");
+        syncTransportForEnvironment(AppUI.getValue("envApiHost"));
     }
     saveSettings(); // Programmatic changes don't fire change events.
 }
@@ -2797,7 +2816,16 @@ function setAppStatus(status) {
                     const stamp = Date.now();
                     if (Array.isArray(recordings) && recordings.length === 1) {
                         downloadBlob(recordings[0], `received_video_${stamp}.mp4`);
-                    } else if (Array.isArray(recordings) && recordings.length > 1) {
+                    } else if (
+                        Array.isArray(recordings) &&
+                        recordings.length > 1 &&
+                        typeof document !== "undefined" &&
+                        document &&
+                        typeof document.createElement === "function" &&
+                        typeof URL !== "undefined" &&
+                        URL &&
+                        typeof URL.createObjectURL === "function"
+                    ) {
                         // Several automatic downloads trigger the browser's
                         // "download multiple files" prompt; offer links instead.
                         // Not newSystemMessage: collapsing into an earlier such
@@ -2806,6 +2834,7 @@ function setAppStatus(status) {
                         if (line && typeof line.append === "function") {
                             for (let i = 0; i < recordings.length; i++) {
                                 const link = document.createElement("a");
+                                if (!link) continue;
                                 const url = URL.createObjectURL(recordings[i]);
                                 try {
                                     link.href = url;
@@ -2814,10 +2843,16 @@ function setAppStatus(status) {
                                     line.append(" ", link);
                                     ChatState.savedVideoLinks.push(link);
                                 } catch (error) {
-                                    try {
-                                        URL.revokeObjectURL(url);
-                                    } catch {
-                                        // Ignore revocation errors during cleanup.
+                                    if (
+                                        typeof URL !== "undefined" &&
+                                        URL &&
+                                        typeof URL.revokeObjectURL === "function"
+                                    ) {
+                                        try {
+                                            URL.revokeObjectURL(url);
+                                        } catch {
+                                            // Ignore revocation errors during cleanup.
+                                        }
                                     }
                                     throw error;
                                 }
@@ -3284,8 +3319,11 @@ async function handleRecordClick() {
     if (AppState.isRecording) {
         // The take is saved under the name it started with, so Stop works
         // even if the name box has since been cleared.
-        const duration = (performance.now() - AppState.recordingStartTime) / 1000;
-        if (duration < 10) {
+        const duration =
+            typeof AppState.recordingStartTime === "number"
+                ? (performance.now() - AppState.recordingStartTime) / 1000
+                : NaN;
+        if (!Number.isFinite(duration) || duration < 10) {
             AppUI.showModal(
                 "A recording of at least 10 seconds is required to ensure reference voice quality."
             );

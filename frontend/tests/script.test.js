@@ -9991,3 +9991,270 @@ test("handleSessionResumptionReconnect() tolerates partial liveVideoOutputManage
     assert.equal(errorMessages.length, 1);
     assert.match(errorMessages[0], /mse boom/);
 });
+
+test("syncTransportForEnvironment(), handleEnvironmentChange(), and handleModelChange() isolate throwing control accessors", () => {
+    const errors = [];
+    const items = new Map();
+    const { context, element } = loadApp({
+        localStorage: fakeStorage(items),
+        console: { error: (...args) => errors.push(args.join(" ")), warn() {}, log() {} },
+    });
+
+    // 1. syncTransportForEnvironment() catches throwing #transportMode getter and setter.
+    const transport = element("transportMode");
+    let throwTransportGet = true;
+    let throwTransportSet = false;
+    let transportVal = "webrtc";
+    Object.defineProperty(transport, "value", {
+        configurable: true,
+        get() {
+            if (throwTransportGet) throw new Error("transport get boom");
+            return transportVal;
+        },
+        set(v) {
+            if (throwTransportSet) throw new Error("transport set boom");
+            transportVal = v;
+        },
+    });
+    assert.doesNotThrow(() => context.syncTransportForEnvironment("prod"));
+    assert.equal(context.AppState.preferredTransport, null);
+
+    throwTransportGet = false;
+    throwTransportSet = true;
+    assert.doesNotThrow(() => context.syncTransportForEnvironment("prod"));
+    assert.equal(context.AppState.preferredTransport, "webrtc");
+    assert.doesNotThrow(() => context.syncTransportForEnvironment("prod-us-rep"));
+
+    // Restore normal #transportMode for downstream checks.
+    throwTransportSet = false;
+    transportVal = "webrtc";
+    context.AppState.preferredTransport = null;
+
+    // 2. handleEnvironmentChange() still syncs transport and saves settings when #liveApiModel throws.
+    element("envApiHost").value = "prod";
+    const model = element("liveApiModel");
+    let throwModelGet = true;
+    let throwModelSet = false;
+    let modelVal = "live_avatar_v2_rev25_rc2";
+    Object.defineProperty(model, "value", {
+        configurable: true,
+        get() {
+            if (throwModelGet) throw new Error("model get boom");
+            return modelVal;
+        },
+        set(v) {
+            if (throwModelSet) throw new Error("model set boom");
+            modelVal = v;
+        },
+    });
+    items.delete(SETTINGS_KEY);
+    assert.doesNotThrow(() => context.handleEnvironmentChange());
+    assert.equal(transportVal, "websocket");
+    assert.equal(context.AppState.preferredTransport, "webrtc");
+    assert.equal(JSON.parse(items.get(SETTINGS_KEY)).envApiHost, "prod");
+
+    throwModelGet = false;
+    throwModelSet = true;
+    element("envApiHost").value = "prod-us-rep";
+    items.delete(SETTINGS_KEY);
+    assert.doesNotThrow(() => context.handleEnvironmentChange());
+    assert.equal(transportVal, "webrtc");
+    assert.equal(JSON.parse(items.get(SETTINGS_KEY)).envApiHost, "prod-us-rep");
+
+    // 3. handleModelChange() still updates #envApiHost, syncs transport, and saves when #location throws.
+    throwModelSet = false;
+    modelVal = "gemini-3.5-live-early-exp";
+    const loc = element("location");
+    Object.defineProperty(loc, "value", {
+        configurable: true,
+        get() {
+            throw new Error("location get boom");
+        },
+        set() {
+            throw new Error("location set boom");
+        },
+    });
+    element("envApiHost").value = "prod-us-rep";
+    context.AppState.preferredTransport = null;
+    transportVal = "webrtc";
+    items.delete(SETTINGS_KEY);
+    assert.doesNotThrow(() => context.handleModelChange());
+    assert.equal(element("envApiHost").value, "prod");
+    assert.equal(transportVal, "websocket");
+    assert.equal(JSON.parse(items.get(SETTINGS_KEY)).envApiHost, "prod");
+
+    // 4. handleModelChange() still calls syncTransportForEnvironment() and saves when #envApiHost throws.
+    const env = element("envApiHost");
+    let throwEnvGet = true;
+    let throwEnvSet = false;
+    let envVal = "prod-us-rep";
+    Object.defineProperty(env, "value", {
+        configurable: true,
+        get() {
+            if (throwEnvGet) throw new Error("env get boom");
+            return envVal;
+        },
+        set(v) {
+            if (throwEnvSet) throw new Error("env set boom");
+            envVal = v;
+        },
+    });
+    context.AppState.preferredTransport = "webrtc";
+    transportVal = "websocket";
+    items.delete(SETTINGS_KEY);
+    assert.doesNotThrow(() => context.handleModelChange());
+    assert.equal(transportVal, "webrtc");
+    assert.equal(JSON.parse(items.get(SETTINGS_KEY)).liveApiModel, "gemini-3.5-live-early-exp");
+
+    throwEnvGet = false;
+    throwEnvSet = true;
+    envVal = "prod-us-rep";
+    items.delete(SETTINGS_KEY);
+    assert.doesNotThrow(() => context.handleModelChange());
+    assert.equal(JSON.parse(items.get(SETTINGS_KEY)).envApiHost, "prod-us-rep");
+    assert.ok(errors.length >= 6);
+});
+
+test('setAppStatus("disconnected") skips multi-part save label without createElement/createObjectURL and guards missing revokeObjectURL', () => {
+    // 1. Missing URL.createObjectURL does not append an orphan "Saved avatar video:" line.
+    {
+        const lines = [];
+        let cleared = 0;
+        const { context, element } = loadApp({ URL: {} });
+        element("text-chat").appendChild = (node) => lines.push(node);
+        context.AppState.liveVideoOutputManager = {
+            getRecordings: () => ["part1", "part2"],
+            clearRecordedChunks: () => {
+                cleared++;
+            },
+        };
+        assert.doesNotThrow(() => context.setAppStatus("disconnected"));
+        assert.equal(lines.length, 0);
+        assert.equal(cleared, 1);
+    }
+
+    // 2. Missing document.createElement does not append an orphan "Saved avatar video:" line.
+    {
+        const lines = [];
+        let cleared = 0;
+        const { context, element, document } = loadApp({
+            URL: { createObjectURL: () => "blob:unused", revokeObjectURL() {} },
+        });
+        document.createElement = undefined;
+        element("text-chat").appendChild = (node) => lines.push(node);
+        context.AppState.liveVideoOutputManager = {
+            getRecordings: () => ["part1", "part2"],
+            clearRecordedChunks: () => {
+                cleared++;
+            },
+        };
+        assert.doesNotThrow(() => context.setAppStatus("disconnected"));
+        assert.equal(lines.length, 0);
+        assert.equal(cleared, 1);
+    }
+
+    // 3. Null createElement("a") skips creating an unused blob URL for that part.
+    {
+        const created = [];
+        const lines = [];
+        let call = 0;
+        const { context, element, document } = loadApp({
+            URL: {
+                createObjectURL(blob) {
+                    created.push(blob);
+                    return `blob:${created.length}`;
+                },
+                revokeObjectURL() {},
+            },
+        });
+        const origCreate = document.createElement;
+        document.createElement = (tag) => {
+            if (tag === "a" && ++call === 1) return null;
+            return origCreate(tag);
+        };
+        element("text-chat").appendChild = (node) => {
+            node.children = [];
+            node.append = (...items) => node.children.push(...items.filter((x) => typeof x !== "string"));
+            lines.push(node);
+        };
+        context.AppState.liveVideoOutputManager = {
+            getRecordings: () => ["part1", "part2"],
+            clearRecordedChunks() {},
+        };
+        assert.doesNotThrow(() => context.setAppStatus("disconnected"));
+        assert.deepEqual(created, ["part2"]);
+        assert.equal(lines.length, 1);
+        assert.equal(lines[0].children.length, 1);
+        assert.equal(lines[0].children[0].href, "blob:1");
+    }
+
+    // 4. Missing URL.revokeObjectURL during a throwing line.append() preserves the original error and clears chunks.
+    {
+        const errors = [];
+        let cleared = 0;
+        const { context, element } = loadApp({
+            console: { error: (...args) => errors.push(args.join(" ")), warn() {}, log() {} },
+            URL: { createObjectURL: () => "blob:1" },
+        });
+        element("text-chat").appendChild = (node) => {
+            node.append = () => {
+                throw new Error("append boom");
+            };
+        };
+        context.AppState.liveVideoOutputManager = {
+            getRecordings: () => ["part1", "part2"],
+            clearRecordedChunks: () => {
+                cleared++;
+            },
+        };
+        assert.doesNotThrow(() => context.setAppStatus("disconnected"));
+        assert.equal(cleared, 1);
+        assert.equal(errors.length, 1);
+        assert.match(errors[0], /append boom/);
+        assert.doesNotMatch(errors[0], /revokeObjectURL/);
+    }
+});
+
+test("handleRecordClick() refuses non-finite recording durations instead of bypassing the 10-second minimum", async () => {
+    let now = 50_000;
+    const { context, element } = loadApp({
+        performance: { now: () => now },
+    });
+
+    let stopCalls = 0;
+    const fakeRecorder = {
+        state: "recording",
+        stop() {
+            stopCalls++;
+        },
+    };
+    context.AppState.isRecording = true;
+    context.AppState.mediaRecorder = fakeRecorder;
+
+    // 1. Non-finite performance.now() refuses to stop and shows the 10-second modal.
+    now = Number.NaN;
+    context.AppState.recordingStartTime = 1000;
+    await context.handleRecordClick();
+    assert.equal(stopCalls, 0);
+    assert.equal(context.AppState.isRecording, true);
+    assert.match(element("dialogMessage").textContent, /at least 10 seconds/);
+
+    // 2. Non-finite or non-numeric recordingStartTime values also refuse to stop.
+    now = 50_000;
+    for (const badStart of [Number.NaN, undefined, null, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY]) {
+        element("dialogMessage").textContent = "";
+        context.AppState.recordingStartTime = badStart;
+        await context.handleRecordClick();
+        assert.equal(stopCalls, 0);
+        assert.equal(context.AppState.isRecording, true);
+        assert.match(element("dialogMessage").textContent, /at least 10 seconds/);
+    }
+
+    // 3. Valid finite duration >= 10 s still stops the recording normally.
+    element("dialogMessage").textContent = "";
+    context.AppState.recordingStartTime = 39_500;
+    await context.handleRecordClick();
+    assert.equal(stopCalls, 1);
+    assert.equal(context.AppState.isRecording, false);
+    assert.equal(element("dialogMessage").textContent, "");
+});
