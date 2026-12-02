@@ -561,7 +561,7 @@ window.addEventListener("load", () => {
 
     initDOMEventListeners();
     restoreSettings().catch((error) => console.warn("Could not restore settings:", error));
-    refreshDeviceLists().catch((error) => console.warn("Could not refresh device lists:", error));
+    refreshDeviceListsSafely();
     try {
         if (
             typeof navigator !== "undefined" &&
@@ -569,7 +569,7 @@ window.addEventListener("load", () => {
             navigator.mediaDevices &&
             typeof navigator.mediaDevices.addEventListener === "function"
         ) {
-            navigator.mediaDevices.addEventListener("devicechange", refreshDeviceLists);
+            navigator.mediaDevices.addEventListener("devicechange", refreshDeviceListsSafely);
         }
     } catch (error) {
         console.warn("Could not listen for media device changes:", error);
@@ -1372,9 +1372,14 @@ function handleReceiveResponse(messageResponse) {
             endModelResponse();
             break;
         case "INTERRUPT":
-            if (AppState.liveAudioOutputManager) {
-                AppState.liveAudioOutputManager.clear();
-            }
+            runCleanupStep("liveAudioOutputManager.clear", () => {
+                if (
+                    AppState.liveAudioOutputManager &&
+                    typeof AppState.liveAudioOutputManager.clear === "function"
+                ) {
+                    AppState.liveAudioOutputManager.clear();
+                }
+            });
             endModelResponse();
             closeTranscriptLine("output");
             setModelSpeaking(false);
@@ -2006,7 +2011,7 @@ async function startAudioInput() {
             startMicLevelMeter(stream);
         }
         // Device names are only visible once the user has granted access.
-        refreshDeviceLists();
+        refreshDeviceListsSafely();
         return isMicOn();
     } catch (err) {
         if (attempt !== AppState.micAttempt) return false;
@@ -2283,7 +2288,7 @@ async function startCameraCapture() {
             if (attempt !== AppState.videoAttempt) return;
         }
         sendFramesIfWebSocket(camera);
-        refreshDeviceLists();
+        refreshDeviceListsSafely();
     } catch (err) {
         if (attempt !== AppState.videoAttempt) return;
         AppState.videoOwner = null;
@@ -2527,6 +2532,10 @@ async function refreshDeviceLists() {
     if (attempt !== AppState.deviceListAttempt) return;
     setMaterialSelect(cameras, AppUI.getElement("cameraSource"));
     setMaterialSelect(mics, AppUI.getElement("audioSource"));
+}
+
+function refreshDeviceListsSafely() {
+    refreshDeviceLists().catch((error) => console.warn("Could not refresh device lists:", error));
 }
 
 // --- App Lifecycle Handlers (Connect / Disconnect) ---

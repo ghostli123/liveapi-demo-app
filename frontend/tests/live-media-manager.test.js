@@ -9211,3 +9211,97 @@ test("LiveVideoOutputManager.resetPlayer() falls back to video.src when getAttri
     assert.equal(loads, 1);
     assert.equal(warnings.length, 1);
 });
+
+test("LiveAudioOutputManager and MicLevelMeter resolve AudioContext via getAudioContextConstructor() across global, webkit, and missing realms", async () => {
+    const makeFakeAudioContext = (created) =>
+        class FakeAudioContext {
+            constructor(options) {
+                this.options = options;
+                this.state = "running";
+                this.destination = {};
+                this.closed = 0;
+                this.audioWorklet = { addModule: async () => {} };
+                created.push(this);
+            }
+            createAnalyser() {
+                return { fftSize: 0, getFloatTimeDomainData() {} };
+            }
+            createMediaStreamSource() {
+                return { connect() {} };
+            }
+            close() {
+                this.closed++;
+                this.state = "closed";
+                return Promise.resolve();
+            }
+        };
+    class FakeWorkletNode {
+        constructor() {
+            this.port = { postMessage() {} };
+        }
+        connect() {}
+        disconnect() {}
+    }
+
+    // 1. Non-window realm with bare global AudioContext.
+    const globalContexts = [];
+    const GlobalAudioContext = makeFakeAudioContext(globalContexts);
+    const g1 = loadScript("live-media-manager.js", ["LiveAudioOutputManager", "MicLevelMeter"], {
+        AudioContext: GlobalAudioContext,
+        AudioWorkletNode: FakeWorkletNode,
+        atob,
+        performance: { now: () => 1000 },
+        requestAnimationFrame: () => 1,
+        cancelAnimationFrame() {},
+    });
+    const out1 = new g1.LiveAudioOutputManager();
+    await out1.initializeAudioContext();
+    assert.equal(globalContexts.length, 1);
+    assert.equal(globalContexts[0].options.sampleRate, 24000);
+    out1.close();
+    assert.equal(globalContexts[0].closed, 1);
+
+    const levels1 = [];
+    const meter1 = new g1.MicLevelMeter((level) => levels1.push(level));
+    meter1.start({ mock: true });
+    assert.equal(globalContexts.length, 2);
+    assert.ok(levels1.length >= 1);
+    meter1.stop();
+    assert.equal(globalContexts[1].closed, 1);
+
+    // 2. window.webkitAudioContext fallback when global AudioContext is absent.
+    const webkitContexts = [];
+    const WebkitAudioContext = makeFakeAudioContext(webkitContexts);
+    const g2 = loadScript("live-media-manager.js", ["LiveAudioOutputManager", "MicLevelMeter"], {
+        window: { webkitAudioContext: WebkitAudioContext, atob },
+        AudioContext: undefined,
+        AudioWorkletNode: FakeWorkletNode,
+        performance: { now: () => 1000 },
+        requestAnimationFrame: () => 1,
+        cancelAnimationFrame() {},
+    });
+    const out2 = new g2.LiveAudioOutputManager();
+    await out2.initializeAudioContext();
+    assert.equal(webkitContexts.length, 1);
+    assert.equal(webkitContexts[0].options.sampleRate, 24000);
+    out2.close();
+
+    const meter2 = new g2.MicLevelMeter(() => {});
+    meter2.start({ mock: true });
+    assert.equal(webkitContexts.length, 2);
+    meter2.stop();
+
+    // 3. Missing AudioContext everywhere rejects/throws with a clear unsupported error.
+    for (const globals of [
+        { AudioContext: undefined, performance: { now: () => 1000 } },
+        { window: {}, AudioContext: undefined, performance: { now: () => 1000 } },
+    ]) {
+        const gMissing = loadScript("live-media-manager.js", ["LiveAudioOutputManager", "MicLevelMeter"], globals);
+        const outMissing = new gMissing.LiveAudioOutputManager();
+        await assert.rejects(() => outMissing.initializeAudioContext(), /AudioContext is not supported/);
+        assert.ok(outMissing.failed);
+        const meterMissing = new gMissing.MicLevelMeter(() => {});
+        assert.throws(() => meterMissing.start({ mock: true }), /AudioContext is not supported/);
+        assert.equal(meterMissing.context, null);
+    }
+});

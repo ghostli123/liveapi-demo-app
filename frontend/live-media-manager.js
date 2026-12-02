@@ -288,8 +288,11 @@ class LiveAudioOutputManager {
         const generation = this.generation;
         let audioContext;
         try {
-            audioContext = new (window.AudioContext ||
-                window.webkitAudioContext)({ sampleRate: 24000 });
+            const AudioContextCtor = getAudioContextConstructor();
+            if (!AudioContextCtor) {
+                throw new Error("AudioContext is not supported in this browser");
+            }
+            audioContext = new AudioContextCtor({ sampleRate: 24000 });
         } catch (error) {
             // E.g. no audio device, an unsupported sample rate, or a browser
             // without Web Audio. Callers get a rejection rather than a throw,
@@ -781,7 +784,11 @@ class MicLevelMeter {
         this.stop();
         if (!stream || this.generation !== generation) return;
         try {
-            this.context = new (window.AudioContext || window.webkitAudioContext)();
+            const AudioContextCtor = getAudioContextConstructor();
+            if (!AudioContextCtor) {
+                throw new Error("AudioContext is not supported in this browser");
+            }
+            this.context = new AudioContextCtor();
             const context = this.context;
             // Created after awaiting getUserMedia, i.e. possibly without a user
             // gesture, so it can start suspended (always in Safari).

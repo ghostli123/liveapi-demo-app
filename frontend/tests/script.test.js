@@ -174,6 +174,7 @@ function loadApp(globals = {}, { radios = [] } = {}) {
         "removeFunctionDeclarations",
         "AppUI",
         "ChatState",
+        "LatencyState",
         "toggleSchedulingDisable",
         "endSession",
         "refreshDeviceLists",
@@ -8695,4 +8696,135 @@ test("file-input handlers guard throwing, blank, and non-string file.name getter
     assert.deepEqual(dialogs.splice(0), [
         'Loaded 1 function declaration(s) from "file". They apply from the next connection.',
     ]);
+});
+
+test("handleReceiveResponse INTERRUPT isolates missing or throwing liveAudioOutputManager.clear() and still resets speaking/latency state", () => {
+    const errors = [];
+    const { context, element } = loadApp({
+        console: {
+            log() {},
+            warn() {},
+            error: (...args) => errors.push(args.map(String).join(" ")),
+        },
+    });
+    const chatMessages = [];
+    const textChat = element("text-chat");
+    textChat.appendChild = (node) => chatMessages.push(node);
+
+    context.setAppStatus("connected");
+    context.handleReceiveResponse({ type: "OUTPUT_TRANSCRIPTION", data: "Hello" });
+    assert.equal(element("speaking").hidden, false);
+    assert.equal(context.LatencyState.responding, true);
+    assert.ok(context.ChatState.transcriptLines.output);
+
+    // 1. Missing clear() method still resets speaking, latency, transcript line, and posts system message.
+    context.AppState.liveAudioOutputManager = {};
+    assert.doesNotThrow(() => context.handleReceiveResponse({ type: "INTERRUPT" }));
+    assert.equal(element("speaking").hidden, true);
+    assert.equal(context.LatencyState.responding, false);
+    assert.equal(context.ChatState.transcriptLines.output, null);
+    assert.equal(chatMessages.at(-1)?.textContent, "Interrupted.");
+
+    // 2. Throwing clear() method is logged and isolated without skipping state reset.
+    context.handleReceiveResponse({ type: "OUTPUT_TRANSCRIPTION", data: "Again" });
+    assert.equal(element("speaking").hidden, false);
+    assert.equal(context.LatencyState.responding, true);
+    context.AppState.liveAudioOutputManager = {
+        clear() {
+            throw new Error("clear boom");
+        },
+    };
+    assert.doesNotThrow(() => context.handleReceiveResponse({ type: "INTERRUPT" }));
+    assert.equal(element("speaking").hidden, true);
+    assert.equal(context.LatencyState.responding, false);
+    assert.equal(context.ChatState.transcriptLines.output, null);
+    assert.equal(chatMessages.at(-1)?.textContent, "Interrupted.");
+    assert.ok(errors.some((msg) => msg.includes("liveAudioOutputManager.clear")));
+});
+
+test("startAudioInput(), startCameraCapture(), and devicechange catch refreshDeviceLists() rejections without unhandled rejections", async () => {
+    const unhandled = [];
+    const onUnhandled = (reason) => unhandled.push(reason);
+    process.on("unhandledRejection", onUnhandled);
+    try {
+        const warnings = [];
+        const loadHandlers = [];
+        const deviceChangeHandlers = [];
+        const window = {
+            location: { protocol: "http:", host: "localhost:1234" },
+            isSecureContext: true,
+            addEventListener(type, fn) {
+                if (type === "load") loadHandlers.push(fn);
+            },
+        };
+        const app = loadApp({
+            window,
+            navigator: {
+                mediaDevices: {
+                    enumerateDevices: async () => [
+                        { kind: "audioinput", deviceId: "mic1", label: "Mic 1" },
+                        { kind: "videoinput", deviceId: "cam1", label: "Cam 1" },
+                    ],
+                    addEventListener(type, fn) {
+                        if (type === "devicechange") deviceChangeHandlers.push(fn);
+                    },
+                },
+            },
+            requestAnimationFrame: () => 0,
+            console: {
+                log() {},
+                warn: (...args) => warnings.push(args.map(String).join(" ")),
+                error() {},
+            },
+        });
+
+        // Break replaceChildren on both selects so setMaterialSelect() inside refreshDeviceLists() throws.
+        delete app.element("audioSource").replaceChildren;
+        delete app.element("cameraSource").replaceChildren;
+
+        // 1. startAudioInput() catches refreshDeviceLists() rejection.
+        app.element("micBtn").hidden = false;
+        app.element("micOffBtn").hidden = true;
+        app.context.AppState.geminiLiveApi = { isSetupComplete: true, transportMode: "websocket" };
+        app.context.AppState.liveAudioInputManager = {
+            stream: { mock: true },
+            recordChunk() {},
+            async updateAudioInterval() {},
+        };
+        app.context.AppState.micLevelMeter = { start() {}, stop() {} };
+        const micStarted = await app.context.startAudioInput();
+        assert.equal(micStarted, true);
+        await new Promise((resolve) => setImmediate(resolve));
+        await new Promise((resolve) => setImmediate(resolve));
+
+        // 2. startCameraCapture() catches refreshDeviceLists() rejection.
+        app.context.AppState.liveVideoManager = {
+            stream: { mock: true },
+            stopWebcam() {},
+            async startWebcam() {
+                return true;
+            },
+            startSendingFrames() {},
+        };
+        app.context.AppState.liveScreenManager = { stopCapture() {} };
+        await app.context.startCameraCapture();
+        await new Promise((resolve) => setImmediate(resolve));
+        await new Promise((resolve) => setImmediate(resolve));
+
+        // 3. devicechange listener registered on window load catches refreshDeviceLists() rejection.
+        loadHandlers[0]();
+        await new Promise((resolve) => setImmediate(resolve));
+        await new Promise((resolve) => setImmediate(resolve));
+        assert.equal(deviceChangeHandlers.length, 1);
+        const warningsBeforeEvent = warnings.length;
+        deviceChangeHandlers[0]();
+        await new Promise((resolve) => setImmediate(resolve));
+        await new Promise((resolve) => setImmediate(resolve));
+
+        assert.deepEqual(unhandled, []);
+        assert.ok(warnings.filter((w) => w.includes("Could not refresh device lists")).length >= 4);
+        assert.ok(warnings.length > warningsBeforeEvent);
+    } finally {
+        process.off("unhandledRejection", onUnhandled);
+    }
 });
