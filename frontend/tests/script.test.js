@@ -12502,3 +12502,245 @@ test("getOfflineAudioContextConstructor() guards throwing window getters and for
     assert.equal(app1.context.formatMinutes(60.1), "1.1 min");
     assert.equal(app1.context.formatMinutes(120), "2 min");
 });
+
+test("GO_AWAY guards non-function/throwing goAwayAction, connectBtnClick() null-guards customAvatar, and window.isSecureContext throws are caught", () => {
+    // 1. Non-function and throwing api.goAwayAction fall back to the default GoAway chat notice.
+    const errors = [];
+    const chat = [];
+    const app1 = loadSession({
+        console: { log() {}, warn() {}, error: (...args) => errors.push(args.map(String).join(" ")) },
+    });
+    app1.element("text-chat").appendChild = (line) => {
+        chat.push(line.textContent);
+        return line;
+    };
+    app1.api.goAwayAction = "not-a-function";
+    assert.doesNotThrow(() => app1.context.handleReceiveResponse({ type: "GO_AWAY", data: "30s" }));
+    assert.match(chat.at(-1), /Enable session resumption/);
+
+    app1.api.goAwayAction = () => {
+        throw new Error("goAwayAction boom");
+    };
+    assert.doesNotThrow(() => app1.context.handleReceiveResponse({ type: "GO_AWAY", data: "15s" }));
+    assert.ok(errors.some((line) => /Failed to determine GoAway action/.test(line)));
+
+    // 2. Null or primitive AppState.customAvatar falls back to stock avatar instead of aborting connectBtnClick().
+    const avatars = [];
+    let connects = 0;
+    const app2 = loadApp({
+        getAvatarVideoElement: () => null,
+        GeminiLiveAPI: class extends FakeGeminiLiveAPI {
+            constructor(...args) {
+                super(...args);
+                return new Proxy(this, { get: (target, name) => (name in target ? target[name] : () => {}) });
+            }
+            setCustomizedAvatar(image, mimeType) {
+                avatars.push([image, mimeType]);
+            }
+            connect() {
+                connects++;
+            }
+        },
+    });
+    app2.context.AppState.liveAudioOutputManager.resume = () => {};
+    app2.context.AppState.customAvatar = null;
+    assert.doesNotThrow(() => app2.context.connectBtnClick());
+    assert.equal(connects, 1);
+    assert.equal(app2.element("disconnected").hidden, true);
+    assert.deepEqual(plainJson(avatars), [["", "image/png"]]);
+
+    // 3. Throwing window.isSecureContext getter does not crash window load or deviceErrorReason().
+    const loadHandlers = [];
+    const hostileWindow = {
+        location: { protocol: "http:", host: "localhost:1234" },
+        addEventListener(type, fn) {
+            if (type === "load") loadHandlers.push(fn);
+        },
+    };
+    Object.defineProperty(hostileWindow, "isSecureContext", {
+        configurable: true,
+        get() {
+            throw new Error("isSecureContext getter boom");
+        },
+    });
+    const app3 = loadApp({ window: hostileWindow, navigator: {}, requestAnimationFrame: () => 0 });
+    assert.equal(loadHandlers.length, 1);
+    assert.doesNotThrow(() => loadHandlers[0]());
+    assert.equal(app3.context.deviceErrorReason(new Error("mic failed")), "mic failed");
+});
+
+test("startAudioInput() tears down mic stream and restores #micOffBtn when #micBtn is missing or hidden mid-prompt", async () => {
+    // 1. Missing #micBtn on entry: returns false without leaving WebRTC micStream active and keeps #micOffBtn visible.
+    let stopMicCalls = 0;
+    let startMicCalls = 0;
+    const app1 = loadWithWebRtcManager({
+        navigator: {},
+        requestAnimationFrame: () => 0,
+    });
+    app1.context.AppState.geminiLiveApi.transportMode = "webrtc";
+    app1.webRtc.micStream = { id: "lingering" };
+    app1.webRtc.startMicrophone = async () => {
+        startMicCalls++;
+        app1.webRtc.micStream = { id: "new-mic" };
+    };
+    app1.webRtc.stopMicrophone = () => {
+        stopMicCalls++;
+        app1.webRtc.micStream = null;
+    };
+    const origGetById1 = app1.document.getElementById;
+    app1.document.getElementById = (id) => (id === "micBtn" ? null : origGetById1(id));
+    app1.element("micOffBtn").hidden = true;
+    assert.equal(await app1.context.startAudioInput(), false);
+    assert.equal(startMicCalls, 0);
+    assert.equal(stopMicCalls, 1);
+    assert.equal(app1.webRtc.micStream, null);
+    assert.equal(app1.element("micOffBtn").hidden, false);
+
+    // 2. #micBtn hidden mid-prompt on WebSocket path: stops acquired mic, skips meter/wsAudioStreamActive, returns false.
+    let meterStarts = 0;
+    let disconnects = 0;
+    const prompt = Promise.withResolvers();
+    const app2 = loadApp({
+        navigator: {},
+        requestAnimationFrame: () => 0,
+        MicLevelMeter: class {
+            start() {
+                meterStarts++;
+            }
+            stop() {}
+        },
+        LiveAudioInputManager: class {
+            constructor() {
+                this.stream = null;
+                this.processor = null;
+            }
+            recordChunk() {}
+            disconnectMicrophone() {
+                disconnects++;
+                this.stream = null;
+                this.processor = null;
+            }
+            async updateAudioInterval() {
+                await prompt.promise;
+                this.stream = { id: "ws-mic" };
+                this.processor = { id: "ws-proc" };
+            }
+        },
+    });
+    app2.context.AppState.geminiLiveApi.transportMode = "websocket";
+    app2.context.AppState.geminiLiveApi.isSetupComplete = true;
+    app2.element("micBtn").hidden = false;
+    app2.element("micOffBtn").hidden = true;
+    const pending = app2.context.startAudioInput();
+    // Hide #micBtn directly without calling stopAudioInput() while prompt is pending.
+    app2.element("micBtn").hidden = true;
+    prompt.resolve();
+    assert.equal(await pending, false);
+    assert.equal(disconnects, 1);
+    assert.equal(app2.context.AppState.liveAudioInputManager.stream, null);
+    assert.equal(app2.context.AppState.wsAudioStreamActive, false);
+    assert.equal(meterStarts, 0);
+    assert.equal(app2.element("micOffBtn").hidden, false);
+});
+
+test("overlapping connectBtnClick() stops prior connectionTimer, media managers, and pendingFunctionCalls while preserving #handle", async () => {
+    const intervals = new Map();
+    let nextIntervalId = 1;
+    let clearedIntervals = 0;
+    const fcCalls = [];
+    const resumptionArgs = [];
+    let toolResponsesSent = 0;
+    let webcamStops = 0;
+    let screenStops = 0;
+    let audioDisconnects = 0;
+    let audioClears = 0;
+    let videoResets = 0;
+
+    const app = loadApp({
+        AbortController,
+        getAvatarVideoElement: () => null,
+        setInterval(fn) {
+            const id = nextIntervalId++;
+            intervals.set(id, fn);
+            return id;
+        },
+        clearInterval(id) {
+            if (intervals.delete(id)) clearedIntervals++;
+        },
+        setTimeout: () => 1,
+        clearTimeout() {},
+        GeminiLiveAPI: class extends FakeGeminiLiveAPI {
+            constructor(...args) {
+                super(...args);
+                this.isSetupComplete = true;
+                this.transportMode = "websocket";
+                this.sessionId = "s1";
+                return new Proxy(this, { get: (target, name) => (name in target ? target[name] : () => {}) });
+            }
+            setResumption(enabled, handle) {
+                resumptionArgs.push([enabled, handle]);
+            }
+            sendMessage() {
+                toolResponsesSent++;
+            }
+            sendPostRequest(url, payload, options) {
+                const deferred = Promise.withResolvers();
+                const entry = { url, payload, signal: options?.signal, aborted: false, deferred };
+                options?.signal?.addEventListener("abort", () => {
+                    entry.aborted = true;
+                    deferred.reject(Object.assign(new Error("aborted"), { name: "AbortError" }));
+                });
+                fcCalls.push(entry);
+                return deferred.promise;
+            }
+            connect() {}
+        },
+    });
+    app.context.AppState.liveAudioOutputManager.resume = () => {};
+    app.context.AppState.liveAudioOutputManager.clear = () => {
+        audioClears++;
+    };
+    app.context.AppState.liveVideoOutputManager.resetPlayer = () => {
+        videoResets++;
+    };
+    app.context.AppState.liveAudioInputManager.disconnectMicrophone = () => {
+        audioDisconnects++;
+        app.context.AppState.liveAudioInputManager.stream = null;
+    };
+    app.context.AppState.liveAudioInputManager.stream = { id: "active-mic" };
+    app.context.AppState.liveVideoManager.stopWebcam = () => {
+        webcamStops++;
+    };
+    app.context.AppState.liveScreenManager.stopCapture = () => {
+        screenStops++;
+    };
+
+    // Simulate active prior session: running connection timer, active mic/camera UI, and in-flight function call.
+    app.context.handleReceiveResponse({ type: "SETUP COMPLETE", sessionId: "s1" });
+    assert.equal(intervals.size, 1);
+    app.element("micBtn").hidden = false;
+    app.element("cameraBtn").hidden = false;
+    app.element("resumption").checked = true;
+    app.element("handle").value = "keep-this-handle";
+    app.context.AppState.geminiLiveApi.webSocket = { readyState: 1 };
+    const fcPromise = app.context.handleFunctionCallRequest([{ id: "call-1", name: "lookup", args: {} }]);
+    assert.equal(fcCalls.length, 1);
+
+    // Overlap connectBtnClick() directly without endSession().
+    app.context.connectBtnClick();
+    await fcPromise;
+
+    assert.equal(intervals.size, 0, "prior connectionTimer must be cleared");
+    assert.equal(clearedIntervals, 1);
+    assert.equal(audioDisconnects, 1);
+    assert.equal(app.context.AppState.liveAudioInputManager.stream, null);
+    assert.equal(webcamStops, 1);
+    assert.equal(screenStops, 1);
+    assert.equal(audioClears, 1);
+    assert.equal(videoResets, 1);
+    assert.equal(fcCalls[0].aborted, true, "prior in-flight function call must be aborted");
+    assert.equal(toolResponsesSent, 0, "aborted prior function call must not send toolResponse");
+    assert.equal(app.element("micBtn").hidden, true);
+    assert.equal(app.element("cameraBtn").hidden, true);
+    assert.deepEqual(plainJson(resumptionArgs), [[true, "keep-this-handle"]]);
+});

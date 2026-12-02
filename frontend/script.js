@@ -655,11 +655,20 @@ const INSECURE_PAGE_MESSAGE =
     "camera, screen sharing, and audio playback. Open it over HTTPS, or at http://localhost on the " +
     "server's machine (for example through ssh -L 8080:localhost:8080 <server>).";
 
+/** @returns {boolean} */
+function isInsecureContext() {
+    try {
+        return typeof window !== "undefined" && Boolean(window) && window.isSecureContext === false;
+    } catch {
+        return false;
+    }
+}
+
 // --- Page Load Event Initialization ---
 window.addEventListener("load", () => {
     console.log("Hello Gemini Realtime Demo!");
 
-    if (window.isSecureContext === false) {
+    if (isInsecureContext()) {
         const showInsecureNotice = () => {
             try {
                 AppUI.showModal(INSECURE_PAGE_MESSAGE);
@@ -1726,9 +1735,18 @@ function handleReceiveResponse(messageResponse) {
             }
             break;
         }
-        case "GO_AWAY":
+        case "GO_AWAY": {
             console.log("GoAway message received. Time left: ", messageResponse.data);
-            switch (AppState.geminiLiveApi?.goAwayAction?.()) {
+            const api = AppState.geminiLiveApi;
+            let action;
+            try {
+                if (api && typeof api.goAwayAction === "function") {
+                    action = api.goAwayAction();
+                }
+            } catch (error) {
+                console.error("Failed to determine GoAway action:", error);
+            }
+            switch (action) {
                 case "resume":
                     runCleanupStep("report go-away resume in chat", () =>
                         newSystemMessage("Connection expiring. Reconnecting for session resumption...")
@@ -1752,6 +1770,7 @@ function handleReceiveResponse(messageResponse) {
                     );
             }
             break;
+        }
         case "INPUT_TRANSCRIPTION":
             if (typeof messageResponse.data === "string" && messageResponse.data) {
                 markUserTurnEnd("speech");
@@ -2514,13 +2533,18 @@ function showCameraState(on) {
  * TypeError that says nothing useful.
  */
 function deviceErrorReason(err) {
-    if (window.isSecureContext === false) return INSECURE_PAGE_REASON;
+    if (isInsecureContext()) return INSECURE_PAGE_REASON;
     if (errorName(err) === "OverconstrainedError") return "the selected device isn't available";
     return errorReason(err);
 }
 
 async function startAudioInput() {
     const attempt = ++AppState.micAttempt;
+    if (!isMicOn()) {
+        stopAudioInput();
+        runCleanupStep("showMicState", () => showMicState(false));
+        return false;
+    }
     const deviceId = AppUI.getValue("audioSource") || null;
     try {
         const webRtcManager = webRtcManagerIfActive();
@@ -2547,19 +2571,21 @@ async function startAudioInput() {
             if (attempt !== AppState.micAttempt) return false;
             audioInput.deviceId = deviceId;
             await audioInput.updateAudioInterval(AppUI.getValue("audioInterval"));
-            if (attempt !== AppState.micAttempt) return false;
-            if (AppState.liveAudioInputManager?.processor && AppState.geminiLiveApi?.isSetupComplete) {
-                AppState.wsAudioStreamActive = true;
-            }
         }
         if (attempt !== AppState.micAttempt) return false;
-        if (isMicOn()) {
-            const stream = webRtcManager ? webRtcManager.micStream : AppState.liveAudioInputManager?.stream;
-            startMicLevelMeter(stream);
+        if (!isMicOn()) {
+            stopAudioInput();
+            runCleanupStep("showMicState", () => showMicState(false));
+            return false;
         }
+        if (!webRtcManager && AppState.liveAudioInputManager?.processor && AppState.geminiLiveApi?.isSetupComplete) {
+            AppState.wsAudioStreamActive = true;
+        }
+        const stream = webRtcManager ? webRtcManager.micStream : AppState.liveAudioInputManager?.stream;
+        startMicLevelMeter(stream);
         // Device names are only visible once the user has granted access.
         refreshDeviceListsSafely();
-        return isMicOn();
+        return true;
     } catch (err) {
         if (attempt !== AppState.micAttempt) return false;
         console.error("Failed to start microphone:", err);
@@ -3321,14 +3347,8 @@ function setMediaButtonsEnabled(enabled) {
     }
 }
 
-/** Tears down media and UI state when a session ends, for whatever reason. */
-function endSession() {
-    endSessionCount++;
-    runCleanupStep("geminiLiveApi.disconnect", () => {
-        if (AppState.geminiLiveApi && typeof AppState.geminiLiveApi.disconnect === "function") {
-            AppState.geminiLiveApi.disconnect();
-        }
-    });
+/** Tears down media, timers, and pending function calls between sessions. */
+function resetSessionResources() {
     runCleanupStep("abortPendingFunctionCalls", () => abortPendingFunctionCalls("disconnected"));
     runCleanupStep("stopAudioInput", () => stopAudioInput());
     AppState.videoAttempt++;
@@ -3354,6 +3374,17 @@ function endSession() {
     runCleanupStep("setUserTurnActive", () => setUserTurnActive(false));
     closeTranscriptLine("input");
     closeTranscriptLine("output");
+}
+
+/** Tears down media and UI state when a session ends, for whatever reason. */
+function endSession() {
+    endSessionCount++;
+    runCleanupStep("geminiLiveApi.disconnect", () => {
+        if (AppState.geminiLiveApi && typeof AppState.geminiLiveApi.disconnect === "function") {
+            AppState.geminiLiveApi.disconnect();
+        }
+    });
+    resetSessionResources();
     runCleanupStep("liveAudioOutputManager.close", () => {
         if (
             AppState.liveAudioOutputManager &&
@@ -3398,6 +3429,9 @@ function endSession() {
 }
 
 function connectBtnClick() {
+    // Clean up any active session's timers, media, and pending tool calls so a
+    // direct overlapping connectBtnClick() cannot leak them across sessions.
+    endSessionCount++;
     const sessionAtConnect = endSessionCount;
     const attempt = ++connectAttempt;
     const reportConnectFailure = (/** @type {unknown} */ error) => {
@@ -3409,6 +3443,23 @@ function connectBtnClick() {
     };
 
     try {
+        resetSessionResources();
+        runCleanupStep("liveAudioOutputManager.clear", () => {
+            if (
+                AppState.liveAudioOutputManager &&
+                typeof AppState.liveAudioOutputManager.clear === "function"
+            ) {
+                AppState.liveAudioOutputManager.clear();
+            }
+        });
+        runCleanupStep("liveVideoOutputManager.resetPlayer", () => {
+            if (
+                AppState.liveVideoOutputManager &&
+                typeof AppState.liveVideoOutputManager.resetPlayer === "function"
+            ) {
+                AppState.liveVideoOutputManager.resetPlayer();
+            }
+        });
         setAppStatus("connecting");
         console.log("Connecting...");
         const api = AppState.geminiLiveApi;
@@ -3513,7 +3564,12 @@ function connectBtnClick() {
             AppUI.getValue("endSensitivity")
         );
         api.setCustomVoice(AppState.customVoiceBase64);
-        api.setCustomizedAvatar(AppState.customAvatar.image, AppState.customAvatar.mimeType);
+        const customAvatar =
+            AppState.customAvatar && typeof AppState.customAvatar === "object" ? AppState.customAvatar : null;
+        api.setCustomizedAvatar(
+            customAvatar ? customAvatar.image : "",
+            customAvatar ? customAvatar.mimeType : "image/png"
+        );
         api.setFunctionCall(AppState.functionCallDefinition);
         api.toolBehavior = AppUI.getValue("toolBehavior", "BLOCKING");
         api.fcScheduling = AppUI.getValue("fcScheduling", "WHEN_IDLE");
