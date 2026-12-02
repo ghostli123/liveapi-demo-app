@@ -159,7 +159,9 @@ function loadApp(globals = {}, { radios = [] } = {}) {
         "micOffBtnClick",
         "handleFunctionCallRequest",
         "handleSessionResumptionReconnect",
+        "initApplicationManagers",
         "initDOMEventListeners",
+        "showIntervalUsed",
         "startCameraCapture",
         "startScreenCapture",
         "setAppStatus",
@@ -8453,4 +8455,244 @@ test("addBrandedVoice() does not leave orphan BrandedVoices entries when option 
     assert.equal(context.BrandedVoices.get("custom-1"), "QUJD");
     assert.equal(context.AppState.customVoiceBase64, "QUJD");
     assert.equal(context.AppState.voiceAttempt, attemptBefore + 1);
+});
+
+test("connectBtnClick() onConnectionStarted, initApplicationManagers(), and setAppStatus('disconnected') guard missing managers and methods", () => {
+    const docListeners = {};
+    const errors = [];
+    const { context, document, element } = loadApp({
+        getAvatarVideoElement: () => null,
+        console: {
+            log() {},
+            warn() {},
+            error(...args) {
+                errors.push(args.join(" "));
+            },
+        },
+        GeminiLiveAPI: class extends FakeGeminiLiveAPI {
+            constructor(...args) {
+                super(...args);
+                this.disableDetection = false;
+                this.connected = false;
+                this.setTransportMode = () => {};
+                this.setModel = () => {};
+                this.setTranscript = () => {};
+                this.setResumption = () => {};
+                this.setBitrates = () => {};
+                this.setVoice = () => {};
+                this.setVad = (_di, dd) => {
+                    this.disableDetection = Boolean(dd);
+                };
+                this.setCustomVoice = () => {};
+                this.setCustomizedAvatar = () => {};
+                this.setFunctionCall = () => {};
+                this.setProactiveVideo = () => {};
+                this.setS2ST = () => {};
+                this.setLocation = () => {};
+                this.setApiHost = () => {};
+                this.connect = () => {
+                    this.connected = true;
+                };
+            }
+        },
+    });
+    document.addEventListener = (type, listener) => {
+        (docListeners[type] ||= []).push(listener);
+    };
+
+    // 1. Re-wire with captured document listeners and missing/partial managers.
+    const api = context.AppState.geminiLiveApi;
+    context.initApplicationManagers();
+    assert.equal(docListeners.pointerdown?.length, 1);
+    assert.equal(docListeners.keydown?.length, 1);
+    assert.equal(docListeners.wheel?.length, 1);
+
+    // Clearing AppState.geminiLiveApi before activity, audio/video frame callbacks, or onConnectionStarted does not throw.
+    element("disableDetection").checked = true;
+    element("transportMode").value = "websocket";
+    element("envApiHost").value = "prod-us-rep";
+    context.connectBtnClick();
+    assert.equal(api.connected, true);
+    assert.equal(api.disableDetection, true);
+
+    context.AppState.geminiLiveApi = null;
+    assert.doesNotThrow(() => api.onConnectionStarted());
+    assert.equal(element("connected").hidden, false);
+    assert.equal(element("turnBtnWrap").hidden, false);
+
+    for (const type of ["pointerdown", "keydown", "wheel"]) {
+        assert.doesNotThrow(() => docListeners[type][0]());
+    }
+    assert.doesNotThrow(() => context.AppState.liveAudioInputManager.onNewAudioRecordingChunk("AA=="));
+    assert.doesNotThrow(() => context.AppState.liveVideoManager.onNewFrame("img"));
+    assert.doesNotThrow(() => context.AppState.liveScreenManager.onNewFrame("img"));
+
+    // 2. onTransportFallback tolerates missing managers and missing methods.
+    element("micBtn").hidden = true;
+    context.AppState.geminiLiveApi = api;
+    context.AppState.liveVideoOutputManager = {};
+    context.AppState.liveVideoManager = {};
+    context.AppState.liveScreenManager = null;
+    assert.doesNotThrow(() => api.onTransportFallback());
+    assert.equal(element("active-transport").textContent, "WebSocket");
+    assert.equal(element("webrtc-state").textContent, "n/a");
+
+    // 3. initApplicationManagers() tolerates null managers, previewVideoElement without addEventListener, and missing document.addEventListener.
+    document.addEventListener = undefined;
+    context.AppState.geminiLiveApi = null;
+    context.AppState.liveVideoOutputManager = null;
+    context.AppState.liveAudioOutputManager = null;
+    context.AppState.liveAudioInputManager = null;
+    context.AppState.liveVideoManager = { previewVideoElement: {} };
+    context.AppState.liveScreenManager = null;
+    context.AppState.micLevelMeter = {};
+    element("micLevelBar").style = null;
+    assert.doesNotThrow(() => context.initApplicationManagers());
+    assert.doesNotThrow(() => context.AppState.micLevelMeter.onLevel(NaN));
+
+    // 4. setAppStatus("disconnected") skips missing getRecordings/clearRecordedChunks without logging errors,
+    // and still clears recorded chunks on the captured manager if AppState.liveVideoOutputManager is nulled mid-save.
+    context.AppState.liveVideoOutputManager = {};
+    assert.doesNotThrow(() => context.setAppStatus("disconnected"));
+    assert.deepEqual(errors, []);
+
+    let cleared = 0;
+    context.AppState.liveVideoOutputManager = {
+        getRecordings() {
+            context.AppState.liveVideoOutputManager = null;
+            return [];
+        },
+        clearRecordedChunks() {
+            cleared++;
+        },
+    };
+    assert.doesNotThrow(() => context.setAppStatus("disconnected"));
+    assert.equal(cleared, 1);
+    assert.deepEqual(errors, []);
+});
+
+test("showIntervalUsed() and #audioInterval/#videoInterval/#enableS2ST listeners guard null fields, limits, and missing targets", () => {
+    const bySelector = new Map();
+    const { context, document, element } = loadApp();
+    const audioField = element("audioInterval");
+    const videoField = element("videoInterval");
+    const s2stToggle = element("enableS2ST");
+    const s2stLang = element("s2stTargetLanguage");
+    bySelector.set("#audioInterval", audioField);
+    bySelector.set("#videoInterval", videoField);
+    bySelector.set("#enableS2ST", s2stToggle);
+    document.querySelector = (selector) => bySelector.get(selector) ?? null;
+
+    // 1. Direct calls with null/non-object field or limits, or a throwing field getter/setter, do not throw.
+    assert.doesNotThrow(() => context.showIntervalUsed(null, { min: 20, max: 1000, fallback: 200 }));
+    assert.doesNotThrow(() => context.showIntervalUsed(undefined, { min: 20, max: 1000, fallback: 200 }));
+    assert.doesNotThrow(() => context.showIntervalUsed({ value: "250" }, null));
+    const throwingField = {
+        get value() {
+            throw new Error("value getter failed");
+        },
+    };
+    assert.doesNotThrow(() => context.showIntervalUsed(throwingField, { min: 20, max: 1000, fallback: 200 }));
+
+    // Normal field clamping still works.
+    const goodField = { value: "5" };
+    context.showIntervalUsed(goodField, { min: 20, max: 1000, fallback: 200 });
+    assert.equal(goodField.value, "20");
+
+    // 2. Wired change listeners tolerate missing event / event.target and still handle normal events.
+    context.initDOMEventListeners();
+    const audioHandler = audioField.listeners.change[0];
+    const videoHandler = videoField.listeners.change[0];
+    const s2stHandler = s2stToggle.listeners.change[0];
+
+    for (const badEvent of [null, undefined, {}, { target: null }]) {
+        assert.doesNotThrow(() => audioHandler(badEvent));
+        assert.doesNotThrow(() => videoHandler(badEvent));
+        assert.doesNotThrow(() => s2stHandler(badEvent));
+        assert.equal(s2stLang.disabled, true);
+    }
+
+    audioField.value = "99999";
+    audioHandler({ target: audioField });
+    assert.equal(audioField.value, "1000");
+
+    videoField.value = "10";
+    videoHandler({ target: videoField });
+    assert.equal(videoField.value, "100");
+
+    s2stHandler({ target: { checked: true } });
+    assert.equal(s2stLang.disabled, false);
+    s2stHandler({ target: { checked: false } });
+    assert.equal(s2stLang.disabled, true);
+});
+
+test("file-input handlers guard throwing, blank, and non-string file.name getters in success and catch paths", async () => {
+    const { context, element } = loadApp({
+        GeminiLiveAPI: class extends FakeGeminiLiveAPI {
+            static toFunctionDeclarations = (json) => (Array.isArray(json) ? json : [json]);
+        },
+        FileReader: class {
+            readAsDataURL() {
+                this.error = new Error("disk unreadable");
+                this.onerror?.();
+            }
+        },
+        OfflineAudioContext: fakeOfflineAudioContext(12),
+    });
+    const dialogs = recordDialogs(context);
+
+    // 1. handleAvatarFileInputChange with throwing .name getter and failing read.
+    const badAvatar = {
+        type: "image/png",
+        size: 16,
+        get name() {
+            throw new Error("avatar name getter failed");
+        },
+    };
+    await assert.doesNotReject(() =>
+        context.handleAvatarFileInputChange({ target: { value: "x", files: [badAvatar] } })
+    );
+    assert.deepEqual(dialogs.splice(0), ['Could not use "file" as the avatar: disk unreadable']);
+
+    // 2. handleAudioFileInputChange with throwing .name getter and failing arrayBuffer().
+    const badAudio = {
+        size: 16,
+        get name() {
+            throw new Error("audio name getter failed");
+        },
+        arrayBuffer: async () => {
+            throw new Error("audio read failed");
+        },
+    };
+    await assert.doesNotReject(() =>
+        context.handleAudioFileInputChange({ target: { value: "x", files: [badAudio] } })
+    );
+    assert.deepEqual(dialogs.splice(0), ['Could not use "file" as a voice sample: audio read failed']);
+
+    // 3. handleFcFileInputChange with throwing .name getter and failing text().
+    const badFc = {
+        size: 16,
+        get name() {
+            throw new Error("fc name getter failed");
+        },
+        text: async () => {
+            throw new Error("fc read failed");
+        },
+    };
+    await assert.doesNotReject(() =>
+        context.handleFcFileInputChange({ target: { value: "x", files: [badFc] } })
+    );
+    assert.deepEqual(dialogs.splice(0), ['Could not use "file": the file can\'t be read (fc read failed)']);
+
+    // 4. Blank / non-string file.name falls back cleanly in success path too.
+    const blankNameFc = {
+        name: "   ",
+        size: 32,
+        text: async () => JSON.stringify([{ name: "ping" }]),
+    };
+    await context.handleFcFileInputChange({ target: { value: "x", files: [blankNameFc] } });
+    assert.equal(element("fcFileName").textContent, "File: file (ping)");
+    assert.deepEqual(dialogs.splice(0), [
+        'Loaded 1 function declaration(s) from "file". They apply from the next connection.',
+    ]);
 });

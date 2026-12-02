@@ -164,102 +164,159 @@ const AppState = {
 
 // --- Manager Callbacks ---
 function initApplicationManagers() {
-    AppState.geminiLiveApi.onErrorMessage = (message) => {
-        endSession();
-        newErrorMessage(message);
-        AppUI.showModal(message);
-    };
+    const api = AppState.geminiLiveApi;
+    if (api) {
+        api.onErrorMessage = (message) => {
+            endSession();
+            newErrorMessage(message);
+            AppUI.showModal(message);
+        };
 
-    AppState.geminiLiveApi.onIdleTimeout = (message) => {
-        endSession();
-        newSystemMessage(message);
-        AppUI.showModal(message);
-    };
+        api.onIdleTimeout = (message) => {
+            endSession();
+            newSystemMessage(message);
+            AppUI.showModal(message);
+        };
+        api.onReceiveResponse = handleReceiveResponse;
+        api.onTransportFallback = () => {
+            if (
+                AppState.liveVideoOutputManager &&
+                typeof AppState.liveVideoOutputManager.initMediaSource === "function"
+            ) {
+                AppState.liveVideoOutputManager.initMediaSource();
+            }
+            AppUI.setText("active-transport", "WebSocket");
+            AppUI.setText("webrtc-state", "n/a");
+            newSystemMessage("This endpoint didn't accept WebRTC, so media uses the WebSocket.");
+            // On a resume, input that was on went over the peer connection, which
+            // is closed now (with the WebRTC mic). Send it over the WebSocket.
+            if (isMicOn()) startAudioInput();
+            if (
+                AppState.liveVideoManager &&
+                typeof AppState.liveVideoManager.startSendingFrames === "function"
+            ) {
+                AppState.liveVideoManager.startSendingFrames();
+            }
+            if (
+                AppState.liveScreenManager &&
+                typeof AppState.liveScreenManager.startSendingFrames === "function"
+            ) {
+                AppState.liveScreenManager.startSendingFrames();
+            }
+        };
+        api.onReconnectNeeded = () => {
+            newSystemMessage("The server restarted. Resuming the session...");
+            handleSessionResumptionReconnect();
+        };
+    }
     // Using the page counts as activity for the idle timeout. Capture, so
     // controls that stop propagation still count.
-    for (const type of ["pointerdown", "keydown", "wheel"]) {
-        document.addEventListener(type, () => AppState.geminiLiveApi.noteActivity(), {
-            capture: true,
-            passive: true,
-        });
+    if (typeof document !== "undefined" && document && typeof document.addEventListener === "function") {
+        for (const type of ["pointerdown", "keydown", "wheel"]) {
+            document.addEventListener(
+                type,
+                () => {
+                    if (
+                        AppState.geminiLiveApi &&
+                        typeof AppState.geminiLiveApi.noteActivity === "function"
+                    ) {
+                        AppState.geminiLiveApi.noteActivity();
+                    }
+                },
+                {
+                    capture: true,
+                    passive: true,
+                }
+            );
+        }
     }
-
-    AppState.geminiLiveApi.onReceiveResponse = handleReceiveResponse;
-    AppState.geminiLiveApi.onTransportFallback = () => {
-        AppState.liveVideoOutputManager.initMediaSource();
-        AppUI.setText("active-transport", "WebSocket");
-        AppUI.setText("webrtc-state", "n/a");
-        newSystemMessage("This endpoint didn't accept WebRTC, so media uses the WebSocket.");
-        // On a resume, input that was on went over the peer connection, which
-        // is closed now (with the WebRTC mic). Send it over the WebSocket.
-        if (isMicOn()) startAudioInput();
-        AppState.liveVideoManager.startSendingFrames();
-        AppState.liveScreenManager.startSendingFrames();
-    };
-    AppState.geminiLiveApi.onReconnectNeeded = () => {
-        newSystemMessage("The server restarted. Resuming the session...");
-        handleSessionResumptionReconnect();
-    };
 
     const showAutoplayBlocked = () => {
         AppUI.showModal(
             "The browser blocked audio and video playback. Press play on the avatar video to start it."
         );
     };
-    AppState.liveVideoOutputManager.onAutoplayBlocked = showAutoplayBlocked;
-    AppState.liveVideoOutputManager.onPlaybackError = (message) => newErrorMessage(message);
-    AppState.liveVideoOutputManager.onRecordingLimit = (message) => newSystemMessage(message);
-    AppState.liveAudioOutputManager.onPlayerError = (message) => {
-        if (AppUI.isHidden("disconnected")) newErrorMessage(message);
-    };
-    if (AppState.geminiLiveApi.webRtcManager) {
-        AppState.geminiLiveApi.webRtcManager.onAutoplayBlocked = showAutoplayBlocked;
+    if (AppState.liveVideoOutputManager) {
+        AppState.liveVideoOutputManager.onAutoplayBlocked = showAutoplayBlocked;
+        AppState.liveVideoOutputManager.onPlaybackError = (message) => newErrorMessage(message);
+        AppState.liveVideoOutputManager.onRecordingLimit = (message) => newSystemMessage(message);
+    }
+    if (AppState.liveAudioOutputManager) {
+        AppState.liveAudioOutputManager.onPlayerError = (message) => {
+            if (AppUI.isHidden("disconnected")) newErrorMessage(message);
+        };
+    }
+    if (api && api.webRtcManager) {
+        api.webRtcManager.onAutoplayBlocked = showAutoplayBlocked;
     }
 
     const micLevelBar = AppUI.getElement("micLevelBar");
-    AppState.micLevelMeter.onLevel = (level) => {
-        if (micLevelBar) micLevelBar.style.transform = `scaleY(${level.toFixed(3)})`;
-    };
+    if (AppState.micLevelMeter) {
+        AppState.micLevelMeter.onLevel = (level) => {
+            if (micLevelBar && micLevelBar.style && typeof level === "number" && Number.isFinite(level)) {
+                micLevelBar.style.transform = `scaleY(${level.toFixed(3)})`;
+            }
+        };
+    }
 
-    AppState.liveAudioInputManager.onNewAudioRecordingChunk = (audioData) => {
-        if (
-            AppState.geminiLiveApi.sendAudioMessage(audioData) &&
-            AppState.geminiLiveApi.isSetupComplete &&
-            !isWebRtcTransport()
-        ) {
-            AppState.wsAudioStreamActive = true;
-        }
-    };
+    if (AppState.liveAudioInputManager) {
+        AppState.liveAudioInputManager.onNewAudioRecordingChunk = (audioData) => {
+            const currentApi = AppState.geminiLiveApi;
+            if (
+                currentApi &&
+                typeof currentApi.sendAudioMessage === "function" &&
+                currentApi.sendAudioMessage(audioData) &&
+                currentApi.isSetupComplete &&
+                !isWebRtcTransport()
+            ) {
+                AppState.wsAudioStreamActive = true;
+            }
+        };
+        AppState.liveAudioInputManager.onMicrophoneEnded = () => microphoneEnded();
+        AppState.liveAudioInputManager.onMicrophoneFailed = () => microphoneEnded(MIC_FAILED_MESSAGE);
+    }
 
-    const videoElement = AppState.liveVideoManager.previewVideoElement;
+    const videoElement = AppState.liveVideoManager ? AppState.liveVideoManager.previewVideoElement : null;
     // Covers both camera and screen sharing, which share this element.
-    if (videoElement) {
+    if (videoElement && typeof videoElement.addEventListener === "function") {
         videoElement.addEventListener("loadedmetadata", () => AppUI.setHidden("previewPlaceholder", true));
         videoElement.addEventListener("emptied", () => AppUI.setHidden("previewPlaceholder", false));
     }
 
-    AppState.liveVideoManager.onNewFrame = (b64Image) => {
-        AppState.geminiLiveApi.sendImageMessage(b64Image);
-    };
-
-    AppState.liveScreenManager.onNewFrame = (b64Image) => {
-        AppState.geminiLiveApi.sendImageMessage(b64Image);
-    };
-
-    AppState.liveAudioInputManager.onMicrophoneEnded = () => microphoneEnded();
-    AppState.liveAudioInputManager.onMicrophoneFailed = () => microphoneEnded(MIC_FAILED_MESSAGE);
-    if (AppState.geminiLiveApi.webRtcManager) {
-        AppState.geminiLiveApi.webRtcManager.onMicrophoneEnded = () => microphoneEnded();
+    if (AppState.liveVideoManager) {
+        AppState.liveVideoManager.onNewFrame = (b64Image) => {
+            if (
+                AppState.geminiLiveApi &&
+                typeof AppState.geminiLiveApi.sendImageMessage === "function"
+            ) {
+                AppState.geminiLiveApi.sendImageMessage(b64Image);
+            }
+        };
+        AppState.liveVideoManager.onEnded = (track) => {
+            runCleanupStep("stopSendingVideoTrack", () => stopSendingVideoTrack(track, "camera"));
+            runCleanupStep("showCameraState", () => showCameraState(false));
+            AppUI.showModal(CAMERA_ENDED_MESSAGE);
+        };
     }
-    AppState.liveVideoManager.onEnded = (track) => {
-        runCleanupStep("stopSendingVideoTrack", () => stopSendingVideoTrack(track, "camera"));
-        runCleanupStep("showCameraState", () => showCameraState(false));
-        AppUI.showModal(CAMERA_ENDED_MESSAGE);
-    };
-    // The user ended the share with the browser's "Stop sharing" button.
-    AppState.liveScreenManager.onEnded = (track) => {
-        runCleanupStep("stopSendingVideoTrack", () => stopSendingVideoTrack(track, "screen"));
-    };
+
+    if (AppState.liveScreenManager) {
+        AppState.liveScreenManager.onNewFrame = (b64Image) => {
+            if (
+                AppState.geminiLiveApi &&
+                typeof AppState.geminiLiveApi.sendImageMessage === "function"
+            ) {
+                AppState.geminiLiveApi.sendImageMessage(b64Image);
+            }
+        };
+        // The user ended the share with the browser's "Stop sharing" button.
+        AppState.liveScreenManager.onEnded = (track) => {
+            runCleanupStep("stopSendingVideoTrack", () => stopSendingVideoTrack(track, "screen"));
+        };
+    }
+
+    if (api && api.webRtcManager) {
+        api.webRtcManager.onMicrophoneEnded = () => microphoneEnded();
+    }
 }
 
 initApplicationManagers();
@@ -546,12 +603,24 @@ function initDOMEventListeners() {
         ["#avatarUploadBtn", "click", clickToOpen("avatarFileInput")],
         ["#avatarSampleLink", "click", useSampleAvatar],
         ["#avatarStockLink", "click", useStockAvatar],
-        ["#audioInterval", "change", (event) => showIntervalUsed(event.target, AUDIO_INTERVAL_MS)],
-        ["#videoInterval", "change", (event) => showIntervalUsed(event.target, VIDEO_INTERVAL_MS)],
+        [
+            "#audioInterval",
+            "change",
+            (event) => showIntervalUsed(event && event.target, AUDIO_INTERVAL_MS),
+        ],
+        [
+            "#videoInterval",
+            "change",
+            (event) => showIntervalUsed(event && event.target, VIDEO_INTERVAL_MS),
+        ],
         [
             "#enableS2ST",
             "change",
-            (event) => AppUI.setSelectDisabled("s2stTargetLanguage", !event.target.checked),
+            (event) =>
+                AppUI.setSelectDisabled(
+                    "s2stTargetLanguage",
+                    !(event && event.target && event.target.checked)
+                ),
         ],
     ];
     for (const [selector, type, handler] of listeners) {
@@ -1032,15 +1101,30 @@ function takeSelectedFile(event) {
     }
 }
 
+/**
+ * Reads a File's name safely, falling back when a getter throws or is non-string/blank.
+ * @param {{ name?: unknown } | null | undefined} file
+ * @returns {string}
+ */
+function safeFileName(file) {
+    if (!file || typeof file !== "object") return "file";
+    try {
+        return typeof file.name === "string" && file.name.trim() ? file.name : "file";
+    } catch {
+        return "file";
+    }
+}
+
 async function handleAvatarFileInputChange(event) {
     const file = takeSelectedFile(event);
     if (!file) return;
     const attempt = ++AppState.avatarAttempt;
+    const fileName = safeFileName(file);
     try {
-        await setAvatarImage(file, file.name, attempt);
+        await setAvatarImage(file, fileName, attempt);
     } catch (error) {
         if (attempt !== AppState.avatarAttempt) return;
-        AppUI.showModal(`Could not use "${file.name}" as the avatar: ${errorReason(error)}`);
+        AppUI.showModal(`Could not use "${fileName}" as the avatar: ${errorReason(error)}`);
     }
 }
 
@@ -1067,6 +1151,7 @@ async function handleAudioFileInputChange(event) {
     const file = takeSelectedFile(event);
     if (!file) return;
     const attempt = ++AppState.voiceAttempt;
+    const fileName = safeFileName(file);
 
     try {
         if (file.size === 0) {
@@ -1079,18 +1164,18 @@ async function handleAudioFileInputChange(event) {
         }
         const { base64, durationS } = await toVoiceSample(await file.arrayBuffer());
         if (attempt !== AppState.voiceAttempt) return;
-        addBrandedVoice(file.name, base64);
-        AppUI.setText("fileName", `File: ${file.name} (${durationS.toFixed(1)} s)`);
+        addBrandedVoice(fileName, base64);
+        AppUI.setText("fileName", `File: ${fileName} (${durationS.toFixed(1)} s)`);
         AppUI.showModal(
             durationS < MIN_VOICE_SAMPLE_S
-                ? `"${file.name}" is ${durationS.toFixed(1)} s long. It is selected, but a ` +
+                ? `"${fileName}" is ${durationS.toFixed(1)} s long. It is selected, but a ` +
                   `sample of at least ${MIN_VOICE_SAMPLE_S} s gives a more faithful voice.`
-                : `Branded voice "${file.name}" is selected. It applies from the next connection.`
+                : `Branded voice "${fileName}" is selected. It applies from the next connection.`
         );
     } catch (error) {
         console.error("Could not read voice sample:", error);
         if (attempt !== AppState.voiceAttempt) return;
-        AppUI.showModal(`Could not use "${file.name}" as a voice sample: ${errorReason(error)}`);
+        AppUI.showModal(`Could not use "${fileName}" as a voice sample: ${errorReason(error)}`);
     }
 }
 
@@ -1098,6 +1183,7 @@ async function handleFcFileInputChange(event) {
     const file = takeSelectedFile(event);
     if (!file) return;
     const attempt = ++AppState.fcAttempt;
+    const fileName = safeFileName(file);
 
     try {
         if (file.size > MAX_FC_FILE_BYTES) {
@@ -1118,15 +1204,15 @@ async function handleFcFileInputChange(event) {
         }
         AppState.functionCallDefinition = declarations;
         const names = declarations.map((d) => d.name.trim()).join(", ");
-        AppUI.setText("fcFileName", `File: ${file.name} (${names})`);
+        AppUI.setText("fcFileName", `File: ${fileName} (${names})`);
         AppUI.setHidden("fcRemove", false);
         AppUI.showModal(
-            `Loaded ${declarations.length} function declaration(s) from "${file.name}". ` +
+            `Loaded ${declarations.length} function declaration(s) from "${fileName}". ` +
             "They apply from the next connection."
         );
     } catch (error) {
         if (attempt !== AppState.fcAttempt) return;
-        AppUI.showModal(`Could not use "${file.name}": ${errorReason(error)}`);
+        AppUI.showModal(`Could not use "${fileName}": ${errorReason(error)}`);
     }
 }
 
@@ -2141,8 +2227,17 @@ function videoIntervalMs() {
 
 // Replaces a typed interval with the one the app will use: clamped, or the
 // default for a blank or unusable value.
+/**
+ * @param {{ value?: unknown } | null | undefined} field
+ * @param {{ min: number, max: number, fallback: number } | null | undefined} limits
+ */
 function showIntervalUsed(field, limits) {
-    field.value = String(parseIntervalMs(field.value, limits));
+    if (!field || typeof field !== "object" || !limits || typeof limits !== "object") return;
+    try {
+        field.value = String(parseIntervalMs(field.value, limits));
+    } catch (error) {
+        console.error("Failed to normalize interval field:", error);
+    }
 }
 
 async function startCameraCapture() {
@@ -2462,14 +2557,18 @@ function setAppStatus(status) {
     AppUI.setHidden("speaking", true);
 
     switch (status) {
-        case "disconnected":
+        case "disconnected": {
             AppUI.setHidden("disconnected", false);
             AppUI.setDisabled("connectBtn", false);
             AppUI.setDisabled("disconnectBtn", true);
 
-            if (AppState.liveVideoOutputManager) {
+            const videoOutputManager = AppState.liveVideoOutputManager;
+            if (videoOutputManager) {
                 try {
-                    const recordings = AppState.liveVideoOutputManager.getRecordings();
+                    const recordings =
+                        typeof videoOutputManager.getRecordings === "function"
+                            ? videoOutputManager.getRecordings()
+                            : [];
                     const stamp = Date.now();
                     if (Array.isArray(recordings) && recordings.length === 1) {
                         downloadBlob(recordings[0], `received_video_${stamp}.mp4`);
@@ -2504,13 +2603,16 @@ function setAppStatus(status) {
                     console.error("Failed to save avatar video:", error);
                 } finally {
                     try {
-                        AppState.liveVideoOutputManager.clearRecordedChunks();
+                        if (typeof videoOutputManager.clearRecordedChunks === "function") {
+                            videoOutputManager.clearRecordedChunks();
+                        }
                     } catch (error) {
                         console.error("Failed to clear recorded video chunks:", error);
                     }
                 }
             }
             break;
+        }
         case "connecting":
             AppUI.setHidden("connecting", false);
             AppUI.setDisabled("connectBtn", true);
@@ -2793,7 +2895,7 @@ function connectBtnClick() {
 
         api.onConnectionStarted = () => {
             setMediaButtonsEnabled(true);
-            AppUI.setHidden("turnBtnWrap", !AppState.geminiLiveApi.disableDetection);
+            AppUI.setHidden("turnBtnWrap", !api.disableDetection);
             setAppStatus("connected");
         };
         const connectResult = /** @type {unknown} */ (api.connect());
