@@ -10680,3 +10680,198 @@ test("handleFunctionCallRequest() skips entries with throwing getters and snapsh
     }
     assert.deepEqual(unhandled, []);
 });
+
+test("AppUI.isHidden(), setHidden(), setDisabled(), setSelectDisabled(), and setText() guard throwing DOM accessors", () => {
+    const errors = [];
+    const { context, element } = loadApp({
+        console: { error: (...args) => errors.push(args.join(" ")), warn() {}, log() {} },
+    });
+    const { AppUI } = context;
+
+    // 1. Throwing .hidden getter/setter on isHidden() and setHidden().
+    const hiddenEl = element("disconnected");
+    Object.defineProperty(hiddenEl, "hidden", {
+        configurable: true,
+        get() {
+            throw new Error("hidden getter boom");
+        },
+        set() {
+            throw new Error("hidden setter boom");
+        },
+    });
+    assert.equal(AppUI.isHidden("disconnected"), true);
+    assert.doesNotThrow(() => AppUI.setHidden("disconnected", false));
+
+    // 2. Throwing .disabled setter on setDisabled().
+    const btnEl = element("connectBtn");
+    Object.defineProperty(btnEl, "disabled", {
+        configurable: true,
+        set() {
+            throw new Error("disabled setter boom");
+        },
+    });
+    assert.doesNotThrow(() => AppUI.setDisabled("connectBtn", true));
+
+    // 3. setSelectDisabled() isolates .disabled setter and setAttribute() independently.
+    const selectA = element("fcScheduling");
+    const attrsA = {};
+    Object.defineProperty(selectA, "disabled", {
+        configurable: true,
+        set() {
+            throw new Error("select disabled boom");
+        },
+    });
+    selectA.setAttribute = (name, val) => {
+        attrsA[name] = val;
+    };
+    assert.doesNotThrow(() => AppUI.setSelectDisabled("fcScheduling", true));
+    assert.equal(attrsA["aria-disabled"], "true");
+
+    const selectB = element("s2stTargetLanguage");
+    selectB.disabled = false;
+    selectB.setAttribute = () => {
+        throw new Error("setAttribute boom");
+    };
+    assert.doesNotThrow(() => AppUI.setSelectDisabled("s2stTargetLanguage", true));
+    assert.equal(selectB.disabled, true);
+
+    // 4. Throwing .textContent setter on setText().
+    const textEl = element("connection-age");
+    Object.defineProperty(textEl, "textContent", {
+        configurable: true,
+        set() {
+            throw new Error("textContent setter boom");
+        },
+    });
+    assert.doesNotThrow(() => AppUI.setText("connection-age", "10 s"));
+    assert.ok(errors.length >= 5);
+});
+
+test("appendTranscript() and newSystemMessage() guard throwing options and prior chat line accessors", () => {
+    const errors = [];
+    const { context, document, element } = loadApp({
+        console: { error: (...args) => errors.push(args.join(" ")), warn() {}, log() {} },
+    });
+    const textChat = element("text-chat");
+    const appended = [];
+    textChat.appendChild = (node) => {
+        node.isConnected = true;
+        appended.push(node);
+        textChat.lastElementChild = node;
+        return node;
+    };
+
+    // 1. appendTranscript() falls back to default fixSpacing=true when options.fixSpacing throws,
+    // and replaces a transcript line whose isConnected getter throws.
+    const throwingOptions = {
+        get fixSpacing() {
+            throw new Error("fixSpacing getter boom");
+        },
+    };
+    assert.doesNotThrow(() => context.appendTranscript("output", "Done.", throwingOptions));
+    assert.doesNotThrow(() => context.appendTranscript("output", "Next", throwingOptions));
+    assert.equal(appended.length, 1);
+    assert.equal(appended[0].textContent, "Gemini: Done. Next");
+
+    context.ChatState.transcriptLines.output = {
+        get isConnected() {
+            throw new Error("isConnected getter boom");
+        },
+    };
+    assert.doesNotThrow(() => context.appendTranscript("output", "Fresh"));
+    assert.equal(appended.length, 2);
+    assert.equal(appended[1].textContent, "Gemini: Fresh");
+
+    // 2. newSystemMessage() falls back to addMessageToChat() when prior chat line throws
+    // on classList.contains(), dataset, or textContent.
+    textChat.lastElementChild = {
+        classList: {
+            contains() {
+                throw new Error("contains boom");
+            },
+        },
+    };
+    const afterContainsThrow = context.newSystemMessage("Reconnected.");
+    assert.equal(afterContainsThrow.textContent, "Reconnected.");
+    assert.equal(appended.length, 3);
+
+    textChat.lastElementChild = {
+        classList: { contains: () => true },
+        get dataset() {
+            throw new Error("dataset getter boom");
+        },
+    };
+    const afterDatasetThrow = context.newSystemMessage("Reconnected.");
+    assert.equal(afterDatasetThrow.textContent, "Reconnected.");
+    assert.equal(appended.length, 4);
+
+    textChat.lastElementChild = {
+        classList: { contains: () => true },
+        dataset: { message: "Reconnected.", count: "1" },
+        set textContent(_) {
+            throw new Error("prior textContent boom");
+        },
+    };
+    const afterTextThrow = context.newSystemMessage("Reconnected.");
+    assert.equal(afterTextThrow.textContent, "Reconnected.");
+    assert.equal(appended.length, 5);
+
+    // 3. Throwing dataset getter on the newly created system line still returns the line.
+    const origCreate = document.createElement;
+    document.createElement = (tag) => {
+        const el = origCreate(tag);
+        Object.defineProperty(el, "dataset", {
+            configurable: true,
+            get() {
+                throw new Error("new line dataset boom");
+            },
+        });
+        return el;
+    };
+    const newLine = context.newSystemMessage("Metadata throw.");
+    assert.equal(newLine.textContent, "Metadata throw.");
+    assert.equal(appended.length, 6);
+    assert.ok(errors.length >= 6);
+});
+
+test("handleReceiveResponse() RESUMPTION isolates throwing #resumption and #handle setters", () => {
+    const errors = [];
+    const { context, element } = loadSession({
+        console: { error: (...args) => errors.push(args.join(" ")), warn() {}, log() {} },
+    });
+
+    // 1. Throwing #resumption.checked setter still records the trimmed handle in #handle.
+    const resumptionEl = element("resumption");
+    Object.defineProperty(resumptionEl, "checked", {
+        configurable: true,
+        get() {
+            return false;
+        },
+        set() {
+            throw new Error("resumption checked setter boom");
+        },
+    });
+    element("handle").value = "";
+    assert.doesNotThrow(() => context.handleReceiveResponse({ type: "RESUMPTION", data: "  handle-123  " }));
+    assert.equal(element("handle").value, "handle-123");
+
+    // 2. Throwing #handle.value setter still checks #resumption and does not escape.
+    Object.defineProperty(resumptionEl, "checked", {
+        configurable: true,
+        writable: true,
+        value: false,
+    });
+    const handleEl = element("handle");
+    Object.defineProperty(handleEl, "value", {
+        configurable: true,
+        get() {
+            return "handle-123";
+        },
+        set() {
+            throw new Error("handle value setter boom");
+        },
+    });
+    assert.doesNotThrow(() => context.handleReceiveResponse({ type: "RESUMPTION", data: "handle-456" }));
+    assert.equal(resumptionEl.checked, true);
+    assert.ok(errors.length >= 2);
+});

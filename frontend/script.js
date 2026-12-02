@@ -53,15 +53,30 @@ const AppUI = {
     /** True if the element is hidden or missing. */
     isHidden(id) {
         const el = this.getElement(id);
-        return el ? el.hidden : true;
+        if (!el) return true;
+        try {
+            return Boolean(el.hidden);
+        } catch {
+            return true;
+        }
     },
     setHidden(id, hidden) {
         const el = this.getElement(id);
-        if (el) el.hidden = hidden;
+        if (!el) return;
+        try {
+            el.hidden = hidden;
+        } catch (error) {
+            console.error(`Failed to update hidden state for #${id}:`, error);
+        }
     },
     setDisabled(id, disabled) {
         const el = this.getControl(id);
-        if (el) el.disabled = disabled;
+        if (!el) return;
+        try {
+            el.disabled = disabled;
+        } catch (error) {
+            console.error(`Failed to update disabled state for #${id}:`, error);
+        }
     },
     /**
      * Disables a Material select and says so in aria-disabled, which axe
@@ -72,14 +87,27 @@ const AppUI = {
         const el = this.getControl(id);
         if (!el) return;
         const isDisabled = Boolean(disabled);
-        el.disabled = isDisabled;
-        if (typeof el.setAttribute === "function") {
-            el.setAttribute("aria-disabled", String(isDisabled));
+        try {
+            el.disabled = isDisabled;
+        } catch (error) {
+            console.error(`Failed to update disabled state for #${id}:`, error);
+        }
+        try {
+            if (typeof el.setAttribute === "function") {
+                el.setAttribute("aria-disabled", String(isDisabled));
+            }
+        } catch (error) {
+            console.error(`Failed to update aria-disabled for #${id}:`, error);
         }
     },
     setText(id, text) {
         const el = this.getElement(id);
-        if (el) el.textContent = text; // Secure against XSS
+        if (!el) return;
+        try {
+            el.textContent = text; // Secure against XSS
+        } catch (error) {
+            console.error(`Failed to update text for #${id}:`, error);
+        }
     },
     getValue(id, fallback = "") {
         const el = this.getControl(id);
@@ -1503,10 +1531,22 @@ function handleReceiveResponse(messageResponse) {
             if (!handle) break;
             console.log("Resumption handle received: ", handle);
             const enableResumption = AppUI.getControl("resumption");
-            if (enableResumption) enableResumption.checked = true;
+            if (enableResumption) {
+                try {
+                    enableResumption.checked = true;
+                } catch (error) {
+                    console.error("Failed to enable resumption checkbox:", error);
+                }
+            }
 
             const resumptionHandle = AppUI.getControl("handle");
-            if (resumptionHandle) resumptionHandle.value = handle;
+            if (resumptionHandle) {
+                try {
+                    resumptionHandle.value = handle;
+                } catch (error) {
+                    console.error("Failed to store resumption handle:", error);
+                }
+            }
             break;
         }
         case "GO_AWAY":
@@ -2088,24 +2128,34 @@ function addMessageToChat(text, kind = "system") {
 function newSystemMessage(message) {
     // Collapse repeats (e.g. several interruptions in a row) into a count.
     const textChat = AppUI.getElement("text-chat");
-    const last = /** @type {HTMLElement | null} */ (textChat && textChat.lastElementChild);
-    if (
-        last &&
-        last.classList &&
-        typeof last.classList.contains === "function" &&
-        last.classList.contains("chat-system") &&
-        last.dataset &&
-        last.dataset.message === message
-    ) {
-        const rawCount = Number(last.dataset.count);
-        const prevCount = Number.isSafeInteger(rawCount) && rawCount >= 1 ? rawCount : 1;
-        const nextCount = prevCount + 1;
-        last.dataset.count = String(nextCount);
-        last.textContent = `${message} (×${nextCount})`;
-        return last;
+    try {
+        const last = /** @type {HTMLElement | null} */ (textChat && textChat.lastElementChild);
+        if (
+            last &&
+            last.classList &&
+            typeof last.classList.contains === "function" &&
+            last.classList.contains("chat-system") &&
+            last.dataset &&
+            last.dataset.message === message
+        ) {
+            const rawCount = Number(last.dataset.count);
+            const prevCount = Number.isSafeInteger(rawCount) && rawCount >= 1 ? rawCount : 1;
+            const nextCount = prevCount + 1;
+            last.dataset.count = String(nextCount);
+            last.textContent = `${message} (×${nextCount})`;
+            return last;
+        }
+    } catch (error) {
+        console.error("Failed to collapse repeated system message:", error);
     }
     const line = addMessageToChat(message, "system");
-    if (line && line.dataset) line.dataset.message = message;
+    if (line) {
+        try {
+            if (line.dataset) line.dataset.message = message;
+        } catch (error) {
+            console.error("Failed to record system message metadata:", error);
+        }
+    }
     return line;
 }
 
@@ -2123,9 +2173,24 @@ function newErrorMessage(message) {
 function appendTranscript(stream, text, options = {}) {
     const textChat = AppUI.getElement("text-chat");
     if ((stream !== "input" && stream !== "output") || typeof text !== "string" || !text || !textChat) return;
-    const fixSpacing = !options || options.fixSpacing !== false;
+    let fixSpacing = true;
+    if (options) {
+        try {
+            fixSpacing = options.fixSpacing !== false;
+        } catch (error) {
+            console.error("Failed to read transcript options:", error);
+        }
+    }
     let line = ChatState.transcriptLines[stream];
-    if (!line || !line.isConnected) {
+    let connected = false;
+    if (line) {
+        try {
+            connected = Boolean(line.isConnected);
+        } catch (error) {
+            console.error("Failed to check transcript line connection:", error);
+        }
+    }
+    if (!line || !connected) {
         line = addMessageToChat(TRANSCRIPT_LABELS[stream], stream === "input" ? "user" : "model");
         ChatState.transcriptLines[stream] = line;
     }
