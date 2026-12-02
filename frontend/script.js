@@ -1239,7 +1239,11 @@ function addBrandedVoice(name, base64) {
     dropdown.appendChild(option);
     AppState.voiceAttempt++; // Supersedes voice files still being read.
     BrandedVoices.set(id, typeof base64 === "string" ? base64 : "");
-    dropdown.value = id;
+    try {
+        dropdown.value = id;
+    } catch {
+        // Keep the registered voice and sync selection from the dropdown's current value.
+    }
     selectBrandedVoice();
 }
 
@@ -3584,9 +3588,15 @@ async function handleRecordClick() {
             AppState.cancelRecording = cancel;
 
             recorder.ondataavailable = (event) => {
-                const chunk = event && event.data;
-                if (chunk && typeof chunk === "object" && typeof chunk.size === "number" && chunk.size > 0) {
-                    chunks.push(chunk);
+                try {
+                    const chunk = event && event.data;
+                    if (!chunk || typeof chunk !== "object") return;
+                    const size = chunk.size;
+                    if (typeof size === "number" && Number.isFinite(size) && size > 0) {
+                        chunks.push(chunk);
+                    }
+                } catch {
+                    // Ignore malformed or throwing MediaRecorder data events.
                 }
             };
 
@@ -3843,8 +3853,13 @@ function toggleAvatarMode() {
     const isChecked = AppUI.getChecked("enableAvatarMode", true);
     const videoContainer = AppUI.getElement("video-preview-container");
     const classMethod = isChecked ? "add" : "remove";
-    if (videoContainer?.classList && typeof videoContainer.classList[classMethod] === "function") {
-        videoContainer.classList[classMethod]("avatar-mode");
+    try {
+        const classList = videoContainer?.classList;
+        if (classList && typeof classList[classMethod] === "function") {
+            classList[classMethod]("avatar-mode");
+        }
+    } catch {
+        // Partial or hostile DOM nodes may throw on classList access or mutation.
     }
 }
 

@@ -10998,3 +10998,131 @@ test("onTransportFallback(), onReconnectNeeded(), and GO_AWAY resume continue wh
     assert.ok(errors.some((e) => e.includes("report reconnect in chat")));
     assert.ok(errors.some((e) => e.includes("report go-away resume in chat")));
 });
+
+test("addBrandedVoice() tolerates a throwing voice-dropdown value setter and still runs selectBrandedVoice()", () => {
+    const { context, element } = loadApp();
+    const dropdown = element("voice-dropdown");
+    let currentValue = "custom-1";
+    Object.defineProperty(dropdown, "value", {
+        configurable: true,
+        get() {
+            return currentValue;
+        },
+        set() {
+            throw new Error("dropdown value setter boom");
+        },
+    });
+    context.AppState.customVoiceBase64 = "OLD";
+
+    assert.doesNotThrow(() => context.addBrandedVoice("HostileSetter", "QUJD"));
+    assert.equal(context.BrandedVoices.get("custom-1"), "QUJD");
+    assert.equal(context.AppState.customVoiceBase64, "QUJD");
+
+    // If the dropdown stays on another voice when setting .value fails, selectBrandedVoice()
+    // still reconciles AppState.customVoiceBase64 to the dropdown's actual value.
+    currentValue = "";
+    assert.doesNotThrow(() => context.addBrandedVoice("HostileSetter2", "RVFG"));
+    assert.equal(context.BrandedVoices.get("custom-2"), "RVFG");
+    assert.equal(context.AppState.customVoiceBase64, "");
+});
+
+test("handleRecordClick() recorder.ondataavailable ignores throwing event.data and chunk.size getters", async () => {
+    const seenBuffers = [];
+    const OfflineAudioContext = class extends fakeOfflineAudioContext(12) {
+        decodeAudioData(buffer) {
+            seenBuffers.push(Buffer.from(buffer).toString("utf8"));
+            return super.decodeAudioData(buffer);
+        }
+    };
+    const devices = fakeRecordingDevices({ deferStop: true });
+    const { context, element } = loadApp({
+        ...devices.globals,
+        OfflineAudioContext,
+        FileReader: FakeFileReader,
+        Blob,
+    });
+    const addedVoices = [];
+    element("voice-dropdown").appendChild = (option) => addedVoices.push(option.textContent);
+    context.openModal();
+    element("newVoiceName").value = "GuardChunkVoice";
+
+    const start = context.handleRecordClick();
+    devices.prompts[0].grant();
+    await start;
+
+    const recorder = devices.recorders[0];
+    assert.doesNotThrow(() =>
+        recorder.ondataavailable({
+            get data() {
+                throw new Error("event data getter boom");
+            },
+        })
+    );
+    assert.doesNotThrow(() =>
+        recorder.ondataavailable({
+            data: {
+                get size() {
+                    throw new Error("chunk size getter boom");
+                },
+            },
+        })
+    );
+    assert.doesNotThrow(() => recorder.ondataavailable({ data: { size: Number.NaN } }));
+    assert.doesNotThrow(() => recorder.ondataavailable({ data: { size: Number.POSITIVE_INFINITY } }));
+    assert.doesNotThrow(() => recorder.ondataavailable({ data: new Blob(["ok-chunk"]) }));
+
+    context.AppState.recordingStartTime -= 11000;
+    await context.handleRecordClick();
+    await assert.doesNotReject(() => recorder.onstop());
+    assert.deepEqual(seenBuffers, ["ok-chunk"]);
+    assert.deepEqual(addedVoices, ["GuardChunkVoice"]);
+});
+
+test("toggleAvatarMode() tolerates throwing classList getters and add/remove methods", async () => {
+    const windowListeners = {};
+    const { context, document, element } = loadApp({
+        window: {
+            location: { protocol: "http:", host: "localhost:8080" },
+            isSecureContext: true,
+            addEventListener(type, fn) {
+                (windowListeners[type] ||= []).push(fn);
+            },
+        },
+        navigator: {},
+        requestAnimationFrame: (fn) => fn(),
+        localStorage: fakeStorage(
+            new Map([["liveapi-demo-settings", JSON.stringify({ enableAvatarMode: false, liveApiModel: "model-b" })]])
+        ),
+    });
+    const container = element("video-preview-container");
+    const checkbox = element("enableAvatarMode");
+    const modelSelect = element("liveApiModel");
+    modelSelect.options = [{ value: "model-a" }, { value: "model-b" }];
+    document.querySelector = (selector) => (selector === "#enableAvatarMode" ? checkbox : null);
+
+    // 1. Throwing classList.add/remove does not escape direct toggleAvatarMode() or checkbox change.
+    container.classList = {
+        add() {
+            throw new Error("classList add boom");
+        },
+        remove() {
+            throw new Error("classList remove boom");
+        },
+    };
+    context.initDOMEventListeners();
+    checkbox.checked = true;
+    assert.doesNotThrow(() => context.toggleAvatarMode());
+    checkbox.checked = false;
+    assert.doesNotThrow(() => checkbox.listeners.change[0]());
+
+    // 2. Throwing videoContainer.classList getter does not abort restoreSettings() or window load.
+    Object.defineProperty(container, "classList", {
+        configurable: true,
+        get() {
+            throw new Error("classList getter boom");
+        },
+    });
+    await assert.doesNotReject(() => context.restoreSettings());
+    assert.equal(modelSelect.value, "model-b");
+    assert.doesNotThrow(() => windowListeners.load[0]());
+});
