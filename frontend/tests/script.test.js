@@ -9379,16 +9379,17 @@ test("addMessageToChat() and downloadBlob() tolerate missing DOM and URL methods
 test("saveSettings() isolates throwing control getters and ignores non-string or non-boolean values", () => {
     const warnings = [];
     const items = new Map();
-    const { context, element, radios } = loadApp(
+    const radioNodes = [
+        { value: "VIDEO", checked: true },
+        { value: "AUDIO", checked: false },
+    ];
+    const { context, element } = loadApp(
         {
             localStorage: fakeStorage(items),
             console: { log() {}, warn: (...args) => warnings.push(args.map(String).join(" ")), error() {} },
         },
         {
-            radios: [
-                { value: "VIDEO", checked: true },
-                { value: "AUDIO", checked: false },
-            ],
+            radios: radioNodes,
         }
     );
 
@@ -9429,7 +9430,7 @@ test("saveSettings() isolates throwing control getters and ignores non-string or
 
     // Throwing radio getter inside getSelectedResponseModality() is also isolated,
     // while a valid string preferredTransport is persisted.
-    Object.defineProperty(radios[0], "checked", {
+    Object.defineProperty(radioNodes[0], "checked", {
         configurable: true,
         get() {
             throw new Error("radio boom");
