@@ -6808,11 +6808,11 @@ test("handleRecordClick recovers when UI updates throw after recorder.start()", 
     element("newVoiceName").value = "UiThrowVoice";
 
     // 1. Throw in setButtonWithIcon() after recorder.start().
-    const origReplaceChildren = element("recordButton").replaceChildren;
-    let throwReplace = true;
-    element("recordButton").replaceChildren = function (...args) {
-        if (throwReplace) throw new Error("replaceChildren boom");
-        return origReplaceChildren.apply(this, args);
+    const origSetButtonWithIcon = context.AppUI.setButtonWithIcon;
+    let throwButtonUpdate = true;
+    context.AppUI.setButtonWithIcon = function (...args) {
+        if (throwButtonUpdate) throw new Error("setButtonWithIcon boom");
+        return origSetButtonWithIcon.apply(this, args);
     };
 
     const start1 = context.handleRecordClick();
@@ -6830,29 +6830,29 @@ test("handleRecordClick recovers when UI updates throw after recorder.start()", 
     assert.equal(element("recordButton").disabled, false);
     assert.equal(element("processingSpinner").hidden, true);
     assert.equal(element("recordStatus").textContent, "");
-    assert.equal(element("dialogMessage").textContent, "Could not start recording: replaceChildren boom");
+    assert.equal(element("dialogMessage").textContent, "Could not start recording: setButtonWithIcon boom");
 
     // Late async onstop from the aborted recorder must be ignored and not overwrite the dialog.
     element("dialogMessage").textContent = "keep";
     await assert.doesNotReject(() => stoppedRecorders[0].onstop());
     assert.equal(element("dialogMessage").textContent, "keep");
 
-    // Next click enters Start branch (not Stop branch) once DOM recovers.
-    throwReplace = false;
+    // Next click enters Start branch (not Stop branch) once UI helper recovers.
+    throwButtonUpdate = false;
     const start2 = context.handleRecordClick();
     devices.prompts[1].grant();
     await assert.doesNotReject(() => start2);
     assert.equal(context.AppState.isRecording, true);
     assert.equal(devices.prompts.length, 2);
 
-    // 2. Throw in showRecordingProcessing() (replaceChildren fails during Stop) still clears isRecording.
-    throwReplace = true;
+    // 2. Throw in showRecordingProcessing() (setButtonWithIcon fails during Stop) still clears isRecording.
+    throwButtonUpdate = true;
     context.AppState.recordingStartTime -= 11000;
     await assert.doesNotReject(() => context.handleRecordClick());
     assert.equal(context.AppState.isRecording, false);
     assert.equal(element("recordButton").disabled, true);
     assert.equal(element("processingSpinner").hidden, false);
-    assert.ok(errors.some((e) => e.includes("replaceChildren boom")));
+    assert.ok(errors.some((e) => e.includes("setButtonWithIcon boom")));
 });
 
 test("connectBtnClick handles non-string control values and recovers from setup or connect failures", async () => {
@@ -12021,4 +12021,163 @@ test("setModalOpen(true) does not leave background permanently inert when modal.
     assert.equal(element("appHeader").inert, false);
     assert.equal(element("appContainer").inert, false);
     assert.equal(context.AppState.modalOpener, null);
+});
+
+test("initApplicationManagers() isolates throwing document and preview-video listener registrations", () => {
+    const warnings = [];
+    const { context, document } = loadApp({
+        console: { error() {}, warn: (...args) => warnings.push(args.map(String).join(" ")), log() {} },
+    });
+
+    // 1. Throwing document.addEventListener on one event does not skip later document events or manager callbacks.
+    const docTypes = [];
+    document.addEventListener = (type, handler, options) => {
+        if (type === "pointerdown") throw new Error("pointerdown boom");
+        docTypes.push({ type, capture: Boolean(options && options.capture), passive: Boolean(options && options.passive) });
+    };
+    const webRtcManager = { onAutoplayBlocked: null, onMicrophoneEnded: null };
+    context.AppState.geminiLiveApi.webRtcManager = webRtcManager;
+    context.AppState.liveVideoOutputManager.onPlaybackError = null;
+    context.AppState.liveAudioInputManager.onNewAudioRecordingChunk = null;
+    context.AppState.liveVideoManager.onNewFrame = null;
+    context.AppState.liveScreenManager.onNewFrame = null;
+
+    assert.doesNotThrow(() => context.initApplicationManagers());
+    assert.deepEqual(docTypes, [
+        { type: "keydown", capture: true, passive: true },
+        { type: "wheel", capture: true, passive: true },
+    ]);
+    assert.equal(typeof context.AppState.liveVideoOutputManager.onPlaybackError, "function");
+    assert.equal(typeof context.AppState.liveAudioInputManager.onNewAudioRecordingChunk, "function");
+    assert.equal(typeof context.AppState.liveVideoManager.onNewFrame, "function");
+    assert.equal(typeof context.AppState.liveScreenManager.onNewFrame, "function");
+    assert.equal(typeof webRtcManager.onMicrophoneEnded, "function");
+    assert.ok(warnings.some((w) => w.includes("pointerdown boom")));
+
+    // 2. Throwing previewVideoElement getter does not prevent wiring liveVideoManager, liveScreenManager, or webRtcManager.
+    warnings.length = 0;
+    Object.defineProperty(context.AppState.liveVideoManager, "previewVideoElement", {
+        configurable: true,
+        get() {
+            throw new Error("previewVideoElement boom");
+        },
+    });
+    context.AppState.liveVideoManager.onNewFrame = null;
+    context.AppState.liveScreenManager.onNewFrame = null;
+    webRtcManager.onMicrophoneEnded = null;
+
+    assert.doesNotThrow(() => context.initApplicationManagers());
+    assert.equal(typeof context.AppState.liveVideoManager.onNewFrame, "function");
+    assert.equal(typeof context.AppState.liveScreenManager.onNewFrame, "function");
+    assert.equal(typeof webRtcManager.onMicrophoneEnded, "function");
+    assert.ok(warnings.some((w) => w.includes("previewVideoElement boom")));
+
+    // 3. Throwing previewVideoElement.addEventListener on loadedmetadata still wires emptied and later manager callbacks.
+    warnings.length = 0;
+    const videoTypes = [];
+    Object.defineProperty(context.AppState.liveVideoManager, "previewVideoElement", {
+        configurable: true,
+        value: {
+            addEventListener(type) {
+                if (type === "loadedmetadata") throw new Error("video listener boom");
+                videoTypes.push(type);
+            },
+        },
+    });
+    context.AppState.liveVideoManager.onNewFrame = null;
+    context.AppState.liveScreenManager.onNewFrame = null;
+    webRtcManager.onMicrophoneEnded = null;
+
+    assert.doesNotThrow(() => context.initApplicationManagers());
+    assert.deepEqual(videoTypes, ["emptied"]);
+    assert.equal(typeof context.AppState.liveVideoManager.onNewFrame, "function");
+    assert.equal(typeof context.AppState.liveScreenManager.onNewFrame, "function");
+    assert.equal(typeof webRtcManager.onMicrophoneEnded, "function");
+    assert.ok(warnings.some((w) => w.includes("video listener boom")));
+});
+
+test("AppUI.setButtonWithIcon() isolates DOM throws and keeps handleRecordClick() recording after recorder.start()", async () => {
+    const errors = [];
+    const devices = fakeRecordingDevices();
+    const { context, element, document } = loadApp({
+        ...devices.globals,
+        console: { error: (...args) => errors.push(args.map(String).join(" ")), warn() {}, log() {} },
+    });
+    const button = element("recordButton");
+
+    // 1. Throwing replaceChildren(), appendChild(), createElement(), setAttribute(), and textContent setter do not escape.
+    const origReplaceChildren = button.replaceChildren;
+    button.replaceChildren = () => {
+        throw new Error("replaceChildren boom");
+    };
+    assert.doesNotThrow(() => context.AppUI.setButtonWithIcon("recordButton", "mic", "Record"));
+    assert.ok(errors.some((e) => e.includes("replaceChildren boom")));
+
+    // 2. Throwing createElement() / span.setAttribute() still appends the button text label.
+    errors.length = 0;
+    button.replaceChildren = origReplaceChildren;
+    const appended = [];
+    button.appendChild = (node) => appended.push(node);
+    const origCreateElement = document.createElement;
+    document.createTextNode = (text) => ({ textContent: text });
+    document.createElement = () => {
+        throw new Error("createElement boom");
+    };
+    assert.doesNotThrow(() => context.AppUI.setButtonWithIcon("recordButton", "mic", "Keep label"));
+    assert.equal(appended.length, 1);
+    assert.equal(appended[0].textContent, " Keep label");
+    assert.ok(errors.some((e) => e.includes("createElement boom")));
+
+    errors.length = 0;
+    appended.length = 0;
+    document.createElement = () => ({
+        setAttribute() {
+            throw new Error("setAttribute boom");
+        },
+    });
+    assert.doesNotThrow(() => context.AppUI.setButtonWithIcon("recordButton", "stop", "Still labeled"));
+    assert.equal(appended.length, 1);
+    assert.equal(appended[0].textContent, " Still labeled");
+    assert.ok(errors.some((e) => e.includes("setAttribute boom")));
+
+    // 3. Throwing appendChild() and throwing textContent fallback setter are caught cleanly.
+    errors.length = 0;
+    document.createElement = origCreateElement;
+    button.appendChild = () => {
+        throw new Error("appendChild boom");
+    };
+    assert.doesNotThrow(() => context.AppUI.setButtonWithIcon("recordButton", "mic", "Fail append"));
+    assert.ok(errors.some((e) => e.includes("appendChild boom")));
+
+    errors.length = 0;
+    delete button.appendChild;
+    Object.defineProperty(button, "textContent", {
+        configurable: true,
+        get() {
+            return "";
+        },
+        set() {
+            throw new Error("textContent boom");
+        },
+    });
+    assert.doesNotThrow(() => context.AppUI.setButtonWithIcon("recordButton", "mic", "Fail text"));
+    assert.ok(errors.some((e) => e.includes("textContent boom")));
+
+    // 4. In handleRecordClick(), a throwing #recordButton.replaceChildren after recorder.start() does not abort recording.
+    errors.length = 0;
+    button.replaceChildren = () => {
+        throw new Error("record button replaceChildren boom");
+    };
+    element("dialogMessage").textContent = "";
+    context.openModal();
+    element("newVoiceName").value = "SurvivesButtonThrow";
+    const start = context.handleRecordClick();
+    devices.prompts[0].grant();
+    await assert.doesNotReject(() => start);
+    assert.equal(context.AppState.isRecording, true);
+    assert.equal(devices.recorders.length, 1);
+    assert.equal(devices.prompts[0].track.stopped, false);
+    assert.equal(element("dialogMessage").textContent, "");
+    assert.ok(errors.some((e) => e.includes("record button replaceChildren boom")));
+    context.closeModal();
 });

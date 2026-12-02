@@ -152,26 +152,39 @@ const AppUI = {
     setButtonWithIcon(id, iconName, text) {
         const button = this.getElement(id);
         if (!button) return;
-        const label = text == null ? "" : String(text);
-        if (typeof button.replaceChildren === "function") {
-            button.replaceChildren(); // Safe DOM construction
-        }
-        if (typeof button.appendChild !== "function" || typeof document.createTextNode !== "function") {
-            button.textContent = label;
-            return;
-        }
-        if (iconName && typeof document.createElement === "function") {
-            const span = document.createElement("span");
-            if (span) {
-                span.className = "material-icons";
-                if (typeof span.setAttribute === "function") {
-                    span.setAttribute("aria-hidden", "true"); // The ligature name isn't a label.
-                }
-                span.textContent = iconName;
-                button.appendChild(span);
+        try {
+            const label = text == null ? "" : String(text);
+            if (typeof button.replaceChildren === "function") {
+                button.replaceChildren(); // Safe DOM construction
             }
+            if (
+                typeof button.appendChild !== "function" ||
+                typeof document === "undefined" ||
+                !document ||
+                typeof document.createTextNode !== "function"
+            ) {
+                button.textContent = label;
+                return;
+            }
+            if (iconName && typeof document.createElement === "function") {
+                try {
+                    const span = document.createElement("span");
+                    if (span) {
+                        span.className = "material-icons";
+                        if (typeof span.setAttribute === "function") {
+                            span.setAttribute("aria-hidden", "true"); // The ligature name isn't a label.
+                        }
+                        span.textContent = String(iconName);
+                        button.appendChild(span);
+                    }
+                } catch (error) {
+                    console.error(`Failed to render icon for #${id}:`, error);
+                }
+            }
+            button.appendChild(document.createTextNode(" " + label));
+        } catch (error) {
+            console.error(`Failed to update button #${id}:`, error);
         }
-        button.appendChild(document.createTextNode(" " + label));
     },
 };
 
@@ -276,23 +289,17 @@ function initApplicationManagers() {
     }
     // Using the page counts as activity for the idle timeout. Capture, so
     // controls that stop propagation still count.
-    if (typeof document !== "undefined" && document && typeof document.addEventListener === "function") {
+    if (typeof document !== "undefined" && document) {
+        const notePageActivity = () => {
+            if (AppState.geminiLiveApi && typeof AppState.geminiLiveApi.noteActivity === "function") {
+                AppState.geminiLiveApi.noteActivity();
+            }
+        };
         for (const type of ["pointerdown", "keydown", "wheel"]) {
-            document.addEventListener(
-                type,
-                () => {
-                    if (
-                        AppState.geminiLiveApi &&
-                        typeof AppState.geminiLiveApi.noteActivity === "function"
-                    ) {
-                        AppState.geminiLiveApi.noteActivity();
-                    }
-                },
-                {
-                    capture: true,
-                    passive: true,
-                }
-            );
+            addElementListener(document, type, notePageActivity, {
+                capture: true,
+                passive: true,
+            });
         }
     }
 
@@ -347,12 +354,15 @@ function initApplicationManagers() {
         AppState.liveAudioInputManager.onMicrophoneFailed = () => microphoneEnded(MIC_FAILED_MESSAGE);
     }
 
-    const videoElement = AppState.liveVideoManager ? AppState.liveVideoManager.previewVideoElement : null;
-    // Covers both camera and screen sharing, which share this element.
-    if (videoElement && typeof videoElement.addEventListener === "function") {
-        videoElement.addEventListener("loadedmetadata", () => AppUI.setHidden("previewPlaceholder", true));
-        videoElement.addEventListener("emptied", () => AppUI.setHidden("previewPlaceholder", false));
+    let videoElement = null;
+    try {
+        videoElement = AppState.liveVideoManager ? AppState.liveVideoManager.previewVideoElement : null;
+    } catch (error) {
+        console.warn("Could not access preview video element:", error);
     }
+    // Covers both camera and screen sharing, which share this element.
+    addElementListener(videoElement, "loadedmetadata", () => AppUI.setHidden("previewPlaceholder", true));
+    addElementListener(videoElement, "emptied", () => AppUI.setHidden("previewPlaceholder", false));
 
     if (AppState.liveVideoManager) {
         AppState.liveVideoManager.onNewFrame = (b64Image) => {
@@ -696,11 +706,21 @@ window.addEventListener("load", () => {
 });
 
 // --- DOM Event Listeners Setup ---
-function addElementListener(element, type, handler) {
+/**
+ * @param {any} element
+ * @param {string} type
+ * @param {any} handler
+ * @param {boolean | AddEventListenerOptions} [options]
+ */
+function addElementListener(element, type, handler, options) {
     if (!element) return;
     try {
         if (typeof element.addEventListener === "function") {
-            element.addEventListener(type, handler);
+            if (options === undefined) {
+                element.addEventListener(type, handler);
+            } else {
+                element.addEventListener(type, handler, options);
+            }
         }
     } catch (error) {
         console.warn(`Could not register ${typeof type === "string" ? type : "event"} listener:`, error);
