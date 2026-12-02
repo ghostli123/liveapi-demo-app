@@ -697,8 +697,13 @@ window.addEventListener("load", () => {
 
 // --- DOM Event Listeners Setup ---
 function addElementListener(element, type, handler) {
-    if (element && typeof element.addEventListener === "function") {
-        element.addEventListener(type, handler);
+    if (!element) return;
+    try {
+        if (typeof element.addEventListener === "function") {
+            element.addEventListener(type, handler);
+        }
+    } catch (error) {
+        console.warn(`Could not register ${typeof type === "string" ? type : "event"} listener:`, error);
     }
 }
 
@@ -2144,6 +2149,23 @@ const ChatState = {
 
 const TRANSCRIPT_LABELS = { input: "You: ", output: "Gemini: " };
 
+function isScrolledToBottom(container) {
+    try {
+        return container.scrollHeight - container.scrollTop - container.clientHeight < 24;
+    } catch (error) {
+        console.error("Failed to read chat scroll position:", error);
+        return false;
+    }
+}
+
+function scrollToBottom(container) {
+    try {
+        container.scrollTop = container.scrollHeight;
+    } catch (error) {
+        console.error("Failed to scroll chat to bottom:", error);
+    }
+}
+
 /**
  * Appends a line to the chat log and keeps it scrolled to the bottom, unless
  * the user has scrolled up to read earlier messages.
@@ -2153,18 +2175,24 @@ const TRANSCRIPT_LABELS = { input: "You: ", output: "Gemini: " };
  */
 function addMessageToChat(text, kind = "system") {
     const textChat = AppUI.getElement("text-chat");
-    if (!textChat || typeof textChat.appendChild !== "function" || typeof document.createElement !== "function") {
+    if (
+        !textChat ||
+        typeof textChat.appendChild !== "function" ||
+        typeof document === "undefined" ||
+        !document ||
+        typeof document.createElement !== "function"
+    ) {
         return null;
     }
 
-    const atBottom = textChat.scrollHeight - textChat.scrollTop - textChat.clientHeight < 24;
+    const atBottom = isScrolledToBottom(textChat);
     const line = document.createElement("p");
     if (!line) return null;
     line.className = `chat-line chat-${kind}`;
     line.textContent = text; // Secure against XSS
     textChat.appendChild(line);
     if (atBottom) {
-        textChat.scrollTop = textChat.scrollHeight;
+        scrollToBottom(textChat);
     }
     return line;
 }
@@ -2239,7 +2267,7 @@ function appendTranscript(stream, text, options = {}) {
         ChatState.transcriptLines[stream] = line;
     }
     if (!line) return;
-    const atBottom = textChat.scrollHeight - textChat.scrollTop - textChat.clientHeight < 24;
+    const atBottom = isScrolledToBottom(textChat);
     const existingText = typeof line.textContent === "string" ? line.textContent : "";
     // Fragments don't always carry the space after a sentence ("dog.She").
     if (fixSpacing && /[.!?]$/.test(existingText) && /^\p{L}/u.test(text)) {
@@ -2247,7 +2275,7 @@ function appendTranscript(stream, text, options = {}) {
     }
     line.textContent = existingText + text;
     if (atBottom) {
-        textChat.scrollTop = textChat.scrollHeight;
+        scrollToBottom(textChat);
     }
 }
 
@@ -2864,7 +2892,18 @@ async function getAvailableDevices(deviceType, fallbackName) {
 
 function setMaterialSelect(allOptions, selectElement) {
     if (!selectElement) return;
-    const options = Array.isArray(allOptions) ? allOptions.filter((o) => o && typeof o === "object") : [];
+    /** @type {{id: string, name: string}[]} */
+    const options = [];
+    if (Array.isArray(allOptions)) {
+        for (const o of allOptions) {
+            if (!o || typeof o !== "object") continue;
+            try {
+                options.push({ id: o.id, name: o.name });
+            } catch (error) {
+                console.error("Failed to read select option:", error);
+            }
+        }
+    }
     // Keep the current choice if it still exists; otherwise show the first.
     let previousValue;
     try {
@@ -2877,24 +2916,37 @@ function setMaterialSelect(allOptions, selectElement) {
         : options.length > 0
             ? options[0].id
             : "";
-    if (typeof selectElement.replaceChildren === "function") {
-        selectElement.replaceChildren(); // Clean old options securely
+    try {
+        if (typeof selectElement.replaceChildren === "function") {
+            selectElement.replaceChildren(); // Clean old options securely
+        }
+    } catch (error) {
+        console.error("Failed to clear select options:", error);
     }
-    if (typeof document.createElement === "function" && typeof selectElement.appendChild === "function") {
-        options.forEach((optionData) => {
-            const option = /** @type {FormControl | null} */ (document.createElement("md-select-option"));
-            if (!option) return;
-            option.value = optionData.id;
+    try {
+        if (
+            typeof document !== "undefined" &&
+            document &&
+            typeof document.createElement === "function" &&
+            typeof selectElement.appendChild === "function"
+        ) {
+            for (const optionData of options) {
+                const option = /** @type {FormControl | null} */ (document.createElement("md-select-option"));
+                if (!option) continue;
+                option.value = optionData.id;
 
-            const slotDiv = document.createElement("div");
-            if (slotDiv && typeof option.appendChild === "function") {
-                slotDiv.slot = "headline";
-                slotDiv.textContent = optionData.name; // Secure against XSS
-                option.appendChild(slotDiv);
+                const slotDiv = document.createElement("div");
+                if (slotDiv && typeof option.appendChild === "function") {
+                    slotDiv.slot = "headline";
+                    slotDiv.textContent = optionData.name; // Secure against XSS
+                    option.appendChild(slotDiv);
+                }
+
+                selectElement.appendChild(option);
             }
-
-            selectElement.appendChild(option);
-        });
+        }
+    } catch (error) {
+        console.error("Failed to populate select options:", error);
     }
     // The select registers new options asynchronously; setting its value
     // after that updates the displayed text too.
@@ -2905,13 +2957,17 @@ function setMaterialSelect(allOptions, selectElement) {
         return;
     }
     if (typeof requestAnimationFrame === "function") {
-        requestAnimationFrame(() => {
-            try {
-                if (selectElement.value === selectedId) selectElement.value = selectedId;
-            } catch (error) {
-                console.error("Failed to sync select value:", error);
-            }
-        });
+        try {
+            requestAnimationFrame(() => {
+                try {
+                    if (selectElement.value === selectedId) selectElement.value = selectedId;
+                } catch (error) {
+                    console.error("Failed to sync select value:", error);
+                }
+            });
+        } catch (error) {
+            console.error("Failed to schedule select value sync:", error);
+        }
     }
 }
 
@@ -2924,8 +2980,12 @@ async function refreshDeviceLists() {
         getAvailableDevices("audioinput", "Microphone"),
     ]);
     if (attempt !== AppState.deviceListAttempt) return;
-    setMaterialSelect(cameras, AppUI.getElement("cameraSource"));
-    setMaterialSelect(mics, AppUI.getElement("audioSource"));
+    runCleanupStep("setMaterialSelect(cameraSource)", () => {
+        setMaterialSelect(cameras, AppUI.getElement("cameraSource"));
+    });
+    runCleanupStep("setMaterialSelect(audioSource)", () => {
+        setMaterialSelect(mics, AppUI.getElement("audioSource"));
+    });
 }
 
 function refreshDeviceListsSafely() {

@@ -8785,12 +8785,10 @@ test("startAudioInput(), startCameraCapture(), and devicechange catch refreshDev
             },
         });
 
-        // Make replaceChildren throw on both selects so setMaterialSelect() inside refreshDeviceLists() rejects.
-        const throwReplace = () => {
-            throw new Error("replaceChildren boom");
+        // Force refreshDeviceLists() to reject so every fire-and-forget caller must route through refreshDeviceListsSafely().
+        app.context.getAvailableDevices = async () => {
+            throw new Error("enumerate boom");
         };
-        app.element("audioSource").replaceChildren = throwReplace;
-        app.element("cameraSource").replaceChildren = throwReplace;
 
         // 1. startAudioInput() catches refreshDeviceLists() rejection.
         app.element("micBtn").hidden = false;
@@ -11285,4 +11283,198 @@ test("isMicOn() and isCameraOn() return false when button .hidden getters throw"
 
     // Fallback teardown/restart paths calling isMicOn()/isCameraOn() do not abort.
     assert.doesNotThrow(() => context.AppState.geminiLiveApi.onTransportFallback());
+});
+
+test("addElementListener() isolates throwing addEventListener getters/calls so initDOMEventListeners() wires later controls", () => {
+    const warnings = [];
+    const { context, element, document } = loadApp({
+        console: {
+            log() {},
+            warn: (...args) => warnings.push(args.map(String).join(" ")),
+            error() {},
+        },
+    });
+
+    const brokenCamera = fakeElement("cameraSource");
+    brokenCamera.addEventListener = () => {
+        throw new Error("camera addEventListener boom");
+    };
+    const throwingGetterMic = fakeElement("audioSource");
+    Object.defineProperty(throwingGetterMic, "addEventListener", {
+        configurable: true,
+        get() {
+            throw new Error("audio addEventListener getter boom");
+        },
+    });
+    const connectBtn = fakeElement("connectBtn");
+    document.querySelector = (selector) => {
+        if (selector === "#cameraSource") return brokenCamera;
+        if (selector === "#audioSource") return throwingGetterMic;
+        if (selector === "#connectBtn") return connectBtn;
+        return null;
+    };
+
+    const audioInput = element("audioFileInput");
+    audioInput.addEventListener = () => {
+        throw new Error("audioFileInput addEventListener boom");
+    };
+
+    const icon = element("metrics-icon");
+    element("metrics-panel");
+    const container = fakeElement("metrics-container");
+    container.contains = () => false;
+    icon.parentElement = container;
+
+    assert.doesNotThrow(() => context.initDOMEventListeners());
+    assert.equal((connectBtn.listeners.click || []).length, 1);
+    assert.equal((element("fcFileInput").listeners.change || []).length, 1);
+    assert.equal((element("brandedVoiceModal").listeners.click || []).length, 1);
+    assert.equal((element("transportMode").listeners.change || []).length, 1);
+    assert.equal((element("text-message").listeners.keydown || []).length, 1);
+    assert.equal((icon.listeners.click || []).length, 1);
+    assert.ok(warnings.filter((w) => w.includes("Could not register")).length >= 3);
+});
+
+test("setMaterialSelect() and refreshDeviceLists() isolate throwing replaceChildren/appendChild/createElement/rAF so #audioSource still populates", async () => {
+    const errors = [];
+    const { context, element, document } = loadApp({
+        navigator: {
+            mediaDevices: {
+                enumerateDevices: async () => [
+                    { kind: "videoinput", deviceId: "cam-1", label: "Front Cam" },
+                    { kind: "audioinput", deviceId: "mic-1", label: "USB Mic" },
+                ],
+            },
+        },
+        console: {
+            log() {},
+            warn() {},
+            error: (...args) => errors.push(args.map(String).join(" ")),
+        },
+    });
+
+    const camSelect = element("cameraSource");
+    camSelect.replaceChildren = () => {
+        throw new Error("camera replaceChildren boom");
+    };
+    camSelect.appendChild = () => {
+        throw new Error("camera appendChild boom");
+    };
+
+    const micSelect = element("audioSource");
+    const micOptions = [];
+    micSelect.appendChild = (opt) => micOptions.push(opt.value);
+
+    await assert.doesNotReject(() => context.refreshDeviceLists());
+    assert.deepEqual(micOptions, ["mic-1"]);
+    assert.equal(micSelect.value, "mic-1");
+    assert.ok(errors.some((e) => e.includes("Failed to clear select options")));
+    assert.ok(errors.some((e) => e.includes("Failed to populate select options")));
+
+    // Direct setMaterialSelect() also survives throwing option getters, createElement, and requestAnimationFrame.
+    const throwingOption = {};
+    Object.defineProperty(throwingOption, "id", {
+        get() {
+            throw new Error("option id boom");
+        },
+    });
+    const origCreateElement = document.createElement;
+    document.createElement = () => {
+        throw new Error("createElement boom");
+    };
+    assert.doesNotThrow(() =>
+        context.setMaterialSelect([throwingOption, { id: "mic-2", name: "Studio Mic" }], micSelect)
+    );
+    assert.equal(micSelect.value, "mic-2");
+    document.createElement = origCreateElement;
+
+    const rafApp = loadApp({
+        requestAnimationFrame: () => {
+            throw new Error("rAF boom");
+        },
+        console: {
+            log() {},
+            warn() {},
+            error: (...args) => errors.push(args.map(String).join(" ")),
+        },
+    });
+    const rafSelect = rafApp.element("audioSource");
+    assert.doesNotThrow(() =>
+        rafApp.context.setMaterialSelect([{ id: "mic-3", name: "Headset" }], rafSelect)
+    );
+    assert.equal(rafSelect.value, "mic-3");
+    assert.ok(errors.some((e) => e.includes("Failed to schedule select value sync")));
+});
+
+test("addMessageToChat() and appendTranscript() isolate throwing scrollHeight/scrollTop/clientHeight accessors", () => {
+    const errors = [];
+    const { context, element } = loadApp({
+        console: {
+            log() {},
+            warn() {},
+            error: (...args) => errors.push(args.map(String).join(" ")),
+        },
+    });
+    const textChat = element("text-chat");
+    const lines = [];
+    textChat.appendChild = (node) => {
+        node.isConnected = true;
+        lines.push(node);
+    };
+
+    // 1. Throwing scrollHeight getter does not prevent appending chat or transcript lines.
+    let throwScrollRead = true;
+    let throwScrollWrite = false;
+    Object.defineProperty(textChat, "scrollHeight", {
+        configurable: true,
+        get() {
+            if (throwScrollRead) throw new Error("scrollHeight boom");
+            return 100;
+        },
+    });
+    Object.defineProperty(textChat, "clientHeight", {
+        configurable: true,
+        get() {
+            if (throwScrollRead) throw new Error("clientHeight boom");
+            return 100;
+        },
+    });
+    Object.defineProperty(textChat, "scrollTop", {
+        configurable: true,
+        get() {
+            if (throwScrollRead) throw new Error("scrollTop get boom");
+            return 0;
+        },
+        set() {
+            if (throwScrollWrite) throw new Error("scrollTop set boom");
+        },
+    });
+
+    const line1 = context.addMessageToChat("hello", "system");
+    assert.ok(line1);
+    assert.equal(lines.length, 1);
+    assert.equal(lines[0].textContent, "hello");
+
+    assert.doesNotThrow(() => context.appendTranscript("output", "Hi there."));
+    assert.equal(lines.length, 2);
+    assert.equal(lines[1].textContent, "Gemini: Hi there.");
+
+    // 2. Throwing scrollTop setter after append still returns the line and updates transcript text.
+    throwScrollRead = false;
+    throwScrollWrite = true;
+    const line2 = context.addMessageToChat("second", "user");
+    assert.ok(line2);
+    assert.equal(lines.length, 3);
+    assert.equal(lines[2].textContent, "second");
+
+    assert.doesNotThrow(() => context.appendTranscript("output", "More."));
+    assert.equal(lines[1].textContent, "Gemini: Hi there. More.");
+    assert.ok(errors.some((e) => e.includes("Failed to read chat scroll position")));
+    assert.ok(errors.some((e) => e.includes("Failed to scroll chat to bottom")));
+
+    // 3. addMessageToChat() still surfaces appendChild() errors so caller-isolation contracts remain intact.
+    textChat.appendChild = () => {
+        throw new Error("appendChild boom");
+    };
+    assert.throws(() => context.addMessageToChat("fail", "error"), /appendChild boom/);
 });
