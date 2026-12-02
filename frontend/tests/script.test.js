@@ -7353,3 +7353,234 @@ test("stopSendingVideoTrack(), liveVideoManager.onEnded, and liveScreenManager.o
     assert.match(element("dialogMessage").textContent, /camera stopped/i);
     assert.ok(errors.length >= 4);
 });
+
+test("turnBtnClick() guards missing API, recordChunk() throws, and sendVoiceActivityMessage() throws", async () => {
+    const errors = [];
+    const { context, element } = loadApp({
+        navigator: {},
+        console: { log() {}, warn() {}, error: (...args) => errors.push(args.map(String).join(" ")) },
+    });
+    const { AppState } = context;
+
+    // 1. Missing geminiLiveApi shows the not-ready dialog instead of rejecting with TypeError.
+    const savedApi = AppState.geminiLiveApi;
+    AppState.geminiLiveApi = null;
+    element("disconnected").hidden = false;
+    await context.turnBtnClick();
+    assert.match(element("dialogMessage").textContent, /Connect before speaking/i);
+    assert.equal(AppState.turnStarting, false);
+    assert.equal(AppState.userTurnActive, false);
+
+    // 2. Throwing recordChunk() over WebSocket is isolated and still sends activity_start.
+    AppState.geminiLiveApi = savedApi;
+    AppState.geminiLiveApi.transportMode = "websocket";
+    AppState.geminiLiveApi.isSetupComplete = true;
+    element("disconnected").hidden = true;
+    element("micBtn").hidden = false;
+    element("micOffBtn").hidden = true;
+    let activitySent = [];
+    AppState.geminiLiveApi.sendVoiceActivityMessage = (start) => {
+        activitySent.push(start);
+        return true;
+    };
+    const savedAudioIn = AppState.liveAudioInputManager;
+    AppState.liveAudioInputManager = {
+        recordChunk() {
+            throw new Error("recordChunk boom");
+        },
+    };
+    await context.turnBtnClick();
+    assert.deepEqual(activitySent, [true]);
+    assert.equal(AppState.userTurnActive, true);
+    assert.equal(AppState.turnStarting, false);
+
+    // Reset turn state for next case.
+    AppState.userTurnActive = false;
+    element("dialogMessage").textContent = "";
+
+    // 3. Re-entrant cancelTurnStart() during recordChunk() aborts before sendVoiceActivityMessage(true).
+    activitySent = [];
+    AppState.liveAudioInputManager = {
+        recordChunk() {
+            context.cancelTurnStart();
+        },
+    };
+    await context.turnBtnClick();
+    assert.deepEqual(activitySent, []);
+    assert.equal(AppState.userTurnActive, false);
+    assert.equal(AppState.turnStarting, false);
+
+    // 4. Throwing sendVoiceActivityMessage(true) shows an error modal and clears turnStarting.
+    AppState.liveAudioInputManager = null;
+    AppState.geminiLiveApi.sendVoiceActivityMessage = () => {
+        throw new Error("socket send failed");
+    };
+    await context.turnBtnClick();
+    assert.match(element("dialogMessage").textContent, /Could not start speaking: socket send failed/);
+    assert.equal(AppState.userTurnActive, false);
+    assert.equal(AppState.turnStarting, false);
+
+    // 5. Missing geminiLiveApi after startAudioInput() resolves shows not-ready modal cleanly.
+    element("dialogMessage").textContent = "";
+    element("micBtn").hidden = true;
+    element("micOffBtn").hidden = false;
+    AppState.liveAudioInputManager = {
+        processor: null,
+        recordChunk() {},
+        async updateAudioInterval() {
+            AppState.geminiLiveApi = null;
+        },
+        stream: null,
+    };
+    AppState.geminiLiveApi = {
+        transportMode: "websocket",
+        isSetupComplete: true,
+        sendVoiceActivityMessage: () => true,
+    };
+    await context.turnBtnClick();
+    assert.match(element("dialogMessage").textContent, /still connecting/i);
+    assert.equal(AppState.userTurnActive, false);
+    assert.equal(AppState.turnStarting, false);
+
+    AppState.geminiLiveApi = savedApi;
+    AppState.liveAudioInputManager = savedAudioIn;
+    assert.ok(errors.length >= 2);
+});
+
+test("startCameraCapture() and startScreenCapture() isolate pre-start stop throws and missing managers", async () => {
+    const errors = [];
+    const { context, element } = loadApp({
+        navigator: {},
+        console: { log() {}, warn() {}, error: (...args) => errors.push(args.map(String).join(" ")) },
+    });
+    const { AppState } = context;
+
+    // 1. startCameraCapture(): throwing liveScreenManager.stopCapture() and camera.stopWebcam()
+    //    are isolated so startWebcam() still runs and attaches on WebRTC.
+    const camStream = { id: "cam-stream" };
+    let startWebcamCalls = 0;
+    const attached = [];
+    let detachCalls = 0;
+    AppState.geminiLiveApi.transportMode = "webrtc";
+    AppState.geminiLiveApi.webRtcManager = {
+        async attachVideoStream(stream) {
+            attached.push(stream);
+        },
+        detachVideoStream() {
+            detachCalls++;
+        },
+    };
+    const savedScreen = AppState.liveScreenManager;
+    const savedVideo = AppState.liveVideoManager;
+    AppState.liveScreenManager = {
+        stopCapture() {
+            throw new Error("stopCapture boom");
+        },
+    };
+    AppState.liveVideoManager = {
+        stream: camStream,
+        stopWebcam() {
+            throw new Error("stopWebcam boom");
+        },
+        async startWebcam() {
+            startWebcamCalls++;
+            return true;
+        },
+        startSendingFrames() {},
+    };
+    element("cameraBtn").hidden = false;
+    element("cameraOffBtn").hidden = true;
+    await context.startCameraCapture();
+    assert.equal(startWebcamCalls, 1);
+    assert.deepEqual(attached, [camStream]);
+    assert.equal(AppState.videoOwner, "camera");
+
+    // 2. startCameraCapture(): missing liveVideoManager resets UI/ownership/WebRTC and shows modal.
+    element("dialogMessage").textContent = "";
+    AppState.liveVideoManager = null;
+    element("cameraBtn").hidden = false;
+    element("cameraOffBtn").hidden = true;
+    await context.startCameraCapture();
+    assert.equal(AppState.videoOwner, null);
+    assert.equal(element("cameraBtn").hidden, true);
+    assert.equal(element("cameraOffBtn").hidden, false);
+    assert.equal(detachCalls, 1);
+    assert.match(element("dialogMessage").textContent, /Could not start the camera:/);
+
+    // 3. startCameraCapture(): startWebcam() returning false isolates throwing detachVideoStream()
+    //    and does not pop an error dialog.
+    element("dialogMessage").textContent = "";
+    AppState.geminiLiveApi.webRtcManager.detachVideoStream = () => {
+        throw new Error("detach boom");
+    };
+    AppState.liveVideoManager = {
+        stopWebcam() {},
+        async startWebcam() {
+            return false;
+        },
+    };
+    element("cameraBtn").hidden = false;
+    element("cameraOffBtn").hidden = true;
+    await context.startCameraCapture();
+    assert.equal(AppState.videoOwner, null);
+    assert.equal(element("cameraBtn").hidden, true);
+    assert.equal(element("cameraOffBtn").hidden, false);
+    assert.equal(element("dialogMessage").textContent, "");
+
+    // 4. startScreenCapture(): throwing liveVideoManager.stopWebcam() after startCapture() succeeds
+    //    still turns off camera UI and attaches the picked screen stream to WebRTC.
+    const screenStream = { id: "screen-stream" };
+    attached.length = 0;
+    AppState.liveVideoManager = {
+        stopWebcam() {
+            throw new Error("camera stop boom during screen start");
+        },
+    };
+    AppState.liveScreenManager = {
+        stream: screenStream,
+        async startCapture() {
+            return true;
+        },
+        stopCapture() {},
+        startSendingFrames() {},
+    };
+    element("cameraBtn").hidden = false;
+    element("cameraOffBtn").hidden = true;
+    await context.startScreenCapture();
+    assert.equal(AppState.videoOwner, "screen");
+    assert.equal(element("cameraBtn").hidden, true);
+    assert.equal(element("cameraOffBtn").hidden, false);
+    assert.deepEqual(attached, [screenStream]);
+
+    // 5. startScreenCapture(): missing liveScreenManager shows modal instead of rejecting unhandled.
+    element("dialogMessage").textContent = "";
+    AppState.liveScreenManager = null;
+    await context.startScreenCapture();
+    assert.match(element("dialogMessage").textContent, /Could not share the screen:/);
+
+    // 6. startScreenCapture(): throwing startSendingFrames() over WebSocket stops screen capture and shows modal.
+    element("dialogMessage").textContent = "";
+    let screenStopCalls = 0;
+    AppState.geminiLiveApi.transportMode = "websocket";
+    AppState.liveVideoManager = { stopWebcam() {} };
+    AppState.liveScreenManager = {
+        stream: screenStream,
+        async startCapture() {
+            return true;
+        },
+        stopCapture() {
+            screenStopCalls++;
+        },
+        startSendingFrames() {
+            throw new Error("frame loop boom");
+        },
+    };
+    await context.startScreenCapture();
+    assert.equal(screenStopCalls, 1);
+    assert.equal(AppState.videoOwner, null);
+    assert.match(element("dialogMessage").textContent, /Could not share the screen: frame loop boom/);
+
+    AppState.liveScreenManager = savedScreen;
+    AppState.liveVideoManager = savedVideo;
+    assert.ok(errors.length >= 5);
+});

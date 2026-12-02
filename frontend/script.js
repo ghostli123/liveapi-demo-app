@@ -1890,7 +1890,7 @@ async function turnBtnClick() {
         return;
     }
     if (AppState.turnStarting) return; // Already waiting for the microphone.
-    if (!AppState.geminiLiveApi.isSetupComplete) {
+    if (!AppState.geminiLiveApi || !AppState.geminiLiveApi.isSetupComplete) {
         AppUI.showModal(notReadyMessage("speaking"));
         return;
     }
@@ -1906,9 +1906,30 @@ async function turnBtnClick() {
         }
         // Over WebSocket, audio is sent every audioInterval ms; send what the mic
         // captured before the click first, or it arrives inside the turn.
-        if (!isWebRtcTransport()) AppState.liveAudioInputManager.recordChunk();
+        runCleanupStep("turnBtnClick recordChunk", () => {
+            if (
+                !isWebRtcTransport() &&
+                AppState.liveAudioInputManager &&
+                typeof AppState.liveAudioInputManager.recordChunk === "function"
+            ) {
+                AppState.liveAudioInputManager.recordChunk();
+            }
+        });
+        if (attempt !== AppState.turnAttempt) return;
         // The session may have started resuming during the permission prompt.
-        if (!AppState.geminiLiveApi.sendVoiceActivityMessage(true)) {
+        const api = AppState.geminiLiveApi;
+        let sent = false;
+        if (api && typeof api.sendVoiceActivityMessage === "function") {
+            try {
+                sent = !!api.sendVoiceActivityMessage(true);
+            } catch (err) {
+                console.error("Failed to start speaking turn:", err);
+                AppUI.showModal(`Could not start speaking: ${errorReason(err)}`);
+                return;
+            }
+        }
+        if (attempt !== AppState.turnAttempt) return;
+        if (!sent) {
             AppUI.showModal(notReadyMessage("speaking"));
             return;
         }
@@ -1956,22 +1977,36 @@ function showIntervalUsed(field, limits) {
 async function startCameraCapture() {
     const attempt = ++AppState.videoAttempt;
     AppState.videoOwner = "camera";
-    AppState.liveScreenManager.stopCapture();
+    runCleanupStep("liveScreenManager.stopCapture", () => {
+        if (AppState.liveScreenManager && typeof AppState.liveScreenManager.stopCapture === "function") {
+            AppState.liveScreenManager.stopCapture();
+        }
+    });
     const camera = AppState.liveVideoManager;
-    camera.stopWebcam();
-    camera.deviceId = AppUI.getValue("cameraSource") || null;
-    camera.intervalMs = videoIntervalMs();
+    runCleanupStep("camera.stopWebcam", () => {
+        if (camera && typeof camera.stopWebcam === "function") {
+            camera.stopWebcam();
+        }
+    });
+    if (attempt !== AppState.videoAttempt) return;
     try {
+        if (!camera || typeof camera.startWebcam !== "function") {
+            throw new Error("Camera manager is not available");
+        }
+        camera.deviceId = AppUI.getValue("cameraSource") || null;
+        camera.intervalMs = videoIntervalMs();
         // WebRTC sends the camera track itself; WebSocket sends JPEG frames.
         const started = await camera.startWebcam({ sendFrames: !webRtcManagerIfActive() });
         if (attempt !== AppState.videoAttempt) return;
         if (started === false) {
             AppState.videoOwner = null;
-            showCameraState(false);
-            const webRtcManager = webRtcManagerIfActive();
-            if (webRtcManager) {
-                webRtcManager.detachVideoStream();
-            }
+            runCleanupStep("showCameraState", () => showCameraState(false));
+            runCleanupStep("webRtcManager.detachVideoStream", () => {
+                const webRtcManager = webRtcManagerIfActive();
+                if (webRtcManager && typeof webRtcManager.detachVideoStream === "function") {
+                    webRtcManager.detachVideoStream();
+                }
+            });
             return;
         }
         // Re-check after the prompt: media may have fallen back to WebSocket
@@ -1987,7 +2022,11 @@ async function startCameraCapture() {
         if (attempt !== AppState.videoAttempt) return;
         AppState.videoOwner = null;
         console.error("Failed to start camera:", err);
-        runCleanupStep("camera.stopWebcam", () => camera.stopWebcam());
+        runCleanupStep("camera.stopWebcam", () => {
+            if (camera && typeof camera.stopWebcam === "function") {
+                camera.stopWebcam();
+            }
+        });
         runCleanupStep("showCameraState", () => showCameraState(false));
         // The screen share or previous camera was stopped above; the WebRTC
         // sender still holds its ended track, and no "ended" event will come.
@@ -2003,8 +2042,11 @@ async function startCameraCapture() {
 
 async function startScreenCapture() {
     const screen = AppState.liveScreenManager;
-    screen.intervalMs = videoIntervalMs();
     try {
+        if (!screen || typeof screen.startCapture !== "function") {
+            throw new Error("Screen capture is not available");
+        }
+        screen.intervalMs = videoIntervalMs();
         // False: the session ended or the camera started while the picker
         // was open, and the pick was dropped.
         if (!(await screen.startCapture({ sendFrames: !webRtcManagerIfActive() }))) return;
@@ -2020,39 +2062,49 @@ async function startScreenCapture() {
     const attempt = ++AppState.videoAttempt;
     AppState.videoOwner = "screen";
     // The camera and the screen share the preview, so only one runs at a time.
-    AppState.liveVideoManager.stopWebcam();
-    showCameraState(false);
-    // Re-check after the picker: media may have fallen back to WebSocket while
-    // it was open, so don't attach to a closed manager.
-    const webRtcManager = webRtcManagerIfActive();
-    if (webRtcManager) {
-        try {
-            await webRtcManager.attachVideoStream(screen.stream);
-        } catch (err) {
-            if (attempt !== AppState.videoAttempt) return;
-            AppState.videoOwner = null;
-            console.error("Failed to attach screen share:", err);
-            runCleanupStep("screen.stopCapture", () => screen.stopCapture());
-            // The camera stopped above may still sit on the WebRTC sender.
-            runCleanupStep("webRtcManager.detachVideoStream", () => {
-                const activeWebRtc = webRtcManagerIfActive();
-                if (activeWebRtc && typeof activeWebRtc.detachVideoStream === "function") {
-                    activeWebRtc.detachVideoStream();
-                }
-            });
-            AppUI.showModal(`Could not share the screen: ${deviceErrorReason(err)}`);
-            return;
+    runCleanupStep("liveVideoManager.stopWebcam", () => {
+        if (AppState.liveVideoManager && typeof AppState.liveVideoManager.stopWebcam === "function") {
+            AppState.liveVideoManager.stopWebcam();
         }
+    });
+    runCleanupStep("showCameraState", () => showCameraState(false));
+    if (attempt !== AppState.videoAttempt) return;
+    try {
+        // Re-check after the picker: media may have fallen back to WebSocket while
+        // it was open, so don't attach to a closed manager.
+        const webRtcManager = webRtcManagerIfActive();
+        if (webRtcManager) {
+            await webRtcManager.attachVideoStream(screen.stream);
+            if (attempt !== AppState.videoAttempt) return;
+        }
+        sendFramesIfWebSocket(screen);
+    } catch (err) {
         if (attempt !== AppState.videoAttempt) return;
+        AppState.videoOwner = null;
+        console.error("Failed to attach screen share:", err);
+        runCleanupStep("screen.stopCapture", () => {
+            if (screen && typeof screen.stopCapture === "function") {
+                screen.stopCapture();
+            }
+        });
+        // The camera stopped above may still sit on the WebRTC sender.
+        runCleanupStep("webRtcManager.detachVideoStream", () => {
+            const activeWebRtc = webRtcManagerIfActive();
+            if (activeWebRtc && typeof activeWebRtc.detachVideoStream === "function") {
+                activeWebRtc.detachVideoStream();
+            }
+        });
+        AppUI.showModal(`Could not share the screen: ${deviceErrorReason(err)}`);
     }
-    sendFramesIfWebSocket(screen);
 }
 
 // A start that began over WebRTC can finish after media fell back to the
 // WebSocket (e.g. a resume during the prompt). The fallback's
 // startSendingFrames() ran before this source had a stream, so start it here.
 function sendFramesIfWebSocket(source) {
-    if (!webRtcManagerIfActive()) source.startSendingFrames();
+    if (!webRtcManagerIfActive() && source && typeof source.startSendingFrames === "function") {
+        source.startSendingFrames();
+    }
 }
 
 // A camera or screen track ended; stop the WebRTC sender if it was sending it,
