@@ -62,10 +62,26 @@ function encodeBinaryStringToBase64(binaryString) {
  * @returns {typeof AudioContext | null}
  */
 function getAudioContextConstructor() {
-    if (typeof AudioContext === "function") return AudioContext;
-    if (typeof window !== "undefined" && window) {
-        if (typeof window.AudioContext === "function") return window.AudioContext;
-        if (typeof window.webkitAudioContext === "function") return window.webkitAudioContext;
+    try {
+        if (typeof AudioContext === "function") return AudioContext;
+    } catch {
+        // Fall through to window-scoped lookup.
+    }
+    try {
+        if (typeof window !== "undefined" && window) {
+            const ctor = window.AudioContext;
+            if (typeof ctor === "function") return ctor;
+        }
+    } catch {
+        // Fall through to WebKit-prefixed lookup.
+    }
+    try {
+        if (typeof window !== "undefined" && window) {
+            const webkitCtor = window.webkitAudioContext;
+            if (typeof webkitCtor === "function") return webkitCtor;
+        }
+    } catch {
+        // Fall through to null.
     }
     return null;
 }
@@ -76,10 +92,15 @@ function getAudioContextConstructor() {
  * @returns {typeof AudioWorkletNode | null}
  */
 function getAudioWorkletNodeConstructor() {
-    if (typeof AudioWorkletNode === "function") return AudioWorkletNode;
     try {
-        if (typeof window !== "undefined" && window && typeof window.AudioWorkletNode === "function") {
-            return window.AudioWorkletNode;
+        if (typeof AudioWorkletNode === "function") return AudioWorkletNode;
+    } catch {
+        // Fall through to window-scoped lookup.
+    }
+    try {
+        if (typeof window !== "undefined" && window) {
+            const ctor = window.AudioWorkletNode;
+            if (typeof ctor === "function") return ctor;
         }
     } catch {
         return null;
@@ -1321,11 +1342,15 @@ function playVideoElement(video, onError) {
  * @returns {HTMLElement | null}
  */
 function getDocumentElementById(id) {
-    return typeof document !== "undefined" &&
-        document &&
-        typeof document.getElementById === "function"
-        ? document.getElementById(id)
-        : null;
+    try {
+        if (typeof document === "undefined" || !document) return null;
+        const getById = document.getElementById;
+        if (typeof getById !== "function") return null;
+        return getById.call(document, id) ?? null;
+    } catch (e) {
+        console.warn(`Error looking up #${id}:`, e);
+        return null;
+    }
 }
 
 /** @returns {HTMLVideoElement | null} The avatar's <video>, shared by both transports. */
@@ -1344,11 +1369,12 @@ function getAvatarFrameElement() {
  * @param {string | null | undefined} url
  */
 function revokeObjectUrl(url) {
-    if (!url || typeof URL === "undefined" || !URL || typeof URL.revokeObjectURL !== "function") {
-        return;
-    }
+    if (!url) return;
     try {
-        URL.revokeObjectURL(url);
+        if (typeof URL === "undefined" || !URL) return;
+        const revoke = URL.revokeObjectURL;
+        if (typeof revoke !== "function") return;
+        revoke.call(URL, url);
     } catch (e) {
         console.warn("Error revoking object URL:", e);
     }
@@ -1360,15 +1386,35 @@ function revokeObjectUrl(url) {
  * @returns {typeof MediaSource | null}
  */
 function getMediaSourceClass() {
-    const win = typeof window !== "undefined" && window ? window : null;
+    /** @type {(Window & typeof globalThis) | null} */
+    let win = null;
+    try {
+        if (typeof window !== "undefined" && window) win = window;
+    } catch {
+        // Fall through to globalThis-only lookup.
+    }
     const g = /** @type {{ ManagedMediaSource?: typeof MediaSource, MediaSource?: typeof MediaSource }} */ (
         /** @type {unknown} */ (globalThis)
     );
-    const candidates = win
-        ? [win.ManagedMediaSource, win.MediaSource, g.ManagedMediaSource, g.MediaSource]
-        : [g.ManagedMediaSource, g.MediaSource];
-    for (const candidate of candidates) {
-        if (typeof candidate === "function") return candidate;
+    /** @type {Array<{ host: { ManagedMediaSource?: typeof MediaSource, MediaSource?: typeof MediaSource }, key: "ManagedMediaSource" | "MediaSource" }>} */
+    const lookups = win
+        ? [
+              { host: win, key: "ManagedMediaSource" },
+              { host: win, key: "MediaSource" },
+              { host: g, key: "ManagedMediaSource" },
+              { host: g, key: "MediaSource" },
+          ]
+        : [
+              { host: g, key: "ManagedMediaSource" },
+              { host: g, key: "MediaSource" },
+          ];
+    for (const { host, key } of lookups) {
+        try {
+            const candidate = host[key];
+            if (typeof candidate === "function") return candidate;
+        } catch {
+            // Try next constructor source.
+        }
     }
     return null;
 }

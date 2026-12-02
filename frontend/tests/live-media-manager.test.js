@@ -9823,3 +9823,284 @@ test("LiveAudioInputManager.connectMicrophone() tears down stream and rejects wh
     assert.equal(mgr.stream, null);
     assert.equal(mgr.audioContext, null);
 });
+
+test("live-media-manager global, DOM, URL, and MediaSource helpers tolerate throwing accessors and fall back cleanly", async () => {
+    const makeFakeAudioContext = (created) =>
+        class FakeAudioContext {
+            constructor(options) {
+                this.options = options;
+                this.state = "running";
+                this.destination = {};
+                this.audioWorklet = { addModule: async () => {} };
+                created.push(this);
+            }
+            createAnalyser() {
+                return { fftSize: 0, getFloatTimeDomainData() {} };
+            }
+            createMediaStreamSource() {
+                return { connect() {} };
+            }
+            close() {
+                this.state = "closed";
+                return Promise.resolve();
+            }
+        };
+    class FakeWorkletNode {
+        constructor() {
+            this.port = { postMessage() {} };
+        }
+        connect() {}
+        disconnect() {}
+    }
+
+    // 1. Throwing window.AudioContext getter falls back to window.webkitAudioContext.
+    const webkitContexts = [];
+    const WebkitAudioContext = makeFakeAudioContext(webkitContexts);
+    const throwingAudioWindow = {};
+    Object.defineProperty(throwingAudioWindow, "AudioContext", {
+        get() {
+            throw new Error("window.AudioContext getter boom");
+        },
+    });
+    throwingAudioWindow.webkitAudioContext = WebkitAudioContext;
+    const g1 = loadScript("live-media-manager.js", ["LiveAudioOutputManager", "MicLevelMeter"], {
+        window: throwingAudioWindow,
+        AudioContext: undefined,
+        AudioWorkletNode: FakeWorkletNode,
+        atob,
+        performance: { now: () => 1000 },
+        requestAnimationFrame: () => 1,
+        cancelAnimationFrame() {},
+    });
+    const out1 = new g1.LiveAudioOutputManager();
+    await out1.initializeAudioContext();
+    assert.equal(webkitContexts.length, 1);
+    out1.close();
+    const meter1 = new g1.MicLevelMeter(() => {});
+    meter1.start({ mock: true });
+    assert.equal(webkitContexts.length, 2);
+    meter1.stop();
+
+    // 2. Throwing both window.AudioContext and window.webkitAudioContext getters yields unsupported error, not getter error.
+    const allThrowingAudioWindow = {};
+    Object.defineProperty(allThrowingAudioWindow, "AudioContext", {
+        get() {
+            throw new Error("window.AudioContext getter boom");
+        },
+    });
+    Object.defineProperty(allThrowingAudioWindow, "webkitAudioContext", {
+        get() {
+            throw new Error("window.webkitAudioContext getter boom");
+        },
+    });
+    const g2 = loadScript("live-media-manager.js", ["LiveAudioOutputManager", "MicLevelMeter"], {
+        window: allThrowingAudioWindow,
+        AudioContext: undefined,
+        performance: { now: () => 1000 },
+    });
+    const out2 = new g2.LiveAudioOutputManager();
+    await assert.rejects(() => out2.initializeAudioContext(), /AudioContext is not supported/);
+    const meter2 = new g2.MicLevelMeter(() => {});
+    assert.throws(() => meter2.start({ mock: true }), /AudioContext is not supported/);
+
+    // 3. Throwing bare global AudioContext / AudioWorkletNode getters fall back to window.
+    const winContexts = [];
+    const WinAudioContext = makeFakeAudioContext(winContexts);
+    const g3 = loadScript("live-media-manager.js", ["LiveAudioOutputManager"], {
+        window: { AudioContext: WinAudioContext, AudioWorkletNode: FakeWorkletNode, atob },
+        performance: { now: () => 1000 },
+    });
+    Object.defineProperty(g3, "AudioContext", {
+        configurable: true,
+        get() {
+            throw new Error("global AudioContext boom");
+        },
+    });
+    Object.defineProperty(g3, "AudioWorkletNode", {
+        configurable: true,
+        get() {
+            throw new Error("global AudioWorkletNode boom");
+        },
+    });
+    const out3 = new g3.LiveAudioOutputManager();
+    await out3.initializeAudioContext();
+    assert.equal(winContexts.length, 1);
+    out3.close();
+
+    // 4. Throwing document.getElementById getter and call return null cleanly across avatar and WebRTC lookups.
+    const domWarnings = [];
+    const throwingGetByIdGetterDoc = {};
+    Object.defineProperty(throwingGetByIdGetterDoc, "getElementById", {
+        get() {
+            throw new Error("getElementById getter boom");
+        },
+    });
+    const g4a = loadScript("live-media-manager.js", ["LiveVideoOutputManager", "G3RtcWebRtcManager"], {
+        document: throwingGetByIdGetterDoc,
+        console: { log() {}, warn: (...args) => domWarnings.push(args), error() {} },
+    });
+    const vid4a = new g4a.LiveVideoOutputManager();
+    assert.doesNotThrow(() => vid4a.initMediaSource());
+    assert.equal(vid4a.playbackFailed, true);
+    assert.doesNotThrow(() => vid4a.resetPlayer());
+    assert.equal(g4a.G3RtcWebRtcManager._getElementById("webrtc-state"), null);
+    assert.doesNotThrow(() => g4a.G3RtcWebRtcManager.showState("connected"));
+    assert.ok(domWarnings.length >= 2);
+
+    const g4b = loadScript("live-media-manager.js", ["LiveVideoOutputManager", "G3RtcWebRtcManager"], {
+        document: {
+            getElementById() {
+                throw new Error("getElementById call boom");
+            },
+        },
+    });
+    const vid4b = new g4b.LiveVideoOutputManager();
+    assert.doesNotThrow(() => vid4b.initMediaSource());
+    assert.equal(vid4b.playbackFailed, true);
+    assert.equal(g4b.G3RtcWebRtcManager._getElementById("webrtc-state"), null);
+
+    // 5. getDocumentElementById reads document.getElementById once and preserves document as `this`.
+    let getByIdGetterReads = 0;
+    let boundThis = null;
+    const expectedEl = { id: "webrtc-state" };
+    const singleReadDoc = {};
+    Object.defineProperty(singleReadDoc, "getElementById", {
+        get() {
+            getByIdGetterReads++;
+            return function getElementById(id) {
+                boundThis = this;
+                return id === "webrtc-state" ? expectedEl : null;
+            };
+        },
+    });
+    const g4c = loadScript("live-media-manager.js", ["G3RtcWebRtcManager"], {
+        document: singleReadDoc,
+    });
+    assert.equal(g4c.G3RtcWebRtcManager._getElementById("webrtc-state"), expectedEl);
+    assert.equal(getByIdGetterReads, 1);
+    assert.equal(boundThis, singleReadDoc);
+
+    // 6. Throwing URL.revokeObjectURL getter is suppressed with a warning during resetPlayer() and initMediaSource().
+    const revokeWarnings = [];
+    const throwingUrl = {
+        createObjectURL: () => "blob:new",
+    };
+    Object.defineProperty(throwingUrl, "revokeObjectURL", {
+        get() {
+            throw new Error("revokeObjectURL getter boom");
+        },
+    });
+    const g5 = loadScript("live-media-manager.js", ["LiveVideoOutputManager"], {
+        URL: throwingUrl,
+        document: { getElementById: () => null },
+        console: { log() {}, warn: (...args) => revokeWarnings.push(args), error() {} },
+    });
+    const vid5 = new g5.LiveVideoOutputManager();
+    vid5.objectUrl = "blob:old-reset";
+    assert.doesNotThrow(() => vid5.resetPlayer());
+    assert.equal(vid5.objectUrl, null);
+    vid5.objectUrl = "blob:old-init";
+    assert.doesNotThrow(() => vid5.initMediaSource());
+    assert.equal(vid5.objectUrl, null);
+    assert.equal(revokeWarnings.length, 2);
+
+    // 7. Throwing window.ManagedMediaSource getter falls back to window.MediaSource.
+    let fallbackMediaSourceCreated = 0;
+    class FallbackMediaSource {
+        static isTypeSupported() {
+            return true;
+        }
+        constructor() {
+            fallbackMediaSourceCreated++;
+        }
+        addEventListener() {}
+    }
+    const msWindow = {};
+    Object.defineProperty(msWindow, "ManagedMediaSource", {
+        get() {
+            throw new Error("ManagedMediaSource getter boom");
+        },
+    });
+    msWindow.MediaSource = FallbackMediaSource;
+    const videoEl = {
+        style: { display: "" },
+        src: "",
+        addEventListener() {},
+        play: () => Promise.resolve(),
+    };
+    const g6 = loadScript("live-media-manager.js", ["LiveVideoOutputManager"], {
+        window: msWindow,
+        document: { getElementById: (id) => (id === "video_player" ? videoEl : null) },
+        URL: { createObjectURL: () => "blob:ms", revokeObjectURL() {} },
+    });
+    const vid6 = new g6.LiveVideoOutputManager();
+    assert.doesNotThrow(() => vid6.initMediaSource());
+    assert.equal(fallbackMediaSourceCreated, 1);
+    assert.equal(vid6.objectUrl, "blob:ms");
+    assert.equal(vid6.playbackFailed, false);
+
+    // 8. Throwing window ManagedMediaSource/MediaSource falls back to globalThis.MediaSource, and all-throwing returns null cleanly.
+    let globalMediaSourceCreated = 0;
+    class GlobalMediaSource {
+        static isTypeSupported() {
+            return true;
+        }
+        constructor() {
+            globalMediaSourceCreated++;
+        }
+        addEventListener() {}
+    }
+    const allThrowingMsWindow = {};
+    Object.defineProperty(allThrowingMsWindow, "ManagedMediaSource", {
+        get() {
+            throw new Error("win.ManagedMediaSource boom");
+        },
+    });
+    Object.defineProperty(allThrowingMsWindow, "MediaSource", {
+        get() {
+            throw new Error("win.MediaSource boom");
+        },
+    });
+    const g7 = loadScript("live-media-manager.js", ["LiveVideoOutputManager"], {
+        window: allThrowingMsWindow,
+        MediaSource: GlobalMediaSource,
+        document: { getElementById: (id) => (id === "video_player" ? videoEl : null) },
+        URL: { createObjectURL: () => "blob:global-ms", revokeObjectURL() {} },
+    });
+    Object.defineProperty(g7, "ManagedMediaSource", {
+        configurable: true,
+        get() {
+            throw new Error("global.ManagedMediaSource boom");
+        },
+    });
+    const vid7 = new g7.LiveVideoOutputManager();
+    assert.doesNotThrow(() => vid7.initMediaSource());
+    assert.equal(globalMediaSourceCreated, 1);
+    assert.equal(vid7.playbackFailed, false);
+
+    const g8 = loadScript("live-media-manager.js", ["LiveVideoOutputManager"], {
+        window: allThrowingMsWindow,
+        atob,
+        document: { getElementById: (id) => (id === "video_player" ? videoEl : null) },
+    });
+    Object.defineProperty(g8, "ManagedMediaSource", {
+        configurable: true,
+        get() {
+            throw new Error("global.ManagedMediaSource boom");
+        },
+    });
+    Object.defineProperty(g8, "MediaSource", {
+        configurable: true,
+        get() {
+            throw new Error("global.MediaSource boom");
+        },
+    });
+    const vid8 = new g8.LiveVideoOutputManager();
+    const errors8 = [];
+    vid8.onPlaybackError = (msg) => errors8.push(msg);
+    assert.doesNotThrow(() => vid8.initMediaSource());
+    assert.match(vid8.unplayableDetail || "", /Media Source Extensions can't play/);
+    assert.doesNotThrow(() => vid8.playVideoChunk("AQID", "video/mp4"));
+    assert.equal(vid8.playbackFailed, true);
+    assert.equal(errors8.length, 1);
+});
