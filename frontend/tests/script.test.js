@@ -10875,3 +10875,126 @@ test("handleReceiveResponse() RESUMPTION isolates throwing #resumption and #hand
     assert.equal(resumptionEl.checked, true);
     assert.ok(errors.length >= 2);
 });
+
+test("setMediaButtonsEnabled() isolates throwing button querySelector and disabled setters", () => {
+    const errors = [];
+    const { context, element } = loadApp({
+        console: { error: (...args) => errors.push(args.join(" ")), warn() {}, log() {} },
+        getAvatarVideoElement: () => ({ play: () => Promise.resolve() }),
+        GeminiLiveAPI: class {
+            constructor() {
+                this.disableDetection = true;
+                return new Proxy(this, {
+                    get(target, name) {
+                        return name in target ? target[name] : () => {};
+                    },
+                });
+            }
+        },
+    });
+    const cameraIconBtn = { disabled: true };
+    const screenIconBtn = { disabled: true };
+    const micOffBtn = element("micOffBtn");
+    micOffBtn.querySelector = () => {
+        throw new Error("mic querySelector boom");
+    };
+    const cameraOffBtn = element("cameraOffBtn");
+    cameraOffBtn.querySelector = () => cameraIconBtn;
+    const screenBtn = element("screenBtn");
+    screenBtn.querySelector = () => screenIconBtn;
+
+    // 1. Direct call continues toggling later buttons when #micOffBtn.querySelector throws.
+    assert.doesNotThrow(() => context.setMediaButtonsEnabled(true));
+    assert.equal(cameraIconBtn.disabled, false);
+    assert.equal(screenIconBtn.disabled, false);
+
+    // 2. Throwing .disabled setter on #cameraOffBtn still toggles #screenBtn and lets
+    // connectBtnClick()'s onConnectionStarted finish updating turnBtnWrap and status.
+    micOffBtn.querySelector = () => ({
+        set disabled(_) {
+            throw new Error("mic disabled setter boom");
+        },
+    });
+    cameraOffBtn.querySelector = () => ({
+        set disabled(_) {
+            throw new Error("camera disabled setter boom");
+        },
+    });
+    screenIconBtn.disabled = true;
+    context.AppState.liveAudioOutputManager.resume = () => {};
+    context.connectBtnClick();
+    assert.doesNotThrow(() => context.AppState.geminiLiveApi.onConnectionStarted());
+    assert.equal(screenIconBtn.disabled, false);
+    assert.equal(element("turnBtnWrap").hidden, false);
+    assert.equal(element("connected").hidden, false);
+    assert.ok(errors.length >= 3);
+});
+
+test("endSession() clears #handle and latestResumptionHandle even when posting to chat throws", () => {
+    const errors = [];
+    const { context, element } = loadSession({
+        console: { error: (...args) => errors.push(args.join(" ")), warn() {}, log() {} },
+    });
+    const textChat = element("text-chat");
+    textChat.appendChild = () => {
+        throw new Error("chat append boom");
+    };
+    const handleInput = element("handle");
+    handleInput.value = "stale-handle";
+    context.AppState.geminiLiveApi.latestResumptionHandle = "fresh-handle-999";
+
+    assert.doesNotThrow(() => context.endSession());
+    assert.equal(handleInput.value, "");
+    assert.equal(context.AppState.geminiLiveApi.latestResumptionHandle, "");
+    assert.ok(errors.some((e) => e.includes("announce resumption handle")));
+});
+
+test("onTransportFallback(), onReconnectNeeded(), and GO_AWAY resume continue when chat writes throw", async () => {
+    const errors = [];
+    const { context, element } = loadSession({
+        console: { error: (...args) => errors.push(args.join(" ")), warn() {}, log() {} },
+    });
+    const textChat = element("text-chat");
+    textChat.appendChild = () => {
+        throw new Error("chat append boom");
+    };
+
+    const api = context.AppState.geminiLiveApi;
+    let initMediaSourceCalls = 0;
+    let videoFramesStarted = 0;
+    let screenFramesStarted = 0;
+    context.AppState.liveVideoOutputManager.initMediaSource = () => {
+        initMediaSourceCalls++;
+    };
+    context.AppState.liveVideoManager.startSendingFrames = () => {
+        videoFramesStarted++;
+    };
+    context.AppState.liveScreenManager.startSendingFrames = () => {
+        screenFramesStarted++;
+    };
+
+    // 1. onTransportFallback() still starts WebSocket frame capture when chat throws.
+    assert.doesNotThrow(() => api.onTransportFallback());
+    assert.equal(initMediaSourceCalls, 1);
+    assert.equal(videoFramesStarted, 1);
+    assert.equal(screenFramesStarted, 1);
+
+    // 2. onReconnectNeeded() still calls api.resume() when chat throws.
+    let resumeCalls = 0;
+    api.resume = () => {
+        resumeCalls++;
+        return Promise.resolve();
+    };
+    assert.doesNotThrow(() => api.onReconnectNeeded());
+    await Promise.resolve();
+    assert.equal(resumeCalls, 1);
+
+    // 3. GO_AWAY ("resume") still calls api.resume() when chat throws.
+    api.goAwayAction = () => "resume";
+    assert.doesNotThrow(() => context.handleReceiveResponse({ type: "GO_AWAY", data: "5s" }));
+    await Promise.resolve();
+    assert.equal(resumeCalls, 2);
+    assert.ok(errors.some((e) => e.includes("report transport fallback in chat")));
+    assert.ok(errors.some((e) => e.includes("report reconnect in chat")));
+    assert.ok(errors.some((e) => e.includes("report go-away resume in chat")));
+});

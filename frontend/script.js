@@ -248,7 +248,9 @@ function initApplicationManagers() {
             }
             AppUI.setText("active-transport", "WebSocket");
             AppUI.setText("webrtc-state", "n/a");
-            newSystemMessage("This endpoint didn't accept WebRTC, so media uses the WebSocket.");
+            runCleanupStep("report transport fallback in chat", () =>
+                newSystemMessage("This endpoint didn't accept WebRTC, so media uses the WebSocket.")
+            );
             // On a resume, input that was on went over the peer connection, which
             // is closed now (with the WebRTC mic). Send it over the WebSocket.
             if (isMicOn()) startAudioInput();
@@ -266,7 +268,9 @@ function initApplicationManagers() {
             }
         };
         api.onReconnectNeeded = () => {
-            newSystemMessage("The server restarted. Resuming the session...");
+            runCleanupStep("report reconnect in chat", () =>
+                newSystemMessage("The server restarted. Resuming the session...")
+            );
             handleSessionResumptionReconnect();
         };
     }
@@ -1553,7 +1557,9 @@ function handleReceiveResponse(messageResponse) {
             console.log("GoAway message received. Time left: ", messageResponse.data);
             switch (AppState.geminiLiveApi?.goAwayAction?.()) {
                 case "resume":
-                    newSystemMessage("Connection expiring. Reconnecting for session resumption...");
+                    runCleanupStep("report go-away resume in chat", () =>
+                        newSystemMessage("Connection expiring. Reconnecting for session resumption...")
+                    );
                     handleSessionResumptionReconnect();
                     break;
                 case "limited":
@@ -3059,13 +3065,17 @@ function showHearingUser(hearing) {
 
 function setMediaButtonsEnabled(enabled) {
     for (const id of ["micOffBtn", "cameraOffBtn", "screenBtn"]) {
-        const element = AppUI.getElement(id);
-        /** @type {FormControl | null} */
-        const iconBtn =
-            element && typeof element.querySelector === "function"
-                ? element.querySelector("md-filled-icon-button")
-                : null;
-        if (iconBtn) iconBtn.disabled = !enabled;
+        try {
+            const element = AppUI.getElement(id);
+            /** @type {FormControl | null} */
+            const iconBtn =
+                element && typeof element.querySelector === "function"
+                    ? element.querySelector("md-filled-icon-button")
+                    : null;
+            if (iconBtn) iconBtn.disabled = !enabled;
+        } catch (error) {
+            console.error(`Failed to update media button ${id}:`, error);
+        }
     }
 }
 
@@ -3119,11 +3129,15 @@ function endSession() {
         const handle = api && typeof api.latestResumptionHandle === "string" ? api.latestResumptionHandle : "";
         if (handle) {
             try {
-                newSystemMessage(
-                    `To resume this conversation later, enter this handle in Advanced Settings: ${handle}`
+                runCleanupStep("announce resumption handle", () =>
+                    newSystemMessage(
+                        `To resume this conversation later, enter this handle in Advanced Settings: ${handle}`
+                    )
                 );
-                const handleInput = AppUI.getControl("handle");
-                if (handleInput) handleInput.value = "";
+                runCleanupStep("clear resumption handle input", () => {
+                    const handleInput = AppUI.getControl("handle");
+                    if (handleInput) handleInput.value = "";
+                });
             } finally {
                 api.latestResumptionHandle = ""; // Posted once.
             }
