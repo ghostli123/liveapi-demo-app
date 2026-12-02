@@ -11879,3 +11879,146 @@ test("downloadBlob() guards throwing document.createElement(), document.body, pa
     assert.doesNotThrow(() => context.downloadBlob("blob-revoke-getter-err", "d.mp4"));
     assert.equal(bodyChildren.length, 0);
 });
+
+test("connectBtnClick() and syncTransportForEnvironment() normalize transportMode and prod environment whitespace/case", () => {
+    const mseInits = [];
+    const setTransports = [];
+    const { context, element } = loadApp({
+        getAvatarVideoElement: () => null,
+        GeminiLiveAPI: class extends FakeGeminiLiveAPI {
+            constructor(...args) {
+                super(...args);
+                return new Proxy(this, {
+                    get: (target, name) => {
+                        if (name === "setTransportMode") {
+                            return (mode) => {
+                                target.transportMode =
+                                    typeof mode === "string" && mode.trim().toLowerCase() === "websocket"
+                                        ? "websocket"
+                                        : "webrtc";
+                                setTransports.push(target.transportMode);
+                            };
+                        }
+                        if (name === "connect") return () => {};
+                        return name in target ? target[name] : () => {};
+                    },
+                });
+            }
+        },
+    });
+    context.AppState.liveAudioOutputManager.resume = () => {};
+    context.AppState.liveVideoOutputManager.initMediaSource = () => mseInits.push(1);
+
+    // 1. Padded/uppercase " WEBSOCKET " initializes MSE and displays "WebSocket" / "n/a".
+    element("envApiHost").value = "prod-us-rep";
+    element("transportMode").value = " WEBSOCKET ";
+    context.connectBtnClick();
+    assert.equal(context.AppState.geminiLiveApi.transportMode, "websocket");
+    assert.equal(element("active-transport").textContent, "WebSocket");
+    assert.equal(element("webrtc-state").textContent, "n/a");
+    assert.equal(mseInits.length, 1);
+
+    // 2. Empty "" normalizes to WebRTC and displays "WebRTC" / "negotiating" without calling initMediaSource().
+    element("transportMode").value = "";
+    context.connectBtnClick();
+    assert.equal(context.AppState.geminiLiveApi.transportMode, "webrtc");
+    assert.equal(element("active-transport").textContent, "WebRTC");
+    assert.equal(element("webrtc-state").textContent, "negotiating");
+    assert.equal(mseInits.length, 1);
+
+    // 3. Padded/uppercase "WEBRTC" in " PROD " is coerced to WebSocket and initializes MSE.
+    element("envApiHost").value = " PROD ";
+    element("transportMode").value = " WEBRTC ";
+    context.connectBtnClick();
+    assert.equal(context.AppState.geminiLiveApi.transportMode, "websocket");
+    assert.equal(element("transportMode").value, "websocket");
+    assert.equal(element("active-transport").textContent, "WebSocket");
+    assert.equal(element("webrtc-state").textContent, "n/a");
+    assert.equal(mseInits.length, 2);
+
+    // 4. handleEnvironmentChange() coerces padded/uppercase transport to websocket on " PROD ".
+    element("transportMode").value = " WEBRTC ";
+    context.AppState.preferredTransport = null;
+    context.handleEnvironmentChange();
+    assert.equal(element("transportMode").value, "websocket");
+    assert.deepEqual(setTransports, ["websocket", "webrtc", "websocket"]);
+});
+
+test("openModal() cancels active or pending voice recordings before resetting modal state", async () => {
+    const devices = fakeRecordingDevices();
+    const { context, element } = loadApp(devices.globals);
+
+    // 1. Pending getUserMedia prompt is invalidated when openModal() is called again.
+    context.openModal();
+    element("newVoiceName").value = "Take 1";
+    const pending = context.handleRecordClick();
+    assert.equal(devices.prompts.length, 1);
+
+    context.openModal();
+    devices.prompts[0].grant();
+    await pending;
+    assert.equal(context.AppState.isRecording, false);
+    assert.equal(context.AppState.mediaRecorder, null);
+    assert.equal(devices.prompts[0].track.stopped, true);
+
+    // 2. Active MediaRecorder is cancelled and its stream tracks stopped when openModal() is called directly.
+    element("newVoiceName").value = "Take 2";
+    const started = context.handleRecordClick();
+    devices.prompts[1].grant();
+    await started;
+    assert.equal(context.AppState.isRecording, true);
+    assert.equal(devices.recorders.length, 1);
+    const attemptBefore = context.AppState.recordingAttempt;
+
+    context.openModal();
+    await flush();
+    assert.ok(context.AppState.recordingAttempt > attemptBefore);
+    assert.equal(context.AppState.isRecording, false);
+    assert.equal(context.AppState.mediaRecorder, null);
+    assert.equal(context.AppState.cancelRecording, null);
+    assert.equal(devices.prompts[1].track.stopped, true);
+});
+
+test("setModalOpen(true) does not leave background permanently inert when modal.style.display fails to open", () => {
+    const errors = [];
+    const { context, element, document } = loadApp({
+        console: { error: (...args) => errors.push(args.join(" ")), warn() {}, log() {} },
+    });
+    const modal = element("brandedVoiceModal");
+    const opener = element("createVoiceBtn");
+    element("appHeader").inert = false;
+    element("appContainer").inert = false;
+    document.activeElement = opener;
+
+    // 1. Throwing modal.style.display setter on open leaves background non-inert and modalOpener unset.
+    Object.defineProperty(modal.style, "display", {
+        configurable: true,
+        get() {
+            return "none";
+        },
+        set() {
+            throw new Error("read-only display");
+        },
+    });
+    assert.doesNotThrow(() => context.openModal());
+    assert.equal(element("appHeader").inert, false);
+    assert.equal(element("appContainer").inert, false);
+    assert.equal(context.AppState.modalOpener, null);
+    assert.doesNotThrow(() => context.closeModal());
+    assert.equal(element("appHeader").inert, false);
+    assert.equal(element("appContainer").inert, false);
+    assert.ok(errors.some((e) => e.includes("read-only display")));
+
+    // 2. Silently ignored display setter (stays "none") also leaves background non-inert.
+    Object.defineProperty(modal.style, "display", {
+        configurable: true,
+        get() {
+            return "none";
+        },
+        set() {},
+    });
+    assert.doesNotThrow(() => context.openModal());
+    assert.equal(element("appHeader").inert, false);
+    assert.equal(element("appContainer").inert, false);
+    assert.equal(context.AppState.modalOpener, null);
+});

@@ -1014,9 +1014,21 @@ function isCommonEnvironment(envVal) {
     );
 }
 
+/**
+ * Normalizes a transport mode value to "websocket" or "webrtc", matching
+ * GeminiLiveAPI.setTransportMode().
+ * @param {unknown} mode
+ * @returns {"webrtc" | "websocket"}
+ */
+function normalizeTransportMode(mode) {
+    return typeof mode === "string" && mode.trim().toLowerCase() === "websocket"
+        ? "websocket"
+        : "webrtc";
+}
+
 // Prod Vertex does not support WebRTC yet, so it always uses WebSocket.
 function isWebSocketOnlyEnvironment(envVal) {
-    return envVal === "prod";
+    return typeof envVal === "string" && envVal.trim().toLowerCase() === "prod";
 }
 
 function syncTransportForEnvironment(envVal) {
@@ -1028,7 +1040,9 @@ function syncTransportForEnvironment(envVal) {
             if (!AppState.preferredTransport && typeof currentTransport === "string") {
                 AppState.preferredTransport = currentTransport;
             }
-            if (currentTransport === "webrtc") transportSelect.value = "websocket";
+            if (normalizeTransportMode(currentTransport) === "webrtc") {
+                transportSelect.value = "websocket";
+            }
         } else if (AppState.preferredTransport) {
             // Back from a WebSocket-only environment: restore the user's choice.
             transportSelect.value = AppState.preferredTransport;
@@ -3369,7 +3383,7 @@ function connectBtnClick() {
 
         handleModelChange();
 
-        let transportMode = AppUI.getValue("transportMode", "webrtc");
+        let transportMode = normalizeTransportMode(AppUI.getValue("transportMode", "webrtc"));
         if (
             isWebSocketOnlyEnvironment(AppUI.getValue("envApiHost")) &&
             transportMode === "webrtc"
@@ -3566,6 +3580,22 @@ function cleanupActiveRecording(recorder) {
     if (!cleaned) stopStreamTracks(recorderStream(recorder), "voice recording");
 }
 
+/** Abandons any voice recording in progress or still waiting for the microphone. */
+function abandonActiveRecording() {
+    AppState.recordingAttempt++;
+    AppState.isRecording = false;
+    const cancel = AppState.cancelRecording;
+    AppState.cancelRecording = null;
+    if (cancel) {
+        try {
+            cancel();
+        } catch (error) {
+            console.error("Failed to cancel voice recording:", error);
+            cleanupActiveRecording(AppState.mediaRecorder);
+        }
+    }
+}
+
 /** @param {boolean} open */
 function setModalOpen(open) {
     const modal = AppUI.getElement("brandedVoiceModal");
@@ -3580,17 +3610,30 @@ function setModalOpen(open) {
     if (!style || open === isModalOpen()) return;
     if (open) {
         try {
+            style.display = "flex";
+        } catch (error) {
+            console.error("Failed to update modal display:", error);
+            return;
+        }
+        try {
+            if (style.display !== "flex") return;
+        } catch (error) {
+            console.error("Failed to verify modal display:", error);
+            return;
+        }
+        try {
             AppState.modalOpener = /** @type {HTMLElement | null} */ (
                 (typeof document !== "undefined" && document && document.activeElement) || null
             );
         } catch {
             AppState.modalOpener = null;
         }
-    }
-    try {
-        style.display = open ? "flex" : "none";
-    } catch (error) {
-        console.error("Failed to update modal display:", error);
+    } else {
+        try {
+            style.display = "none";
+        } catch (error) {
+            console.error("Failed to update modal display:", error);
+        }
     }
     for (const id of MODAL_BACKGROUND_IDS) {
         const element = AppUI.getElement(id);
@@ -3609,6 +3652,7 @@ function setModalOpen(open) {
 }
 
 function openModal() {
+    abandonActiveRecording();
     setModalOpen(true);
 
     const nameInput = AppUI.getControl("newVoiceName");
@@ -3618,12 +3662,10 @@ function openModal() {
         } catch (error) {
             console.error("Failed to clear voice name input:", error);
         }
-        focusElement(nameInput);
+        if (isModalOpen()) focusElement(nameInput);
     }
 
     resetRecordButton();
-
-    AppState.isRecording = false;
 }
 
 /** Shows the Record button ready for a new take. */
@@ -3640,18 +3682,7 @@ function closeModal() {
     setModalOpen(false);
     // Closing the dialog abandons a recording in progress, or one still
     // waiting for the microphone.
-    AppState.recordingAttempt++;
-    AppState.isRecording = false;
-    const cancel = AppState.cancelRecording;
-    AppState.cancelRecording = null;
-    if (cancel) {
-        try {
-            cancel();
-        } catch (error) {
-            console.error("Failed to cancel voice recording:", error);
-            cleanupActiveRecording(AppState.mediaRecorder);
-        }
-    }
+    abandonActiveRecording();
 }
 
 async function handleRecordClick() {

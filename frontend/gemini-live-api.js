@@ -1069,16 +1069,20 @@ class GeminiLiveAPI {
      * Tears down local session resources (timers, bandwidth meter, WebRTC, and
      * WebSocket) so standalone callers whose `onErrorMessage` does not call
      * `disconnect()` cannot leak them.
-     * @param {{abandonConnecting?: boolean, closeWebRtc?: boolean} | null} [options]
+     * @param {{abandonConnecting?: boolean, closeWebRtc?: boolean, markClosed?: boolean} | null} [options]
      */
     _teardownSession(options = {}) {
-        const { abandonConnecting = true, closeWebRtc = true } = options || {};
+        const {
+            abandonConnecting = true,
+            closeWebRtc = true,
+            markClosed = this.transportMode === "webrtc",
+        } = options || {};
         this.clearSetupTimer();
         this.stopUpdateBandwidthUsage();
         this.clearIdleTimer();
         this.lastActivityAt = null;
         if (closeWebRtc) {
-            this._closeWebRtcManager({ markClosed: this.transportMode === "webrtc" });
+            this._closeWebRtcManager({ markClosed });
         }
         const webSocket = this.webSocket;
         this.webSocket = null;
@@ -1145,8 +1149,10 @@ class GeminiLiveAPI {
     async connect() {
         // Tear down any previous session first so direct callers that invoke
         // connect() without disconnect() cannot orphan a socket or timers.
+        // Keep the "negotiating" WebRTC state set for this new attempt;
+        // disconnect() or a connection failure will mark it "closed".
         this.cancelPrepare();
-        this._teardownSession();
+        this._teardownSession({ markClosed: false });
         // A fresh ID per connection, so cleanup of the previous connection on
         // the backend can't remove this one.
         const sessionId = randomId();

@@ -7231,3 +7231,20 @@ test("updateBandwidthUsage() and stopUpdateBandwidthUsage() handle timer ID 0 wi
     api.stopUpdateBandwidthUsage();
     assert.deepEqual(cleared, [0, 1]);
 });
+
+test("connect() closes any prior webRtcManager with markClosed: false so negotiating state is preserved", async () => {
+    const closes = [];
+    const { GeminiLiveAPI: API } = loadScript("gemini-live-api.js", ["GeminiLiveAPI"], {
+        clearTimeout() {},
+        clearInterval() {},
+    });
+    const api = new API("ws://x/ws", "/api/control", "/api/post_endpoint");
+    api.setTransportMode("webrtc");
+    api.webRtcManager = {
+        close: (options) => closes.push(plain(options)),
+    };
+    api.prepare = async () => false;
+
+    await api.connect();
+    assert.deepEqual(closes, [{ markClosed: false }]);
+});
