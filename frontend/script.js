@@ -2011,6 +2011,8 @@ async function handleSessionResumptionReconnect() {
     const api = AppState.geminiLiveApi;
     if (!api) return;
 
+    let resumeFn;
+    let resumptionHandle;
     try {
         abortPendingFunctionCalls("replaced");
         setAppStatus("connecting");
@@ -2033,16 +2035,19 @@ async function handleSessionResumptionReconnect() {
             // The new connection streams a new MP4, which needs a fresh MediaSource.
             AppState.liveVideoOutputManager.initMediaSource();
         }
-        if (typeof api.resume !== "function") {
+        resumeFn = api.resume;
+        if (typeof resumeFn !== "function") {
             throw new Error("Live API client cannot resume");
         }
+        resumptionHandle = api.latestResumptionHandle;
     } catch (error) {
         console.error("Session resumption setup failed:", error);
         const message = `Could not resume the session: ${errorReason(error)}`;
         let reported = false;
-        if (typeof api.onErrorMessage === "function") {
-            try {
-                const result = /** @type {unknown} */ (api.onErrorMessage(message));
+        try {
+            const onErrorMessage = api.onErrorMessage;
+            if (typeof onErrorMessage === "function") {
+                const result = /** @type {unknown} */ (onErrorMessage.call(api, message));
                 reported = true;
                 if (result && (typeof result === "object" || typeof result === "function")) {
                     const then = /** @type {{then?: unknown}} */ (result).then;
@@ -2052,9 +2057,9 @@ async function handleSessionResumptionReconnect() {
                         });
                     }
                 }
-            } catch (callbackError) {
-                console.error("Session resumption error callback failed:", callbackError);
             }
+        } catch (callbackError) {
+            console.error("Session resumption error callback failed:", callbackError);
         }
         if (!reported) {
             endSession();
@@ -2064,7 +2069,7 @@ async function handleSessionResumptionReconnect() {
         return;
     }
     try {
-        await api.resume(api.latestResumptionHandle);
+        await resumeFn.call(api, resumptionHandle);
     } catch (error) {
         // resume() already reported the error and ended the session.
         console.error("Session resumption failed: ", error);

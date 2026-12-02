@@ -12789,3 +12789,91 @@ test("initApplicationManagers() media-manager callbacks isolate throwing chat wr
     assert.equal(appendCalls, 3);
     assert.equal(errors.length, 0);
 });
+
+test("handleSessionResumptionReconnect() guards throwing onErrorMessage, latestResumptionHandle, and resume getters", async () => {
+    // 1. Throwing api.onErrorMessage getter during setup failure falls back to endSession(), chat error, and modal.
+    const app1 = loadFunctionCalls();
+    app1.context.AppState.liveVideoOutputManager.initMediaSource = () => {
+        throw new Error("mse setup boom");
+    };
+    Object.defineProperty(app1.api, "onErrorMessage", {
+        configurable: true,
+        get() {
+            throw new Error("onErrorMessage getter boom");
+        },
+    });
+    app1.element("disconnected").hidden = true;
+    app1.element("dialogMessage").textContent = "";
+    await assert.doesNotReject(() => app1.context.handleSessionResumptionReconnect());
+    assert.equal(app1.element("disconnected").hidden, false);
+    assert.ok(app1.errors.some((line) => /Session resumption error callback failed/.test(line)));
+    assert.ok(app1.chat.some((line) => /Could not resume the session: mse setup boom/.test(line)));
+    assert.match(app1.element("dialogMessage").textContent, /Could not resume the session: mse setup boom/);
+
+    // 2. Throwing api.latestResumptionHandle getter is reported and ends the session instead of sticking in connecting.
+    const app2 = loadFunctionCalls();
+    let resumeCalls2 = 0;
+    app2.api.resume = async () => {
+        resumeCalls2++;
+    };
+    app2.api.onErrorMessage = null;
+    Object.defineProperty(app2.api, "latestResumptionHandle", {
+        configurable: true,
+        get() {
+            throw new Error("handle getter boom");
+        },
+    });
+    app2.element("disconnected").hidden = true;
+    app2.element("dialogMessage").textContent = "";
+    await assert.doesNotReject(() => app2.context.handleSessionResumptionReconnect());
+    assert.equal(resumeCalls2, 0);
+    assert.equal(app2.element("disconnected").hidden, false);
+    assert.ok(app2.chat.some((line) => /Could not resume the session: handle getter boom/.test(line)));
+    assert.match(app2.element("dialogMessage").textContent, /Could not resume the session: handle getter boom/);
+
+    // 3. api.resume getter is read once and invoked with this === api; a throwing second read never happens.
+    const app3 = loadFunctionCalls();
+    let resumeGetterReads = 0;
+    let resumeThis = null;
+    const resumedHandles = [];
+    app3.api.latestResumptionHandle = "resume-handle-once";
+    Object.defineProperty(app3.api, "resume", {
+        configurable: true,
+        get() {
+            resumeGetterReads++;
+            if (resumeGetterReads > 1) throw new Error("resume getter read twice");
+            return async function (handle) {
+                resumeThis = this;
+                resumedHandles.push(handle);
+            };
+        },
+    });
+    await assert.doesNotReject(() => app3.context.handleSessionResumptionReconnect());
+    assert.equal(resumeGetterReads, 1);
+    assert.equal(resumeThis, app3.api);
+    assert.deepEqual(resumedHandles, ["resume-handle-once"]);
+
+    // 4. api.onErrorMessage getter is read once and invoked with this === api.
+    const app4 = loadFunctionCalls();
+    app4.context.AppState.liveVideoOutputManager.initMediaSource = () => {
+        throw new Error("mse single read boom");
+    };
+    let onErrorReads = 0;
+    let onErrorThis = null;
+    const reportedMessages = [];
+    Object.defineProperty(app4.api, "onErrorMessage", {
+        configurable: true,
+        get() {
+            onErrorReads++;
+            if (onErrorReads > 1) throw new Error("onErrorMessage getter read twice");
+            return function (msg) {
+                onErrorThis = this;
+                reportedMessages.push(msg);
+            };
+        },
+    });
+    await assert.doesNotReject(() => app4.context.handleSessionResumptionReconnect());
+    assert.equal(onErrorReads, 1);
+    assert.equal(onErrorThis, app4.api);
+    assert.deepEqual(reportedMessages, ["Could not resume the session: mse single read boom"]);
+});
