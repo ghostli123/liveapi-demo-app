@@ -2161,14 +2161,18 @@ function screenShareBtnClick() {
 }
 
 function newCameraSelected() {
-    AppState.liveVideoManager.deviceId = AppUI.getValue("cameraSource") || null;
+    if (AppState.liveVideoManager) {
+        AppState.liveVideoManager.deviceId = AppUI.getValue("cameraSource") || null;
+    }
     if (isCameraOn()) {
         startCameraCapture();
     }
 }
 
 function newMicSelected() {
-    AppState.liveAudioInputManager.deviceId = AppUI.getValue("audioSource") || null;
+    if (AppState.liveAudioInputManager) {
+        AppState.liveAudioInputManager.deviceId = AppUI.getValue("audioSource") || null;
+    }
     if (isMicOn()) {
         cancelTurnStart();
         startAudioInput();
@@ -2177,18 +2181,37 @@ function newMicSelected() {
 
 // --- Device Enumeration ---
 async function getAvailableDevices(deviceType, fallbackName) {
-    if (!navigator.mediaDevices || !navigator.mediaDevices.enumerateDevices) {
-        return [];
-    }
     try {
-        const allDevices = await navigator.mediaDevices.enumerateDevices();
-        return allDevices
-            .filter((device) => device.kind === deviceType)
-            .map((device, index) => ({
-                id: device.deviceId,
+        const mediaDevices = typeof navigator !== "undefined" && navigator ? navigator.mediaDevices : null;
+        if (!mediaDevices || typeof mediaDevices.enumerateDevices !== "function") {
+            return [];
+        }
+        const allDevices = await mediaDevices.enumerateDevices();
+        if (!Array.isArray(allDevices)) {
+            return [];
+        }
+        /** @type {{id: string, name: string}[]} */
+        const devices = [];
+        for (const device of allDevices) {
+            if (!device || typeof device !== "object") continue;
+            let kind;
+            let deviceId;
+            let label;
+            try {
+                kind = device.kind;
+                if (kind !== deviceType) continue;
+                deviceId = device.deviceId;
+                label = device.label;
+            } catch {
+                continue;
+            }
+            devices.push({
+                id: typeof deviceId === "string" ? deviceId : "",
                 // Labels (and IDs) are blank until the user grants access.
-                name: device.label || `${fallbackName} ${index + 1}`,
-            }));
+                name: (typeof label === "string" && label) || `${fallbackName} ${devices.length + 1}`,
+            });
+        }
+        return devices;
     } catch (error) {
         console.error("Error enumerating media devices:", error);
         return [];

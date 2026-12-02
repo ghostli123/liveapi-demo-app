@@ -7584,3 +7584,135 @@ test("startCameraCapture() and startScreenCapture() isolate pre-start stop throw
     AppState.liveVideoManager = savedVideo;
     assert.ok(errors.length >= 5);
 });
+
+test("getAvailableDevices() guards throwing mediaDevices, non-function enumerateDevices, and malformed entries", async () => {
+    const errors = [];
+    const silentConsole = { log() {}, warn() {}, error: (...args) => errors.push(args.map(String).join(" ")) };
+
+    // 1. Throwing navigator.mediaDevices getter logs and returns [] instead of rejecting.
+    const throwingNav = {};
+    Object.defineProperty(throwingNav, "mediaDevices", {
+        get() {
+            throw new Error("mediaDevices getter boom");
+        },
+    });
+    const app1 = loadApp({ navigator: throwingNav, console: silentConsole });
+    assert.deepEqual(plainJson(await app1.context.getAvailableDevices("videoinput", "Camera")), []);
+    assert.equal(errors.length, 1);
+
+    // 2. Truthy non-function enumerateDevices returns [] without throwing.
+    const app2 = loadApp({
+        navigator: { mediaDevices: { enumerateDevices: true } },
+        console: silentConsole,
+    });
+    assert.deepEqual(plainJson(await app2.context.getAvailableDevices("audioinput", "Microphone")), []);
+
+    // 3. Non-array enumerateDevices() return resolves to [].
+    const app3 = loadApp({
+        navigator: {
+            mediaDevices: {
+                async enumerateDevices() {
+                    return null;
+                },
+            },
+        },
+        console: silentConsole,
+    });
+    assert.deepEqual(plainJson(await app3.context.getAvailableDevices("videoinput", "Camera")), []);
+
+    // 4. Malformed entries (null, primitives, throwing getters, non-string fields) don't drop valid devices.
+    const throwingKind = {};
+    Object.defineProperty(throwingKind, "kind", {
+        get() {
+            throw new Error("kind boom");
+        },
+    });
+    const throwingLabel = { kind: "videoinput", deviceId: "bad-label" };
+    Object.defineProperty(throwingLabel, "label", {
+        get() {
+            throw new Error("label boom");
+        },
+    });
+    const app4 = loadApp({
+        navigator: {
+            mediaDevices: {
+                async enumerateDevices() {
+                    return [
+                        null,
+                        undefined,
+                        "videoinput",
+                        42,
+                        throwingKind,
+                        { kind: "audioinput", deviceId: "mic-1", label: "USB Mic" },
+                        { kind: "videoinput", deviceId: "cam-1", label: "" },
+                        throwingLabel,
+                        { kind: "videoinput", deviceId: 123, label: 456 },
+                        { kind: "videoinput", deviceId: "cam-2", label: "HD Webcam" },
+                    ];
+                },
+            },
+        },
+        console: silentConsole,
+    });
+    assert.deepEqual(plainJson(await app4.context.getAvailableDevices("videoinput", "Camera")), [
+        { id: "cam-1", name: "Camera 1" },
+        { id: "", name: "Camera 2" },
+        { id: "cam-2", name: "HD Webcam" },
+    ]);
+});
+
+test("newCameraSelected() and newMicSelected() guard missing media managers", async () => {
+    const errors = [];
+    const { context, element } = loadApp({
+        navigator: {},
+        console: { log() {}, warn() {}, error: (...args) => errors.push(args.map(String).join(" ")) },
+    });
+    const { AppState } = context;
+    const savedVideo = AppState.liveVideoManager;
+    const savedAudio = AppState.liveAudioInputManager;
+
+    // 1. Missing managers while camera and mic are off do not throw.
+    AppState.liveVideoManager = null;
+    AppState.liveAudioInputManager = null;
+    element("cameraSource").value = "cam-2";
+    element("audioSource").value = "mic-2";
+    element("cameraBtn").hidden = true;
+    element("cameraOffBtn").hidden = false;
+    element("micBtn").hidden = true;
+    element("micOffBtn").hidden = false;
+    assert.doesNotThrow(() => context.newCameraSelected());
+    assert.doesNotThrow(() => context.newMicSelected());
+
+    // 2. Missing liveVideoManager while camera is on delegates to startCameraCapture() cleanly.
+    element("cameraBtn").hidden = false;
+    element("cameraOffBtn").hidden = true;
+    element("dialogMessage").textContent = "";
+    assert.doesNotThrow(() => context.newCameraSelected());
+    await new Promise((r) => setImmediate(r));
+    assert.equal(element("cameraBtn").hidden, true);
+    assert.match(element("dialogMessage").textContent, /Could not start the camera:/);
+
+    // 3. Missing liveAudioInputManager while WebRTC mic is on still cancels pending turn start and switches mic.
+    const startedDeviceIds = [];
+    AppState.geminiLiveApi.transportMode = "webrtc";
+    AppState.geminiLiveApi.webRtcManager = {
+        closed: false,
+        micStream: null,
+        async startMicrophone(deviceId) {
+            startedDeviceIds.push(deviceId);
+        },
+        stopMicrophone() {},
+    };
+    element("micBtn").hidden = false;
+    element("micOffBtn").hidden = true;
+    AppState.turnStarting = true;
+    const prevTurnAttempt = AppState.turnAttempt;
+    assert.doesNotThrow(() => context.newMicSelected());
+    assert.equal(AppState.turnStarting, false);
+    assert.equal(AppState.turnAttempt, prevTurnAttempt + 1);
+    await new Promise((r) => setImmediate(r));
+    assert.deepEqual(startedDeviceIds, ["mic-2"]);
+
+    AppState.liveVideoManager = savedVideo;
+    AppState.liveAudioInputManager = savedAudio;
+});
