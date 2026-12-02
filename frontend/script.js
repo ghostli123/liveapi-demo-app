@@ -310,12 +310,16 @@ function initApplicationManagers() {
     };
     if (AppState.liveVideoOutputManager) {
         AppState.liveVideoOutputManager.onAutoplayBlocked = showAutoplayBlocked;
-        AppState.liveVideoOutputManager.onPlaybackError = (message) => newErrorMessage(message);
-        AppState.liveVideoOutputManager.onRecordingLimit = (message) => newSystemMessage(message);
+        AppState.liveVideoOutputManager.onPlaybackError = (message) =>
+            runCleanupStep("report playback error in chat", () => newErrorMessage(message));
+        AppState.liveVideoOutputManager.onRecordingLimit = (message) =>
+            runCleanupStep("report recording limit in chat", () => newSystemMessage(message));
     }
     if (AppState.liveAudioOutputManager) {
         AppState.liveAudioOutputManager.onPlayerError = (message) => {
-            if (AppUI.isHidden("disconnected")) newErrorMessage(message);
+            if (AppUI.isHidden("disconnected")) {
+                runCleanupStep("report audio player error in chat", () => newErrorMessage(message));
+            }
         };
     }
     if (api && api.webRtcManager) {

@@ -12744,3 +12744,48 @@ test("overlapping connectBtnClick() stops prior connectionTimer, media managers,
     assert.equal(app.element("cameraBtn").hidden, true);
     assert.deepEqual(plainJson(resumptionArgs), [[true, "keep-this-handle"]]);
 });
+
+test("initApplicationManagers() media-manager callbacks isolate throwing chat writes", () => {
+    const errors = [];
+    const { context, element } = loadApp({
+        console: { error: (...args) => errors.push(args.map(String).join(" ")), warn() {}, log() {} },
+    });
+    let appendCalls = 0;
+    element("text-chat").appendChild = () => {
+        appendCalls++;
+        throw new Error("chat append boom");
+    };
+
+    // 1. liveVideoOutputManager.onPlaybackError isolates throwing chat writes.
+    assert.doesNotThrow(() =>
+        context.AppState.liveVideoOutputManager.onPlaybackError("Avatar playback failed.")
+    );
+    assert.equal(appendCalls, 1);
+    assert.ok(errors.some((e) => e.includes("report playback error in chat") && e.includes("chat append boom")));
+
+    // 2. liveVideoOutputManager.onRecordingLimit isolates throwing chat writes.
+    errors.length = 0;
+    assert.doesNotThrow(() =>
+        context.AppState.liveVideoOutputManager.onRecordingLimit("Stopped saving at 512 MB.")
+    );
+    assert.equal(appendCalls, 2);
+    assert.ok(errors.some((e) => e.includes("report recording limit in chat") && e.includes("chat append boom")));
+
+    // 3. liveAudioOutputManager.onPlayerError isolates throwing chat writes while connected.
+    errors.length = 0;
+    element("disconnected").hidden = true;
+    assert.doesNotThrow(() =>
+        context.AppState.liveAudioOutputManager.onPlayerError("Audio player stopped.")
+    );
+    assert.equal(appendCalls, 3);
+    assert.ok(errors.some((e) => e.includes("report audio player error in chat") && e.includes("chat append boom")));
+
+    // 4. liveAudioOutputManager.onPlayerError still skips chat writes when disconnected.
+    errors.length = 0;
+    element("disconnected").hidden = false;
+    assert.doesNotThrow(() =>
+        context.AppState.liveAudioOutputManager.onPlayerError("Late post-disconnect error.")
+    );
+    assert.equal(appendCalls, 3);
+    assert.equal(errors.length, 0);
+});
