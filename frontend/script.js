@@ -37,11 +37,18 @@ const AppConfig = {
 
 const AppUI = {
     getElement(id) {
-        return document.getElementById(id);
+        if (typeof document === "undefined" || !document || typeof document.getElementById !== "function") {
+            return null;
+        }
+        try {
+            return document.getElementById(id) || null;
+        } catch {
+            return null;
+        }
     },
     /** @returns {FormControl | null} */
     getControl(id) {
-        return /** @type {FormControl | null} */ (document.getElementById(id));
+        return /** @type {FormControl | null} */ (this.getElement(id));
     },
     /** True if the element is hidden or missing. */
     isHidden(id) {
@@ -76,11 +83,23 @@ const AppUI = {
     },
     getValue(id, fallback = "") {
         const el = this.getControl(id);
-        return el && typeof el.value === "string" ? el.value : fallback;
+        if (!el) return fallback;
+        try {
+            const value = el.value;
+            return typeof value === "string" ? value : fallback;
+        } catch {
+            return fallback;
+        }
     },
     getChecked(id, fallback = false) {
         const el = this.getControl(id);
-        return el && typeof el.checked === "boolean" ? el.checked : fallback;
+        if (!el) return fallback;
+        try {
+            const checked = el.checked;
+            return typeof checked === "boolean" ? checked : fallback;
+        } catch {
+            return fallback;
+        }
     },
     showModal(message) {
         const dialog = /** @type {(HTMLElement & {show?: () => void}) | null} */ (
@@ -1000,12 +1019,33 @@ function blobToBase64(blob) {
     return new Promise((resolve, reject) => {
         const reader = new FileReader();
         reader.onload = () => {
-            const result = typeof reader.result === "string" ? reader.result : "";
-            const comma = result.indexOf(",");
-            resolve(comma === -1 ? "" : result.slice(comma + 1));
+            try {
+                const rawResult = reader.result;
+                const result = typeof rawResult === "string" ? rawResult : "";
+                const comma = result.indexOf(",");
+                resolve(comma === -1 ? "" : result.slice(comma + 1));
+            } catch (error) {
+                reject(error || new Error("could not read the file."));
+            }
         };
-        reader.onerror = () => reject(reader.error || new Error("could not read the file."));
-        reader.onabort = () => reject(reader.error || new Error("the file read was aborted."));
+        reader.onerror = () => {
+            let error;
+            try {
+                error = reader.error;
+            } catch (readError) {
+                error = readError;
+            }
+            reject(error || new Error("could not read the file."));
+        };
+        reader.onabort = () => {
+            let error;
+            try {
+                error = reader.error;
+            } catch (readError) {
+                error = readError;
+            }
+            reject(error || new Error("the file read was aborted."));
+        };
         reader.readAsDataURL(blob);
     });
 }
@@ -1363,10 +1403,13 @@ function handleReceiveResponse(messageResponse) {
             const api = AppState.geminiLiveApi;
             const transport = isWebRtcTransport() ? "WebRTC" : "WebSocket";
             // The server's session ID finds this session in server-side logs.
-            const sessionId = typeof messageResponse.sessionId === "string" ? messageResponse.sessionId : "";
+            const sessionId = typeof messageResponse.sessionId === "string" ? messageResponse.sessionId.trim() : "";
             const session = sessionId ? `, session ${sessionId}` : "";
-            const model = api ? api.resolvedModel || api.model : "";
-            const endPoint = api ? api.endPoint : "";
+            const resolvedModel = api && typeof api.resolvedModel === "string" ? api.resolvedModel.trim() : "";
+            const configuredModel = api && typeof api.model === "string" ? api.model.trim() : "";
+            const model = resolvedModel || configuredModel || "unknown model";
+            const endPoint =
+                (api && typeof api.endPoint === "string" ? api.endPoint.trim() : "") || "unknown endpoint";
             newSystemMessage(`Setup complete: ${model} on ${endPoint} over ${transport}${session}.`);
             AppUI.setText("server-session-id", sessionId || "--");
             startConnectionTimer();
@@ -1421,7 +1464,7 @@ function handleReceiveResponse(messageResponse) {
             }
             break;
         case "RESUMPTION": {
-            const handle = typeof messageResponse.data === "string" ? messageResponse.data : "";
+            const handle = typeof messageResponse.data === "string" ? messageResponse.data.trim() : "";
             if (!handle) break;
             console.log("Resumption handle received: ", handle);
             const enableResumption = AppUI.getControl("resumption");

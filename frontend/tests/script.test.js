@@ -188,6 +188,7 @@ function loadApp(globals = {}, { radios = [] } = {}) {
         "getSelectedResponseModality",
         "formatMegabytes",
         "formatKilobytes",
+        "blobToBase64",
         "setAvatarImage",
         "activeFunctionCalls",
         "pendingFunctionCalls",
@@ -9727,4 +9728,115 @@ test("upload handlers reject negative, NaN, and Infinity file sizes without read
     assert.deepEqual(plainJson(context.AppState.customAvatar), { image: "", mimeType: "image/png" });
     assert.equal(context.AppState.customVoiceBase64, "");
     assert.equal(context.AppState.functionCallDefinition, null);
+});
+
+test("AppUI.getElement/getControl/getValue/getChecked tolerate missing/throwing document.getElementById and throwing getters", () => {
+    // 1. Partial document missing getElementById.
+    const appNoLookup = loadApp({ document: {} });
+    assert.equal(appNoLookup.context.AppUI.getElement("any"), null);
+    assert.equal(appNoLookup.context.AppUI.getControl("any"), null);
+    assert.equal(appNoLookup.context.AppUI.getValue("any", "fallback"), "fallback");
+    assert.equal(appNoLookup.context.AppUI.getChecked("any", true), true);
+
+    // 2. Throwing document.getElementById.
+    const appThrowingLookup = loadApp({
+        document: {
+            getElementById() {
+                throw new Error("lookup boom");
+            },
+        },
+    });
+    assert.equal(appThrowingLookup.context.AppUI.getElement("any"), null);
+    assert.equal(appThrowingLookup.context.AppUI.getControl("any"), null);
+    assert.equal(appThrowingLookup.context.AppUI.getValue("any", "fb"), "fb");
+    assert.equal(appThrowingLookup.context.AppUI.getChecked("any", true), true);
+
+    // 3. Throwing .value and .checked getters fall back cleanly.
+    const { context, element } = loadApp();
+    Object.defineProperty(element("handle"), "value", {
+        configurable: true,
+        get() {
+            throw new Error("value boom");
+        },
+    });
+    Object.defineProperty(element("resumption"), "checked", {
+        configurable: true,
+        get() {
+            throw new Error("checked boom");
+        },
+    });
+    assert.equal(context.AppUI.getValue("handle", "default-handle"), "default-handle");
+    assert.equal(context.AppUI.getChecked("resumption", true), true);
+    assert.equal(context.AppUI.getChecked("resumption"), false);
+});
+
+test("handleReceiveResponse() trims RESUMPTION handles and SETUP COMPLETE sessionId, and falls back past unset model/endpoint", () => {
+    const { context, element, api } = loadSession({
+        setInterval: () => 1,
+        clearInterval() {},
+    });
+    const chat = [];
+    element("text-chat").appendChild = (node) => chat.push(node);
+
+    // 1. Whitespace-only RESUMPTION handle is ignored; padded handle is trimmed.
+    element("resumption").checked = false;
+    element("handle").value = "existing-handle";
+    context.handleReceiveResponse({ type: "RESUMPTION", data: "  \t \n " });
+    assert.equal(element("resumption").checked, false);
+    assert.equal(element("handle").value, "existing-handle");
+
+    context.handleReceiveResponse({ type: "RESUMPTION", data: "  next-handle\t" });
+    assert.equal(element("resumption").checked, true);
+    assert.equal(element("handle").value, "next-handle");
+
+    // 2. SETUP COMPLETE trims sessionId and avoids "undefined" when model/endpoint are unset.
+    api.resolvedModel = "   ";
+    api.model = undefined;
+    api.endPoint = undefined;
+    context.handleReceiveResponse({ type: "SETUP COMPLETE", sessionId: "   \t  " });
+    assert.equal(element("server-session-id").textContent, "--");
+    assert.equal(
+        chat.at(-1).textContent,
+        "Setup complete: unknown model on unknown endpoint over WebSocket."
+    );
+
+    // 3. Valid trimmed model, endpoint, and sessionId render cleanly.
+    api.resolvedModel = "  gemini-3.8-live  ";
+    api.endPoint = "  prod-us-rep ";
+    context.handleReceiveResponse({ type: "SETUP COMPLETE", sessionId: "  sess-42  " });
+    assert.equal(element("server-session-id").textContent, "sess-42");
+    assert.equal(
+        chat.at(-1).textContent,
+        "Setup complete: gemini-3.8-live on prod-us-rep over WebSocket, session sess-42."
+    );
+});
+
+test("blobToBase64() rejects instead of hanging when reader.result or reader.error getters throw", async () => {
+    const makeThrowingReader = (mode) =>
+        class ThrowingFileReader {
+            get result() {
+                if (mode === "onload") throw new Error("result getter boom");
+                return "";
+            }
+            get error() {
+                if (mode === "onerror" || mode === "onabort") throw new Error(`${mode} getter boom`);
+                return null;
+            }
+            readAsDataURL() {
+                queueMicrotask(() => {
+                    if (mode === "onload") this.onload();
+                    else if (mode === "onerror") this.onerror();
+                    else if (mode === "onabort") this.onabort();
+                });
+            }
+        };
+
+    for (const [mode, expected] of [
+        ["onload", /result getter boom/],
+        ["onerror", /onerror getter boom/],
+        ["onabort", /onabort getter boom/],
+    ]) {
+        const { context } = loadApp({ FileReader: makeThrowingReader(mode) });
+        await assert.rejects(() => context.blobToBase64({}), expected);
+    }
 });
