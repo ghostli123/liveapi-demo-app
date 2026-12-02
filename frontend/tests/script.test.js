@@ -10216,9 +10216,11 @@ test('setAppStatus("disconnected") skips multi-part save label without createEle
         };
         assert.doesNotThrow(() => context.setAppStatus("disconnected"));
         assert.equal(cleared, 1);
-        assert.equal(errors.length, 1);
-        assert.match(errors[0], /append boom/);
-        assert.doesNotMatch(errors[0], /revokeObjectURL/);
+        assert.equal(errors.length, 2);
+        for (const err of errors) {
+            assert.match(err, /append boom/);
+            assert.doesNotMatch(err, /revokeObjectURL/);
+        }
     }
 });
 
@@ -12876,4 +12878,214 @@ test("handleSessionResumptionReconnect() guards throwing onErrorMessage, latestR
     assert.equal(onErrorReads, 1);
     assert.equal(onErrorThis, app4.api);
     assert.deepEqual(reportedMessages, ["Could not resume the session: mse single read boom"]);
+});
+
+test('offersValue() guards throwing Symbol.iterator and setAppStatus("disconnected") isolates multi-part recording link failures', () => {
+    // 1. Throwing options[Symbol.iterator] getter returns false instead of escaping offersValue().
+    {
+        const { context } = loadApp();
+        const hostileOptions = {};
+        Object.defineProperty(hostileOptions, Symbol.iterator, {
+            get() {
+                throw new Error("iterator getter boom");
+            },
+        });
+        assert.equal(context.offersValue({ options: hostileOptions }, "ok"), false);
+    }
+
+    // 2. Non-array ChatState.savedVideoLinks resets to an array, keeps all links live, and tracks them for release.
+    {
+        const created = [];
+        const revoked = [];
+        const lines = [];
+        const errors = [];
+        const { context, element } = loadApp({
+            console: { error: (...args) => errors.push(args.join(" ")), warn() {}, log() {} },
+            URL: {
+                createObjectURL(blob) {
+                    const url = `blob:${created.length + 1}`;
+                    created.push({ blob, url });
+                    return url;
+                },
+                revokeObjectURL(url) {
+                    revoked.push(url);
+                },
+            },
+        });
+        element("text-chat").appendChild = (node) => {
+            node.children = [];
+            node.append = (...items) => node.children.push(...items.filter((x) => typeof x !== "string"));
+            lines.push(node);
+        };
+        context.ChatState.savedVideoLinks = null;
+        context.AppState.liveVideoOutputManager = {
+            getRecordings: () => ["part1", "part2"],
+            clearRecordedChunks() {},
+        };
+        assert.doesNotThrow(() => context.setAppStatus("disconnected"));
+        assert.equal(errors.length, 0);
+        assert.equal(lines.length, 1);
+        assert.equal(lines[0].children.length, 2);
+        assert.deepEqual(
+            lines[0].children.map((c) => c.href),
+            ["blob:1", "blob:2"]
+        );
+        assert.deepEqual(revoked, []);
+        assert.equal(Array.isArray(context.ChatState.savedVideoLinks), true);
+        assert.equal(context.ChatState.savedVideoLinks.length, 2);
+        context.releaseSavedVideoLinks();
+        assert.deepEqual(revoked, ["blob:1", "blob:2"]);
+    }
+
+    // 3. Frozen ChatState.savedVideoLinks falls back to a fresh array without revoking appended links.
+    {
+        const revoked = [];
+        const lines = [];
+        const { context, element } = loadApp({
+            URL: {
+                createObjectURL: (blob) => `blob:${blob}`,
+                revokeObjectURL: (url) => revoked.push(url),
+            },
+        });
+        element("text-chat").appendChild = (node) => {
+            node.children = [];
+            node.append = (...items) => node.children.push(...items.filter((x) => typeof x !== "string"));
+            lines.push(node);
+        };
+        context.ChatState.savedVideoLinks = Object.freeze([]);
+        context.AppState.liveVideoOutputManager = {
+            getRecordings: () => ["p1", "p2"],
+            clearRecordedChunks() {},
+        };
+        assert.doesNotThrow(() => context.setAppStatus("disconnected"));
+        assert.equal(lines[0].children.length, 2);
+        assert.deepEqual(revoked, []);
+        assert.equal(context.ChatState.savedVideoLinks.length, 2);
+        context.releaseSavedVideoLinks();
+        assert.deepEqual(revoked, ["blob:p1", "blob:p2"]);
+    }
+
+    // 4. Unwritable ChatState.savedVideoLinks logs tracking error without revoking appended links or aborting remaining parts.
+    {
+        const revoked = [];
+        const lines = [];
+        const errors = [];
+        const { context, element } = loadApp({
+            console: { error: (...args) => errors.push(args.join(" ")), warn() {}, log() {} },
+            URL: {
+                createObjectURL: (blob) => `blob:${blob}`,
+                revokeObjectURL: (url) => revoked.push(url),
+            },
+        });
+        element("text-chat").appendChild = (node) => {
+            node.children = [];
+            node.append = (...items) => node.children.push(...items.filter((x) => typeof x !== "string"));
+            lines.push(node);
+        };
+        Object.defineProperty(context.ChatState, "savedVideoLinks", {
+            configurable: true,
+            get() {
+                return null;
+            },
+            set() {
+                throw new Error("savedVideoLinks readonly");
+            },
+        });
+        context.AppState.liveVideoOutputManager = {
+            getRecordings: () => ["p1", "p2"],
+            clearRecordedChunks() {},
+        };
+        assert.doesNotThrow(() => context.setAppStatus("disconnected"));
+        assert.equal(lines[0].children.length, 2);
+        assert.deepEqual(revoked, []);
+        assert.equal(errors.length, 2);
+        assert.match(errors[0], /savedVideoLinks readonly/);
+    }
+
+    // 5. Throwing URL.revokeObjectURL getter on part 1 preserves the original append error and still offers part 2.
+    {
+        const lines = [];
+        const errors = [];
+        let cleared = 0;
+        let appendCalls = 0;
+        const fakeUrl = {
+            createObjectURL: (blob) => `blob:${blob}`,
+        };
+        Object.defineProperty(fakeUrl, "revokeObjectURL", {
+            get() {
+                throw new Error("revoke getter boom");
+            },
+        });
+        const { context, element } = loadApp({
+            console: { error: (...args) => errors.push(args.join(" ")), warn() {}, log() {} },
+            URL: fakeUrl,
+        });
+        element("text-chat").appendChild = (node) => {
+            node.children = [];
+            node.append = (...items) => {
+                appendCalls++;
+                if (appendCalls === 1) throw new Error("part1 append boom");
+                node.children.push(...items.filter((x) => typeof x !== "string"));
+            };
+            lines.push(node);
+        };
+        context.AppState.liveVideoOutputManager = {
+            getRecordings: () => ["part1", "part2"],
+            clearRecordedChunks: () => {
+                cleared++;
+            },
+        };
+        assert.doesNotThrow(() => context.setAppStatus("disconnected"));
+        assert.equal(cleared, 1);
+        assert.equal(errors.length, 1);
+        assert.match(errors[0], /part1 append boom/);
+        assert.doesNotMatch(errors[0], /revoke getter boom/);
+        assert.equal(lines[0].children.length, 1);
+        assert.equal(lines[0].children[0].href, "blob:part2");
+        assert.equal(lines[0].children[0].textContent, "part 2");
+        assert.equal(context.ChatState.savedVideoLinks.length, 1);
+    }
+
+    // 6. Per-part createObjectURL or append failure revokes only failed unappended URLs and continues offering later parts.
+    {
+        const revoked = [];
+        const lines = [];
+        const errors = [];
+        const { context, element } = loadApp({
+            console: { error: (...args) => errors.push(args.join(" ")), warn() {}, log() {} },
+            URL: {
+                createObjectURL(blob) {
+                    if (blob === "bad-create") throw new Error("createObjectURL boom");
+                    return `blob:${blob}`;
+                },
+                revokeObjectURL(url) {
+                    revoked.push(url);
+                },
+            },
+        });
+        element("text-chat").appendChild = (node) => {
+            node.children = [];
+            node.append = (...items) => {
+                const anchor = items.find((x) => x && typeof x === "object");
+                if (anchor && anchor.href === "blob:bad-append") {
+                    throw new Error("append part2 boom");
+                }
+                node.children.push(...items.filter((x) => typeof x !== "string"));
+            };
+            lines.push(node);
+        };
+        context.AppState.liveVideoOutputManager = {
+            getRecordings: () => ["bad-create", "bad-append", "good-part3"],
+            clearRecordedChunks() {},
+        };
+        assert.doesNotThrow(() => context.setAppStatus("disconnected"));
+        assert.deepEqual(revoked, ["blob:bad-append"]);
+        assert.equal(errors.length, 2);
+        assert.match(errors[0], /createObjectURL boom/);
+        assert.match(errors[1], /append part2 boom/);
+        assert.equal(lines[0].children.length, 1);
+        assert.equal(lines[0].children[0].href, "blob:good-part3");
+        assert.equal(lines[0].children[0].textContent, "part 3");
+        assert.equal(context.ChatState.savedVideoLinks.length, 1);
+    }
 });

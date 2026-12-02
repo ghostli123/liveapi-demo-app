@@ -633,8 +633,8 @@ function offersValue(element, value) {
         return false;
     }
     if (!options) return true;
-    if (typeof options[Symbol.iterator] !== "function") return false;
     try {
+        if (typeof options[Symbol.iterator] !== "function") return false;
         for (const option of options) {
             try {
                 if (option && typeof option === "object" && option.value === value) {
@@ -3235,28 +3235,48 @@ function setAppStatus(status) {
                         const line = addMessageToChat("Saved avatar video:", "system");
                         if (line && typeof line.append === "function") {
                             for (let i = 0; i < recordings.length; i++) {
-                                const link = document.createElement("a");
-                                if (!link) continue;
-                                const url = URL.createObjectURL(recordings[i]);
+                                /** @type {string | null} */
+                                let url = null;
+                                let appended = false;
                                 try {
+                                    const link = document.createElement("a");
+                                    if (!link) continue;
+                                    url = URL.createObjectURL(recordings[i]);
                                     link.href = url;
                                     link.download = `received_video_${stamp}_part${i + 1}.mp4`;
                                     link.textContent = `part ${i + 1}`;
                                     line.append(" ", link);
-                                    ChatState.savedVideoLinks.push(link);
-                                } catch (error) {
-                                    if (
-                                        typeof URL !== "undefined" &&
-                                        URL &&
-                                        typeof URL.revokeObjectURL === "function"
-                                    ) {
+                                    appended = true;
+                                    try {
+                                        if (!Array.isArray(ChatState.savedVideoLinks)) {
+                                            ChatState.savedVideoLinks = [];
+                                        }
+                                        ChatState.savedVideoLinks.push(link);
+                                    } catch {
                                         try {
-                                            URL.revokeObjectURL(url);
+                                            const existing = Array.isArray(ChatState.savedVideoLinks)
+                                                ? ChatState.savedVideoLinks
+                                                : [];
+                                            ChatState.savedVideoLinks = [...existing, link];
+                                        } catch (trackError) {
+                                            console.error("Failed to track saved avatar video link:", trackError);
+                                        }
+                                    }
+                                } catch (error) {
+                                    if (url && !appended) {
+                                        try {
+                                            if (
+                                                typeof URL !== "undefined" &&
+                                                URL &&
+                                                typeof URL.revokeObjectURL === "function"
+                                            ) {
+                                                URL.revokeObjectURL(url);
+                                            }
                                         } catch {
                                             // Ignore revocation errors during cleanup.
                                         }
                                     }
-                                    throw error;
+                                    console.error("Failed to save avatar video:", error);
                                 }
                             }
                         }
