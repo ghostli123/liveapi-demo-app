@@ -437,8 +437,26 @@ function stopStreamTracks(stream, label) {
         console.error(`Error reading ${label} stream tracks:`, error);
         return;
     }
-    if (!tracks) return;
-    for (const track of tracks) {
+    if (!tracks || typeof tracks !== "object") return;
+    let iterator;
+    try {
+        if (typeof tracks[Symbol.iterator] !== "function") return;
+        iterator = tracks[Symbol.iterator]();
+    } catch (error) {
+        console.error(`Error iterating ${label} stream tracks:`, error);
+        return;
+    }
+    if (!iterator || typeof iterator.next !== "function") return;
+    while (true) {
+        let step;
+        try {
+            step = iterator.next();
+        } catch (error) {
+            console.error(`Error iterating ${label} stream tracks:`, error);
+            return;
+        }
+        if (!step || step.done) break;
+        const track = step.value;
         if (!track || typeof track.stop !== "function") continue;
         try {
             track.stop();
@@ -762,7 +780,7 @@ class MicLevelMeter {
             analyser.fftSize = 512;
             context.createMediaStreamSource(stream).connect(analyser);
             const samples = new Float32Array(analyser.fftSize);
-            const tick = () => {
+            const runTick = () => {
                 if (this.context !== context) return;
                 if (readAudioContextState(context) === "closed") {
                     this.stop();
@@ -779,11 +797,27 @@ class MicLevelMeter {
                     if (readAudioContextState(this.context) === "closed") {
                         this.stop();
                     } else {
-                        this.frame = requestAnimationFrame(tick);
+                        this.frame = requestAnimationFrame(onFrame);
                     }
                 }
             };
-            tick();
+            const onFrame = () => {
+                if (this.context !== context) return;
+                this.frame = null;
+                try {
+                    runTick();
+                } catch (error) {
+                    console.error("Error in MicLevelMeter tick:", error);
+                    if (this.context === context) {
+                        try {
+                            this.stop();
+                        } catch {
+                            // Keep AudioContext closed even if rollback onLevel(0) also throws.
+                        }
+                    }
+                }
+            };
+            runTick();
         } catch (error) {
             if (this.generation === generation) {
                 try {
@@ -1684,9 +1718,19 @@ class LiveVideoOutputManager {
 
     /** Closes the current stream's recording; each stream is its own MP4. */
     finishRecording() {
-        if (this.recordedChunks.length > 0) {
-            this.finishedRecordings.push(new Blob(this.recordedChunks, { type: "video/mp4" }));
+        if (!Array.isArray(this.recordedChunks)) {
             this.recordedChunks = [];
+            return;
+        }
+        if (this.recordedChunks.length === 0) return;
+        const chunks = this.recordedChunks;
+        this.recordedChunks = [];
+        try {
+            const recording = new Blob(chunks, { type: "video/mp4" });
+            if (!Array.isArray(this.finishedRecordings)) this.finishedRecordings = [];
+            this.finishedRecordings.push(recording);
+        } catch (error) {
+            console.error("Error finalizing avatar video recording:", error);
         }
     }
 
@@ -1991,19 +2035,56 @@ class G3RtcWebRtcManager {
                 : WEBRTC_ICE_GATHERING_TIMEOUT_MS;
         const pc = this.pc;
         return /** @type {Promise<void>} */ (new Promise((resolve) => {
-            const finish = () => {
-                clearTimeout(timer);
-                pc.removeEventListener("icegatheringstatechange", checkState);
-                this.onSendersDropped.delete(finish);
-                resolve();
-            };
-            const timer = setTimeout(finish, effectiveTimeoutMs);
+            let settled = false;
+            /** @type {ReturnType<typeof setTimeout> | null} */
+            let timer = null;
             const checkState = () => {
-                if (this.pc !== pc || pc.iceGatheringState === "complete") {
+                if (this.pc !== pc) {
+                    finish();
+                    return;
+                }
+                let state;
+                try {
+                    state = pc.iceGatheringState;
+                } catch {
+                    finish();
+                    return;
+                }
+                if (state === "complete") {
                     finish();
                 }
             };
-            pc.addEventListener("icegatheringstatechange", checkState);
+            const finish = () => {
+                if (settled) return;
+                settled = true;
+                if (timer !== null) {
+                    clearTimeout(timer);
+                    timer = null;
+                }
+                this.onSendersDropped.delete(finish);
+                try {
+                    if (typeof pc.removeEventListener === "function") {
+                        pc.removeEventListener("icegatheringstatechange", checkState);
+                    }
+                } catch (error) {
+                    console.warn("[WebRTC] Error removing icegatheringstatechange listener:", error);
+                } finally {
+                    resolve();
+                }
+            };
+            if (typeof pc.addEventListener !== "function") {
+                resolve();
+                return;
+            }
+            try {
+                pc.addEventListener("icegatheringstatechange", checkState);
+            } catch (error) {
+                console.warn("[WebRTC] Error listening for icegatheringstatechange:", error);
+                resolve();
+                return;
+            }
+            if (settled) return;
+            timer = setTimeout(finish, effectiveTimeoutMs);
             this.onSendersDropped.add(finish);
         }));
     }

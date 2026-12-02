@@ -8401,3 +8401,418 @@ test("LiveAudioInputManager.recordChunk() clears pcmData before encoding so btoa
     flakyMgr.pcmData = null;
     assert.doesNotThrow(() => flakyMgr.recordChunk());
 });
+
+test("stopStreamTracks() guards non-iterable getTracks() and throwing iterators without aborting teardown", () => {
+    const errors = [];
+    const { stopStreamTracks, LiveAudioInputManager, G3RtcWebRtcManager } = loadScript(
+        "live-media-manager.js",
+        ["stopStreamTracks", "LiveAudioInputManager", "G3RtcWebRtcManager"],
+        {
+            clearInterval() {},
+            document: {
+                getElementById: () => ({ textContent: "" }),
+            },
+            console: {
+                log() {},
+                warn() {},
+                error: (...args) => errors.push(args),
+            },
+        }
+    );
+
+    // 1. Non-iterable objects, primitives, and throwing iterators never throw; valid tracks yielded before a throw still stop.
+    assert.doesNotThrow(() => stopStreamTracks({ getTracks: () => ({}) }, "test"));
+    assert.doesNotThrow(() => stopStreamTracks({ getTracks: () => 42 }, "test"));
+    assert.doesNotThrow(() => stopStreamTracks({ getTracks: () => "abc" }, "test"));
+    assert.doesNotThrow(() =>
+        stopStreamTracks(
+            {
+                getTracks: () => ({
+                    get [Symbol.iterator]() {
+                        throw new Error("iterator getter boom");
+                    },
+                }),
+            },
+            "test"
+        )
+    );
+    let firstTrackStopped = 0;
+    assert.doesNotThrow(() =>
+        stopStreamTracks(
+            {
+                getTracks: () => ({
+                    [Symbol.iterator]() {
+                        let i = 0;
+                        return {
+                            next() {
+                                if (i++ === 0) {
+                                    return {
+                                        done: false,
+                                        value: {
+                                            stop() {
+                                                firstTrackStopped++;
+                                            },
+                                        },
+                                    };
+                                }
+                                throw new Error("iterator next boom");
+                            },
+                        };
+                    },
+                }),
+            },
+            "test"
+        )
+    );
+    assert.equal(firstTrackStopped, 1);
+    assert.ok(errors.length >= 2);
+
+    // 2. LiveAudioInputManager.disconnectMicrophone() still closes AudioContext.
+    const badStream = { getTracks: () => ({}) };
+    let contextClosed = 0;
+    const audioMgr = new LiveAudioInputManager();
+    audioMgr.stream = badStream;
+    audioMgr.audioContext = {
+        state: "running",
+        close() {
+            contextClosed++;
+            return Promise.resolve();
+        },
+    };
+    assert.doesNotThrow(() => audioMgr.disconnectMicrophone());
+    assert.equal(audioMgr.stream, null);
+    assert.equal(audioMgr.audioContext, null);
+    assert.equal(contextClosed, 1);
+
+    // 3. G3RtcWebRtcManager.close() still closes dataChannel, pc, and wakes onSendersDropped.
+    let pcClosed = 0;
+    let dcClosed = 0;
+    let droppedWoken = 0;
+    const rtc = new G3RtcWebRtcManager(null);
+    rtc.micStream = badStream;
+    rtc.dataChannel = {
+        close() {
+            dcClosed++;
+        },
+    };
+    rtc.pc = {
+        close() {
+            pcClosed++;
+        },
+    };
+    rtc.onSendersDropped.add(() => droppedWoken++);
+    assert.doesNotThrow(() => rtc.close({ keepLocalMedia: false }));
+    assert.equal(rtc.micStream, null);
+    assert.equal(rtc.dataChannel, null);
+    assert.equal(rtc.pc, null);
+    assert.equal(dcClosed, 1);
+    assert.equal(pcClosed, 1);
+    assert.equal(droppedWoken, 1);
+});
+
+test("G3RtcWebRtcManager.waitForIceGathering() resolves and cleans up if listener or state APIs throw", async () => {
+    const warnings = [];
+    let activeTimers = new Map();
+    let nextTimerId = 1;
+    const { G3RtcWebRtcManager } = loadScript("live-media-manager.js", ["G3RtcWebRtcManager"], {
+        setTimeout: (fn) => {
+            const id = nextTimerId++;
+            activeTimers.set(id, fn);
+            return id;
+        },
+        clearTimeout: (id) => {
+            activeTimers.delete(id);
+        },
+        console: {
+            log() {},
+            warn: (...args) => warnings.push(args),
+            error() {},
+        },
+    });
+
+    // 1. removeEventListener throwing during close() still clears timer, onSendersDropped, and resolves.
+    const rtcClose = new G3RtcWebRtcManager(null);
+    rtcClose.pc = {
+        iceGatheringState: "gathering",
+        addEventListener() {},
+        removeEventListener() {
+            throw new Error("removeEventListener boom");
+        },
+        close() {},
+    };
+    let closeResolved = false;
+    const pClose = rtcClose.waitForIceGathering(500).then(() => {
+        closeResolved = true;
+    });
+    assert.equal(activeTimers.size, 1);
+    assert.equal(rtcClose.onSendersDropped.size, 1);
+    rtcClose.close();
+    await pClose;
+    assert.equal(closeResolved, true);
+    assert.equal(activeTimers.size, 0);
+    assert.equal(rtcClose.onSendersDropped.size, 0);
+
+    // 2. removeEventListener throwing on icegatheringstatechange still removes from onSendersDropped and resolves once.
+    let onStateChange = null;
+    let removeCalls = 0;
+    const rtcEvent = new G3RtcWebRtcManager(null);
+    rtcEvent.pc = {
+        iceGatheringState: "gathering",
+        addEventListener(_ev, fn) {
+            onStateChange = fn;
+        },
+        removeEventListener() {
+            removeCalls++;
+            throw new Error("removeEventListener event boom");
+        },
+    };
+    let eventResolved = false;
+    const pEvent = rtcEvent.waitForIceGathering(500).then(() => {
+        eventResolved = true;
+    });
+    assert.equal(rtcEvent.onSendersDropped.size, 1);
+    rtcEvent.pc.iceGatheringState = "complete";
+    assert.doesNotThrow(() => onStateChange());
+    // A duplicate event after settling is ignored.
+    assert.doesNotThrow(() => onStateChange());
+    await pEvent;
+    assert.equal(eventResolved, true);
+    assert.equal(removeCalls, 1);
+    assert.equal(activeTimers.size, 0);
+    assert.equal(rtcEvent.onSendersDropped.size, 0);
+
+    // 3. Throwing or missing addEventListener resolves without leaking timers or onSendersDropped.
+    const rtcBadAdd = new G3RtcWebRtcManager(null);
+    rtcBadAdd.pc = {
+        iceGatheringState: "gathering",
+        addEventListener() {
+            throw new Error("addEventListener boom");
+        },
+    };
+    await assert.doesNotReject(() => rtcBadAdd.waitForIceGathering(500));
+    assert.equal(activeTimers.size, 0);
+    assert.equal(rtcBadAdd.onSendersDropped.size, 0);
+
+    const rtcNoAdd = new G3RtcWebRtcManager(null);
+    rtcNoAdd.pc = { iceGatheringState: "gathering" };
+    await assert.doesNotReject(() => rtcNoAdd.waitForIceGathering(500));
+    assert.equal(activeTimers.size, 0);
+    assert.equal(rtcNoAdd.onSendersDropped.size, 0);
+
+    // 4. Throwing iceGatheringState getter during event settles and cleans up cleanly.
+    let stateGetterThrows = false;
+    let stateListener = null;
+    const rtcBadState = new G3RtcWebRtcManager(null);
+    rtcBadState.pc = {
+        get iceGatheringState() {
+            if (stateGetterThrows) throw new Error("state getter boom");
+            return "gathering";
+        },
+        addEventListener(_ev, fn) {
+            stateListener = fn;
+        },
+        removeEventListener() {},
+    };
+    const pBadState = rtcBadState.waitForIceGathering(500);
+    stateGetterThrows = true;
+    assert.doesNotThrow(() => stateListener());
+    await pBadState;
+    assert.equal(activeTimers.size, 0);
+    assert.equal(rtcBadState.onSendersDropped.size, 0);
+    assert.ok(warnings.length >= 3);
+});
+
+test("LiveVideoOutputManager.finishRecording() drains recordedChunks before new Blob() and survives Blob throws", () => {
+    const errors = [];
+    let shouldFailBlob = true;
+    const createdMediaSources = [];
+    const { LiveVideoOutputManager } = loadScript("live-media-manager.js", ["LiveVideoOutputManager"], {
+        Blob: class FakeBlob {
+            constructor(parts, opts) {
+                if (shouldFailBlob) throw new Error("Blob allocation failed");
+                this.parts = parts;
+                this.type = opts?.type;
+            }
+        },
+        URL: {
+            createObjectURL: () => "blob:test-stream",
+            revokeObjectURL: () => {},
+        },
+        document: {
+            getElementById: (id) => (id === "video_player" ? { style: {}, addEventListener() {}, play: () => Promise.resolve() } : null),
+        },
+        window: {
+            MediaSource: class FakeMediaSource {
+                constructor() {
+                    createdMediaSources.push(this);
+                }
+                static isTypeSupported() {
+                    return true;
+                }
+                addEventListener() {}
+            },
+        },
+        console: {
+            log() {},
+            warn() {},
+            error: (...args) => errors.push(args),
+        },
+    });
+
+    // 1. Direct finishRecording() clears chunks on Blob throw and does not block subsequent initMediaSource().
+    const mgr = new LiveVideoOutputManager();
+    mgr.recordedChunks.push(new ArrayBuffer(1024));
+    assert.doesNotThrow(() => mgr.finishRecording());
+    assert.equal(mgr.recordedChunks.length, 0);
+    assert.equal(mgr.finishedRecordings.length, 0);
+    assert.doesNotThrow(() => mgr.initMediaSource());
+    assert.equal(createdMediaSources.length, 1);
+    assert.equal(mgr.mediaSource, createdMediaSources[0]);
+
+    // 2. recordChunk() hitting maxRecordedBytes still clears chunks and notifies onRecordingLimit when Blob throws.
+    const limitNotices = [];
+    mgr.maxRecordedBytes = 512;
+    mgr.onRecordingLimit = (msg) => limitNotices.push(msg);
+    mgr.recordedChunks.push(new ArrayBuffer(256));
+    mgr.recordedBytes = 256;
+    assert.doesNotThrow(() => mgr.recordChunk(new ArrayBuffer(512)));
+    assert.equal(mgr.recordingLimitReached, true);
+    assert.equal(mgr.recordedChunks.length, 0);
+    assert.equal(limitNotices.length, 1);
+
+    // 3. getRecordings() preserves earlier completed recordings even if finalizing the latest stream throws.
+    shouldFailBlob = false;
+    mgr.recordedChunks.push(new ArrayBuffer(128));
+    mgr.finishRecording();
+    assert.equal(mgr.finishedRecordings.length, 1);
+    shouldFailBlob = true;
+    mgr.recordedChunks.push(new ArrayBuffer(128));
+    const recordings = mgr.getRecordings();
+    assert.equal(recordings.length, 1);
+    assert.equal(mgr.recordedChunks.length, 0);
+
+    // 4. Non-array recordedChunks is normalized without throwing.
+    mgr.recordedChunks = null;
+    assert.doesNotThrow(() => mgr.finishRecording());
+    assert.ok(Array.isArray(mgr.recordedChunks));
+    assert.ok(errors.length >= 3);
+});
+
+test("MicLevelMeter closes its AudioContext and clears frame when an animation-frame tick throws", () => {
+    const errors = [];
+    const contexts = [];
+    let rafQueue = [];
+    let nextFrameId = 100;
+    let failGetFloat = false;
+    let failNextRaf = false;
+
+    class FakeAudioContext {
+        constructor() {
+            this.state = "running";
+            this.closed = 0;
+            contexts.push(this);
+        }
+        createAnalyser() {
+            return {
+                fftSize: 512,
+                getFloatTimeDomainData(arr) {
+                    if (failGetFloat) throw new Error("analyser boom");
+                    arr.fill(0.25);
+                },
+            };
+        }
+        createMediaStreamSource() {
+            return { connect() {} };
+        }
+        close() {
+            this.closed++;
+            this.state = "closed";
+            return Promise.resolve();
+        }
+    }
+
+    const { MicLevelMeter } = loadScript("live-media-manager.js", ["MicLevelMeter"], {
+        window: { AudioContext: FakeAudioContext },
+        requestAnimationFrame: (cb) => {
+            if (failNextRaf) {
+                failNextRaf = false;
+                throw new Error("rAF schedule boom");
+            }
+            const id = nextFrameId++;
+            rafQueue.push({ id, cb });
+            return id;
+        },
+        cancelAnimationFrame: (id) => {
+            rafQueue = rafQueue.filter((entry) => entry.id !== id);
+        },
+        console: {
+            log() {},
+            warn() {},
+            error: (...args) => errors.push(args),
+        },
+    });
+
+    // 1. onLevel throwing on an animation frame (and even during rollback onLevel(0)) closes context and clears frame.
+    let calls = 0;
+    const meter = new MicLevelMeter(() => {
+        calls++;
+        if (calls === 3) throw new Error("onLevel rAF boom");
+        if (calls === 4) throw new Error("rollback zero boom");
+    });
+    meter.start({});
+    assert.equal(calls, 2);
+    assert.equal(meter.frame, 100);
+    const firstFrame = rafQueue.shift();
+    assert.doesNotThrow(() => firstFrame.cb());
+    assert.equal(contexts[0].closed, 1);
+    assert.equal(meter.context, null);
+    assert.equal(meter.frame, null);
+    assert.equal(meter.stopping, false);
+    assert.equal(rafQueue.length, 0);
+
+    // 2. analyser.getFloatTimeDomainData() throwing on an animation frame also stops and closes cleanly.
+    const levels2 = [];
+    const meter2 = new MicLevelMeter((lvl) => levels2.push(lvl));
+    meter2.start({});
+    const frame2 = rafQueue.shift();
+    failGetFloat = true;
+    assert.doesNotThrow(() => frame2.cb());
+    failGetFloat = false;
+    assert.equal(contexts[1].closed, 1);
+    assert.equal(meter2.context, null);
+    assert.equal(meter2.frame, null);
+    assert.equal(levels2.at(-1), 0);
+
+    // 3. requestAnimationFrame() throwing on an animation frame closes context and leaves frame null.
+    const meter3 = new MicLevelMeter(() => {});
+    meter3.start({});
+    const frame3 = rafQueue.shift();
+    failNextRaf = true;
+    assert.doesNotThrow(() => frame3.cb());
+    assert.equal(contexts[2].closed, 1);
+    assert.equal(meter3.context, null);
+    assert.equal(meter3.frame, null);
+
+    // 4. Re-entrant start() inside onLevel followed by a throw on rAF does not tear down the newer context.
+    let restartCalls = 0;
+    const meter4 = new MicLevelMeter(() => {
+        restartCalls++;
+        if (restartCalls === 3) {
+            meter4.start({});
+            throw new Error("throw after restart");
+        }
+    });
+    meter4.start({});
+    const oldContext = meter4.context;
+    const frame4 = rafQueue.shift();
+    assert.doesNotThrow(() => frame4.cb());
+    assert.equal(oldContext.closed, 1);
+    assert.notEqual(meter4.context, null);
+    assert.notEqual(meter4.context, oldContext);
+    assert.equal(meter4.context.closed, 0);
+    assert.notEqual(meter4.frame, null);
+    meter4.stop();
+    assert.equal(meter4.context, null);
+    assert.equal(meter4.frame, null);
+    assert.ok(errors.length >= 4);
+});
