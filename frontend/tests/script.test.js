@@ -186,6 +186,8 @@ function loadApp(globals = {}, { radios = [] } = {}) {
         "simulateFunctionResponse",
         "getResponseModalityRadios",
         "getSelectedResponseModality",
+        "formatMegabytes",
+        "formatKilobytes",
         "setAvatarImage",
         "activeFunctionCalls",
         "pendingFunctionCalls",
@@ -9533,4 +9535,196 @@ test("handleReceiveResponse() case VIDEO guards missing playVideoChunk() and non
     context.AppState.geminiLiveApi.transportMode = "webrtc";
     context.handleReceiveResponse({ type: "VIDEO", data: "DDDD", mimeType: "image/jpeg" });
     assert.equal(received.length, 2);
+});
+
+test("onErrorMessage and onIdleTimeout still show the modal when chat writes throw", () => {
+    const errors = [];
+    const { context, element } = loadSession({
+        console: {
+            log() {},
+            warn() {},
+            error(...args) {
+                errors.push(args.map(String).join(" "));
+            },
+        },
+    });
+    const dialogs = recordDialogs(context);
+    const textChat = element("text-chat");
+    textChat.appendChild = () => {
+        throw new Error("chat append boom");
+    };
+
+    assert.doesNotThrow(() => context.AppState.geminiLiveApi.onErrorMessage("Connection failed"));
+    assert.deepEqual(dialogs.splice(0), ["Connection failed"]);
+    assert.equal(element("disconnected").hidden, false);
+
+    // Re-enter connected state and verify onIdleTimeout also reaches showModal().
+    context.setAppStatus("connected");
+    assert.doesNotThrow(() => context.AppState.geminiLiveApi.onIdleTimeout("Idle timeout"));
+    assert.deepEqual(dialogs.splice(0), ["Idle timeout"]);
+    assert.equal(element("disconnected").hidden, false);
+    assert.ok(errors.some((line) => line.includes("report error in chat")));
+    assert.ok(errors.some((line) => line.includes("report idle timeout in chat")));
+});
+
+test("restoreSettings() isolates throwing checkbox and radio getters/setters/listeners", async () => {
+    const warnings = [];
+    const items = new Map([
+        [
+            SETTINGS_KEY,
+            JSON.stringify({
+                enableAvatarMode: true,
+                inputTranscript: true,
+                responseModality: "TEXT",
+                liveApiModel: "gemini-3.8-live",
+                envApiHost: "prod",
+                transportMode: "webrtc",
+                preferredTransport: "webrtc",
+            }),
+        ],
+    ]);
+    const radioThrow = fakeElement("radio-throw");
+    Object.defineProperty(radioThrow, "value", {
+        configurable: true,
+        get() {
+            throw new Error("radio value boom");
+        },
+    });
+    const radioGood = fakeElement("radio-text");
+    radioGood.value = "TEXT";
+    radioGood.checked = false;
+    const radioBadSet = fakeElement("radio-audio");
+    radioBadSet.value = "AUDIO";
+    Object.defineProperty(radioBadSet, "checked", {
+        configurable: true,
+        get() {
+            return false;
+        },
+        set() {
+            throw new Error("radio checked boom");
+        },
+    });
+    radioBadSet.addEventListener = () => {
+        throw new Error("radio listener boom");
+    };
+
+    const { context, element } = loadApp(
+        {
+            localStorage: fakeStorage(items),
+            console: {
+                log() {},
+                warn(...args) {
+                    warnings.push(args.map(String).join(" "));
+                },
+                error() {},
+            },
+        },
+        { radios: [radioThrow, radioGood, radioBadSet] }
+    );
+
+    const badCheckbox = element("enableAvatarMode");
+    Object.defineProperty(badCheckbox, "checked", {
+        configurable: true,
+        get() {
+            return false;
+        },
+        set() {
+            throw new Error("checkbox set boom");
+        },
+    });
+    badCheckbox.addEventListener = () => {
+        throw new Error("checkbox listener boom");
+    };
+
+    element("liveApiModel").options = [{ value: "gemini-3.8-live" }];
+    element("envApiHost").options = [{ value: "prod" }, { value: "prod-us-rep" }];
+    element("transportMode").options = [{ value: "webrtc" }, { value: "websocket" }];
+    element("transportMode").value = "webrtc";
+
+    await assert.doesNotReject(() => context.restoreSettings());
+
+    // Subsequent checkboxes, valid radios, fields, transport sync, and saveSettings() still ran.
+    assert.equal(element("inputTranscript").checked, true);
+    assert.equal(element("inputTranscript").listeners.change.length, 1);
+    assert.equal(radioGood.checked, true);
+    assert.equal(radioGood.listeners.change.length, 1);
+    assert.equal(element("liveApiModel").value, "gemini-3.8-live");
+    assert.equal(element("envApiHost").value, "prod");
+    assert.equal(element("transportMode").value, "websocket");
+    assert.equal(context.AppState.preferredTransport, "webrtc");
+    assert.ok(warnings.some((line) => line.includes("enableAvatarMode")));
+    assert.ok(warnings.some((line) => line.includes("responseModality")));
+});
+
+test("upload handlers reject negative, NaN, and Infinity file sizes without reading or formatting Infinity", async () => {
+    const { context } = loadApp({
+        OfflineAudioContext: fakeOfflineAudioContext(12),
+        FileReader: FakeFileReader,
+        GeminiLiveAPI: class extends FakeGeminiLiveAPI {
+            static toFunctionDeclarations = (json) => (Array.isArray(json) ? json : [json]);
+        },
+    });
+    const dialogs = recordDialogs(context);
+
+    // Formatters also guard non-finite or negative numbers directly.
+    assert.equal(context.formatMegabytes(Infinity), "0 MB");
+    assert.equal(context.formatMegabytes(NaN), "0 MB");
+    assert.equal(context.formatMegabytes(-5), "0 MB");
+    assert.equal(context.formatKilobytes(Infinity), "0 KB");
+    assert.equal(context.formatKilobytes(NaN), "0 KB");
+    assert.equal(context.formatKilobytes(-5), "0 KB");
+
+    for (const badSize of [Infinity, -Infinity, NaN, -1, "100"]) {
+        // 1. Avatar upload
+        await context.handleAvatarFileInputChange({
+            target: { value: "a.png", files: [{ name: "a.png", type: "image/png", size: badSize, bytes: "abc" }] },
+        });
+        assert.equal(dialogs.at(-1), 'Could not use "a.png" as the avatar: the image size is invalid.');
+        assert.doesNotMatch(dialogs.at(-1), /Infinity|NaN/);
+
+        // 2. Voice upload (must not call arrayBuffer())
+        let audioRead = false;
+        await context.handleAudioFileInputChange({
+            target: {
+                value: "v.wav",
+                files: [
+                    {
+                        name: "v.wav",
+                        size: badSize,
+                        arrayBuffer: async () => {
+                            audioRead = true;
+                            return new ArrayBuffer(8);
+                        },
+                    },
+                ],
+            },
+        });
+        assert.equal(audioRead, false);
+        assert.equal(dialogs.at(-1), 'Could not use "v.wav" as a voice sample: the file size is invalid.');
+        assert.doesNotMatch(dialogs.at(-1), /Infinity|NaN/);
+
+        // 3. Function declarations upload (must not call text())
+        let fcRead = false;
+        await context.handleFcFileInputChange({
+            target: {
+                value: "fc.json",
+                files: [
+                    {
+                        name: "fc.json",
+                        size: badSize,
+                        text: async () => {
+                            fcRead = true;
+                            return '[{"name":"f"}]';
+                        },
+                    },
+                ],
+            },
+        });
+        assert.equal(fcRead, false);
+        assert.equal(dialogs.at(-1), 'Could not use "fc.json": the file size is invalid.');
+        assert.doesNotMatch(dialogs.at(-1), /Infinity|NaN/);
+    }
+    assert.deepEqual(plainJson(context.AppState.customAvatar), { image: "", mimeType: "image/png" });
+    assert.equal(context.AppState.customVoiceBase64, "");
+    assert.equal(context.AppState.functionCallDefinition, null);
 });

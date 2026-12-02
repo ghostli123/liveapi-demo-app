@@ -182,13 +182,13 @@ function initApplicationManagers() {
     if (api) {
         api.onErrorMessage = (message) => {
             endSession();
-            newErrorMessage(message);
+            runCleanupStep("report error in chat", () => newErrorMessage(message));
             AppUI.showModal(message);
         };
 
         api.onIdleTimeout = (message) => {
             endSession();
-            newSystemMessage(message);
+            runCleanupStep("report idle timeout in chat", () => newSystemMessage(message));
             AppUI.showModal(message);
         };
         api.onReceiveResponse = handleReceiveResponse;
@@ -460,18 +460,47 @@ async function restoreSettings() {
     for (const id of PERSISTED_CHECKBOXES) {
         const element = AppUI.getControl(id);
         if (!element) continue;
-        if (typeof saved[id] === "boolean") element.checked = saved[id];
-        if (typeof element.addEventListener === "function") {
-            element.addEventListener("change", saveSettings);
+        try {
+            if (typeof saved[id] === "boolean") element.checked = saved[id];
+        } catch (error) {
+            console.warn(`Could not restore setting "${id}":`, error);
+        }
+        try {
+            if (typeof element.addEventListener === "function") {
+                element.addEventListener("change", saveSettings);
+            }
+        } catch (error) {
+            console.warn(`Could not listen for changes on "${id}":`, error);
         }
     }
     const radios = [...getResponseModalityRadios()];
     // An unknown saved value would leave every radio unchecked.
-    const restoreModality = radios.some((radio) => radio.value === saved.responseModality);
+    const savedModality =
+        typeof saved.responseModality === "string" && saved.responseModality ? saved.responseModality : null;
+    const restoreModality =
+        savedModality !== null &&
+        radios.some((radio) => {
+            try {
+                return radio.value === savedModality;
+            } catch (error) {
+                console.warn("Could not read responseModality radio value:", error);
+                return false;
+            }
+        });
     for (const radio of radios) {
-        if (restoreModality) radio.checked = radio.value === saved.responseModality;
-        if (typeof radio.addEventListener === "function") {
-            radio.addEventListener("change", saveSettings);
+        if (restoreModality) {
+            try {
+                radio.checked = radio.value === savedModality;
+            } catch (error) {
+                console.warn('Could not restore setting "responseModality":', error);
+            }
+        }
+        try {
+            if (typeof radio.addEventListener === "function") {
+                radio.addEventListener("change", saveSettings);
+            }
+        } catch (error) {
+            console.warn('Could not listen for changes on "responseModality":', error);
         }
     }
     toggleAvatarMode(); // Apply the restored avatar-mode layout.
@@ -1057,14 +1086,40 @@ function formatMinutes(seconds) {
     return `${Math.ceil(seconds / 6) / 10} min`;
 }
 
-/** Rounds up, as above. */
+/**
+ * Rounds up, as above.
+ * @param {number} bytes
+ */
 function formatMegabytes(bytes) {
+    if (typeof bytes !== "number" || !Number.isFinite(bytes) || bytes < 0) return "0 MB";
     return `${Math.ceil(bytes / 104857.6) / 10} MB`;
 }
 
-/** Rounds up, as above. */
+/**
+ * Rounds up, as above.
+ * @param {number} bytes
+ */
 function formatKilobytes(bytes) {
+    if (typeof bytes !== "number" || !Number.isFinite(bytes) || bytes < 0) return "0 KB";
     return `${Math.ceil(bytes / 1024)} KB`;
+}
+
+/**
+ * Validates an optional Blob/File byte size against `maxBytes`.
+ * @param {unknown} size
+ * @param {{ maxBytes: number, kind: string, formatLimit: (bytes: number) => string, allowEmpty?: boolean }} options
+ */
+function validateUploadSize(size, { maxBytes, kind, formatLimit, allowEmpty = false }) {
+    if (size === undefined) return;
+    if (typeof size !== "number" || !Number.isFinite(size) || size < 0) {
+        throw new Error(`the ${kind} size is invalid.`);
+    }
+    if (!allowEmpty && size === 0) {
+        throw new Error(`the ${kind} is empty.`);
+    }
+    if (size > maxBytes) {
+        throw new Error(`it is ${formatLimit(size)}; ${kind}s are limited to ${formatLimit(maxBytes)}.`);
+    }
 }
 
 /** Adds a voice to the Branded Voice dropdown and selects it. */
@@ -1106,14 +1161,11 @@ async function setAvatarImage(blob, name, attempt) {
     if (!AVATAR_IMAGE_TYPES.has(mimeType)) {
         throw new Error("use a PNG, JPEG or WebP image.");
     }
-    if (blob.size === 0) {
-        throw new Error("the image is empty.");
-    }
-    if (blob.size > MAX_AVATAR_IMAGE_BYTES) {
-        throw new Error(
-            `it is ${formatMegabytes(blob.size)}; images are limited to ${formatMegabytes(MAX_AVATAR_IMAGE_BYTES)}.`
-        );
-    }
+    validateUploadSize(blob.size, {
+        maxBytes: MAX_AVATAR_IMAGE_BYTES,
+        kind: "image",
+        formatLimit: formatMegabytes,
+    });
     const base64 = await blobToBase64(blob);
     if (attempt !== AppState.avatarAttempt) return;
     if (!base64) {
@@ -1202,14 +1254,11 @@ async function handleAudioFileInputChange(event) {
     const fileName = safeFileName(file);
 
     try {
-        if (file.size === 0) {
-            throw new Error("the file is empty.");
-        }
-        if (file.size > MAX_VOICE_FILE_BYTES) {
-            throw new Error(
-                `it is ${formatMegabytes(file.size)}; files are limited to ${formatMegabytes(MAX_VOICE_FILE_BYTES)}.`
-            );
-        }
+        validateUploadSize(file.size, {
+            maxBytes: MAX_VOICE_FILE_BYTES,
+            kind: "file",
+            formatLimit: formatMegabytes,
+        });
         const { base64, durationS } = await toVoiceSample(await file.arrayBuffer());
         if (attempt !== AppState.voiceAttempt) return;
         addBrandedVoice(fileName, base64);
@@ -1234,11 +1283,12 @@ async function handleFcFileInputChange(event) {
     const fileName = safeFileName(file);
 
     try {
-        if (file.size > MAX_FC_FILE_BYTES) {
-            throw new Error(
-                `it is ${formatKilobytes(file.size)}; files are limited to ${formatKilobytes(MAX_FC_FILE_BYTES)}.`
-            );
-        }
+        validateUploadSize(file.size, {
+            maxBytes: MAX_FC_FILE_BYTES,
+            kind: "file",
+            formatLimit: formatKilobytes,
+            allowEmpty: true,
+        });
         // Rejects if the file was moved or changed since it was picked. The
         // browsers' messages ("The operation was aborted.") don't say that.
         const text = await file.text().catch((error) => {
