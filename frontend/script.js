@@ -412,11 +412,16 @@ async function restoreSettings() {
     // a WebSocket-only environment returns to it without a change event.
     const transportSelect = AppUI.getControl("transportMode");
     if (transportSelect) {
-        const preferred = saved.preferredTransport;
-        AppState.preferredTransport =
-            typeof preferred === "string" && offersValue(transportSelect, preferred)
-                ? preferred
-                : transportSelect.value;
+        try {
+            const preferred = saved.preferredTransport;
+            const currentTransport = typeof transportSelect.value === "string" ? transportSelect.value : "";
+            AppState.preferredTransport =
+                typeof preferred === "string" && offersValue(transportSelect, preferred)
+                    ? preferred
+                    : currentTransport;
+        } catch (error) {
+            console.warn('Could not restore setting "preferredTransport":', error);
+        }
     }
     const restoredEnv = AppUI.getValue("envApiHost");
     if (isWebSocketOnlyEnvironment(restoredEnv)) {
@@ -431,7 +436,29 @@ async function restoreSettings() {
  * @param {string} value
  */
 function offersValue(element, value) {
-    return !element.options || [...element.options].some((option) => option.value === value);
+    if (!element || typeof element !== "object") return false;
+    let options;
+    try {
+        options = element.options;
+    } catch {
+        return false;
+    }
+    if (!options) return true;
+    if (typeof options[Symbol.iterator] !== "function") return false;
+    try {
+        for (const option of options) {
+            try {
+                if (option && typeof option === "object" && option.value === value) {
+                    return true;
+                }
+            } catch {
+                // Skip unreadable option entries.
+            }
+        }
+    } catch {
+        return false;
+    }
+    return false;
 }
 
 // Plain http from another machine (the server run with --host=0.0.0.0 and
@@ -615,7 +642,7 @@ function initDOMEventListeners() {
     const transportSelect = AppUI.getControl("transportMode");
     if (transportSelect) {
         transportSelect.addEventListener("change", () => {
-            AppState.preferredTransport = transportSelect.value;
+            AppState.preferredTransport = typeof transportSelect.value === "string" ? transportSelect.value : "";
         });
     }
 
@@ -698,7 +725,9 @@ function syncTransportForEnvironment(envVal) {
     const transportSelect = AppUI.getControl("transportMode");
     if (!transportSelect) return;
     if (isWebSocketOnlyEnvironment(envVal)) {
-        if (!AppState.preferredTransport) AppState.preferredTransport = transportSelect.value;
+        if (!AppState.preferredTransport && typeof transportSelect.value === "string") {
+            AppState.preferredTransport = transportSelect.value;
+        }
         if (transportSelect.value === "webrtc") transportSelect.value = "websocket";
     } else if (AppState.preferredTransport) {
         // Back from a WebSocket-only environment: restore the user's choice.
@@ -1128,16 +1157,22 @@ function handleReceiveResponse(messageResponse) {
             closeTranscriptLine("input");
             setModelSpeaking(true);
             break;
-        case "AUDIO":
+        case "AUDIO": {
+            const audioData = typeof messageResponse.data === "string" ? messageResponse.data.trim() : "";
+            if (!audioData) break;
             markModelResponse();
             setModelSpeaking(true);
             if (isWebRtcTransport()) {
                 break;
             }
-            if (AppState.liveAudioOutputManager) {
-                AppState.liveAudioOutputManager.playAudioChunk(messageResponse.data);
+            if (
+                AppState.liveAudioOutputManager &&
+                typeof AppState.liveAudioOutputManager.playAudioChunk === "function"
+            ) {
+                AppState.liveAudioOutputManager.playAudioChunk(audioData);
             }
             break;
+        }
         case "VIDEO":
             if (isWebRtcTransport()) {
                 break;
@@ -2404,22 +2439,24 @@ function setAppStatus(status) {
                         // Not newSystemMessage: collapsing into an earlier such
                         // line would replace its text, links included.
                         const line = addMessageToChat("Saved avatar video:", "system");
-                        for (let i = 0; i < recordings.length; i++) {
-                            const link = document.createElement("a");
-                            const url = URL.createObjectURL(recordings[i]);
-                            try {
-                                link.href = url;
-                                link.download = `received_video_${stamp}_part${i + 1}.mp4`;
-                                link.textContent = `part ${i + 1}`;
-                                if (line) line.append(" ", link);
-                                ChatState.savedVideoLinks.push(link);
-                            } catch (error) {
+                        if (line && typeof line.append === "function") {
+                            for (let i = 0; i < recordings.length; i++) {
+                                const link = document.createElement("a");
+                                const url = URL.createObjectURL(recordings[i]);
                                 try {
-                                    URL.revokeObjectURL(url);
-                                } catch {
-                                    // Ignore revocation errors during cleanup.
+                                    link.href = url;
+                                    link.download = `received_video_${stamp}_part${i + 1}.mp4`;
+                                    link.textContent = `part ${i + 1}`;
+                                    line.append(" ", link);
+                                    ChatState.savedVideoLinks.push(link);
+                                } catch (error) {
+                                    try {
+                                        URL.revokeObjectURL(url);
+                                    } catch {
+                                        // Ignore revocation errors during cleanup.
+                                    }
+                                    throw error;
                                 }
-                                throw error;
                             }
                         }
                     }
@@ -2558,14 +2595,14 @@ function endSession() {
     // or was cancelled, the field still holds what the user pasted.
     runCleanupStep("post resumption handle", () => {
         const api = AppState.geminiLiveApi;
-        const handle = api ? api.latestResumptionHandle : "";
-        const handleInput = AppUI.getControl("handle");
-        if (handle && handleInput) {
+        const handle = api && typeof api.latestResumptionHandle === "string" ? api.latestResumptionHandle : "";
+        if (handle) {
             try {
                 newSystemMessage(
                     `To resume this conversation later, enter this handle in Advanced Settings: ${handle}`
                 );
-                handleInput.value = "";
+                const handleInput = AppUI.getControl("handle");
+                if (handleInput) handleInput.value = "";
             } finally {
                 api.latestResumptionHandle = ""; // Posted once.
             }
@@ -2891,7 +2928,7 @@ async function handleRecordClick() {
         stopRecording();
     } else {
         const nameInput = AppUI.getControl("newVoiceName");
-        const voiceName = nameInput ? nameInput.value.trim() : "";
+        const voiceName = AppUI.getValue("newVoiceName").trim();
         if (voiceName === "") {
             AppUI.showModal("Please enter a name for the reference voice.");
             focusElement(nameInput);

@@ -146,6 +146,7 @@ function loadApp(globals = {}, { radios = [] } = {}) {
         "closeModal",
         "loadSavedSettings",
         "restoreSettings",
+        "offersValue",
         "handleEnvironmentChange",
         "handleModelChange",
         "newSystemMessage",
@@ -932,17 +933,17 @@ test("speech over the model that it answers without an interruption gets its own
     context.AppState.liveAudioOutputManager.playAudioChunk = () => {};
     at(0, "VOICE_ACTIVITY", "ACTIVITY_START");
     at(1000, "VOICE_ACTIVITY", "ACTIVITY_END");
-    at(1200, "AUDIO", "");
+    at(1200, "AUDIO", "AAAA");
     assert.equal(latency(), "200 ms after end of speech");
     // With interruption off, the user talks over the answer, which goes on.
     at(2000, "VOICE_ACTIVITY", "ACTIVITY_START");
     at(2500, "INPUT_TRANSCRIPTION", "wait");
     at(3000, "VOICE_ACTIVITY", "ACTIVITY_END");
     at(3100, "INPUT_TRANSCRIPTION", ", stop"); // A trailing transcript.
-    at(3200, "AUDIO", ""); // Still the first answer.
+    at(3200, "AUDIO", "AAAA"); // Still the first answer.
     assert.equal(latency(), "200 ms after end of speech");
     at(4000, "END_OF_TURN");
-    at(4700, "AUDIO", "");
+    at(4700, "AUDIO", "AAAA");
     assert.equal(latency(), "1,700 ms after end of speech");
     // Its own trailing transcripts don't start a turn.
     at(4800, "INPUT_TRANSCRIPTION", " please");
@@ -1008,13 +1009,13 @@ test("text typed over the model's answer is timed when the model answers it afte
     context.AppState.liveAudioOutputManager.clear = () => {};
     at(0, "VOICE_ACTIVITY", "ACTIVITY_START");
     at(500, "VOICE_ACTIVITY", "ACTIVITY_END");
-    at(800, "AUDIO", "");
+    at(800, "AUDIO", "AAAA");
     assert.equal(latency(), "300 ms after end of speech");
     typeAt(session, 1000, "wait, what about X?");
-    at(1050, "AUDIO", ""); // Still the old answer.
+    at(1050, "AUDIO", "AAAA"); // Still the old answer.
     assert.equal(latency(), "300 ms after end of speech");
     at(1100, "INTERRUPT");
-    at(1600, "AUDIO", "");
+    at(1600, "AUDIO", "AAAA");
     assert.equal(latency(), "600 ms after text");
 });
 
@@ -1026,7 +1027,7 @@ test("text typed over the model's answer is timed when the model answers it afte
     typeAt(session, 1000, "and X?");
     at(1500, "TEXT", " there was"); // With interruption off, the answer goes on.
     at(2000, "END_OF_TURN");
-    at(2600, "AUDIO", ""); // The answer to the text.
+    at(2600, "AUDIO", "AAAA"); // The answer to the text.
     assert.equal(latency(), "1,600 ms after text");
 });
 
@@ -8102,4 +8103,186 @@ test("newSystemMessage() guards malformed repeat counts and partial-DOM chat ele
     // 4. Partial-DOM created element without dataset does not throw.
     document.createElement = () => ({ className: "", textContent: "" });
     assert.doesNotThrow(() => context.newSystemMessage("No dataset."));
+});
+
+test("handleRecordClick() handles non-string newVoiceName.value cleanly", async () => {
+    let getUserMediaCalls = 0;
+    const { context, element } = loadApp({
+        navigator: {
+            mediaDevices: {
+                getUserMedia: async () => {
+                    getUserMediaCalls++;
+                    return { getTracks: () => [] };
+                },
+            },
+        },
+    });
+    const nameInput = element("newVoiceName");
+    let focusCalls = 0;
+    nameInput.focus = () => {
+        focusCalls++;
+    };
+
+    for (const badValue of [undefined, null, 123, {}]) {
+        nameInput.value = badValue;
+        element("dialogMessage").textContent = "";
+        await assert.doesNotReject(() => context.handleRecordClick());
+        assert.match(element("dialogMessage").textContent, /Please enter a name/);
+    }
+    assert.equal(focusCalls, 4);
+    assert.equal(getUserMediaCalls, 0);
+});
+
+test("handleReceiveResponse() ignores empty, whitespace, and non-string AUDIO frames and guards playAudioChunk", () => {
+    const { context, element, at, latency } = loadLatencySession();
+    const played = [];
+    context.AppState.liveAudioOutputManager.playAudioChunk = (chunk) => played.push(chunk);
+    element("connected").hidden = false;
+    element("speaking").hidden = true;
+    element("response-latency").textContent = "--";
+
+    at(0, "VOICE_ACTIVITY", "ACTIVITY_START");
+    at(1000, "VOICE_ACTIVITY", "ACTIVITY_END");
+
+    for (const badData of ["", "   \n\t ", null, undefined, 42, {}]) {
+        at(1200, "AUDIO", badData);
+        assert.equal(element("speaking").hidden, true, `bad AUDIO ${JSON.stringify(badData)} must not mark speaking`);
+        assert.equal(latency(), "--", `bad AUDIO ${JSON.stringify(badData)} must not consume latency`);
+        assert.equal(played.length, 0);
+    }
+
+    // A valid trimmed AUDIO chunk still marks response, sets speaking, and plays trimmed data.
+    at(1500, "AUDIO", "  AAAA  ");
+    assert.equal(element("speaking").hidden, false);
+    assert.equal(latency(), "500 ms after end of speech");
+    assert.deepEqual(played, ["AAAA"]);
+
+    // Missing playAudioChunk method on liveAudioOutputManager does not throw.
+    context.AppState.liveAudioOutputManager = {};
+    assert.doesNotThrow(() => at(1600, "AUDIO", "BBBB"));
+});
+
+test("restoreSettings(), offersValue(), and transportMode change listener survive malformed options and non-string values", async () => {
+    // 1. Direct offersValue() guards.
+    const direct = loadApp();
+    assert.equal(direct.context.offersValue(null, "a"), false);
+    assert.equal(direct.context.offersValue({}, "a"), true); // Text field with no options.
+    assert.equal(direct.context.offersValue({ options: {} }, "a"), false); // Non-iterable options.
+    assert.equal(direct.context.offersValue({ options: [null, undefined, "bad", { value: "ok" }] }, "ok"), true);
+    assert.equal(
+        direct.context.offersValue(
+            {
+                get options() {
+                    throw new Error("options getter boom");
+                },
+            },
+            "ok"
+        ),
+        false
+    );
+    assert.equal(
+        direct.context.offersValue(
+            {
+                options: [
+                    {
+                        get value() {
+                            throw new Error("option value boom");
+                        },
+                    },
+                    { value: "good" },
+                ],
+            },
+            "good"
+        ),
+        true
+    );
+
+    // 2. Non-iterable transportMode.options does not reject restoreSettings() before syncTransportForEnvironment / saveSettings.
+    const items1 = new Map([
+        [
+            "liveapi-demo-settings",
+            JSON.stringify({ envApiHost: "prod", transportMode: "webrtc", preferredTransport: "webrtc" }),
+        ],
+    ]);
+    const app1 = loadApp({ localStorage: fakeStorage(items1) });
+    app1.element("transportMode").value = "webrtc";
+    app1.element("transportMode").options = {}; // Non-iterable stub.
+    app1.element("envApiHost").options = [{ value: "prod" }, { value: "autopush" }];
+
+    await assert.doesNotReject(() => app1.context.restoreSettings());
+    assert.equal(app1.element("transportMode").value, "websocket");
+    assert.equal(app1.context.AppState.preferredTransport, "webrtc");
+    const saved1 = JSON.parse(items1.get("liveapi-demo-settings"));
+    assert.equal(saved1.transportMode, "websocket");
+
+    // 3. Non-string transportMode.value in restoreSettings() and in the change listener stays a string.
+    const items2 = new Map([
+        ["liveapi-demo-settings", JSON.stringify({ envApiHost: "autopush", preferredTransport: "missing" })],
+    ]);
+    const app2 = loadApp({ localStorage: fakeStorage(items2) });
+    app2.element("transportMode").options = [{ value: "webrtc" }, { value: "websocket" }];
+    app2.element("transportMode").value = undefined;
+
+    await assert.doesNotReject(() => app2.context.restoreSettings());
+    assert.equal(app2.context.AppState.preferredTransport, "");
+
+    app2.context.initDOMEventListeners();
+    app2.element("transportMode").value = 123;
+    for (const fn of app2.element("transportMode").listeners.change) fn();
+    assert.equal(app2.context.AppState.preferredTransport, "");
+
+    app2.element("transportMode").value = "websocket";
+    for (const fn of app2.element("transportMode").listeners.change) fn();
+    assert.equal(app2.context.AppState.preferredTransport, "websocket");
+});
+
+test("endSession() clears latestResumptionHandle without #handle and setAppStatus('disconnected') skips unattached video URLs without #text-chat", () => {
+    // 1. Missing #handle still posts the resumption handle and clears api.latestResumptionHandle.
+    const chatLines = [];
+    const urls = { created: [], revoked: [] };
+    const { context, document, element } = loadApp({
+        URL: {
+            createObjectURL: (blob) => {
+                urls.created.push(blob);
+                return `blob:${urls.created.length}`;
+            },
+            revokeObjectURL: (url) => urls.revoked.push(url),
+        },
+    });
+    element("text-chat").appendChild = (node) => chatLines.push(node);
+    const { AppState, ChatState } = context;
+    AppState.geminiLiveApi.disconnect = () => {};
+    AppState.geminiLiveApi.latestResumptionHandle = "h-missing-input";
+    AppState.liveAudioInputManager.disconnectMicrophone = () => {};
+    AppState.micLevelMeter.stop = () => {};
+    AppState.liveVideoManager.stopWebcam = () => {};
+    AppState.liveScreenManager.stopCapture = () => {};
+    AppState.liveAudioOutputManager.close = () => {};
+    AppState.liveVideoOutputManager.getRecordings = () => [];
+    AppState.liveVideoOutputManager.clearRecordedChunks = () => {};
+    AppState.liveVideoOutputManager.resetPlayer = () => {};
+
+    const origGetControl = context.AppUI.getControl.bind(context.AppUI);
+    context.AppUI.getControl = (id) => (id === "handle" ? null : origGetControl(id));
+
+    assert.doesNotThrow(() => context.endSession());
+    assert.equal(AppState.geminiLiveApi.latestResumptionHandle, "");
+    assert.ok(chatLines.some((line) => String(line.textContent).includes("h-missing-input")));
+
+    // 2. Missing #text-chat skips creating unattached blob URLs and pushing detached savedVideoLinks,
+    // while still clearing recorded chunks.
+    let cleared = 0;
+    let recordings = ["part-a", "part-b"];
+    AppState.liveVideoOutputManager.getRecordings = () => recordings;
+    AppState.liveVideoOutputManager.clearRecordedChunks = () => {
+        cleared++;
+        recordings = [];
+    };
+    const origGetById = document.getElementById;
+    document.getElementById = (id) => (id === "text-chat" ? null : origGetById(id));
+
+    assert.doesNotThrow(() => context.setAppStatus("disconnected"));
+    assert.deepEqual(urls.created, []);
+    assert.equal(ChatState.savedVideoLinks.length, 0);
+    assert.equal(cleared, 1);
 });
