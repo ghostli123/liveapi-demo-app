@@ -57,6 +57,20 @@ function encodeBinaryStringToBase64(binaryString) {
 }
 
 /**
+ * Resolves the browser's AudioContext constructor across global and
+ * WebKit-prefixed realms.
+ * @returns {typeof AudioContext | null}
+ */
+function getAudioContextConstructor() {
+    if (typeof AudioContext === "function") return AudioContext;
+    if (typeof window !== "undefined" && window) {
+        if (typeof window.AudioContext === "function") return window.AudioContext;
+        if (typeof window.webkitAudioContext === "function") return window.webkitAudioContext;
+    }
+    return null;
+}
+
+/**
  * Safely reads `audioContext.state`, returning `null` if the context is missing
  * or its `state` getter throws.
  * @param {AudioContext | null | undefined} audioContext
@@ -532,7 +546,11 @@ class LiveAudioInputManager {
         // connect still in flight.
         this.disconnectMicrophone();
         const generation = this.generation;
-        const audioContext = new AudioContext({
+        const AudioContextCtor = getAudioContextConstructor();
+        if (!AudioContextCtor) {
+            throw new Error("AudioContext is not supported in this browser");
+        }
+        const audioContext = new AudioContextCtor({
             sampleRate: MIC_SAMPLE_RATE,
         });
         // Held before getUserMedia() so disconnectMicrophone() while the
@@ -644,6 +662,7 @@ class LiveAudioInputManager {
                 if (!samples || typeof samples !== "object" || !Number.isFinite(samples.length) || samples.length <= 0) {
                     return;
                 }
+                if (!Array.isArray(this.pcmData)) this.pcmData = [];
                 for (let i = 0; i < samples.length; i++) {
                     this.pcmData.push(samples[i]);
                 }
@@ -966,30 +985,31 @@ class LiveFrameSource {
     captureFrameB64() {
         const video = this.previewVideoElement;
         const canvas = this.previewCanvasElement;
-        if (!this.stream || !this.ctx || !canvas || !video) {
+        const ctx = this.ctx;
+        if (!this.stream || !ctx || !canvas || !video) {
             return "";
         }
-        const videoWidth = video.videoWidth;
-        const videoHeight = video.videoHeight;
-        if (
-            !Number.isFinite(videoWidth) ||
-            videoWidth <= 0 ||
-            !Number.isFinite(videoHeight) ||
-            videoHeight <= 0
-        ) {
-            return "";
-        }
-        if (typeof this.ctx.drawImage !== "function" || typeof canvas.toDataURL !== "function") {
-            return "";
-        }
-
-        const scale = Math.min(1, MAX_FRAME_DIMENSION / Math.max(videoWidth, videoHeight));
-        const width = Math.max(1, Math.round(videoWidth * scale));
-        const height = Math.max(1, Math.round(videoHeight * scale));
         try {
+            const videoWidth = video.videoWidth;
+            const videoHeight = video.videoHeight;
+            if (
+                !Number.isFinite(videoWidth) ||
+                videoWidth <= 0 ||
+                !Number.isFinite(videoHeight) ||
+                videoHeight <= 0
+            ) {
+                return "";
+            }
+            if (typeof ctx.drawImage !== "function" || typeof canvas.toDataURL !== "function") {
+                return "";
+            }
+
+            const scale = Math.min(1, MAX_FRAME_DIMENSION / Math.max(videoWidth, videoHeight));
+            const width = Math.max(1, Math.round(videoWidth * scale));
+            const height = Math.max(1, Math.round(videoHeight * scale));
             canvas.width = width;
             canvas.height = height;
-            this.ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
+            ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
             const dataUrl = canvas.toDataURL("image/jpeg", FRAME_JPEG_QUALITY);
             if (typeof dataUrl !== "string") return "";
             const comma = dataUrl.indexOf(",");
@@ -1437,32 +1457,46 @@ class LiveVideoOutputManager {
         this.videoListenersAttached = true;
 
         video.addEventListener('waiting', () => {
+            let rawDownloadKBps = 0;
             const downloadSpeedElement = getDocumentElementById('download-speed');
-            const rawDownloadKBps = downloadSpeedElement
-                ? Number(downloadSpeedElement.textContent)
-                : 0;
+            if (downloadSpeedElement) {
+                try {
+                    rawDownloadKBps = Number(downloadSpeedElement.textContent);
+                } catch (e) {
+                    console.warn("waiting download-speed read warning:", e);
+                }
+            }
             const downloadKBps =
                 Number.isFinite(rawDownloadKBps) && rawDownloadKBps > 0 ? rawDownloadKBps : 0;
             const rawBitrate = downloadKBps * 1024 * 8 * 0.5;
             const bitrate = Number.isFinite(rawBitrate) ? rawBitrate : 0;
             const recommendedBitrateElement = getDocumentElementById('recommended-video-bitrate');
             if (recommendedBitrateElement) {
-                recommendedBitrateElement.textContent = bitrate.toFixed(2);
+                try {
+                    recommendedBitrateElement.textContent = bitrate.toFixed(2);
+                } catch (e) {
+                    console.warn("waiting bitrate element warning:", e);
+                }
             }
         });
 
         video.addEventListener('playing', () => {
             const recommendedBitrateElement = getDocumentElementById('recommended-video-bitrate');
             if (recommendedBitrateElement) {
-                recommendedBitrateElement.textContent = "0";
+                try {
+                    recommendedBitrateElement.textContent = "0";
+                } catch (e) {
+                    console.warn("playing bitrate element warning:", e);
+                }
             }
         });
 
         // After a pause (or blocked autoplay) the playhead is behind the
         // stream; jump to the live edge instead of playing stale video.
         video.addEventListener('play', () => {
-            if (!this.sourceBuffer || this.playbackFailed || video.srcObject) return;
+            if (!this.sourceBuffer || this.playbackFailed) return;
             try {
+                if (video.srcObject) return;
                 const buffered = this.sourceBuffer.buffered;
                 if (!buffered || buffered.length === 0) return;
                 const liveEdge = buffered.end(buffered.length - 1);
@@ -1491,27 +1525,51 @@ class LiveVideoOutputManager {
         ) {
             let imgEl = getAvatarFrameElement();
             const video = getAvatarVideoElement();
+            /** @type {HTMLElement | null} */
+            let parentElement = null;
+            if (video) {
+                try {
+                    parentElement = video.parentElement;
+                } catch (e) {
+                    console.warn("playVideoChunk video parentElement warning:", e);
+                }
+            }
             if (
                 !imgEl &&
-                video &&
-                video.parentElement &&
+                parentElement &&
                 typeof document !== "undefined" &&
                 document &&
                 typeof document.createElement === "function"
             ) {
-                imgEl = document.createElement("img");
-                imgEl.id = "avatar_frame_img";
                 try {
-                    if (imgEl.style) {
-                        imgEl.style.width = "100%";
-                        imgEl.style.height = "100%";
-                        imgEl.style.objectFit = "contain";
-                    }
+                    imgEl = document.createElement("img");
                 } catch (e) {
-                    console.warn("playVideoChunk image style init warning:", e);
+                    console.warn("playVideoChunk image create warning:", e);
+                    imgEl = null;
                 }
-                if (typeof video.parentElement.appendChild === "function") {
-                    video.parentElement.appendChild(imgEl);
+                if (imgEl) {
+                    try {
+                        imgEl.id = "avatar_frame_img";
+                    } catch (e) {
+                        console.warn("playVideoChunk image id init warning:", e);
+                    }
+                    try {
+                        if (imgEl.style) {
+                            imgEl.style.width = "100%";
+                            imgEl.style.height = "100%";
+                            imgEl.style.objectFit = "contain";
+                        }
+                    } catch (e) {
+                        console.warn("playVideoChunk image style init warning:", e);
+                    }
+                    try {
+                        if (typeof parentElement.appendChild === "function") {
+                            parentElement.appendChild(imgEl);
+                        }
+                    } catch (e) {
+                        console.warn("playVideoChunk image append warning:", e);
+                        imgEl = null;
+                    }
                 }
             }
             if (video) {
@@ -1528,7 +1586,11 @@ class LiveVideoOutputManager {
                 } catch (e) {
                     console.warn("playVideoChunk image style warning:", e);
                 }
-                imgEl.src = `data:${frameMime};base64,${trimmedChunk}`;
+                try {
+                    imgEl.src = `data:${frameMime};base64,${trimmedChunk}`;
+                } catch (e) {
+                    console.warn("playVideoChunk image src warning:", e);
+                }
             }
             return;
         }
@@ -1792,10 +1854,11 @@ class LiveVideoOutputManager {
             if (objectUrl) {
                 try {
                     hasMatchingSrc =
-                        typeof video.getAttribute === "function" &&
-                        video.getAttribute("src") === objectUrl;
+                        typeof video.getAttribute === "function"
+                            ? video.getAttribute("src") === objectUrl
+                            : video.src === objectUrl;
                 } catch (e) {
-                    console.warn("resetPlayer video getAttribute warning:", e);
+                    console.warn("resetPlayer video src check warning:", e);
                 }
             }
             if (hasMatchingSrc) {

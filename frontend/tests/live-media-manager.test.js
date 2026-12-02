@@ -8816,3 +8816,398 @@ test("MicLevelMeter closes its AudioContext and clears frame when an animation-f
     assert.equal(meter4.frame, null);
     assert.ok(errors.length >= 4);
 });
+
+test("LiveFrameSource.captureFrameB64() catches throwing video dimension and canvas method getters", () => {
+    const errors = [];
+    const { LiveVideoManager } = loadScript("live-media-manager.js", ["LiveVideoManager"], {
+        console: {
+            log() {},
+            warn() {},
+            error: (...args) => errors.push(args),
+        },
+    });
+    const frames = [];
+
+    // 1. Throwing video.videoWidth getter.
+    const cam1 = new LiveVideoManager(
+        {
+            get videoWidth() {
+                throw new Error("videoWidth boom");
+            },
+            videoHeight: 480,
+        },
+        {
+            getContext: () => ({ drawImage() {} }),
+            toDataURL: () => "data:image/jpeg;base64,AAAA",
+        },
+    );
+    cam1.stream = { id: "s1" };
+    cam1.onNewFrame = (frame) => frames.push(frame);
+    assert.equal(cam1.captureFrameB64(), "");
+    assert.doesNotThrow(() => cam1.newFrame());
+
+    // 2. Throwing video.videoHeight getter.
+    const cam2 = new LiveVideoManager(
+        {
+            videoWidth: 640,
+            get videoHeight() {
+                throw new Error("videoHeight boom");
+            },
+        },
+        {
+            getContext: () => ({ drawImage() {} }),
+            toDataURL: () => "data:image/jpeg;base64,AAAA",
+        },
+    );
+    cam2.stream = { id: "s2" };
+    assert.equal(cam2.captureFrameB64(), "");
+
+    // 3. Throwing ctx.drawImage and canvas.toDataURL getters.
+    const cam3 = new LiveVideoManager(
+        { videoWidth: 640, videoHeight: 480 },
+        {
+            getContext: () => ({
+                get drawImage() {
+                    throw new Error("drawImage getter boom");
+                },
+            }),
+            toDataURL: () => "data:image/jpeg;base64,AAAA",
+        },
+    );
+    cam3.stream = { id: "s3" };
+    assert.equal(cam3.captureFrameB64(), "");
+
+    const cam4 = new LiveVideoManager(
+        { videoWidth: 640, videoHeight: 480 },
+        {
+            getContext: () => ({ drawImage() {} }),
+            get toDataURL() {
+                throw new Error("toDataURL getter boom");
+            },
+        },
+    );
+    cam4.stream = { id: "s4" };
+    assert.equal(cam4.captureFrameB64(), "");
+
+    assert.deepEqual(frames, []);
+    assert.equal(errors.length, 5);
+});
+
+test("LiveVideoOutputManager.playVideoChunk() guards DOM creation, appendChild, and imgEl.src throws", () => {
+    const warnings = [];
+    const warnConsole = {
+        log() {},
+        warn: (...args) => warnings.push(args),
+        error() {},
+    };
+
+    // 1. appendChild() throw does not crash and does not set src on the unattached element.
+    const unattachedImg = { style: {}, src: "" };
+    const videoWithThrowingAppend = {
+        style: { display: "block" },
+        parentElement: {
+            appendChild() {
+                throw new Error("HierarchyRequestError");
+            },
+        },
+    };
+    const g1 = loadScript("live-media-manager.js", ["LiveVideoOutputManager"], {
+        document: {
+            getElementById: (id) => (id === "video_player" ? videoWithThrowingAppend : null),
+            createElement: () => unattachedImg,
+        },
+        console: warnConsole,
+    });
+    const mgr1 = new g1.LiveVideoOutputManager();
+    assert.doesNotThrow(() => mgr1.playVideoChunk("AQID", "image/jpeg"));
+    assert.equal(unattachedImg.src, "");
+    assert.equal(videoWithThrowingAppend.style.display, "none");
+
+    // 2. Existing imgEl with throwing src setter does not throw.
+    const throwingSrcImg = {
+        style: { display: "none" },
+        set src(_) {
+            throw new Error("imgEl.src boom");
+        },
+    };
+    const g2 = loadScript("live-media-manager.js", ["LiveVideoOutputManager"], {
+        document: {
+            getElementById: (id) => {
+                if (id === "video_player") return { style: {} };
+                if (id === "avatar_frame_img") return throwingSrcImg;
+                return null;
+            },
+        },
+        console: warnConsole,
+    });
+    const mgr2 = new g2.LiveVideoOutputManager();
+    assert.doesNotThrow(() => mgr2.playVideoChunk("AQID", "image/png"));
+    assert.equal(throwingSrcImg.style.display, "block");
+
+    // 3. Throwing video.parentElement getter and document.createElement() throw are isolated.
+    const videoWithThrowingParent = {
+        style: { display: "block" },
+        get parentElement() {
+            throw new Error("parentElement boom");
+        },
+    };
+    const g3 = loadScript("live-media-manager.js", ["LiveVideoOutputManager"], {
+        document: {
+            getElementById: (id) => (id === "video_player" ? videoWithThrowingParent : null),
+            createElement() {
+                throw new Error("createElement boom");
+            },
+        },
+        console: warnConsole,
+    });
+    const mgr3 = new g3.LiveVideoOutputManager();
+    assert.doesNotThrow(() => mgr3.playVideoChunk("AQID", "image/jpeg"));
+    assert.equal(videoWithThrowingParent.style.display, "none");
+
+    const g4 = loadScript("live-media-manager.js", ["LiveVideoOutputManager"], {
+        document: {
+            getElementById: (id) => (id === "video_player" ? { style: {}, parentElement: { appendChild() {} } } : null),
+            createElement() {
+                throw new Error("createElement boom");
+            },
+        },
+        console: warnConsole,
+    });
+    const mgr4 = new g4.LiveVideoOutputManager();
+    assert.doesNotThrow(() => mgr4.playVideoChunk("AQID", "image/jpeg"));
+    assert.ok(warnings.length >= 4);
+});
+
+test("LiveVideoOutputManager.attachVideoListeners() guards DOM reads/writes in waiting, playing, and play", () => {
+    const warnings = [];
+    const elements = {
+        "download-speed": {
+            get textContent() {
+                throw new Error("download-speed getter boom");
+            },
+        },
+        "recommended-video-bitrate": { textContent: "--" },
+    };
+    const { LiveVideoOutputManager } = loadScript("live-media-manager.js", ["LiveVideoOutputManager"], {
+        document: {
+            getElementById: (id) => elements[id] || null,
+        },
+        console: {
+            log() {},
+            warn: (...args) => warnings.push(args),
+            error() {},
+        },
+    });
+    const mgr = new LiveVideoOutputManager();
+    const listeners = {};
+    const video = {
+        get srcObject() {
+            throw new Error("srcObject getter boom");
+        },
+        addEventListener: (type, fn) => {
+            listeners[type] = fn;
+        },
+    };
+    mgr.attachVideoListeners(video);
+
+    // 1. Throwing download-speed getter falls back to 0.00 and still writes recommended bitrate.
+    assert.doesNotThrow(() => listeners.waiting());
+    assert.equal(elements["recommended-video-bitrate"].textContent, "0.00");
+
+    // 2. Throwing recommended-video-bitrate setter is caught in both waiting and playing.
+    elements["recommended-video-bitrate"] = {
+        set textContent(_) {
+            throw new Error("bitrate setter boom");
+        },
+    };
+    assert.doesNotThrow(() => listeners.waiting());
+    assert.doesNotThrow(() => listeners.playing());
+
+    // 3. Throwing video.srcObject getter in play listener is caught.
+    mgr.sourceBuffer = { buffered: { length: 0 } };
+    assert.doesNotThrow(() => listeners.play());
+    assert.ok(warnings.length >= 4);
+});
+
+test("LiveAudioInputManager normalizes non-array pcmData in port.onmessage and resolves window/webkit AudioContext", async () => {
+    const makeAudioStream = () => {
+        const track = fakeTrack();
+        return { getTracks: () => [track], getAudioTracks: () => [track] };
+    };
+    // 1. Non-array pcmData is reset to [] before buffering and flushing worklet samples.
+    let messageHandler = null;
+    const chunks = [];
+    const g1 = loadScript("live-media-manager.js", ["LiveAudioInputManager"], {
+        AudioContext: class {
+            constructor() {
+                this.state = "running";
+                this.audioWorklet = { addModule: async () => {} };
+            }
+            createMediaStreamSource() {
+                return { connect() {} };
+            }
+            close() {
+                return Promise.resolve();
+            }
+        },
+        AudioWorkletNode: class {
+            constructor() {
+                this.port = {
+                    set onmessage(fn) {
+                        messageHandler = fn;
+                    },
+                };
+            }
+            disconnect() {}
+        },
+        navigator: {
+            mediaDevices: {
+                getUserMedia: async () => makeAudioStream(),
+            },
+        },
+        window: { btoa },
+        setInterval: () => ({}),
+        clearInterval() {},
+    });
+    const mgr1 = new g1.LiveAudioInputManager();
+    mgr1.onNewAudioRecordingChunk = (b64) => chunks.push(b64);
+    await mgr1.connectMicrophone();
+    mgr1.pcmData = null;
+    assert.doesNotThrow(() => messageHandler({ data: new Int16Array([10, 20]) }));
+    assert.ok(Array.isArray(mgr1.pcmData));
+    assert.deepEqual(Array.from(mgr1.pcmData), [10, 20]);
+    mgr1.recordChunk();
+    assert.equal(chunks.length, 1);
+    mgr1.disconnectMicrophone();
+
+    // 2. connectMicrophone() uses window.webkitAudioContext when bare AudioContext is unavailable.
+    const webkitContexts = [];
+    class FakeWebkitAudioContext {
+        constructor(options) {
+            this.options = options;
+            this.state = "running";
+            this.closed = 0;
+            this.audioWorklet = { addModule: async () => {} };
+            webkitContexts.push(this);
+        }
+        createMediaStreamSource() {
+            return { connect() {} };
+        }
+        close() {
+            this.closed++;
+            this.state = "closed";
+            return Promise.resolve();
+        }
+    }
+    const g2 = loadScript("live-media-manager.js", ["LiveAudioInputManager"], {
+        window: { webkitAudioContext: FakeWebkitAudioContext, btoa },
+        AudioContext: undefined,
+        AudioWorkletNode: class {
+            constructor() {
+                this.port = {};
+            }
+            disconnect() {}
+        },
+        navigator: {
+            mediaDevices: {
+                getUserMedia: async () => makeAudioStream(),
+            },
+        },
+        setInterval: () => ({}),
+        clearInterval() {},
+    });
+    const mgr2 = new g2.LiveAudioInputManager();
+    await mgr2.connectMicrophone();
+    assert.equal(webkitContexts.length, 1);
+    assert.equal(webkitContexts[0].options.sampleRate, 16000);
+    mgr2.disconnectMicrophone();
+    assert.equal(webkitContexts[0].closed, 1);
+
+    // 3. connectMicrophone() uses window.AudioContext when bare AudioContext is absent.
+    const windowContexts = [];
+    class FakeWindowAudioContext extends FakeWebkitAudioContext {
+        constructor(options) {
+            super(options);
+            windowContexts.push(this);
+        }
+    }
+    const g3 = loadScript("live-media-manager.js", ["LiveAudioInputManager"], {
+        window: { AudioContext: FakeWindowAudioContext, btoa },
+        AudioWorkletNode: class {
+            constructor() {
+                this.port = {};
+            }
+            disconnect() {}
+        },
+        navigator: {
+            mediaDevices: {
+                getUserMedia: async () => makeAudioStream(),
+            },
+        },
+        setInterval: () => ({}),
+        clearInterval() {},
+    });
+    const mgr3 = new g3.LiveAudioInputManager();
+    await mgr3.connectMicrophone();
+    assert.equal(windowContexts.length, 1);
+    mgr3.disconnectMicrophone();
+
+    // 4. Rejects cleanly when no AudioContext constructor exists anywhere.
+    const g4 = loadScript("live-media-manager.js", ["LiveAudioInputManager"], {
+        window: {},
+        AudioContext: undefined,
+        clearInterval() {},
+    });
+    const mgr4 = new g4.LiveAudioInputManager();
+    await assert.rejects(() => mgr4.connectMicrophone(), /AudioContext is not supported/);
+});
+
+test("LiveVideoOutputManager.resetPlayer() falls back to video.src when getAttribute is absent", () => {
+    const warnings = [];
+    let pauses = 0;
+    let loads = 0;
+    const partialVideo = {
+        style: {},
+        src: "blob:avatar-1",
+        pause: () => pauses++,
+        load: () => loads++,
+    };
+    const { LiveVideoOutputManager } = loadScript("live-media-manager.js", ["LiveVideoOutputManager"], {
+        document: {
+            getElementById: (id) => (id === "video_player" ? partialVideo : null),
+        },
+        URL: { revokeObjectURL() {} },
+        console: {
+            log() {},
+            warn: (...args) => warnings.push(args),
+            error() {},
+        },
+    });
+    const mgr = new LiveVideoOutputManager();
+
+    // 1. Matching video.src triggers pause() and load() even without getAttribute/removeAttribute.
+    mgr.objectUrl = "blob:avatar-1";
+    assert.doesNotThrow(() => mgr.resetPlayer());
+    assert.equal(pauses, 1);
+    assert.equal(loads, 1);
+
+    // 2. Non-matching video.src leaves the video alone.
+    mgr.objectUrl = "blob:avatar-2";
+    assert.doesNotThrow(() => mgr.resetPlayer());
+    assert.equal(pauses, 1);
+    assert.equal(loads, 1);
+
+    // 3. Throwing video.src getter is caught without aborting resetPlayer().
+    Object.defineProperty(partialVideo, "src", {
+        get() {
+            throw new Error("video.src boom");
+        },
+        configurable: true,
+    });
+    mgr.objectUrl = "blob:avatar-3";
+    assert.doesNotThrow(() => mgr.resetPlayer());
+    assert.equal(mgr.objectUrl, null);
+    assert.equal(pauses, 1);
+    assert.equal(loads, 1);
+    assert.equal(warnings.length, 1);
+});
