@@ -190,6 +190,54 @@ class SmokeTestHelpersTest(unittest.TestCase):
             smoke_test._format_error(OSError("bad \ud800 path")), "bad ? path"
         )
 
+    def test_summarize_falls_back_to_snake_case_mime_when_camel_is_blank_or_non_string(
+        self,
+    ):
+        stats = {
+            "text": [],
+            "transcript": [],
+            "audio_chunks": 0,
+            "audio_bytes": 0,
+            "video_chunks": 0,
+            "video_bytes": 0,
+        }
+        smoke_test.summarize(
+            {
+                "serverContent": {
+                    "modelTurn": {
+                        "parts": [
+                            {
+                                "inlineData": {
+                                    "mimeType": "   \t\n ",
+                                    "mime_type": "video/mp4",
+                                    "data": "AAAA",
+                                }
+                            },
+                            {
+                                "inlineData": {
+                                    "mimeType": 123,
+                                    "mime_type": "  IMAGE/JPEG; quality=90 ",
+                                    "data": "BBBB",
+                                }
+                            },
+                            {
+                                "inline_data": {
+                                    "mimeType": ["video/mp4"],
+                                    "mime_type": "audio/pcm",
+                                    "data": "CCCC",
+                                }
+                            },
+                        ]
+                    }
+                }
+            },
+            stats,
+        )
+        self.assertEqual(stats["video_chunks"], 2)
+        self.assertEqual(stats["video_bytes"], 6)
+        self.assertEqual(stats["audio_chunks"], 1)
+        self.assertEqual(stats["audio_bytes"], 3)
+
     def test_ws_url_converts_case_insensitive_schemes_and_rejects_invalid(self):
         for server, expected in [
             ("http://localhost:8080", "ws://localhost:8080/ws?session_id=s1"),

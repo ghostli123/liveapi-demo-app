@@ -180,6 +180,10 @@ def _format_error(err: BaseException) -> str:
     return detail or type(err).__name__
 
 
+def _trimmed_str(value: object) -> str:
+    return value.strip() if isinstance(value, str) else ""
+
+
 def _server_content(message: dict) -> dict:
     content = message.get("serverContent") or message.get("server_content")
     return content if isinstance(content, dict) else {}
@@ -205,8 +209,10 @@ def summarize(message: dict, stats: dict) -> None:
                 stats["text"].append(_sanitize_text(text))
             inline = part.get("inlineData") or part.get("inline_data")
             if isinstance(inline, dict):
-                raw_mime = inline.get("mimeType") or inline.get("mime_type")
-                mime = raw_mime.strip().lower() if isinstance(raw_mime, str) else ""
+                raw_mime = _trimmed_str(inline.get("mimeType")) or _trimmed_str(
+                    inline.get("mime_type")
+                )
+                mime = raw_mime.lower()
                 kind = "video" if mime.startswith(("video/", "image/")) else "audio"
                 stats[f"{kind}_chunks"] += 1
                 data = inline.get("data")

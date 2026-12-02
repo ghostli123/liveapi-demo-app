@@ -453,6 +453,32 @@ class ServerTest(unittest.IsolatedAsyncioTestCase):
         decoded = kwargs["message"].decode("utf-8")
         self.assertTrue(decoded.startswith("denied ? "))
 
+    async def test_unexpected_proxy_error_truncates_close_reason(self):
+        cases = (
+            ("long ascii", "E" * 120 + "Error", "Proxy error: " + "E" * 110),
+            ("multibyte boundary", "Bad" + "é" * 70, "Proxy error: Bad" + "é" * 53),
+        )
+        for index, (label, cls_name, expected_reason) in enumerate(cases):
+            with self.subTest(case=label):
+                exc_cls = type(cls_name, (RuntimeError,), {})
+                session_id = f"s-long-exc-{index}"
+                await self.connect_session(session_id)
+                with mock.patch.object(
+                    main.websocket_handler.WebsocketHandler,
+                    "start_websocket",
+                    side_effect=exc_cls("boom"),
+                ):
+                    with self.assertLogs("absl", level="ERROR"):
+                        async with self.client.ws_connect(
+                            f"/ws?session_id={session_id}"
+                        ) as ws:
+                            msg = await asyncio.wait_for(ws.receive(), 5)
+                self.assertEqual(msg.type, aiohttp.WSMsgType.CLOSE)
+                self.assertEqual(msg.data, 1011)
+                self.assertEqual(msg.extra, expected_reason)
+                self.assertIsInstance(msg.extra, str)
+                self.assertLessEqual(len(expected_reason.encode("utf-8")), 123)
+
     async def test_missing_credentials_close_with_reason(self):
         # Cleanup used to re-raise the failed proxy task's error, so the
         # handler died before closing and the browser saw 1006, no reason.

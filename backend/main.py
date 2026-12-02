@@ -599,7 +599,8 @@ async def aiohttp_websocket_handler(request: web.Request) -> web.StreamResponse:
     # Relay how upstream ended the session (e.g. a quota or permission error),
     # which the frontend shows to the user.
     if not ws.closed:
-        await ws.close(code=close_code, message=close_reason.encode("utf-8"))
+        safe_reason = websocket_handler.truncate_close_reason(close_reason)
+        await ws.close(code=close_code, message=safe_reason.encode("utf-8"))
     return ws
 
 

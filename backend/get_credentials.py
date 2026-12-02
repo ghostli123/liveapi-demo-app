@@ -86,7 +86,10 @@ def _as_utc(expiry: datetime.datetime | None) -> datetime.datetime:
         return _utcnow() + _ASSUMED_LIFETIME
     if expiry.tzinfo is None or expiry.utcoffset() is None:
         return expiry.replace(tzinfo=datetime.timezone.utc)
-    return expiry.astimezone(datetime.timezone.utc)
+    try:
+        return expiry.astimezone(datetime.timezone.utc)
+    except OverflowError:
+        return _utcnow() + _ASSUMED_LIFETIME
 
 
 class _TimedRequest(google.auth.transport.requests.Request):

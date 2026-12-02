@@ -443,6 +443,52 @@ class GetAccessTokenTest(unittest.TestCase):
         )
         self.assertEqual(adc_token.expiry.tzinfo, datetime.timezone.utc)
 
+    def test_as_utc_and_sources_fall_back_on_extreme_offset_overflow(self):
+        fixed_now = datetime.datetime(
+            2030, 6, 1, 12, 0, 0, tzinfo=datetime.timezone.utc
+        )
+        expected = fixed_now + get_credentials._ASSUMED_LIFETIME
+        overflow_cases = (
+            ("above maxyear", "9999-12-31T23:59:59-12:00"),
+            ("below minyear", "0001-01-01T00:00:00+12:00"),
+        )
+        with mock.patch.object(get_credentials, "_utcnow", return_value=fixed_now):
+            for label, iso_value in overflow_cases:
+                with self.subTest(case=label):
+                    extreme = datetime.datetime.fromisoformat(iso_value)
+                    got = get_credentials._as_utc(extreme)
+                    self.assertEqual(got, expected)
+                    self.assertEqual(got.tzinfo, datetime.timezone.utc)
+
+                    payload = json.dumps(
+                        {
+                            "token": "gcloud-overflow-tok",
+                            "expiry": {"datetime": iso_value},
+                        }
+                    )
+                    completed = subprocess.CompletedProcess(
+                        args=["gcloud"], returncode=0, stdout=payload, stderr=""
+                    )
+                    with (
+                        mock.patch.object(
+                            get_credentials.shutil,
+                            "which",
+                            return_value="/usr/bin/gcloud",
+                        ),
+                        mock.patch.object(
+                            get_credentials.subprocess, "run", return_value=completed
+                        ),
+                    ):
+                        gcloud_token = get_credentials._token_from_gcloud()
+                    self.assertEqual(gcloud_token.token, "gcloud-overflow-tok")
+                    self.assertEqual(gcloud_token.expiry, expected)
+
+                    adc = mock.Mock(token="adc-overflow-tok", expiry=extreme)
+                    with mock.patch.object(get_credentials, "_adc_credentials", adc):
+                        adc_token = get_credentials._token_from_adc()
+                    self.assertEqual(adc_token.token, "adc-overflow-tok")
+                    self.assertEqual(adc_token.expiry, expected)
+
     def test_gcloud_stdin_closed_prevents_interactive_hang(self):
         # A real child that reads stdin gets EOF immediately instead of waiting
         # for the 30 s timeout when stdin is wired to DEVNULL.
