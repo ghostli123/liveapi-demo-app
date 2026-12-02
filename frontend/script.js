@@ -2719,7 +2719,12 @@ function setMaterialSelect(allOptions, selectElement) {
     if (!selectElement) return;
     const options = Array.isArray(allOptions) ? allOptions.filter((o) => o && typeof o === "object") : [];
     // Keep the current choice if it still exists; otherwise show the first.
-    const previousValue = selectElement.value;
+    let previousValue;
+    try {
+        previousValue = selectElement.value;
+    } catch (error) {
+        console.error("Failed to read select value:", error);
+    }
     const selectedId = options.some((o) => o.id === previousValue)
         ? previousValue
         : options.length > 0
@@ -2746,10 +2751,19 @@ function setMaterialSelect(allOptions, selectElement) {
     }
     // The select registers new options asynchronously; setting its value
     // after that updates the displayed text too.
-    selectElement.value = selectedId;
+    try {
+        selectElement.value = selectedId;
+    } catch (error) {
+        console.error("Failed to set select value:", error);
+        return;
+    }
     if (typeof requestAnimationFrame === "function") {
         requestAnimationFrame(() => {
-            if (selectElement.value === selectedId) selectElement.value = selectedId;
+            try {
+                if (selectElement.value === selectedId) selectElement.value = selectedId;
+            } catch (error) {
+                console.error("Failed to sync select value:", error);
+            }
         });
     }
 }
@@ -3052,9 +3066,9 @@ function connectBtnClick() {
         }
         const avatarVideo = getAvatarVideoElement();
         if (avatarVideo) {
-            avatarVideo.muted = false;
             // No source yet; this only unlocks autoplay.
             try {
+                avatarVideo.muted = false;
                 const play = avatarVideo.play;
                 if (typeof play === "function") {
                     const result = /** @type {unknown} */ (play.call(avatarVideo));
@@ -3084,7 +3098,11 @@ function connectBtnClick() {
             transportMode = "websocket";
             const transportSelect = AppUI.getControl("transportMode");
             if (transportSelect) {
-                transportSelect.value = "websocket";
+                try {
+                    transportSelect.value = "websocket";
+                } catch (error) {
+                    console.error("Failed to update transport mode control:", error);
+                }
             }
         }
         api.setTransportMode(transportMode);
@@ -3145,11 +3163,19 @@ function connectBtnClick() {
         );
         // The backend normalizes the location for the host; use the same value in
         // the model URI.
+        const rawLocation = AppUI.getValue("location");
+        const normalizedLocation = rawLocation.trim().toLowerCase();
         const locationInput = AppUI.getControl("location");
-        if (locationInput && typeof locationInput.value === "string") {
-            locationInput.value = locationInput.value.trim().toLowerCase();
+        if (locationInput) {
+            try {
+                if (typeof locationInput.value === "string") {
+                    locationInput.value = normalizedLocation;
+                }
+            } catch (error) {
+                console.error("Failed to normalize location input:", error);
+            }
         }
-        api.setLocation(AppUI.getValue("location"));
+        api.setLocation(normalizedLocation);
         api.setApiHost(AppUI.getValue("envApiHost"));
         api.googleSearchEnabled = AppUI.getChecked("enableGoogleSearch");
 
@@ -3187,7 +3213,12 @@ const MODAL_BACKGROUND_IDS = ["appHeader", "appContainer"];
 
 function isModalOpen() {
     const modal = AppUI.getElement("brandedVoiceModal");
-    return Boolean(modal && modal.style && modal.style.display === "flex");
+    if (!modal) return false;
+    try {
+        return Boolean(modal.style && modal.style.display === "flex");
+    } catch {
+        return false;
+    }
 }
 
 /** @param {{ focus?: unknown } | null | undefined} element */
@@ -3259,12 +3290,37 @@ function cleanupActiveRecording(recorder) {
 /** @param {boolean} open */
 function setModalOpen(open) {
     const modal = AppUI.getElement("brandedVoiceModal");
-    if (!modal || !modal.style || open === isModalOpen()) return;
-    if (open) AppState.modalOpener = /** @type {HTMLElement | null} */ (document.activeElement || null);
-    modal.style.display = open ? "flex" : "none";
+    if (!modal) return;
+    let style;
+    try {
+        style = modal.style;
+    } catch (error) {
+        console.error("Failed to read modal style:", error);
+        return;
+    }
+    if (!style || open === isModalOpen()) return;
+    if (open) {
+        try {
+            AppState.modalOpener = /** @type {HTMLElement | null} */ (
+                (typeof document !== "undefined" && document && document.activeElement) || null
+            );
+        } catch {
+            AppState.modalOpener = null;
+        }
+    }
+    try {
+        style.display = open ? "flex" : "none";
+    } catch (error) {
+        console.error("Failed to update modal display:", error);
+    }
     for (const id of MODAL_BACKGROUND_IDS) {
         const element = AppUI.getElement(id);
-        if (element) element.inert = open;
+        if (!element) continue;
+        try {
+            element.inert = open;
+        } catch (error) {
+            console.error(`Failed to update inert state for "${id}":`, error);
+        }
     }
     if (!open && AppState.modalOpener) {
         const opener = AppState.modalOpener;
@@ -3278,7 +3334,11 @@ function openModal() {
 
     const nameInput = AppUI.getControl("newVoiceName");
     if (nameInput) {
-        nameInput.value = "";
+        try {
+            nameInput.value = "";
+        } catch (error) {
+            console.error("Failed to clear voice name input:", error);
+        }
         focusElement(nameInput);
     }
 

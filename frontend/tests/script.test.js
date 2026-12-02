@@ -10258,3 +10258,224 @@ test("handleRecordClick() refuses non-finite recording durations instead of bypa
     assert.equal(context.AppState.isRecording, false);
     assert.equal(element("dialogMessage").textContent, "");
 });
+
+test("isModalOpen(), setModalOpen(), openModal(), and closeModal() isolate throwing modal/background/input accessors", () => {
+    const errors = [];
+    const { context, element, document } = loadApp({
+        console: { error: (...args) => errors.push(args.join(" ")), warn() {}, log() {} },
+    });
+
+    // 1. Throwing modal.style getter does not abort isModalOpen() or closeModal() recording teardown.
+    const modal = element("brandedVoiceModal");
+    let cancelCalls = 0;
+    context.AppState.isRecording = true;
+    context.AppState.cancelRecording = () => {
+        cancelCalls++;
+    };
+    const origStyleDesc = Object.getOwnPropertyDescriptor(modal, "style");
+    Object.defineProperty(modal, "style", {
+        configurable: true,
+        get() {
+            throw new Error("style boom");
+        },
+    });
+    assert.equal(context.isModalOpen(), false);
+    assert.doesNotThrow(() => context.closeModal());
+    assert.equal(context.AppState.isRecording, false);
+    assert.equal(cancelCalls, 1);
+
+    // Restore normal modal.style for subsequent checks.
+    if (origStyleDesc) {
+        Object.defineProperty(modal, "style", origStyleDesc);
+    } else {
+        delete modal.style;
+        modal.style = { display: "none" };
+    }
+
+    // 2. Throwing document.activeElement, appHeader.inert, and newVoiceName.value still complete openModal().
+    let focusCalls = 0;
+    const nameInput = element("newVoiceName");
+    nameInput.focus = () => {
+        focusCalls++;
+    };
+    Object.defineProperty(document, "activeElement", {
+        configurable: true,
+        get() {
+            throw new Error("activeElement boom");
+        },
+    });
+    Object.defineProperty(element("appHeader"), "inert", {
+        configurable: true,
+        set() {
+            throw new Error("header inert boom");
+        },
+    });
+    Object.defineProperty(nameInput, "value", {
+        configurable: true,
+        get() {
+            return "old";
+        },
+        set() {
+            throw new Error("nameInput value boom");
+        },
+    });
+    context.AppState.isRecording = true;
+    element("recordButton").disabled = true;
+    assert.doesNotThrow(() => context.openModal());
+    assert.equal(modal.style.display, "flex");
+    assert.equal(element("appContainer").inert, true);
+    assert.equal(focusCalls, 1);
+    assert.equal(element("recordButton").disabled, false);
+    assert.equal(context.AppState.isRecording, false);
+
+    // 3. Throwing style.display setter and appHeader.inert setter still restore appContainer.inert, focus opener, and cancel recording in closeModal().
+    let openerFocusCalls = 0;
+    context.AppState.modalOpener = {
+        focus() {
+            openerFocusCalls++;
+        },
+    };
+    context.AppState.isRecording = true;
+    context.AppState.cancelRecording = () => {
+        cancelCalls++;
+    };
+    Object.defineProperty(modal.style, "display", {
+        configurable: true,
+        get() {
+            return "flex";
+        },
+        set() {
+            throw new Error("display set boom");
+        },
+    });
+    assert.doesNotThrow(() => context.closeModal());
+    assert.equal(element("appContainer").inert, false);
+    assert.equal(openerFocusCalls, 1);
+    assert.equal(context.AppState.isRecording, false);
+    assert.equal(cancelCalls, 2);
+    assert.ok(errors.length >= 5);
+});
+
+test("setMaterialSelect() isolates throwing value getter/setter and rAF sync throws", () => {
+    const errors = [];
+    const rafCallbacks = [];
+    const { context, element } = loadApp({
+        console: { error: (...args) => errors.push(args.join(" ")), warn() {}, log() {} },
+        requestAnimationFrame: (cb) => rafCallbacks.push(cb),
+    });
+
+    const select = element("cameraSource");
+    let throwGet = true;
+    let throwSet = false;
+    let val = "";
+    Object.defineProperty(select, "value", {
+        configurable: true,
+        get() {
+            if (throwGet) throw new Error("select get boom");
+            return val;
+        },
+        set(v) {
+            if (throwSet) throw new Error("select set boom");
+            val = v;
+        },
+    });
+
+    // 1. Throwing initial getter falls back to first option and still populates/selects it.
+    assert.doesNotThrow(() =>
+        context.setMaterialSelect(
+            [
+                { id: "cam-1", name: "Cam 1" },
+                { id: "cam-2", name: "Cam 2" },
+            ],
+            select
+        )
+    );
+    assert.equal(val, "cam-1");
+    assert.equal(rafCallbacks.length, 1);
+
+    // 2. Throwing inside rAF sync callback is caught cleanly.
+    throwGet = false;
+    throwSet = true;
+    assert.doesNotThrow(() => rafCallbacks.shift()());
+
+    // 3. Throwing synchronous setter does not escape setMaterialSelect() or schedule a doomed rAF.
+    assert.doesNotThrow(() =>
+        context.setMaterialSelect([{ id: "cam-2", name: "Cam 2" }], select)
+    );
+    assert.equal(rafCallbacks.length, 0);
+    assert.ok(errors.length >= 3);
+});
+
+test("connectBtnClick() proceeds when avatarVideo.muted, transportSelect.value, or locationInput.value setters throw", () => {
+    const errors = [];
+    let connectCalls = 0;
+    let capturedTransport = null;
+    let capturedLocation = null;
+    const avatarVideo = {
+        playCalls: 0,
+        play() {
+            this.playCalls++;
+            return Promise.resolve();
+        },
+    };
+    Object.defineProperty(avatarVideo, "muted", {
+        configurable: true,
+        set() {
+            throw new Error("muted boom");
+        },
+    });
+
+    const { context, element } = loadApp({
+        console: { error: (...args) => errors.push(args.join(" ")), warn() {}, log() {} },
+        getAvatarVideoElement: () => avatarVideo,
+        GeminiLiveAPI: class {
+            setTransportMode(mode) {
+                capturedTransport = mode;
+                this.transportMode = mode;
+            }
+            setLocation(loc) {
+                capturedLocation = loc;
+            }
+            connect() {
+                connectCalls++;
+            }
+            constructor() {
+                return new Proxy(this, {
+                    get(target, name) {
+                        return name in target ? target[name] : () => {};
+                    },
+                });
+            }
+        },
+    });
+
+    element("envApiHost").value = "prod";
+    element("liveApiModel").value = "gemini-3.1-flash-live-preview-04-2026";
+    const transportSelect = element("transportMode");
+    Object.defineProperty(transportSelect, "value", {
+        configurable: true,
+        get() {
+            return "webrtc";
+        },
+        set() {
+            throw new Error("transport set boom");
+        },
+    });
+    const locationInput = element("location");
+    Object.defineProperty(locationInput, "value", {
+        configurable: true,
+        get() {
+            return "  US-Central1  ";
+        },
+        set() {
+            throw new Error("location set boom");
+        },
+    });
+    context.AppState.liveAudioOutputManager.resume = () => {};
+
+    assert.doesNotThrow(() => context.connectBtnClick());
+    assert.equal(connectCalls, 1);
+    assert.equal(capturedTransport, "websocket");
+    assert.equal(capturedLocation, "us-central1");
+    assert.ok(errors.length >= 2);
+});
