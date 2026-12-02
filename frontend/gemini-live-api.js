@@ -31,7 +31,24 @@ class GeminiLiveResponseMessage {
         const events = [];
         const add = (type, data, extra) =>
             events.push(new GeminiLiveResponseMessage(type, data, extra));
-        const field = (obj, camel, snake) => obj?.[camel] ?? obj?.[snake];
+        /**
+         * Reads a property or index without letting throwing getters abort parsing.
+         * @param {unknown} obj
+         * @param {PropertyKey} key
+         * @returns {*}
+         */
+        const read = (obj, key) => {
+            if (obj == null) return undefined;
+            try {
+                return /** @type {any} */ (obj)[key];
+            } catch {
+                return undefined;
+            }
+        };
+        const field = (obj, camel, snake) => {
+            const value = read(obj, camel);
+            return value !== undefined && value !== null ? value : read(obj, snake);
+        };
         const str = (value) => (typeof value === "string" ? value : "");
         const trimmedStr = (value) => (typeof value === "string" ? value.trim() : "");
         const nonBlankStr = (value) => (typeof value === "string" && value.trim() ? value : "");
@@ -41,26 +58,31 @@ class GeminiLiveResponseMessage {
         if (setupComplete) {
             const rtc = field(setupComplete, "rtcSetupComplete", "rtc_setup_complete");
             add("SETUP COMPLETE", "", {
-                answerSdp: nonBlankStr(rtc?.answerSdp) || nonBlankStr(rtc?.answer_sdp),
-                sessionId: trimmedStr(setupComplete?.sessionId) || trimmedStr(setupComplete?.session_id),
+                answerSdp: nonBlankStr(read(rtc, "answerSdp")) || nonBlankStr(read(rtc, "answer_sdp")),
+                sessionId:
+                    trimmedStr(read(setupComplete, "sessionId")) ||
+                    trimmedStr(read(setupComplete, "session_id")),
             });
         }
 
         const toolCall = field(raw, "toolCall", "tool_call");
-        const functionCalls = list(field(toolCall, "functionCalls", "function_calls")).filter(
-            (call) =>
-                call &&
-                typeof call === "object" &&
-                !Array.isArray(call) &&
-                typeof call.name === "string" &&
-                call.name.trim().length > 0
-        );
+        const rawFunctionCalls = list(field(toolCall, "functionCalls", "function_calls"));
+        const functionCalls = [];
+        for (let i = 0; i < rawFunctionCalls.length; i++) {
+            const call = read(rawFunctionCalls, i);
+            if (call && typeof call === "object" && !Array.isArray(call)) {
+                const name = read(call, "name");
+                if (typeof name === "string" && name.trim().length > 0) {
+                    functionCalls.push(call);
+                }
+            }
+        }
         if (functionCalls.length) {
             add("FUNCTION_CALL", functionCalls);
         }
         const cancellation = field(raw, "toolCallCancellation", "tool_call_cancellation");
         if (cancellation) {
-            add("FUNCTION_CALL_CANCELLATION", list(cancellation.ids));
+            add("FUNCTION_CALL_CANCELLATION", list(read(cancellation, "ids")));
         }
 
         if (field(raw, "voiceActivityDetectionSignal", "voice_activity_detection_signal")) {
@@ -70,10 +92,12 @@ class GeminiLiveResponseMessage {
         // "ACTIVITY_END", audioOffset: "20.640s"}, also echoed for the client's
         // own activity_start/activity_end when automatic detection is off.
         const voiceActivity = field(raw, "voiceActivity", "voice_activity");
-        const activityType = str(voiceActivity?.type);
+        const activityType = str(read(voiceActivity, "type"));
         if (activityType) {
             add("VOICE_ACTIVITY", activityType, {
-                audioOffset: trimmedStr(voiceActivity?.audioOffset) || trimmedStr(voiceActivity?.audio_offset),
+                audioOffset:
+                    trimmedStr(read(voiceActivity, "audioOffset")) ||
+                    trimmedStr(read(voiceActivity, "audio_offset")),
             });
         }
 
@@ -84,19 +108,22 @@ class GeminiLiveResponseMessage {
             }
             const inputTranscription = field(content, "inputTranscription", "input_transcription");
             if (inputTranscription) {
-                add("INPUT_TRANSCRIPTION", str(inputTranscription.text), {
-                    finished: !!inputTranscription.finished,
+                add("INPUT_TRANSCRIPTION", str(read(inputTranscription, "text")), {
+                    finished: !!read(inputTranscription, "finished"),
                 });
             }
-            for (const part of list(field(content, "modelTurn", "model_turn")?.parts)) {
-                const text = str(part?.text);
+            const rawParts = list(read(field(content, "modelTurn", "model_turn"), "parts"));
+            for (let i = 0; i < rawParts.length; i++) {
+                const part = read(rawParts, i);
+                const text = str(read(part, "text"));
                 if (text) {
                     add("TEXT", text);
                 }
-                const inline = part?.inlineData || part?.inline_data || part?.video;
-                const data = str(inline?.data).trim();
+                const inline = read(part, "inlineData") || read(part, "inline_data") || read(part, "video");
+                const data = str(read(inline, "data")).trim();
                 if (data) {
-                    const mimeType = trimmedStr(inline.mimeType) || trimmedStr(inline.mime_type);
+                    const mimeType =
+                        trimmedStr(read(inline, "mimeType")) || trimmedStr(read(inline, "mime_type"));
                     const baseMime = mimeType.split(";", 1)[0].trim().toLowerCase();
                     const isVideo = baseMime.startsWith("video/") || baseMime.startsWith("image/");
                     add(isVideo ? "VIDEO" : "AUDIO", data, { mimeType });
@@ -104,11 +131,11 @@ class GeminiLiveResponseMessage {
             }
             const outputTranscription = field(content, "outputTranscription", "output_transcription");
             if (outputTranscription) {
-                add("OUTPUT_TRANSCRIPTION", str(outputTranscription.text), {
-                    finished: !!outputTranscription.finished,
+                add("OUTPUT_TRANSCRIPTION", str(read(outputTranscription, "text")), {
+                    finished: !!read(outputTranscription, "finished"),
                 });
             }
-            if (content.interrupted) {
+            if (read(content, "interrupted")) {
                 add("INTERRUPT");
             }
             if (field(content, "turnComplete", "turn_complete")) {
@@ -117,14 +144,18 @@ class GeminiLiveResponseMessage {
         }
 
         const resumption = field(raw, "sessionResumptionUpdate", "session_resumption_update");
-        const newHandle = trimmedStr(resumption?.newHandle) || trimmedStr(resumption?.new_handle);
+        const newHandle =
+            trimmedStr(read(resumption, "newHandle")) || trimmedStr(read(resumption, "new_handle"));
         if (newHandle) {
             add("RESUMPTION", newHandle);
         }
 
         const goAway = field(raw, "goAway", "go_away");
         if (goAway) {
-            add("GO_AWAY", trimmedStr(goAway?.timeLeft) || trimmedStr(goAway?.time_left));
+            add(
+                "GO_AWAY",
+                trimmedStr(read(goAway, "timeLeft")) || trimmedStr(read(goAway, "time_left"))
+            );
         }
 
         const usage = field(raw, "usageMetadata", "usage_metadata");
@@ -328,12 +359,41 @@ function normalizeAvatarMimeType(value) {
  * @returns {string}
  */
 function randomId() {
-    const webCrypto = typeof crypto === "object" && crypto !== null ? crypto : null;
-    if (webCrypto && typeof webCrypto.randomUUID === "function") return webCrypto.randomUUID();
-    let bytes = new Uint8Array(16);
-    if (webCrypto && typeof webCrypto.getRandomValues === "function") {
-        bytes = webCrypto.getRandomValues(bytes) || bytes;
-    } else {
+    /** @type {Crypto | null} */
+    let webCrypto = null;
+    try {
+        if (typeof crypto === "object" && crypto !== null) webCrypto = crypto;
+    } catch {
+        webCrypto = null;
+    }
+    if (webCrypto) {
+        try {
+            if (typeof webCrypto.randomUUID === "function") {
+                const uuid = webCrypto.randomUUID();
+                if (typeof uuid === "string" && uuid.trim()) return uuid;
+            }
+        } catch {
+            // Fall through to getRandomValues / Math.random.
+        }
+    }
+    const bytes = new Uint8Array(16);
+    let filled = false;
+    if (webCrypto) {
+        try {
+            if (typeof webCrypto.getRandomValues === "function") {
+                const result = webCrypto.getRandomValues(bytes);
+                if (result && result !== bytes && typeof result.length === "number" && result.length >= 16) {
+                    for (let i = 0; i < 16; i++) {
+                        bytes[i] = result[i];
+                    }
+                }
+                filled = true;
+            }
+        } catch {
+            filled = false;
+        }
+    }
+    if (!filled) {
         for (let i = 0; i < bytes.length; i++) {
             bytes[i] = Math.floor(Math.random() * 256);
         }
@@ -1729,7 +1789,7 @@ class GeminiLiveAPI {
      * Starts periodic calculation and DOM reporting of upload/download bandwidth usage.
      */
     updateBandwidthUsage() {
-        if (this.intervalId) return;
+        if (this.intervalId !== null && this.intervalId !== undefined) return;
 
         const intervalMs = parseBandwidthIntervalMs(this.intervalMs);
         const timeSec = intervalMs / 1000;
@@ -1762,9 +1822,10 @@ class GeminiLiveAPI {
      * figures on screen or in the next connection's first reading.
      */
     stopUpdateBandwidthUsage() {
-        if (this.intervalId) {
-            clearInterval(this.intervalId);
+        if (this.intervalId !== null && this.intervalId !== undefined) {
+            const id = this.intervalId;
             this.intervalId = null;
+            clearInterval(id);
         }
         this.bytesIn = 0;
         this.bytesOut = 0;

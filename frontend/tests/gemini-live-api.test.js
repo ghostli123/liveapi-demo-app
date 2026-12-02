@@ -6967,3 +6967,267 @@ test("calculateByteSize() measures cross-realm Blob and File instances and guard
         assert.equal(api.calculateByteSize(badSizeBlob), 0);
     }
 });
+
+test("GeminiLiveResponseMessage.parseAll() tolerates throwing property and array-index getters", () => {
+    // 1. Proxy whose get trap throws on every access returns [] without throwing.
+    const hostileProxy = new Proxy(
+        {},
+        {
+            get() {
+                throw new Error("proxy boom");
+            },
+        }
+    );
+    assert.deepEqual(plain(GeminiLiveResponseMessage.parseAll(hostileProxy)), []);
+
+    // 2. Throwing camelCase getters fall back to snake_case fields and preserve remaining events.
+    const throwingCalls = [
+        {
+            get name() {
+                throw new Error("call name boom");
+            },
+        },
+        { name: "good_fn", id: "c1" },
+    ];
+    Object.defineProperty(throwingCalls, 2, {
+        enumerable: true,
+        get() {
+            throw new Error("call index boom");
+        },
+    });
+    const throwingParts = [
+        {
+            get text() {
+                throw new Error("text boom");
+            },
+            inlineData: {
+                data: "AAAA",
+                get mimeType() {
+                    throw new Error("mimeType boom");
+                },
+                mime_type: "image/png; charset=utf-8",
+            },
+        },
+        { text: "hello" },
+    ];
+    Object.defineProperty(throwingParts, 2, {
+        enumerable: true,
+        get() {
+            throw new Error("part index boom");
+        },
+    });
+    const raw = {
+        get setupComplete() {
+            throw new Error("setupComplete boom");
+        },
+        setup_complete: {
+            get sessionId() {
+                throw new Error("sessionId boom");
+            },
+            session_id: "sess-1",
+            rtc_setup_complete: {
+                get answerSdp() {
+                    throw new Error("answerSdp boom");
+                },
+                answer_sdp: "v=0\r\n",
+            },
+        },
+        toolCall: {
+            functionCalls: throwingCalls,
+        },
+        toolCallCancellation: {
+            get ids() {
+                throw new Error("ids boom");
+            },
+        },
+        voiceActivity: {
+            type: "ACTIVITY_END",
+            get audioOffset() {
+                throw new Error("offset boom");
+            },
+            audio_offset: "1.2s",
+        },
+        get serverContent() {
+            throw new Error("serverContent boom");
+        },
+        server_content: {
+            inputTranscription: {
+                get text() {
+                    throw new Error("input text boom");
+                },
+                finished: true,
+            },
+            modelTurn: {
+                parts: throwingParts,
+            },
+            outputTranscription: {
+                text: "world",
+                get finished() {
+                    throw new Error("finished boom");
+                },
+            },
+            get interrupted() {
+                throw new Error("interrupted boom");
+            },
+            turn_complete: true,
+        },
+        sessionResumptionUpdate: {
+            get newHandle() {
+                throw new Error("handle boom");
+            },
+            new_handle: "h-42",
+        },
+        goAway: {
+            get timeLeft() {
+                throw new Error("timeLeft boom");
+            },
+            time_left: "30s",
+        },
+        usageMetadata: { totalTokenCount: 7 },
+    };
+
+    const events = plain(GeminiLiveResponseMessage.parseAll(raw));
+    assert.deepEqual(
+        events.map((e) => e.type),
+        [
+            "SETUP COMPLETE",
+            "FUNCTION_CALL",
+            "FUNCTION_CALL_CANCELLATION",
+            "VOICE_ACTIVITY",
+            "INPUT_TRANSCRIPTION",
+            "VIDEO",
+            "TEXT",
+            "OUTPUT_TRANSCRIPTION",
+            "END_OF_TURN",
+            "RESUMPTION",
+            "GO_AWAY",
+            "USAGE",
+        ]
+    );
+    assert.equal(events[0].sessionId, "sess-1");
+    assert.equal(events[0].answerSdp, "v=0\r\n");
+    assert.deepEqual(events[1].data, [{ name: "good_fn", id: "c1" }]);
+    assert.deepEqual(events[2].data, []);
+    assert.equal(events[3].audioOffset, "1.2s");
+    assert.equal(events[4].data, "");
+    assert.equal(events[4].finished, true);
+    assert.equal(events[5].mimeType, "image/png; charset=utf-8");
+    assert.equal(events[6].data, "hello");
+    assert.equal(events[7].data, "world");
+    assert.equal(events[7].finished, false);
+    assert.equal(events[9].data, "h-42");
+    assert.equal(events[10].data, "30s");
+});
+
+test("randomId() falls through to getRandomValues() and Math.random() when Web Crypto throws", () => {
+    const uuidV4 = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
+
+    // 1. Throwing randomUUID() falls through to getRandomValues().
+    {
+        let getRandomValuesCalls = 0;
+        const { randomId: genId } = loadScript("gemini-live-api.js", ["randomId"], {
+            crypto: {
+                randomUUID() {
+                    throw new Error("randomUUID unavailable");
+                },
+                getRandomValues(arr) {
+                    getRandomValuesCalls++;
+                    arr.fill(0xab);
+                    return arr;
+                },
+            },
+        });
+        const id = genId();
+        assert.equal(getRandomValuesCalls, 1);
+        assert.match(id, uuidV4);
+        assert.equal(id, "abababab-abab-4bab-abab-abababababab");
+    }
+
+    // 2. Blank or non-string randomUUID() return falls through to getRandomValues().
+    {
+        let getRandomValuesCalls = 0;
+        const { randomId: genId } = loadScript("gemini-live-api.js", ["randomId"], {
+            crypto: {
+                randomUUID: () => "   ",
+                getRandomValues(arr) {
+                    getRandomValuesCalls++;
+                    arr.fill(0x12);
+                    return arr;
+                },
+            },
+        });
+        const id = genId();
+        assert.equal(getRandomValuesCalls, 1);
+        assert.equal(id, "12121212-1212-4212-9212-121212121212");
+    }
+
+    // 3. Throwing randomUUID and getRandomValues getters/calls fall through to Math.random().
+    {
+        const { randomId: genId } = loadScript("gemini-live-api.js", ["randomId"], {
+            crypto: {
+                get randomUUID() {
+                    throw new Error("getter boom");
+                },
+                getRandomValues() {
+                    throw new Error("quota exceeded");
+                },
+            },
+        });
+        assert.match(genId(), uuidV4);
+    }
+
+    // 4. Hostile getRandomValues return (throwing element getter) falls through to Math.random().
+    {
+        const hostileArray = new Proxy(new Uint8Array(16), {
+            get(target, prop) {
+                if (prop === "length") return 16;
+                throw new Error("index boom");
+            },
+        });
+        const { randomId: genId } = loadScript("gemini-live-api.js", ["randomId"], {
+            crypto: {
+                getRandomValues: () => hostileArray,
+            },
+        });
+        assert.match(genId(), uuidV4);
+    }
+});
+
+test("updateBandwidthUsage() and stopUpdateBandwidthUsage() handle timer ID 0 without leaking intervals", () => {
+    const scheduled = [];
+    const cleared = [];
+    const { GeminiLiveAPI: API } = loadScript("gemini-live-api.js", ["GeminiLiveAPI"], {
+        document: { getElementById: () => null },
+        setInterval: (fn, ms) => {
+            const id = scheduled.length; // First timer gets ID 0.
+            scheduled.push({ id, fn, ms });
+            return id;
+        },
+        clearInterval: (id) => {
+            cleared.push(id);
+        },
+    });
+    const api = new API("ws://x/ws", "/api/control", "/api/post_endpoint");
+
+    api.updateBandwidthUsage();
+    assert.strictEqual(api.intervalId, 0);
+    assert.equal(scheduled.length, 1);
+
+    // Calling updateBandwidthUsage() again must see active timer ID 0 and not create a duplicate.
+    api.updateBandwidthUsage();
+    assert.equal(scheduled.length, 1);
+    assert.strictEqual(api.intervalId, 0);
+
+    // stopUpdateBandwidthUsage() must clear timer ID 0 and reset intervalId to null.
+    api.stopUpdateBandwidthUsage();
+    assert.deepEqual(cleared, [0]);
+    assert.strictEqual(api.intervalId, null);
+
+    // Subsequent stop is a no-op; subsequent start allocates the next timer ID.
+    api.stopUpdateBandwidthUsage();
+    assert.deepEqual(cleared, [0]);
+    api.updateBandwidthUsage();
+    assert.strictEqual(api.intervalId, 1);
+    api.stopUpdateBandwidthUsage();
+    assert.deepEqual(cleared, [0, 1]);
+});
