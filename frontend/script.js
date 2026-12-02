@@ -1481,11 +1481,27 @@ const TURN_END_LABELS = {
  * it is answering and are ignored, unless the user spoke again over it.
  * With `force` (a typed message) the turn end is always recorded; over the
  * model's answer it counts for the model's next response, like speech over it.
+ * @param {string} source
+ * @param {{force?: boolean}|null} [options]
  */
-function markUserTurnEnd(source, { force = false } = {}) {
+function markUserTurnEnd(source, options) {
+    if (typeof source !== "string" || !Object.hasOwn(TURN_END_RANK, source)) return;
+    let force = false;
+    if (options && typeof options === "object") {
+        try {
+            force = Boolean(options.force);
+        } catch {
+            force = false;
+        }
+    }
     if (force && LatencyState.responding) LatencyState.speechOverModel = true;
     if (LatencyState.responding && !LatencyState.speechOverModel) return;
-    if (!force && LatencyState.turnEndedAt !== null && TURN_END_RANK[source] < TURN_END_RANK[LatencyState.source]) {
+    const incomingRank = TURN_END_RANK[source];
+    const currentRank =
+        typeof LatencyState.source === "string" && Object.hasOwn(TURN_END_RANK, LatencyState.source)
+            ? TURN_END_RANK[LatencyState.source]
+            : -1;
+    if (!force && LatencyState.turnEndedAt !== null && incomingRank < currentRank) {
         return;
     }
     LatencyState.turnEndedAt = performance.now();
@@ -1867,10 +1883,13 @@ const TRANSCRIPT_LABELS = { input: "You: ", output: "Gemini: " };
  */
 function addMessageToChat(text, kind = "system") {
     const textChat = AppUI.getElement("text-chat");
-    if (!textChat) return null;
+    if (!textChat || typeof textChat.appendChild !== "function" || typeof document.createElement !== "function") {
+        return null;
+    }
 
     const atBottom = textChat.scrollHeight - textChat.scrollTop - textChat.clientHeight < 24;
     const line = document.createElement("p");
+    if (!line) return null;
     line.className = `chat-line chat-${kind}`;
     line.textContent = text; // Secure against XSS
     textChat.appendChild(line);
@@ -1939,6 +1958,7 @@ function appendTranscript(stream, text, options = {}) {
 
 /** Ends the current utterance, so the next transcript text starts a new line. */
 function closeTranscriptLine(stream) {
+    if (stream !== "input" && stream !== "output") return;
     ChatState.transcriptLines[stream] = null;
 }
 
@@ -3416,7 +3436,10 @@ function bufferToWave(abuffer) {
 }
 
 function downloadBlob(blob, filename) {
+    if (typeof document === "undefined" || !document || typeof document.createElement !== "function") return;
+    if (typeof URL === "undefined" || !URL || typeof URL.createObjectURL !== "function") return;
     const a = document.createElement("a");
+    if (!a || typeof a.click !== "function") return;
     const url = URL.createObjectURL(blob);
     const body = document.body;
     let appended = false;
@@ -3437,10 +3460,12 @@ function downloadBlob(blob, filename) {
                 // Element may already have been detached or moved.
             }
         }
-        try {
-            URL.revokeObjectURL(url);
-        } catch {
-            // Ignore revocation errors so cleanup still completes.
+        if (typeof URL.revokeObjectURL === "function") {
+            try {
+                URL.revokeObjectURL(url);
+            } catch {
+                // Ignore revocation errors so cleanup still completes.
+            }
         }
     }
 }

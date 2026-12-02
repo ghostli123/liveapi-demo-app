@@ -9197,3 +9197,181 @@ test("startConnectionTimer() clamps backward and non-finite clocks to 0:00", () 
     intervals[0]();
     assert.equal(element("connection-age").textContent, "1:05");
 });
+
+test("markUserTurnEnd() guards null or throwing options and unknown or prototype source keys", () => {
+    let now = 1000;
+    const { context } = loadApp({
+        performance: { now: () => now },
+    });
+    const { LatencyState } = context;
+
+    // 1. Null options does not throw and records a valid turn end.
+    assert.doesNotThrow(() => context.markUserTurnEnd("text", null));
+    assert.equal(LatencyState.turnEndedAt, 1000);
+    assert.equal(LatencyState.source, "text");
+
+    // 2. Unknown and Object.prototype keys are ignored (even with force: true while responding).
+    now = 1200;
+    LatencyState.responding = true;
+    LatencyState.speechOverModel = false;
+    for (const bad of ["toString", "constructor", "__proto__", "unknown", "", null, 42]) {
+        assert.doesNotThrow(() => context.markUserTurnEnd(bad));
+        assert.doesNotThrow(() => context.markUserTurnEnd(bad, { force: true }));
+    }
+    assert.equal(LatencyState.turnEndedAt, 1000);
+    assert.equal(LatencyState.source, "text");
+    assert.equal(LatencyState.speechOverModel, false);
+
+    // 3. Primitive options and throwing .force getters default to force=false without throwing.
+    LatencyState.responding = false;
+    now = 1300;
+    assert.doesNotThrow(() => context.markUserTurnEnd("speech", "not-an-object"));
+    assert.doesNotThrow(() =>
+        context.markUserTurnEnd("speech", {
+            get force() {
+                throw new Error("force boom");
+            },
+        })
+    );
+    // "speech" (rank 0) must not overwrite "text" (rank 2) when force is false.
+    assert.equal(LatencyState.turnEndedAt, 1000);
+    assert.equal(LatencyState.source, "text");
+
+    // 4. A valid source still overwrites a corrupted/unknown existing LatencyState.source.
+    LatencyState.source = "toString";
+    now = 1500;
+    context.markUserTurnEnd("speech");
+    assert.equal(LatencyState.turnEndedAt, 1500);
+    assert.equal(LatencyState.source, "speech");
+
+    // 5. Normal rank progression and force override while responding still work.
+    now = 1600;
+    context.markUserTurnEnd("end of speech");
+    assert.equal(LatencyState.turnEndedAt, 1600);
+    assert.equal(LatencyState.source, "end of speech");
+
+    now = 1700;
+    LatencyState.responding = true;
+    context.markUserTurnEnd("text", { force: true });
+    assert.equal(LatencyState.speechOverModel, true);
+    assert.equal(LatencyState.turnEndedAt, 1700);
+    assert.equal(LatencyState.source, "text");
+});
+
+test("closeTranscriptLine() only clears input/output and ignores unknown or prototype keys", () => {
+    const { context } = loadApp();
+    const { ChatState } = context;
+    const inputLine = fakeElement("");
+    const outputLine = fakeElement("");
+    ChatState.transcriptLines.input = inputLine;
+    ChatState.transcriptLines.output = outputLine;
+
+    for (const bad of ["toString", "constructor", "__proto__", "other", "", null, undefined]) {
+        assert.doesNotThrow(() => context.closeTranscriptLine(bad));
+    }
+    assert.deepEqual(Object.keys(ChatState.transcriptLines), ["input", "output"]);
+    assert.equal(Object.hasOwn(ChatState.transcriptLines, "toString"), false);
+    assert.equal(ChatState.transcriptLines.input, inputLine);
+    assert.equal(ChatState.transcriptLines.output, outputLine);
+
+    context.closeTranscriptLine("input");
+    assert.equal(ChatState.transcriptLines.input, null);
+    assert.equal(ChatState.transcriptLines.output, outputLine);
+
+    context.closeTranscriptLine("output");
+    assert.equal(ChatState.transcriptLines.output, null);
+});
+
+test("addMessageToChat() and downloadBlob() tolerate missing DOM and URL methods", () => {
+    const urls = { created: [], revoked: [] };
+    let createCalls = 0;
+    const { context, element, document } = loadApp({
+        URL: {
+            createObjectURL(blob) {
+                urls.created.push(blob);
+                return `blob:${urls.created.length}`;
+            },
+            revokeObjectURL(url) {
+                urls.revoked.push(url);
+            },
+        },
+    });
+    const textChat = element("text-chat");
+    const origCreateElement = document.createElement;
+    document.createElement = (tag) => {
+        createCalls++;
+        return origCreateElement(tag);
+    };
+
+    // 1. addMessageToChat() returns null when textChat.appendChild is missing.
+    const origAppendChild = textChat.appendChild;
+    delete textChat.appendChild;
+    assert.equal(context.addMessageToChat("hello", "system"), null);
+    assert.equal(createCalls, 0);
+    textChat.appendChild = origAppendChild;
+
+    // 2. addMessageToChat() returns null when document.createElement is missing or returns null.
+    delete document.createElement;
+    assert.equal(context.addMessageToChat("hello", "system"), null);
+    document.createElement = () => null;
+    assert.equal(context.addMessageToChat("hello", "system"), null);
+
+    // 3. downloadBlob() returns quietly when document.createElement is missing or returns a partial anchor.
+    delete document.createElement;
+    assert.doesNotThrow(() => context.downloadBlob("blob-no-create", "a.mp4"));
+    assert.equal(urls.created.length, 0);
+
+    document.createElement = () => null;
+    assert.doesNotThrow(() => context.downloadBlob("blob-null-a", "a.mp4"));
+    assert.equal(urls.created.length, 0);
+
+    document.createElement = () => fakeElement(""); // no .click method
+    assert.doesNotThrow(() => context.downloadBlob("blob-no-click", "a.mp4"));
+    assert.equal(urls.created.length, 0);
+
+    // 4. downloadBlob() returns quietly when URL.createObjectURL or URL is missing.
+    let clicked = 0;
+    document.createElement = () => {
+        const a = fakeElement("");
+        a.click = () => {
+            clicked++;
+        };
+        return a;
+    };
+    const savedUrl = context.URL;
+    context.URL = {};
+    assert.doesNotThrow(() => context.downloadBlob("blob-no-createurl", "a.mp4"));
+    assert.equal(clicked, 0);
+
+    context.URL = undefined;
+    assert.doesNotThrow(() => context.downloadBlob("blob-no-url", "a.mp4"));
+    assert.equal(clicked, 0);
+
+    // 5. downloadBlob() still clicks and detaches when URL.revokeObjectURL is missing.
+    context.URL = {
+        createObjectURL(blob) {
+            urls.created.push(blob);
+            return `blob:${urls.created.length}`;
+        },
+    };
+    const bodyChildren = [];
+    document.body = {
+        appendChild(node) {
+            bodyChildren.push(node);
+            node.parentNode = document.body;
+            return node;
+        },
+        removeChild(node) {
+            const idx = bodyChildren.indexOf(node);
+            if (idx !== -1) bodyChildren.splice(idx, 1);
+            node.parentNode = null;
+            return node;
+        },
+    };
+    assert.doesNotThrow(() => context.downloadBlob("blob-no-revoke", "clip.mp4"));
+    assert.equal(clicked, 1);
+    assert.equal(bodyChildren.length, 0);
+    assert.deepEqual(urls.created, ["blob-no-revoke"]);
+
+    context.URL = savedUrl;
+});
