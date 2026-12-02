@@ -10479,3 +10479,204 @@ test("connectBtnClick() proceeds when avatarVideo.muted, transportSelect.value, 
     assert.equal(capturedLocation, "us-central1");
     assert.ok(errors.length >= 2);
 });
+
+test("micLevelMeter.onLevel clamps out-of-range levels to [0, 1] and isolates throwing style accessors", () => {
+    const errors = [];
+    const { context, element } = loadApp({
+        console: { error: (...args) => errors.push(args.join(" ")), warn() {}, log() {} },
+    });
+    const { AppState } = context;
+    const bar = element("micLevelBar");
+
+    // 1. Clamps negative and >1 values to [0, 1] and preserves in-range values.
+    AppState.micLevelMeter.onLevel(-5);
+    assert.equal(bar.style.transform, "scaleY(0.000)");
+    AppState.micLevelMeter.onLevel(50);
+    assert.equal(bar.style.transform, "scaleY(1.000)");
+    AppState.micLevelMeter.onLevel(0.25);
+    assert.equal(bar.style.transform, "scaleY(0.250)");
+    AppState.micLevelMeter.onLevel(0);
+    assert.equal(bar.style.transform, "scaleY(0.000)");
+    AppState.micLevelMeter.onLevel(1);
+    assert.equal(bar.style.transform, "scaleY(1.000)");
+
+    // 2. Non-finite or non-number values are ignored without changing transform.
+    for (const bad of [NaN, Infinity, -Infinity, "0.5", null, undefined]) {
+        AppState.micLevelMeter.onLevel(bad);
+        assert.equal(bar.style.transform, "scaleY(1.000)");
+    }
+
+    // 3. Throwing style.transform setter does not escape onLevel.
+    Object.defineProperty(bar.style, "transform", {
+        configurable: true,
+        set() {
+            throw new Error("transform setter boom");
+        },
+    });
+    assert.doesNotThrow(() => AppState.micLevelMeter.onLevel(0.5));
+
+    // 4. Throwing micLevelBar.style getter does not escape onLevel.
+    Object.defineProperty(bar, "style", {
+        configurable: true,
+        get() {
+            throw new Error("style getter boom");
+        },
+    });
+    assert.doesNotThrow(() => AppState.micLevelMeter.onLevel(0.5));
+    assert.ok(errors.length >= 2);
+});
+
+test("newUserMessage() guards throwing value getter/setter and sendTextMessage() throws", () => {
+    const errors = [];
+    const { context, element } = loadApp({
+        console: { error: (...args) => errors.push(args.join(" ")), warn() {}, log() {} },
+    });
+    const { AppState } = context;
+    const textMessage = element("text-message");
+    const textChat = element("text-chat");
+    const appended = [];
+    textChat.appendChild = (node) => {
+        appended.push(node);
+        return node;
+    };
+    const sent = [];
+
+    // 1. Throwing textMessage.value getter returns cleanly without sending or showing a modal.
+    element("dialogMessage").textContent = "";
+    let val = "hello";
+    let throwGet = true;
+    let throwSet = false;
+    Object.defineProperty(textMessage, "value", {
+        configurable: true,
+        get() {
+            if (throwGet) throw new Error("value getter boom");
+            return val;
+        },
+        set(next) {
+            if (throwSet) throw new Error("value setter boom");
+            val = next;
+        },
+    });
+    AppState.geminiLiveApi.sendTextMessage = (msg) => {
+        sent.push(msg);
+        return true;
+    };
+    assert.doesNotThrow(() => context.newUserMessage());
+    assert.deepEqual(sent, []);
+    assert.equal(element("dialogMessage").textContent, "");
+
+    // 2. Throwing sendTextMessage() shows an error modal, does not append chat, and keeps input text.
+    throwGet = false;
+    AppState.geminiLiveApi.sendTextMessage = () => {
+        throw new Error("socket send boom");
+    };
+    assert.doesNotThrow(() => context.newUserMessage());
+    assert.match(element("dialogMessage").textContent, /Could not send message: socket send boom/);
+    assert.equal(appended.length, 0);
+    assert.equal(val, "hello");
+
+    // 3. Throwing textMessage.value setter after send still records chat line without escaping.
+    element("dialogMessage").textContent = "";
+    throwSet = true;
+    AppState.geminiLiveApi.sendTextMessage = (msg) => {
+        sent.push(msg);
+        return true;
+    };
+    assert.doesNotThrow(() => context.newUserMessage());
+    assert.deepEqual(sent, ["hello"]);
+    assert.equal(appended.length, 1);
+    assert.equal(appended[0].textContent, "You: hello");
+    assert.equal(element("dialogMessage").textContent, "");
+    assert.ok(errors.length >= 3);
+});
+
+test("handleFunctionCallRequest() skips entries with throwing getters and snapshots fields once", async () => {
+    const { context, api, posts, chat, errors } = loadFunctionCalls();
+    const unhandled = [];
+    const onUnhandled = (reason) => unhandled.push(reason);
+    process.on("unhandledRejection", onUnhandled);
+    try {
+        let oneShotNameReads = 0;
+        let oneShotIdReads = 0;
+        let oneShotArgsReads = 0;
+        const oneShotCall = {
+            get name() {
+                oneShotNameReads++;
+                if (oneShotNameReads > 1) throw new Error("second name read boom");
+                return "onceOnly";
+            },
+            get id() {
+                oneShotIdReads++;
+                if (oneShotIdReads > 1) throw new Error("second id read boom");
+                return "fc-once";
+            },
+            get args() {
+                oneShotArgsReads++;
+                if (oneShotArgsReads > 1) throw new Error("second args read boom");
+                return { k: 2 };
+            },
+        };
+        const batch = [
+            null,
+            {
+                get name() {
+                    throw new Error("name getter boom");
+                },
+                id: "bad-name",
+            },
+            {
+                name: "badIdGetter",
+                get id() {
+                    throw new Error("id getter boom");
+                },
+                args: {},
+            },
+            {
+                name: "badArgsGetter",
+                id: "bad-args",
+                get args() {
+                    throw new Error("args getter boom");
+                },
+            },
+            { id: "c-ok", name: "lookup", args: { q: 1 } },
+            oneShotCall,
+        ];
+        Object.defineProperty(batch, 0, {
+            enumerable: true,
+            configurable: true,
+            get() {
+                throw new Error("index getter boom");
+            },
+        });
+
+        const done = context.handleFunctionCallRequest(batch);
+        assert.equal(posts.length, 1);
+        assert.equal(posts[0].name, "lookup");
+        posts[0].resolve({ answer: "ok" });
+        await settle();
+        assert.equal(posts.length, 2);
+        assert.equal(posts[1].name, "onceOnly");
+        posts[1].resolve({ answer: "once" });
+        await done;
+
+        assert.equal(oneShotNameReads, 1);
+        assert.equal(oneShotIdReads, 1);
+        assert.equal(oneShotArgsReads, 1);
+        assert.deepEqual(plainJson(api.sent), [
+            {
+                toolResponse: {
+                    functionResponses: [
+                        { id: "c-ok", name: "lookup", response: { result: { answer: "ok" } } },
+                        { id: "fc-once", name: "onceOnly", response: { result: { answer: "once" } } },
+                    ],
+                },
+            },
+        ]);
+        assert.ok(chat.includes('Function call: lookup({"q":1})'));
+        assert.ok(chat.includes('Function call: onceOnly({"k":2})'));
+        assert.ok(errors.length >= 4);
+    } finally {
+        process.off("unhandledRejection", onUnhandled);
+    }
+    assert.deepEqual(unhandled, []);
+});

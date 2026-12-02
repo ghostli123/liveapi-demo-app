@@ -286,8 +286,14 @@ function initApplicationManagers() {
     const micLevelBar = AppUI.getElement("micLevelBar");
     if (AppState.micLevelMeter) {
         AppState.micLevelMeter.onLevel = (level) => {
-            if (micLevelBar && micLevelBar.style && typeof level === "number" && Number.isFinite(level)) {
-                micLevelBar.style.transform = `scaleY(${level.toFixed(3)})`;
+            if (!micLevelBar || typeof level !== "number" || !Number.isFinite(level)) return;
+            const clamped = Math.min(1, Math.max(0, level));
+            try {
+                if (micLevelBar.style) {
+                    micLevelBar.style.transform = `scaleY(${clamped.toFixed(3)})`;
+                }
+            } catch (error) {
+                console.error("Failed to update microphone level indicator:", error);
             }
         };
     }
@@ -1932,14 +1938,27 @@ async function simulateFunctionResponse(funcCall, sessionId, webSocket, call) {
 
 async function handleFunctionCallRequest(functionCalls) {
     if (!Array.isArray(functionCalls)) return;
-    const validCalls = functionCalls.filter(
-        (call) =>
-            call &&
-            typeof call === "object" &&
-            !Array.isArray(call) &&
-            typeof call.name === "string" &&
-            call.name.trim().length > 0
-    );
+    /** @type {{name: string, id: string | undefined, args: unknown}[]} */
+    const validCalls = [];
+    for (let i = 0; i < functionCalls.length; i++) {
+        let name;
+        let id;
+        let args;
+        try {
+            const rawCall = functionCalls[i];
+            if (!rawCall || typeof rawCall !== "object" || Array.isArray(rawCall)) continue;
+            const rawName = rawCall.name;
+            if (typeof rawName !== "string" || rawName.trim().length === 0) continue;
+            name = rawName;
+            const rawId = rawCall.id;
+            id = typeof rawId === "string" ? rawId : undefined;
+            args = rawCall.args;
+        } catch (error) {
+            console.error("Skipping malformed function call entry:", error);
+            continue;
+        }
+        validCalls.push({ name, id, args });
+    }
     if (!validCalls.length) return;
     const api = AppState.geminiLiveApi;
     if (!api) return;
@@ -2144,11 +2163,28 @@ function newUserMessage() {
     const textMessage = AppUI.getControl("text-message");
     if (!textMessage) return;
 
-    const val = typeof textMessage.value === "string" ? textMessage.value : "";
+    let rawValue;
+    try {
+        rawValue = textMessage.value;
+    } catch (error) {
+        console.error("Failed to read message input:", error);
+        return;
+    }
+    const val = typeof rawValue === "string" ? rawValue : "";
     if (val.trim() === "") return;
 
     const api = AppState.geminiLiveApi;
-    if (!api || typeof api.sendTextMessage !== "function" || !api.sendTextMessage(val)) {
+    let sent = false;
+    if (api && typeof api.sendTextMessage === "function") {
+        try {
+            sent = !!api.sendTextMessage(val);
+        } catch (error) {
+            console.error("Failed to send text message:", error);
+            AppUI.showModal(`Could not send message: ${errorReason(error)}`);
+            return; // The text stays in the box to send later.
+        }
+    }
+    if (!sent) {
         AppUI.showModal(notReadyMessage("sending a message"));
         return; // The text stays in the box to send later.
     }
@@ -2157,7 +2193,11 @@ function newUserMessage() {
     addMessageToChat("You: " + val, "user");
     markUserTurnEnd("text", { force: true });
 
-    textMessage.value = "";
+    try {
+        textMessage.value = "";
+    } catch (error) {
+        console.error("Failed to clear message input:", error);
+    }
 }
 
 // --- Audio Input Operations ---
