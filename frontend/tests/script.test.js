@@ -15515,3 +15515,320 @@ test("restoreSettings(), window load, addElementListener(), and initDOMEventList
         assert.equal(s2stSelect.disabled, false);
     }
 });
+
+test("setMetricsOpen(), initMetricsDisclosure(), downloadBlob(), and getOfflineAudioContextConstructor() use single bound reads", () => {
+    // 1. setMetricsOpen() reads classList[method] and icon.setAttribute once with explicit receivers.
+    {
+        const { context, element } = loadApp();
+        const panel = element("metrics-panel");
+        const icon = element("metrics-icon");
+        let addReads = 0;
+        let addReceiver = null;
+        let removeReads = 0;
+        let removeReceiver = null;
+        const origAdd = panel.classList.add;
+        const origRemove = panel.classList.remove;
+        Object.defineProperty(panel.classList, "add", {
+            configurable: true,
+            get() {
+                addReads++;
+                if (addReads > 1) return undefined;
+                return function (cls) {
+                    addReceiver = this;
+                    return origAdd.call(this, cls);
+                };
+            },
+        });
+        Object.defineProperty(panel.classList, "remove", {
+            configurable: true,
+            get() {
+                removeReads++;
+                if (removeReads > 1) return undefined;
+                return function (cls) {
+                    removeReceiver = this;
+                    return origRemove.call(this, cls);
+                };
+            },
+        });
+
+        let setAttrReads = 0;
+        const setAttrReceivers = [];
+        const setAttrCalls = [];
+        const makeOneShotSetAttribute = () => {
+            let reads = 0;
+            Object.defineProperty(icon, "setAttribute", {
+                configurable: true,
+                get() {
+                    reads++;
+                    setAttrReads++;
+                    if (reads > 1) return undefined;
+                    return function (name, value) {
+                        setAttrReceivers.push(this);
+                        setAttrCalls.push([name, value]);
+                        this.attributes[name] = value;
+                    };
+                },
+            });
+        };
+
+        makeOneShotSetAttribute();
+        context.setMetricsOpen(true);
+        assert.equal(addReads, 1);
+        assert.equal(addReceiver, panel.classList);
+        assert.equal(panel.classList.contains("open"), true);
+        assert.equal(setAttrReads, 1);
+        assert.equal(setAttrReceivers[0], icon);
+        assert.deepEqual(setAttrCalls[0], ["aria-expanded", "true"]);
+
+        makeOneShotSetAttribute();
+        context.setMetricsOpen(false);
+        assert.equal(removeReads, 1);
+        assert.equal(removeReceiver, panel.classList);
+        assert.equal(panel.classList.contains("open"), false);
+        assert.equal(setAttrReads, 2);
+        assert.equal(setAttrReceivers[1], icon);
+        assert.deepEqual(setAttrCalls[1], ["aria-expanded", "false"]);
+    }
+
+    // 2. initMetricsDisclosure() reads classList.contains, event.key, event.preventDefault, icon.focus, and container.contains once with receivers.
+    {
+        const { context, element } = loadApp();
+        const icon = element("metrics-icon");
+        const panel = element("metrics-panel");
+        const container = fakeElement("metrics-container");
+        icon.parentElement = container;
+        context.initMetricsDisclosure();
+
+        // 2a. Icon Space keydown reads event.key, event.preventDefault, and panel.classList.contains once.
+        let keyReads = 0;
+        let pdReads = 0;
+        let pdReceiver = null;
+        let pdCalls = 0;
+        let containsReads = 0;
+        let containsReceiver = null;
+        const origContains = panel.classList.contains;
+        Object.defineProperty(panel.classList, "contains", {
+            configurable: true,
+            get() {
+                containsReads++;
+                if (containsReads > 1) return undefined;
+                return function (cls) {
+                    containsReceiver = this;
+                    return origContains.call(this, cls);
+                };
+            },
+        });
+        const spaceEvent = {
+            get key() {
+                keyReads++;
+                return keyReads === 1 ? " " : "Other";
+            },
+            get preventDefault() {
+                pdReads++;
+                if (pdReads > 1) return undefined;
+                return function () {
+                    pdReceiver = this;
+                    pdCalls++;
+                };
+            },
+        };
+        icon.listeners.keydown[0](spaceEvent);
+        assert.equal(keyReads, 1);
+        assert.equal(pdReads, 1);
+        assert.equal(pdReceiver, spaceEvent);
+        assert.equal(pdCalls, 1);
+        assert.equal(containsReads, 1);
+        assert.equal(containsReceiver, panel.classList);
+        assert.equal(origContains.call(panel.classList, "open"), true);
+
+        // 2b. Container Escape keydown reads panel.classList.contains, event.preventDefault, and icon.focus once.
+        containsReads = 0;
+        containsReceiver = null;
+        let escPdReads = 0;
+        let escPdReceiver = null;
+        let escPdCalls = 0;
+        let focusReads = 0;
+        let focusReceiver = null;
+        let focusCalls = 0;
+        Object.defineProperty(icon, "focus", {
+            configurable: true,
+            get() {
+                focusReads++;
+                if (focusReads > 1) return undefined;
+                return function () {
+                    focusReceiver = this;
+                    focusCalls++;
+                };
+            },
+        });
+        const escEvent = {
+            key: "Escape",
+            get preventDefault() {
+                escPdReads++;
+                if (escPdReads > 1) return undefined;
+                return function () {
+                    escPdReceiver = this;
+                    escPdCalls++;
+                };
+            },
+        };
+        container.listeners.keydown[0](escEvent);
+        assert.equal(containsReads, 1);
+        assert.equal(containsReceiver, panel.classList);
+        assert.equal(escPdReads, 1);
+        assert.equal(escPdReceiver, escEvent);
+        assert.equal(escPdCalls, 1);
+        assert.equal(focusReads, 1);
+        assert.equal(focusReceiver, icon);
+        assert.equal(focusCalls, 1);
+        assert.equal(origContains.call(panel.classList, "open"), false);
+
+        // 2c. Container focusout reads container.contains once with explicit receiver so focus inside keeps panel open.
+        context.setMetricsOpen(true);
+        let contContainsReads = 0;
+        let contContainsReceiver = null;
+        const innerNode = fakeElement("inner");
+        Object.defineProperty(container, "contains", {
+            configurable: true,
+            get() {
+                contContainsReads++;
+                if (contContainsReads > 1) return undefined;
+                return function (target) {
+                    contContainsReceiver = this;
+                    return target === innerNode;
+                };
+            },
+        });
+        container.listeners.focusout[0]({ relatedTarget: innerNode });
+        assert.equal(contContainsReads, 1);
+        assert.equal(contContainsReceiver, container);
+        assert.equal(origContains.call(panel.classList, "open"), true);
+    }
+
+    // 3. downloadBlob() reads globalThis.document, globalThis.URL, a.style, body.appendChild, and body.removeChild once with explicit receivers.
+    {
+        const styleObj = { display: "" };
+        let styleReads = 0;
+        let clicked = 0;
+        const anchor = {
+            parentNode: null,
+            href: "",
+            download: "",
+            get style() {
+                styleReads++;
+                return styleReads === 1 ? styleObj : undefined;
+            },
+            click() {
+                clicked++;
+            },
+        };
+        let appendReads = 0;
+        let appendReceiver = null;
+        let appended = 0;
+        let removeReads = 0;
+        let removeReceiver = null;
+        let removed = 0;
+        const body = {};
+        Object.defineProperty(body, "appendChild", {
+            configurable: true,
+            get() {
+                appendReads++;
+                if (appendReads > 1) return undefined;
+                return function (node) {
+                    appendReceiver = this;
+                    appended++;
+                    node.parentNode = this;
+                    return node;
+                };
+            },
+        });
+        Object.defineProperty(body, "removeChild", {
+            configurable: true,
+            get() {
+                removeReads++;
+                if (removeReads > 1) return undefined;
+                return function (node) {
+                    removeReceiver = this;
+                    removed++;
+                    node.parentNode = null;
+                    return node;
+                };
+            },
+        });
+        const customDoc = {
+            body,
+            createElement(tag) {
+                return tag === "a" ? anchor : fakeElement(tag);
+            },
+        };
+        const revoked = [];
+        const customUrl = {
+            createObjectURL: () => "blob:one-shot",
+            revokeObjectURL: (u) => revoked.push(u),
+        };
+        const { context } = loadApp();
+        let docReads = 0;
+        let urlReads = 0;
+        Object.defineProperty(context.globalThis, "document", {
+            configurable: true,
+            get() {
+                docReads++;
+                return docReads === 1 ? customDoc : undefined;
+            },
+        });
+        Object.defineProperty(context.globalThis, "URL", {
+            configurable: true,
+            get() {
+                urlReads++;
+                return urlReads === 1 ? customUrl : undefined;
+            },
+        });
+
+        context.downloadBlob({ size: 2 }, "clip.mp4");
+        assert.equal(docReads, 1);
+        assert.equal(urlReads, 1);
+        assert.equal(styleReads, 1);
+        assert.equal(styleObj.display, "none");
+        assert.equal(appendReads, 1);
+        assert.equal(appendReceiver, body);
+        assert.equal(appended, 1);
+        assert.equal(clicked, 1);
+        assert.equal(removeReads, 1);
+        assert.equal(removeReceiver, body);
+        assert.equal(removed, 1);
+        assert.equal(anchor.parentNode, null);
+        assert.deepEqual(revoked, ["blob:one-shot"]);
+    }
+
+    // 4. getOfflineAudioContextConstructor() reads globalThis.OfflineAudioContext and globalThis.window once.
+    {
+        class FakeGlobalOffline {}
+        const { context } = loadApp({ OfflineAudioContext: undefined });
+        let globalReads = 0;
+        Object.defineProperty(context.globalThis, "OfflineAudioContext", {
+            configurable: true,
+            get() {
+                globalReads++;
+                return globalReads === 1 ? FakeGlobalOffline : undefined;
+            },
+        });
+        context.globalThis.window = {};
+        assert.equal(context.getOfflineAudioContextConstructor(), FakeGlobalOffline);
+        assert.equal(globalReads, 1);
+
+        // Falls back through a one-shot globalThis.window getter to window.webkitOfflineAudioContext.
+        class FakeWebkitOffline {}
+        const fallbackWin = { OfflineAudioContext: undefined, webkitOfflineAudioContext: FakeWebkitOffline };
+        const app2 = loadApp({ OfflineAudioContext: undefined });
+        let winReads = 0;
+        Object.defineProperty(app2.context.globalThis, "window", {
+            configurable: true,
+            get() {
+                winReads++;
+                return winReads === 1 ? fallbackWin : undefined;
+            },
+        });
+        assert.equal(app2.context.getOfflineAudioContextConstructor(), FakeWebkitOffline);
+        assert.equal(winReads, 1);
+    }
+});

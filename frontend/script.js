@@ -975,16 +975,18 @@ function setMetricsOpen(open) {
     const classMethod = isOpen ? "add" : "remove";
     try {
         const classList = panel?.classList;
-        if (classList && typeof classList[classMethod] === "function") {
-            classList[classMethod]("open");
+        const mutateClass = classList?.[classMethod];
+        if (typeof mutateClass === "function") {
+            mutateClass.call(classList, "open");
         }
     } catch {
         // Partial or hostile DOM nodes may throw on classList access or mutation.
     }
     const icon = AppUI.getElement("metrics-icon");
     try {
-        if (icon && typeof icon.setAttribute === "function") {
-            icon.setAttribute("aria-expanded", String(isOpen));
+        const setAttribute = icon?.setAttribute;
+        if (typeof setAttribute === "function") {
+            setAttribute.call(icon, "aria-expanded", String(isOpen));
         }
     } catch {
         // Partial or hostile DOM nodes may throw on setAttribute.
@@ -1009,7 +1011,8 @@ function initMetricsDisclosure() {
     const isPanelOpen = () => {
         try {
             const classList = panel.classList;
-            return Boolean(classList && typeof classList.contains === "function" && classList.contains("open"));
+            const contains = classList?.contains;
+            return Boolean(typeof contains === "function" && contains.call(classList, "open"));
         } catch {
             return false;
         }
@@ -1018,9 +1021,13 @@ function initMetricsDisclosure() {
     addElementListener(icon, "click", toggle);
     addElementListener(icon, "keydown", (event) => {
         try {
-            if (event && (event.key === "Enter" || event.key === " ")) {
-                if (typeof event.preventDefault === "function") event.preventDefault(); // Space would scroll the page.
-                toggle();
+            if (event) {
+                const key = event.key;
+                if (key === "Enter" || key === " ") {
+                    const preventDefault = event.preventDefault;
+                    if (typeof preventDefault === "function") preventDefault.call(event); // Space would scroll the page.
+                    toggle();
+                }
             }
         } catch {
             // Ignore hostile or partial keydown events.
@@ -1029,10 +1036,12 @@ function initMetricsDisclosure() {
     addElementListener(container, "keydown", (event) => {
         try {
             if (event && event.key === "Escape" && isPanelOpen()) {
-                if (typeof event.preventDefault === "function") event.preventDefault();
+                const preventDefault = event.preventDefault;
+                if (typeof preventDefault === "function") preventDefault.call(event);
                 setMetricsOpen(false);
                 try {
-                    if (typeof icon.focus === "function") icon.focus();
+                    const focus = icon.focus;
+                    if (typeof focus === "function") focus.call(icon);
                 } catch {
                     // Focus restoration is best-effort on partial/hostile DOMs.
                 }
@@ -1053,8 +1062,9 @@ function initMetricsDisclosure() {
         }
         let stillInside = false;
         try {
-            if (typeof container.contains === "function") {
-                stillInside = Boolean(container.contains(target));
+            const contains = container.contains;
+            if (typeof contains === "function") {
+                stillInside = Boolean(contains.call(container, target));
             }
         } catch {
             // Treat throwing contains() as focus leaving the panel.
@@ -1292,25 +1302,34 @@ function blobToBase64(blob) {
  */
 function getOfflineAudioContextConstructor() {
     try {
-        if (typeof OfflineAudioContext === "function") return OfflineAudioContext;
+        const ctor = globalThis.OfflineAudioContext;
+        if (typeof ctor === "function") return ctor;
     } catch {
         // Fall through to window-scoped lookup.
     }
+    /** @type {(Window & typeof globalThis) | null} */
+    let win = null;
     try {
-        if (typeof window !== "undefined" && window) {
-            const ctor = window.OfflineAudioContext;
-            if (typeof ctor === "function") return ctor;
-        }
+        const candidate = globalThis.window;
+        if (candidate) win = candidate;
     } catch {
-        // Fall through to WebKit-prefixed lookup.
+        // Ignore throwing window getter.
     }
-    try {
-        if (typeof window !== "undefined" && window) {
-            const webkitCtor = window.webkitOfflineAudioContext;
-            if (typeof webkitCtor === "function") return webkitCtor;
+    if (win) {
+        if (win !== /** @type {unknown} */ (globalThis)) {
+            try {
+                const ctor = win.OfflineAudioContext;
+                if (typeof ctor === "function") return ctor;
+            } catch {
+                // Fall through to WebKit-prefixed lookup.
+            }
         }
-    } catch {
-        // Fall through to null.
+        try {
+            const webkitCtor = win.webkitOfflineAudioContext;
+            if (typeof webkitCtor === "function") return webkitCtor;
+        } catch {
+            // Fall through to null.
+        }
     }
     return null;
 }
@@ -4419,10 +4438,12 @@ function downloadBlob(blob, filename) {
     /** @type {() => void} */
     let click;
     try {
-        if (typeof document === "undefined" || !document) return;
-        doc = document;
-        if (typeof URL === "undefined" || !URL) return;
-        urlApi = URL;
+        const candidateDoc = globalThis.document;
+        if (!candidateDoc) return;
+        doc = candidateDoc;
+        const candidateUrl = globalThis.URL;
+        if (!candidateUrl) return;
+        urlApi = candidateUrl;
         const createUrl = urlApi.createObjectURL;
         if (typeof createUrl !== "function") return;
         createObjectURL = createUrl;
@@ -4448,19 +4469,26 @@ function downloadBlob(blob, filename) {
         } catch {
             // Fall back to clicking the detached anchor when document.body throws.
         }
-        if (a.style) a.style.display = "none";
+        const style = a.style;
+        if (style) style.display = "none";
         a.href = url;
         a.download = filename;
-        if (body && typeof body.appendChild === "function") {
-            body.appendChild(a);
-            appended = true;
+        if (body) {
+            const appendChild = body.appendChild;
+            if (typeof appendChild === "function") {
+                appendChild.call(body, a);
+                appended = true;
+            }
         }
         click.call(a);
     } finally {
         if (appended && body) {
             try {
-                if (a.parentNode !== null && typeof body.removeChild === "function") {
-                    body.removeChild(a);
+                if (a.parentNode !== null) {
+                    const removeChild = body.removeChild;
+                    if (typeof removeChild === "function") {
+                        removeChild.call(body, a);
+                    }
                 }
             } catch {
                 // Element may already have been detached or moved.
