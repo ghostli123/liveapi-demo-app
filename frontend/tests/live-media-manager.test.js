@@ -12646,3 +12646,163 @@ test("getAudioContextConstructor, getAudioWorkletNodeConstructor, and LiveAudioO
         assert.ok(out.failed);
     }
 });
+
+test("getDocumentElementById, revokeObjectUrl, getMediaSourceClass, and playVideoChunk use single bound global reads", () => {
+    function defineOneShot(target, prop, value) {
+        const probe = { reads: 0 };
+        Object.defineProperty(target, prop, {
+            configurable: true,
+            get() {
+                probe.reads++;
+                return probe.reads === 1 ? value : undefined;
+            },
+        });
+        return probe;
+    }
+
+    // 1. getDocumentElementById() reads globalThis.document and document.getElementById once with bound receiver.
+    {
+        const ctx = loadScript("live-media-manager.js", ["globalThis", "getDocumentElementById"]);
+        const expectedEl = { id: "video_player" };
+        const getByIdCalls = [];
+        const fakeDoc = {};
+        const getByIdProbe = defineOneShot(fakeDoc, "getElementById", function (id) {
+            getByIdCalls.push({ receiver: this, id });
+            return id === "video_player" ? expectedEl : null;
+        });
+        const docProbe = defineOneShot(ctx.globalThis, "document", fakeDoc);
+
+        assert.equal(ctx.getDocumentElementById("video_player"), expectedEl);
+        assert.equal(docProbe.reads, 1);
+        assert.equal(getByIdProbe.reads, 1);
+        assert.equal(getByIdCalls.length, 1);
+        assert.equal(getByIdCalls[0].receiver, fakeDoc);
+        assert.equal(getByIdCalls[0].id, "video_player");
+
+        Object.defineProperty(ctx.globalThis, "document", {
+            configurable: true,
+            get() {
+                throw new Error("document getter boom");
+            },
+        });
+        assert.equal(ctx.getDocumentElementById("video_player"), null);
+    }
+
+    // 2. revokeObjectUrl() reads globalThis.URL and URL.revokeObjectURL once with bound receiver.
+    {
+        const ctx = loadScript("live-media-manager.js", ["globalThis", "revokeObjectUrl"]);
+        const revokeCalls = [];
+        const fakeUrl = {};
+        const revokeProbe = defineOneShot(fakeUrl, "revokeObjectURL", function (url) {
+            revokeCalls.push({ receiver: this, url });
+        });
+        const urlProbe = defineOneShot(ctx.globalThis, "URL", fakeUrl);
+
+        ctx.revokeObjectUrl("blob:avatar-1");
+        assert.equal(urlProbe.reads, 1);
+        assert.equal(revokeProbe.reads, 1);
+        assert.equal(revokeCalls.length, 1);
+        assert.equal(revokeCalls[0].receiver, fakeUrl);
+        assert.equal(revokeCalls[0].url, "blob:avatar-1");
+
+        Object.defineProperty(ctx.globalThis, "URL", {
+            configurable: true,
+            get() {
+                throw new Error("URL getter boom");
+            },
+        });
+        assert.doesNotThrow(() => ctx.revokeObjectUrl("blob:avatar-2"));
+    }
+
+    // 3. getMediaSourceClass() reads globalThis.window once and skips duplicate globalThis reads when window === globalThis.
+    {
+        function WindowManagedMS() {}
+        function GlobalMS() {}
+
+        const ctxWin = loadScript("live-media-manager.js", ["globalThis", "getMediaSourceClass"]);
+        const winProbe = defineOneShot(ctxWin.globalThis, "window", { ManagedMediaSource: WindowManagedMS });
+        assert.equal(ctxWin.getMediaSourceClass(), WindowManagedMS);
+        assert.equal(winProbe.reads, 1);
+
+        const ctxSame = loadScript("live-media-manager.js", ["globalThis", "getMediaSourceClass"]);
+        ctxSame.globalThis.window = ctxSame.globalThis;
+        let managedReads = 0;
+        let msReads = 0;
+        Object.defineProperty(ctxSame.globalThis, "ManagedMediaSource", {
+            configurable: true,
+            get() {
+                managedReads++;
+                return undefined;
+            },
+        });
+        Object.defineProperty(ctxSame.globalThis, "MediaSource", {
+            configurable: true,
+            get() {
+                msReads++;
+                return undefined;
+            },
+        });
+        assert.equal(ctxSame.getMediaSourceClass(), null);
+        assert.equal(managedReads, 1);
+        assert.equal(msReads, 1);
+
+        const ctxThrow = loadScript("live-media-manager.js", ["globalThis", "getMediaSourceClass"]);
+        Object.defineProperty(ctxThrow.globalThis, "window", {
+            configurable: true,
+            get() {
+                throw new Error("window getter boom");
+            },
+        });
+        const msFallbackProbe = defineOneShot(ctxThrow.globalThis, "MediaSource", GlobalMS);
+        assert.equal(ctxThrow.getMediaSourceClass(), GlobalMS);
+        assert.equal(msFallbackProbe.reads, 1);
+    }
+
+    // 4. LiveVideoOutputManager.playVideoChunk() reads globalThis.document once when creating #avatar_frame_img.
+    {
+        const ctx = loadScript("live-media-manager.js", ["globalThis", "LiveVideoOutputManager"]);
+        const appended = [];
+        const createdImg = { id: "", src: "", style: {} };
+        const fakeVideo = {
+            style: {},
+            parentElement: {
+                appendChild(node) {
+                    appended.push(node);
+                    return node;
+                },
+            },
+        };
+        const createCalls = [];
+        const fakeDoc = {
+            getElementById(id) {
+                return id === "video_player" ? fakeVideo : null;
+            },
+            createElement(tag) {
+                createCalls.push({ receiver: this, tag });
+                return createdImg;
+            },
+        };
+        // Expect exactly 3 reads of globalThis.document:
+        // (1) getAvatarVideoElement(), (2) getAvatarFrameElement(), (3) playVideoChunk() createElement().
+        let docReads = 0;
+        Object.defineProperty(ctx.globalThis, "document", {
+            configurable: true,
+            get() {
+                docReads++;
+                return docReads <= 3 ? fakeDoc : undefined;
+            },
+        });
+
+        const manager = new ctx.LiveVideoOutputManager();
+        manager.playVideoChunk("AQID", "image/jpeg");
+
+        assert.equal(docReads, 3);
+        assert.equal(createCalls.length, 1);
+        assert.equal(createCalls[0].receiver, fakeDoc);
+        assert.equal(createCalls[0].tag, "img");
+        assert.deepEqual(appended, [createdImg]);
+        assert.equal(createdImg.id, "avatar_frame_img");
+        assert.equal(createdImg.src, "data:image/jpeg;base64,AQID");
+        assert.equal(fakeVideo.style.display, "none");
+    }
+});

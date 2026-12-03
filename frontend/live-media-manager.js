@@ -1427,10 +1427,11 @@ function playVideoElement(video, onError) {
  */
 function getDocumentElementById(id) {
     try {
-        if (typeof document === "undefined" || !document) return null;
-        const getById = document.getElementById;
+        const doc = globalThis.document;
+        if (!doc) return null;
+        const getById = doc.getElementById;
         if (typeof getById !== "function") return null;
-        return getById.call(document, id) ?? null;
+        return getById.call(doc, id) ?? null;
     } catch (e) {
         console.warn(`Error looking up #${id}:`, e);
         return null;
@@ -1455,10 +1456,11 @@ function getAvatarFrameElement() {
 function revokeObjectUrl(url) {
     if (!url) return;
     try {
-        if (typeof URL === "undefined" || !URL) return;
-        const revoke = URL.revokeObjectURL;
+        const urlApi = globalThis.URL;
+        if (!urlApi) return;
+        const revoke = urlApi.revokeObjectURL;
         if (typeof revoke !== "function") return;
-        revoke.call(URL, url);
+        revoke.call(urlApi, url);
     } catch (e) {
         console.warn("Error revoking object URL:", e);
     }
@@ -1473,7 +1475,8 @@ function getMediaSourceClass() {
     /** @type {(Window & typeof globalThis) | null} */
     let win = null;
     try {
-        if (typeof window !== "undefined" && window) win = window;
+        const candidate = globalThis.window;
+        if (candidate) win = candidate;
     } catch {
         // Fall through to globalThis-only lookup.
     }
@@ -1481,17 +1484,18 @@ function getMediaSourceClass() {
         /** @type {unknown} */ (globalThis)
     );
     /** @type {Array<{ host: { ManagedMediaSource?: typeof MediaSource, MediaSource?: typeof MediaSource }, key: "ManagedMediaSource" | "MediaSource" }>} */
-    const lookups = win
-        ? [
-              { host: win, key: "ManagedMediaSource" },
-              { host: win, key: "MediaSource" },
-              { host: g, key: "ManagedMediaSource" },
-              { host: g, key: "MediaSource" },
-          ]
-        : [
-              { host: g, key: "ManagedMediaSource" },
-              { host: g, key: "MediaSource" },
-          ];
+    const lookups =
+        win && win !== /** @type {unknown} */ (g)
+            ? [
+                  { host: win, key: "ManagedMediaSource" },
+                  { host: win, key: "MediaSource" },
+                  { host: g, key: "ManagedMediaSource" },
+                  { host: g, key: "MediaSource" },
+              ]
+            : [
+                  { host: g, key: "ManagedMediaSource" },
+                  { host: g, key: "MediaSource" },
+              ];
     for (const { host, key } of lookups) {
         try {
             const candidate = host[key];
@@ -1783,8 +1787,8 @@ class LiveVideoOutputManager {
                 }
                 if (appendChild) {
                     try {
-                        if (typeof document !== "undefined" && document) {
-                            const doc = document;
+                        const doc = globalThis.document;
+                        if (doc) {
                             const createElement = doc.createElement;
                             if (typeof createElement === "function") {
                                 imgEl = /** @type {HTMLImageElement | null} */ (createElement.call(doc, "img"));
