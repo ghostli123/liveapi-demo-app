@@ -13089,3 +13089,269 @@ test('offersValue() guards throwing Symbol.iterator and setAppStatus("disconnect
         assert.equal(context.ChatState.savedVideoLinks.length, 1);
     }
 });
+
+test("AppUI.getElement(), initDOMEventListeners(), getResponseModalityRadios(), and downloadBlob() guard throwing document and URL getters", () => {
+    // 1. AppUI.getElement() guards throwing document.getElementById and global document getters,
+    //    and reads a one-shot document.getElementById getter once with document as this.
+    {
+        const { context, document, element } = loadApp();
+        const target = element("connectBtn");
+        let reads = 0;
+        let seenThis = null;
+        Object.defineProperty(document, "getElementById", {
+            configurable: true,
+            get() {
+                reads++;
+                if (reads > 1) throw new Error("getElementById second read");
+                return function (id) {
+                    seenThis = this;
+                    return id === "connectBtn" ? target : null;
+                };
+            },
+        });
+        assert.equal(context.AppUI.getElement("connectBtn"), target);
+        assert.equal(reads, 1);
+        assert.equal(seenThis, document);
+
+        Object.defineProperty(document, "getElementById", {
+            configurable: true,
+            get() {
+                throw new Error("getElementById getter boom");
+            },
+        });
+        assert.equal(context.AppUI.getElement("connectBtn"), null);
+        assert.equal(context.AppUI.getValue("connectBtn", "fallback"), "fallback");
+        assert.equal(context.AppUI.isHidden("connectBtn"), true);
+        assert.doesNotThrow(() => context.AppUI.setText("connectBtn", "x"));
+
+        Object.defineProperty(context, "document", {
+            configurable: true,
+            get() {
+                throw new Error("global document getter boom");
+            },
+        });
+        assert.equal(context.AppUI.getElement("connectBtn"), null);
+    }
+
+    // 2. initDOMEventListeners() survives a throwing document.querySelector getter and still binds
+    //    getElementById-based controls and metrics disclosure, and reads a one-shot getter once.
+    {
+        const warnings = [];
+        const { context, document, element } = loadApp({
+            console: { warn: (...args) => warnings.push(args.join(" ")), error() {}, log() {} },
+        });
+        element("metrics-icon").parentElement = fakeElement("");
+        Object.defineProperty(document, "querySelector", {
+            configurable: true,
+            get() {
+                throw new Error("querySelector getter boom");
+            },
+        });
+        assert.doesNotThrow(() => context.initDOMEventListeners());
+        assert.ok(warnings.some((w) => w.includes("Could not access document.querySelector")));
+        assert.ok(Array.isArray(element("audioFileInput").listeners.change));
+        assert.ok(Array.isArray(element("fcFileInput").listeners.change));
+        assert.ok(Array.isArray(element("avatarFileInput").listeners.change));
+        assert.ok(Array.isArray(element("createVoiceBtn").listeners.click));
+        assert.ok(Array.isArray(element("recordButton").listeners.click));
+        assert.ok(Array.isArray(element("envApiHost").listeners.change));
+        assert.ok(Array.isArray(element("liveApiModel").listeners.change));
+        assert.ok(Array.isArray(element("transportMode").listeners.change));
+        assert.ok(Array.isArray(element("text-message").listeners.keydown));
+        assert.ok(Array.isArray(element("metrics-icon").listeners.click));
+
+        let qsReads = 0;
+        let qsCalls = 0;
+        let qsThis = null;
+        Object.defineProperty(document, "querySelector", {
+            configurable: true,
+            get() {
+                qsReads++;
+                if (qsReads > 1) throw new Error("querySelector second read");
+                return function (selector) {
+                    qsCalls++;
+                    qsThis = this;
+                    return selector === "#connectBtn" ? element("connectBtn") : null;
+                };
+            },
+        });
+        assert.doesNotThrow(() => context.initDOMEventListeners());
+        assert.equal(qsReads, 1);
+        assert.ok(qsCalls > 1);
+        assert.equal(qsThis, document);
+        assert.ok(Array.isArray(element("connectBtn").listeners.click));
+    }
+
+    // 3. getResponseModalityRadios() guards throwing document.querySelectorAll and global document
+    //    getters, and reads a one-shot querySelectorAll getter once with document as this.
+    {
+        const radioAudio = fakeElement("AUDIO", { checked: true });
+        const { context, document } = loadApp();
+        let qsaReads = 0;
+        let qsaThis = null;
+        Object.defineProperty(document, "querySelectorAll", {
+            configurable: true,
+            get() {
+                qsaReads++;
+                if (qsaReads > 1) throw new Error("querySelectorAll second read");
+                return function () {
+                    qsaThis = this;
+                    return [radioAudio];
+                };
+            },
+        });
+        assert.deepEqual(Array.from(context.getResponseModalityRadios()), [radioAudio]);
+        assert.equal(qsaReads, 1);
+        assert.equal(qsaThis, document);
+
+        Object.defineProperty(document, "querySelectorAll", {
+            configurable: true,
+            get() {
+                throw new Error("querySelectorAll getter boom");
+            },
+        });
+        assert.deepEqual(Array.from(context.getResponseModalityRadios()), []);
+        assert.equal(context.getSelectedResponseModality(), "VIDEO");
+        assert.doesNotThrow(() => context.saveSettings());
+        assert.doesNotThrow(() => context.restoreSettings());
+
+        Object.defineProperty(context, "document", {
+            configurable: true,
+            get() {
+                throw new Error("global document getter boom");
+            },
+        });
+        assert.deepEqual(Array.from(context.getResponseModalityRadios()), []);
+    }
+
+    // 4. downloadBlob() guards throwing URL.createObjectURL, global URL, and global document getters,
+    //    reads one-shot getters once with proper receivers, and still propagates createObjectURL() call errors.
+    {
+        const warnings = [];
+        let createElementCalls = 0;
+        const fakeUrlThrowingGetter = {};
+        Object.defineProperty(fakeUrlThrowingGetter, "createObjectURL", {
+            configurable: true,
+            get() {
+                throw new Error("createObjectURL getter boom");
+            },
+        });
+        const { context, document } = loadApp({
+            console: { warn: (...args) => warnings.push(args.join(" ")), error() {}, log() {} },
+            URL: fakeUrlThrowingGetter,
+        });
+        document.createElement = () => {
+            createElementCalls++;
+            return fakeElement("");
+        };
+        assert.doesNotThrow(() => context.downloadBlob("blob-getter-throw", "clip.mp4"));
+        assert.equal(createElementCalls, 0);
+        assert.ok(warnings.some((w) => w.includes("Could not create download link")));
+
+        // One-shot getters for URL.createObjectURL, document.createElement, a.click, and URL.revokeObjectURL.
+        let createUrlReads = 0;
+        let createUrlThis = null;
+        let revokeUrlReads = 0;
+        let revokeUrlThis = null;
+        let createElReads = 0;
+        let createElThis = null;
+        let clickReads = 0;
+        let clickThis = null;
+        const createdUrls = [];
+        const revokedUrls = [];
+        const oneShotUrl = {};
+        Object.defineProperty(oneShotUrl, "createObjectURL", {
+            configurable: true,
+            get() {
+                createUrlReads++;
+                if (createUrlReads > 1) throw new Error("createObjectURL second read");
+                return function (blob) {
+                    createUrlThis = this;
+                    createdUrls.push(blob);
+                    return "blob:one-shot";
+                };
+            },
+        });
+        Object.defineProperty(oneShotUrl, "revokeObjectURL", {
+            configurable: true,
+            get() {
+                revokeUrlReads++;
+                if (revokeUrlReads > 1) throw new Error("revokeObjectURL second read");
+                return function (url) {
+                    revokeUrlThis = this;
+                    revokedUrls.push(url);
+                };
+            },
+        });
+        context.URL = oneShotUrl;
+        let anchor = null;
+        Object.defineProperty(document, "createElement", {
+            configurable: true,
+            get() {
+                createElReads++;
+                if (createElReads > 1) throw new Error("createElement second read");
+                return function () {
+                    createElThis = this;
+                    anchor = fakeElement("");
+                    Object.defineProperty(anchor, "click", {
+                        configurable: true,
+                        get() {
+                            clickReads++;
+                            if (clickReads > 1) throw new Error("click second read");
+                            return function () {
+                                clickThis = this;
+                            };
+                        },
+                    });
+                    return anchor;
+                };
+            },
+        });
+        assert.doesNotThrow(() => context.downloadBlob("blob-one-shot", "one-shot.mp4"));
+        assert.equal(createUrlReads, 1);
+        assert.equal(createUrlThis, oneShotUrl);
+        assert.equal(revokeUrlReads, 1);
+        assert.equal(revokeUrlThis, oneShotUrl);
+        assert.equal(createElReads, 1);
+        assert.equal(createElThis, document);
+        assert.equal(clickReads, 1);
+        assert.equal(clickThis, anchor);
+        assert.deepEqual(createdUrls, ["blob-one-shot"]);
+        assert.deepEqual(revokedUrls, ["blob:one-shot"]);
+
+        // Actual createObjectURL(blob) call error still propagates.
+        context.URL = {
+            createObjectURL() {
+                throw new Error("createObjectURL call boom");
+            },
+            revokeObjectURL() {},
+        };
+        Object.defineProperty(document, "createElement", {
+            configurable: true,
+            writable: true,
+            value: () => {
+                const a = fakeElement("");
+                a.click = () => {};
+                return a;
+            },
+        });
+        assert.throws(() => context.downloadBlob("blob-call-err", "err.mp4"), /createObjectURL call boom/);
+
+        // Throwing global URL and document getters return cleanly.
+        Object.defineProperty(context, "URL", {
+            configurable: true,
+            get() {
+                throw new Error("global URL getter boom");
+            },
+        });
+        assert.doesNotThrow(() => context.downloadBlob("blob-url-global", "err.mp4"));
+
+        Object.defineProperty(context, "document", {
+            configurable: true,
+            get() {
+                throw new Error("global document getter boom");
+            },
+        });
+        assert.doesNotThrow(() => context.downloadBlob("blob-doc-global", "err.mp4"));
+    }
+});

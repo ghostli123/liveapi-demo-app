@@ -37,11 +37,12 @@ const AppConfig = {
 
 const AppUI = {
     getElement(id) {
-        if (typeof document === "undefined" || !document || typeof document.getElementById !== "function") {
-            return null;
-        }
         try {
-            return document.getElementById(id) || null;
+            if (typeof document === "undefined" || !document) return null;
+            const doc = document;
+            const getById = doc.getElementById;
+            if (typeof getById !== "function") return null;
+            return getById.call(doc, id) || null;
         } catch {
             return null;
         }
@@ -811,11 +812,26 @@ function initDOMEventListeners() {
             },
         ],
     ];
-    if (typeof document !== "undefined" && document && typeof document.querySelector === "function") {
+    /** @type {Document | null} */
+    let doc = null;
+    /** @type {((selectors: string) => Element | null) | null} */
+    let querySelector = null;
+    try {
+        if (typeof document !== "undefined" && document) {
+            doc = document;
+            const candidate = doc.querySelector;
+            if (typeof candidate === "function") {
+                querySelector = candidate;
+            }
+        }
+    } catch (error) {
+        console.warn("Could not access document.querySelector:", error);
+    }
+    if (doc && querySelector) {
         for (const [selector, type, handler] of listeners) {
             let element;
             try {
-                element = document.querySelector(selector);
+                element = querySelector.call(doc, selector);
             } catch (error) {
                 console.warn(`Could not query ${selector}:`, error);
                 continue;
@@ -1603,11 +1619,14 @@ function removeFunctionDeclarations() {
 
 /** @returns {FormControl[]} */
 function getResponseModalityRadios() {
-    if (typeof document === "undefined" || !document || typeof document.querySelectorAll !== "function") {
-        return [];
-    }
     try {
-        const nodes = /** @type {unknown} */ (document.querySelectorAll('md-radio[name="responseModality"]'));
+        if (typeof document === "undefined" || !document) return [];
+        const doc = document;
+        const querySelectorAll = doc.querySelectorAll;
+        if (typeof querySelectorAll !== "function") return [];
+        const nodes = /** @type {unknown} */ (
+            querySelectorAll.call(doc, 'md-radio[name="responseModality"]')
+        );
         if (!nodes || typeof nodes !== "object") return [];
         const list =
             typeof /** @type {Iterable<unknown>} */ (nodes)[Symbol.iterator] === "function" ||
@@ -4153,26 +4172,43 @@ function bufferToWave(abuffer) {
 }
 
 function downloadBlob(blob, filename) {
-    if (typeof document === "undefined" || !document) return;
-    if (typeof URL === "undefined" || !URL || typeof URL.createObjectURL !== "function") return;
-    /** @type {HTMLAnchorElement | null} */
+    /** @type {Document} */
+    let doc;
+    /** @type {typeof URL} */
+    let urlApi;
+    /** @type {(obj: Blob | MediaSource) => string} */
+    let createObjectURL;
+    /** @type {HTMLAnchorElement} */
     let a;
+    /** @type {() => void} */
+    let click;
     try {
-        if (typeof document.createElement !== "function") return;
-        a = document.createElement("a");
-        if (!a || typeof a.click !== "function") return;
+        if (typeof document === "undefined" || !document) return;
+        doc = document;
+        if (typeof URL === "undefined" || !URL) return;
+        urlApi = URL;
+        const createUrl = urlApi.createObjectURL;
+        if (typeof createUrl !== "function") return;
+        createObjectURL = createUrl;
+        const createElement = doc.createElement;
+        if (typeof createElement !== "function") return;
+        const created = /** @type {HTMLAnchorElement | null} */ (createElement.call(doc, "a"));
+        if (!created) return;
+        const clickFn = created.click;
+        if (typeof clickFn !== "function") return;
+        a = created;
+        click = clickFn;
     } catch (error) {
         console.warn("Could not create download link:", error);
         return;
     }
-    if (!a) return;
-    const url = URL.createObjectURL(blob);
+    const url = createObjectURL.call(urlApi, blob);
     /** @type {HTMLElement | null} */
     let body = null;
     let appended = false;
     try {
         try {
-            body = document.body;
+            body = doc.body;
         } catch {
             // Fall back to clicking the detached anchor when document.body throws.
         }
@@ -4183,7 +4219,7 @@ function downloadBlob(blob, filename) {
             body.appendChild(a);
             appended = true;
         }
-        a.click();
+        click.call(a);
     } finally {
         if (appended && body) {
             try {
@@ -4195,8 +4231,9 @@ function downloadBlob(blob, filename) {
             }
         }
         try {
-            if (typeof URL.revokeObjectURL === "function") {
-                URL.revokeObjectURL(url);
+            const revoke = urlApi.revokeObjectURL;
+            if (typeof revoke === "function") {
+                revoke.call(urlApi, url);
             }
         } catch {
             // Ignore revocation errors so cleanup still completes.
