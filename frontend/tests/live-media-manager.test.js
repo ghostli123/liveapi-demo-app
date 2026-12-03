@@ -12240,3 +12240,233 @@ test("LiveVideoOutputManager uses single bound reads for DOM/buffered getters an
         assert.equal(bitrateEl.textContent, "--");
     }
 });
+
+test("MicLevelMeter, LiveFrameSource, and applyG3rtcAttributesToSdp guard one-shot and throwing getters", () => {
+    const defineOneShot = (obj, prop, value) => {
+        const probe = { reads: 0 };
+        Object.defineProperty(obj, prop, {
+            configurable: true,
+            get() {
+                probe.reads++;
+                return probe.reads === 1 ? value : undefined;
+            },
+        });
+        return probe;
+    };
+
+    // 1. MicLevelMeter._emitLevel() and stop() use a single bound read and isolate stop() errors
+    //    while preserving start()'s initial-tick error propagation.
+    {
+        const loggedErrors = [];
+        const closedContexts = [];
+        const cancelledFrames = [];
+        class FakeAudioContext {
+            constructor() {
+                this.state = "running";
+                this.closed = 0;
+                closedContexts.push(this);
+            }
+            createAnalyser() {
+                return {
+                    fftSize: 512,
+                    getFloatTimeDomainData(arr) {
+                        arr.fill(0.5);
+                    },
+                };
+            }
+            createMediaStreamSource() {
+                return { connect() {} };
+            }
+            close() {
+                this.closed++;
+                this.state = "closed";
+                return Promise.resolve();
+            }
+        }
+        const { MicLevelMeter } = loadScript("live-media-manager.js", ["MicLevelMeter"], {
+            window: { AudioContext: FakeAudioContext },
+            requestAnimationFrame: () => 42,
+            cancelAnimationFrame: (id) => cancelledFrames.push(id),
+            console: {
+                log() {},
+                warn() {},
+                error: (...args) => loggedErrors.push(args.join(" ")),
+            },
+        });
+
+        // 1a. One-shot onLevel getter in _emitLevel() reads once with receiver binding.
+        const meterEmit = new MicLevelMeter();
+        const emitCalls = [];
+        const emitProbe = defineOneShot(meterEmit, "onLevel", function (level) {
+            emitCalls.push({ receiver: this, level });
+        });
+        assert.doesNotThrow(() => meterEmit._emitLevel(0.42));
+        assert.equal(emitProbe.reads, 1);
+        assert.equal(emitCalls.length, 1);
+        assert.equal(emitCalls[0].receiver, meterEmit);
+        assert.equal(emitCalls[0].level, 0.42);
+
+        // 1b. One-shot onLevel getter in stop() reads once with receiver binding and cleans up.
+        const meterStopOneShot = new MicLevelMeter();
+        const stopCalls = [];
+        const stopProbe = defineOneShot(meterStopOneShot, "onLevel", function (level) {
+            stopCalls.push({ receiver: this, level });
+        });
+        meterStopOneShot.frame = 7;
+        const fakeCtx1 = new FakeAudioContext();
+        meterStopOneShot.context = fakeCtx1;
+        assert.doesNotThrow(() => meterStopOneShot.stop());
+        assert.equal(stopProbe.reads, 1);
+        assert.equal(stopCalls.length, 1);
+        assert.equal(stopCalls[0].receiver, meterStopOneShot);
+        assert.equal(stopCalls[0].level, 0);
+        assert.equal(meterStopOneShot.stopping, false);
+        assert.equal(meterStopOneShot.context, null);
+        assert.equal(meterStopOneShot.frame, null);
+        assert.equal(fakeCtx1.closed, 1);
+        assert.deepEqual(cancelledFrames, [7]);
+
+        // 1c. Throwing onLevel getter in stop() is isolated and still closes context/frame.
+        const meterThrowGetter = new MicLevelMeter();
+        Object.defineProperty(meterThrowGetter, "onLevel", {
+            configurable: true,
+            get() {
+                throw new Error("onLevel getter boom");
+            },
+        });
+        meterThrowGetter.frame = 8;
+        const fakeCtx2 = new FakeAudioContext();
+        meterThrowGetter.context = fakeCtx2;
+        assert.doesNotThrow(() => meterThrowGetter.stop());
+        assert.equal(meterThrowGetter.stopping, false);
+        assert.equal(meterThrowGetter.context, null);
+        assert.equal(meterThrowGetter.frame, null);
+        assert.equal(fakeCtx2.closed, 1);
+        assert.deepEqual(cancelledFrames, [7, 8]);
+        assert.ok(loggedErrors.some((msg) => msg.includes("Error in MicLevelMeter stop:")));
+
+        // 1d. Throwing onLevel(0) callback in stop() is isolated and resets stopping.
+        const meterThrowCb = new MicLevelMeter(() => {
+            throw new Error("onLevel(0) boom");
+        });
+        meterThrowCb.frame = 9;
+        const fakeCtx3 = new FakeAudioContext();
+        meterThrowCb.context = fakeCtx3;
+        assert.doesNotThrow(() => meterThrowCb.stop());
+        assert.equal(meterThrowCb.stopping, false);
+        assert.equal(meterThrowCb.context, null);
+        assert.equal(meterThrowCb.frame, null);
+        assert.equal(fakeCtx3.closed, 1);
+        assert.deepEqual(cancelledFrames, [7, 8, 9]);
+
+        // 1e. start() still propagates initial-tick onLevel getter/callback throws and closes context.
+        let tickReads = 0;
+        const meterStartThrow = new MicLevelMeter();
+        Object.defineProperty(meterStartThrow, "onLevel", {
+            configurable: true,
+            get() {
+                tickReads++;
+                if (tickReads === 2) throw new Error("initial tick getter boom");
+                return () => {};
+            },
+        });
+        const ctxCountBefore = closedContexts.length;
+        assert.throws(() => meterStartThrow.start({}), /initial tick getter boom/);
+        assert.equal(closedContexts.length, ctxCountBefore + 1);
+        assert.equal(closedContexts.at(-1).closed, 1);
+        assert.equal(meterStartThrow.context, null);
+        assert.equal(meterStartThrow.frame, null);
+        assert.equal(meterStartThrow.stopping, false);
+    }
+
+    // 2. LiveFrameSource constructor uses a single bound read for previewCanvasElement.getContext.
+    {
+        const warnings = [];
+        const { LiveVideoManager, LiveScreenManager } = loadScript(
+            "live-media-manager.js",
+            ["LiveVideoManager", "LiveScreenManager"],
+            {
+                console: {
+                    log() {},
+                    warn: (...args) => warnings.push(args.join(" ")),
+                    error() {},
+                },
+            },
+        );
+
+        const fakeCtx = { drawImage() {} };
+        const seenArgs = [];
+        const oneShotCanvas = {};
+        const ctxProbe = defineOneShot(oneShotCanvas, "getContext", function (type) {
+            seenArgs.push({ receiver: this, type });
+            return fakeCtx;
+        });
+        const vid = new LiveVideoManager(null, oneShotCanvas);
+        assert.equal(ctxProbe.reads, 1);
+        assert.equal(vid.ctx, fakeCtx);
+        assert.equal(seenArgs.length, 1);
+        assert.equal(seenArgs[0].receiver, oneShotCanvas);
+        assert.equal(seenArgs[0].type, "2d");
+        assert.equal(warnings.length, 0);
+
+        const screenCtx = { drawImage() {} };
+        const screenCanvas = {};
+        const screenProbe = defineOneShot(screenCanvas, "getContext", function (type) {
+            assert.equal(this, screenCanvas);
+            assert.equal(type, "2d");
+            return screenCtx;
+        });
+        const scr = new LiveScreenManager(null, screenCanvas);
+        assert.equal(screenProbe.reads, 1);
+        assert.equal(scr.ctx, screenCtx);
+    }
+
+    // 3. G3RtcWebRtcManager.applyG3rtcAttributesToSdp() uses a single bound read for midToGroupId.get
+    //    and survives a throwing .get getter.
+    {
+        const { G3RtcWebRtcManager } = loadScript("live-media-manager.js", ["G3RtcWebRtcManager"], {
+            console: { log() {}, warn() {}, error() {} },
+        });
+        const sdp = "v=0\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\na=mid:0\r\nm=video 9 UDP/TLS/RTP/SAVPF 96\r\na=mid:1\r\n";
+
+        // 3a. One-shot .get getter on a custom lookup object across multiple a=mid lines.
+        const receivers = [];
+        const mids = [];
+        const lookup = {};
+        const getProbe = defineOneShot(lookup, "get", function (mid) {
+            receivers.push(this);
+            mids.push(mid);
+            return mid === "0" ? "g0" : mid === "1" ? "g1" : undefined;
+        });
+        const patched = G3RtcWebRtcManager.applyG3rtcAttributesToSdp(sdp, lookup);
+        assert.equal(getProbe.reads, 1);
+        assert.deepEqual(mids, ["0", "1"]);
+        assert.equal(receivers[0], lookup);
+        assert.equal(receivers[1], lookup);
+        assert.equal(
+            patched,
+            "v=0\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\na=mid:0\r\na=g3rtc-attrs group-id:g0\r\n" +
+                "m=video 9 UDP/TLS/RTP/SAVPF 96\r\na=mid:1\r\na=g3rtc-attrs group-id:g1\r\n",
+        );
+
+        // 3b. Real Map with one-shot .get getter verifies receiver binding on Map.prototype.get.
+        const realMap = new Map([
+            ["0", "1"],
+            ["1", "2"],
+        ]);
+        const realMapProbe = defineOneShot(realMap, "get", Map.prototype.get);
+        const patchedMap = G3RtcWebRtcManager.applyG3rtcAttributesToSdp(sdp, realMap);
+        assert.equal(realMapProbe.reads, 1);
+        assert.ok(patchedMap.includes("a=mid:0\r\na=g3rtc-attrs group-id:1\r\n"));
+        assert.ok(patchedMap.includes("a=mid:1\r\na=g3rtc-attrs group-id:2\r\n"));
+
+        // 3c. Throwing .get getter returns original SDP unchanged.
+        const throwingLookup = {};
+        Object.defineProperty(throwingLookup, "get", {
+            get() {
+                throw new Error("get getter boom");
+            },
+        });
+        assert.equal(G3RtcWebRtcManager.applyG3rtcAttributesToSdp(sdp, throwingLookup), sdp);
+    }
+});

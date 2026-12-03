@@ -899,7 +899,8 @@ class MicLevelMeter {
 
     /** @param {number} level */
     _emitLevel(level) {
-        if (typeof this.onLevel === "function") this.onLevel(level);
+        const onLevel = this.onLevel;
+        if (typeof onLevel === "function") onLevel.call(this, level);
     }
 
     /** Throws if the browser refuses the audio context or the stream; nothing is left running then. */
@@ -1000,6 +1001,8 @@ class MicLevelMeter {
         this.stopping = true;
         try {
             this._emitLevel(0);
+        } catch (error) {
+            console.error("Error in MicLevelMeter stop:", error);
         } finally {
             this.stopping = false;
         }
@@ -1023,8 +1026,9 @@ class LiveFrameSource {
         this.ctx = null;
         if (this.previewCanvasElement) {
             try {
-                if (typeof this.previewCanvasElement.getContext === "function") {
-                    this.ctx = this.previewCanvasElement.getContext("2d") || null;
+                const getContext = this.previewCanvasElement.getContext;
+                if (typeof getContext === "function") {
+                    this.ctx = getContext.call(this.previewCanvasElement, "2d") || null;
                 }
             } catch (error) {
                 console.warn("Error initializing preview canvas context:", error);
@@ -2182,16 +2186,21 @@ class G3RtcWebRtcManager {
      */
     static applyG3rtcAttributesToSdp(sdp, midToGroupId) {
         if (typeof sdp !== "string") return "";
-        const lookup =
-            midToGroupId && typeof midToGroupId.get === "function" ? midToGroupId : null;
-        if (!lookup) return sdp;
+        if (!midToGroupId) return sdp;
+        let getGroupId;
+        try {
+            getGroupId = midToGroupId.get;
+        } catch {
+            return sdp;
+        }
+        if (typeof getGroupId !== "function") return sdp;
         const lines = sdp.split("\r\n");
         const resultLines = [];
         for (const line of lines) {
             resultLines.push(line);
             if (line.startsWith("a=mid:")) {
                 const mid = line.substring(6).trim();
-                const groupId = lookup.get(mid);
+                const groupId = getGroupId.call(midToGroupId, mid);
                 if (groupId) {
                     resultLines.push(`a=g3rtc-attrs group-id:${groupId}`);
                 }
