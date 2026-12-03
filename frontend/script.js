@@ -511,24 +511,27 @@ function saveSettings() {
 
 async function restoreSettings() {
     const saved = loadSavedSettings();
+    /** @type {CustomElementRegistry | null} */
+    let registry = null;
     /** @type {((name: string) => Promise<unknown>) | null} */
     let whenDefined = null;
     try {
-        if (
-            typeof customElements !== "undefined" &&
-            customElements &&
-            typeof customElements.whenDefined === "function"
-        ) {
-            whenDefined = (/** @type {string} */ name) => customElements.whenDefined(name);
+        const candidate = globalThis.customElements;
+        if (candidate) {
+            const fn = candidate.whenDefined;
+            if (typeof fn === "function") {
+                registry = candidate;
+                whenDefined = fn;
+            }
         }
     } catch (error) {
         console.warn("Could not inspect customElements:", error);
     }
-    if (whenDefined) {
+    if (registry && whenDefined) {
         await Promise.all(
             ["md-outlined-select", "md-outlined-text-field", "md-checkbox", "md-radio"].map(async (name) => {
                 try {
-                    await whenDefined(name);
+                    await whenDefined.call(registry, name);
                 } catch (error) {
                     console.warn(`Waiting for custom element "${name}" failed:`, error);
                 }
@@ -539,13 +542,15 @@ async function restoreSettings() {
         const element = AppUI.getControl(id);
         if (!element) continue;
         try {
-            if (typeof saved[id] === "boolean") element.checked = saved[id];
+            const value = saved[id];
+            if (typeof value === "boolean") element.checked = value;
         } catch (error) {
             console.warn(`Could not restore setting "${id}":`, error);
         }
         try {
-            if (typeof element.addEventListener === "function") {
-                element.addEventListener("change", saveSettings);
+            const addListener = element.addEventListener;
+            if (typeof addListener === "function") {
+                addListener.call(element, "change", saveSettings);
             }
         } catch (error) {
             console.warn(`Could not listen for changes on "${id}":`, error);
@@ -555,27 +560,33 @@ async function restoreSettings() {
     // An unknown saved value would leave every radio unchecked.
     const savedModality =
         typeof saved.responseModality === "string" && saved.responseModality ? saved.responseModality : null;
-    const restoreModality =
-        savedModality !== null &&
-        radios.some((radio) => {
+    const unreadableRadio = Symbol("unreadable-radio");
+    /** @type {unknown[]} */
+    const radioValues =
+        savedModality !== null
+            ? radios.map((radio) => {
+                  try {
+                      return radio.value;
+                  } catch (error) {
+                      console.warn("Could not read responseModality radio value:", error);
+                      return unreadableRadio;
+                  }
+              })
+            : [];
+    const restoreModality = savedModality !== null && radioValues.includes(savedModality);
+    for (let i = 0; i < radios.length; i++) {
+        const radio = radios[i];
+        if (restoreModality && radioValues[i] !== unreadableRadio) {
             try {
-                return radio.value === savedModality;
-            } catch (error) {
-                console.warn("Could not read responseModality radio value:", error);
-                return false;
-            }
-        });
-    for (const radio of radios) {
-        if (restoreModality) {
-            try {
-                radio.checked = radio.value === savedModality;
+                radio.checked = radioValues[i] === savedModality;
             } catch (error) {
                 console.warn('Could not restore setting "responseModality":', error);
             }
         }
         try {
-            if (typeof radio.addEventListener === "function") {
-                radio.addEventListener("change", saveSettings);
+            const addListener = radio.addEventListener;
+            if (typeof addListener === "function") {
+                addListener.call(radio, "change", saveSettings);
             }
         } catch (error) {
             console.warn('Could not listen for changes on "responseModality":', error);
@@ -596,9 +607,10 @@ async function restoreSettings() {
             console.warn(`Could not restore setting "${id}":`, error);
         }
         try {
-            if (typeof element.addEventListener === "function") {
-                element.addEventListener("input", saveSettings);
-                element.addEventListener("change", saveSettings);
+            const addListener = element.addEventListener;
+            if (typeof addListener === "function") {
+                addListener.call(element, "input", saveSettings);
+                addListener.call(element, "change", saveSettings);
             }
         } catch (error) {
             console.warn(`Could not listen for changes on "${id}":`, error);
@@ -610,7 +622,8 @@ async function restoreSettings() {
     if (transportSelect) {
         try {
             const preferred = saved.preferredTransport;
-            const currentTransport = typeof transportSelect.value === "string" ? transportSelect.value : "";
+            const rawTransport = transportSelect.value;
+            const currentTransport = typeof rawTransport === "string" ? rawTransport : "";
             AppState.preferredTransport =
                 typeof preferred === "string" && offersValue(transportSelect, preferred)
                     ? preferred
@@ -689,15 +702,16 @@ window.addEventListener("load", () => {
         };
         let waitingForDialog = false;
         try {
-            if (
-                typeof customElements !== "undefined" &&
-                customElements &&
-                typeof customElements.whenDefined === "function"
-            ) {
-                waitingForDialog = true;
-                Promise.resolve(customElements.whenDefined("md-dialog"))
-                    .then(showInsecureNotice)
-                    .catch((error) => console.warn("Could not wait for md-dialog:", error));
+            const registry = globalThis.customElements;
+            if (registry) {
+                const whenDefined = registry.whenDefined;
+                if (typeof whenDefined === "function") {
+                    const defined = Promise.resolve(whenDefined.call(registry, "md-dialog"));
+                    waitingForDialog = true;
+                    defined
+                        .then(showInsecureNotice)
+                        .catch((error) => console.warn("Could not wait for md-dialog:", error));
+                }
             }
         } catch (error) {
             console.warn("Could not wait for md-dialog:", error);
@@ -711,13 +725,11 @@ window.addEventListener("load", () => {
     restoreSettings().catch((error) => console.warn("Could not restore settings:", error));
     refreshDeviceListsSafely();
     try {
-        if (
-            typeof navigator !== "undefined" &&
-            navigator &&
-            navigator.mediaDevices &&
-            typeof navigator.mediaDevices.addEventListener === "function"
-        ) {
-            navigator.mediaDevices.addEventListener("devicechange", refreshDeviceListsSafely);
+        const nav = globalThis.navigator;
+        const mediaDevices = nav && nav.mediaDevices;
+        const addListener = mediaDevices && mediaDevices.addEventListener;
+        if (typeof addListener === "function") {
+            addListener.call(mediaDevices, "devicechange", refreshDeviceListsSafely);
         }
     } catch (error) {
         console.warn("Could not listen for media device changes:", error);
@@ -735,11 +747,12 @@ window.addEventListener("load", () => {
 function addElementListener(element, type, handler, options) {
     if (!element) return;
     try {
-        if (typeof element.addEventListener === "function") {
+        const addListener = element.addEventListener;
+        if (typeof addListener === "function") {
             if (options === undefined) {
-                element.addEventListener(type, handler);
+                addListener.call(element, type, handler);
             } else {
-                element.addEventListener(type, handler, options);
+                addListener.call(element, type, handler, options);
             }
         }
     } catch (error) {
@@ -752,9 +765,11 @@ function initDOMEventListeners() {
     // (backend/main.py) blocks them.
     const clickToOpen = (inputId) => () => {
         const input = AppUI.getElement(inputId);
+        if (!input) return;
         try {
-            if (input && typeof input.click === "function") {
-                input.click();
+            const click = input.click;
+            if (typeof click === "function") {
+                click.call(input);
             }
         } catch (error) {
             console.warn(`Could not open file picker for #${inputId}:`, error);
@@ -808,10 +823,8 @@ function initDOMEventListeners() {
             "change",
             (event) => {
                 try {
-                    AppUI.setSelectDisabled(
-                        "s2stTargetLanguage",
-                        !(event && event.target && event.target.checked)
-                    );
+                    const target = event && event.target;
+                    AppUI.setSelectDisabled("s2stTargetLanguage", !(target && target.checked));
                 } catch {
                     // Ignore hostile or partial change events.
                 }
@@ -823,8 +836,9 @@ function initDOMEventListeners() {
     /** @type {((selectors: string) => Element | null) | null} */
     let querySelector = null;
     try {
-        if (typeof document !== "undefined" && document) {
-            doc = document;
+        const candidateDoc = globalThis.document;
+        if (candidateDoc) {
+            doc = candidateDoc;
             const candidate = doc.querySelector;
             if (typeof candidate === "function") {
                 querySelector = candidate;

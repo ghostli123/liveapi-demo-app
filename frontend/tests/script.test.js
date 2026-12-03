@@ -163,6 +163,7 @@ function loadApp(globals = {}, { radios = [] } = {}) {
         "stopConnectionTimer",
         "handleSessionResumptionReconnect",
         "initApplicationManagers",
+        "addElementListener",
         "initDOMEventListeners",
         "setMetricsOpen",
         "initMetricsDisclosure",
@@ -15138,5 +15139,379 @@ test("handleFunctionCallRequest(), simulateFunctionResponse(), and handleReceive
                 })
             );
         }
+    }
+});
+
+test("restoreSettings(), window load, addElementListener(), and initDOMEventListeners() use single bound reads and fix waitingForDialog ordering", async () => {
+    // 1. restoreSettings(): one-shot customElements/whenDefined, checkbox/radio/field addEventListener, radio.value, and transportMode.value.
+    {
+        const storage = fakeStorage(
+            new Map([
+                [
+                    SETTINGS_KEY,
+                    JSON.stringify({
+                        enableGoogleSearch: true,
+                        responseModality: "TEXT",
+                        systemInstructions: "be concise",
+                    }),
+                ],
+            ])
+        );
+        let whenDefinedReads = 0;
+        const definedNames = [];
+        const definedReceivers = [];
+        const registry = {};
+        Object.defineProperty(registry, "whenDefined", {
+            configurable: true,
+            get() {
+                whenDefinedReads++;
+                if (whenDefinedReads > 1) return undefined;
+                return function (name) {
+                    definedReceivers.push(this);
+                    definedNames.push(name);
+                    return Promise.resolve();
+                };
+            },
+        });
+
+        const radioAudio = fakeElement("modality-audio");
+        radioAudio.value = "AUDIO";
+        radioAudio.checked = true;
+        let audioRadioValReads = 0;
+        Object.defineProperty(radioAudio, "value", {
+            configurable: true,
+            get() {
+                audioRadioValReads++;
+                return audioRadioValReads === 1 ? "AUDIO" : "MUTATED";
+            },
+        });
+        const radioText = fakeElement("modality-text");
+        radioText.checked = false;
+        let textRadioValReads = 0;
+        Object.defineProperty(radioText, "value", {
+            configurable: true,
+            get() {
+                textRadioValReads++;
+                return textRadioValReads === 1 ? "TEXT" : "MUTATED";
+            },
+        });
+        let radioAddReads = 0;
+        let radioAddReceiver = null;
+        Object.defineProperty(radioText, "addEventListener", {
+            configurable: true,
+            get() {
+                radioAddReads++;
+                if (radioAddReads > 1) return undefined;
+                return function (type, fn) {
+                    radioAddReceiver = this;
+                    (this.listeners[type] ||= []).push(fn);
+                };
+            },
+        });
+
+        const { context, element } = loadApp({ localStorage: storage }, { radios: [radioAudio, radioText] });
+        let ceReads = 0;
+        Object.defineProperty(context.globalThis, "customElements", {
+            configurable: true,
+            get() {
+                ceReads++;
+                return ceReads === 1 ? registry : undefined;
+            },
+        });
+
+        const cb = element("enableGoogleSearch");
+        let cbAddReads = 0;
+        let cbAddReceiver = null;
+        Object.defineProperty(cb, "addEventListener", {
+            configurable: true,
+            get() {
+                cbAddReads++;
+                if (cbAddReads > 1) return undefined;
+                return function (type, fn) {
+                    cbAddReceiver = this;
+                    (this.listeners[type] ||= []).push(fn);
+                };
+            },
+        });
+
+        const field = element("systemInstructions");
+        let fieldAddReads = 0;
+        const fieldAddReceivers = [];
+        Object.defineProperty(field, "addEventListener", {
+            configurable: true,
+            get() {
+                fieldAddReads++;
+                if (fieldAddReads > 1) return undefined;
+                return function (type, fn) {
+                    fieldAddReceivers.push(this);
+                    (this.listeners[type] ||= []).push(fn);
+                };
+            },
+        });
+
+        const transportSelect = element("transportMode");
+        transportSelect.options = [{ value: "webrtc" }, { value: "websocket" }];
+        let transportValReads = 0;
+        Object.defineProperty(transportSelect, "value", {
+            configurable: true,
+            get() {
+                transportValReads++;
+                return transportValReads === 1 ? "websocket" : "MUTATED";
+            },
+            set() {},
+        });
+
+        await context.restoreSettings();
+        assert.equal(ceReads, 1);
+        assert.equal(whenDefinedReads, 1);
+        assert.deepEqual(definedNames, [
+            "md-outlined-select",
+            "md-outlined-text-field",
+            "md-checkbox",
+            "md-radio",
+        ]);
+        assert.ok(definedReceivers.every((r) => r === registry));
+        assert.equal(cb.checked, true);
+        assert.equal(cbAddReads, 1);
+        assert.equal(cbAddReceiver, cb);
+        assert.equal((cb.listeners.change || []).length, 1);
+        assert.equal(audioRadioValReads, 1);
+        assert.equal(textRadioValReads, 2); // once during restoreSettings() matching, once in saveSettings()->getSelectedResponseModality()
+        assert.equal(radioAudio.checked, false);
+        assert.equal(radioText.checked, true);
+        assert.equal(radioAddReads, 1);
+        assert.equal(radioAddReceiver, radioText);
+        assert.equal((radioText.listeners.change || []).length, 1);
+        assert.equal(field.value, "be concise");
+        assert.equal(fieldAddReads, 1);
+        assert.deepEqual(fieldAddReceivers, [field, field]);
+        assert.equal((field.listeners.input || []).length, 1);
+        assert.equal((field.listeners.change || []).length, 1);
+        assert.equal(transportValReads, 2); // once in restoreSettings() preferredTransport, once in saveSettings()
+        assert.equal(context.AppState.preferredTransport, "websocket");
+    }
+
+    // 2. window load: one-shot customElements/whenDefined & navigator/mediaDevices/addEventListener,
+    //    and waitingForDialog falls back to showInsecureNotice() when whenDefined() throws synchronously.
+    {
+        // 2a. Synchronous throw in customElements.whenDefined() still triggers showInsecureNotice().
+        const loadHandlers = [];
+        const warnings = [];
+        const { context, element } = loadApp({
+            window: {
+                location: { protocol: "http:", host: "192.168.1.5:8080" },
+                isSecureContext: false,
+                addEventListener: (type, fn) => type === "load" && loadHandlers.push(fn),
+            },
+            customElements: {
+                whenDefined() {
+                    throw new Error("sync whenDefined boom");
+                },
+            },
+            navigator: {},
+            requestAnimationFrame: () => 0,
+            console: { log() {}, warn: (...a) => warnings.push(a.map(String).join(" ")), error() {} },
+        });
+        let shown = 0;
+        element("dialog").show = () => {
+            shown++;
+        };
+        assert.equal(loadHandlers.length, 1);
+        loadHandlers[0]();
+        assert.equal(shown, 1);
+        assert.ok(element("dialogMessage").textContent.includes("plain http"));
+        assert.ok(warnings.some((w) => w.includes("md-dialog")));
+        void context;
+
+        // 2b. One-shot customElements/whenDefined (with receiver check) and one-shot navigator/mediaDevices/addEventListener.
+        const loadHandlers2 = [];
+        let ceReads = 0;
+        let wdReads = 0;
+        let wdReceiver = null;
+        let resolveDialog;
+        const dialogReady = new Promise((r) => {
+            resolveDialog = r;
+        });
+        const ce = {};
+        Object.defineProperty(ce, "whenDefined", {
+            configurable: true,
+            get() {
+                wdReads++;
+                if (wdReads > 1) return undefined;
+                return function (name) {
+                    wdReceiver = this;
+                    assert.equal(name, "md-dialog");
+                    return dialogReady;
+                };
+            },
+        });
+        let navReads = 0;
+        let mdReads = 0;
+        let mdAddReads = 0;
+        let mdAddReceiver = null;
+        const registeredDeviceChange = [];
+        const mediaDevices = {};
+        Object.defineProperty(mediaDevices, "addEventListener", {
+            configurable: true,
+            get() {
+                mdAddReads++;
+                if (mdAddReads > 1) return undefined;
+                return function (type, fn) {
+                    mdAddReceiver = this;
+                    registeredDeviceChange.push([type, fn]);
+                };
+            },
+        });
+        const nav = {};
+        Object.defineProperty(nav, "mediaDevices", {
+            configurable: true,
+            get() {
+                mdReads++;
+                // Read twice in refreshDeviceListsSafely() (camera + mic getAvailableDevices), then once in window load.
+                return mdReads <= 3 ? mediaDevices : undefined;
+            },
+        });
+        const app2 = loadApp({
+            window: {
+                location: { protocol: "http:", host: "192.168.1.5:8080" },
+                isSecureContext: false,
+                addEventListener: (type, fn) => type === "load" && loadHandlers2.push(fn),
+            },
+            requestAnimationFrame: () => 0,
+        });
+        Object.defineProperty(app2.context.globalThis, "customElements", {
+            configurable: true,
+            get() {
+                ceReads++;
+                // First read in window load; second read in restoreSettings().
+                return ceReads === 1 ? ce : undefined;
+            },
+        });
+        Object.defineProperty(app2.context.globalThis, "navigator", {
+            configurable: true,
+            get() {
+                navReads++;
+                // Read in both getAvailableDevices() calls (camera + mic) before window load registers devicechange.
+                return navReads <= 7 ? nav : undefined;
+            },
+        });
+        let shown2 = 0;
+        app2.element("dialog").show = () => {
+            shown2++;
+        };
+        loadHandlers2[0]();
+        assert.equal(ceReads, 2); // once in window load, once in restoreSettings()
+        assert.equal(wdReads, 1);
+        assert.equal(wdReceiver, ce);
+        assert.equal(shown2, 0);
+        assert.equal(mdReads, 3); // twice in refreshDeviceListsSafely(), once in window load
+        assert.equal(mdAddReads, 1);
+        assert.equal(mdAddReceiver, mediaDevices);
+        assert.equal(registeredDeviceChange.length, 1);
+        assert.equal(registeredDeviceChange[0][0], "devicechange");
+        resolveDialog();
+        await new Promise((r) => setImmediate(r));
+        assert.equal(shown2, 1);
+    }
+
+    // 3. addElementListener() and initDOMEventListeners() clickToOpen() / #enableS2ST / document.querySelector single bound reads.
+    {
+        const { context, element, document } = loadApp();
+
+        // 3a. addElementListener() with and without options binds receiver and reads addEventListener once.
+        const target1 = { calls: [] };
+        let addReads1 = 0;
+        let receiver1 = null;
+        Object.defineProperty(target1, "addEventListener", {
+            configurable: true,
+            get() {
+                addReads1++;
+                if (addReads1 > 1) return undefined;
+                return function (type, handler) {
+                    receiver1 = this;
+                    this.calls.push([type, handler, arguments.length]);
+                };
+            },
+        });
+        const fn1 = () => {};
+        context.addElementListener(target1, "click", fn1);
+        assert.equal(addReads1, 1);
+        assert.equal(receiver1, target1);
+        assert.deepEqual(target1.calls, [["click", fn1, 2]]);
+
+        const target2 = { calls: [] };
+        let addReads2 = 0;
+        let receiver2 = null;
+        Object.defineProperty(target2, "addEventListener", {
+            configurable: true,
+            get() {
+                addReads2++;
+                if (addReads2 > 1) return undefined;
+                return function (type, handler, opts) {
+                    receiver2 = this;
+                    this.calls.push([type, handler, opts, arguments.length]);
+                };
+            },
+        });
+        const opts = { passive: true };
+        context.addElementListener(target2, "scroll", fn1, opts);
+        assert.equal(addReads2, 1);
+        assert.equal(receiver2, target2);
+        assert.deepEqual(target2.calls, [["scroll", fn1, opts, 3]]);
+
+        // 3b. clickToOpen() reads input.click once with bound receiver, and #enableS2ST reads event.target once.
+        const uploadBtn = fakeElement("audioUploadBtn");
+        const s2stCheckbox = fakeElement("enableS2ST");
+        let qsReads = 0;
+        let qsReceiver = null;
+        Object.defineProperty(document, "querySelector", {
+            configurable: true,
+            get() {
+                qsReads++;
+                if (qsReads > 1) return undefined;
+                return function (selector) {
+                    qsReceiver = this;
+                    if (selector === "#audioUploadBtn") return uploadBtn;
+                    if (selector === "#enableS2ST") return s2stCheckbox;
+                    return null;
+                };
+            },
+        });
+        context.initDOMEventListeners();
+        assert.equal(qsReads, 1);
+        assert.equal(qsReceiver, document);
+
+        const audioInput = element("audioFileInput");
+        let clickReads = 0;
+        let clickReceiver = null;
+        let clickCount = 0;
+        Object.defineProperty(audioInput, "click", {
+            configurable: true,
+            get() {
+                clickReads++;
+                if (clickReads > 1) return undefined;
+                return function () {
+                    clickReceiver = this;
+                    clickCount++;
+                };
+            },
+        });
+        assert.equal((uploadBtn.listeners.click || []).length, 1);
+        uploadBtn.listeners.click[0]();
+        assert.equal(clickReads, 1);
+        assert.equal(clickReceiver, audioInput);
+        assert.equal(clickCount, 1);
+
+        let targetReads = 0;
+        const s2stSelect = element("s2stTargetLanguage");
+        s2stSelect.disabled = true;
+        s2stCheckbox.listeners.change[0]({
+            get target() {
+                targetReads++;
+                return targetReads === 1 ? { checked: true } : undefined;
+            },
+        });
+        assert.equal(targetReads, 1);
+        assert.equal(s2stSelect.disabled, false);
     }
 });
