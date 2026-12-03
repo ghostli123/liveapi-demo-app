@@ -2337,9 +2337,14 @@ class G3RtcWebRtcManager {
             const finish = () => {
                 if (settled) return;
                 settled = true;
-                if (timer !== null) {
-                    clearTimeout(timer);
-                    timer = null;
+                const activeTimer = timer;
+                timer = null;
+                if (activeTimer !== null && activeTimer !== undefined) {
+                    try {
+                        clearTimeout(activeTimer);
+                    } catch {
+                        // Best effort; continue listener cleanup and resolve.
+                    }
                 }
                 this.onSendersDropped.delete(finish);
                 try {
@@ -2716,18 +2721,26 @@ class G3RtcWebRtcManager {
     }
 
     stopStatsPolling() {
-        if (this.statsInterval !== null && this.statsInterval !== undefined) {
-            const interval = this.statsInterval;
-            this.statsInterval = null;
-            clearInterval(interval);
+        const interval = this.statsInterval;
+        this.statsInterval = null;
+        if (interval !== null && interval !== undefined) {
+            try {
+                clearInterval(interval);
+            } catch {
+                // Best effort; continue teardown even if clearInterval throws.
+            }
         }
     }
 
     clearConnectTimer() {
-        if (this.connectTimer !== null && this.connectTimer !== undefined) {
-            const timer = this.connectTimer;
-            this.connectTimer = null;
-            clearTimeout(timer);
+        const timer = this.connectTimer;
+        this.connectTimer = null;
+        if (timer !== null && timer !== undefined) {
+            try {
+                clearTimeout(timer);
+            } catch {
+                // Best effort; continue teardown even if clearTimeout throws.
+            }
         }
     }
 

@@ -11762,3 +11762,166 @@ test("audio/video teardown helpers isolate clearInterval throws and use single b
         process.off("unhandledRejection", onUnhandled);
     }
 });
+
+test("G3RtcWebRtcManager guards clearTimeout and clearInterval throws in waitForIceGathering, stopStatsPolling, and clearConnectTimer", async () => {
+    for (const mode of ["throw", "missing"]) {
+        // 1. waitForIceGathering() resolves and cleans up listener + onSendersDropped when clearTimeout fails.
+        for (const settleVia of ["complete", "close"]) {
+            const clearTimeoutCalls = [];
+            let nextTimerId = 0;
+            const { G3RtcWebRtcManager } = loadScript("live-media-manager.js", ["G3RtcWebRtcManager"], {
+                setTimeout: () => nextTimerId++,
+                clearTimeout:
+                    mode === "throw"
+                        ? (id) => {
+                              clearTimeoutCalls.push(id);
+                              throw new Error("clearTimeout boom");
+                          }
+                        : undefined,
+                clearInterval: mode === "throw" ? () => { throw new Error("clearInterval boom"); } : undefined,
+                document: { getElementById: () => ({ textContent: "" }) },
+                console: { log() {}, warn() {}, error() {} },
+            });
+
+            const rtc = new G3RtcWebRtcManager();
+            const listeners = new Map();
+            let removedCount = 0;
+            const pc = {
+                iceGatheringState: "gathering",
+                addEventListener(type, fn) {
+                    listeners.set(type, fn);
+                },
+                removeEventListener(type, fn) {
+                    if (listeners.get(type) === fn) {
+                        listeners.delete(type);
+                        removedCount++;
+                    }
+                },
+                close() {},
+            };
+            rtc.pc = pc;
+
+            const waitPromise = rtc.waitForIceGathering(500);
+            assert.equal(rtc.onSendersDropped.size, 1, `onSendersDropped armed (${mode}/${settleVia})`);
+            assert.equal(listeners.size, 1, `ice listener armed (${mode}/${settleVia})`);
+
+            if (settleVia === "complete") {
+                pc.iceGatheringState = "complete";
+                assert.doesNotThrow(() => listeners.get("icegatheringstatechange")());
+            } else {
+                assert.doesNotThrow(() => rtc.close());
+            }
+
+            await waitPromise;
+            assert.equal(rtc.onSendersDropped.size, 0, `onSendersDropped cleared (${mode}/${settleVia})`);
+            assert.equal(listeners.size, 0, `ice listener removed (${mode}/${settleVia})`);
+            assert.equal(removedCount, 1, `removeEventListener called once (${mode}/${settleVia})`);
+            if (mode === "throw") {
+                assert.deepEqual(clearTimeoutCalls, [0], `timer ID 0 passed to clearTimeout (${settleVia})`);
+            }
+        }
+
+        // 2. stopStatsPolling(), clearConnectTimer(), and close() continue teardown when clearInterval/clearTimeout fail.
+        {
+            const clearIntervalCalls = [];
+            const clearTimeoutCalls = [];
+            const stateEl = { textContent: "connected" };
+            const { G3RtcWebRtcManager } = loadScript("live-media-manager.js", ["G3RtcWebRtcManager"], {
+                clearInterval:
+                    mode === "throw"
+                        ? (id) => {
+                              clearIntervalCalls.push(id);
+                              throw new Error("clearInterval boom");
+                          }
+                        : undefined,
+                clearTimeout:
+                    mode === "throw"
+                        ? (id) => {
+                              clearTimeoutCalls.push(id);
+                              throw new Error("clearTimeout boom");
+                          }
+                        : undefined,
+                document: {
+                    getElementById: (id) => (id === "webrtc-state" ? stateEl : null),
+                },
+                console: { log() {}, warn() {}, error() {} },
+            });
+
+            const videoEl = { srcObject: { id: "remote-stream" } };
+            const rtc = new G3RtcWebRtcManager(videoEl);
+            let micStopped = 0;
+            let videoReplaced = 0;
+            let dcClosed = 0;
+            let pcClosed = 0;
+            let droppedCalled = 0;
+
+            rtc.statsInterval = 0;
+            rtc.connectTimer = 0;
+            rtc.hasConnected = true;
+            rtc.micStream = {
+                getTracks: () => [
+                    {
+                        stop() {
+                            micStopped++;
+                        },
+                    },
+                ],
+            };
+            rtc.videoTrack = { id: "cam-track" };
+            rtc.videoSender = {
+                replaceTrack(track) {
+                    if (track === null) videoReplaced++;
+                    return Promise.resolve();
+                },
+            };
+            rtc.dataChannel = {
+                close() {
+                    dcClosed++;
+                },
+            };
+            rtc.pc = {
+                close() {
+                    pcClosed++;
+                },
+            };
+            rtc.remoteStream = { id: "remote-stream" };
+            rtc.onSendersDropped.add(() => {
+                droppedCalled++;
+            });
+
+            assert.doesNotThrow(() => rtc.close());
+            assert.equal(rtc.statsInterval, null, `statsInterval cleared (${mode})`);
+            assert.equal(rtc.connectTimer, null, `connectTimer cleared (${mode})`);
+            assert.equal(rtc.hasConnected, false, `hasConnected reset (${mode})`);
+            assert.equal(micStopped, 1, `mic track stopped (${mode})`);
+            assert.equal(videoReplaced, 1, `video sender detached (${mode})`);
+            assert.equal(rtc.videoTrack, null, `videoTrack cleared (${mode})`);
+            assert.equal(dcClosed, 1, `dataChannel closed (${mode})`);
+            assert.equal(pcClosed, 1, `pc closed (${mode})`);
+            assert.equal(droppedCalled, 1, `onSendersDropped woke (${mode})`);
+            assert.equal(rtc.onSendersDropped.size, 0, `onSendersDropped emptied (${mode})`);
+            assert.equal(videoEl.srcObject, null, `videoEl.srcObject cleared (${mode})`);
+            assert.equal(stateEl.textContent, "closed", `#webrtc-state updated (${mode})`);
+
+            // Direct calls with active timer ID 0, then with null/undefined (must not re-invoke clear*).
+            rtc.statsInterval = 0;
+            rtc.connectTimer = 0;
+            assert.doesNotThrow(() => rtc.stopStatsPolling());
+            assert.doesNotThrow(() => rtc.clearConnectTimer());
+            assert.equal(rtc.statsInterval, null);
+            assert.equal(rtc.connectTimer, null);
+
+            rtc.statsInterval = undefined;
+            rtc.connectTimer = undefined;
+            assert.doesNotThrow(() => rtc.stopStatsPolling());
+            assert.doesNotThrow(() => rtc.clearConnectTimer());
+            assert.equal(rtc.statsInterval, null);
+            assert.equal(rtc.connectTimer, null);
+
+            if (mode === "throw") {
+                assert.deepEqual(clearIntervalCalls, [0, 0]);
+                assert.deepEqual(clearTimeoutCalls, [0, 0]);
+            }
+        }
+    }
+});
