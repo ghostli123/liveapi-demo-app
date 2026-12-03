@@ -10732,3 +10732,349 @@ test("LiveVideoOutputManager guards throwing and one-shot method getters in init
         assert.equal(video3.style.display, "none");
     }
 });
+
+test("stopStreamTracks and G3RtcWebRtcManager guard throwing and one-shot method getters", async () => {
+    // 1. stopStreamTracks(): throwing getters on stream.getTracks, iterator.next, step.done, step.value,
+    //    and track.stop never escape teardown, sibling tracks still stop, and one-shot getters bind `this`.
+    {
+        const errors = [];
+        const { stopStreamTracks } = loadScript("live-media-manager.js", ["stopStreamTracks"], {
+            console: { log() {}, warn() {}, error: (...args) => errors.push(args) },
+        });
+
+        const throwingGetTracks = {};
+        Object.defineProperty(throwingGetTracks, "getTracks", {
+            get() {
+                throw new Error("getTracks getter boom");
+            },
+        });
+        assert.doesNotThrow(() => stopStreamTracks(throwingGetTracks, "mic"));
+        assert.ok(errors.some((args) => String(args[0]).includes("Error reading mic stream tracks")));
+
+        errors.length = 0;
+        const throwingNextIterator = {};
+        Object.defineProperty(throwingNextIterator, "next", {
+            get() {
+                throw new Error("iterator.next getter boom");
+            },
+        });
+        const streamWithThrowingNext = {
+            getTracks: () => ({ [Symbol.iterator]: () => throwingNextIterator }),
+        };
+        assert.doesNotThrow(() => stopStreamTracks(streamWithThrowingNext, "cam"));
+        assert.ok(errors.some((args) => String(args[0]).includes("Error iterating cam stream tracks")));
+
+        errors.length = 0;
+        const stepThrowingDone = {};
+        Object.defineProperty(stepThrowingDone, "done", {
+            get() {
+                throw new Error("step.done getter boom");
+            },
+        });
+        const streamWithThrowingDone = {
+            getTracks: () => ({
+                [Symbol.iterator]: () => ({ next: () => stepThrowingDone }),
+            }),
+        };
+        assert.doesNotThrow(() => stopStreamTracks(streamWithThrowingDone, "screen"));
+        assert.ok(errors.some((args) => String(args[0]).includes("Error iterating screen stream tracks")));
+
+        errors.length = 0;
+        const stepThrowingValue = { done: false };
+        Object.defineProperty(stepThrowingValue, "value", {
+            get() {
+                throw new Error("step.value getter boom");
+            },
+        });
+        const streamWithThrowingValue = {
+            getTracks: () => ({
+                [Symbol.iterator]: () => ({ next: () => stepThrowingValue }),
+            }),
+        };
+        assert.doesNotThrow(() => stopStreamTracks(streamWithThrowingValue, "audio"));
+        assert.ok(errors.some((args) => String(args[0]).includes("Error iterating audio stream tracks")));
+
+        // Throwing track.stop getter on track 1 still stops sibling track 2.
+        errors.length = 0;
+        let siblingStopped = 0;
+        const badTrack = {};
+        Object.defineProperty(badTrack, "stop", {
+            get() {
+                throw new Error("track.stop getter boom");
+            },
+        });
+        const goodTrack = {
+            stop() {
+                siblingStopped++;
+            },
+        };
+        assert.doesNotThrow(() => stopStreamTracks({ getTracks: () => [badTrack, goodTrack] }, "video"));
+        assert.equal(siblingStopped, 1);
+        assert.ok(errors.some((args) => String(args[0]).includes("Error stopping video track")));
+
+        // One-shot getters on getTracks, Symbol.iterator, iterator.next, and track.stop read once and bind `this`.
+        let getTracksReads = 0;
+        let getTracksReceiver = null;
+        let iterReads = 0;
+        let iterReceiver = null;
+        let nextReads = 0;
+        const nextReceivers = [];
+        let stopReads = 0;
+        let stopReceiver = null;
+        const oneShotTrack = {};
+        Object.defineProperty(oneShotTrack, "stop", {
+            get() {
+                stopReads++;
+                if (stopReads > 1) throw new Error("second track.stop read");
+                return function () {
+                    stopReceiver = this;
+                };
+            },
+        });
+        let stepIndex = 0;
+        const oneShotIterator = {};
+        Object.defineProperty(oneShotIterator, "next", {
+            get() {
+                nextReads++;
+                if (nextReads > 1) throw new Error("second iterator.next read");
+                return function () {
+                    nextReceivers.push(this);
+                    if (stepIndex === 0) {
+                        stepIndex++;
+                        return { done: false, value: oneShotTrack };
+                    }
+                    return { done: true, value: undefined };
+                };
+            },
+        });
+        const oneShotTracks = {};
+        Object.defineProperty(oneShotTracks, Symbol.iterator, {
+            get() {
+                iterReads++;
+                if (iterReads > 1) throw new Error("second Symbol.iterator read");
+                return function () {
+                    iterReceiver = this;
+                    return oneShotIterator;
+                };
+            },
+        });
+        const oneShotStream = {};
+        Object.defineProperty(oneShotStream, "getTracks", {
+            get() {
+                getTracksReads++;
+                if (getTracksReads > 1) throw new Error("second getTracks read");
+                return function () {
+                    getTracksReceiver = this;
+                    return oneShotTracks;
+                };
+            },
+        });
+        assert.doesNotThrow(() => stopStreamTracks(oneShotStream, "oneshot"));
+        assert.equal(getTracksReads, 1);
+        assert.equal(getTracksReceiver, oneShotStream);
+        assert.equal(iterReads, 1);
+        assert.equal(iterReceiver, oneShotTracks);
+        assert.equal(nextReads, 1);
+        assert.deepEqual(nextReceivers, [oneShotIterator, oneShotIterator]);
+        assert.equal(stopReads, 1);
+        assert.equal(stopReceiver, oneShotTrack);
+    }
+
+    // 2. G3RtcWebRtcManager.waitForIceGathering(): throwing pc.addEventListener getter warns and
+    //    resolves cleanly without leaking timers or onSendersDropped; one-shot add/removeEventListener
+    //    getters are read once with `pc` as `this`.
+    {
+        const warnings = [];
+        const scheduledTimers = [];
+        const { G3RtcWebRtcManager } = loadScript("live-media-manager.js", ["G3RtcWebRtcManager"], {
+            console: { log() {}, warn: (...args) => warnings.push(args), error() {} },
+            setTimeout: (fn, ms) => {
+                const id = scheduledTimers.length + 1;
+                scheduledTimers.push({ id, fn, ms, cleared: false });
+                return id;
+            },
+            clearTimeout: (id) => {
+                const entry = scheduledTimers.find((t) => t.id === id);
+                if (entry) entry.cleared = true;
+            },
+        });
+
+        const rtcThrow = new G3RtcWebRtcManager(null);
+        const pcThrow = { iceGatheringState: "gathering" };
+        Object.defineProperty(pcThrow, "addEventListener", {
+            get() {
+                throw new Error("pc.addEventListener getter boom");
+            },
+        });
+        rtcThrow.pc = pcThrow;
+        await assert.doesNotReject(() => rtcThrow.waitForIceGathering(1000));
+        assert.equal(scheduledTimers.length, 0);
+        assert.equal(rtcThrow.onSendersDropped.size, 0);
+        assert.ok(warnings.some((args) => String(args[0]).includes("Error listening for icegatheringstatechange")));
+
+        let addReads = 0;
+        let addReceiver = null;
+        let removeReads = 0;
+        let removeReceiver = null;
+        let registeredListener = null;
+        const pcOneShot = { iceGatheringState: "gathering" };
+        Object.defineProperty(pcOneShot, "addEventListener", {
+            get() {
+                addReads++;
+                if (addReads > 1) throw new Error("second pc.addEventListener read");
+                return function (type, listener) {
+                    addReceiver = this;
+                    assert.equal(type, "icegatheringstatechange");
+                    registeredListener = listener;
+                };
+            },
+        });
+        Object.defineProperty(pcOneShot, "removeEventListener", {
+            get() {
+                removeReads++;
+                if (removeReads > 1) throw new Error("second pc.removeEventListener read");
+                return function (type, listener) {
+                    removeReceiver = this;
+                    assert.equal(type, "icegatheringstatechange");
+                    assert.equal(listener, registeredListener);
+                };
+            },
+        });
+        const rtcOneShot = new G3RtcWebRtcManager(null);
+        rtcOneShot.pc = pcOneShot;
+        const waitPromise = rtcOneShot.waitForIceGathering(1000);
+        assert.equal(addReads, 1);
+        assert.equal(addReceiver, pcOneShot);
+        assert.equal(typeof registeredListener, "function");
+        pcOneShot.iceGatheringState = "complete";
+        registeredListener();
+        await waitPromise;
+        assert.equal(removeReads, 1);
+        assert.equal(removeReceiver, pcOneShot);
+        assert.equal(rtcOneShot.onSendersDropped.size, 0);
+        assert.equal(scheduledTimers[0].cleared, true);
+    }
+
+    // 3. G3RtcWebRtcManager._clearSenderTrack(), close(), and completeSession(): throwing
+    //    sender.replaceTrack getter never escapes stopMicrophone(), detachVideoStream(), or close();
+    //    one-shot replaceTrack, dataChannel.close, pc.close, and videoEl.removeAttribute getters
+    //    read once with bound `this`.
+    {
+        const { G3RtcWebRtcManager } = loadScript("live-media-manager.js", ["G3RtcWebRtcManager"], {
+            console: { log() {}, warn() {}, error() {} },
+        });
+
+        const throwingSender = {};
+        Object.defineProperty(throwingSender, "replaceTrack", {
+            get() {
+                throw new Error("sender.replaceTrack getter boom");
+            },
+        });
+
+        const rtc = new G3RtcWebRtcManager(null);
+        let micStopped = 0;
+        rtc.micStream = { getTracks: () => [{ stop: () => micStopped++ }] };
+        rtc.audioSender = throwingSender;
+        assert.doesNotThrow(() => rtc.stopMicrophone());
+        assert.equal(rtc.micStream, null);
+        assert.equal(micStopped, 1);
+
+        rtc.videoTrack = { id: "v1" };
+        rtc.videoSender = throwingSender;
+        assert.doesNotThrow(() => rtc.detachVideoStream());
+        assert.equal(rtc.videoTrack, null);
+
+        let pcClosed = 0;
+        rtc.micStream = { getTracks: () => [{ stop: () => micStopped++ }] };
+        rtc.audioSender = throwingSender;
+        rtc.videoSender = throwingSender;
+        rtc.pc = { close: () => pcClosed++ };
+        assert.doesNotThrow(() => rtc.close());
+        assert.equal(micStopped, 2);
+        assert.equal(pcClosed, 1);
+        assert.equal(rtc.pc, null);
+        assert.equal(rtc.audioSender, null);
+        assert.equal(rtc.videoSender, null);
+
+        // One-shot getters for sender.replaceTrack, dataChannel.close, pc.close, and videoEl.removeAttribute.
+        let replaceReads = 0;
+        let replaceReceiver = null;
+        let replaceArg = "unset";
+        const oneShotSender = {};
+        Object.defineProperty(oneShotSender, "replaceTrack", {
+            get() {
+                replaceReads++;
+                if (replaceReads > 1) throw new Error("second sender.replaceTrack read");
+                return function (track) {
+                    replaceReceiver = this;
+                    replaceArg = track;
+                    return Promise.resolve();
+                };
+            },
+        });
+        let dcCloseReads = 0;
+        let dcCloseReceiver = null;
+        const oneShotDc = {};
+        Object.defineProperty(oneShotDc, "close", {
+            get() {
+                dcCloseReads++;
+                if (dcCloseReads > 1) throw new Error("second dataChannel.close read");
+                return function () {
+                    dcCloseReceiver = this;
+                };
+            },
+        });
+        let pcCloseReads = 0;
+        let pcCloseReceiver = null;
+        const oneShotPc = {
+            connectionState: "closed",
+            setRemoteDescription: async () => {},
+        };
+        Object.defineProperty(oneShotPc, "close", {
+            get() {
+                pcCloseReads++;
+                if (pcCloseReads > 1) throw new Error("second pc.close read");
+                return function () {
+                    pcCloseReceiver = this;
+                };
+            },
+        });
+        let removeAttrReads = 0;
+        let removeAttrReceiver = null;
+        let removedAttrName = null;
+        const oneShotVideo = {
+            srcObject: null,
+            play: () => Promise.resolve(),
+        };
+        Object.defineProperty(oneShotVideo, "removeAttribute", {
+            get() {
+                removeAttrReads++;
+                if (removeAttrReads > 1) throw new Error("second video.removeAttribute read");
+                return function (name) {
+                    removeAttrReceiver = this;
+                    removedAttrName = name;
+                };
+            },
+        });
+
+        const rtcOneShot = new G3RtcWebRtcManager(oneShotVideo);
+        rtcOneShot.pc = oneShotPc;
+        rtcOneShot.remoteStream = { id: "remote-1" };
+        await rtcOneShot.completeSession("v=0\r\n");
+        assert.equal(removeAttrReads, 1);
+        assert.equal(removeAttrReceiver, oneShotVideo);
+        assert.equal(removedAttrName, "src");
+        assert.equal(oneShotVideo.srcObject, rtcOneShot.remoteStream);
+
+        rtcOneShot.audioSender = oneShotSender;
+        rtcOneShot.dataChannel = oneShotDc;
+        rtcOneShot.close();
+        assert.equal(replaceReads, 1);
+        assert.equal(replaceReceiver, oneShotSender);
+        assert.equal(replaceArg, null);
+        assert.equal(dcCloseReads, 1);
+        assert.equal(dcCloseReceiver, oneShotDc);
+        assert.equal(pcCloseReads, 1);
+        assert.equal(pcCloseReceiver, oneShotPc);
+    }
+});

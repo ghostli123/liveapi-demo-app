@@ -531,10 +531,12 @@ function onTrackEnded(tracks, listener) {
  * @param {string} label
  */
 function stopStreamTracks(stream, label) {
-    if (!stream || typeof stream.getTracks !== "function") return;
+    if (!stream) return;
     let tracks;
     try {
-        tracks = stream.getTracks();
+        const getTracks = stream.getTracks;
+        if (typeof getTracks !== "function") return;
+        tracks = getTracks.call(stream);
     } catch (error) {
         console.error(`Error reading ${label} stream tracks:`, error);
         return;
@@ -542,26 +544,38 @@ function stopStreamTracks(stream, label) {
     if (!tracks || typeof tracks !== "object") return;
     let iterator;
     try {
-        if (typeof tracks[Symbol.iterator] !== "function") return;
-        iterator = tracks[Symbol.iterator]();
+        const getIterator = tracks[Symbol.iterator];
+        if (typeof getIterator !== "function") return;
+        iterator = getIterator.call(tracks);
     } catch (error) {
         console.error(`Error iterating ${label} stream tracks:`, error);
         return;
     }
-    if (!iterator || typeof iterator.next !== "function") return;
+    if (!iterator) return;
+    let next;
+    try {
+        next = iterator.next;
+        if (typeof next !== "function") return;
+    } catch (error) {
+        console.error(`Error iterating ${label} stream tracks:`, error);
+        return;
+    }
     while (true) {
-        let step;
+        let track;
         try {
-            step = iterator.next();
+            const step = next.call(iterator);
+            if (!step || step.done) break;
+            track = step.value;
         } catch (error) {
             console.error(`Error iterating ${label} stream tracks:`, error);
             return;
         }
-        if (!step || step.done) break;
-        const track = step.value;
-        if (!track || typeof track.stop !== "function") continue;
+        if (!track) continue;
         try {
-            track.stop();
+            const stop = track.stop;
+            if (typeof stop === "function") {
+                stop.call(track);
+            }
         } catch (error) {
             console.error(`Error stopping ${label} track:`, error);
         }
@@ -2318,8 +2332,9 @@ class G3RtcWebRtcManager {
                 }
                 this.onSendersDropped.delete(finish);
                 try {
-                    if (typeof pc.removeEventListener === "function") {
-                        pc.removeEventListener("icegatheringstatechange", checkState);
+                    const removeEventListener = pc.removeEventListener;
+                    if (typeof removeEventListener === "function") {
+                        removeEventListener.call(pc, "icegatheringstatechange", checkState);
                     }
                 } catch (error) {
                     console.warn("[WebRTC] Error removing icegatheringstatechange listener:", error);
@@ -2327,12 +2342,13 @@ class G3RtcWebRtcManager {
                     resolve();
                 }
             };
-            if (typeof pc.addEventListener !== "function") {
-                resolve();
-                return;
-            }
             try {
-                pc.addEventListener("icegatheringstatechange", checkState);
+                const addEventListener = pc.addEventListener;
+                if (typeof addEventListener !== "function") {
+                    resolve();
+                    return;
+                }
+                addEventListener.call(pc, "icegatheringstatechange", checkState);
             } catch (error) {
                 console.warn("[WebRTC] Error listening for icegatheringstatechange:", error);
                 resolve();
@@ -2371,8 +2387,9 @@ class G3RtcWebRtcManager {
         if (videoEl && this.remoteStream) {
             try {
                 // Not `src = ""`, which makes Firefox try to load the page as media.
-                if (typeof videoEl.removeAttribute === "function") {
-                    videoEl.removeAttribute("src");
+                const removeAttribute = videoEl.removeAttribute;
+                if (typeof removeAttribute === "function") {
+                    removeAttribute.call(videoEl, "src");
                 }
             } catch (error) {
                 console.warn("[WebRTC] Error removing video src attribute:", error);
@@ -2536,9 +2553,11 @@ class G3RtcWebRtcManager {
      * @param {RTCRtpSender | null} sender
      */
     _clearSenderTrack(sender) {
-        if (!sender || typeof sender.replaceTrack !== "function") return;
+        if (!sender) return;
         try {
-            Promise.resolve(sender.replaceTrack(null)).catch(() => {});
+            const replaceTrack = sender.replaceTrack;
+            if (typeof replaceTrack !== "function") return;
+            Promise.resolve(replaceTrack.call(sender, null)).catch(() => {});
         } catch {
             // Clearing is best effort; the sender is detached or dropped either way.
         }
@@ -2736,7 +2755,8 @@ class G3RtcWebRtcManager {
             const dataChannel = this.dataChannel;
             this.dataChannel = null;
             try {
-                if (typeof dataChannel.close === "function") dataChannel.close();
+                const close = dataChannel.close;
+                if (typeof close === "function") close.call(dataChannel);
             } catch {
                 // Closing is best effort; the channel is dropped either way.
             }
@@ -2745,7 +2765,8 @@ class G3RtcWebRtcManager {
             const pc = this.pc;
             this.pc = null;
             try {
-                if (typeof pc.close === "function") pc.close();
+                const close = pc.close;
+                if (typeof close === "function") close.call(pc);
             } catch {
                 // Closing is best effort; the connection is dropped either way.
             }
