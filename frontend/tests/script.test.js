@@ -191,6 +191,9 @@ function loadApp(globals = {}, { radios = [] } = {}) {
         "getResponseModalityRadios",
         "getSelectedResponseModality",
         "getOfflineAudioContextConstructor",
+        "isInsecureContext",
+        "recorderMimeType",
+        "toggleAvatarMode",
         "formatMinutes",
         "formatMegabytes",
         "formatKilobytes",
@@ -16626,5 +16629,197 @@ test("getAvailableDevices, bufferToWave, and toVoiceSample use single bound read
             /it is 6\.7 min long; samples are limited to 5 min\./
         );
         assert.equal(durOver.reads, 1);
+    }
+});
+
+test("toggleAvatarMode, recorderMimeType, getResponseModalityRadios, isInsecureContext, and loadSavedSettings use single bound reads", () => {
+    const defineOneShotValue = (obj, prop, value) => {
+        const state = { reads: 0 };
+        Object.defineProperty(obj, prop, {
+            configurable: true,
+            get() {
+                state.reads++;
+                return state.reads === 1 ? value : undefined;
+            },
+        });
+        return state;
+    };
+    const defineOneShotMethod = (obj, prop, impl = () => {}) => {
+        const state = { reads: 0, calls: 0, receivers: [], argsList: [] };
+        Object.defineProperty(obj, prop, {
+            configurable: true,
+            get() {
+                state.reads++;
+                if (state.reads > 1) return undefined;
+                return function (...args) {
+                    state.calls++;
+                    state.receivers.push(this);
+                    state.argsList.push(args);
+                    return impl.apply(this, args);
+                };
+            },
+        });
+        return state;
+    };
+
+    // 1. toggleAvatarMode() reads classList[classMethod] once and binds classList as receiver.
+    {
+        const { context, element } = loadApp();
+        const classes = new Set();
+        const classList = {};
+        const addState = defineOneShotMethod(classList, "add", (name) => classes.add(name));
+        const removeState = defineOneShotMethod(classList, "remove", (name) => classes.delete(name));
+        element("video-preview-container").classList = classList;
+
+        element("enableAvatarMode").checked = true;
+        context.toggleAvatarMode();
+        assert.equal(addState.reads, 1);
+        assert.equal(addState.calls, 1);
+        assert.equal(addState.receivers[0], classList);
+        assert.deepEqual(addState.argsList, [["avatar-mode"]]);
+        assert.equal(classes.has("avatar-mode"), true);
+
+        element("enableAvatarMode").checked = false;
+        context.toggleAvatarMode();
+        assert.equal(removeState.reads, 1);
+        assert.equal(removeState.calls, 1);
+        assert.equal(removeState.receivers[0], classList);
+        assert.deepEqual(removeState.argsList, [["avatar-mode"]]);
+        assert.equal(classes.has("avatar-mode"), false);
+    }
+
+    // 2. recorderMimeType() reads recorder.mimeType once.
+    {
+        const { context } = loadApp();
+        const recorder = {};
+        const mimeState = defineOneShotValue(recorder, "mimeType", "audio/webm;codecs=opus");
+        assert.equal(context.recorderMimeType(recorder), "audio/webm;codecs=opus");
+        assert.equal(mimeState.reads, 1);
+
+        const nonStringRecorder = {};
+        const badState = defineOneShotValue(nonStringRecorder, "mimeType", 42);
+        assert.equal(context.recorderMimeType(nonStringRecorder), "");
+        assert.equal(badState.reads, 1);
+    }
+
+    // 3. getResponseModalityRadios() reads globalThis.document, querySelectorAll, and Symbol.iterator/length once.
+    {
+        const radioAudio = fakeElement("AUDIO", { checked: true });
+        const { context } = loadApp();
+        const iterableNodes = {};
+        const iterState = defineOneShotMethod(iterableNodes, Symbol.iterator, () => [radioAudio][Symbol.iterator]());
+        const doc = {};
+        const qsaState = defineOneShotMethod(doc, "querySelectorAll", () => iterableNodes);
+        const docState = defineOneShotValue(context.globalThis, "document", doc);
+
+        const result = context.getResponseModalityRadios();
+        assert.equal(docState.reads, 1);
+        assert.equal(qsaState.reads, 1);
+        assert.equal(qsaState.calls, 1);
+        assert.equal(qsaState.receivers[0], doc);
+        assert.equal(iterState.reads, 1);
+        assert.equal(iterState.calls, 1);
+        assert.equal(iterState.receivers[0], iterableNodes);
+        assert.deepEqual(Array.from(result), [radioAudio]);
+
+        // Array-like result (no Symbol.iterator): reads length once.
+        const radioText = fakeElement("TEXT", { checked: true });
+        const arrayLike = { 0: radioText };
+        const lenState = defineOneShotValue(arrayLike, "length", 1);
+        const doc2 = {};
+        const qsaState2 = defineOneShotMethod(doc2, "querySelectorAll", () => arrayLike);
+        const docState2 = defineOneShotValue(context.globalThis, "document", doc2);
+
+        const result2 = context.getResponseModalityRadios();
+        assert.equal(docState2.reads, 1);
+        assert.equal(qsaState2.reads, 1);
+        assert.equal(lenState.reads, 1);
+        assert.deepEqual(Array.from(result2), [radioText]);
+
+        // Throwing globalThis.document getter returns [] cleanly.
+        Object.defineProperty(context.globalThis, "document", {
+            configurable: true,
+            get() {
+                throw new Error("document blocked");
+            },
+        });
+        assert.deepEqual(Array.from(context.getResponseModalityRadios()), []);
+    }
+
+    // 4. isInsecureContext() reads globalThis.window once and guards throwing getters.
+    {
+        const { context } = loadApp();
+        const win = {};
+        const secureState = defineOneShotValue(win, "isSecureContext", false);
+        const winState = defineOneShotValue(context.globalThis, "window", win);
+
+        assert.equal(context.isInsecureContext(), true);
+        assert.equal(winState.reads, 1);
+        assert.equal(secureState.reads, 1);
+
+        Object.defineProperty(context.globalThis, "window", {
+            configurable: true,
+            get() {
+                throw new Error("window blocked");
+            },
+        });
+        assert.equal(context.isInsecureContext(), false);
+    }
+
+    // 5. loadSavedSettings() reads globalThis.localStorage, localStorage.getItem, and globalThis.document once
+    //    across cookie read and migration expiry writes.
+    {
+        const { context } = loadApp();
+        const storage = {};
+        const getItemState = defineOneShotMethod(storage, "getItem", () => JSON.stringify({ model: "m1" }));
+        const storageState = defineOneShotValue(context.globalThis, "localStorage", storage);
+
+        const cookieWrites = [];
+        const doc = {};
+        let cookieReads = 0;
+        Object.defineProperty(doc, "cookie", {
+            configurable: true,
+            get() {
+                cookieReads++;
+                return cookieReads === 1
+                    ? "CookieJar_systemInstructions=hello%20world; CookieJar_location=us-central1"
+                    : "";
+            },
+            set(val) {
+                cookieWrites.push(val);
+            },
+        });
+        const docState = defineOneShotValue(context.globalThis, "document", doc);
+
+        const saved = context.loadSavedSettings();
+        assert.equal(storageState.reads, 1);
+        assert.equal(getItemState.reads, 1);
+        assert.equal(getItemState.calls, 1);
+        assert.equal(getItemState.receivers[0], storage);
+        assert.equal(docState.reads, 1);
+        assert.equal(cookieReads, 1);
+        assert.deepEqual(plainJson(saved), {
+            model: "m1",
+            systemInstructions: "hello world",
+            location: "us-central1",
+        });
+        assert.equal(cookieWrites.length, 2);
+        assert.match(cookieWrites[0], /^CookieJar_systemInstructions=;/);
+        assert.match(cookieWrites[1], /^CookieJar_location=;/);
+
+        // Throwing globalThis.document and globalThis.localStorage getters return {} cleanly.
+        Object.defineProperty(context.globalThis, "localStorage", {
+            configurable: true,
+            get() {
+                throw new Error("storage blocked");
+            },
+        });
+        Object.defineProperty(context.globalThis, "document", {
+            configurable: true,
+            get() {
+                throw new Error("document blocked");
+            },
+        });
+        assert.deepEqual(plainJson(context.loadSavedSettings()), {});
     }
 });

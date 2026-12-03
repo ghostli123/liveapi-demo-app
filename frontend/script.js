@@ -451,17 +451,24 @@ const SETTINGS_KEY = "liveapi-demo-settings";
 function loadSavedSettings() {
     let saved = {};
     try {
-        const parsed = JSON.parse(localStorage.getItem(SETTINGS_KEY) ?? "null");
-        if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
-            saved = parsed;
+        const storage = globalThis.localStorage;
+        const getItem = storage ? storage.getItem : null;
+        if (storage && typeof getItem === "function") {
+            const parsed = JSON.parse(getItem.call(storage, SETTINGS_KEY) ?? "null");
+            if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+                saved = parsed;
+            }
         }
     } catch {
         // Missing or corrupt; start from the page defaults.
     }
     // One-time migration from the cookies earlier versions used.
+    /** @type {Document | null | undefined} */
+    let doc = null;
     let cookies = "";
     try {
-        const raw = typeof document !== "undefined" ? document?.cookie : "";
+        doc = globalThis.document;
+        const raw = doc ? doc.cookie : "";
         if (typeof raw === "string") cookies = raw;
     } catch {
         // Cookies disabled or sandboxed document; keep localStorage/default values.
@@ -475,10 +482,12 @@ function loadSavedSettings() {
                 } catch {
                     // Not percent-encoded by us (any app on this host can set it); drop it.
                 }
-                try {
-                    document.cookie = `CookieJar_${id}=; expires=Thu, 01 Jan 1970 00:00:00 GMT; path=/`;
-                } catch {
-                    // Cookie writes blocked; continue migrating any remaining cookies.
+                if (doc) {
+                    try {
+                        doc.cookie = `CookieJar_${id}=; expires=Thu, 01 Jan 1970 00:00:00 GMT; path=/`;
+                    } catch {
+                        // Cookie writes blocked; continue migrating any remaining cookies.
+                    }
                 }
             }
         }
@@ -697,7 +706,8 @@ const INSECURE_PAGE_MESSAGE =
 /** @returns {boolean} */
 function isInsecureContext() {
     try {
-        return typeof window !== "undefined" && Boolean(window) && window.isSecureContext === false;
+        const win = globalThis.window;
+        return Boolean(win) && win.isSecureContext === false;
     } catch {
         return false;
     }
@@ -1692,19 +1702,33 @@ function removeFunctionDeclarations() {
 /** @returns {FormControl[]} */
 function getResponseModalityRadios() {
     try {
-        if (typeof document === "undefined" || !document) return [];
-        const doc = document;
+        const doc = globalThis.document;
+        if (!doc) return [];
         const querySelectorAll = doc.querySelectorAll;
         if (typeof querySelectorAll !== "function") return [];
         const nodes = /** @type {unknown} */ (
             querySelectorAll.call(doc, 'md-radio[name="responseModality"]')
         );
         if (!nodes || typeof nodes !== "object") return [];
-        const list =
-            typeof /** @type {Iterable<unknown>} */ (nodes)[Symbol.iterator] === "function" ||
-            typeof /** @type {{length?: unknown}} */ (nodes).length === "number"
-                ? Array.from(/** @type {ArrayLike<unknown>} */ (nodes))
-                : [];
+        /** @type {unknown[]} */
+        let list = [];
+        const iterator = /** @type {Iterable<unknown>} */ (nodes)[Symbol.iterator];
+        if (typeof iterator === "function") {
+            list = Array.from({
+                [Symbol.iterator]() {
+                    return iterator.call(nodes);
+                },
+            });
+        } else {
+            const len = /** @type {{length?: unknown}} */ (nodes).length;
+            if (typeof len === "number" && len > 0) {
+                const count = Math.trunc(len);
+                list = new Array(count);
+                for (let i = 0; i < count; i++) {
+                    list[i] = /** @type {Record<number, unknown>} */ (nodes)[i];
+                }
+            }
+        }
         return /** @type {FormControl[]} */ (list.filter((node) => Boolean(node && typeof node === "object")));
     } catch {
         return [];
@@ -4018,7 +4042,8 @@ function recorderStream(recorder) {
 function recorderMimeType(recorder) {
     if (!recorder) return "";
     try {
-        return typeof recorder.mimeType === "string" ? recorder.mimeType : "";
+        const mimeType = recorder.mimeType;
+        return typeof mimeType === "string" ? mimeType : "";
     } catch (error) {
         console.error("Error reading voice recording MIME type:", error);
         return "";
@@ -4579,8 +4604,9 @@ function toggleAvatarMode() {
     const classMethod = isChecked ? "add" : "remove";
     try {
         const classList = videoContainer?.classList;
-        if (classList && typeof classList[classMethod] === "function") {
-            classList[classMethod]("avatar-mode");
+        const mutate = classList ? classList[classMethod] : null;
+        if (classList && typeof mutate === "function") {
+            mutate.call(classList, "avatar-mode");
         }
     } catch {
         // Partial or hostile DOM nodes may throw on classList access or mutation.
