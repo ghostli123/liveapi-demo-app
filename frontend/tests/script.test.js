@@ -14518,3 +14518,273 @@ test('setAppStatus("disconnected") and releaseSavedVideoLinks() guard throwing s
         assert.match(errors[1], /append blob:fail2 boom/);
     }
 });
+
+test("AppUI.getElement(), AppUI.setSelectDisabled(), AppUI.showModal(), AppUI.setButtonWithIcon(), and setMediaButtonsEnabled() use single bound DOM reads", () => {
+    // 0. AppUI.getElement(): one-shot globalThis.document getter is read once.
+    {
+        const { context, element, document } = loadApp();
+        let docReads = 0;
+        const expected = element("fcScheduling");
+        Object.defineProperty(context.globalThis, "document", {
+            configurable: true,
+            get() {
+                docReads++;
+                return docReads === 1 ? document : undefined;
+            },
+        });
+        assert.equal(context.AppUI.getElement("fcScheduling"), expected);
+        assert.equal(docReads, 1);
+    }
+
+    // 1. AppUI.setSelectDisabled(): one-shot el.setAttribute getter is read once with receiver binding.
+    {
+        const { context, element } = loadApp();
+        const select = element("fcScheduling");
+        let reads = 0;
+        let receiver = null;
+        const attrs = [];
+        Object.defineProperty(select, "setAttribute", {
+            configurable: true,
+            get() {
+                reads++;
+                if (reads > 1) return undefined;
+                return function (name, value) {
+                    receiver = this;
+                    attrs.push([name, value]);
+                };
+            },
+        });
+        assert.doesNotThrow(() => context.AppUI.setSelectDisabled("fcScheduling", true));
+        assert.equal(select.disabled, true);
+        assert.equal(reads, 1);
+        assert.equal(receiver, select);
+        assert.deepEqual(attrs, [["aria-disabled", "true"]]);
+    }
+
+    // 2. AppUI.showModal(): one-shot dialog.show getter is read once with receiver binding.
+    {
+        const { context, element } = loadApp();
+        const dialog = element("dialog");
+        let showReads = 0;
+        let showCalls = 0;
+        let showReceiver = null;
+        Object.defineProperty(dialog, "show", {
+            configurable: true,
+            get() {
+                showReads++;
+                if (showReads > 1) return undefined;
+                return function () {
+                    showReceiver = this;
+                    showCalls++;
+                };
+            },
+        });
+        assert.doesNotThrow(() => context.AppUI.showModal("Single bound show"));
+        assert.equal(element("dialogMessage").textContent, "Single bound show");
+        assert.equal(showReads, 1);
+        assert.equal(showCalls, 1);
+        assert.equal(showReceiver, dialog);
+    }
+
+    // 3. AppUI.setButtonWithIcon(): one-shot DOM/global getters are read once with receiver binding,
+    //    throwing document.createElement getter still renders the text label, and missing appendChild
+    //    falls back to textContent without re-reading globalThis.document.
+    {
+        const errors = [];
+        const { context, element, document } = loadApp({
+            console: { error: (...args) => errors.push(args.map(String).join(" ")), warn() {}, log() {} },
+        });
+        const button = element("recordButton");
+        let replaceReads = 0;
+        let replaceCalls = 0;
+        let replaceReceiver = null;
+        let appendReads = 0;
+        const appendReceivers = [];
+        const appended = [];
+        let docReads = 0;
+        let createTextReads = 0;
+        let createTextReceiver = null;
+        let createElReads = 0;
+        let createElReceiver = null;
+        let spanSetAttrReads = 0;
+        let spanSetAttrReceiver = null;
+        const spanAttrs = [];
+
+        Object.defineProperty(button, "replaceChildren", {
+            configurable: true,
+            get() {
+                replaceReads++;
+                if (replaceReads > 1) return undefined;
+                return function () {
+                    replaceReceiver = this;
+                    replaceCalls++;
+                };
+            },
+        });
+        Object.defineProperty(button, "appendChild", {
+            configurable: true,
+            get() {
+                appendReads++;
+                if (appendReads > 1) return undefined;
+                return function (node) {
+                    appendReceivers.push(this);
+                    appended.push(node);
+                    return node;
+                };
+            },
+        });
+
+        let createdSpan = null;
+        const oneShotDoc = {
+            getElementById: document.getElementById.bind(document),
+        };
+        Object.defineProperty(oneShotDoc, "createTextNode", {
+            configurable: true,
+            get() {
+                createTextReads++;
+                if (createTextReads > 1) return undefined;
+                return function (text) {
+                    createTextReceiver = this;
+                    return { textContent: text };
+                };
+            },
+        });
+        Object.defineProperty(oneShotDoc, "createElement", {
+            configurable: true,
+            get() {
+                createElReads++;
+                if (createElReads > 1) return undefined;
+                return function (tag) {
+                    createElReceiver = this;
+                    const span = fakeElement(tag);
+                    Object.defineProperty(span, "setAttribute", {
+                        configurable: true,
+                        get() {
+                            spanSetAttrReads++;
+                            if (spanSetAttrReads > 1) return undefined;
+                            return function (name, value) {
+                                spanSetAttrReceiver = this;
+                                spanAttrs.push([name, value]);
+                            };
+                        },
+                    });
+                    createdSpan = span;
+                    return span;
+                };
+            },
+        });
+
+        // Allow 1 read inside AppUI.getElement("recordButton") and 1 read inside setButtonWithIcon().
+        Object.defineProperty(context.globalThis, "document", {
+            configurable: true,
+            get() {
+                docReads++;
+                return docReads <= 2 ? oneShotDoc : undefined;
+            },
+        });
+
+        assert.doesNotThrow(() => context.AppUI.setButtonWithIcon("recordButton", "mic", "Record"));
+        assert.equal(errors.length, 0);
+        assert.equal(replaceReads, 1);
+        assert.equal(replaceCalls, 1);
+        assert.equal(replaceReceiver, button);
+        assert.equal(appendReads, 1);
+        assert.equal(docReads, 2);
+        assert.equal(createTextReads, 1);
+        assert.equal(createTextReceiver, oneShotDoc);
+        assert.equal(createElReads, 1);
+        assert.equal(createElReceiver, oneShotDoc);
+        assert.equal(spanSetAttrReads, 1);
+        assert.equal(spanSetAttrReceiver, createdSpan);
+        assert.deepEqual(spanAttrs, [["aria-hidden", "true"]]);
+        assert.equal(appended.length, 2);
+        assert.equal(appendReceivers[0], button);
+        assert.equal(appendReceivers[1], button);
+        assert.equal(appended[0], createdSpan);
+        assert.equal(createdSpan.className, "material-icons");
+        assert.equal(createdSpan.textContent, "mic");
+        assert.equal(appended[1].textContent, " Record");
+
+        // 3b. Throwing document.createElement getter is isolated so the text label still appends.
+        const appendedFallback = [];
+        const button2 = element("turnBtn");
+        button2.replaceChildren = () => {};
+        button2.appendChild = (node) => {
+            appendedFallback.push(node);
+            return node;
+        };
+        const throwingCreateElDoc = {
+            getElementById: document.getElementById.bind(document),
+            createTextNode: (text) => ({ textContent: text }),
+        };
+        Object.defineProperty(throwingCreateElDoc, "createElement", {
+            configurable: true,
+            get() {
+                throw new Error("createElement getter boom");
+            },
+        });
+        Object.defineProperty(context.globalThis, "document", {
+            configurable: true,
+            value: throwingCreateElDoc,
+        });
+        assert.doesNotThrow(() => context.AppUI.setButtonWithIcon("turnBtn", "mic", "Keep label"));
+        assert.equal(appendedFallback.length, 1);
+        assert.equal(appendedFallback[0].textContent, " Keep label");
+        assert.ok(errors.some((e) => e.includes("createElement getter boom")));
+
+        // 3c. Missing appendChild falls back to textContent without reading globalThis.document again.
+        let fallbackDocReads = 0;
+        const noAppendBtn = fakeElement("md-filled-button");
+        delete noAppendBtn.appendChild;
+        const origGetElement = context.AppUI.getElement;
+        context.AppUI.getElement = () => noAppendBtn;
+        Object.defineProperty(context.globalThis, "document", {
+            configurable: true,
+            get() {
+                fallbackDocReads++;
+                throw new Error("should not read document");
+            },
+        });
+        try {
+            assert.doesNotThrow(() => context.AppUI.setButtonWithIcon("recordButton", "mic", "Plain"));
+            assert.equal(fallbackDocReads, 0);
+            assert.equal(noAppendBtn.textContent, "Plain");
+        } finally {
+            context.AppUI.getElement = origGetElement;
+        }
+    }
+
+    // 4. setMediaButtonsEnabled(): one-shot element.querySelector getter is read once with receiver binding.
+    {
+        const { context, element } = loadApp();
+        const probes = {};
+        for (const id of ["micOffBtn", "cameraOffBtn", "screenBtn"]) {
+            const container = element(id);
+            const iconBtn = fakeElement("md-filled-icon-button");
+            iconBtn.disabled = true;
+            const state = { reads: 0, receiver: null, selector: null, iconBtn };
+            Object.defineProperty(container, "querySelector", {
+                configurable: true,
+                get() {
+                    state.reads++;
+                    if (state.reads > 1) return undefined;
+                    return function (sel) {
+                        state.receiver = this;
+                        state.selector = sel;
+                        return iconBtn;
+                    };
+                },
+            });
+            probes[id] = state;
+        }
+
+        assert.doesNotThrow(() => context.setMediaButtonsEnabled(true));
+        for (const id of ["micOffBtn", "cameraOffBtn", "screenBtn"]) {
+            const state = probes[id];
+            assert.equal(state.reads, 1, `${id} querySelector should be read once`);
+            assert.equal(state.receiver, element(id));
+            assert.equal(state.selector, "md-filled-icon-button");
+            assert.equal(state.iconBtn.disabled, false, `${id} icon button should be enabled`);
+        }
+    }
+});

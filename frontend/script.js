@@ -38,8 +38,8 @@ const AppConfig = {
 const AppUI = {
     getElement(id) {
         try {
-            if (typeof document === "undefined" || !document) return null;
-            const doc = document;
+            const doc = globalThis.document;
+            if (!doc) return null;
             const getById = doc.getElementById;
             if (typeof getById !== "function") return null;
             return getById.call(doc, id) || null;
@@ -94,8 +94,9 @@ const AppUI = {
             console.error(`Failed to update disabled state for #${id}:`, error);
         }
         try {
-            if (typeof el.setAttribute === "function") {
-                el.setAttribute("aria-disabled", String(isDisabled));
+            const setAttribute = el.setAttribute;
+            if (typeof setAttribute === "function") {
+                setAttribute.call(el, "aria-disabled", String(isDisabled));
             }
         } catch (error) {
             console.error(`Failed to update aria-disabled for #${id}:`, error);
@@ -142,9 +143,11 @@ const AppUI = {
                 console.error("Failed to set modal dialog message:", error);
             }
         }
+        if (!dialog) return;
         try {
-            if (dialog && typeof dialog.show === "function") {
-                dialog.show();
+            const show = dialog.show;
+            if (typeof show === "function") {
+                show.call(dialog);
             }
         } catch (error) {
             console.error("Failed to show modal dialog:", error);
@@ -155,34 +158,37 @@ const AppUI = {
         if (!button) return;
         try {
             const label = text == null ? "" : String(text);
-            if (typeof button.replaceChildren === "function") {
-                button.replaceChildren(); // Safe DOM construction
+            const replaceChildren = button.replaceChildren;
+            if (typeof replaceChildren === "function") {
+                replaceChildren.call(button); // Safe DOM construction
             }
-            if (
-                typeof button.appendChild !== "function" ||
-                typeof document === "undefined" ||
-                !document ||
-                typeof document.createTextNode !== "function"
-            ) {
+            const appendChild = button.appendChild;
+            const doc = typeof appendChild === "function" ? globalThis.document : null;
+            const createTextNode = doc ? doc.createTextNode : null;
+            if (typeof appendChild !== "function" || !doc || typeof createTextNode !== "function") {
                 button.textContent = label;
                 return;
             }
-            if (iconName && typeof document.createElement === "function") {
+            if (iconName) {
                 try {
-                    const span = document.createElement("span");
-                    if (span) {
-                        span.className = "material-icons";
-                        if (typeof span.setAttribute === "function") {
-                            span.setAttribute("aria-hidden", "true"); // The ligature name isn't a label.
+                    const createElement = doc.createElement;
+                    if (typeof createElement === "function") {
+                        const span = createElement.call(doc, "span");
+                        if (span) {
+                            span.className = "material-icons";
+                            const setAttribute = span.setAttribute;
+                            if (typeof setAttribute === "function") {
+                                setAttribute.call(span, "aria-hidden", "true"); // The ligature name isn't a label.
+                            }
+                            span.textContent = String(iconName);
+                            appendChild.call(button, span);
                         }
-                        span.textContent = String(iconName);
-                        button.appendChild(span);
                     }
                 } catch (error) {
                     console.error(`Failed to render icon for #${id}:`, error);
                 }
             }
-            button.appendChild(document.createTextNode(" " + label));
+            appendChild.call(button, createTextNode.call(doc, " " + label));
         } catch (error) {
             console.error(`Failed to update button #${id}:`, error);
         }
@@ -3497,11 +3503,12 @@ function setMediaButtonsEnabled(enabled) {
     for (const id of ["micOffBtn", "cameraOffBtn", "screenBtn"]) {
         try {
             const element = AppUI.getElement(id);
-            /** @type {FormControl | null} */
-            const iconBtn =
-                element && typeof element.querySelector === "function"
-                    ? element.querySelector("md-filled-icon-button")
-                    : null;
+            const querySelector = element ? element.querySelector : null;
+            const iconBtn = /** @type {FormControl | null} */ (
+                element && typeof querySelector === "function"
+                    ? querySelector.call(element, "md-filled-icon-button")
+                    : null
+            );
             if (iconBtn) iconBtn.disabled = !enabled;
         } catch (error) {
             console.error(`Failed to update media button ${id}:`, error);
