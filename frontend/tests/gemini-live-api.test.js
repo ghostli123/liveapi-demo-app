@@ -8465,3 +8465,371 @@ test("postWithRetry(), sendMessage(), httpErrorDetail(), and toFunctionDeclarati
         assert.equal(fnReads, 1);
     }
 });
+
+test("clearSetupTimer(), clearIdleTimer(), stopUpdateBandwidthUsage(), sendPostRequest(), and postWithRetry() guard clearTimeout/clearInterval throws and timer ID 0", async () => {
+    // 1. clearSetupTimer(), clearIdleTimer(), and stopUpdateBandwidthUsage():
+    //    skip null/undefined, preserve timer ID 0, clear timer fields before calling
+    //    clearTimeout/clearInterval, isolate throwing/missing clearTimeout/clearInterval
+    //    so bandwidth reset, _teardownSession()/disconnect(), startIdleTimer(), and resume()
+    //    complete cleanly.
+    {
+        const clearedTimeouts = [];
+        const clearedIntervals = [];
+        let throwTimeout = false;
+        let throwInterval = false;
+        let nextTimeoutId = 10;
+        const speedEls = {
+            "upload-speed": { textContent: "12.34" },
+            "download-speed": { textContent: "56.78" },
+        };
+        const ctx = loadScript("gemini-live-api.js", ["GeminiLiveAPI", "globalThis"], {
+            WebSocket: { CONNECTING: 0, OPEN: 1 },
+            document: { getElementById: (id) => speedEls[id] || null },
+            performance: { now: () => 1000 },
+            setTimeout: () => nextTimeoutId++,
+            clearTimeout: (id) => {
+                clearedTimeouts.push(id);
+                if (throwTimeout) throw new Error("clearTimeout boom");
+            },
+            clearInterval: (id) => {
+                clearedIntervals.push(id);
+                if (throwInterval) throw new Error("clearInterval boom");
+            },
+        });
+        const api = new ctx.GeminiLiveAPI("ws://x/ws", "/api/control", "/api/post_endpoint");
+
+        // Null and undefined timer IDs skip clearTimeout/clearInterval and normalize to null.
+        api.setupTimer = null;
+        api.idleTimer = undefined;
+        api.intervalId = undefined;
+        api.clearSetupTimer();
+        api.clearIdleTimer();
+        api.stopUpdateBandwidthUsage();
+        assert.equal(api.setupTimer, null);
+        assert.equal(api.idleTimer, null);
+        assert.equal(api.intervalId, null);
+        assert.deepEqual(clearedTimeouts, []);
+        assert.deepEqual(clearedIntervals, []);
+
+        // Timer ID 0 is preserved and cleared.
+        api.setupTimer = 0;
+        api.idleTimer = 0;
+        api.intervalId = 0;
+        api.clearSetupTimer();
+        api.clearIdleTimer();
+        api.stopUpdateBandwidthUsage();
+        assert.equal(api.setupTimer, null);
+        assert.equal(api.idleTimer, null);
+        assert.equal(api.intervalId, null);
+        assert.deepEqual(clearedTimeouts, [0, 0]);
+        assert.deepEqual(clearedIntervals, [0]);
+
+        // Throwing clearTimeout and clearInterval do not abort stopUpdateBandwidthUsage(),
+        // disconnect()/_teardownSession(), or startIdleTimer().
+        clearedTimeouts.length = 0;
+        clearedIntervals.length = 0;
+        throwTimeout = true;
+        throwInterval = true;
+        api.setupTimer = 101;
+        api.idleTimer = 102;
+        api.intervalId = 201;
+        api.bytesIn = 999;
+        api.bytesOut = 888;
+        api.history = [{ upload: 1, download: 2 }];
+        speedEls["upload-speed"].textContent = "9.99";
+        speedEls["download-speed"].textContent = "8.88";
+        let rtcClosed = 0;
+        let wsClosedCode = null;
+        api.webRtcManager = { close: () => rtcClosed++ };
+        api.webSocket = {
+            readyState: 1,
+            close: (code) => {
+                wsClosedCode = code;
+            },
+        };
+
+        assert.doesNotThrow(() => api.disconnect());
+        assert.equal(api.setupTimer, null);
+        assert.equal(api.idleTimer, null);
+        assert.equal(api.intervalId, null);
+        assert.equal(api.bytesIn, 0);
+        assert.equal(api.bytesOut, 0);
+        assert.deepEqual(plain(api.history), []);
+        assert.equal(speedEls["upload-speed"].textContent, "0.00");
+        assert.equal(speedEls["download-speed"].textContent, "0.00");
+        assert.equal(rtcClosed, 1);
+        assert.equal(wsClosedCode, 1000);
+        assert.equal(api.webSocket, null);
+        assert.deepEqual(clearedTimeouts, [101, 102]);
+        assert.deepEqual(clearedIntervals, [201]);
+
+        // Timer fields were cleared before throwing, so a repeat disconnect does not re-invoke timers.
+        assert.doesNotThrow(() => api.disconnect());
+        assert.deepEqual(clearedTimeouts, [101, 102]);
+        assert.deepEqual(clearedIntervals, [201]);
+
+        // startIdleTimer() succeeds and re-arms idleTimer even if clearing the old timer throws.
+        api.idleTimeoutMs = 5000;
+        api.idleTimer = 103;
+        assert.doesNotThrow(() => api.startIdleTimer());
+        assert.equal(api.idleTimer, 10);
+        assert.deepEqual(clearedTimeouts, [101, 102, 103]);
+
+        // resume() completes cleanup (closing old WebRTC manager) even when clearTimeout/clearInterval throw.
+        api.setupTimer = 104;
+        api.intervalId = 202;
+        let resumeRtcClosed = 0;
+        api.webRtcManager = { close: () => resumeRtcClosed++ };
+        api.prepare = async () => {
+            throw new Error("stop after teardown");
+        };
+        await assert.rejects(() => api.resume("handle-1"), /stop after teardown/);
+        assert.equal(api.setupTimer, null);
+        assert.equal(api.intervalId, null);
+        assert.equal(resumeRtcClosed, 1);
+        assert.deepEqual(clearedTimeouts, [101, 102, 103, 104]);
+        assert.deepEqual(clearedIntervals, [201, 202]);
+
+        // Missing clearTimeout / clearInterval globals are also guarded.
+        delete ctx.globalThis.clearTimeout;
+        delete ctx.globalThis.clearInterval;
+        api.setupTimer = 301;
+        api.idleTimer = 302;
+        api.intervalId = 303;
+        assert.doesNotThrow(() => api.disconnect());
+        assert.equal(api.setupTimer, null);
+        assert.equal(api.idleTimer, null);
+        assert.equal(api.intervalId, null);
+    }
+
+    // 2. sendPostRequest() clearTimer():
+    //    preserves timer ID 0, skips undefined timer IDs, isolates throwing/missing clearTimeout
+    //    during both forwardAbort() (still aborting controller and removing abort listener)
+    //    and finally (still removing abort listener and preserving response/error).
+    {
+        const cleared = [];
+        let nextTimerId = 0;
+        let throwClear = false;
+        let pendingFetchReject;
+        let fetchSignal;
+        let nextFetchMode = "resolve";
+        const ctx = loadScript("gemini-live-api.js", ["GeminiLiveAPI", "globalThis"], {
+            AbortController,
+            setTimeout: () => nextTimerId,
+            clearTimeout: (id) => {
+                cleared.push(id);
+                if (throwClear) throw new Error("sendPostRequest clearTimeout boom");
+            },
+            fetch: async (_url, init) => {
+                fetchSignal = init.signal;
+                if (nextFetchMode === "resolve") {
+                    return {
+                        ok: true,
+                        headers: { get: () => "application/json" },
+                        json: async () => ({ ok: true }),
+                    };
+                }
+                if (nextFetchMode === "error") {
+                    throw new Error("network boom");
+                }
+                return new Promise((_resolve, reject) => {
+                    pendingFetchReject = reject;
+                    init.signal.addEventListener("abort", () => {
+                        reject(Object.assign(new Error("aborted"), { name: "AbortError" }));
+                    });
+                });
+            },
+        });
+        const api = new ctx.GeminiLiveAPI("ws://x/ws", "/api/control", "/api/post_endpoint");
+
+        const makeTrackedSignal = () => {
+            const listeners = new Set();
+            return {
+                aborted: false,
+                reason: undefined,
+                listeners,
+                addEventListener(type, fn) {
+                    if (type === "abort") listeners.add(fn);
+                },
+                removeEventListener(type, fn) {
+                    if (type === "abort") listeners.delete(fn);
+                },
+                fireAbort(reason) {
+                    this.aborted = true;
+                    this.reason = reason;
+                    for (const fn of [...listeners]) fn();
+                },
+            };
+        };
+
+        // 2a. Timer ID 0 cleared on normal response, and throwing clearTimeout in finally
+        //     still removes abort listener and preserves resolved JSON.
+        nextTimerId = 0;
+        throwClear = true;
+        nextFetchMode = "resolve";
+        const sigResolve = makeTrackedSignal();
+        const res = await api.sendPostRequest("/api/control", { a: 1 }, { timeoutMs: 5000, signal: sigResolve });
+        assert.deepEqual(plain(res), { ok: true });
+        assert.deepEqual(cleared, [0]);
+        assert.equal(sigResolve.listeners.size, 0);
+
+        // 2b. Throwing clearTimeout in finally on fetch error still removes abort listener
+        //     and preserves original error.
+        cleared.length = 0;
+        nextTimerId = 12;
+        throwClear = true;
+        nextFetchMode = "error";
+        const sigErr = makeTrackedSignal();
+        await assert.rejects(
+            () => api.sendPostRequest("/api/control", { a: 1 }, { timeoutMs: 5000, signal: sigErr }),
+            /network boom/
+        );
+        assert.deepEqual(cleared, [12]);
+        assert.equal(sigErr.listeners.size, 0);
+
+        // 2c. Throwing clearTimeout inside forwardAbort() still aborts fetch's controller.signal,
+        //     clears timer once, and removes the caller abort listener in finally.
+        cleared.length = 0;
+        nextTimerId = 0;
+        throwClear = true;
+        nextFetchMode = "hang";
+        fetchSignal = null;
+        pendingFetchReject = null;
+        const sigAbort = makeTrackedSignal();
+        const reqPromise = api.sendPostRequest("/api/control", { a: 1 }, { timeoutMs: 5000, signal: sigAbort });
+        assert.equal(sigAbort.listeners.size, 1);
+        assert.ok(fetchSignal);
+        assert.equal(fetchSignal.aborted, false);
+        assert.doesNotThrow(() => sigAbort.fireAbort("user-stop"));
+        assert.equal(fetchSignal.aborted, true);
+        assert.equal(fetchSignal.reason, "user-stop");
+        await assert.rejects(() => reqPromise, /aborted/);
+        assert.deepEqual(cleared, [0]); // Not called a second time in finally.
+        assert.equal(sigAbort.listeners.size, 0);
+        assert.ok(pendingFetchReject);
+
+        // 2d. Undefined timer ID skips clearTimeout, and missing clearTimeout global is guarded.
+        cleared.length = 0;
+        nextTimerId = undefined;
+        throwClear = false;
+        nextFetchMode = "resolve";
+        const sigUndef = makeTrackedSignal();
+        assert.deepEqual(
+            plain(await api.sendPostRequest("/api/control", { a: 1 }, { timeoutMs: 5000, signal: sigUndef })),
+            { ok: true }
+        );
+        assert.deepEqual(cleared, []);
+        assert.equal(sigUndef.listeners.size, 0);
+
+        delete ctx.globalThis.clearTimeout;
+        nextTimerId = 99;
+        const sigMissing = makeTrackedSignal();
+        assert.deepEqual(
+            plain(await api.sendPostRequest("/api/control", { a: 1 }, { timeoutMs: 5000, signal: sigMissing })),
+            { ok: true }
+        );
+        assert.equal(sigMissing.listeners.size, 0);
+    }
+
+    // 3. postWithRetry() backoff settle(true):
+    //    preserves timer ID 0, skips undefined timer IDs, and isolates throwing/missing
+    //    clearTimeout on abort so removeAbortListener() and resolve() still run instead of
+    //    hanging the backoff promise permanently.
+    {
+        const cleared = [];
+        let nextBackoffTimerId = 0;
+        let nextControlTimerId = 500;
+        let throwClear = false;
+        let backoffTimerFn = null;
+        const ctx = loadScript("gemini-live-api.js", ["GeminiLiveAPI", "globalThis"], {
+            AbortController,
+            setTimeout: (fn, ms) => {
+                // Distinguish postWithRetry() backoff timers (<= 2000 ms) from sendPostRequest()
+                // CONTROL_TIMEOUT_MS (15000 ms) so we specifically exercise backoff abort.
+                if (ms < 5000) {
+                    backoffTimerFn = fn;
+                    return nextBackoffTimerId;
+                }
+                return nextControlTimerId++;
+            },
+            clearTimeout: (id) => {
+                cleared.push(id);
+                if (throwClear) throw new Error("postWithRetry clearTimeout boom");
+            },
+            fetch: async () => ({
+                ok: false,
+                status: 503,
+                statusText: "Service Unavailable",
+                headers: { get: () => "application/json" },
+                json: async () => ({ error: "busy" }),
+            }),
+        });
+        const api = new ctx.GeminiLiveAPI("ws://x/ws", "/api/control", "/api/post_endpoint");
+
+        const makeTrackedSignal = () => {
+            const listeners = new Set();
+            return {
+                aborted: false,
+                listeners,
+                addEventListener(type, fn) {
+                    if (type === "abort") listeners.add(fn);
+                },
+                removeEventListener(type, fn) {
+                    if (type === "abort") listeners.delete(fn);
+                },
+                fireAbort() {
+                    this.aborted = true;
+                    for (const fn of [...listeners]) fn();
+                },
+            };
+        };
+
+        const waitForBackoff = async () => {
+            for (let i = 0; i < 20 && !backoffTimerFn; i++) {
+                await Promise.resolve();
+            }
+            assert.ok(backoffTimerFn, "expected postWithRetry() to enter backoff wait");
+        };
+
+        // 3a. Timer ID 0 with throwing clearTimeout during backoff abort settles cleanly
+        //     and removes the abort listener (does not hang).
+        nextBackoffTimerId = 0;
+        throwClear = false;
+        backoffTimerFn = null;
+        const sig1 = makeTrackedSignal();
+        const p1 = api.postWithRetry("/api/control", { a: 1 }, { attempts: 3, signal: sig1 });
+        await waitForBackoff();
+        cleared.length = 0;
+        throwClear = true;
+        assert.equal(sig1.listeners.size, 1);
+        assert.doesNotThrow(() => sig1.fireAbort());
+        await assert.rejects(() => p1, (err) => err && err.cancelled === true);
+        assert.deepEqual(cleared, [0]);
+        assert.equal(sig1.listeners.size, 0);
+
+        // 3b. Undefined timer ID skips clearTimeout on backoff abort.
+        nextBackoffTimerId = undefined;
+        throwClear = false;
+        backoffTimerFn = null;
+        const sig2 = makeTrackedSignal();
+        const p2 = api.postWithRetry("/api/control", { a: 1 }, { attempts: 3, signal: sig2 });
+        await waitForBackoff();
+        cleared.length = 0;
+        sig2.fireAbort();
+        await assert.rejects(() => p2, (err) => err && err.cancelled === true);
+        assert.deepEqual(cleared, []);
+        assert.equal(sig2.listeners.size, 0);
+
+        // 3c. Missing clearTimeout global is also guarded during backoff abort.
+        nextBackoffTimerId = 77;
+        throwClear = false;
+        backoffTimerFn = null;
+        const sig3 = makeTrackedSignal();
+        const p3 = api.postWithRetry("/api/control", { a: 1 }, { attempts: 3, signal: sig3 });
+        await waitForBackoff();
+        delete ctx.globalThis.clearTimeout;
+        assert.doesNotThrow(() => sig3.fireAbort());
+        await assert.rejects(() => p3, (err) => err && err.cancelled === true);
+        assert.equal(sig3.listeners.size, 0);
+    }
+});

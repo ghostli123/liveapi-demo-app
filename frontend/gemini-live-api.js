@@ -1505,14 +1505,28 @@ class GeminiLiveAPI {
 
     /** Stops any pending setup timeout. */
     clearSetupTimer() {
-        clearTimeout(this.setupTimer);
+        const timer = this.setupTimer;
         this.setupTimer = null;
+        if (timer !== null && timer !== undefined) {
+            try {
+                clearTimeout(timer);
+            } catch {
+                // Best effort; continue teardown even if clearTimeout throws.
+            }
+        }
     }
 
     /** Stops the idle-inactivity timer, if one is armed. */
     clearIdleTimer() {
-        clearTimeout(this.idleTimer);
+        const timer = this.idleTimer;
         this.idleTimer = null;
+        if (timer !== null && timer !== undefined) {
+            try {
+                clearTimeout(timer);
+            } catch {
+                // Best effort; continue teardown even if clearTimeout throws.
+            }
+        }
     }
 
     /**
@@ -1984,10 +1998,14 @@ class GeminiLiveAPI {
      * figures on screen or in the next connection's first reading.
      */
     stopUpdateBandwidthUsage() {
-        if (this.intervalId !== null && this.intervalId !== undefined) {
-            const id = this.intervalId;
-            this.intervalId = null;
-            clearInterval(id);
+        const interval = this.intervalId;
+        this.intervalId = null;
+        if (interval !== null && interval !== undefined) {
+            try {
+                clearInterval(interval);
+            } catch {
+                // Best effort; continue resetting counters and speed readouts even if clearInterval throws.
+            }
         }
         this.bytesIn = 0;
         this.bytesOut = 0;
@@ -2419,9 +2437,14 @@ class GeminiLiveAPI {
         /** @type {ReturnType<typeof setTimeout> | null} */
         let timer = null;
         const clearTimer = () => {
-            if (timer !== null) {
-                clearTimeout(timer);
-                timer = null;
+            const activeTimer = timer;
+            timer = null;
+            if (activeTimer !== null && activeTimer !== undefined) {
+                try {
+                    clearTimeout(activeTimer);
+                } catch {
+                    // Best effort; continue abort forwarding and listener cleanup.
+                }
             }
         };
         const forwardAbort = () => {
@@ -2648,10 +2671,15 @@ class GeminiLiveAPI {
                         const settle = (clearTimer) => {
                             if (settled) return;
                             settled = true;
-                            if (clearTimer && timer !== null) {
-                                clearTimeout(timer);
-                            }
+                            const activeTimer = timer;
                             timer = null;
+                            if (clearTimer && activeTimer !== null && activeTimer !== undefined) {
+                                try {
+                                    clearTimeout(activeTimer);
+                                } catch {
+                                    // Best effort; continue abort listener cleanup and resolve.
+                                }
+                            }
                             removeAbortListener();
                             resolve();
                         };
