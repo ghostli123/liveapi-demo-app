@@ -17033,3 +17033,142 @@ test('setAppStatus("disconnected"), releaseSavedVideoLinks(), and setModalOpen()
         context.AppUI.getElement = origGetElement;
     }
 });
+
+test("handleEnvironmentChange(), handleModelChange(), syncTransportForEnvironment(), and saveSettings() use single bound reads", () => {
+    const defineOneShotValue = (obj, prop, value) => {
+        const state = { reads: 0 };
+        Object.defineProperty(obj, prop, {
+            configurable: true,
+            get() {
+                state.reads++;
+                return state.reads === 1 ? value : undefined;
+            },
+        });
+        return state;
+    };
+    const defineOneShotMethod = (obj, prop, impl = () => {}) => {
+        const state = { reads: 0, calls: 0, receivers: [], argsList: [] };
+        Object.defineProperty(obj, prop, {
+            configurable: true,
+            get() {
+                state.reads++;
+                if (state.reads > 1) return undefined;
+                return function (...args) {
+                    state.calls++;
+                    state.receivers.push(this);
+                    state.argsList.push(args);
+                    return impl.apply(this, args);
+                };
+            },
+        });
+        return state;
+    };
+
+    // 1. handleEnvironmentChange() reads modelSelect.value once so a one-shot getter still switches COMMON_ONLY_MODELS.
+    {
+        const items = new Map();
+        const { context, element } = loadApp({ localStorage: fakeStorage(items) });
+        element("envApiHost").value = "prod";
+        element("transportMode").value = "webrtc";
+        const modelSelect = element("liveApiModel");
+        let reads = 0;
+        let written = null;
+        Object.defineProperty(modelSelect, "value", {
+            configurable: true,
+            get() {
+                reads++;
+                return reads === 1 ? "live_avatar_v2_rev25_rc2" : undefined;
+            },
+            set(v) {
+                written = v;
+            },
+        });
+
+        assert.doesNotThrow(() => context.handleEnvironmentChange());
+        assert.equal(reads, 2); // once in handleEnvironmentChange(), once in saveSettings()
+        assert.equal(written, "gemini-3.1-flash-live-preview-04-2026");
+        assert.equal(element("transportMode").value, "websocket");
+    }
+
+    // 2. handleModelChange() reads envSelect.value once so a one-shot getter still switches prod-us-rep to prod.
+    {
+        const items = new Map();
+        const { context, element } = loadApp({ localStorage: fakeStorage(items) });
+        element("liveApiModel").value = "gemini-3.5-live-early-exp";
+        element("location").value = "us-central1";
+        element("transportMode").value = "webrtc";
+        const envSelect = element("envApiHost");
+        let reads = 0;
+        let written = null;
+        Object.defineProperty(envSelect, "value", {
+            configurable: true,
+            get() {
+                reads++;
+                if (reads === 1) return "prod-us-rep";
+                return written;
+            },
+            set(v) {
+                written = v;
+            },
+        });
+
+        assert.doesNotThrow(() => context.handleModelChange());
+        assert.equal(reads, 3); // once in handleModelChange(), once in syncTransportForEnvironment arg, once in saveSettings()
+        assert.equal(written, "prod");
+        assert.equal(element("transportMode").value, "websocket");
+    }
+
+    // 3. syncTransportForEnvironment() reads AppState.preferredTransport once when restoring transport.
+    {
+        const { context, element } = loadApp();
+        element("transportMode").value = "websocket";
+        const prefState = defineOneShotValue(context.AppState, "preferredTransport", "webrtc");
+
+        assert.doesNotThrow(() => context.syncTransportForEnvironment("prod-us-rep"));
+        assert.equal(prefState.reads, 1);
+        assert.equal(element("transportMode").value, "webrtc");
+    }
+
+    // 4. saveSettings() reads AppState.preferredTransport, globalThis.localStorage, and localStorage.setItem once
+    //    with explicit receiver binding, and isolates a throwing AppState.preferredTransport getter.
+    {
+        const warnings = [];
+        const items = new Map();
+        const { context, element } = loadApp({
+            console: { warn: (...args) => warnings.push(args.join(" ")), error() {}, log() {} },
+        });
+        element("liveApiModel").value = "gemini-3.8-live";
+        const prefState = defineOneShotValue(context.AppState, "preferredTransport", "webrtc");
+        const storage = {};
+        const setItemState = defineOneShotMethod(storage, "setItem", (key, val) => items.set(key, val));
+        const storageState = defineOneShotValue(context.globalThis, "localStorage", storage);
+
+        assert.doesNotThrow(() => context.saveSettings());
+        assert.equal(prefState.reads, 1);
+        assert.equal(storageState.reads, 1);
+        assert.equal(setItemState.reads, 1);
+        assert.equal(setItemState.calls, 1);
+        assert.deepEqual(setItemState.receivers, [storage]);
+        const saved = JSON.parse(items.get("liveapi-demo-settings"));
+        assert.equal(saved.liveApiModel, "gemini-3.8-live");
+        assert.equal(saved.preferredTransport, "webrtc");
+
+        // Throwing AppState.preferredTransport getter still persists the remaining settings.
+        items.clear();
+        Object.defineProperty(context.AppState, "preferredTransport", {
+            configurable: true,
+            get() {
+                throw new Error("preferredTransport boom");
+            },
+        });
+        Object.defineProperty(context.globalThis, "localStorage", {
+            configurable: true,
+            value: fakeStorage(items),
+        });
+        assert.doesNotThrow(() => context.saveSettings());
+        const savedAfterThrow = JSON.parse(items.get("liveapi-demo-settings"));
+        assert.equal(savedAfterThrow.liveApiModel, "gemini-3.8-live");
+        assert.equal(Object.hasOwn(savedAfterThrow, "preferredTransport"), false);
+        assert.ok(warnings.some((w) => w.includes("Could not read preferred transport:")));
+    }
+});

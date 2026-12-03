@@ -523,11 +523,20 @@ function saveSettings() {
         console.warn("Could not read response modality:", error);
     }
     // Kept apart from transportMode, which a WebSocket-only environment overrides.
-    if (typeof AppState.preferredTransport === "string" && AppState.preferredTransport) {
-        settings.preferredTransport = AppState.preferredTransport;
+    try {
+        const preferredTransport = AppState.preferredTransport;
+        if (typeof preferredTransport === "string" && preferredTransport) {
+            settings.preferredTransport = preferredTransport;
+        }
+    } catch (error) {
+        console.warn("Could not read preferred transport:", error);
     }
     try {
-        localStorage.setItem(SETTINGS_KEY, JSON.stringify(settings));
+        const storage = globalThis.localStorage;
+        const setItem = storage ? storage.setItem : null;
+        if (storage && typeof setItem === "function") {
+            setItem.call(storage, SETTINGS_KEY, JSON.stringify(settings));
+        }
     } catch (error) {
         console.warn("Could not save settings:", error);
     }
@@ -1149,9 +1158,12 @@ function syncTransportForEnvironment(envVal) {
             if (normalizeTransportMode(currentTransport) === "webrtc") {
                 transportSelect.value = "websocket";
             }
-        } else if (AppState.preferredTransport) {
-            // Back from a WebSocket-only environment: restore the user's choice.
-            transportSelect.value = AppState.preferredTransport;
+        } else {
+            const preferredTransport = AppState.preferredTransport;
+            if (preferredTransport) {
+                // Back from a WebSocket-only environment: restore the user's choice.
+                transportSelect.value = preferredTransport;
+            }
         }
     } catch (error) {
         console.error("Failed to sync transport mode:", error);
@@ -1168,7 +1180,8 @@ function handleEnvironmentChange() {
     if (modelSelect) {
         try {
             const isCommon = isCommonEnvironment(envVal);
-            const currentModel = typeof modelSelect.value === "string" ? modelSelect.value : "";
+            const rawModel = modelSelect.value;
+            const currentModel = typeof rawModel === "string" ? rawModel : "";
             if (envVal === "prod-us-rep") {
                 modelSelect.value = PROD_US_REP_MODEL;
             } else if (!isCommon && COMMON_ONLY_MODELS.has(currentModel)) {
@@ -1209,7 +1222,8 @@ function handleModelChange() {
     const envSelect = AppUI.getControl("envApiHost");
     if (envSelect) {
         try {
-            const envVal = typeof envSelect.value === "string" ? envSelect.value : "";
+            const rawEnv = envSelect.value;
+            const envVal = typeof rawEnv === "string" ? rawEnv : "";
             if (envVal === "staging-us-rep" || envVal === "staging-common") {
                 envSelect.value = "staging";
             } else if (envVal === "autopush-us-rep" || isCommonEnvironment(envVal)) {
