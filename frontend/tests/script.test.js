@@ -14788,3 +14788,355 @@ test("AppUI.getElement(), AppUI.setSelectDisabled(), AppUI.showModal(), AppUI.se
         }
     }
 });
+
+test("handleFunctionCallRequest(), simulateFunctionResponse(), and handleReceiveResponse() use single bound reads and isolate throwing API/event getters", async () => {
+    // 1. handleFunctionCallRequest(): one-shot sendMessage getter, sync sendMessage throw,
+    //    and throwing api.webSocket / api.sessionId / api.toolBehavior / api.fcScheduling getters.
+    {
+        const { context, api, posts, errors } = loadFunctionCalls();
+        let sendReads = 0;
+        let sendReceiver = null;
+        const sent = [];
+        Object.defineProperty(api, "sendMessage", {
+            configurable: true,
+            get() {
+                sendReads++;
+                if (sendReads > 1) return undefined;
+                return function (msg) {
+                    sendReceiver = this;
+                    sent.push(msg);
+                    return true;
+                };
+            },
+        });
+        const done1 = context.handleFunctionCallRequest([{ id: "c1", name: "lookup", args: { q: 1 } }]);
+        assert.equal(posts.length, 1);
+        posts[0].resolve({ ok: true });
+        await done1;
+        assert.equal(sendReads, 1);
+        assert.equal(sendReceiver, api);
+        assert.equal(sent.length, 1);
+        assert.deepEqual(JSON.parse(JSON.stringify(sent[0].toolResponse.functionResponses)), [
+            { id: "c1", name: "lookup", response: { result: { ok: true } } },
+        ]);
+        assert.equal(errors.length, 0);
+
+        // 1b. Sync throw from sendMessage is isolated and logged rather than rejecting uncaught.
+        Object.defineProperty(api, "sendMessage", {
+            configurable: true,
+            writable: true,
+            value: () => {
+                throw new Error("sendMessage sync boom");
+            },
+        });
+        const done2 = context.handleFunctionCallRequest([{ id: "c2", name: "lookup2", args: {} }]);
+        assert.equal(posts.length, 2);
+        posts[1].resolve({ ok: 2 });
+        await assert.doesNotReject(() => done2);
+        assert.ok(errors.some((e) => e.includes("Failed to handle function call request:") && e.includes("sendMessage sync boom")));
+
+        // 1c. Throwing toolBehavior / fcScheduling getters fall back cleanly and still execute the call.
+        const sent3 = [];
+        api.sendMessage = (msg) => sent3.push(msg);
+        Object.defineProperty(api, "toolBehavior", {
+            configurable: true,
+            get() {
+                throw new Error("toolBehavior boom");
+            },
+        });
+        const done3 = context.handleFunctionCallRequest([{ id: "c3", name: "lookup3", args: {} }]);
+        assert.equal(posts.length, 3);
+        posts[2].resolve({ ok: 3 });
+        await assert.doesNotReject(() => done3);
+        assert.equal(sent3.length, 1);
+        assert.equal(sent3[0].toolResponse.functionResponses[0].response.scheduling, undefined);
+
+        Object.defineProperty(api, "toolBehavior", { configurable: true, value: "NON_BLOCKING" });
+        Object.defineProperty(api, "fcScheduling", {
+            configurable: true,
+            get() {
+                throw new Error("fcScheduling boom");
+            },
+        });
+        const done4 = context.handleFunctionCallRequest([{ id: "c4", name: "lookup4", args: {} }]);
+        assert.equal(posts.length, 4);
+        posts[3].resolve({ ok: 4 });
+        await assert.doesNotReject(() => done4);
+        assert.equal(sent3.length, 2);
+        assert.equal(sent3[1].toolResponse.functionResponses[0].response.scheduling, "WHEN_IDLE");
+
+        // 1d. Throwing api.webSocket / api.sessionId getters at entry or before send resolve cleanly without throwing.
+        const { context: ctxWs, api: apiWs, posts: postsWs } = loadFunctionCalls();
+        Object.defineProperty(apiWs, "webSocket", {
+            configurable: true,
+            get() {
+                throw new Error("ws entry boom");
+            },
+        });
+        await assert.doesNotReject(() => ctxWs.handleFunctionCallRequest([{ id: "c5", name: "fn5", args: {} }]));
+        assert.equal(postsWs.length, 0);
+
+        const { context: ctxWs2, api: apiWs2, posts: postsWs2 } = loadFunctionCalls();
+        const origWs = apiWs2.webSocket;
+        let wsReads = 0;
+        Object.defineProperty(apiWs2, "webSocket", {
+            configurable: true,
+            get() {
+                wsReads++;
+                // Read 1: initial snapshot; Read 2: loop check; Read 3: simulateFunctionResponse (not hit on resolve);
+                // Read 3 here: post-loop sameConnection check throws.
+                if (wsReads >= 3) throw new Error("ws verify boom");
+                return origWs;
+            },
+        });
+        const done6 = ctxWs2.handleFunctionCallRequest([{ id: "c6", name: "fn6", args: {} }]);
+        assert.equal(postsWs2.length, 1);
+        postsWs2[0].resolve({ ok: 6 });
+        await assert.doesNotReject(() => done6);
+        assert.equal(apiWs2.sent.length, 0);
+    }
+
+    // 2. simulateFunctionResponse(): one-shot sendPostRequest getter with receiver binding,
+    //    and throwing currentApi.webSocket / currentApi.sessionId getters in catch path.
+    {
+        const { context, api, chat } = loadFunctionCalls();
+        let postReads = 0;
+        let postReceiver = null;
+        Object.defineProperty(api, "sendPostRequest", {
+            configurable: true,
+            get() {
+                postReads++;
+                if (postReads > 1) return undefined;
+                return async function (url, body) {
+                    postReceiver = this;
+                    return { echoed: body.functionName, url };
+                };
+            },
+        });
+        const call1 = { controller: new context.AbortController(), cancelled: false };
+        const res1 = await context.simulateFunctionResponse(
+            { id: "s1", name: "boundFn", args: {} },
+            api.sessionId,
+            api.webSocket,
+            call1
+        );
+        assert.equal(postReads, 1);
+        assert.equal(postReceiver, api);
+        assert.deepEqual(JSON.parse(JSON.stringify(res1)), { result: { echoed: "boundFn", url: api.frUrl } });
+
+        // 2b. Throwing currentApi.webSocket or currentApi.sessionId in catch path still returns { error } cleanly.
+        Object.defineProperty(api, "sendPostRequest", {
+            configurable: true,
+            writable: true,
+            value: async () => {
+                throw new Error("sim failed");
+            },
+        });
+        const origWs = api.webSocket;
+        Object.defineProperty(api, "webSocket", {
+            configurable: true,
+            get() {
+                throw new Error("catch ws getter boom");
+            },
+        });
+        const call2 = { controller: new context.AbortController(), cancelled: false };
+        const res2 = await context.simulateFunctionResponse({ id: "s2", name: "errFn", args: {} }, "sess-1", origWs, call2);
+        assert.deepEqual(JSON.parse(JSON.stringify(res2)), { error: "sim failed" });
+        assert.equal(chat.length, 0);
+    }
+
+    // 3. handleReceiveResponse(): throwing messageResponse.type & payload/API getters,
+    //    and single bound reads for playAudioChunk, playVideoChunk, clear, and goAwayAction.
+    {
+        const errors = [];
+        const { context, element } = loadApp({
+            setInterval: () => 1,
+            clearInterval() {},
+            console: {
+                log() {},
+                warn() {},
+                error: (...args) => errors.push(args.map((a) => (a && a.message) || String(a)).join(" ")),
+            },
+        });
+        const chatLines = [];
+        element("text-chat").appendChild = (node) => chatLines.push(node.textContent);
+        const api = context.AppState.geminiLiveApi;
+        api.transportMode = "websocket";
+
+        // 3a. Throwing messageResponse.type getter is caught.
+        assert.doesNotThrow(() =>
+            context.handleReceiveResponse({
+                get type() {
+                    throw new Error("type getter boom");
+                },
+            })
+        );
+        assert.ok(errors.some((e) => e.includes("type getter boom")));
+
+        // 3b. SETUP COMPLETE throwing api.resolvedModel / api.model / api.endPoint / transportMode getters
+        //     still post chat fallback, update #server-session-id, and start connection timer.
+        Object.defineProperty(api, "resolvedModel", {
+            configurable: true,
+            get() {
+                throw new Error("resolvedModel boom");
+            },
+        });
+        Object.defineProperty(api, "model", {
+            configurable: true,
+            get() {
+                throw new Error("model boom");
+            },
+        });
+        Object.defineProperty(api, "endPoint", {
+            configurable: true,
+            get() {
+                throw new Error("endPoint boom");
+            },
+        });
+        assert.doesNotThrow(() =>
+            context.handleReceiveResponse({ type: "SETUP COMPLETE", sessionId: "srv-421" })
+        );
+        assert.equal(element("server-session-id").textContent, "srv-421");
+        assert.notEqual(element("connection-age").textContent, "--");
+        assert.ok(chatLines.some((t) => t.includes("unknown model") && t.includes("unknown endpoint") && t.includes("srv-421")));
+
+        // 3c. GENERATION_STARTED with throwing api.enableOutputTranscript and VOICE_ACTIVITY with throwing api.disableDetection.
+        api.transportMode = "webrtc";
+        Object.defineProperty(api, "enableOutputTranscript", {
+            configurable: true,
+            get() {
+                throw new Error("enableOutputTranscript boom");
+            },
+        });
+        assert.doesNotThrow(() => context.handleReceiveResponse({ type: "GENERATION_STARTED" }));
+
+        element("micOffBtn").hidden = false;
+        Object.defineProperty(api, "disableDetection", {
+            configurable: true,
+            get() {
+                throw new Error("disableDetection boom");
+            },
+        });
+        assert.doesNotThrow(() => context.handleReceiveResponse({ type: "VOICE_ACTIVITY", data: "ACTIVITY_START" }));
+        assert.equal(element("hearing-indicator").hidden, false);
+
+        // 3d. AUDIO, VIDEO, INTERRUPT, and GO_AWAY use single bound method reads with receiver binding
+        //     and isolate synchronous method throws.
+        api.transportMode = "websocket";
+        const audioOut = context.AppState.liveAudioOutputManager;
+        let audioReads = 0;
+        let audioReceiver = null;
+        const playedAudio = [];
+        Object.defineProperty(audioOut, "playAudioChunk", {
+            configurable: true,
+            get() {
+                audioReads++;
+                if (audioReads > 1) return undefined;
+                return function (chunk) {
+                    audioReceiver = this;
+                    playedAudio.push(chunk);
+                };
+            },
+        });
+        assert.doesNotThrow(() => context.handleReceiveResponse({ type: "AUDIO", data: "QUJD" }));
+        assert.equal(audioReads, 1);
+        assert.equal(audioReceiver, audioOut);
+        assert.deepEqual(playedAudio, ["QUJD"]);
+
+        Object.defineProperty(audioOut, "playAudioChunk", {
+            configurable: true,
+            writable: true,
+            value: () => {
+                throw new Error("playAudioChunk boom");
+            },
+        });
+        assert.doesNotThrow(() => context.handleReceiveResponse({ type: "AUDIO", data: "QUJD" }));
+        assert.ok(errors.some((e) => e.includes("playAudioChunk boom")));
+
+        const videoOut = context.AppState.liveVideoOutputManager;
+        let videoReads = 0;
+        let videoReceiver = null;
+        const playedVideo = [];
+        Object.defineProperty(videoOut, "playVideoChunk", {
+            configurable: true,
+            get() {
+                videoReads++;
+                if (videoReads > 1) return undefined;
+                return function (data, mime) {
+                    videoReceiver = this;
+                    playedVideo.push([data, mime]);
+                };
+            },
+        });
+        assert.doesNotThrow(() =>
+            context.handleReceiveResponse({ type: "VIDEO", data: "AAAA", mimeType: "video/mp4" })
+        );
+        assert.equal(videoReads, 1);
+        assert.equal(videoReceiver, videoOut);
+        assert.deepEqual(playedVideo, [["AAAA", "video/mp4"]]);
+
+        Object.defineProperty(videoOut, "playVideoChunk", {
+            configurable: true,
+            writable: true,
+            value: () => {
+                throw new Error("playVideoChunk boom");
+            },
+        });
+        assert.doesNotThrow(() =>
+            context.handleReceiveResponse({ type: "VIDEO", data: "AAAA", mimeType: "video/mp4" })
+        );
+        assert.ok(errors.some((e) => e.includes("playVideoChunk boom")));
+
+        let clearReads = 0;
+        let clearReceiver = null;
+        let clearCalls = 0;
+        Object.defineProperty(audioOut, "clear", {
+            configurable: true,
+            get() {
+                clearReads++;
+                if (clearReads > 1) return undefined;
+                return function () {
+                    clearReceiver = this;
+                    clearCalls++;
+                };
+            },
+        });
+        assert.doesNotThrow(() => context.handleReceiveResponse({ type: "INTERRUPT" }));
+        assert.equal(clearReads, 1);
+        assert.equal(clearReceiver, audioOut);
+        assert.equal(clearCalls, 1);
+
+        let goAwayReads = 0;
+        let goAwayReceiver = null;
+        Object.defineProperty(api, "goAwayAction", {
+            configurable: true,
+            get() {
+                goAwayReads++;
+                if (goAwayReads > 1) return undefined;
+                return function () {
+                    goAwayReceiver = this;
+                    return "limited";
+                };
+            },
+        });
+        assert.doesNotThrow(() => context.handleReceiveResponse({ type: "GO_AWAY", data: "10s" }));
+        assert.equal(goAwayReads, 1);
+        assert.equal(goAwayReceiver, api);
+        assert.ok(chatLines.some((t) => t.includes("keeps closing connections")));
+
+        // 3e. Throwing messageResponse.data / finished getters on TEXT / INPUT_TRANSCRIPTION / OUTPUT_TRANSCRIPTION / RESUMPTION / VOICE_ACTIVITY.
+        for (const type of ["TEXT", "INPUT_TRANSCRIPTION", "OUTPUT_TRANSCRIPTION", "RESUMPTION", "VOICE_ACTIVITY", "GO_AWAY", "FUNCTION_CALL", "FUNCTION_CALL_CANCELLATION", "USAGE"]) {
+            assert.doesNotThrow(() =>
+                context.handleReceiveResponse({
+                    type,
+                    get data() {
+                        throw new Error(`${type} data boom`);
+                    },
+                    get finished() {
+                        throw new Error(`${type} finished boom`);
+                    },
+                })
+            );
+        }
+    }
+});

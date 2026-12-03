@@ -1683,24 +1683,56 @@ function getSelectedResponseModality() {
 }
 
 // --- Live API Response Coordinator ---
+/**
+ * Reads a property without letting a throwing getter escape.
+ * @param {unknown} obj
+ * @param {string} key
+ * @param {unknown} [fallback]
+ * @returns {unknown}
+ */
+function readProp(obj, key, fallback = undefined) {
+    if (obj == null) return fallback;
+    try {
+        return /** @type {Record<string, unknown>} */ (obj)[key];
+    } catch {
+        return fallback;
+    }
+}
+
+/**
+ * Reads a string property and returns it trimmed, or "" if missing/non-string/throwing.
+ * @param {unknown} obj
+ * @param {string} key
+ * @returns {string}
+ */
+function readTrimmedString(obj, key) {
+    const value = readProp(obj, key);
+    return typeof value === "string" ? value.trim() : "";
+}
+
 function isWebRtcTransport() {
-    return AppState.geminiLiveApi && AppState.geminiLiveApi.transportMode === "webrtc";
+    return readProp(AppState.geminiLiveApi, "transportMode") === "webrtc";
 }
 
 function handleReceiveResponse(messageResponse) {
     if (!messageResponse || typeof messageResponse !== "object") return;
-    switch (messageResponse.type) {
+    let messageType;
+    try {
+        messageType = messageResponse.type;
+    } catch (error) {
+        console.error("Failed to read message response type:", error);
+        return;
+    }
+    switch (messageType) {
         case "SETUP COMPLETE": {
             const api = AppState.geminiLiveApi;
             const transport = isWebRtcTransport() ? "WebRTC" : "WebSocket";
             // The server's session ID finds this session in server-side logs.
-            const sessionId = typeof messageResponse.sessionId === "string" ? messageResponse.sessionId.trim() : "";
+            const sessionId = readTrimmedString(messageResponse, "sessionId");
             const session = sessionId ? `, session ${sessionId}` : "";
-            const resolvedModel = api && typeof api.resolvedModel === "string" ? api.resolvedModel.trim() : "";
-            const configuredModel = api && typeof api.model === "string" ? api.model.trim() : "";
-            const model = resolvedModel || configuredModel || "unknown model";
-            const endPoint =
-                (api && typeof api.endPoint === "string" ? api.endPoint.trim() : "") || "unknown endpoint";
+            const resolvedModel = readTrimmedString(api, "resolvedModel");
+            const model = resolvedModel || readTrimmedString(api, "model") || "unknown model";
+            const endPoint = readTrimmedString(api, "endPoint") || "unknown endpoint";
             runCleanupStep("report setup complete in chat", () =>
                 newSystemMessage(`Setup complete: ${model} on ${endPoint} over ${transport}${session}.`)
             );
@@ -1711,55 +1743,71 @@ function handleReceiveResponse(messageResponse) {
         case "GENERATION_STARTED":
             // Over WebRTC without output transcripts, this is the only sign
             // of the response the client sees (audio arrives over RTP).
-            if (isWebRtcTransport() && !AppState.geminiLiveApi.enableOutputTranscript) {
+            if (isWebRtcTransport() && !readProp(AppState.geminiLiveApi, "enableOutputTranscript")) {
                 markModelResponse("generation start");
             }
             closeTranscriptLine("input");
             setModelSpeaking(true);
             break;
         case "AUDIO": {
-            const audioData = typeof messageResponse.data === "string" ? messageResponse.data.trim() : "";
+            const audioData = readTrimmedString(messageResponse, "data");
             if (!audioData) break;
             markModelResponse();
             setModelSpeaking(true);
             if (isWebRtcTransport()) {
                 break;
             }
-            if (
-                AppState.liveAudioOutputManager &&
-                typeof AppState.liveAudioOutputManager.playAudioChunk === "function"
-            ) {
-                AppState.liveAudioOutputManager.playAudioChunk(audioData);
+            const audioOutput = AppState.liveAudioOutputManager;
+            if (audioOutput) {
+                try {
+                    const playAudioChunk = audioOutput.playAudioChunk;
+                    if (typeof playAudioChunk === "function") {
+                        playAudioChunk.call(audioOutput, audioData);
+                    }
+                } catch (error) {
+                    console.error("Failed to play audio chunk:", error);
+                }
             }
             break;
         }
-        case "VIDEO":
+        case "VIDEO": {
             if (isWebRtcTransport()) {
                 break;
             }
-            if (
-                AppState.liveVideoOutputManager &&
-                typeof AppState.liveVideoOutputManager.playVideoChunk === "function"
-            ) {
-                AppState.liveVideoOutputManager.playVideoChunk(
-                    messageResponse.data,
-                    typeof messageResponse.mimeType === "string" ? messageResponse.mimeType : ""
-                );
+            const videoOutput = AppState.liveVideoOutputManager;
+            if (videoOutput) {
+                try {
+                    const playVideoChunk = videoOutput.playVideoChunk;
+                    if (typeof playVideoChunk === "function") {
+                        const videoData = messageResponse.data;
+                        const rawMimeType = readProp(messageResponse, "mimeType");
+                        playVideoChunk.call(
+                            videoOutput,
+                            videoData,
+                            typeof rawMimeType === "string" ? rawMimeType : ""
+                        );
+                    }
+                } catch (error) {
+                    console.error("Failed to play video chunk:", error);
+                }
             }
             break;
-        case "TEXT":
-            if (typeof messageResponse.data === "string" && messageResponse.data) {
+        }
+        case "TEXT": {
+            const textData = readProp(messageResponse, "data");
+            if (typeof textData === "string" && textData) {
                 markModelResponse();
                 closeTranscriptLine("input");
                 setModelSpeaking(true);
                 // Model text is exact, unlike transcripts; leave its spacing alone.
                 runCleanupStep("append model text to chat", () =>
-                    appendTranscript("output", messageResponse.data, { fixSpacing: false })
+                    appendTranscript("output", textData, { fixSpacing: false })
                 );
             }
             break;
+        }
         case "RESUMPTION": {
-            const handle = typeof messageResponse.data === "string" ? messageResponse.data.trim() : "";
+            const handle = readTrimmedString(messageResponse, "data");
             if (!handle) break;
             console.log("Resumption handle received: ", handle);
             const enableResumption = AppUI.getControl("resumption");
@@ -1782,12 +1830,13 @@ function handleReceiveResponse(messageResponse) {
             break;
         }
         case "GO_AWAY": {
-            console.log("GoAway message received. Time left: ", messageResponse.data);
+            console.log("GoAway message received. Time left: ", readProp(messageResponse, "data"));
             const api = AppState.geminiLiveApi;
             let action;
             try {
-                if (api && typeof api.goAwayAction === "function") {
-                    action = api.goAwayAction();
+                const goAwayAction = api ? api.goAwayAction : null;
+                if (typeof goAwayAction === "function") {
+                    action = goAwayAction.call(api);
                 }
             } catch (error) {
                 console.error("Failed to determine GoAway action:", error);
@@ -1817,26 +1866,30 @@ function handleReceiveResponse(messageResponse) {
             }
             break;
         }
-        case "INPUT_TRANSCRIPTION":
-            if (typeof messageResponse.data === "string" && messageResponse.data) {
+        case "INPUT_TRANSCRIPTION": {
+            const inputText = readProp(messageResponse, "data");
+            if (typeof inputText === "string" && inputText) {
                 markUserTurnEnd("speech");
                 runCleanupStep("append input transcript to chat", () =>
-                    appendTranscript("input", messageResponse.data)
+                    appendTranscript("input", inputText)
                 );
             }
-            if (messageResponse.finished) closeTranscriptLine("input");
+            if (readProp(messageResponse, "finished")) closeTranscriptLine("input");
             break;
-        case "OUTPUT_TRANSCRIPTION":
-            if (typeof messageResponse.data === "string" && messageResponse.data) {
+        }
+        case "OUTPUT_TRANSCRIPTION": {
+            const outputText = readProp(messageResponse, "data");
+            if (typeof outputText === "string" && outputText) {
                 markModelResponse();
                 closeTranscriptLine("input");
                 setModelSpeaking(true);
                 runCleanupStep("append output transcript to chat", () =>
-                    appendTranscript("output", messageResponse.data)
+                    appendTranscript("output", outputText)
                 );
             }
-            if (messageResponse.finished) closeTranscriptLine("output");
+            if (readProp(messageResponse, "finished")) closeTranscriptLine("output");
             break;
+        }
         case "END_OF_TURN":
             closeTranscriptLine("output");
             setModelSpeaking(false);
@@ -1844,11 +1897,10 @@ function handleReceiveResponse(messageResponse) {
             break;
         case "INTERRUPT":
             runCleanupStep("liveAudioOutputManager.clear", () => {
-                if (
-                    AppState.liveAudioOutputManager &&
-                    typeof AppState.liveAudioOutputManager.clear === "function"
-                ) {
-                    AppState.liveAudioOutputManager.clear();
+                const audioOutput = AppState.liveAudioOutputManager;
+                const clear = audioOutput ? audioOutput.clear : null;
+                if (typeof clear === "function") {
+                    clear.call(audioOutput);
                 }
             });
             endModelResponse();
@@ -1859,34 +1911,36 @@ function handleReceiveResponse(messageResponse) {
         case "VAD_SIGNAL":
             console.log("VAD signal");
             break;
-        case "VOICE_ACTIVITY":
-            if (messageResponse.data === "ACTIVITY_START") {
+        case "VOICE_ACTIVITY": {
+            const activity = readProp(messageResponse, "data");
+            if (activity === "ACTIVITY_START") {
                 // A frame in flight when the mic stopped or a manual turn ended
                 // would clear the turn's end time and bring "hearing you" back
                 // with no ACTIVITY_END to clear it (e.g. over WebRTC).
-                if (isMicOn() && (!AppState.geminiLiveApi?.disableDetection || AppState.userTurnActive)) {
+                if (isMicOn() && (!readProp(AppState.geminiLiveApi, "disableDetection") || AppState.userTurnActive)) {
                     markUserSpeechStart();
                     showHearingUser(true);
                 }
-            } else if (messageResponse.data === "ACTIVITY_END") {
+            } else if (activity === "ACTIVITY_END") {
                 markUserTurnEnd("end of speech");
                 showHearingUser(false);
             }
             break;
+        }
         case "FUNCTION_CALL":
             closeTranscriptLine("input");
-            handleFunctionCallRequest(messageResponse.data).catch((error) => {
+            handleFunctionCallRequest(readProp(messageResponse, "data")).catch((error) => {
                 console.error("Failed to handle function call request:", error);
             });
             break;
         case "FUNCTION_CALL_CANCELLATION":
-            cancelFunctionCalls(messageResponse.data);
+            cancelFunctionCalls(readProp(messageResponse, "data"));
             break;
         case "USAGE":
-            showUsage(messageResponse.data);
+            showUsage(readProp(messageResponse, "data"));
             break;
         default:
-            console.warn("Unhandled message type:", messageResponse.type);
+            console.warn("Unhandled message type:", messageType);
             break;
     }
 }
@@ -2197,11 +2251,13 @@ async function simulateFunctionResponse(funcCall, sessionId, webSocket, call) {
         }
     }, FUNCTION_RESPONSE_TIMEOUT_MS);
     try {
-        if (typeof api.sendPostRequest !== "function") {
+        const sendPostRequest = api.sendPostRequest;
+        if (typeof sendPostRequest !== "function") {
             throw new Error("Function simulator client is unavailable");
         }
         return {
-            result: await api.sendPostRequest(
+            result: await sendPostRequest.call(
+                api,
                 api.frUrl,
                 {
                     objective: "fr_generate",
@@ -2213,7 +2269,8 @@ async function simulateFunctionResponse(funcCall, sessionId, webSocket, call) {
             ),
         };
     } catch (error) {
-        const reason = controller.signal ? controller.signal.reason : undefined;
+        const signal = readProp(controller, "signal");
+        const reason = readProp(signal, "reason");
         if (call.cancelled || reason === "cancelled" || reason === "disconnected" || reason === "replaced") {
             return null;
         }
@@ -2224,12 +2281,15 @@ async function simulateFunctionResponse(funcCall, sessionId, webSocket, call) {
         console.error(`Simulating ${funcCall.name} failed:`, error);
         // After a disconnect or reconnect the old session is gone; that isn't the function's fault.
         const currentApi = AppState.geminiLiveApi;
-        if (
-            currentApi &&
-            currentApi === api &&
-            currentApi.webSocket === webSocket &&
-            currentApi.sessionId === sessionId
-        ) {
+        let sameSession = false;
+        if (currentApi && currentApi === api) {
+            try {
+                sameSession = currentApi.webSocket === webSocket && currentApi.sessionId === sessionId;
+            } catch (sessionError) {
+                console.error("Failed to verify function call session state:", sessionError);
+            }
+        }
+        if (sameSession) {
             runCleanupStep("report function error in chat", () =>
                 newErrorMessage(`Function ${funcCall.name} failed: ${message}`)
             );
@@ -2274,15 +2334,22 @@ async function handleFunctionCallRequest(functionCalls) {
     const api = AppState.geminiLiveApi;
     if (!api) return;
     console.log("Function call requested: ", validCalls);
-    const webSocket = api.webSocket;
-    const sessionId = api.sessionId;
+    let webSocket;
+    let sessionId;
+    try {
+        webSocket = api.webSocket;
+        sessionId = api.sessionId;
+    } catch (error) {
+        console.error("Failed to read session metadata for function call:", error);
+        return;
+    }
     const endCount = endSessionCount;
     const calls = [];
 
     // Scheduling only applies to NON_BLOCKING functions.
     const schedulingVal =
-        api.toolBehavior === "NON_BLOCKING"
-            ? api.fcScheduling || "WHEN_IDLE"
+        readProp(api, "toolBehavior") === "NON_BLOCKING"
+            ? readProp(api, "fcScheduling") || "WHEN_IDLE"
             : null;
     // Sequential, since the simulator is one chat session per connection.
     const responses = [];
@@ -2310,7 +2377,15 @@ async function handleFunctionCallRequest(functionCalls) {
             }
         }
         for (const [i, funcCall] of validCalls.entries()) {
-            if (AppState.geminiLiveApi !== api || api.webSocket !== webSocket) break;
+            let stillSameSocket = false;
+            if (AppState.geminiLiveApi === api) {
+                try {
+                    stillSameSocket = api.webSocket === webSocket;
+                } catch (error) {
+                    console.error("Failed to check function call connection state:", error);
+                }
+            }
+            if (!stillSameSocket) break;
             if (calls[i].cancelled || calls[i].controller.signal.aborted) continue; // Cancelled before it started.
             const response = await simulateFunctionResponse(funcCall, sessionId, webSocket, calls[i]);
             if (!response) continue;
@@ -2338,7 +2413,15 @@ async function handleFunctionCallRequest(functionCalls) {
         .filter(({ call }) => !call.cancelled)
         .map(({ item }) => item);
     const currentApi = AppState.geminiLiveApi;
-    if (!currentApi || currentApi !== api || currentApi.webSocket !== webSocket) {
+    let sameConnection = false;
+    if (currentApi && currentApi === api) {
+        try {
+            sameConnection = currentApi.webSocket === webSocket;
+        } catch (error) {
+            console.error("Failed to verify function call connection before sending response:", error);
+        }
+    }
+    if (!sameConnection) {
         // The connection that made these calls has closed or been replaced;
         // the new one doesn't know their IDs.
         const disconnected = endSessionCount !== endCount;
@@ -2357,8 +2440,13 @@ async function handleFunctionCallRequest(functionCalls) {
         return;
     }
     if (!functionResponses.length) return; // All cancelled.
-    if (typeof currentApi.sendMessage === "function") {
-        currentApi.sendMessage({ toolResponse: { functionResponses } });
+    try {
+        const sendMessage = currentApi.sendMessage;
+        if (typeof sendMessage === "function") {
+            sendMessage.call(currentApi, { toolResponse: { functionResponses } });
+        }
+    } catch (error) {
+        console.error("Failed to handle function call request:", error);
     }
 }
 
