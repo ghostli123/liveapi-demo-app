@@ -362,14 +362,16 @@ function randomId() {
     /** @type {Crypto | null} */
     let webCrypto = null;
     try {
-        if (typeof crypto === "object" && crypto !== null) webCrypto = crypto;
+        const candidate = globalThis.crypto;
+        if (candidate && typeof candidate === "object") webCrypto = candidate;
     } catch {
         webCrypto = null;
     }
     if (webCrypto) {
         try {
-            if (typeof webCrypto.randomUUID === "function") {
-                const uuid = webCrypto.randomUUID();
+            const randomUUID = webCrypto.randomUUID;
+            if (typeof randomUUID === "function") {
+                const uuid = randomUUID.call(webCrypto);
                 if (typeof uuid === "string" && uuid.trim()) return uuid;
             }
         } catch {
@@ -380,11 +382,15 @@ function randomId() {
     let filled = false;
     if (webCrypto) {
         try {
-            if (typeof webCrypto.getRandomValues === "function") {
-                const result = webCrypto.getRandomValues(bytes);
-                if (result && result !== bytes && typeof result.length === "number" && result.length >= 16) {
-                    for (let i = 0; i < 16; i++) {
-                        bytes[i] = result[i];
+            const getRandomValues = webCrypto.getRandomValues;
+            if (typeof getRandomValues === "function") {
+                const result = /** @type {Uint8Array | null} */ (getRandomValues.call(webCrypto, bytes));
+                if (result && result !== bytes) {
+                    const resultLength = result.length;
+                    if (typeof resultLength === "number" && resultLength >= 16) {
+                        for (let i = 0; i < 16; i++) {
+                            bytes[i] = result[i];
+                        }
                     }
                 }
                 filled = true;
@@ -1949,10 +1955,11 @@ class GeminiLiveAPI {
      */
     _setBandwidthText(id, text) {
         try {
-            if (typeof document === "undefined" || !document) return;
-            const getById = document.getElementById;
+            const doc = globalThis.document;
+            if (!doc) return;
+            const getById = doc.getElementById;
             if (typeof getById !== "function") return;
-            const element = getById.call(document, id);
+            const element = getById.call(doc, id);
             if (element) {
                 element.textContent = text;
             }

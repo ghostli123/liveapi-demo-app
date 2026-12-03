@@ -8833,3 +8833,105 @@ test("clearSetupTimer(), clearIdleTimer(), stopUpdateBandwidthUsage(), sendPostR
         assert.equal(sig3.listeners.size, 0);
     }
 });
+
+test("randomId() and GeminiLiveAPI._setBandwidthText() use single bound reads", () => {
+    const uuidV4 = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
+    function defineOneShot(target, prop, value) {
+        const probe = { reads: 0 };
+        Object.defineProperty(target, prop, {
+            configurable: true,
+            get() {
+                probe.reads++;
+                return probe.reads === 1 ? value : undefined;
+            },
+        });
+        return probe;
+    }
+
+    // 1a. randomId() reads globalThis.crypto and webCrypto.randomUUID once with bound receiver.
+    {
+        const ctx = loadScript("gemini-live-api.js", ["globalThis", "randomId"]);
+        const receivers = [];
+        const fakeCrypto = {};
+        const uuidProbe = defineOneShot(fakeCrypto, "randomUUID", function () {
+            receivers.push(this);
+            return "11111111-2222-4333-8444-555555555555";
+        });
+        const cryptoProbe = defineOneShot(ctx.globalThis, "crypto", fakeCrypto);
+
+        assert.equal(ctx.randomId(), "11111111-2222-4333-8444-555555555555");
+        assert.equal(cryptoProbe.reads, 1);
+        assert.equal(uuidProbe.reads, 1);
+        assert.deepEqual(receivers, [fakeCrypto]);
+    }
+
+    // 1b. randomId() reads globalThis.crypto, webCrypto.getRandomValues, and result.length once with bound receiver.
+    {
+        const ctx = loadScript("gemini-live-api.js", ["globalThis", "randomId"]);
+        const receivers = [];
+        const distinctResult = {};
+        for (let i = 0; i < 16; i++) {
+            distinctResult[i] = 0xcd;
+        }
+        const lengthProbe = defineOneShot(distinctResult, "length", 16);
+        const fakeCrypto = {};
+        const grvProbe = defineOneShot(fakeCrypto, "getRandomValues", function () {
+            receivers.push(this);
+            return distinctResult;
+        });
+        const cryptoProbe = defineOneShot(ctx.globalThis, "crypto", fakeCrypto);
+
+        const id = ctx.randomId();
+        assert.equal(id, "cdcdcdcd-cdcd-4dcd-8dcd-cdcdcdcdcdcd");
+        assert.equal(cryptoProbe.reads, 1);
+        assert.equal(grvProbe.reads, 1);
+        assert.equal(lengthProbe.reads, 1);
+        assert.deepEqual(receivers, [fakeCrypto]);
+
+        // Throwing globalThis.crypto getter still falls back cleanly to Math.random().
+        Object.defineProperty(ctx.globalThis, "crypto", {
+            configurable: true,
+            get() {
+                throw new Error("crypto getter boom");
+            },
+        });
+        assert.match(ctx.randomId(), uuidV4);
+    }
+
+    // 2. GeminiLiveAPI._setBandwidthText() reads globalThis.document and doc.getElementById once with bound receiver.
+    {
+        const warnings = [];
+        const ctx = loadScript("gemini-live-api.js", ["globalThis", "GeminiLiveAPI"], {
+            console: { warn: (...args) => warnings.push(args.join(" ")), error() {}, log() {} },
+        });
+        const api = new ctx.GeminiLiveAPI("ws://x/ws", "/api/control", "/api/post_endpoint");
+        const el = { textContent: "old" };
+        const getByIdCalls = [];
+        const fakeDoc = {};
+        const getByIdProbe = defineOneShot(fakeDoc, "getElementById", function (id) {
+            getByIdCalls.push({ receiver: this, id });
+            return id === "upload-speed" ? el : null;
+        });
+        const docProbe = defineOneShot(ctx.globalThis, "document", fakeDoc);
+
+        api._setBandwidthText("upload-speed", "42.50");
+        assert.equal(docProbe.reads, 1);
+        assert.equal(getByIdProbe.reads, 1);
+        assert.equal(getByIdCalls.length, 1);
+        assert.equal(getByIdCalls[0].receiver, fakeDoc);
+        assert.equal(getByIdCalls[0].id, "upload-speed");
+        assert.equal(el.textContent, "42.50");
+        assert.equal(warnings.length, 0);
+
+        // Throwing globalThis.document getter is caught and logged.
+        Object.defineProperty(ctx.globalThis, "document", {
+            configurable: true,
+            get() {
+                throw new Error("document getter boom");
+            },
+        });
+        assert.doesNotThrow(() => api._setBandwidthText("upload-speed", "99.99"));
+        assert.equal(el.textContent, "42.50");
+        assert.ok(warnings.some((w) => w.includes("upload-speed")));
+    }
+});
