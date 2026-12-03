@@ -15832,3 +15832,199 @@ test("setMetricsOpen(), initMetricsDisclosure(), downloadBlob(), and getOfflineA
         assert.equal(winReads, 1);
     }
 });
+
+test("connectBtnClick(), handleSessionResumptionReconnect(), endAudioStream(), stopAudioInput(), resetSessionResources(), and endSession() use single bound reads", async () => {
+    /** Installs a one-shot getter that records read count, call count, and `this` receiver. */
+    function defineOneShotMethod(target, prop, impl = () => {}) {
+        const stats = { reads: 0, calls: 0, receiver: null, args: [] };
+        Object.defineProperty(target, prop, {
+            configurable: true,
+            get() {
+                stats.reads++;
+                if (stats.reads > 1) return undefined;
+                return function (...args) {
+                    stats.calls++;
+                    stats.receiver = this;
+                    stats.args.push(args);
+                    return impl.apply(this, args);
+                };
+            },
+        });
+        return stats;
+    }
+
+    // 1. endAudioStream() and stopAudioInput() read recordChunk, sendAudioStreamEnd,
+    //    micLevelMeter.stop, webRtcManager.stopMicrophone, and disconnectMicrophone once with receivers.
+    {
+        const { context, element } = loadSession();
+        const { AppState } = context;
+        const api = AppState.geminiLiveApi;
+        api.isSetupComplete = true;
+        api.disableDetection = false;
+        api.transportMode = "websocket";
+        api.webRtcManager = {};
+        element("micBtn").hidden = false;
+        AppState.wsAudioStreamActive = true;
+
+        const recordChunk = defineOneShotMethod(AppState.liveAudioInputManager, "recordChunk");
+        const sendEnd = defineOneShotMethod(api, "sendAudioStreamEnd");
+        const meterStop = defineOneShotMethod(AppState.micLevelMeter, "stop");
+        const rtcStopMic = defineOneShotMethod(api.webRtcManager, "stopMicrophone");
+        const disconnectMic = defineOneShotMethod(AppState.liveAudioInputManager, "disconnectMicrophone");
+
+        context.stopAudioInput();
+        assert.equal(recordChunk.reads, 1);
+        assert.equal(recordChunk.calls, 1);
+        assert.equal(recordChunk.receiver, AppState.liveAudioInputManager);
+        assert.equal(sendEnd.reads, 1);
+        assert.equal(sendEnd.calls, 1);
+        assert.equal(sendEnd.receiver, api);
+        assert.equal(meterStop.reads, 1);
+        assert.equal(meterStop.calls, 1);
+        assert.equal(meterStop.receiver, AppState.micLevelMeter);
+        assert.equal(rtcStopMic.reads, 1);
+        assert.equal(rtcStopMic.calls, 1);
+        assert.equal(rtcStopMic.receiver, api.webRtcManager);
+        assert.equal(disconnectMic.reads, 1);
+        assert.equal(disconnectMic.calls, 1);
+        assert.equal(disconnectMic.receiver, AppState.liveAudioInputManager);
+    }
+
+    // 2. resetSessionResources() and endSession() read stopWebcam, stopCapture, disconnect,
+    //    liveAudioOutputManager.close, api.latestResumptionHandle, and resetPlayer once with receivers.
+    {
+        const { context, element } = loadSession();
+        const { AppState } = context;
+        const api = AppState.geminiLiveApi;
+        const chatLines = [];
+        element("text-chat").appendChild = (line) => chatLines.push(line.textContent);
+        element("handle").value = "old-pasted";
+
+        const stopWebcam = defineOneShotMethod(AppState.liveVideoManager, "stopWebcam");
+        const stopCapture = defineOneShotMethod(AppState.liveScreenManager, "stopCapture");
+        const disconnect = defineOneShotMethod(api, "disconnect");
+        const closeAudio = defineOneShotMethod(AppState.liveAudioOutputManager, "close");
+        const resetPlayer = defineOneShotMethod(AppState.liveVideoOutputManager, "resetPlayer");
+
+        let handleReads = 0;
+        let handleWritten = null;
+        Object.defineProperty(api, "latestResumptionHandle", {
+            configurable: true,
+            get() {
+                handleReads++;
+                return handleReads === 1 ? "resume-handle-once" : undefined;
+            },
+            set(value) {
+                handleWritten = value;
+            },
+        });
+
+        context.endSession();
+        assert.equal(disconnect.reads, 1);
+        assert.equal(disconnect.calls, 1);
+        assert.equal(disconnect.receiver, api);
+        assert.equal(stopWebcam.reads, 1);
+        assert.equal(stopWebcam.calls, 1);
+        assert.equal(stopWebcam.receiver, AppState.liveVideoManager);
+        assert.equal(stopCapture.reads, 1);
+        assert.equal(stopCapture.calls, 1);
+        assert.equal(stopCapture.receiver, AppState.liveScreenManager);
+        assert.equal(closeAudio.reads, 1);
+        assert.equal(closeAudio.calls, 1);
+        assert.equal(closeAudio.receiver, AppState.liveAudioOutputManager);
+        assert.equal(resetPlayer.reads, 1);
+        assert.equal(resetPlayer.calls, 1);
+        assert.equal(resetPlayer.receiver, AppState.liveVideoOutputManager);
+        assert.equal(handleReads, 1);
+        assert.equal(handleWritten, "");
+        assert.equal(element("handle").value, "");
+        assert.ok(chatLines.some((line) => line.includes("resume-handle-once")));
+    }
+
+    // 3. connectBtnClick() reads clear, resetPlayer, api.connect, resume, and initMediaSource once with receivers.
+    {
+        const { context, element } = loadApp({
+            getAvatarVideoElement: () => null,
+            GeminiLiveAPI: class extends FakeGeminiLiveAPI {
+                constructor(...args) {
+                    super(...args);
+                    this.setTransportMode = () => {};
+                    this.setModel = () => {};
+                    this.setTranscript = () => {};
+                    this.setResumption = () => {};
+                    this.setBitrates = () => {};
+                    this.setVoice = () => {};
+                    this.setVad = () => {};
+                    this.setCustomVoice = () => {};
+                    this.setCustomizedAvatar = () => {};
+                    this.setFunctionCall = () => {};
+                    this.setProactiveVideo = () => {};
+                    this.setS2ST = () => {};
+                    this.setLocation = () => {};
+                    this.setApiHost = () => {};
+                    this.connect = () => Promise.resolve();
+                }
+            },
+        });
+        const { AppState } = context;
+        const api = AppState.geminiLiveApi;
+        element("transportMode").value = "websocket";
+        element("dialog").show = () => {
+            element("dialog").shown = true;
+        };
+
+        const clearAudio = defineOneShotMethod(AppState.liveAudioOutputManager, "clear");
+        const resetPlayer = defineOneShotMethod(AppState.liveVideoOutputManager, "resetPlayer");
+        const resumeAudio = defineOneShotMethod(AppState.liveAudioOutputManager, "resume");
+        const initMse = defineOneShotMethod(AppState.liveVideoOutputManager, "initMediaSource");
+        const connect = defineOneShotMethod(api, "connect", () => Promise.resolve());
+
+        context.connectBtnClick();
+        await Promise.resolve();
+
+        assert.equal(clearAudio.reads, 1);
+        assert.equal(clearAudio.calls, 1);
+        assert.equal(clearAudio.receiver, AppState.liveAudioOutputManager);
+        assert.equal(resetPlayer.reads, 1);
+        assert.equal(resetPlayer.calls, 1);
+        assert.equal(resetPlayer.receiver, AppState.liveVideoOutputManager);
+        assert.equal(resumeAudio.reads, 1);
+        assert.equal(resumeAudio.calls, 1);
+        assert.equal(resumeAudio.receiver, AppState.liveAudioOutputManager);
+        assert.equal(initMse.reads, 1);
+        assert.equal(initMse.calls, 1);
+        assert.equal(initMse.receiver, AppState.liveVideoOutputManager);
+        assert.equal(connect.reads, 1);
+        assert.equal(connect.calls, 1);
+        assert.equal(connect.receiver, api);
+        assert.equal(element("dialog").shown, undefined);
+    }
+
+    // 4. handleSessionResumptionReconnect() reads liveVideoOutputManager.initMediaSource once with receiver.
+    {
+        const { context, element } = loadSession();
+        const { AppState } = context;
+        const api = AppState.geminiLiveApi;
+        api.transportMode = "websocket";
+        api.latestResumptionHandle = "h-reconnect";
+        const resumeCalls = [];
+        api.resume = function (handle) {
+            resumeCalls.push({ receiver: this, handle });
+            return Promise.resolve();
+        };
+        element("dialog").show = () => {
+            element("dialog").shown = true;
+        };
+
+        const initMse = defineOneShotMethod(AppState.liveVideoOutputManager, "initMediaSource");
+        await context.handleSessionResumptionReconnect();
+
+        assert.equal(initMse.reads, 1);
+        assert.equal(initMse.calls, 1);
+        assert.equal(initMse.receiver, AppState.liveVideoOutputManager);
+        assert.equal(resumeCalls.length, 1);
+        assert.equal(resumeCalls[0].receiver, api);
+        assert.equal(resumeCalls[0].handle, "h-reconnect");
+        assert.equal(element("dialog").shown, undefined);
+    }
+});

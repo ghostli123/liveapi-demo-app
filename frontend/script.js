@@ -2160,13 +2160,13 @@ async function handleSessionResumptionReconnect() {
         AppState.wsAudioStreamActive = false; // The new connection has no audio stream yet.
         showHearingUser(false); // Nor the speech: its ACTIVITY_END won't come.
         resetLatencyTurn();
-        if (
-            api.transportMode !== "webrtc" &&
-            AppState.liveVideoOutputManager &&
-            typeof AppState.liveVideoOutputManager.initMediaSource === "function"
-        ) {
-            // The new connection streams a new MP4, which needs a fresh MediaSource.
-            AppState.liveVideoOutputManager.initMediaSource();
+        if (api.transportMode !== "webrtc") {
+            const videoOutput = AppState.liveVideoOutputManager;
+            const initMediaSource = videoOutput?.initMediaSource;
+            if (typeof initMediaSource === "function") {
+                // The new connection streams a new MP4, which needs a fresh MediaSource.
+                initMediaSource.call(videoOutput);
+            }
         }
         resumeFn = api.resume;
         if (typeof resumeFn !== "function") {
@@ -2852,15 +2852,22 @@ function runCleanupStep(label, step) {
 function endAudioStream() {
     const api = AppState.geminiLiveApi;
     if (!api || !api.isSetupComplete || api.disableDetection || isWebRtcTransport() || !isMicOn()) return;
-    if (!AppState.wsAudioStreamActive && !AppState.liveAudioInputManager?.processor) return;
+    let audioInput = null;
+    if (!AppState.wsAudioStreamActive) {
+        audioInput = AppState.liveAudioInputManager;
+        if (!audioInput?.processor) return;
+    }
     runCleanupStep("endAudioStream recordChunk", () => {
-        if (AppState.liveAudioInputManager && typeof AppState.liveAudioInputManager.recordChunk === "function") {
-            AppState.liveAudioInputManager.recordChunk();
+        const manager = audioInput || AppState.liveAudioInputManager;
+        const recordChunk = manager?.recordChunk;
+        if (typeof recordChunk === "function") {
+            recordChunk.call(manager);
         }
     });
     runCleanupStep("endAudioStream sendAudioStreamEnd", () => {
-        if (typeof api.sendAudioStreamEnd === "function") {
-            api.sendAudioStreamEnd();
+        const sendAudioStreamEnd = api.sendAudioStreamEnd;
+        if (typeof sendAudioStreamEnd === "function") {
+            sendAudioStreamEnd.call(api);
         }
     });
     AppState.wsAudioStreamActive = false;
@@ -2872,8 +2879,10 @@ function stopAudioInput() {
     runCleanupStep("endAudioStream", () => endAudioStream());
     AppState.wsAudioStreamActive = false;
     runCleanupStep("micLevelMeter.stop", () => {
-        if (AppState.micLevelMeter && typeof AppState.micLevelMeter.stop === "function") {
-            AppState.micLevelMeter.stop();
+        const meter = AppState.micLevelMeter;
+        const stop = meter?.stop;
+        if (typeof stop === "function") {
+            stop.call(meter);
         }
     });
     runCleanupStep("hide micLevel", () => AppUI.setHidden("micLevel", true));
@@ -2881,16 +2890,16 @@ function stopAudioInput() {
     runCleanupStep("hide hearing", () => showHearingUser(false));
     runCleanupStep("webRtcManager.stopMicrophone", () => {
         const webRtcManager = AppState.geminiLiveApi?.webRtcManager;
-        if (webRtcManager && typeof webRtcManager.stopMicrophone === "function") {
-            webRtcManager.stopMicrophone();
+        const stopMicrophone = webRtcManager?.stopMicrophone;
+        if (typeof stopMicrophone === "function") {
+            stopMicrophone.call(webRtcManager);
         }
     });
     runCleanupStep("liveAudioInputManager.disconnectMicrophone", () => {
-        if (
-            AppState.liveAudioInputManager &&
-            typeof AppState.liveAudioInputManager.disconnectMicrophone === "function"
-        ) {
-            AppState.liveAudioInputManager.disconnectMicrophone();
+        const audioInput = AppState.liveAudioInputManager;
+        const disconnectMicrophone = audioInput?.disconnectMicrophone;
+        if (typeof disconnectMicrophone === "function") {
+            disconnectMicrophone.call(audioInput);
         }
     });
 }
@@ -3644,13 +3653,17 @@ function resetSessionResources() {
     AppState.videoAttempt++;
     AppState.videoOwner = null;
     runCleanupStep("liveVideoManager.stopWebcam", () => {
-        if (AppState.liveVideoManager && typeof AppState.liveVideoManager.stopWebcam === "function") {
-            AppState.liveVideoManager.stopWebcam();
+        const videoManager = AppState.liveVideoManager;
+        const stopWebcam = videoManager?.stopWebcam;
+        if (typeof stopWebcam === "function") {
+            stopWebcam.call(videoManager);
         }
     });
     runCleanupStep("liveScreenManager.stopCapture", () => {
-        if (AppState.liveScreenManager && typeof AppState.liveScreenManager.stopCapture === "function") {
-            AppState.liveScreenManager.stopCapture();
+        const screenManager = AppState.liveScreenManager;
+        const stopCapture = screenManager?.stopCapture;
+        if (typeof stopCapture === "function") {
+            stopCapture.call(screenManager);
         }
     });
     runCleanupStep("showMicState", () => showMicState(false));
@@ -3670,17 +3683,18 @@ function resetSessionResources() {
 function endSession() {
     endSessionCount++;
     runCleanupStep("geminiLiveApi.disconnect", () => {
-        if (AppState.geminiLiveApi && typeof AppState.geminiLiveApi.disconnect === "function") {
-            AppState.geminiLiveApi.disconnect();
+        const api = AppState.geminiLiveApi;
+        const disconnect = api?.disconnect;
+        if (typeof disconnect === "function") {
+            disconnect.call(api);
         }
     });
     resetSessionResources();
     runCleanupStep("liveAudioOutputManager.close", () => {
-        if (
-            AppState.liveAudioOutputManager &&
-            typeof AppState.liveAudioOutputManager.close === "function"
-        ) {
-            AppState.liveAudioOutputManager.close();
+        const audioOutput = AppState.liveAudioOutputManager;
+        const close = audioOutput?.close;
+        if (typeof close === "function") {
+            close.call(audioOutput);
         }
     });
     // The next Connect starts a new conversation unless the user pastes a
@@ -3689,7 +3703,9 @@ function endSession() {
     // or was cancelled, the field still holds what the user pasted.
     runCleanupStep("post resumption handle", () => {
         const api = AppState.geminiLiveApi;
-        const handle = api && typeof api.latestResumptionHandle === "string" ? api.latestResumptionHandle : "";
+        if (!api) return;
+        const rawHandle = api.latestResumptionHandle;
+        const handle = typeof rawHandle === "string" ? rawHandle : "";
         if (handle) {
             try {
                 runCleanupStep("announce resumption handle", () =>
@@ -3709,11 +3725,10 @@ function endSession() {
     // Before resetPlayer(), which discards the recorded video this saves.
     runCleanupStep("setAppStatus(disconnected)", () => setAppStatus("disconnected"));
     runCleanupStep("liveVideoOutputManager.resetPlayer", () => {
-        if (
-            AppState.liveVideoOutputManager &&
-            typeof AppState.liveVideoOutputManager.resetPlayer === "function"
-        ) {
-            AppState.liveVideoOutputManager.resetPlayer();
+        const videoOutput = AppState.liveVideoOutputManager;
+        const resetPlayer = videoOutput?.resetPlayer;
+        if (typeof resetPlayer === "function") {
+            resetPlayer.call(videoOutput);
         }
     });
 }
@@ -3735,36 +3750,34 @@ function connectBtnClick() {
     try {
         resetSessionResources();
         runCleanupStep("liveAudioOutputManager.clear", () => {
-            if (
-                AppState.liveAudioOutputManager &&
-                typeof AppState.liveAudioOutputManager.clear === "function"
-            ) {
-                AppState.liveAudioOutputManager.clear();
+            const audioOutput = AppState.liveAudioOutputManager;
+            const clear = audioOutput?.clear;
+            if (typeof clear === "function") {
+                clear.call(audioOutput);
             }
         });
         runCleanupStep("liveVideoOutputManager.resetPlayer", () => {
-            if (
-                AppState.liveVideoOutputManager &&
-                typeof AppState.liveVideoOutputManager.resetPlayer === "function"
-            ) {
-                AppState.liveVideoOutputManager.resetPlayer();
+            const videoOutput = AppState.liveVideoOutputManager;
+            const resetPlayer = videoOutput?.resetPlayer;
+            if (typeof resetPlayer === "function") {
+                resetPlayer.call(videoOutput);
             }
         });
         setAppStatus("connecting");
         console.log("Connecting...");
         const api = AppState.geminiLiveApi;
-        if (!api || typeof api.connect !== "function") {
+        const connect = api?.connect;
+        if (!api || typeof connect !== "function") {
             throw new Error("Live API client is unavailable");
         }
         releaseSavedVideoLinks();
         // Runs inside the click, so the browser's autoplay policy allows audio.
         // Safari also needs play() on the video element during the click, or it
         // refuses to start the avatar's sound when the stream arrives later.
-        if (
-            AppState.liveAudioOutputManager &&
-            typeof AppState.liveAudioOutputManager.resume === "function"
-        ) {
-            AppState.liveAudioOutputManager.resume();
+        const audioOutput = AppState.liveAudioOutputManager;
+        const resume = audioOutput?.resume;
+        if (typeof resume === "function") {
+            resume.call(audioOutput);
         }
         const avatarVideo = getAvatarVideoElement();
         if (avatarVideo) {
@@ -3817,13 +3830,14 @@ function connectBtnClick() {
             transportMode === "webrtc" ? "negotiating" : "n/a"
         );
 
-        if (AppState.liveVideoOutputManager) {
-            AppState.liveVideoOutputManager.recordingEnabled = AppUI.getChecked("saveAvatarVideo");
-            if (
-                transportMode === "websocket" &&
-                typeof AppState.liveVideoOutputManager.initMediaSource === "function"
-            ) {
-                AppState.liveVideoOutputManager.initMediaSource();
+        const videoOutput = AppState.liveVideoOutputManager;
+        if (videoOutput) {
+            videoOutput.recordingEnabled = AppUI.getChecked("saveAvatarVideo");
+            if (transportMode === "websocket") {
+                const initMediaSource = videoOutput.initMediaSource;
+                if (typeof initMediaSource === "function") {
+                    initMediaSource.call(videoOutput);
+                }
             }
         }
 
@@ -3854,8 +3868,8 @@ function connectBtnClick() {
             AppUI.getValue("endSensitivity")
         );
         api.setCustomVoice(AppState.customVoiceBase64);
-        const customAvatar =
-            AppState.customAvatar && typeof AppState.customAvatar === "object" ? AppState.customAvatar : null;
+        const rawCustomAvatar = AppState.customAvatar;
+        const customAvatar = rawCustomAvatar && typeof rawCustomAvatar === "object" ? rawCustomAvatar : null;
         api.setCustomizedAvatar(
             customAvatar ? customAvatar.image : "",
             customAvatar ? customAvatar.mimeType : "image/png"
@@ -3891,7 +3905,7 @@ function connectBtnClick() {
             AppUI.setHidden("turnBtnWrap", !api.disableDetection);
             setAppStatus("connected");
         };
-        const connectResult = /** @type {unknown} */ (api.connect());
+        const connectResult = /** @type {unknown} */ (connect.call(api));
         if (connectResult && (typeof connectResult === "object" || typeof connectResult === "function")) {
             const then = /** @type {{then?: unknown}} */ (connectResult).then;
             if (typeof then === "function") {
