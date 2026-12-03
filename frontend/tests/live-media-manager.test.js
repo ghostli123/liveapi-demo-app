@@ -11078,3 +11078,395 @@ test("stopStreamTracks and G3RtcWebRtcManager guard throwing and one-shot method
         assert.equal(pcCloseReceiver, oneShotPc);
     }
 });
+
+test("invokeMediaCallback guards throwing and one-shot callback getters across all media managers", async () => {
+    const loggedErrors = [];
+    const unhandled = [];
+    const onUnhandled = (reason) => unhandled.push(reason);
+    process.on("unhandledRejection", onUnhandled);
+    const settle = () => new Promise((resolve) => setTimeout(resolve, 20));
+
+    const defineThrowingGetter = (target, prop, message) => {
+        Object.defineProperty(target, prop, {
+            configurable: true,
+            get() {
+                throw new Error(message);
+            },
+        });
+    };
+
+    const defineOneShotGetter = (target, prop, fn) => {
+        let reads = 0;
+        let receiver = null;
+        let receivedArgs = null;
+        Object.defineProperty(target, prop, {
+            configurable: true,
+            get() {
+                reads++;
+                if (reads > 1) throw new Error(`second ${prop} read`);
+                return function (...args) {
+                    receiver = this;
+                    receivedArgs = args;
+                    return fn ? fn.apply(this, args) : undefined;
+                };
+            },
+        });
+        return {
+            get reads() {
+                return reads;
+            },
+            get receiver() {
+                return receiver;
+            },
+            get args() {
+                return receivedArgs;
+            },
+        };
+    };
+
+    try {
+        // 1. LiveAudioOutputManager.reportFailure() -> onPlayerError.
+        {
+            const { LiveAudioOutputManager } = loadScript("live-media-manager.js", ["LiveAudioOutputManager"], {
+                console: {
+                    log() {},
+                    warn() {},
+                    error: (...args) => loggedErrors.push(args.map(String).join(" ")),
+                },
+            });
+            const outThrow = new LiveAudioOutputManager();
+            defineThrowingGetter(outThrow, "onPlayerError", "onPlayerError getter boom");
+            assert.doesNotThrow(() => outThrow.reportFailure("Custom failure."));
+            assert.equal(outThrow.crashReported, true);
+            assert.ok(
+                loggedErrors.some(
+                    (line) => line.includes("Error in onPlayerError callback:") && line.includes("onPlayerError getter boom")
+                )
+            );
+
+            const outOneShot = new LiveAudioOutputManager();
+            const probe = defineOneShotGetter(outOneShot, "onPlayerError");
+            assert.doesNotThrow(() => outOneShot.reportFailure("One-shot failure."));
+            assert.equal(probe.reads, 1);
+            assert.equal(probe.receiver, outOneShot);
+            assert.equal(probe.args.length, 1);
+            assert.ok(probe.args[0].startsWith("One-shot failure."));
+        }
+
+        // 2. LiveAudioInputManager -> onMicrophoneEnded (ended before attach, ended during load,
+        //    onTrackEnded), onMicrophoneFailed (onprocessorerror), and onNewAudioRecordingChunk.
+        {
+            const processors = [];
+            let onWorkletLoad = null;
+            let nextStream = null;
+            class FakeAudioContext {
+                constructor() {
+                    this.state = "running";
+                    this.audioWorklet = {
+                        addModule: async () => {
+                            if (onWorkletLoad) await onWorkletLoad();
+                        },
+                    };
+                }
+                createMediaStreamSource() {
+                    return { connect() {} };
+                }
+                close() {
+                    this.state = "closed";
+                    return Promise.resolve();
+                }
+            }
+            class FakeAudioWorkletNode {
+                constructor() {
+                    this.port = { onmessage: null, postMessage() {} };
+                    this.onprocessorerror = null;
+                    processors.push(this);
+                }
+                disconnect() {}
+            }
+            const { LiveAudioInputManager } = loadScript("live-media-manager.js", ["LiveAudioInputManager"], {
+                AudioContext: FakeAudioContext,
+                AudioWorkletNode: FakeAudioWorkletNode,
+                navigator: { mediaDevices: { getUserMedia: async () => nextStream } },
+                setInterval: () => ({}),
+                clearInterval() {},
+                console: {
+                    log() {},
+                    warn() {},
+                    error: (...args) => loggedErrors.push(args.map(String).join(" ")),
+                },
+            });
+
+            // 2a. Ended before attach.
+            const endedTrack1 = fakeTrack();
+            endedTrack1.stop();
+            nextStream = { getTracks: () => [endedTrack1], getAudioTracks: () => [endedTrack1] };
+            const mic1 = new LiveAudioInputManager();
+            defineThrowingGetter(mic1, "onMicrophoneEnded", "mic endedBeforeAttach getter boom");
+            await assert.doesNotReject(() => mic1.connectMicrophone());
+            assert.equal(mic1.stream, null);
+
+            // 2b. Ended during worklet load.
+            const trackDuringLoad = fakeTrack();
+            nextStream = { getTracks: () => [trackDuringLoad], getAudioTracks: () => [trackDuringLoad] };
+            onWorkletLoad = () => trackDuringLoad.stop();
+            const mic2 = new LiveAudioInputManager();
+            defineThrowingGetter(mic2, "onMicrophoneEnded", "mic endedDuringLoad getter boom");
+            await assert.doesNotReject(() => mic2.connectMicrophone());
+            assert.equal(mic2.stream, null);
+            onWorkletLoad = null;
+
+            // 2c. Live connect -> onprocessorerror (onMicrophoneFailed), onTrackEnded (onMicrophoneEnded),
+            //     and newAudioRecording (onNewAudioRecordingChunk).
+            const liveTrack = fakeTrack();
+            nextStream = { getTracks: () => [liveTrack], getAudioTracks: () => [liveTrack] };
+            const mic3 = new LiveAudioInputManager();
+            await mic3.connectMicrophone();
+            defineThrowingGetter(mic3, "onMicrophoneFailed", "mic onMicrophoneFailed getter boom");
+            defineThrowingGetter(mic3, "onMicrophoneEnded", "mic onTrackEnded getter boom");
+            defineThrowingGetter(mic3, "onNewAudioRecordingChunk", "mic onNewAudioRecordingChunk getter boom");
+
+            const proc = processors[processors.length - 1];
+            assert.doesNotThrow(() => proc.onprocessorerror(new Error("worklet boom")));
+            assert.doesNotThrow(() => mic3.newAudioRecording("QUJD"));
+            assert.doesNotThrow(() => liveTrack.end());
+            mic3.disconnectMicrophone();
+
+            // 2d. One-shot getter for newAudioRecording forwards argument with bound `this`.
+            const micOneShot = new LiveAudioInputManager();
+            const chunkProbe = defineOneShotGetter(micOneShot, "onNewAudioRecordingChunk");
+            assert.doesNotThrow(() => micOneShot.newAudioRecording("WFlZ"));
+            assert.equal(chunkProbe.reads, 1);
+            assert.equal(chunkProbe.receiver, micOneShot);
+            assert.deepEqual(chunkProbe.args, ["WFlZ"]);
+
+            for (const msg of [
+                "mic endedBeforeAttach getter boom",
+                "mic endedDuringLoad getter boom",
+                "mic onMicrophoneFailed getter boom",
+                "mic onTrackEnded getter boom",
+                "mic onNewAudioRecordingChunk getter boom",
+            ]) {
+                assert.ok(loggedErrors.some((line) => line.includes(msg)), `expected logged error: ${msg}`);
+            }
+        }
+
+        // 3. LiveFrameSource / LiveVideoManager -> onEnded (ended before attach, onTrackEnded) and onNewFrame.
+        {
+            const { LiveVideoManager } = loadScript("live-media-manager.js", ["LiveVideoManager"], {
+                console: {
+                    log() {},
+                    warn() {},
+                    error: (...args) => loggedErrors.push(args.map(String).join(" ")),
+                },
+            });
+            const videoEl = { srcObject: null, videoWidth: 640, videoHeight: 480 };
+            const canvasEl = {
+                width: 0,
+                height: 0,
+                getContext: () => ({ drawImage() {} }),
+                toDataURL: () => "data:image/jpeg;base64,SlBFRw==",
+            };
+
+            const cam1 = new LiveVideoManager(videoEl, canvasEl);
+            defineThrowingGetter(cam1, "onEnded", "video endedBeforeAttach getter boom");
+            const endedVideo = fakeTrack();
+            endedVideo.stop();
+            assert.equal(
+                cam1._attach({ getTracks: () => [endedVideo], getVideoTracks: () => [endedVideo] }, false),
+                false
+            );
+            assert.equal(cam1.stream, null);
+
+            const cam2 = new LiveVideoManager(videoEl, canvasEl);
+            defineThrowingGetter(cam2, "onNewFrame", "video onNewFrame getter boom");
+            defineThrowingGetter(cam2, "onEnded", "video onTrackEnded getter boom");
+            const liveVideo = fakeTrack();
+            assert.equal(
+                cam2._attach({ getTracks: () => [liveVideo], getVideoTracks: () => [liveVideo] }, false),
+                true
+            );
+            assert.doesNotThrow(() => cam2.newFrame());
+            assert.doesNotThrow(() => liveVideo.end());
+            assert.equal(cam2.stream, null);
+
+            const camOneShot = new LiveVideoManager(videoEl, canvasEl);
+            const frameProbe = defineOneShotGetter(camOneShot, "onNewFrame");
+            const liveVideo2 = fakeTrack();
+            assert.equal(
+                camOneShot._attach({ getTracks: () => [liveVideo2], getVideoTracks: () => [liveVideo2] }, false),
+                true
+            );
+            assert.doesNotThrow(() => camOneShot.newFrame());
+            assert.equal(frameProbe.reads, 1);
+            assert.equal(frameProbe.receiver, camOneShot);
+            assert.deepEqual(frameProbe.args, ["SlBFRw=="]);
+            camOneShot.stopWebcam();
+
+            for (const msg of [
+                "video endedBeforeAttach getter boom",
+                "video onNewFrame getter boom",
+                "video onTrackEnded getter boom",
+            ]) {
+                assert.ok(loggedErrors.some((line) => line.includes(msg)), `expected logged error: ${msg}`);
+            }
+        }
+
+        // 4. LiveVideoOutputManager -> onAutoplayBlocked (sync & async NotAllowedError),
+        //    onPlaybackError, and onRecordingLimit.
+        {
+            let playBehavior = () => {
+                throw Object.assign(new Error("blocked sync"), { name: "NotAllowedError" });
+            };
+            const videoEl = {
+                src: "",
+                style: { display: "" },
+                addEventListener() {},
+                play: () => playBehavior(),
+            };
+            class FakeMediaSource {
+                constructor() {
+                    this.readyState = "closed";
+                }
+                addEventListener() {}
+                static isTypeSupported() {
+                    return true;
+                }
+            }
+            const { LiveVideoOutputManager } = loadScript("live-media-manager.js", ["LiveVideoOutputManager"], {
+                MediaSource: FakeMediaSource,
+                URL: { createObjectURL: () => "blob:video-1", revokeObjectURL() {} },
+                Blob: class FakeBlob {
+                    constructor(parts, opts) {
+                        this.parts = parts;
+                        this.type = opts && opts.type;
+                    }
+                },
+                document: { getElementById: (id) => (id === "video_player" ? videoEl : null) },
+                console: {
+                    log() {},
+                    warn() {},
+                    error: (...args) => loggedErrors.push(args.map(String).join(" ")),
+                },
+            });
+
+            const outSync = new LiveVideoOutputManager();
+            defineThrowingGetter(outSync, "onAutoplayBlocked", "mse onAutoplayBlocked sync getter boom");
+            assert.doesNotThrow(() => outSync.initMediaSource());
+
+            playBehavior = () => Promise.reject(Object.assign(new Error("blocked async"), { name: "NotAllowedError" }));
+            const outAsync = new LiveVideoOutputManager();
+            defineThrowingGetter(outAsync, "onAutoplayBlocked", "mse onAutoplayBlocked async getter boom");
+            assert.doesNotThrow(() => outAsync.initMediaSource());
+            await settle();
+
+            const outFail = new LiveVideoOutputManager();
+            defineThrowingGetter(outFail, "onPlaybackError", "mse onPlaybackError getter boom");
+            assert.doesNotThrow(() => outFail.failPlayback("decode error", "Video failed."));
+            assert.equal(outFail.playbackFailed, true);
+
+            const outRec = new LiveVideoOutputManager();
+            outRec.maxRecordedBytes = 4;
+            defineThrowingGetter(outRec, "onRecordingLimit", "mse onRecordingLimit getter boom");
+            outRec.recordChunk(new Uint8Array([1, 2, 3]));
+            assert.doesNotThrow(() => outRec.recordChunk(new Uint8Array([4, 5])));
+            assert.equal(outRec.recordingLimitReached, true);
+            assert.equal(outRec.finishedRecordings.length, 1);
+
+            const outOneShot = new LiveVideoOutputManager();
+            const pbProbe = defineOneShotGetter(outOneShot, "onPlaybackError");
+            assert.doesNotThrow(() => outOneShot.failPlayback("detail", "User message."));
+            assert.equal(pbProbe.reads, 1);
+            assert.equal(pbProbe.receiver, outOneShot);
+            assert.deepEqual(pbProbe.args, ["User message."]);
+
+            for (const msg of [
+                "mse onAutoplayBlocked sync getter boom",
+                "mse onAutoplayBlocked async getter boom",
+                "mse onPlaybackError getter boom",
+                "mse onRecordingLimit getter boom",
+            ]) {
+                assert.ok(loggedErrors.some((line) => line.includes(msg)), `expected logged error: ${msg}`);
+            }
+        }
+
+        // 5. G3RtcWebRtcManager -> onAutoplayBlocked (completeSession), onMicrophoneEnded
+        //    (ended before attach & onTrackEnded), and onConnectionFailed (_failConnection).
+        {
+            let nextMicStream = null;
+            const { G3RtcWebRtcManager } = loadScript("live-media-manager.js", ["G3RtcWebRtcManager"], {
+                navigator: { mediaDevices: { getUserMedia: async () => nextMicStream } },
+                document: { getElementById: () => null },
+                setTimeout: () => ({}),
+                clearTimeout() {},
+                console: {
+                    log() {},
+                    warn() {},
+                    error: (...args) => loggedErrors.push(args.map(String).join(" ")),
+                },
+            });
+
+            // 5a. completeSession() -> onAutoplayBlocked.
+            const videoEl = {
+                srcObject: null,
+                removeAttribute() {},
+                play: () => {
+                    throw Object.assign(new Error("rtc blocked"), { name: "NotAllowedError" });
+                },
+            };
+            const rtc1 = new G3RtcWebRtcManager(videoEl);
+            defineThrowingGetter(rtc1, "onAutoplayBlocked", "rtc onAutoplayBlocked getter boom");
+            rtc1.pc = {
+                connectionState: "closed",
+                setRemoteDescription: async () => {},
+            };
+            rtc1.remoteStream = { id: "remote-1" };
+            await assert.doesNotReject(() => rtc1.completeSession("v=0\r\n"));
+
+            // 5b. startMicrophone() ended before attach -> onMicrophoneEnded.
+            const endedMic = fakeTrack();
+            endedMic.stop();
+            nextMicStream = { getTracks: () => [endedMic], getAudioTracks: () => [endedMic] };
+            const rtc2 = new G3RtcWebRtcManager(null);
+            defineThrowingGetter(rtc2, "onMicrophoneEnded", "rtc endedBeforeAttach getter boom");
+            await assert.doesNotReject(() => rtc2.startMicrophone());
+            assert.equal(rtc2.micStream, null);
+
+            // 5c. startMicrophone() live track -> onTrackEnded -> onMicrophoneEnded.
+            const liveMic = fakeTrack();
+            nextMicStream = { getTracks: () => [liveMic], getAudioTracks: () => [liveMic] };
+            const rtc3 = new G3RtcWebRtcManager(null);
+            defineThrowingGetter(rtc3, "onMicrophoneEnded", "rtc onTrackEnded getter boom");
+            await rtc3.startMicrophone();
+            assert.doesNotThrow(() => liveMic.end());
+            rtc3.stopMicrophone();
+
+            // 5d. _failConnection() -> onConnectionFailed (throwing getter + one-shot getter).
+            const rtc4 = new G3RtcWebRtcManager(null);
+            defineThrowingGetter(rtc4, "onConnectionFailed", "rtc onConnectionFailed getter boom");
+            assert.doesNotThrow(() => rtc4._failConnection());
+            assert.equal(rtc4.inConnectionFailed, false);
+
+            const rtcOneShot = new G3RtcWebRtcManager(null);
+            const connProbe = defineOneShotGetter(rtcOneShot, "onConnectionFailed");
+            assert.doesNotThrow(() => rtcOneShot._failConnection());
+            assert.equal(connProbe.reads, 1);
+            assert.equal(connProbe.receiver, rtcOneShot);
+            assert.deepEqual(connProbe.args, []);
+            assert.equal(rtcOneShot.inConnectionFailed, false);
+
+            for (const msg of [
+                "rtc onAutoplayBlocked getter boom",
+                "rtc endedBeforeAttach getter boom",
+                "rtc onTrackEnded getter boom",
+                "rtc onConnectionFailed getter boom",
+            ]) {
+                assert.ok(loggedErrors.some((line) => line.includes(msg)), `expected logged error: ${msg}`);
+            }
+        }
+
+        assert.equal(unhandled.length, 0);
+    } finally {
+        process.off("unhandledRejection", onUnhandled);
+    }
+});

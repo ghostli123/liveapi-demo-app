@@ -483,7 +483,6 @@ class LiveAudioOutputManager {
         this.crashReported = true;
         invokeMediaCallback(
             this,
-            this.onPlayerError,
             "onPlayerError",
             `${reason} It restarts on its own; if the model stays silent, disconnect and connect again.`
         );
@@ -706,7 +705,7 @@ class LiveAudioInputManager {
         }
         if (endedBeforeAttach) {
             this.disconnectMicrophone();
-            invokeMediaCallback(this, this.onMicrophoneEnded, "onMicrophoneEnded");
+            invokeMediaCallback(this, "onMicrophoneEnded");
             return;
         }
         try {
@@ -737,7 +736,7 @@ class LiveAudioInputManager {
         }
         if (endedDuringLoad) {
             this.disconnectMicrophone();
-            invokeMediaCallback(this, this.onMicrophoneEnded, "onMicrophoneEnded");
+            invokeMediaCallback(this, "onMicrophoneEnded");
             return;
         }
         const intervalMs = parseIntervalMs(this.intervalMs, AUDIO_INTERVAL_MS);
@@ -763,7 +762,7 @@ class LiveAudioInputManager {
             processor.onprocessorerror = (event) => {
                 if (this.processor !== processor) return;
                 console.error("The microphone's audio processor stopped:", event);
-                invokeMediaCallback(this, this.onMicrophoneFailed, "onMicrophoneFailed");
+                invokeMediaCallback(this, "onMicrophoneFailed");
             };
 
             // Listen for messages (the PCM data) from the worklet. These keep
@@ -795,7 +794,7 @@ class LiveAudioInputManager {
 
             onTrackEnded(audioTracks, () => {
                 if (this.stream === stream) {
-                    invokeMediaCallback(this, this.onMicrophoneEnded, "onMicrophoneEnded");
+                    invokeMediaCallback(this, "onMicrophoneEnded");
                 }
             });
 
@@ -810,12 +809,7 @@ class LiveAudioInputManager {
     }
 
     newAudioRecording(b64AudioData) {
-        invokeMediaCallback(
-            this,
-            this.onNewAudioRecordingChunk,
-            "onNewAudioRecordingChunk",
-            b64AudioData
-        );
+        invokeMediaCallback(this, "onNewAudioRecordingChunk", b64AudioData);
     }
 
     recordChunk() {
@@ -1053,7 +1047,7 @@ class LiveFrameSource {
         if (endedTrack) {
             this._detach();
             stopStreamTracks(stream, "video");
-            invokeMediaCallback(this, this.onEnded, "onEnded", endedTrack);
+            invokeMediaCallback(this, "onEnded", endedTrack);
             return false;
         }
         this.stream = stream;
@@ -1067,7 +1061,7 @@ class LiveFrameSource {
             onTrackEnded(videoTracks, (track) => {
                 if (this.stream !== stream) return; // Already replaced or stopped.
                 this._detach();
-                invokeMediaCallback(this, this.onEnded, "onEnded", track);
+                invokeMediaCallback(this, "onEnded", track);
             });
         } catch (error) {
             if (this.stream === stream) {
@@ -1155,7 +1149,7 @@ class LiveFrameSource {
     newFrame() {
         const frameData = this.captureFrameB64();
         if (frameData) {
-            invokeMediaCallback(this, this.onNewFrame, "onNewFrame", frameData);
+            invokeMediaCallback(this, "onNewFrame", frameData);
         }
     }
 }
@@ -1319,23 +1313,24 @@ function parseByteLimit(value, fallback) {
 }
 
 /**
- * Invokes an optional manager callback, logging and suppressing any throw or
- * rejected promise so media playback continues cleanly if a handler fails.
+ * Reads and invokes an optional manager callback property on `receiver`,
+ * logging and suppressing throwing getters, synchronous throws, or rejected
+ * promises so media playback continues cleanly if a handler fails.
  * @param {object} receiver
- * @param {unknown} callback
- * @param {string} label
+ * @param {string} propertyName
  * @param {...*} args
  */
-function invokeMediaCallback(receiver, callback, label, ...args) {
-    if (typeof callback !== "function") return;
+function invokeMediaCallback(receiver, propertyName, ...args) {
     let handled = false;
     /** @param {unknown} error */
     const logOnce = (error) => {
         if (handled) return;
         handled = true;
-        console.error(`Error in ${label} callback:`, error);
+        console.error(`Error in ${propertyName} callback:`, error);
     };
     try {
+        const callback = /** @type {Record<string, unknown>} */ (receiver)[propertyName];
+        if (typeof callback !== "function") return;
         const result = callback.apply(receiver, args);
         if (result && (typeof result === "object" || typeof result === "function")) {
             const then = /** @type {{then?: unknown}} */ (result).then;
@@ -1607,7 +1602,7 @@ class LiveVideoOutputManager {
         playVideoElement(video, (err) => {
             if (this.mediaSource !== mediaSource || this.playbackFailed) return;
             if (mediaErrorName(err) === "NotAllowedError") {
-                invokeMediaCallback(this, this.onAutoplayBlocked, "onAutoplayBlocked");
+                invokeMediaCallback(this, "onAutoplayBlocked");
             }
         });
     }
@@ -1836,7 +1831,7 @@ class LiveVideoOutputManager {
         this.playbackFailed = true;
         console.error(detail);
         if (userMessage) {
-            invokeMediaCallback(this, this.onPlaybackError, "onPlaybackError", userMessage);
+            invokeMediaCallback(this, "onPlaybackError", userMessage);
         }
     }
 
@@ -1962,7 +1957,6 @@ class LiveVideoOutputManager {
             const megabytes = Math.round(maxRecordedBytes / (1024 * 1024));
             invokeMediaCallback(
                 this,
-                this.onRecordingLimit,
                 "onRecordingLimit",
                 `Stopped saving the avatar video at ${megabytes} MB to keep the page from running out of ` +
                     "memory. The video so far is saved when you disconnect."
@@ -2411,7 +2405,7 @@ class G3RtcWebRtcManager {
                     if (this.pc !== pc) return;
                     console.warn("[WebRTC] Auto-play warning on video_player:", err);
                     if (mediaErrorName(err) === "NotAllowedError") {
-                        invokeMediaCallback(this, this.onAutoplayBlocked, "onAutoplayBlocked");
+                        invokeMediaCallback(this, "onAutoplayBlocked");
                     }
                 });
                 // A synchronous videoEl.play() throw can invoke onAutoplayBlocked
@@ -2493,7 +2487,7 @@ class G3RtcWebRtcManager {
         }
         if (endedBeforeAttach) {
             stopStreamTracks(stream, "microphone");
-            invokeMediaCallback(this, this.onMicrophoneEnded, "onMicrophoneEnded");
+            invokeMediaCallback(this, "onMicrophoneEnded");
             return;
         }
         this.micStream = stream;
@@ -2501,7 +2495,7 @@ class G3RtcWebRtcManager {
         try {
             onTrackEnded(audioTracks, () => {
                 if (this.micStream === stream) {
-                    invokeMediaCallback(this, this.onMicrophoneEnded, "onMicrophoneEnded");
+                    invokeMediaCallback(this, "onMicrophoneEnded");
                 }
             });
             audioTrack = audioTracks[0] || null;
@@ -2728,7 +2722,7 @@ class G3RtcWebRtcManager {
         G3RtcWebRtcManager.showState("failed");
         this.inConnectionFailed = true;
         try {
-            invokeMediaCallback(this, this.onConnectionFailed, "onConnectionFailed");
+            invokeMediaCallback(this, "onConnectionFailed");
         } finally {
             this.inConnectionFailed = false;
         }
