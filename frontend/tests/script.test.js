@@ -16466,3 +16466,165 @@ test("newSystemMessage, isModalOpen, focusElement, and keydown listeners use sin
         assert.equal(enterPrevent.receiver, enterEvent);
     }
 });
+
+test("getAvailableDevices, bufferToWave, and toVoiceSample use single bound reads", async () => {
+    const defineOneShotValue = (obj, prop, value) => {
+        const state = { reads: 0 };
+        Object.defineProperty(obj, prop, {
+            configurable: true,
+            get() {
+                state.reads++;
+                return state.reads === 1 ? value : undefined;
+            },
+        });
+        return state;
+    };
+    const defineOneShotMethod = (obj, prop, impl = () => {}) => {
+        const state = { reads: 0, calls: 0, receivers: [], argsList: [] };
+        Object.defineProperty(obj, prop, {
+            configurable: true,
+            get() {
+                state.reads++;
+                if (state.reads > 1) return undefined;
+                return function (...args) {
+                    state.calls++;
+                    state.receivers.push(this);
+                    state.argsList.push(args);
+                    return impl.apply(this, args);
+                };
+            },
+        });
+        return state;
+    };
+
+    // 1. getAvailableDevices() reads globalThis.navigator, mediaDevices, and enumerateDevices once with receiver.
+    {
+        const { context } = loadApp();
+        const mediaDevices = {};
+        const enumState = defineOneShotMethod(mediaDevices, "enumerateDevices", async () => [
+            { kind: "audioinput", deviceId: "mic-1", label: "USB Mic" },
+            { kind: "videoinput", deviceId: "cam-1", label: "Webcam" },
+        ]);
+        const nav = {};
+        const mdState = defineOneShotValue(nav, "mediaDevices", mediaDevices);
+        const navState = defineOneShotValue(context.globalThis, "navigator", nav);
+
+        const mics = await context.getAvailableDevices("audioinput", "Microphone");
+        assert.equal(navState.reads, 1);
+        assert.equal(mdState.reads, 1);
+        assert.equal(enumState.reads, 1);
+        assert.equal(enumState.calls, 1);
+        assert.equal(enumState.receivers[0], mediaDevices);
+        assert.deepEqual(plainJson(mics), [{ id: "mic-1", name: "USB Mic" }]);
+
+        // Throwing globalThis.navigator getter returns [] cleanly.
+        const throwingApp = loadApp();
+        Object.defineProperty(throwingApp.context.globalThis, "navigator", {
+            configurable: true,
+            get() {
+                throw new Error("navigator blocked");
+            },
+        });
+        assert.deepEqual(plainJson(await throwingApp.context.getAvailableDevices("audioinput", "Microphone")), []);
+    }
+
+    // 2. bufferToWave() reads abuffer.getChannelData once across channels and channel.length once per channel.
+    {
+        const { context } = loadApp();
+        const ch0 = { 0: 0.5, 1: -0.5 };
+        const ch1 = { 0: 0.25, 1: -0.25 };
+        const ch0Len = defineOneShotValue(ch0, "length", 2);
+        const ch1Len = defineOneShotValue(ch1, "length", 2);
+        const channelList = [ch0, ch1];
+        const abuffer = {
+            numberOfChannels: 2,
+            length: 2,
+            sampleRate: 24000,
+        };
+        const gcdState = defineOneShotMethod(abuffer, "getChannelData", (idx) => channelList[idx]);
+
+        const wavBlob = context.bufferToWave(abuffer);
+        assert.equal(gcdState.reads, 1);
+        assert.equal(gcdState.calls, 2);
+        assert.deepEqual(gcdState.receivers, [abuffer, abuffer]);
+        assert.deepEqual(gcdState.argsList, [[0], [1]]);
+        assert.equal(ch0Len.reads, 1);
+        assert.equal(ch1Len.reads, 1);
+        assert.equal(wavBlob.type, "audio/wav");
+        assert.equal(wavBlob.size, 44 + 2 * 2 * 2);
+        const view = new DataView(await wavBlob.arrayBuffer());
+        assert.equal(view.getUint32(0, true), 0x46464952); // "RIFF"
+        assert.equal(view.getUint16(22, true), 2); // stereo
+        assert.equal(view.getUint32(24, true), 24000); // sample rate
+        assert.equal(view.getInt16(44, true), (0.5 * 32767) | 0);
+        assert.equal(view.getInt16(46, true), (0.25 * 32767) | 0);
+        assert.equal(view.getInt16(48, true), (-0.5 * 32768) | 0);
+        assert.equal(view.getInt16(50, true), (-0.25 * 32768) | 0);
+    }
+
+    // 3. toVoiceSample() reads decoded.duration once on normal, clipped, and over-limit error paths.
+    {
+        let nextDecoded = null;
+        const createdContexts = [];
+        const validRendered = {
+            numberOfChannels: 1,
+            length: 2,
+            sampleRate: 24000,
+            getChannelData: () => Float32Array.from([0.25, -0.25]),
+        };
+        class FakeOfflineAudioContext {
+            constructor(channels, length, sampleRate) {
+                createdContexts.push({ channels, length, sampleRate });
+                this.destination = {};
+            }
+            decodeAudioData() {
+                return Promise.resolve(nextDecoded);
+            }
+            createBufferSource() {
+                return { buffer: null, connect() {}, start() {} };
+            }
+            startRendering() {
+                return Promise.resolve(validRendered);
+            }
+        }
+        class FakeFileReader {
+            readAsDataURL() {
+                this.result = "data:audio/wav;base64,UklGRg==";
+                queueMicrotask(() => this.onload && this.onload());
+            }
+        }
+        const app = loadApp({
+            OfflineAudioContext: FakeOfflineAudioContext,
+            FileReader: FakeFileReader,
+        });
+
+        // 3a. Normal duration within limit.
+        const decodedOk = {};
+        const durOk = defineOneShotValue(decodedOk, "duration", 12);
+        nextDecoded = decodedOk;
+        const sampleOk = await app.context.toVoiceSample(new ArrayBuffer(8));
+        assert.equal(durOk.reads, 1);
+        assert.equal(sampleOk.durationS, 12);
+        assert.equal(sampleOk.base64, "UklGRg==");
+        assert.equal(createdContexts[createdContexts.length - 1].length, 12 * 24000);
+
+        // 3b. Over-limit duration with clip: true.
+        const decodedClip = {};
+        const durClip = defineOneShotValue(decodedClip, "duration", 400);
+        nextDecoded = decodedClip;
+        const sampleClip = await app.context.toVoiceSample(new ArrayBuffer(8), { clip: true });
+        assert.equal(durClip.reads, 1);
+        assert.equal(sampleClip.durationS, 300);
+        assert.equal(createdContexts[createdContexts.length - 1].length, 300 * 24000);
+
+        // 3c. Over-limit duration without clip formats the single-read duration accurately.
+        const decodedOver = {};
+        const durOver = defineOneShotValue(decodedOver, "duration", 400);
+        nextDecoded = decodedOver;
+        await assert.rejects(
+            () => app.context.toVoiceSample(new ArrayBuffer(8)),
+            /it is 6\.7 min long; samples are limited to 5 min\./
+        );
+        assert.equal(durOver.reads, 1);
+    }
+});

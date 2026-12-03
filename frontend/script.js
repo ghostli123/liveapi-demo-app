@@ -1369,21 +1369,20 @@ async function toVoiceSample(audioData, options) {
     const decoded = await new OfflineAudioContextCtor(1, 1, VOICE_SAMPLE_RATE).decodeAudioData(
         audioData
     );
-    if (
-        !decoded ||
-        typeof decoded !== "object" ||
-        !Number.isFinite(decoded.duration) ||
-        decoded.duration <= 0
-    ) {
+    if (!decoded || typeof decoded !== "object") {
         throw new Error("it contains no audio.");
     }
-    if (decoded.duration > MAX_VOICE_SAMPLE_S && !clip) {
+    const decodedDuration = decoded.duration;
+    if (!Number.isFinite(decodedDuration) || decodedDuration <= 0) {
+        throw new Error("it contains no audio.");
+    }
+    if (decodedDuration > MAX_VOICE_SAMPLE_S && !clip) {
         throw new Error(
-            `it is ${formatMinutes(decoded.duration)} long; samples are limited to ` +
+            `it is ${formatMinutes(decodedDuration)} long; samples are limited to ` +
             `${formatMinutes(MAX_VOICE_SAMPLE_S)}.`
         );
     }
-    const durationS = Math.min(decoded.duration, MAX_VOICE_SAMPLE_S);
+    const durationS = Math.min(decodedDuration, MAX_VOICE_SAMPLE_S);
     const frameCount = Math.ceil(durationS * VOICE_SAMPLE_RATE);
     if (!Number.isSafeInteger(frameCount) || frameCount <= 0) {
         throw new Error("it contains no audio.");
@@ -3290,11 +3289,13 @@ function newMicSelected() {
 // --- Device Enumeration ---
 async function getAvailableDevices(deviceType, fallbackName) {
     try {
-        const mediaDevices = typeof navigator !== "undefined" && navigator ? navigator.mediaDevices : null;
-        if (!mediaDevices || typeof mediaDevices.enumerateDevices !== "function") {
+        const nav = globalThis.navigator;
+        const mediaDevices = nav ? nav.mediaDevices : null;
+        const enumerateDevices = mediaDevices ? mediaDevices.enumerateDevices : null;
+        if (!mediaDevices || typeof enumerateDevices !== "function") {
             return [];
         }
-        const allDevices = await mediaDevices.enumerateDevices();
+        const allDevices = await enumerateDevices.call(mediaDevices);
         if (!Array.isArray(allDevices)) {
             return [];
         }
@@ -4397,7 +4398,11 @@ function showRecordingProcessing() {
  * @returns {Blob}
  */
 function bufferToWave(abuffer) {
-    if (!abuffer || typeof abuffer !== "object" || typeof abuffer.getChannelData !== "function") {
+    if (!abuffer || typeof abuffer !== "object") {
+        throw new Error("invalid audio buffer.");
+    }
+    const getChannelData = abuffer.getChannelData;
+    if (typeof getChannelData !== "function") {
         throw new Error("invalid audio buffer.");
     }
     const numOfChan = abuffer.numberOfChannels;
@@ -4429,8 +4434,12 @@ function bufferToWave(abuffer) {
     }
     const channels = [];
     for (let i = 0; i < numOfChan; i++) {
-        const channel = abuffer.getChannelData(i);
-        if (!channel || typeof channel !== "object" || !Number.isFinite(channel.length) || channel.length < sampleCount) {
+        const channel = getChannelData.call(abuffer, i);
+        if (!channel || typeof channel !== "object") {
+            throw new Error("it contains no audio.");
+        }
+        const channelLength = channel.length;
+        if (!Number.isFinite(channelLength) || channelLength < sampleCount) {
             throw new Error("it contains no audio.");
         }
         channels.push(channel);
