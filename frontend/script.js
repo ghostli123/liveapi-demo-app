@@ -2368,22 +2368,41 @@ function scrollToBottom(container) {
  */
 function addMessageToChat(text, kind = "system") {
     const textChat = AppUI.getElement("text-chat");
-    if (
-        !textChat ||
-        typeof textChat.appendChild !== "function" ||
-        typeof document === "undefined" ||
-        !document ||
-        typeof document.createElement !== "function"
-    ) {
+    if (!textChat) return null;
+
+    /** @type {Document} */
+    let doc;
+    /** @type {(tagName: string) => HTMLElement | null} */
+    let createElement;
+    /** @type {(node: Node) => Node} */
+    let appendChild;
+    try {
+        const appendFn = textChat.appendChild;
+        if (typeof appendFn !== "function") return null;
+        if (typeof document === "undefined" || !document) return null;
+        doc = document;
+        const createFn = doc.createElement;
+        if (typeof createFn !== "function") return null;
+        appendChild = appendFn;
+        createElement = createFn;
+    } catch (error) {
+        console.error("Failed to append chat message:", error);
         return null;
     }
 
     const atBottom = isScrolledToBottom(textChat);
-    const line = document.createElement("p");
-    if (!line) return null;
-    line.className = `chat-line chat-${kind}`;
-    line.textContent = text; // Secure against XSS
-    textChat.appendChild(line);
+    /** @type {HTMLElement | null} */
+    let line;
+    try {
+        line = createElement.call(doc, "p");
+        if (!line) return null;
+        line.className = `chat-line chat-${kind}`;
+        line.textContent = text; // Secure against XSS
+        appendChild.call(textChat, line);
+    } catch (error) {
+        console.error("Failed to append chat message:", error);
+        return null;
+    }
     if (atBottom) {
         scrollToBottom(textChat);
     }
@@ -2461,12 +2480,18 @@ function appendTranscript(stream, text, options = {}) {
     }
     if (!line) return;
     const atBottom = isScrolledToBottom(textChat);
-    const existingText = typeof line.textContent === "string" ? line.textContent : "";
-    // Fragments don't always carry the space after a sentence ("dog.She").
-    if (fixSpacing && /[.!?]$/.test(existingText) && /^\p{L}/u.test(text)) {
-        text = " " + text;
+    try {
+        const rawExisting = line.textContent;
+        const existingText = typeof rawExisting === "string" ? rawExisting : "";
+        // Fragments don't always carry the space after a sentence ("dog.She").
+        if (fixSpacing && /[.!?]$/.test(existingText) && /^\p{L}/u.test(text)) {
+            text = " " + text;
+        }
+        line.textContent = existingText + text;
+    } catch (error) {
+        console.error("Failed to update transcript line:", error);
+        return;
     }
-    line.textContent = existingText + text;
     if (atBottom) {
         scrollToBottom(textChat);
     }

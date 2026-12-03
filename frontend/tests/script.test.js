@@ -195,6 +195,7 @@ function loadApp(globals = {}, { radios = [] } = {}) {
         "setAvatarImage",
         "activeFunctionCalls",
         "pendingFunctionCalls",
+        "globalThis",
     ];
     const context = loadScript("script.js", exportNames, {
         window: { location: { protocol: "http:", host: "localhost:1234" }, addEventListener() {} },
@@ -9566,14 +9567,15 @@ test("onErrorMessage and onIdleTimeout still show the modal when chat writes thr
     assert.doesNotThrow(() => context.AppState.geminiLiveApi.onErrorMessage("Connection failed"));
     assert.deepEqual(dialogs.splice(0), ["Connection failed"]);
     assert.equal(element("disconnected").hidden, false);
+    assert.ok(errors.some((line) => line.includes("Failed to append chat message") && line.includes("chat append boom")));
 
     // Re-enter connected state and verify onIdleTimeout also reaches showModal().
+    errors.length = 0;
     context.setAppStatus("connected");
     assert.doesNotThrow(() => context.AppState.geminiLiveApi.onIdleTimeout("Idle timeout"));
     assert.deepEqual(dialogs.splice(0), ["Idle timeout"]);
     assert.equal(element("disconnected").hidden, false);
-    assert.ok(errors.some((line) => line.includes("report error in chat")));
-    assert.ok(errors.some((line) => line.includes("report idle timeout in chat")));
+    assert.ok(errors.some((line) => line.includes("Failed to append chat message") && line.includes("chat append boom")));
 });
 
 test("restoreSettings() isolates throwing checkbox and radio getters/setters/listeners", async () => {
@@ -10955,7 +10957,7 @@ test("endSession() clears #handle and latestResumptionHandle even when posting t
     assert.doesNotThrow(() => context.endSession());
     assert.equal(handleInput.value, "");
     assert.equal(context.AppState.geminiLiveApi.latestResumptionHandle, "");
-    assert.ok(errors.some((e) => e.includes("announce resumption handle")));
+    assert.ok(errors.some((e) => e.includes("Failed to append chat message") && e.includes("chat append boom")));
 });
 
 test("onTransportFallback(), onReconnectNeeded(), and GO_AWAY resume continue when chat writes throw", async () => {
@@ -10987,8 +10989,10 @@ test("onTransportFallback(), onReconnectNeeded(), and GO_AWAY resume continue wh
     assert.equal(initMediaSourceCalls, 1);
     assert.equal(videoFramesStarted, 1);
     assert.equal(screenFramesStarted, 1);
+    assert.ok(errors.some((e) => e.includes("Failed to append chat message") && e.includes("chat append boom")));
 
     // 2. onReconnectNeeded() still calls api.resume() when chat throws.
+    errors.length = 0;
     let resumeCalls = 0;
     api.resume = () => {
         resumeCalls++;
@@ -10997,15 +11001,15 @@ test("onTransportFallback(), onReconnectNeeded(), and GO_AWAY resume continue wh
     assert.doesNotThrow(() => api.onReconnectNeeded());
     await Promise.resolve();
     assert.equal(resumeCalls, 1);
+    assert.ok(errors.some((e) => e.includes("Failed to append chat message") && e.includes("chat append boom")));
 
     // 3. GO_AWAY ("resume") still calls api.resume() when chat throws.
+    errors.length = 0;
     api.goAwayAction = () => "resume";
     assert.doesNotThrow(() => context.handleReceiveResponse({ type: "GO_AWAY", data: "5s" }));
     await Promise.resolve();
     assert.equal(resumeCalls, 2);
-    assert.ok(errors.some((e) => e.includes("report transport fallback in chat")));
-    assert.ok(errors.some((e) => e.includes("report reconnect in chat")));
-    assert.ok(errors.some((e) => e.includes("report go-away resume in chat")));
+    assert.ok(errors.some((e) => e.includes("Failed to append chat message") && e.includes("chat append boom")));
 });
 
 test("addBrandedVoice() tolerates a throwing voice-dropdown value setter and still runs selectBrandedVoice()", () => {
@@ -11483,11 +11487,13 @@ test("addMessageToChat() and appendTranscript() isolate throwing scrollHeight/sc
     assert.ok(errors.some((e) => e.includes("Failed to read chat scroll position")));
     assert.ok(errors.some((e) => e.includes("Failed to scroll chat to bottom")));
 
-    // 3. addMessageToChat() still surfaces appendChild() errors so caller-isolation contracts remain intact.
+    // 3. addMessageToChat() catches appendChild() errors, logs them, and returns null.
+    errors.length = 0;
     textChat.appendChild = () => {
         throw new Error("appendChild boom");
     };
-    assert.throws(() => context.addMessageToChat("fail", "error"), /appendChild boom/);
+    assert.equal(context.addMessageToChat("fail", "error"), null);
+    assert.ok(errors.some((e) => e.includes("Failed to append chat message") && e.includes("appendChild boom")));
 });
 
 test("handleReceiveResponse() SETUP COMPLETE updates #server-session-id and starts connection timer when chat writes throw", () => {
@@ -11523,7 +11529,7 @@ test("handleReceiveResponse() SETUP COMPLETE updates #server-session-id and star
     clock.now = 65000;
     for (const run of intervals.values()) run();
     assert.equal(element("connection-age").textContent, "1:04");
-    assert.ok(errors.some((e) => e.includes("report setup complete in chat")));
+    assert.ok(errors.some((e) => e.includes("Failed to append chat message") && e.includes("chat append boom")));
 });
 
 test("handleFunctionCallRequest() executes calls and resolves cleanly on replaced connections when chat writes throw", async () => {
@@ -11556,9 +11562,10 @@ test("handleFunctionCallRequest() executes calls and resolves cleanly on replace
             },
         },
     ]);
-    assert.ok(errors.some((e) => e.includes("report function call in chat")));
+    assert.ok(errors.some((e) => e.includes("Failed to append chat message") && e.includes("chat append boom")));
 
     // 2. Throwing chat write on a replaced connection still resolves cleanly without rejecting.
+    errors.length = 0;
     element("disconnected").hidden = true;
     const replaced = context.handleFunctionCallRequest([{ id: "c3", name: "slow", args: {} }]);
     assert.equal(posts.length, 3);
@@ -11566,7 +11573,7 @@ test("handleFunctionCallRequest() executes calls and resolves cleanly on replace
     posts[2].resolve({ value: "late" });
     await assert.doesNotReject(() => replaced);
     assert.equal(api.sent.length, 1, "replaced connection must not send stale toolResponse");
-    assert.ok(errors.some((e) => e.includes("report dropped function calls in chat")));
+    assert.ok(errors.some((e) => e.includes("Failed to append chat message") && e.includes("chat append boom")));
 });
 
 test("simulateFunctionResponse() returns { error } and delivers toolResponse when error chat write throws", async () => {
@@ -11588,7 +11595,7 @@ test("simulateFunctionResponse() returns { error } and delivers toolResponse whe
     const directResult = await directPromise;
     assert.deepEqual(JSON.parse(JSON.stringify(directResult)), { error: "backend 500" });
     assert.equal(timers[0].cleared, true);
-    assert.ok(errors.some((e) => e.includes("report function error in chat")));
+    assert.ok(errors.some((e) => e.includes("Failed to append chat message") && e.includes("chat append boom")));
 
     // 2. Through handleFunctionCallRequest(), the BLOCKING tool still receives its error toolResponse.
     const batch = context.handleFunctionCallRequest([{ id: "c2", name: "failCall", args: {} }]);
@@ -12210,7 +12217,7 @@ test("newUserMessage() still marks turn end and clears input when chat writes th
     assert.equal(element("text-message").value, "");
     assert.equal(context.ChatState.transcriptLines.input, null);
     assert.equal(context.ChatState.transcriptLines.output, null);
-    assert.ok(errors.some((e) => e.includes("add user message to chat") && e.includes("chat append boom")));
+    assert.ok(errors.some((e) => e.includes("Failed to append chat message") && e.includes("chat append boom")));
 
     // Confirm markUserTurnEnd("text", { force: true }) actually ran by measuring latency on model response.
     clock.now = 1250;
@@ -12234,7 +12241,7 @@ test("handleReceiveResponse() INPUT_TRANSCRIPTION and OUTPUT_TRANSCRIPTION still
         context.handleReceiveResponse({ type: "INPUT_TRANSCRIPTION", data: "hi", finished: true })
     );
     assert.equal(context.ChatState.transcriptLines.input, null);
-    assert.ok(errors.some((e) => e.includes("append input transcript to chat")));
+    assert.ok(errors.some((e) => e.includes("Failed to append chat message") && e.includes("transcript append boom")));
 
     errors.length = 0;
     context.ChatState.transcriptLines.output = { isConnected: false, textContent: "Gemini: stale" };
@@ -12243,7 +12250,7 @@ test("handleReceiveResponse() INPUT_TRANSCRIPTION and OUTPUT_TRANSCRIPTION still
     );
     assert.equal(context.ChatState.transcriptLines.output, null);
     assert.equal(element("speaking").hidden, false);
-    assert.ok(errors.some((e) => e.includes("append output transcript to chat")));
+    assert.ok(errors.some((e) => e.includes("Failed to append chat message") && e.includes("transcript append boom")));
 
     // 2. Existing connected line throwing on textContent setter still closes when finished=true.
     errors.length = 0;
@@ -12261,7 +12268,7 @@ test("handleReceiveResponse() INPUT_TRANSCRIPTION and OUTPUT_TRANSCRIPTION still
         context.handleReceiveResponse({ type: "INPUT_TRANSCRIPTION", data: "b", finished: true })
     );
     assert.equal(context.ChatState.transcriptLines.input, null);
-    assert.ok(errors.some((e) => e.includes("textContent setter boom")));
+    assert.ok(errors.some((e) => e.includes("Failed to update transcript line") && e.includes("textContent setter boom")));
 
     errors.length = 0;
     context.ChatState.transcriptLines.output = throwingLine("Gemini: a");
@@ -12269,7 +12276,7 @@ test("handleReceiveResponse() INPUT_TRANSCRIPTION and OUTPUT_TRANSCRIPTION still
         context.handleReceiveResponse({ type: "OUTPUT_TRANSCRIPTION", data: "b", finished: true })
     );
     assert.equal(context.ChatState.transcriptLines.output, null);
-    assert.ok(errors.some((e) => e.includes("textContent setter boom")));
+    assert.ok(errors.some((e) => e.includes("Failed to update transcript line") && e.includes("textContent setter boom")));
 });
 
 test("handleReceiveResponse() TEXT, GO_AWAY, INTERRUPT and cancelFunctionCalls() isolate throwing chat writes", () => {
@@ -12291,18 +12298,18 @@ test("handleReceiveResponse() TEXT, GO_AWAY, INTERRUPT and cancelFunctionCalls()
     assert.doesNotThrow(() => context.handleReceiveResponse({ type: "TEXT", data: "answer" }));
     assert.equal(context.ChatState.transcriptLines.input, null);
     assert.equal(element("speaking").hidden, false);
-    assert.ok(errors.some((e) => e.includes("append model text to chat")));
+    assert.ok(errors.some((e) => e.includes("Failed to append chat message") && e.includes("chat write boom")));
 
     // 2. GO_AWAY limited and default branches do not throw when chat writes fail.
     errors.length = 0;
     context.AppState.geminiLiveApi.goAwayAction = () => "limited";
     assert.doesNotThrow(() => context.handleReceiveResponse({ type: "GO_AWAY", data: "5s" }));
-    assert.ok(errors.some((e) => e.includes("report go-away limit in chat")));
+    assert.ok(errors.some((e) => e.includes("Failed to append chat message") && e.includes("chat write boom")));
 
     errors.length = 0;
     context.AppState.geminiLiveApi.goAwayAction = () => "warn";
     assert.doesNotThrow(() => context.handleReceiveResponse({ type: "GO_AWAY", data: "5s" }));
-    assert.ok(errors.some((e) => e.includes("report go-away notice in chat")));
+    assert.ok(errors.some((e) => e.includes("Failed to append chat message") && e.includes("chat write boom")));
 
     // 3. INTERRUPT clears audio, closes output transcript, clears speaking indicator, and catches chat throw.
     errors.length = 0;
@@ -12312,7 +12319,7 @@ test("handleReceiveResponse() TEXT, GO_AWAY, INTERRUPT and cancelFunctionCalls()
     assert.equal(context.ChatState.transcriptLines.output, null);
     assert.equal(element("speaking").hidden, true);
     assert.equal(element("connected").hidden, false);
-    assert.ok(errors.some((e) => e.includes("report interruption in chat")));
+    assert.ok(errors.some((e) => e.includes("Failed to append chat message") && e.includes("chat write boom")));
 
     // 4. cancelFunctionCalls() aborts pending calls and catches chat throw.
     const fc = loadFunctionCalls();
@@ -12324,7 +12331,7 @@ test("handleReceiveResponse() TEXT, GO_AWAY, INTERRUPT and cancelFunctionCalls()
     assert.doesNotThrow(() => fc.context.cancelFunctionCalls(["c1"]));
     assert.equal(fc.controllers[0].signal.aborted, true);
     assert.equal(fc.controllers[0].signal.reason, "cancelled");
-    assert.ok(fc.errors.some((e) => e.includes("report cancelled function calls in chat")));
+    assert.ok(fc.errors.some((e) => e.includes("Failed to append chat message") && e.includes("cancel chat boom")));
 });
 
 test("addBrandedVoice() catches DOM creation/setter/append throws and hostile names without mutating state", () => {
@@ -12763,7 +12770,7 @@ test("initApplicationManagers() media-manager callbacks isolate throwing chat wr
         context.AppState.liveVideoOutputManager.onPlaybackError("Avatar playback failed.")
     );
     assert.equal(appendCalls, 1);
-    assert.ok(errors.some((e) => e.includes("report playback error in chat") && e.includes("chat append boom")));
+    assert.ok(errors.some((e) => e.includes("Failed to append chat message") && e.includes("chat append boom")));
 
     // 2. liveVideoOutputManager.onRecordingLimit isolates throwing chat writes.
     errors.length = 0;
@@ -12771,7 +12778,7 @@ test("initApplicationManagers() media-manager callbacks isolate throwing chat wr
         context.AppState.liveVideoOutputManager.onRecordingLimit("Stopped saving at 512 MB.")
     );
     assert.equal(appendCalls, 2);
-    assert.ok(errors.some((e) => e.includes("report recording limit in chat") && e.includes("chat append boom")));
+    assert.ok(errors.some((e) => e.includes("Failed to append chat message") && e.includes("chat append boom")));
 
     // 3. liveAudioOutputManager.onPlayerError isolates throwing chat writes while connected.
     errors.length = 0;
@@ -12780,7 +12787,7 @@ test("initApplicationManagers() media-manager callbacks isolate throwing chat wr
         context.AppState.liveAudioOutputManager.onPlayerError("Audio player stopped.")
     );
     assert.equal(appendCalls, 3);
-    assert.ok(errors.some((e) => e.includes("report audio player error in chat") && e.includes("chat append boom")));
+    assert.ok(errors.some((e) => e.includes("Failed to append chat message") && e.includes("chat append boom")));
 
     // 4. liveAudioOutputManager.onPlayerError still skips chat writes when disconnected.
     errors.length = 0;
@@ -13353,5 +13360,231 @@ test("AppUI.getElement(), initDOMEventListeners(), getResponseModalityRadios(), 
             },
         });
         assert.doesNotThrow(() => context.downloadBlob("blob-doc-global", "err.mp4"));
+    }
+});
+
+test("addMessageToChat() and appendTranscript() guard throwing DOM getters, one-shot getters, and append/textContent throws", () => {
+    // 1. Throwing textChat.appendChild, document.createElement, and globalThis.document getters
+    //    return null and log without escaping addMessageToChat/newSystemMessage/newErrorMessage.
+    {
+        const errors = [];
+        const { context, element, document } = loadApp({
+            console: { error: (...args) => errors.push(args.map(String).join(" ")), warn() {}, log() {} },
+        });
+        const textChat = element("text-chat");
+        Object.defineProperty(textChat, "appendChild", {
+            configurable: true,
+            get() {
+                throw new Error("appendChild getter boom");
+            },
+        });
+        assert.equal(context.addMessageToChat("hello", "system"), null);
+        assert.equal(context.newSystemMessage("sys"), null);
+        assert.equal(context.newErrorMessage("err"), null);
+        assert.ok(errors.some((e) => e.includes("Failed to append chat message") && e.includes("appendChild getter boom")));
+
+        errors.length = 0;
+        Object.defineProperty(textChat, "appendChild", {
+            configurable: true,
+            writable: true,
+            value() {},
+        });
+        Object.defineProperty(document, "createElement", {
+            configurable: true,
+            get() {
+                throw new Error("createElement getter boom");
+            },
+        });
+        assert.equal(context.addMessageToChat("hello", "user"), null);
+        assert.equal(context.newSystemMessage("sys"), null);
+        assert.equal(context.newErrorMessage("err"), null);
+        assert.ok(
+            errors.some((e) => e.includes("Failed to append chat message") && e.includes("createElement getter boom"))
+        );
+
+        // Global document getter throwing after AppUI.getElement("text-chat") succeeds.
+        errors.length = 0;
+        const origGetElement = context.AppUI.getElement;
+        context.AppUI.getElement = () => textChat;
+        Object.defineProperty(context.globalThis, "document", {
+            configurable: true,
+            get() {
+                throw new Error("global document getter boom");
+            },
+        });
+        assert.equal(context.addMessageToChat("after-getElement", "system"), null);
+        context.AppUI.getElement = origGetElement;
+        assert.ok(
+            errors.some(
+                (e) => e.includes("Failed to append chat message") && e.includes("global document getter boom")
+            )
+        );
+    }
+
+    // 2. Throwing document.createElement("p") call, line.className setter, line.textContent setter,
+    //    and textChat.appendChild(line) call return null and log cleanly.
+    {
+        const errors = [];
+        const { context, element, document } = loadApp({
+            console: { error: (...args) => errors.push(args.map(String).join(" ")), warn() {}, log() {} },
+        });
+        const textChat = element("text-chat");
+
+        document.createElement = () => {
+            throw new Error("createElement call boom");
+        };
+        assert.equal(context.addMessageToChat("a", "system"), null);
+        assert.ok(errors.some((e) => e.includes("Failed to append chat message") && e.includes("createElement call boom")));
+
+        errors.length = 0;
+        document.createElement = () => ({
+            set className(_) {
+                throw new Error("className setter boom");
+            },
+        });
+        assert.equal(context.addMessageToChat("b", "user"), null);
+        assert.ok(errors.some((e) => e.includes("Failed to append chat message") && e.includes("className setter boom")));
+
+        errors.length = 0;
+        document.createElement = () => ({
+            className: "",
+            set textContent(_) {
+                throw new Error("line textContent setter boom");
+            },
+        });
+        assert.equal(context.addMessageToChat("c", "model"), null);
+        assert.ok(
+            errors.some((e) => e.includes("Failed to append chat message") && e.includes("line textContent setter boom"))
+        );
+
+        errors.length = 0;
+        document.createElement = () => fakeElement("");
+        textChat.appendChild = () => {
+            throw new Error("appendChild call boom");
+        };
+        assert.equal(context.newErrorMessage("d"), null);
+        assert.ok(errors.some((e) => e.includes("Failed to append chat message") && e.includes("appendChild call boom")));
+    }
+
+    // 3. One-shot getters for textChat.appendChild and document.createElement are read once with proper receivers.
+    {
+        const { context, element, document } = loadApp();
+        const textChat = element("text-chat");
+        let appendReads = 0;
+        let appendThis = null;
+        let createReads = 0;
+        let createThis = null;
+        const appended = [];
+        Object.defineProperty(textChat, "appendChild", {
+            configurable: true,
+            get() {
+                appendReads++;
+                if (appendReads > 1) throw new Error("appendChild second read");
+                return function (node) {
+                    appendThis = this;
+                    appended.push(node);
+                    return node;
+                };
+            },
+        });
+        Object.defineProperty(document, "createElement", {
+            configurable: true,
+            get() {
+                createReads++;
+                if (createReads > 1) throw new Error("createElement second read");
+                return function (tag) {
+                    createThis = this;
+                    const el = fakeElement("");
+                    el.tagName = tag;
+                    return el;
+                };
+            },
+        });
+        const line = context.addMessageToChat("one-shot ok", "user");
+        assert.ok(line);
+        assert.equal(appendReads, 1);
+        assert.equal(appendThis, textChat);
+        assert.equal(createReads, 1);
+        assert.equal(createThis, document);
+        assert.equal(appended.length, 1);
+        assert.equal(appended[0].className, "chat-line chat-user");
+        assert.equal(appended[0].textContent, "one-shot ok");
+    }
+
+    // 4. appendTranscript() catches throwing line.textContent getter/setter (skipping scrollToBottom)
+    //    and reads a one-shot line.textContent getter once while preserving sentence spacing.
+    {
+        const errors = [];
+        const { context, element } = loadApp({
+            console: { error: (...args) => errors.push(args.map(String).join(" ")), warn() {}, log() {} },
+        });
+        const textChat = element("text-chat");
+        let scrollWrites = 0;
+        textChat.scrollHeight = 100;
+        textChat.clientHeight = 100;
+        Object.defineProperty(textChat, "scrollTop", {
+            configurable: true,
+            get() {
+                return 0;
+            },
+            set() {
+                scrollWrites++;
+            },
+        });
+
+        // Throwing textContent getter.
+        context.ChatState.transcriptLines.output = {
+            isConnected: true,
+            get textContent() {
+                throw new Error("transcript textContent get boom");
+            },
+        };
+        assert.doesNotThrow(() => context.appendTranscript("output", "hello"));
+        assert.equal(scrollWrites, 0);
+        assert.ok(
+            errors.some(
+                (e) => e.includes("Failed to update transcript line") && e.includes("transcript textContent get boom")
+            )
+        );
+
+        // Throwing textContent setter.
+        errors.length = 0;
+        context.ChatState.transcriptLines.output = {
+            isConnected: true,
+            get textContent() {
+                return "Gemini: Hi.";
+            },
+            set textContent(_) {
+                throw new Error("transcript textContent set boom");
+            },
+        };
+        assert.doesNotThrow(() => context.appendTranscript("output", "Next"));
+        assert.equal(scrollWrites, 0);
+        assert.ok(
+            errors.some(
+                (e) => e.includes("Failed to update transcript line") && e.includes("transcript textContent set boom")
+            )
+        );
+
+        // One-shot textContent getter: read once, spacing added, scrollToBottom runs.
+        errors.length = 0;
+        let textReads = 0;
+        let writtenText = "";
+        context.ChatState.transcriptLines.output = {
+            isConnected: true,
+            get textContent() {
+                textReads++;
+                if (textReads > 1) throw new Error("textContent second read");
+                return "Gemini: Done.";
+            },
+            set textContent(value) {
+                writtenText = value;
+            },
+        };
+        assert.doesNotThrow(() => context.appendTranscript("output", "Next"));
+        assert.equal(textReads, 1);
+        assert.equal(writtenText, "Gemini: Done. Next");
+        assert.equal(scrollWrites, 1);
+        assert.equal(errors.length, 0);
     }
 });
