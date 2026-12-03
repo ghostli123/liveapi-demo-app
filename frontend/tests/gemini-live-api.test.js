@@ -7717,3 +7717,286 @@ test("stringByteSize() and calculateByteSize() guard throwing and one-shot TextE
         assert.equal(blobReads, 1);
     }
 });
+
+test("cancelPrepare(), _closeWebRtcManager(), _teardownSession(), and resume() isolate teardown throws and one-shot getters", async () => {
+    // 1. cancelPrepare() and prepare(): throwing abort()/abort getter or cancelResumeClose still clears both
+    //    references and never escapes disconnect()/prepare(); one-shot abort getter reads once with bound `this`.
+    {
+        const warnings = [];
+        const { GeminiLiveAPI } = loadScript("gemini-live-api.js", ["GeminiLiveAPI"], {
+            AbortController,
+            console: { log() {}, warn: (...args) => warnings.push(args), error() {} },
+            setTimeout: () => 1,
+            clearTimeout() {},
+            setInterval: () => 1,
+            clearInterval() {},
+        });
+        const api = new GeminiLiveAPI("ws://x/ws", "/api/control", "/api/post_endpoint");
+
+        let resumeCancelCalls = 0;
+        api.prepareController = {
+            abort() {
+                throw new Error("abort boom");
+            },
+        };
+        api.cancelResumeClose = () => {
+            resumeCancelCalls++;
+        };
+        assert.doesNotThrow(() => api.cancelPrepare());
+        assert.equal(api.prepareController, null);
+        assert.equal(api.cancelResumeClose, null);
+        assert.equal(resumeCancelCalls, 1);
+
+        // Throwing abort getter + throwing cancelResumeClose still clears both and does not escape disconnect().
+        const throwingAbortGetter = {};
+        Object.defineProperty(throwingAbortGetter, "abort", {
+            get() {
+                throw new Error("abort getter boom");
+            },
+        });
+        api.prepareController = throwingAbortGetter;
+        api.cancelResumeClose = () => {
+            throw new Error("cancelResumeClose boom");
+        };
+        assert.doesNotThrow(() => api.disconnect());
+        assert.equal(api.prepareController, null);
+        assert.equal(api.cancelResumeClose, null);
+
+        // One-shot prepareController.abort getter reads once with controller as `this`.
+        let abortReads = 0;
+        let abortReceiver = null;
+        const oneShotController = {};
+        Object.defineProperty(oneShotController, "abort", {
+            get() {
+                abortReads++;
+                if (abortReads > 1) throw new Error("abort read twice");
+                return function () {
+                    abortReceiver = this;
+                };
+            },
+        });
+        api.prepareController = oneShotController;
+        assert.doesNotThrow(() => api.cancelPrepare());
+        assert.equal(abortReads, 1);
+        assert.equal(abortReceiver, oneShotController);
+        assert.equal(api.prepareController, null);
+
+        // prepare() replaces a prior throwing prepareController and still succeeds.
+        api.prepareController = {
+            abort() {
+                throw new Error("stale prepare abort boom");
+            },
+        };
+        api.initBackendService = async () => ({ project_id: "proj-1", idle_timeout_s: 0 });
+        api.setupFuncDeclarationToService = async () => {};
+        assert.equal(await api.prepare(api.connectAttempt), true);
+        assert.equal(api.prepareController, null);
+        assert.equal(api.projectId, "proj-1");
+        assert.ok(warnings.some((args) => String(args[0]).includes("Error aborting prepare controller")));
+    }
+
+    // 2. _closeWebRtcManager(): throwing this.webRtcManager getter does not escape teardown, and
+    //    one-shot manager.close getter reads once with manager as `this` for undefined and explicit options.
+    {
+        const { GeminiLiveAPI } = loadScript("gemini-live-api.js", ["GeminiLiveAPI"], {
+            clearTimeout() {},
+            clearInterval() {},
+        });
+        const apiThrow = new GeminiLiveAPI("ws://x/ws", "/api/control", "/api/post_endpoint");
+        Object.defineProperty(apiThrow, "webRtcManager", {
+            configurable: true,
+            get() {
+                throw new Error("webRtcManager getter boom");
+            },
+        });
+        assert.doesNotThrow(() => apiThrow.disconnect());
+
+        const api = new GeminiLiveAPI("ws://x/ws", "/api/control", "/api/post_endpoint");
+
+        let reads = 0;
+        let receiver = null;
+        let argCount = -1;
+        const oneShotNoOpts = {};
+        Object.defineProperty(oneShotNoOpts, "close", {
+            get() {
+                reads++;
+                if (reads > 1) throw new Error("close read twice");
+                return function (...args) {
+                    receiver = this;
+                    argCount = args.length;
+                };
+            },
+        });
+        api.webRtcManager = oneShotNoOpts;
+        assert.doesNotThrow(() => api._closeWebRtcManager());
+        assert.equal(reads, 1);
+        assert.equal(receiver, oneShotNoOpts);
+        assert.equal(argCount, 0);
+
+        let reads2 = 0;
+        let receiver2 = null;
+        let seenOpts = null;
+        const oneShotWithOpts = {};
+        Object.defineProperty(oneShotWithOpts, "close", {
+            get() {
+                reads2++;
+                if (reads2 > 1) throw new Error("close read twice");
+                return function (opts) {
+                    receiver2 = this;
+                    seenOpts = opts;
+                };
+            },
+        });
+        api.webRtcManager = oneShotWithOpts;
+        assert.doesNotThrow(() => api._closeWebRtcManager({ markClosed: true }));
+        assert.equal(reads2, 1);
+        assert.equal(receiver2, oneShotWithOpts);
+        assert.deepEqual(plain(seenOpts), { markClosed: true });
+    }
+
+    // 3. _teardownSession(): throwing handler setters, throwing readyState / WebSocket global getter,
+    //    and one-shot webSocket.close getter still detach remaining handlers, abandon CONNECTING sessions,
+    //    and close the socket without escaping.
+    {
+        const StubWS = { CONNECTING: 0, OPEN: 1, CLOSED: 3 };
+        const ctx = loadScript("gemini-live-api.js", ["GeminiLiveAPI", "globalThis"], {
+            WebSocket: StubWS,
+            setTimeout: () => 1,
+            clearTimeout() {},
+            setInterval: () => 1,
+            clearInterval() {},
+        });
+        const api = new ctx.GeminiLiveAPI("ws://x/ws", "/api/control", "/api/post_endpoint");
+        const abandoned = [];
+        api.abandonSession = (id) => abandoned.push(id);
+
+        // Throwing onopen setter must not skip clearing onclose/onerror/onmessage, abandonSession, or close(1000).
+        const cleared = [];
+        let closeReads = 0;
+        let closeReceiver = null;
+        let closeCode = null;
+        const hostileWs = { readyState: StubWS.CONNECTING };
+        Object.defineProperty(hostileWs, "onopen", {
+            set() {
+                throw new Error("onopen setter boom");
+            },
+        });
+        for (const prop of ["onclose", "onerror", "onmessage"]) {
+            Object.defineProperty(hostileWs, prop, {
+                set(v) {
+                    cleared.push([prop, v]);
+                },
+            });
+        }
+        Object.defineProperty(hostileWs, "close", {
+            get() {
+                closeReads++;
+                if (closeReads > 1) throw new Error("close read twice");
+                return function (code) {
+                    closeReceiver = this;
+                    closeCode = code;
+                };
+            },
+        });
+        api.sessionId = "sid-connecting";
+        api.webSocket = hostileWs;
+        assert.doesNotThrow(() => api._teardownSession());
+        assert.equal(api.webSocket, null);
+        assert.deepEqual(cleared, [
+            ["onclose", null],
+            ["onerror", null],
+            ["onmessage", null],
+        ]);
+        assert.deepEqual(abandoned, ["sid-connecting"]);
+        assert.equal(closeReads, 1);
+        assert.equal(closeReceiver, hostileWs);
+        assert.equal(closeCode, 1000);
+
+        // Throwing readyState getter still closes the socket without escaping.
+        let closedOnThrowingReadyState = 0;
+        const badReadyStateWs = {
+            onopen: () => {},
+            onclose: () => {},
+            onerror: () => {},
+            onmessage: () => {},
+            get readyState() {
+                throw new Error("readyState getter boom");
+            },
+            close() {
+                closedOnThrowingReadyState++;
+            },
+        };
+        api.webSocket = badReadyStateWs;
+        assert.doesNotThrow(() => api._teardownSession());
+        assert.equal(closedOnThrowingReadyState, 1);
+        assert.equal(badReadyStateWs.onmessage, null);
+
+        // Throwing globalThis.WebSocket getter still closes the socket without escaping.
+        Object.defineProperty(ctx.globalThis, "WebSocket", {
+            configurable: true,
+            get() {
+                throw new Error("WebSocket global getter boom");
+            },
+        });
+        let closedOnThrowingGlobal = 0;
+        api.webSocket = {
+            readyState: 0,
+            close() {
+                closedOnThrowingGlobal++;
+            },
+        };
+        assert.doesNotThrow(() => api._teardownSession());
+        assert.equal(closedOnThrowingGlobal, 1);
+    }
+
+    // 4. resume(): throwing oldWebSocket.readyState getter and throwing handler setters do not reject
+    //    resume(), still close oldWebSocket, and open the replacement WebSocket cleanly.
+    {
+        const openedUrls = [];
+        class StubWS {
+            constructor(url) {
+                openedUrls.push(String(url));
+                this.readyState = StubWS.OPEN;
+            }
+            send() {}
+            close() {}
+        }
+        StubWS.CONNECTING = 0;
+        StubWS.OPEN = 1;
+        StubWS.CLOSED = 3;
+        const { GeminiLiveAPI } = loadScript("gemini-live-api.js", ["GeminiLiveAPI"], {
+            WebSocket: StubWS,
+            URL,
+            AbortController,
+            setTimeout: () => 1,
+            clearTimeout() {},
+            setInterval: () => 1,
+            clearInterval() {},
+        });
+        const api = new GeminiLiveAPI("ws://x/ws", "/api/control", "/api/post_endpoint");
+        api.transportMode = "websocket";
+        api.initBackendService = async () => ({ project_id: "proj-1", idle_timeout_s: 0 });
+        api.setupFuncDeclarationToService = async () => {};
+
+        let oldClosed = 0;
+        const hostileOldWs = {
+            get readyState() {
+                throw new Error("old readyState boom");
+            },
+            set onopen(_) {
+                throw new Error("old onopen boom");
+            },
+            set onclose(_) {
+                throw new Error("old onclose boom");
+            },
+            close() {
+                oldClosed++;
+            },
+        };
+        api.webSocket = hostileOldWs;
+        await assert.doesNotReject(() => api.resume("handle-1"));
+        assert.equal(oldClosed, 1);
+        assert.equal(openedUrls.length, 1);
+        assert.equal(api.cancelResumeClose, null);
+    }
+});

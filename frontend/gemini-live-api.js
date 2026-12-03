@@ -572,6 +572,23 @@ function invokeApiCallback(receiver, propertyName, ...args) {
     );
 }
 
+/**
+ * Aborts an AbortController-like object without letting a throwing getter or
+ * `abort()` implementation escape preparation or teardown.
+ * @param {unknown} controller
+ */
+function abortControllerSafely(controller) {
+    if (!controller || typeof controller !== "object") return;
+    try {
+        const abort = /** @type {{abort?: unknown}} */ (controller).abort;
+        if (typeof abort === "function") {
+            abort.call(controller);
+        }
+    } catch (error) {
+        console.warn("Error aborting prepare controller:", error);
+    }
+}
+
 /** @type {typeof TextEncoder | null} */
 let cachedTextEncoderCtor = null;
 /** @type {TextEncoder | null} */
@@ -980,8 +997,9 @@ class GeminiLiveAPI {
         const isCurrent = () => attempt === this.connectAttempt;
         const controller = new AbortController();
         if (isCurrent()) {
-            this.prepareController?.abort();
+            const previousController = this.prepareController;
             this.prepareController = controller;
+            abortControllerSafely(previousController);
         } else {
             controller.abort();
         }
@@ -1045,10 +1063,18 @@ class GeminiLiveAPI {
 
     /** Aborts any in-flight prepare() POST or retry backoff. */
     cancelPrepare() {
-        this.prepareController?.abort();
+        const controller = this.prepareController;
         this.prepareController = null;
-        this.cancelResumeClose?.();
+        abortControllerSafely(controller);
+        const cancelClose = this.cancelResumeClose;
         this.cancelResumeClose = null;
+        if (typeof cancelClose === "function") {
+            try {
+                cancelClose();
+            } catch (error) {
+                console.warn("Error cancelling resume close:", error);
+            }
+        }
     }
 
     /**
@@ -1058,14 +1084,15 @@ class GeminiLiveAPI {
      * @param {{keepLocalMedia?: boolean, markClosed?: boolean}} [options]
      */
     _closeWebRtcManager(options) {
-        const manager = this.webRtcManager;
-        if (!manager) return;
         try {
-            if (typeof manager.close !== "function") return;
+            const manager = this.webRtcManager;
+            if (!manager) return;
+            const close = manager.close;
+            if (typeof close !== "function") return;
             if (options === undefined) {
-                manager.close();
+                close.call(manager);
             } else {
-                manager.close(options);
+                close.call(manager, options);
             }
         } catch (error) {
             console.error("Error closing WebRTC manager:", error);
@@ -1095,19 +1122,36 @@ class GeminiLiveAPI {
         this.webSocket = null;
         this.isSetupComplete = false;
         if (webSocket) {
-            webSocket.onopen = null;
-            webSocket.onclose = null;
-            webSocket.onerror = null;
-            webSocket.onmessage = null;
+            for (const prop of /** @type {const} */ (["onopen", "onclose", "onerror", "onmessage"])) {
+                try {
+                    webSocket[prop] = null;
+                } catch {
+                    // Best-effort detachment of a half-initialized or hostile socket.
+                }
+            }
             // Also reached from the setup timeout. A handshake that never
             // finished may never have reached the server, whose record would
             // then hold a --max_sessions slot until it expires. (this.webSocket
             // always belongs to this.sessionId; resume() clears it first.)
-            if (abandonConnecting && webSocket.readyState === WebSocket.CONNECTING) {
-                this.abandonSession(this.sessionId);
+            if (abandonConnecting) {
+                let isConnecting = false;
+                try {
+                    const wsCtor = WebSocket;
+                    if (wsCtor) {
+                        isConnecting = webSocket.readyState === wsCtor.CONNECTING;
+                    }
+                } catch {
+                    // Best-effort check when readyState or WebSocket throws.
+                }
+                if (isConnecting) {
+                    this.abandonSession(this.sessionId);
+                }
             }
             try {
-                webSocket.close(1000);
+                const close = webSocket.close;
+                if (typeof close === "function") {
+                    close.call(webSocket, 1000);
+                }
             } catch {
                 // Best-effort cleanup of a half-initialized or broken socket.
             }
@@ -1246,7 +1290,18 @@ class GeminiLiveAPI {
         this.sessionId = sessionId;
         this.cancelPrepare();
         const attempt = ++this.connectAttempt;
-        if (oldWebSocket && oldWebSocket.readyState === WebSocket.CONNECTING) {
+        let oldConnecting = false;
+        if (oldWebSocket) {
+            try {
+                const wsCtor = WebSocket;
+                if (wsCtor) {
+                    oldConnecting = oldWebSocket.readyState === wsCtor.CONNECTING;
+                }
+            } catch {
+                // Best-effort check when readyState or WebSocket throws.
+            }
+        }
+        if (oldConnecting) {
             // Like _teardownSession(): a handshake that never finished may not
             // have reached the backend, so release its pending record now.
             this.abandonSession(oldSessionId);
@@ -1263,16 +1318,45 @@ class GeminiLiveAPI {
                     }
                     resolve();
                 };
-                oldWebSocket.onopen = null;
-                oldWebSocket.onmessage = null;
-                oldWebSocket.onclose = done;
-                oldWebSocket.onerror = done;
-                if (oldWebSocket.readyState === WebSocket.CLOSED) {
+                let closeListenerBound = false;
+                for (const [prop, handler] of /** @type {const} */ ([
+                    ["onopen", null],
+                    ["onmessage", null],
+                    ["onclose", done],
+                    ["onerror", done],
+                ])) {
+                    try {
+                        oldWebSocket[prop] = handler;
+                        if (prop === "onclose") {
+                            closeListenerBound = true;
+                        }
+                    } catch {
+                        // Best-effort detachment/binding on a hostile or broken socket.
+                    }
+                }
+                let isClosed = false;
+                try {
+                    const wsCtor = WebSocket;
+                    if (wsCtor) {
+                        isClosed = oldWebSocket.readyState === wsCtor.CLOSED;
+                    }
+                } catch {
+                    // Fall through to best-effort close below.
+                }
+                if (isClosed) {
                     done();
                 } else {
                     try {
-                        oldWebSocket.close(1000);
+                        const close = oldWebSocket.close;
+                        if (typeof close === "function") {
+                            close.call(oldWebSocket, 1000);
+                        } else {
+                            done();
+                        }
                     } catch {
+                        done();
+                    }
+                    if (!closeListenerBound) {
                         done();
                     }
                 }
