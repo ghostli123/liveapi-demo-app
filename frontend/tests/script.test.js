@@ -14279,3 +14279,242 @@ test("stopConnectionTimer(), simulateFunctionResponse(), and handleRecordClick()
         assert.equal(context.AppState.cleanupRecording, null);
     }
 });
+
+test('setAppStatus("disconnected") and releaseSavedVideoLinks() guard throwing slots and one-shot method getters', () => {
+    // 1. releaseSavedVideoLinks(): throwing array slot, throwing Symbol.iterator, and throwing
+    //    savedVideoLinks/URL/removeAttribute getters do not escape or skip remaining links;
+    //    one-shot URL.revokeObjectURL and link.removeAttribute getters are read once with receivers.
+    {
+        const revoked = [];
+        const removedAttrs = [];
+        let revokeGetterReads = 0;
+        let revokeThis = null;
+        const fakeUrl = {};
+        Object.defineProperty(fakeUrl, "revokeObjectURL", {
+            configurable: true,
+            get() {
+                revokeGetterReads++;
+                if (revokeGetterReads > 1) throw new Error("revokeObjectURL second read");
+                return function (url) {
+                    revokeThis = this;
+                    revoked.push(url);
+                };
+            },
+        });
+
+        const { context } = loadApp({ URL: fakeUrl });
+
+        const makeOneShotLink = (href, text) => {
+            let removeReads = 0;
+            const link = {
+                href,
+                download: `${text}.mp4`,
+                textContent: text,
+            };
+            Object.defineProperty(link, "removeAttribute", {
+                configurable: true,
+                get() {
+                    removeReads++;
+                    if (removeReads > 1) throw new Error("removeAttribute second read");
+                    return function (attr) {
+                        assert.equal(this, link);
+                        removedAttrs.push(`${text}:${attr}`);
+                        delete this[attr];
+                    };
+                },
+            });
+            return { link, getRemoveReads: () => removeReads };
+        };
+
+        const first = makeOneShotLink("blob:one", "part 1");
+        const third = makeOneShotLink("blob:three", "part 3");
+        const hostileLinks = [first.link, null, third.link];
+        Object.defineProperty(hostileLinks, 1, {
+            configurable: true,
+            get() {
+                throw new Error("slot 1 boom");
+            },
+        });
+        Object.defineProperty(hostileLinks, Symbol.iterator, {
+            configurable: true,
+            get() {
+                throw new Error("iterator boom");
+            },
+        });
+
+        context.ChatState.savedVideoLinks = hostileLinks;
+        assert.doesNotThrow(() => context.releaseSavedVideoLinks());
+        assert.equal(Array.isArray(context.ChatState.savedVideoLinks), true);
+        assert.equal(context.ChatState.savedVideoLinks.length, 0);
+        assert.equal(revokeGetterReads, 1);
+        assert.equal(revokeThis, fakeUrl);
+        assert.deepEqual(revoked, ["blob:one", "blob:three"]);
+        assert.equal(first.getRemoveReads(), 1);
+        assert.equal(third.getRemoveReads(), 1);
+        assert.deepEqual(removedAttrs, ["part 1:href", "part 1:download", "part 3:href", "part 3:download"]);
+        assert.equal(first.link.textContent, "part 1 (expired)");
+        assert.equal(third.link.textContent, "part 3 (expired)");
+
+        // Throwing ChatState.savedVideoLinks getter/setter and throwing global URL getter do not escape.
+        Object.defineProperty(context.globalThis, "URL", {
+            configurable: true,
+            get() {
+                throw new Error("global URL getter boom");
+            },
+        });
+        const expiringOnly = makeOneShotLink("blob:four", "part 4");
+        context.ChatState.savedVideoLinks = [expiringOnly.link];
+        assert.doesNotThrow(() => context.releaseSavedVideoLinks());
+        assert.equal(expiringOnly.getRemoveReads(), 1);
+        assert.equal(expiringOnly.link.href, undefined);
+        assert.equal(expiringOnly.link.textContent, "part 4 (expired)");
+
+        Object.defineProperty(context.ChatState, "savedVideoLinks", {
+            configurable: true,
+            get() {
+                throw new Error("savedVideoLinks getter boom");
+            },
+            set() {
+                throw new Error("savedVideoLinks setter boom");
+            },
+        });
+        assert.doesNotThrow(() => context.releaseSavedVideoLinks());
+    }
+
+    // 2. setAppStatus("disconnected"): one-shot getters for getRecordings, clearRecordedChunks,
+    //    document.createElement, URL.createObjectURL, line.append, and URL.revokeObjectURL are
+    //    each read once with receiver binding, saving all valid parts and revoking failed ones.
+    {
+        const errors = [];
+        const lines = [];
+        const created = [];
+        const revoked = [];
+        let getRecordingsReads = 0;
+        let getRecordingsThis = null;
+        let clearReads = 0;
+        let clearThis = null;
+        let clearCalls = 0;
+        let createElReads = 0;
+        let createElThis = null;
+        let createUrlReads = 0;
+        let createUrlThis = null;
+        let revokeUrlReads = 0;
+        let revokeUrlThis = null;
+        let lineAppendReads = 0;
+        let lineAppendThis = null;
+
+        const fakeUrl = {};
+        Object.defineProperty(fakeUrl, "createObjectURL", {
+            configurable: true,
+            get() {
+                createUrlReads++;
+                if (createUrlReads > 1) throw new Error("createObjectURL second read");
+                return function (blob) {
+                    createUrlThis = this;
+                    created.push(blob);
+                    return `blob:${blob}`;
+                };
+            },
+        });
+        Object.defineProperty(fakeUrl, "revokeObjectURL", {
+            configurable: true,
+            get() {
+                revokeUrlReads++;
+                if (revokeUrlReads > 1) throw new Error("revokeObjectURL second read");
+                return function (url) {
+                    revokeUrlThis = this;
+                    revoked.push(url);
+                };
+            },
+        });
+
+        const { context, element, document } = loadApp({
+            console: { error: (...args) => errors.push(args.map(String).join(" ")), warn() {}, log() {} },
+            URL: fakeUrl,
+        });
+
+        Object.defineProperty(document, "createElement", {
+            configurable: true,
+            get() {
+                createElReads++;
+                if (createElReads > 1) throw new Error("createElement second read");
+                return function (tag) {
+                    createElThis = this;
+                    return fakeElement(tag);
+                };
+            },
+        });
+
+        element("text-chat").appendChild = (node) => {
+            node.children = [];
+            Object.defineProperty(node, "append", {
+                configurable: true,
+                get() {
+                    lineAppendReads++;
+                    if (lineAppendReads > 1) throw new Error("line.append second read");
+                    return function (...items) {
+                        lineAppendThis = this;
+                        const anchor = items.find((x) => x && typeof x === "object");
+                        if (anchor && (anchor.href === "blob:fail1" || anchor.href === "blob:fail2")) {
+                            throw new Error(`append ${anchor.href} boom`);
+                        }
+                        this.children.push(...items.filter((x) => typeof x !== "string"));
+                    };
+                },
+            });
+            lines.push(node);
+            return node;
+        };
+
+        const manager = {};
+        Object.defineProperty(manager, "getRecordings", {
+            configurable: true,
+            get() {
+                getRecordingsReads++;
+                if (getRecordingsReads > 1) throw new Error("getRecordings second read");
+                return function () {
+                    getRecordingsThis = this;
+                    return ["ok1", "fail1", "fail2", "ok2"];
+                };
+            },
+        });
+        Object.defineProperty(manager, "clearRecordedChunks", {
+            configurable: true,
+            get() {
+                clearReads++;
+                if (clearReads > 1) throw new Error("clearRecordedChunks second read");
+                return function () {
+                    clearThis = this;
+                    clearCalls++;
+                };
+            },
+        });
+        context.AppState.liveVideoOutputManager = manager;
+
+        assert.doesNotThrow(() => context.setAppStatus("disconnected"));
+        assert.equal(getRecordingsReads, 1);
+        assert.equal(getRecordingsThis, manager);
+        assert.equal(clearReads, 1);
+        assert.equal(clearThis, manager);
+        assert.equal(clearCalls, 1);
+        assert.equal(createElReads, 1);
+        assert.equal(createElThis, document);
+        assert.equal(createUrlReads, 1);
+        assert.equal(createUrlThis, fakeUrl);
+        assert.equal(revokeUrlReads, 1);
+        assert.equal(revokeUrlThis, fakeUrl);
+        assert.equal(lineAppendReads, 1);
+        assert.equal(lineAppendThis, lines[0]);
+        assert.deepEqual(created, ["ok1", "fail1", "fail2", "ok2"]);
+        assert.deepEqual(revoked, ["blob:fail1", "blob:fail2"]);
+        assert.equal(lines.length, 1);
+        assert.deepEqual(
+            lines[0].children.map((c) => c.href),
+            ["blob:ok1", "blob:ok2"]
+        );
+        assert.equal(context.ChatState.savedVideoLinks.length, 2);
+        assert.equal(errors.length, 2);
+        assert.match(errors[0], /append blob:fail1 boom/);
+        assert.match(errors[1], /append blob:fail2 boom/);
+    }
+});

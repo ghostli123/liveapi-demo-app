@@ -2391,9 +2391,10 @@ function scrollToBottom(container) {
  * the user has scrolled up to read earlier messages.
  * @param {string} text
  * @param {"user"|"model"|"system"|"error"} kind
+ * @param {{doc: Document, createElement: (tagName: string) => HTMLElement | null}} [dom]
  * @returns {HTMLElement|null} The new line.
  */
-function addMessageToChat(text, kind = "system") {
+function addMessageToChat(text, kind = "system", dom) {
     const textChat = AppUI.getElement("text-chat");
     if (!textChat) return null;
 
@@ -2406,12 +2407,17 @@ function addMessageToChat(text, kind = "system") {
     try {
         const appendFn = textChat.appendChild;
         if (typeof appendFn !== "function") return null;
-        if (typeof document === "undefined" || !document) return null;
-        doc = document;
-        const createFn = doc.createElement;
-        if (typeof createFn !== "function") return null;
+        if (dom && dom.doc && typeof dom.createElement === "function") {
+            doc = dom.doc;
+            createElement = dom.createElement;
+        } else {
+            if (typeof document === "undefined" || !document) return null;
+            doc = document;
+            const createFn = doc.createElement;
+            if (typeof createFn !== "function") return null;
+            createElement = createFn;
+        }
         appendChild = appendFn;
-        createElement = createFn;
     } catch (error) {
         console.error("Failed to append chat message:", error);
         return null;
@@ -3288,72 +3294,82 @@ function setAppStatus(status) {
             const videoOutputManager = AppState.liveVideoOutputManager;
             if (videoOutputManager) {
                 try {
+                    const getRecordings = videoOutputManager.getRecordings;
                     const recordings =
-                        typeof videoOutputManager.getRecordings === "function"
-                            ? videoOutputManager.getRecordings()
-                            : [];
+                        typeof getRecordings === "function" ? getRecordings.call(videoOutputManager) : [];
                     const stamp = Date.now();
                     if (Array.isArray(recordings) && recordings.length === 1) {
                         downloadBlob(recordings[0], `received_video_${stamp}.mp4`);
-                    } else if (
-                        Array.isArray(recordings) &&
-                        recordings.length > 1 &&
-                        typeof document !== "undefined" &&
-                        document &&
-                        typeof document.createElement === "function" &&
-                        typeof URL !== "undefined" &&
-                        URL &&
-                        typeof URL.createObjectURL === "function"
-                    ) {
-                        // Several automatic downloads trigger the browser's
-                        // "download multiple files" prompt; offer links instead.
-                        // Not newSystemMessage: collapsing into an earlier such
-                        // line would replace its text, links included.
-                        const line = addMessageToChat("Saved avatar video:", "system");
-                        if (line && typeof line.append === "function") {
-                            for (let i = 0; i < recordings.length; i++) {
-                                /** @type {string | null} */
-                                let url = null;
-                                let appended = false;
-                                try {
-                                    const link = document.createElement("a");
-                                    if (!link) continue;
-                                    url = URL.createObjectURL(recordings[i]);
-                                    link.href = url;
-                                    link.download = `received_video_${stamp}_part${i + 1}.mp4`;
-                                    link.textContent = `part ${i + 1}`;
-                                    line.append(" ", link);
-                                    appended = true;
+                    } else if (Array.isArray(recordings) && recordings.length > 1) {
+                        const doc = typeof document !== "undefined" && document ? document : null;
+                        const createElement = doc ? doc.createElement : null;
+                        const urlApi = typeof URL !== "undefined" && URL ? URL : null;
+                        const createObjectURL = urlApi ? urlApi.createObjectURL : null;
+                        if (
+                            doc &&
+                            typeof createElement === "function" &&
+                            urlApi &&
+                            typeof createObjectURL === "function"
+                        ) {
+                            // Several automatic downloads trigger the browser's
+                            // "download multiple files" prompt; offer links instead.
+                            // Not newSystemMessage: collapsing into an earlier such
+                            // line would replace its text, links included.
+                            const line = addMessageToChat("Saved avatar video:", "system", { doc, createElement });
+                            const appendToLine = line ? line.append : null;
+                            if (line && typeof appendToLine === "function") {
+                                /** @type {((url: string) => void) | null | undefined} */
+                                let revokeObjectURL;
+                                for (let i = 0; i < recordings.length; i++) {
+                                    /** @type {string | null} */
+                                    let url = null;
+                                    let appended = false;
                                     try {
-                                        if (!Array.isArray(ChatState.savedVideoLinks)) {
-                                            ChatState.savedVideoLinks = [];
-                                        }
-                                        ChatState.savedVideoLinks.push(link);
-                                    } catch {
+                                        const link = /** @type {HTMLAnchorElement | null} */ (
+                                            createElement.call(doc, "a")
+                                        );
+                                        if (!link) continue;
+                                        url = createObjectURL.call(urlApi, recordings[i]);
+                                        link.href = url;
+                                        link.download = `received_video_${stamp}_part${i + 1}.mp4`;
+                                        link.textContent = `part ${i + 1}`;
+                                        appendToLine.call(line, " ", link);
+                                        appended = true;
                                         try {
-                                            const existing = Array.isArray(ChatState.savedVideoLinks)
-                                                ? ChatState.savedVideoLinks
-                                                : [];
-                                            ChatState.savedVideoLinks = [...existing, link];
-                                        } catch (trackError) {
-                                            console.error("Failed to track saved avatar video link:", trackError);
-                                        }
-                                    }
-                                } catch (error) {
-                                    if (url && !appended) {
-                                        try {
-                                            if (
-                                                typeof URL !== "undefined" &&
-                                                URL &&
-                                                typeof URL.revokeObjectURL === "function"
-                                            ) {
-                                                URL.revokeObjectURL(url);
+                                            if (!Array.isArray(ChatState.savedVideoLinks)) {
+                                                ChatState.savedVideoLinks = [];
                                             }
+                                            ChatState.savedVideoLinks.push(link);
                                         } catch {
-                                            // Ignore revocation errors during cleanup.
+                                            try {
+                                                const existing = Array.isArray(ChatState.savedVideoLinks)
+                                                    ? ChatState.savedVideoLinks
+                                                    : [];
+                                                ChatState.savedVideoLinks = [...existing, link];
+                                            } catch (trackError) {
+                                                console.error(
+                                                    "Failed to track saved avatar video link:",
+                                                    trackError
+                                                );
+                                            }
                                         }
+                                    } catch (error) {
+                                        if (url && !appended) {
+                                            try {
+                                                if (revokeObjectURL === undefined) {
+                                                    const revokeFn = urlApi.revokeObjectURL;
+                                                    revokeObjectURL =
+                                                        typeof revokeFn === "function" ? revokeFn : null;
+                                                }
+                                                if (revokeObjectURL) {
+                                                    revokeObjectURL.call(urlApi, url);
+                                                }
+                                            } catch {
+                                                // Ignore revocation errors during cleanup.
+                                            }
+                                        }
+                                        console.error("Failed to save avatar video:", error);
                                     }
-                                    console.error("Failed to save avatar video:", error);
                                 }
                             }
                         }
@@ -3362,8 +3378,9 @@ function setAppStatus(status) {
                     console.error("Failed to save avatar video:", error);
                 } finally {
                     try {
-                        if (typeof videoOutputManager.clearRecordedChunks === "function") {
-                            videoOutputManager.clearRecordedChunks();
+                        const clearRecordedChunks = videoOutputManager.clearRecordedChunks;
+                        if (typeof clearRecordedChunks === "function") {
+                            clearRecordedChunks.call(videoOutputManager);
                         }
                     } catch (error) {
                         console.error("Failed to clear recorded video chunks:", error);
@@ -3393,22 +3410,61 @@ function setAppStatus(status) {
 
 /** Frees the last session's saved-video blobs; their links become plain text. */
 function releaseSavedVideoLinks() {
-    const links = ChatState.savedVideoLinks;
-    ChatState.savedVideoLinks = [];
+    /** @type {unknown} */
+    let links = null;
+    try {
+        links = ChatState.savedVideoLinks;
+    } catch {
+        // Continue to reset ChatState.savedVideoLinks below.
+    }
+    try {
+        ChatState.savedVideoLinks = [];
+    } catch {
+        // Ignore unwritable ChatState.savedVideoLinks.
+    }
     if (!Array.isArray(links)) return;
-    for (const link of links) {
-        if (!link) continue;
-        try {
-            if (typeof URL !== "undefined" && URL && typeof URL.revokeObjectURL === "function") {
-                URL.revokeObjectURL(link.href);
+    /** @type {typeof URL | null} */
+    let urlApi = null;
+    /** @type {((url: string) => void) | null} */
+    let revokeObjectURL = null;
+    try {
+        if (typeof URL !== "undefined" && URL) {
+            urlApi = URL;
+            const revokeFn = urlApi.revokeObjectURL;
+            if (typeof revokeFn === "function") {
+                revokeObjectURL = revokeFn;
             }
+        }
+    } catch {
+        // Continue expiring links even when URL / URL.revokeObjectURL lookup throws.
+    }
+    let length;
+    try {
+        length = links.length;
+    } catch {
+        return;
+    }
+    for (let i = 0; i < length; i++) {
+        /** @type {HTMLAnchorElement | null} */
+        let link;
+        try {
+            link = links[i];
         } catch {
-            // Continue expiring links and releasing remaining blob URLs.
+            continue;
+        }
+        if (!link) continue;
+        if (urlApi && revokeObjectURL) {
+            try {
+                revokeObjectURL.call(urlApi, link.href);
+            } catch {
+                // Continue expiring links and releasing remaining blob URLs.
+            }
         }
         try {
-            if (typeof link.removeAttribute === "function") {
-                link.removeAttribute("href");
-                link.removeAttribute("download");
+            const removeAttribute = link.removeAttribute;
+            if (typeof removeAttribute === "function") {
+                removeAttribute.call(link, "href");
+                removeAttribute.call(link, "download");
             }
             link.textContent = `${link.textContent ?? ""} (expired)`;
         } catch {
