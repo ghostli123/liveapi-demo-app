@@ -2009,8 +2009,12 @@ function startConnectionTimer() {
 function stopConnectionTimer() {
     const timer = connectionTimer;
     connectionTimer = null;
-    if (timer !== null) {
-        clearInterval(timer);
+    if (timer !== null && timer !== undefined) {
+        try {
+            clearInterval(timer);
+        } catch {
+            // Best effort; continue teardown or timer restart even if clearInterval throws.
+        }
     }
 }
 
@@ -2227,7 +2231,13 @@ async function simulateFunctionResponse(funcCall, sessionId, webSocket, call) {
         // Answer anyway: with BLOCKING tools the model waits for a response.
         return { error: message };
     } finally {
-        clearTimeout(timer);
+        if (timer !== null && timer !== undefined) {
+            try {
+                clearTimeout(timer);
+            } catch {
+                // Best effort; preserve the simulated response/error return.
+            }
+        }
     }
 }
 
@@ -3973,9 +3983,14 @@ async function handleRecordClick() {
                 if (cleanedUp) return;
                 cleanedUp = true;
                 stopStreamTracks(recorderStream(activeRecorder) || stream, "voice recording");
-                if (limitTimer !== null) {
-                    clearTimeout(limitTimer);
-                    limitTimer = null;
+                const activeLimitTimer = limitTimer;
+                limitTimer = null;
+                if (activeLimitTimer !== null && activeLimitTimer !== undefined) {
+                    try {
+                        clearTimeout(activeLimitTimer);
+                    } catch {
+                        // Best effort; continue clearing recording state.
+                    }
                 }
                 if (AppState.cancelRecording === cancel) AppState.cancelRecording = null;
                 if (AppState.cleanupRecording === cleanupTake) AppState.cleanupRecording = null;
@@ -4083,7 +4098,15 @@ async function handleRecordClick() {
             if (cleanupTake) {
                 cleanupTake();
             } else {
-                if (limitTimer !== null) clearTimeout(limitTimer);
+                const activeLimitTimer = limitTimer;
+                limitTimer = null;
+                if (activeLimitTimer !== null && activeLimitTimer !== undefined) {
+                    try {
+                        clearTimeout(activeLimitTimer);
+                    } catch {
+                        // Best effort; continue clearing recording state and stopping tracks.
+                    }
+                }
                 if (cancel && AppState.cancelRecording === cancel) AppState.cancelRecording = null;
                 if (recorder && AppState.mediaRecorder === recorder) AppState.mediaRecorder = null;
                 stopStreamTracks(stream, "voice recording");

@@ -159,6 +159,8 @@ function loadApp(globals = {}, { radios = [] } = {}) {
         "turnBtnClick",
         "micOffBtnClick",
         "handleFunctionCallRequest",
+        "startConnectionTimer",
+        "stopConnectionTimer",
         "handleSessionResumptionReconnect",
         "initApplicationManagers",
         "initDOMEventListeners",
@@ -13984,5 +13986,296 @@ test("newUserMessage(), addBrandedVoice(), and setMaterialSelect() guard throwin
         assert.doesNotThrow(() => context.setMaterialSelect([{ id: "x", name: "X" }], select4));
         assert.equal(select4.value, "x");
         assert.equal(errors.length, 0);
+    }
+});
+
+test("stopConnectionTimer(), simulateFunctionResponse(), and handleRecordClick() guard clearInterval/clearTimeout throws and timer ID 0", async () => {
+    // 1. stopConnectionTimer(): timer ID 0 is cleared, null/undefined skipped, and throwing/missing
+    //    clearInterval does not abort stopConnectionTimer(), startConnectionTimer(), SETUP COMPLETE,
+    //    or handleSessionResumptionReconnect().
+    {
+        let nextIntervalId = 0;
+        let returnIntervalId = null;
+        const clearedIntervals = [];
+        let throwClearInterval = false;
+        const { context, element } = loadApp({
+            setInterval: () => (returnIntervalId !== null ? returnIntervalId : nextIntervalId++),
+            clearInterval: (id) => {
+                clearedIntervals.push(id);
+                if (throwClearInterval) throw new Error("clearInterval boom");
+            },
+        });
+
+        // Timer ID 0 is cleared; a second stopConnectionTimer() is a no-op (state cleared first).
+        context.startConnectionTimer();
+        context.stopConnectionTimer();
+        context.stopConnectionTimer();
+        assert.deepEqual(clearedIntervals, [0]);
+
+        // Throwing clearInterval does not escape stopConnectionTimer(), startConnectionTimer(),
+        // SETUP COMPLETE handling, or handleSessionResumptionReconnect().
+        context.startConnectionTimer(); // id 1
+        throwClearInterval = true;
+        assert.doesNotThrow(() => context.stopConnectionTimer());
+        assert.deepEqual(clearedIntervals, [0, 1]);
+        // Timer state was cleared before clearInterval threw, so another stop does not re-invoke it.
+        assert.doesNotThrow(() => context.stopConnectionTimer());
+        assert.deepEqual(clearedIntervals, [0, 1]);
+
+        // startConnectionTimer() calling stopConnectionTimer() with throwing clearInterval still starts a new timer.
+        context.startConnectionTimer(); // id 2
+        assert.doesNotThrow(() => context.startConnectionTimer()); // clears 2 (throws), starts 3
+        assert.deepEqual(clearedIntervals, [0, 1, 2]);
+        assert.equal(element("connection-age").textContent, "0:00");
+
+        // SETUP COMPLETE and handleSessionResumptionReconnect() succeed despite throwing clearInterval.
+        let resumeCalls = 0;
+        context.AppState.geminiLiveApi = {
+            transportMode: "websocket",
+            latestResumptionHandle: "h1",
+            resume: async () => {
+                resumeCalls++;
+            },
+            onErrorMessage() {},
+        };
+        assert.doesNotThrow(() => context.handleReceiveResponse({ type: "SETUP COMPLETE" })); // clears 3 (throws), starts 4
+        assert.deepEqual(clearedIntervals, [0, 1, 2, 3]);
+        await assert.doesNotReject(() => context.handleSessionResumptionReconnect()); // clears 4 (throws)
+        assert.deepEqual(clearedIntervals, [0, 1, 2, 3, 4]);
+        assert.equal(resumeCalls, 1);
+
+        // Undefined/null timer IDs skip clearInterval, and missing clearInterval is guarded.
+        throwClearInterval = false;
+        returnIntervalId = undefined;
+        context.startConnectionTimer();
+        assert.doesNotThrow(() => context.stopConnectionTimer());
+        assert.deepEqual(clearedIntervals, [0, 1, 2, 3, 4]);
+
+        returnIntervalId = null;
+        nextIntervalId = 9;
+        context.startConnectionTimer();
+        delete context.globalThis.clearInterval;
+        assert.doesNotThrow(() => context.stopConnectionTimer());
+    }
+
+    // 2. simulateFunctionResponse() and handleFunctionCallRequest(): timer ID 0 is cleared,
+    //    null/undefined skipped, and throwing/missing clearTimeout preserves { result }, { error },
+    //    and null returns while delivering toolResponse and clearing pendingFunctionCalls.
+    {
+        const clearedTimeouts = [];
+        let nextTimeoutId = 0;
+        let returnTimeoutId = null;
+        let throwClearTimeout = false;
+        const sent = [];
+        const posts = [];
+        const { context } = loadApp({
+            AbortController,
+            setTimeout: () => (returnTimeoutId !== null ? returnTimeoutId : nextTimeoutId++),
+            clearTimeout: (id) => {
+                clearedTimeouts.push(id);
+                if (throwClearTimeout) throw new Error("clearTimeout boom");
+            },
+        });
+        const ws = {};
+        const api = {
+            frUrl: "/api/post_endpoint",
+            sessionId: "s-timer",
+            webSocket: ws,
+            toolBehavior: "BLOCKING",
+            sendPostRequest: () =>
+                new Promise((resolve, reject) => {
+                    posts.push({ resolve, reject });
+                }),
+            sendMessage: (msg) => {
+                sent.push(msg);
+                return true;
+            },
+        };
+        context.AppState.geminiLiveApi = api;
+
+        // Timer ID 0 is cleared on normal completion.
+        const c0 = { controller: new AbortController(), cancelled: false };
+        const p0 = context.simulateFunctionResponse({ id: "f0", name: "fn0", args: {} }, "s-timer", ws, c0);
+        posts[0].resolve({ ok: true });
+        assert.deepEqual(JSON.parse(JSON.stringify(await p0)), { result: { ok: true } });
+        assert.deepEqual(clearedTimeouts, [0]);
+
+        // Throwing clearTimeout preserves { result }, { error }, and null (cancelled) returns.
+        throwClearTimeout = true;
+        const c1 = { controller: new AbortController(), cancelled: false };
+        const p1 = context.simulateFunctionResponse({ id: "f1", name: "fn1", args: {} }, "s-timer", ws, c1);
+        posts[1].resolve({ answer: 42 });
+        assert.deepEqual(JSON.parse(JSON.stringify(await p1)), { result: { answer: 42 } });
+
+        const c2 = { controller: new AbortController(), cancelled: false };
+        const p2 = context.simulateFunctionResponse({ id: "f2", name: "fn2", args: {} }, "s-timer", ws, c2);
+        posts[2].reject(new Error("sim failed"));
+        assert.deepEqual(JSON.parse(JSON.stringify(await p2)), { error: "sim failed" });
+
+        const c3 = { controller: new AbortController(), cancelled: true };
+        const p3 = context.simulateFunctionResponse({ id: "f3", name: "fn3", args: {} }, "s-timer", ws, c3);
+        posts[3].reject(new Error("cancelled"));
+        assert.equal(await p3, null);
+        assert.deepEqual(clearedTimeouts, [0, 1, 2, 3]);
+
+        // Multi-call batch via handleFunctionCallRequest() completes, cleans pendingFunctionCalls
+        // and activeFunctionCalls, and sends toolResponse even when clearTimeout throws.
+        const batch = context.handleFunctionCallRequest([
+            { id: "b1", name: "first", args: { a: 1 } },
+            { id: "b2", name: "second", args: { b: 2 } },
+        ]);
+        posts[4].resolve({ v: 1 });
+        await new Promise((r) => setImmediate(r));
+        posts[5].resolve({ v: 2 });
+        await assert.doesNotReject(() => batch);
+        assert.equal(context.pendingFunctionCalls.size, 0);
+        assert.equal(context.activeFunctionCalls.size, 0);
+        assert.deepEqual(JSON.parse(JSON.stringify(sent)), [
+            {
+                toolResponse: {
+                    functionResponses: [
+                        { id: "b1", name: "first", response: { result: { v: 1 } } },
+                        { id: "b2", name: "second", response: { result: { v: 2 } } },
+                    ],
+                },
+            },
+        ]);
+
+        // Undefined timer ID skips clearTimeout, and missing clearTimeout is guarded.
+        throwClearTimeout = false;
+        returnTimeoutId = undefined;
+        const c4 = { controller: new AbortController(), cancelled: false };
+        const p4 = context.simulateFunctionResponse({ id: "f4", name: "fn4", args: {} }, "s-timer", ws, c4);
+        posts[6].resolve({ ok: "undef" });
+        assert.deepEqual(JSON.parse(JSON.stringify(await p4)), { result: { ok: "undef" } });
+        assert.deepEqual(clearedTimeouts, [0, 1, 2, 3, 4, 5]);
+
+        returnTimeoutId = null;
+        nextTimeoutId = 10;
+        delete context.globalThis.clearTimeout;
+        const c5 = { controller: new AbortController(), cancelled: false };
+        const p5 = context.simulateFunctionResponse({ id: "f5", name: "fn5", args: {} }, "s-timer", ws, c5);
+        posts[7].resolve({ ok: "missing" });
+        assert.deepEqual(JSON.parse(JSON.stringify(await p5)), { result: { ok: "missing" } });
+    }
+
+    // 3. handleRecordClick(): timer ID 0 is cleared, null/undefined skipped, and throwing/missing
+    //    clearTimeout in cleanupTake() does not leak recording state or break error handling or onstop.
+    {
+        const clearedTimeouts = [];
+        let nextTimeoutId = 0;
+        let returnTimeoutId = null;
+        let throwClearTimeout = false;
+        let throwOnStart = false;
+        const recorders = [];
+
+        class RecorderStub {
+            constructor(stream) {
+                this.stream = stream;
+                this.mimeType = "audio/webm";
+                this.state = "inactive";
+                recorders.push(this);
+            }
+            start() {
+                if (throwOnStart) throw new Error("recorder start boom");
+                this.state = "recording";
+            }
+            stop() {
+                this.state = "inactive";
+            }
+        }
+
+        const devices = fakeRecordingDevices();
+        const { context, element } = loadApp({
+            ...devices.globals,
+            MediaRecorder: RecorderStub,
+            Blob,
+            FileReader: FakeFileReader,
+            OfflineAudioContext: fakeOfflineAudioContext(11),
+            setTimeout: () => (returnTimeoutId !== null ? returnTimeoutId : nextTimeoutId++),
+            clearTimeout: (id) => {
+                clearedTimeouts.push(id);
+                if (throwClearTimeout) throw new Error("record clearTimeout boom");
+            },
+        });
+        context.openModal();
+        element("newVoiceName").value = "TimerVoice";
+
+        // 3a. Timer ID 0 is cleared on onstop.
+        const take0 = context.handleRecordClick();
+        devices.prompts[0].grant();
+        await take0;
+        recorders[0].ondataavailable({ data: new Blob([new Uint8Array([1, 2, 3])], { type: "audio/webm" }) });
+        context.AppState.isRecording = false;
+        await assert.doesNotReject(() => recorders[0].onstop());
+        assert.deepEqual(clearedTimeouts, [0]);
+        assert.equal(context.AppState.mediaRecorder, null);
+        assert.equal(context.AppState.cancelRecording, null);
+        assert.equal(context.AppState.cleanupRecording, null);
+        assert.equal(devices.prompts[0].track.stopped, true);
+
+        // 3b. Throwing clearTimeout during recorder.start() failure still cleans state, stops tracks,
+        //     and reports the start error modal without rejecting.
+        context.openModal();
+        element("newVoiceName").value = "FailStartVoice";
+        throwOnStart = true;
+        throwClearTimeout = true;
+        const take1 = context.handleRecordClick();
+        devices.prompts[1].grant();
+        await assert.doesNotReject(() => take1);
+        assert.deepEqual(clearedTimeouts, [0, 1]);
+        assert.equal(context.AppState.isRecording, false);
+        assert.equal(context.AppState.mediaRecorder, null);
+        assert.equal(context.AppState.cancelRecording, null);
+        assert.equal(context.AppState.cleanupRecording, null);
+        assert.equal(devices.prompts[1].track.stopped, true);
+        assert.match(element("dialogMessage").textContent, /recorder start boom/);
+
+        // 3c. Throwing clearTimeout during normal recorder.onstop still clears recording state
+        //     and completes saving the branded voice.
+        throwOnStart = false;
+        element("dialogMessage").textContent = "";
+        const take2 = context.handleRecordClick();
+        devices.prompts[2].grant();
+        await take2;
+        recorders[2].ondataavailable({ data: new Blob([new Uint8Array([4, 5, 6])], { type: "audio/webm" }) });
+        context.AppState.isRecording = false;
+        await assert.doesNotReject(() => recorders[2].onstop());
+        assert.deepEqual(clearedTimeouts, [0, 1, 2]);
+        assert.equal(context.AppState.mediaRecorder, null);
+        assert.equal(context.AppState.cancelRecording, null);
+        assert.equal(context.AppState.cleanupRecording, null);
+        assert.equal(devices.prompts[2].track.stopped, true);
+        assert.equal(context.BrandedVoices.size, 2);
+        assert.match(
+            element("dialogMessage").textContent,
+            /New branded voice "FailStartVoice" has been created and selected\./
+        );
+
+        // 3d. Undefined timer ID skips clearTimeout, and missing clearTimeout is guarded.
+        throwClearTimeout = false;
+        returnTimeoutId = undefined;
+        context.openModal();
+        element("newVoiceName").value = "UndefTimerVoice";
+        const take3 = context.handleRecordClick();
+        devices.prompts[3].grant();
+        await take3;
+        context.AppState.isRecording = false;
+        await assert.doesNotReject(() => recorders[3].onstop());
+        assert.deepEqual(clearedTimeouts, [0, 1, 2]);
+
+        returnTimeoutId = null;
+        nextTimeoutId = 7;
+        delete context.globalThis.clearTimeout;
+        context.openModal();
+        element("newVoiceName").value = "MissingClearVoice";
+        const take4 = context.handleRecordClick();
+        devices.prompts[4].grant();
+        await take4;
+        context.AppState.isRecording = false;
+        await assert.doesNotReject(() => recorders[4].onstop());
+        assert.equal(context.AppState.mediaRecorder, null);
+        assert.equal(context.AppState.cancelRecording, null);
+        assert.equal(context.AppState.cleanupRecording, null);
     }
 });
