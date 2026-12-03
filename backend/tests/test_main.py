@@ -10,6 +10,7 @@ import logging
 import os
 import signal
 import socket
+import struct
 import subprocess
 import sys
 import tempfile
@@ -687,6 +688,120 @@ class ServerTest(unittest.IsolatedAsyncioTestCase):
             "/api/control",
             data=payload,
             headers={"Content-Type": "application/json", "Content-Encoding": "gzip"},
+        )
+        self.assertEqual(resp.status, 200)
+
+    async def test_mid_body_client_abort_without_error_log(self):
+        # A client aborting mid-body under handler_cancellation=False raises
+        # ConnectionResetError from request.json(); _read_json_object catches
+        # ConnectionError so aborted POSTs do not log ERROR tracebacks.
+        host_port = f"{self.client.host}:{self.client.port}".encode()
+        cases = (
+            (
+                "content-length half-close",
+                b"Content-Length: 100\r\n\r\n" + b'{"command":',
+                "eof",
+            ),
+            (
+                "content-length close",
+                b"Content-Length: 100\r\n\r\n" + b'{"command":',
+                "close",
+            ),
+            (
+                "content-length rst",
+                b"Content-Length: 100\r\n\r\n" + b'{"command":',
+                "rst",
+            ),
+            (
+                "chunked half-close",
+                b'Transfer-Encoding: chunked\r\n\r\n5\r\n{"a":\r\n',
+                "eof",
+            ),
+            (
+                "chunked close",
+                b'Transfer-Encoding: chunked\r\n\r\n5\r\n{"a":\r\n',
+                "close",
+            ),
+            (
+                "gzip content-length half-close",
+                b"Content-Encoding: gzip\r\nContent-Length: 100\r\n\r\n\x1f\x8b\x08\x00",
+                "eof",
+            ),
+        )
+        orig_read = main._read_json_object
+        for path in ("/api/control", "/api/post_endpoint"):
+            for name, tail, mode in cases:
+                entered = asyncio.Event()
+                finished = asyncio.Event()
+                results: list[dict | None] = []
+
+                async def tracked_read(
+                    request: web.Request,
+                    _entered=entered,
+                    _finished=finished,
+                    _results=results,
+                ):
+                    _entered.set()
+                    try:
+                        res = await orig_read(request)
+                        _results.append(res)
+                        return res
+                    finally:
+                        _finished.set()
+
+                with (
+                    mock.patch.object(
+                        main, "_read_json_object", side_effect=tracked_read
+                    ),
+                    self.assertNoLogs("aiohttp.server", level="ERROR"),
+                ):
+                    reader, writer = await asyncio.open_connection(
+                        self.client.host, self.client.port
+                    )
+                    try:
+                        writer.write(
+                            f"POST {path} HTTP/1.1\r\nHost: ".encode()
+                            + host_port
+                            + b"\r\nContent-Type: application/json\r\n"
+                            + tail
+                        )
+                        await writer.drain()
+                        await asyncio.wait_for(entered.wait(), timeout=2)
+                        if mode == "eof":
+                            writer.write_eof()
+                            await asyncio.wait_for(finished.wait(), timeout=2)
+                            data = await asyncio.wait_for(reader.read(4096), timeout=2)
+                            self.assertEqual(data, b"", f"{path} {name}")
+                        else:
+                            if mode == "rst":
+                                sock = writer.get_extra_info("socket")
+                                if sock is not None:
+                                    sock.setsockopt(
+                                        socket.SOL_SOCKET,
+                                        socket.SO_LINGER,
+                                        struct.pack("ii", 1, 0),
+                                    )
+                            writer.close()
+                            await writer.wait_closed()
+                            await asyncio.wait_for(finished.wait(), timeout=2)
+                    finally:
+                        writer.close()
+                        await writer.wait_closed()
+                    # Let aiohttp finish closing the request handler before
+                    # assertNoLogs exits.
+                    await asyncio.sleep(0)
+                    await asyncio.sleep(0)
+                self.assertEqual(results, [None], f"{path} {name}")
+
+        # Normal POSTs still succeed after aborted uploads.
+        resp = await self.client.post(
+            "/api/control",
+            json={
+                "command": "connect",
+                "session_id": "s-after-abort",
+                "endpoint": "autopush-common",
+                "location": "us-central1",
+            },
         )
         self.assertEqual(resp.status, 200)
 
