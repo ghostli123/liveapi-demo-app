@@ -11470,3 +11470,295 @@ test("invokeMediaCallback guards throwing and one-shot callback getters across a
         process.off("unhandledRejection", onUnhandled);
     }
 });
+
+test("audio/video teardown helpers isolate clearInterval throws and use single bound reads for one-shot method getters", async () => {
+    const unhandled = [];
+    const onUnhandled = (reason) => unhandled.push(reason);
+    process.on("unhandledRejection", onUnhandled);
+
+    const defineOneShotGetter = (obj, prop, value) => {
+        let reads = 0;
+        Object.defineProperty(obj, prop, {
+            configurable: true,
+            get() {
+                reads++;
+                if (reads > 1) throw new Error(`${prop} read twice`);
+                return value;
+            },
+        });
+        return {
+            get reads() {
+                return reads;
+            },
+        };
+    };
+
+    try {
+        // 1. LiveAudioInputManager.disconnectMicrophone(): skip null/undefined intervals,
+        //    honor timer ID 0, isolate throwing/missing clearInterval, and use single bound reads.
+        for (const mode of ["throw", "missing"]) {
+            const clearCalls = [];
+            const loggedErrors = [];
+            const globals = {
+                console: {
+                    log() {},
+                    warn() {},
+                    error: (...args) => loggedErrors.push(args.map(String).join(" ")),
+                },
+            };
+            if (mode === "throw") {
+                globals.clearInterval = (id) => {
+                    clearCalls.push(id);
+                    throw new Error("clearInterval boom");
+                };
+            }
+            const { LiveAudioInputManager } = loadScript("live-media-manager.js", ["LiveAudioInputManager"], globals);
+
+            // Null/undefined interval must not invoke clearInterval at all.
+            const idleMgr = new LiveAudioInputManager();
+            idleMgr.interval = null;
+            assert.doesNotThrow(() => idleMgr.disconnectMicrophone());
+            idleMgr.interval = undefined;
+            assert.doesNotThrow(() => idleMgr.disconnectMicrophone());
+            assert.deepEqual(clearCalls, []);
+
+            // Active interval (including timer ID 0) with throwing/missing clearInterval still
+            // stops tracks, clears processor.port.onmessage, disconnects processor, and closes AudioContext.
+            for (const timerId of [0, 42]) {
+                const mgr = new LiveAudioInputManager();
+                let trackStopped = 0;
+                const port = { onmessage: () => {} };
+                let disconnectReceiver = null;
+                let disconnectCalls = 0;
+                let closeReceiver = null;
+                let closeCalls = 0;
+
+                const processor = {};
+                const portProbe = defineOneShotGetter(processor, "port", port);
+                const disconnectProbe = defineOneShotGetter(processor, "disconnect", function () {
+                    disconnectCalls++;
+                    disconnectReceiver = this;
+                });
+
+                const audioContext = { state: "running" };
+                const closeProbe = defineOneShotGetter(audioContext, "close", function () {
+                    closeCalls++;
+                    closeReceiver = this;
+                    return Promise.resolve();
+                });
+
+                mgr.interval = timerId;
+                mgr.stream = { getTracks: () => [{ stop: () => trackStopped++ }] };
+                mgr.processor = processor;
+                mgr.audioContext = audioContext;
+
+                assert.doesNotThrow(() => mgr.disconnectMicrophone());
+                assert.equal(mgr.interval, null);
+                assert.equal(mgr.stream, null);
+                assert.equal(mgr.processor, null);
+                assert.equal(mgr.audioContext, null);
+                assert.equal(trackStopped, 1);
+                assert.equal(portProbe.reads, 1);
+                assert.equal(port.onmessage, null);
+                assert.equal(disconnectProbe.reads, 1);
+                assert.equal(disconnectCalls, 1);
+                assert.equal(disconnectReceiver, processor);
+                assert.equal(closeProbe.reads, 1);
+                assert.equal(closeCalls, 1);
+                assert.equal(closeReceiver, audioContext);
+            }
+            if (mode === "throw") {
+                assert.deepEqual(clearCalls, [0, 42]);
+            }
+            assert.deepEqual(loggedErrors, []);
+        }
+
+        // 2. LiveFrameSource._detach() (LiveVideoManager & LiveScreenManager):
+        //    isolate throwing/missing clearInterval (including timer ID 0) and skip null/undefined.
+        for (const mode of ["throw", "missing"]) {
+            const clearCalls = [];
+            const globals = {
+                setInterval: () => 0,
+                console: { log() {}, warn() {}, error() {} },
+            };
+            if (mode === "throw") {
+                globals.clearInterval = (id) => {
+                    clearCalls.push(id);
+                    throw new Error("frame clearInterval boom");
+                };
+            }
+            const { LiveVideoManager, LiveScreenManager } = loadScript(
+                "live-media-manager.js",
+                ["LiveVideoManager", "LiveScreenManager"],
+                globals
+            );
+
+            for (const Manager of [LiveVideoManager, LiveScreenManager]) {
+                let stopped = 0;
+                const stream = {
+                    getTracks: () => [{ stop: () => stopped++ }],
+                    getVideoTracks: () => [{ readyState: "live", addEventListener() {}, stop: () => stopped++ }],
+                };
+                const preview = { srcObject: null };
+                const mgr = new Manager(preview, null);
+                assert.equal(mgr._attach(stream, true), true);
+                assert.equal(mgr.interval, 0);
+                assert.equal(preview.srcObject, stream);
+
+                if (Manager === LiveVideoManager) {
+                    assert.doesNotThrow(() => mgr.stopWebcam());
+                } else {
+                    assert.doesNotThrow(() => mgr.stopCapture());
+                }
+                assert.equal(mgr.interval, null);
+                assert.equal(mgr.stream, null);
+                assert.equal(preview.srcObject, null);
+                assert.equal(stopped, 1, `${Manager.name} (${mode}) must stop tracks even if clearInterval fails`);
+
+                // Calling detach again with null/undefined interval does not call clearInterval.
+                mgr.interval = undefined;
+                assert.doesNotThrow(() => mgr._detach());
+                assert.equal(mgr.interval, null);
+            }
+            if (mode === "throw") {
+                assert.deepEqual(clearCalls, [0, 0]);
+            }
+        }
+
+        // 3. LiveAudioOutputManager.close() & resumeContext(): one-shot disconnect, close, and resume getters.
+        {
+            const loggedErrors = [];
+            const loggedWarns = [];
+            let resumeReceiver = null;
+            let resumeCalls = 0;
+            let closeReceiver = null;
+            let closeCalls = 0;
+            let resumeProbe = null;
+            let closeProbe = null;
+            let createdContext = null;
+
+            class FakeAudioContext {
+                constructor() {
+                    this.state = "suspended";
+                    this.audioWorklet = { addModule: () => new Promise(() => {}) };
+                    createdContext = this;
+                    resumeProbe = defineOneShotGetter(this, "resume", function () {
+                        resumeCalls++;
+                        resumeReceiver = this;
+                        return Promise.resolve();
+                    });
+                    closeProbe = defineOneShotGetter(this, "close", function () {
+                        closeCalls++;
+                        closeReceiver = this;
+                        return Promise.resolve();
+                    });
+                }
+            }
+
+            const { LiveAudioOutputManager } = loadScript("live-media-manager.js", ["LiveAudioOutputManager"], {
+                AudioContext: FakeAudioContext,
+                console: {
+                    log() {},
+                    warn: (...args) => loggedWarns.push(args.map(String).join(" ")),
+                    error: (...args) => loggedErrors.push(args.map(String).join(" ")),
+                },
+            });
+
+            const out = new LiveAudioOutputManager();
+            assert.doesNotThrow(() => out.resumeContext());
+            assert.equal(resumeProbe.reads, 1);
+            assert.equal(resumeCalls, 1);
+            assert.equal(resumeReceiver, createdContext);
+
+            let disconnectReceiver = null;
+            let disconnectCalls = 0;
+            const clearedMessages = [];
+            const workletNode = {
+                onprocessorerror: () => {},
+                port: { postMessage: (msg) => clearedMessages.push(msg) },
+            };
+            const disconnectProbe = defineOneShotGetter(workletNode, "disconnect", function () {
+                disconnectCalls++;
+                disconnectReceiver = this;
+            });
+            out.workletNode = workletNode;
+
+            assert.doesNotThrow(() => out.close());
+            assert.deepEqual(clearedMessages, ["clear"]);
+            assert.equal(disconnectProbe.reads, 1);
+            assert.equal(disconnectCalls, 1);
+            assert.equal(disconnectReceiver, workletNode);
+            assert.equal(closeProbe.reads, 1);
+            assert.equal(closeCalls, 1);
+            assert.equal(closeReceiver, createdContext);
+            assert.deepEqual(loggedErrors, []);
+            assert.deepEqual(loggedWarns, []);
+        }
+
+        // 4. MicLevelMeter.start() & stop(): one-shot context.resume and context.close getters.
+        {
+            let resumeReceiver = null;
+            let resumeCalls = 0;
+            let closeReceiver = null;
+            let closeCalls = 0;
+            let resumeProbe = null;
+            let closeProbe = null;
+            let createdContext = null;
+
+            class FakeAudioContext {
+                constructor() {
+                    this.state = "suspended";
+                    createdContext = this;
+                    resumeProbe = defineOneShotGetter(this, "resume", function () {
+                        resumeCalls++;
+                        resumeReceiver = this;
+                        return Promise.resolve();
+                    });
+                    closeProbe = defineOneShotGetter(this, "close", function () {
+                        closeCalls++;
+                        closeReceiver = this;
+                        return Promise.resolve();
+                    });
+                }
+                createAnalyser() {
+                    return {
+                        fftSize: 512,
+                        getFloatTimeDomainData(arr) {
+                            arr.fill(0);
+                        },
+                    };
+                }
+                createMediaStreamSource() {
+                    return { connect() {} };
+                }
+            }
+
+            const { MicLevelMeter } = loadScript("live-media-manager.js", ["MicLevelMeter"], {
+                AudioContext: FakeAudioContext,
+                requestAnimationFrame: () => 7,
+                cancelAnimationFrame() {},
+                console: { log() {}, warn() {}, error() {} },
+            });
+
+            const levels = [];
+            const meter = new MicLevelMeter((lvl) => levels.push(lvl));
+            assert.doesNotThrow(() => meter.start({ id: "mic-stream" }));
+            assert.equal(resumeProbe.reads, 1);
+            assert.equal(resumeCalls, 1);
+            assert.equal(resumeReceiver, createdContext);
+            assert.equal(levels.length, 2);
+
+            assert.doesNotThrow(() => meter.stop());
+            assert.equal(closeProbe.reads, 1);
+            assert.equal(closeCalls, 1);
+            assert.equal(closeReceiver, createdContext);
+            assert.equal(levels.length, 3);
+            assert.equal(levels[2], 0);
+        }
+
+        await Promise.resolve();
+        assert.equal(unhandled.length, 0);
+    } finally {
+        process.off("unhandledRejection", onUnhandled);
+    }
+});

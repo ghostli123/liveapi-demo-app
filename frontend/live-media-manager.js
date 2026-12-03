@@ -175,8 +175,9 @@ function readAudioContextState(audioContext) {
 function closeAudioContext(audioContext, errorMessage) {
     if (!audioContext || readAudioContextState(audioContext) === "closed") return;
     try {
-        if (typeof audioContext.close !== "function") return;
-        Promise.resolve(audioContext.close()).catch(() => {});
+        const close = audioContext.close;
+        if (typeof close !== "function") return;
+        Promise.resolve(close.call(audioContext)).catch(() => {});
     } catch (error) {
         if (errorMessage) console.error(errorMessage, error);
     }
@@ -299,8 +300,9 @@ class LiveAudioOutputManager {
                 }
             }
             try {
-                if (typeof workletNode.disconnect === "function") {
-                    workletNode.disconnect();
+                const disconnect = /** @type {unknown} */ (workletNode.disconnect);
+                if (typeof disconnect === "function") {
+                    disconnect.call(workletNode);
                 }
             } catch (error) {
                 console.error("Error disconnecting audio output node:", error);
@@ -339,10 +341,11 @@ class LiveAudioOutputManager {
         // Failures are logged where they happen; Connect goes on without sound.
         this.initializeAudioContext().catch(() => {});
         const audioContext = this.audioContext;
-        if (readAudioContextState(audioContext) === "suspended") {
+        if (audioContext && readAudioContextState(audioContext) === "suspended") {
             try {
-                if (audioContext && typeof audioContext.resume === "function") {
-                    Promise.resolve(audioContext.resume()).catch((error) => {
+                const resume = audioContext.resume;
+                if (typeof resume === "function") {
+                    Promise.resolve(resume.call(audioContext)).catch((error) => {
                         console.warn("Could not resume audio playback:", error);
                     });
                 }
@@ -849,21 +852,30 @@ class LiveAudioInputManager {
         this.audioContext = null;
         this.pcmData = [];
 
-        clearInterval(this.interval);
+        const interval = this.interval;
         this.interval = null;
+        if (interval !== null && interval !== undefined) {
+            try {
+                clearInterval(interval);
+            } catch {
+                // Best effort; continue teardown even if clearInterval throws.
+            }
+        }
 
         stopStreamTracks(stream, "microphone");
         if (processor) {
             // Messages the worklet posted before this are still queued; without
             // a handler they don't land in the next connection's pcmData.
             try {
-                if (processor.port) processor.port.onmessage = null;
+                const port = processor.port;
+                if (port) port.onmessage = null;
             } catch (error) {
                 console.error("Error clearing microphone processor message handler", error);
             }
             try {
-                if (typeof processor.disconnect === "function") {
-                    processor.disconnect();
+                const disconnect = /** @type {unknown} */ (processor.disconnect);
+                if (typeof disconnect === "function") {
+                    disconnect.call(processor);
                 }
             } catch (error) {
                 console.error("Error disconnecting microphone processor", error);
@@ -906,8 +918,9 @@ class MicLevelMeter {
             // gesture, so it can start suspended (always in Safari).
             if (readAudioContextState(context) === "suspended") {
                 try {
-                    if (typeof context.resume === "function") {
-                        Promise.resolve(context.resume()).catch(() => {});
+                    const resume = context.resume;
+                    if (typeof resume === "function") {
+                        Promise.resolve(resume.call(context)).catch(() => {});
                     }
                 } catch {
                     // Best effort; the meter still reads silence if resume is blocked.
@@ -1087,10 +1100,14 @@ class LiveFrameSource {
     }
 
     _detach() {
-        if (this.interval !== null && this.interval !== undefined) {
-            const interval = this.interval;
-            this.interval = null;
-            clearInterval(interval);
+        const interval = this.interval;
+        this.interval = null;
+        if (interval !== null && interval !== undefined) {
+            try {
+                clearInterval(interval);
+            } catch {
+                // Best effort; continue teardown even if clearInterval throws.
+            }
         }
         if (!this.stream) return;
         const stream = this.stream;
