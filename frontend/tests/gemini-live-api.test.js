@@ -7248,3 +7248,276 @@ test("connect() closes any prior webRtcManager with markClosed: false so negotia
     await api.connect();
     assert.deepEqual(closes, [{ markClosed: false }]);
 });
+
+test("GeminiLiveAPI guards throwing document.getElementById, callback, and function-declaration getters", () => {
+    // 1. Throwing document.getElementById getter must not abort _teardownSession()/disconnect().
+    {
+        const warnings = [];
+        const clearedTimeouts = [];
+        const clearedIntervals = [];
+        let rtcClosed = 0;
+        let wsClosedCode = null;
+        const { GeminiLiveAPI: API } = loadScript("gemini-live-api.js", ["GeminiLiveAPI"], {
+            console: { warn: (...args) => warnings.push(args.join(" ")), error() {}, log() {} },
+            document: {
+                get getElementById() {
+                    throw new Error("getElementById getter boom");
+                },
+            },
+            WebSocket: { CONNECTING: 0, OPEN: 1 },
+            clearTimeout: (id) => clearedTimeouts.push(id),
+            clearInterval: (id) => clearedIntervals.push(id),
+        });
+        const api = new API("ws://x/ws", "/api/control", "/api/post_endpoint");
+        api.intervalId = 7;
+        api.idleTimer = 11;
+        api.webRtcManager = { close: () => rtcClosed++ };
+        api.webSocket = {
+            readyState: 1,
+            close: (code) => {
+                wsClosedCode = code;
+            },
+        };
+
+        assert.doesNotThrow(() => api.disconnect());
+        assert.deepEqual(clearedIntervals, [7]);
+        assert.ok(clearedTimeouts.includes(11));
+        assert.equal(api.idleTimer, null);
+        assert.equal(rtcClosed, 1);
+        assert.equal(wsClosedCode, 1000);
+        assert.equal(api.webSocket, null);
+        assert.ok(warnings.some((w) => w.includes("upload-speed")));
+        assert.ok(warnings.some((w) => w.includes("download-speed")));
+    }
+
+    // 1b. _setBandwidthText() reads document.getElementById once with document as `this`.
+    {
+        let reads = 0;
+        const seenReceivers = [];
+        const elements = { "upload-speed": { textContent: "" } };
+        const fakeDoc = {
+            get getElementById() {
+                reads++;
+                return function (id) {
+                    seenReceivers.push(this);
+                    return elements[id] || null;
+                };
+            },
+        };
+        const { GeminiLiveAPI: API } = loadScript("gemini-live-api.js", ["GeminiLiveAPI"], {
+            document: fakeDoc,
+        });
+        const api = new API("ws://x/ws", "/api/control", "/api/post_endpoint");
+        api._setBandwidthText("upload-speed", "12.34");
+        assert.equal(reads, 1);
+        assert.equal(seenReceivers[0], fakeDoc);
+        assert.equal(elements["upload-speed"].textContent, "12.34");
+    }
+
+    // 2. Throwing onErrorMessage and onIdleTimeout getters are caught by _reportError/_reportIdleTimeout.
+    {
+        const errors = [];
+        const { GeminiLiveAPI: API } = loadScript("gemini-live-api.js", ["GeminiLiveAPI"], {
+            console: { error: (...args) => errors.push(args.join(" ")), warn() {}, log() {} },
+        });
+        const api = new API("ws://x/ws", "/api/control", "/api/post_endpoint");
+        Object.defineProperty(api, "onErrorMessage", {
+            configurable: true,
+            get() {
+                throw new Error("onErrorMessage getter boom");
+            },
+        });
+        Object.defineProperty(api, "onIdleTimeout", {
+            configurable: true,
+            get() {
+                throw new Error("onIdleTimeout getter boom");
+            },
+        });
+
+        assert.doesNotThrow(() => api._reportError("boom"));
+        assert.doesNotThrow(() => api._reportIdleTimeout("idle"));
+        assert.ok(errors.some((e) => e.includes("onErrorMessage")));
+        assert.ok(errors.some((e) => e.includes("onIdleTimeout")));
+    }
+
+    // 3. Throwing onReceiveResponse getter still runs onConnectionStarted; throwing onConnectionStarted
+    //    or onTransportFallback getters tear down the session and report the error cleanly.
+    {
+        const errors = [];
+        const { GeminiLiveAPI: API } = loadScript("gemini-live-api.js", ["GeminiLiveAPI"], {
+            console: { error: (...args) => errors.push(args.join(" ")), warn() {}, log() {} },
+            setInterval: () => 1,
+            clearTimeout() {},
+            clearInterval() {},
+            WebSocket: { CONNECTING: 0, OPEN: 1 },
+        });
+
+        // 3a. Throwing onReceiveResponse getter does not prevent onConnectionStarted on SETUP COMPLETE.
+        const apiA = new API("ws://x/ws", "/api/control", "/api/post_endpoint");
+        apiA.transportMode = "websocket";
+        apiA.webSocket = { readyState: 1, close() {} };
+        let startedA = 0;
+        let startedReceiver = null;
+        apiA.onConnectionStarted = function () {
+            startedA++;
+            startedReceiver = this;
+        };
+        Object.defineProperty(apiA, "onReceiveResponse", {
+            configurable: true,
+            get() {
+                throw new Error("onReceiveResponse getter boom");
+            },
+        });
+        assert.doesNotThrow(() => apiA.onReceiveMessage({ data: JSON.stringify({ setupComplete: {} }) }));
+        assert.equal(startedA, 1);
+        assert.equal(startedReceiver, apiA);
+        assert.ok(errors.some((e) => e.includes("Error handling SETUP COMPLETE event:")));
+
+        // 3b. Throwing onConnectionStarted getter tears down the session and reports the error.
+        const apiB = new API("ws://x/ws", "/api/control", "/api/post_endpoint");
+        apiB.transportMode = "websocket";
+        let closedB = 0;
+        apiB.webSocket = {
+            readyState: 1,
+            close: () => closedB++,
+        };
+        const reportedB = [];
+        apiB.onErrorMessage = (msg) => reportedB.push(msg);
+        Object.defineProperty(apiB, "onConnectionStarted", {
+            configurable: true,
+            get() {
+                throw new Error("onConnectionStarted getter boom");
+            },
+        });
+        assert.doesNotThrow(() => apiB.onReceiveMessage({ data: JSON.stringify({ setupComplete: {} }) }));
+        assert.equal(closedB, 1);
+        assert.equal(apiB.webSocket, null);
+        assert.equal(reportedB.length, 1);
+        assert.match(reportedB[0], /onConnectionStarted getter boom/);
+
+        // 3c. Throwing onTransportFallback getter on SETUP COMPLETE without answerSdp tears down and reports error;
+        //     a one-shot getter returning a function succeeds without re-reading.
+        const apiC = new API("ws://x/ws", "/api/control", "/api/post_endpoint");
+        apiC.transportMode = "webrtc";
+        let closedC = 0;
+        apiC.webSocket = {
+            readyState: 1,
+            close: () => closedC++,
+        };
+        apiC.webRtcManager = { close() {} };
+        const reportedC = [];
+        apiC.onErrorMessage = (msg) => reportedC.push(msg);
+        Object.defineProperty(apiC, "onTransportFallback", {
+            configurable: true,
+            get() {
+                throw new Error("onTransportFallback getter boom");
+            },
+        });
+        assert.doesNotThrow(() => apiC.onReceiveMessage({ data: JSON.stringify({ setupComplete: {} }) }));
+        assert.equal(closedC, 1);
+        assert.equal(apiC.webSocket, null);
+        assert.equal(reportedC.length, 1);
+        assert.match(reportedC[0], /onTransportFallback getter boom/);
+
+        const apiD = new API("ws://x/ws", "/api/control", "/api/post_endpoint");
+        apiD.transportMode = "webrtc";
+        apiD.webRtcManager = { close() {} };
+        apiD.updateBandwidthUsage = () => {};
+        let fallbackReads = 0;
+        let fallbackCalls = 0;
+        Object.defineProperty(apiD, "onTransportFallback", {
+            configurable: true,
+            get() {
+                fallbackReads++;
+                if (fallbackReads > 1) throw new Error("read twice");
+                return function () {
+                    fallbackCalls++;
+                    assert.equal(this, apiD);
+                    return "ok";
+                };
+            },
+        });
+        assert.equal(apiD.fallBackToWebSocketMedia(), "ok");
+        assert.equal(fallbackReads, 1);
+        assert.equal(fallbackCalls, 1);
+    }
+
+    // 4. Throwing onReconnectNeeded getter on resumable 1001 close cleans up and reports error cleanly.
+    {
+        const clearedTimeouts = [];
+        let createdWs = null;
+        class StubWS {
+            constructor() {
+                this.readyState = 1;
+                createdWs = this;
+            }
+            send() {}
+            close() {}
+        }
+        StubWS.CONNECTING = 0;
+        StubWS.OPEN = 1;
+        const { GeminiLiveAPI: API } = loadScript("gemini-live-api.js", ["GeminiLiveAPI"], {
+            WebSocket: StubWS,
+            URL,
+            setTimeout: () => 99,
+            clearTimeout: (id) => clearedTimeouts.push(id),
+            setInterval: () => 100,
+            clearInterval() {},
+            performance: { now: () => 1000 },
+        });
+        const api = new API("ws://x/ws", "/api/control", "/api/post_endpoint");
+        api.sessionId = "s-1";
+        api.transportMode = "webrtc";
+        api.enableSessionResumption = true;
+        api.latestResumptionHandle = "handle-1";
+        let rtcClosed = 0;
+        api.webRtcManager = { close: () => rtcClosed++ };
+        const reported = [];
+        api.onErrorMessage = (msg) => reported.push(msg);
+        Object.defineProperty(api, "onReconnectNeeded", {
+            configurable: true,
+            get() {
+                throw new Error("onReconnectNeeded getter boom");
+            },
+        });
+
+        api.setupWebSocketToService();
+        api.isSetupComplete = true;
+        api.idleTimer = 55;
+        assert.doesNotThrow(() => createdWs.onclose({ code: 1001, reason: "Server restarting" }));
+        assert.ok(clearedTimeouts.includes(55));
+        assert.equal(api.idleTimer, null);
+        assert.equal(rtcClosed, 2); // Once for keepLocalMedia, once in error handler.
+        assert.equal(reported.length, 1);
+        assert.match(reported[0], /onReconnectNeeded getter boom/);
+    }
+
+    // 5. _functionDeclarations() filters out entries with throwing name getters and reads name once.
+    {
+        const api = new GeminiLiveAPI("ws://x/ws", "/api/control", "/api/post_endpoint");
+        let onceReads = 0;
+        const oneShotValid = {
+            get name() {
+                onceReads++;
+                if (onceReads > 1) throw new Error("name read twice");
+                return "one_shot_fn";
+            },
+        };
+        const throwingEntry = {
+            get name() {
+                throw new Error("name getter boom");
+            },
+        };
+        api.setFunctionCall([throwingEntry, { name: "ok_fn" }, oneShotValid, { name: "   " }]);
+
+        const declarations = api._functionDeclarations();
+        assert.equal(declarations.length, 2);
+        assert.equal(declarations[0].name, "ok_fn");
+        assert.equal(onceReads, 1);
+
+        // _buildToolsConfig() also succeeds without throwing when a throwing entry is present.
+        api.setFunctionCall([throwingEntry, { name: "weather", description: "desc" }]);
+        const tools = api._buildToolsConfig();
+        assert.deepEqual(plain(tools), [{ function_declarations: [{ name: "weather", description: "desc" }] }]);
+    }
+});

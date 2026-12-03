@@ -549,20 +549,25 @@ function runWithErrorHandler(fn, onError) {
 }
 
 /**
- * Calls a user-provided callback with `receiver` as `this`, ignoring
- * non-function overrides and catching synchronous throws or rejected promises
- * so callback failures cannot break cleanup or emit unhandled rejections.
+ * Reads and calls a user-provided callback property on `receiver`, ignoring
+ * non-function overrides and catching throwing getters, synchronous throws, or
+ * rejected promises so callback failures cannot break cleanup or emit unhandled
+ * rejections.
  * @param {object} receiver
- * @param {unknown} callback
- * @param {string} label
+ * @param {string} propertyName
  * @param {...*} args
  */
-function invokeApiCallback(receiver, callback, label, ...args) {
-    if (typeof callback !== "function") return;
+function invokeApiCallback(receiver, propertyName, ...args) {
     runWithErrorHandler(
-        () => callback.apply(receiver, args),
+        () => {
+            const callback = /** @type {Record<string, unknown>} */ (receiver)[propertyName];
+            if (typeof callback === "function") {
+                return callback.apply(receiver, args);
+            }
+            return undefined;
+        },
         (error) => {
-            console.error(`Error in ${label} callback:`, error);
+            console.error(`Error in ${propertyName} callback:`, error);
         }
     );
 }
@@ -1109,20 +1114,22 @@ class GeminiLiveAPI {
 
     /**
      * Reports an error message through `this.onErrorMessage` without letting a
-     * non-function override, synchronous throw, or rejected promise escape.
+     * throwing getter, non-function override, synchronous throw, or rejected
+     * promise escape.
      * @param {string} message
      */
     _reportError(message) {
-        invokeApiCallback(this, this.onErrorMessage, "onErrorMessage", message);
+        invokeApiCallback(this, "onErrorMessage", message);
     }
 
     /**
      * Reports an idle timeout through `this.onIdleTimeout` without letting a
-     * non-function override, synchronous throw, or rejected promise escape.
+     * throwing getter, non-function override, synchronous throw, or rejected
+     * promise escape.
      * @param {string} message
      */
     _reportIdleTimeout(message) {
-        invokeApiCallback(this, this.onIdleTimeout, "onIdleTimeout", message);
+        invokeApiCallback(this, "onIdleTimeout", message);
     }
 
     /**
@@ -1579,20 +1586,30 @@ class GeminiLiveAPI {
                 );
                 if (!ok || !isCurrent()) return;
             }
-            if (typeof this.onReceiveResponse === "function") {
-                runWithErrorHandler(
-                    () => this.onReceiveResponse(message),
-                    (error) => {
-                        console.error(`Error handling ${message.type} event:`, error);
+            runWithErrorHandler(
+                () => {
+                    const onReceiveResponse = this.onReceiveResponse;
+                    if (typeof onReceiveResponse === "function") {
+                        return onReceiveResponse.call(this, message);
                     }
-                );
-            }
+                    return undefined;
+                },
+                (error) => {
+                    console.error(`Error handling ${message.type} event:`, error);
+                }
+            );
             if (!isCurrent()) return;
-            if (message.type === "SETUP COMPLETE" && typeof this.onConnectionStarted === "function") {
+            if (message.type === "SETUP COMPLETE") {
                 // Only now does the server accept input. This runs even if
                 // the handler above failed, or the UI would stay "connecting".
                 const ok = runWithErrorHandler(
-                    () => this.onConnectionStarted(),
+                    () => {
+                        const onConnectionStarted = this.onConnectionStarted;
+                        if (typeof onConnectionStarted === "function") {
+                            return onConnectionStarted.call(this);
+                        }
+                        return undefined;
+                    },
                     (error) => {
                         console.error("Error starting the connection:", error);
                         if (!isCurrent()) return;
@@ -1618,8 +1635,9 @@ class GeminiLiveAPI {
         this.transportMode = "websocket";
         this._closeWebRtcManager();
         this.updateBandwidthUsage();
-        if (typeof this.onTransportFallback === "function") {
-            return this.onTransportFallback();
+        const onTransportFallback = this.onTransportFallback;
+        if (typeof onTransportFallback === "function") {
+            return onTransportFallback.call(this);
         }
         return undefined;
     }
@@ -1708,25 +1726,29 @@ class GeminiLiveAPI {
                 markClosed: this.transportMode === "webrtc",
             });
             if (resumable) {
-                if (typeof this.onReconnectNeeded === "function") {
-                    runWithErrorHandler(
-                        () => this.onReconnectNeeded(),
-                        (error) => {
-                            console.error("Error resuming the session:", error);
-                            if (this.connectAttempt !== connectAttempt || this.webSocket !== null) {
-                                return;
-                            }
-                            this.clearIdleTimer();
-                            this.lastActivityAt = null;
-                            this._closeWebRtcManager({
-                                markClosed: this.transportMode === "webrtc",
-                            });
-                            this._reportError(
-                                `Could not resume the session: ${formatErrorReason(error)}`
-                            );
+                runWithErrorHandler(
+                    () => {
+                        const onReconnectNeeded = this.onReconnectNeeded;
+                        if (typeof onReconnectNeeded === "function") {
+                            return onReconnectNeeded.call(this);
                         }
-                    );
-                }
+                        return undefined;
+                    },
+                    (error) => {
+                        console.error("Error resuming the session:", error);
+                        if (this.connectAttempt !== connectAttempt || this.webSocket !== null) {
+                            return;
+                        }
+                        this.clearIdleTimer();
+                        this.lastActivityAt = null;
+                        this._closeWebRtcManager({
+                            markClosed: this.transportMode === "webrtc",
+                        });
+                        this._reportError(
+                            `Could not resume the session: ${formatErrorReason(error)}`
+                        );
+                    }
+                );
                 return;
             }
             this._reportError(GeminiLiveAPI.describeClose({ code, reason }));
@@ -1778,11 +1800,11 @@ class GeminiLiveAPI {
      * @param {string} text
      */
     _setBandwidthText(id, text) {
-        if (typeof document === "undefined" || !document || typeof document.getElementById !== "function") {
-            return;
-        }
         try {
-            const element = document.getElementById(id);
+            if (typeof document === "undefined" || !document) return;
+            const getById = document.getElementById;
+            if (typeof getById !== "function") return;
+            const element = getById.call(document, id);
             if (element) {
                 element.textContent = text;
             }
@@ -2026,14 +2048,17 @@ class GeminiLiveAPI {
         const entries = Array.isArray(this.functionCallDefinition)
             ? this.functionCallDefinition
             : [this.functionCallDefinition];
-        return entries.filter(
-            (entry) =>
-                Boolean(entry) &&
-                typeof entry === "object" &&
-                !Array.isArray(entry) &&
-                typeof entry.name === "string" &&
-                entry.name.trim().length > 0
-        );
+        return entries.filter((entry) => {
+            if (!entry || typeof entry !== "object" || Array.isArray(entry)) {
+                return false;
+            }
+            try {
+                const name = entry.name;
+                return typeof name === "string" && name.trim().length > 0;
+            } catch {
+                return false;
+            }
+        });
     }
 
     _buildToolsConfig() {
