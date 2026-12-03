@@ -1534,9 +1534,12 @@ class LiveVideoOutputManager {
 
         const MediaSourceClass = getMediaSourceClass();
         let codecSupported = false;
-        if (MediaSourceClass && typeof MediaSourceClass.isTypeSupported === "function") {
+        if (MediaSourceClass) {
             try {
-                codecSupported = Boolean(MediaSourceClass.isTypeSupported(this.codec));
+                const isTypeSupported = MediaSourceClass.isTypeSupported;
+                if (typeof isTypeSupported === "function") {
+                    codecSupported = Boolean(isTypeSupported.call(MediaSourceClass, this.codec));
+                }
             } catch (e) {
                 console.warn("MediaSource.isTypeSupported warning:", e);
             }
@@ -1596,10 +1599,37 @@ class LiveVideoOutputManager {
     }
 
     attachVideoListeners(video) {
-        if (!video || this.videoListenersAttached || typeof video.addEventListener !== "function") return;
+        if (!video || this.videoListenersAttached) return;
+        /** @type {((type: string, listener: () => void) => void) | null} */
+        let addEventListener = null;
+        try {
+            const candidate = video.addEventListener;
+            if (typeof candidate === "function") {
+                addEventListener = candidate;
+            }
+        } catch (e) {
+            console.warn("attachVideoListeners addEventListener warning:", e);
+            return;
+        }
+        if (!addEventListener) return;
+        const bindListener = addEventListener;
         this.videoListenersAttached = true;
 
-        video.addEventListener('waiting', () => {
+        let attached = false;
+        /**
+         * @param {string} type
+         * @param {() => void} listener
+         */
+        const addVideoListener = (type, listener) => {
+            try {
+                bindListener.call(video, type, listener);
+                attached = true;
+            } catch (e) {
+                console.warn(`attachVideoListeners ${type} listener warning:`, e);
+            }
+        };
+
+        addVideoListener('waiting', () => {
             let rawDownloadKBps = 0;
             const downloadSpeedElement = getDocumentElementById('download-speed');
             if (downloadSpeedElement) {
@@ -1623,7 +1653,7 @@ class LiveVideoOutputManager {
             }
         });
 
-        video.addEventListener('playing', () => {
+        addVideoListener('playing', () => {
             const recommendedBitrateElement = getDocumentElementById('recommended-video-bitrate');
             if (recommendedBitrateElement) {
                 try {
@@ -1636,7 +1666,7 @@ class LiveVideoOutputManager {
 
         // After a pause (or blocked autoplay) the playhead is behind the
         // stream; jump to the live edge instead of playing stale video.
-        video.addEventListener('play', () => {
+        addVideoListener('play', () => {
             if (!this.sourceBuffer || this.playbackFailed) return;
             try {
                 if (video.srcObject) return;
@@ -1651,6 +1681,8 @@ class LiveVideoOutputManager {
                 // removed from its MediaSource before processQueue() noticed.
             }
         });
+
+        if (!attached) this.videoListenersAttached = false;
     }
 
     playVideoChunk(base64Chunk, mimeType = "") {
@@ -1677,15 +1709,15 @@ class LiveVideoOutputManager {
                     console.warn("playVideoChunk video parentElement warning:", e);
                 }
             }
-            if (
-                !imgEl &&
-                parentElement &&
-                typeof document !== "undefined" &&
-                document &&
-                typeof document.createElement === "function"
-            ) {
+            if (!imgEl && parentElement) {
                 try {
-                    imgEl = document.createElement("img");
+                    if (typeof document !== "undefined" && document) {
+                        const doc = document;
+                        const createElement = doc.createElement;
+                        if (typeof createElement === "function") {
+                            imgEl = /** @type {HTMLImageElement | null} */ (createElement.call(doc, "img"));
+                        }
+                    }
                 } catch (e) {
                     console.warn("playVideoChunk image create warning:", e);
                     imgEl = null;
@@ -1706,8 +1738,9 @@ class LiveVideoOutputManager {
                         console.warn("playVideoChunk image style init warning:", e);
                     }
                     try {
-                        if (typeof parentElement.appendChild === "function") {
-                            parentElement.appendChild(imgEl);
+                        const appendChild = parentElement.appendChild;
+                        if (typeof appendChild === "function") {
+                            appendChild.call(parentElement, imgEl);
                         }
                     } catch (e) {
                         console.warn("playVideoChunk image append warning:", e);

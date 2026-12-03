@@ -10478,3 +10478,257 @@ test("decodeBase64ToArrayBuffer and encodeBinaryStringToBase64 guard throwing wi
         assert.equal(mgrAllThrow.pcmData.length, 0);
     }
 });
+
+test("LiveVideoOutputManager guards throwing and one-shot method getters in initMediaSource, attachVideoListeners, and playVideoChunk", () => {
+    // 1. initMediaSource(): throwing MediaSourceClass.isTypeSupported getter warns and marks unplayable;
+    //    one-shot isTypeSupported getter is read once with MediaSourceClass as `this`.
+    {
+        const warnings = [];
+        const video = {
+            style: { display: "none" },
+            src: "",
+            addEventListener() {},
+            play: () => Promise.resolve(),
+        };
+        class ThrowingIsTypeMS {
+            addEventListener() {}
+        }
+        Object.defineProperty(ThrowingIsTypeMS, "isTypeSupported", {
+            get() {
+                throw new Error("isTypeSupported getter boom");
+            },
+        });
+        const ctxThrow = loadScript("live-media-manager.js", ["LiveVideoOutputManager"], {
+            window: { MediaSource: ThrowingIsTypeMS },
+            document: { getElementById: (id) => (id === "video_player" ? video : null) },
+            URL: { createObjectURL: () => "blob:never", revokeObjectURL() {} },
+            console: { log() {}, warn: (...args) => warnings.push(args), error() {} },
+        });
+        const mgrThrow = new ctxThrow.LiveVideoOutputManager();
+        assert.doesNotThrow(() => mgrThrow.initMediaSource());
+        assert.match(mgrThrow.unplayableDetail, /Media Source Extensions can't play/);
+        assert.equal(mgrThrow.mediaSource, null);
+        assert.equal(mgrThrow.objectUrl, null);
+        assert.ok(warnings.some((args) => String(args[0]).includes("MediaSource.isTypeSupported warning")));
+
+        let reads = 0;
+        let receiver = null;
+        let seenCodec = null;
+        class OneShotIsTypeMS {
+            addEventListener() {}
+        }
+        Object.defineProperty(OneShotIsTypeMS, "isTypeSupported", {
+            get() {
+                reads++;
+                if (reads > 1) throw new Error("second isTypeSupported read");
+                return function (codec) {
+                    receiver = this;
+                    seenCodec = codec;
+                    return true;
+                };
+            },
+        });
+        const ctxOneShot = loadScript("live-media-manager.js", ["LiveVideoOutputManager"], {
+            window: { MediaSource: OneShotIsTypeMS },
+            document: { getElementById: (id) => (id === "video_player" ? video : null) },
+            URL: { createObjectURL: () => "blob:oneshot", revokeObjectURL() {} },
+        });
+        const mgrOneShot = new ctxOneShot.LiveVideoOutputManager();
+        assert.doesNotThrow(() => mgrOneShot.initMediaSource());
+        assert.equal(reads, 1);
+        assert.equal(receiver, OneShotIsTypeMS);
+        assert.equal(seenCodec, mgrOneShot.codec);
+        assert.equal(mgrOneShot.objectUrl, "blob:oneshot");
+        assert.equal(mgrOneShot.unplayableDetail, null);
+    }
+
+    // 2. attachVideoListeners(): throwing addEventListener getter warns and leaves videoListenersAttached false
+    //    (including inside initMediaSource without revoking objectUrl); one-shot getter binds `this`;
+    //    throwing addEventListener calls are isolated per event.
+    {
+        const warnings = [];
+        const revoked = [];
+        class WorkingMS {
+            static isTypeSupported() {
+                return true;
+            }
+            addEventListener() {}
+        }
+        const throwingGetterVideo = {
+            style: { display: "none" },
+            src: "",
+            play: () => Promise.resolve(),
+        };
+        Object.defineProperty(throwingGetterVideo, "addEventListener", {
+            get() {
+                throw new Error("addEventListener getter boom");
+            },
+        });
+        const ctx = loadScript("live-media-manager.js", ["LiveVideoOutputManager"], {
+            window: { MediaSource: WorkingMS },
+            document: { getElementById: (id) => (id === "video_player" ? throwingGetterVideo : null) },
+            URL: {
+                createObjectURL: () => "blob:attached",
+                revokeObjectURL: (u) => revoked.push(u),
+            },
+            console: { log() {}, warn: (...args) => warnings.push(args), error() {} },
+        });
+        const mgr = new ctx.LiveVideoOutputManager();
+        assert.doesNotThrow(() => mgr.initMediaSource());
+        assert.equal(mgr.objectUrl, "blob:attached");
+        assert.equal(throwingGetterVideo.src, "blob:attached");
+        assert.equal(mgr.videoListenersAttached, false);
+        assert.deepEqual(revoked, []);
+        assert.ok(warnings.some((args) => String(args[0]).includes("attachVideoListeners addEventListener warning")));
+
+        let reads = 0;
+        const receivers = [];
+        const registered = [];
+        const oneShotVideo = {};
+        Object.defineProperty(oneShotVideo, "addEventListener", {
+            get() {
+                reads++;
+                if (reads > 1) throw new Error("second addEventListener read");
+                return function (type) {
+                    receivers.push(this);
+                    registered.push(type);
+                };
+            },
+        });
+        assert.doesNotThrow(() => mgr.attachVideoListeners(oneShotVideo));
+        assert.equal(reads, 1);
+        assert.deepEqual(registered, ["waiting", "playing", "play"]);
+        assert.deepEqual(receivers, [oneShotVideo, oneShotVideo, oneShotVideo]);
+        assert.equal(mgr.videoListenersAttached, true);
+
+        const mgrPartial = new ctx.LiveVideoOutputManager();
+        const partialRegistered = [];
+        assert.doesNotThrow(() =>
+            mgrPartial.attachVideoListeners({
+                addEventListener(type) {
+                    if (type === "waiting") throw new Error("waiting bind failed");
+                    partialRegistered.push(type);
+                },
+            })
+        );
+        assert.deepEqual(partialRegistered, ["playing", "play"]);
+        assert.equal(mgrPartial.videoListenersAttached, true);
+
+        const mgrAllFail = new ctx.LiveVideoOutputManager();
+        assert.doesNotThrow(() =>
+            mgrAllFail.attachVideoListeners({
+                addEventListener() {
+                    throw new Error("bind failed");
+                },
+            })
+        );
+        assert.equal(mgrAllFail.videoListenersAttached, false);
+    }
+
+    // 3. playVideoChunk(): throwing document.createElement or document getter warns and skips image creation
+    //    without escaping; one-shot createElement and appendChild getters bind their receivers once.
+    {
+        const warnings = [];
+        const video = {
+            style: { display: "block" },
+            parentElement: {
+                appendChild() {
+                    throw new Error("should not append");
+                },
+            },
+        };
+        const docThrowCreate = {
+            getElementById: (id) => (id === "video_player" ? video : null),
+        };
+        Object.defineProperty(docThrowCreate, "createElement", {
+            get() {
+                throw new Error("createElement getter boom");
+            },
+        });
+        const ctxThrowCreate = loadScript("live-media-manager.js", ["LiveVideoOutputManager"], {
+            document: docThrowCreate,
+            console: { log() {}, warn: (...args) => warnings.push(args), error() {} },
+        });
+        const mgrThrowCreate = new ctxThrowCreate.LiveVideoOutputManager();
+        assert.doesNotThrow(() => mgrThrowCreate.playVideoChunk("AQID", "image/jpeg"));
+        assert.equal(video.style.display, "none");
+        assert.ok(warnings.some((args) => String(args[0]).includes("playVideoChunk image create warning")));
+
+        // Global document getter throwing during image creation (after getAvatarVideoElement succeeded).
+        const docWarnings = [];
+        let throwDoc = false;
+        const video2 = { style: { display: "block" }, parentElement: { appendChild() {} } };
+        const baseDoc = {
+            getElementById(id) {
+                if (id === "video_player") {
+                    throwDoc = true;
+                    return video2;
+                }
+                return null;
+            },
+        };
+        const ctxThrowDoc = loadScript("live-media-manager.js", ["LiveVideoOutputManager", "globalThis"], {
+            console: { log() {}, warn: (...args) => docWarnings.push(args), error() {} },
+        });
+        Object.defineProperty(ctxThrowDoc.globalThis, "document", {
+            configurable: true,
+            get() {
+                if (throwDoc) throw new Error("late document getter boom");
+                return baseDoc;
+            },
+        });
+        const mgrThrowDoc = new ctxThrowDoc.LiveVideoOutputManager();
+        assert.doesNotThrow(() => mgrThrowDoc.playVideoChunk("AQID", "image/jpeg"));
+        assert.equal(video2.style.display, "none");
+        assert.ok(docWarnings.some((args) => String(args[0]).includes("playVideoChunk image create warning")));
+
+        // One-shot document.createElement and parentElement.appendChild getters are read once with bound `this`.
+        let createReads = 0;
+        let createReceiver = null;
+        let appendReads = 0;
+        let appendReceiver = null;
+        const appended = [];
+        const createdImg = { id: "", style: {}, src: "" };
+        const parentElement = {};
+        Object.defineProperty(parentElement, "appendChild", {
+            get() {
+                appendReads++;
+                if (appendReads > 1) throw new Error("second appendChild read");
+                return function (el) {
+                    appendReceiver = this;
+                    appended.push(el);
+                    return el;
+                };
+            },
+        });
+        const video3 = { style: { display: "block" }, parentElement };
+        const docOneShot = {
+            getElementById: (id) => (id === "video_player" ? video3 : null),
+        };
+        Object.defineProperty(docOneShot, "createElement", {
+            get() {
+                createReads++;
+                if (createReads > 1) throw new Error("second createElement read");
+                return function (tag) {
+                    createReceiver = this;
+                    assert.equal(tag, "img");
+                    return createdImg;
+                };
+            },
+        });
+        const ctxOneShot = loadScript("live-media-manager.js", ["LiveVideoOutputManager"], {
+            document: docOneShot,
+        });
+        const mgrOneShot = new ctxOneShot.LiveVideoOutputManager();
+        assert.doesNotThrow(() => mgrOneShot.playVideoChunk("AQID", "image/png; charset=binary"));
+        assert.equal(createReads, 1);
+        assert.equal(createReceiver, docOneShot);
+        assert.equal(appendReads, 1);
+        assert.equal(appendReceiver, parentElement);
+        assert.deepEqual(appended, [createdImg]);
+        assert.equal(createdImg.id, "avatar_frame_img");
+        assert.equal(createdImg.style.display, "block");
+        assert.equal(createdImg.src, "data:image/png;base64,AQID");
+        assert.equal(video3.style.display, "none");
+    }
+});
