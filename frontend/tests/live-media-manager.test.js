@@ -12470,3 +12470,179 @@ test("MicLevelMeter, LiveFrameSource, and applyG3rtcAttributesToSdp guard one-sh
         assert.equal(G3RtcWebRtcManager.applyG3rtcAttributesToSdp(sdp, throwingLookup), sdp);
     }
 });
+
+test("getAudioContextConstructor, getAudioWorkletNodeConstructor, and LiveAudioOutputManager.initializeAudioContext use single bound reads", async () => {
+    function defineOneShot(target, prop, value) {
+        const probe = { reads: 0 };
+        Object.defineProperty(target, prop, {
+            configurable: true,
+            get() {
+                probe.reads++;
+                return probe.reads === 1 ? value : undefined;
+            },
+        });
+        return probe;
+    }
+
+    // 1. One-shot globalThis.AudioContext and globalThis.AudioWorkletNode getters succeed on a single read.
+    {
+        function GlobalAudioContext() {}
+        function GlobalWorkletNode() {}
+        function WindowAudioContext() {}
+        function WindowWorkletNode() {}
+        const win = { AudioContext: WindowAudioContext, AudioWorkletNode: WindowWorkletNode };
+        const ctx = loadScript(
+            "live-media-manager.js",
+            ["globalThis", "getAudioContextConstructor", "getAudioWorkletNodeConstructor"],
+            { window: win },
+        );
+        const acProbe = defineOneShot(ctx.globalThis, "AudioContext", GlobalAudioContext);
+        const wnProbe = defineOneShot(ctx.globalThis, "AudioWorkletNode", GlobalWorkletNode);
+
+        assert.equal(ctx.getAudioContextConstructor(), GlobalAudioContext);
+        assert.equal(acProbe.reads, 1);
+        assert.equal(ctx.getAudioWorkletNodeConstructor(), GlobalWorkletNode);
+        assert.equal(wnProbe.reads, 1);
+    }
+
+    // 2. One-shot globalThis.window getter resolves window.AudioContext, window.webkitAudioContext, and window.AudioWorkletNode in one read.
+    {
+        function WindowAudioContext() {}
+        function WebkitAudioContext() {}
+        function WindowWorkletNode() {}
+
+        const ctxAudio = loadScript("live-media-manager.js", ["globalThis", "getAudioContextConstructor"]);
+        const winAudioProbe = defineOneShot(ctxAudio.globalThis, "window", { AudioContext: WindowAudioContext });
+        assert.equal(ctxAudio.getAudioContextConstructor(), WindowAudioContext);
+        assert.equal(winAudioProbe.reads, 1);
+
+        const ctxWebkit = loadScript("live-media-manager.js", ["globalThis", "getAudioContextConstructor"]);
+        const webkitWindow = {};
+        Object.defineProperty(webkitWindow, "AudioContext", {
+            configurable: true,
+            get() {
+                throw new Error("window.AudioContext boom");
+            },
+        });
+        const webkitCtorProbe = defineOneShot(webkitWindow, "webkitAudioContext", WebkitAudioContext);
+        const winWebkitProbe = defineOneShot(ctxWebkit.globalThis, "window", webkitWindow);
+        assert.equal(ctxWebkit.getAudioContextConstructor(), WebkitAudioContext);
+        assert.equal(winWebkitProbe.reads, 1);
+        assert.equal(webkitCtorProbe.reads, 1);
+
+        const ctxWorklet = loadScript("live-media-manager.js", ["globalThis", "getAudioWorkletNodeConstructor"]);
+        const wnWindow = {};
+        const wnCtorProbe = defineOneShot(wnWindow, "AudioWorkletNode", WindowWorkletNode);
+        const winWorkletProbe = defineOneShot(ctxWorklet.globalThis, "window", wnWindow);
+        assert.equal(ctxWorklet.getAudioWorkletNodeConstructor(), WindowWorkletNode);
+        assert.equal(winWorkletProbe.reads, 1);
+        assert.equal(wnCtorProbe.reads, 1);
+    }
+
+    // 3. When globalThis.window === globalThis, globalThis.AudioContext / AudioWorkletNode are not re-read on fallback.
+    {
+        function WebkitAudioContext() {}
+        const ctx = loadScript("live-media-manager.js", [
+            "globalThis",
+            "getAudioContextConstructor",
+            "getAudioWorkletNodeConstructor",
+        ]);
+        ctx.globalThis.window = ctx.globalThis;
+        let acReads = 0;
+        let wnReads = 0;
+        Object.defineProperty(ctx.globalThis, "AudioContext", {
+            configurable: true,
+            get() {
+                acReads++;
+                return undefined;
+            },
+        });
+        Object.defineProperty(ctx.globalThis, "AudioWorkletNode", {
+            configurable: true,
+            get() {
+                wnReads++;
+                return undefined;
+            },
+        });
+        const webkitProbe = defineOneShot(ctx.globalThis, "webkitAudioContext", WebkitAudioContext);
+
+        assert.equal(ctx.getAudioContextConstructor(), WebkitAudioContext);
+        assert.equal(acReads, 1);
+        assert.equal(webkitProbe.reads, 1);
+        assert.equal(ctx.getAudioWorkletNodeConstructor(), null);
+        assert.equal(wnReads, 1);
+    }
+
+    // 4. LiveAudioOutputManager.initializeAudioContext() reads audioContext.audioWorklet and audioWorklet.addModule once with bound receiver.
+    {
+        const addModuleCalls = [];
+        let awProbe = null;
+        let addModuleProbe = null;
+        let workletObj = null;
+
+        class FakeAudioContext {
+            constructor() {
+                this.state = "running";
+                this.destination = {};
+                workletObj = {};
+                addModuleProbe = defineOneShot(workletObj, "addModule", function (url) {
+                    addModuleCalls.push({ receiver: this, url });
+                    return Promise.resolve();
+                });
+                awProbe = defineOneShot(this, "audioWorklet", workletObj);
+            }
+            close() {
+                this.state = "closed";
+                return Promise.resolve();
+            }
+        }
+        class FakeWorkletNode {
+            constructor() {
+                this.port = { postMessage() {} };
+            }
+            connect() {}
+            disconnect() {}
+        }
+
+        const { LiveAudioOutputManager } = loadScript("live-media-manager.js", ["LiveAudioOutputManager"], {
+            AudioContext: FakeAudioContext,
+            AudioWorkletNode: FakeWorkletNode,
+            performance: { now: () => 1000 },
+        });
+        const out = new LiveAudioOutputManager();
+        const node = await out.initializeAudioContext();
+        assert.ok(node);
+        assert.equal(awProbe.reads, 1);
+        assert.equal(addModuleProbe.reads, 1);
+        assert.equal(addModuleCalls.length, 1);
+        assert.equal(addModuleCalls[0].receiver, workletObj);
+        assert.equal(addModuleCalls[0].url, "/frontend/pcm-processor.js");
+        out.close();
+    }
+
+    // 5. Non-function audioWorklet.addModule rejects, backs off, and closes the AudioContext.
+    {
+        const closed = [];
+        class FakeAudioContext {
+            constructor() {
+                this.state = "running";
+                this.audioWorklet = { addModule: "not-a-function" };
+            }
+            close() {
+                this.state = "closed";
+                closed.push(this);
+                return Promise.resolve();
+            }
+        }
+
+        const { LiveAudioOutputManager } = loadScript("live-media-manager.js", ["LiveAudioOutputManager"], {
+            AudioContext: FakeAudioContext,
+            performance: { now: () => 1000 },
+        });
+        const out = new LiveAudioOutputManager();
+        await assert.rejects(() => out.initializeAudioContext(), /addModule is not a function/);
+        assert.equal(closed.length, 1);
+        assert.equal(out.audioContext, null);
+        assert.ok(out.failed);
+    }
+});

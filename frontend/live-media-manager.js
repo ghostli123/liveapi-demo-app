@@ -91,25 +91,34 @@ function encodeBinaryStringToBase64(binaryString) {
  */
 function getAudioContextConstructor() {
     try {
-        if (typeof AudioContext === "function") return AudioContext;
+        const ctor = globalThis.AudioContext;
+        if (typeof ctor === "function") return ctor;
     } catch {
         // Fall through to window-scoped lookup.
     }
+    /** @type {(Window & typeof globalThis) | null} */
+    let win = null;
     try {
-        if (typeof window !== "undefined" && window) {
-            const ctor = window.AudioContext;
-            if (typeof ctor === "function") return ctor;
-        }
+        const candidate = globalThis.window;
+        if (candidate) win = candidate;
     } catch {
-        // Fall through to WebKit-prefixed lookup.
+        // Ignore throwing window getter.
     }
-    try {
-        if (typeof window !== "undefined" && window) {
-            const webkitCtor = window.webkitAudioContext;
-            if (typeof webkitCtor === "function") return webkitCtor;
+    if (win) {
+        if (win !== /** @type {unknown} */ (globalThis)) {
+            try {
+                const ctor = win.AudioContext;
+                if (typeof ctor === "function") return ctor;
+            } catch {
+                // Fall through to WebKit-prefixed lookup.
+            }
         }
-    } catch {
-        // Fall through to null.
+        try {
+            const webkitCtor = win.webkitAudioContext;
+            if (typeof webkitCtor === "function") return webkitCtor;
+        } catch {
+            // Fall through to null.
+        }
     }
     return null;
 }
@@ -121,17 +130,26 @@ function getAudioContextConstructor() {
  */
 function getAudioWorkletNodeConstructor() {
     try {
-        if (typeof AudioWorkletNode === "function") return AudioWorkletNode;
+        const ctor = globalThis.AudioWorkletNode;
+        if (typeof ctor === "function") return ctor;
     } catch {
         // Fall through to window-scoped lookup.
     }
+    /** @type {(Window & typeof globalThis) | null} */
+    let win = null;
     try {
-        if (typeof window !== "undefined" && window) {
-            const ctor = window.AudioWorkletNode;
-            if (typeof ctor === "function") return ctor;
-        }
+        const candidate = globalThis.window;
+        if (candidate) win = candidate;
     } catch {
-        return null;
+        // Ignore throwing window getter.
+    }
+    if (win && win !== /** @type {unknown} */ (globalThis)) {
+        try {
+            const ctor = win.AudioWorkletNode;
+            if (typeof ctor === "function") return ctor;
+        } catch {
+            return null;
+        }
     }
     return null;
 }
@@ -391,9 +409,16 @@ class LiveAudioOutputManager {
         // another machine); reject like a failed load rather than throw.
         let loaded;
         try {
-            loaded = audioContext.audioWorklet
-                ? Promise.resolve(audioContext.audioWorklet.addModule("/frontend/pcm-processor.js"))
-                : Promise.reject(new Error("AudioWorklet is unavailable: the page needs HTTPS or localhost"));
+            const audioWorklet = audioContext.audioWorklet;
+            if (audioWorklet) {
+                const addModule = audioWorklet.addModule;
+                if (typeof addModule !== "function") {
+                    throw new TypeError("AudioWorklet.addModule is not a function");
+                }
+                loaded = Promise.resolve(addModule.call(audioWorklet, "/frontend/pcm-processor.js"));
+            } else {
+                loaded = Promise.reject(new Error("AudioWorklet is unavailable: the page needs HTTPS or localhost"));
+            }
         } catch (error) {
             console.error("Could not load the audio player:", error);
             this._closeAudioContext(audioContext);
