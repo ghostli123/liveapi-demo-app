@@ -2852,16 +2852,12 @@ function runCleanupStep(label, step) {
 function endAudioStream() {
     const api = AppState.geminiLiveApi;
     if (!api || !api.isSetupComplete || api.disableDetection || isWebRtcTransport() || !isMicOn()) return;
-    let audioInput = null;
-    if (!AppState.wsAudioStreamActive) {
-        audioInput = AppState.liveAudioInputManager;
-        if (!audioInput?.processor) return;
-    }
+    const audioInput = AppState.liveAudioInputManager;
+    if (!AppState.wsAudioStreamActive && !audioInput?.processor) return;
     runCleanupStep("endAudioStream recordChunk", () => {
-        const manager = audioInput || AppState.liveAudioInputManager;
-        const recordChunk = manager?.recordChunk;
+        const recordChunk = audioInput?.recordChunk;
         if (typeof recordChunk === "function") {
-            recordChunk.call(manager);
+            recordChunk.call(audioInput);
         }
     });
     runCleanupStep("endAudioStream sendAudioStreamEnd", () => {
