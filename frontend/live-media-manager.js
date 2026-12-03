@@ -1172,7 +1172,12 @@ class LiveFrameSource {
             ) {
                 return "";
             }
-            if (typeof ctx.drawImage !== "function" || typeof canvas.toDataURL !== "function") {
+            const drawImage = ctx.drawImage;
+            if (typeof drawImage !== "function") {
+                return "";
+            }
+            const toDataURL = canvas.toDataURL;
+            if (typeof toDataURL !== "function") {
                 return "";
             }
 
@@ -1181,8 +1186,8 @@ class LiveFrameSource {
             const height = Math.max(1, Math.round(videoHeight * scale));
             canvas.width = width;
             canvas.height = height;
-            ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
-            const dataUrl = canvas.toDataURL("image/jpeg", FRAME_JPEG_QUALITY);
+            drawImage.call(ctx, video, 0, 0, width, height);
+            const dataUrl = toDataURL.call(canvas, "image/jpeg", FRAME_JPEG_QUALITY);
             if (typeof dataUrl !== "string") return "";
             const comma = dataUrl.indexOf(",");
             return comma === -1 ? "" : dataUrl.slice(comma + 1).trim();
@@ -2703,39 +2708,43 @@ class G3RtcWebRtcManager {
                 let packetsLost = 0;
                 let framesPerSecond = /** @type {number | null} */ (null);
 
-                if (stats && typeof stats.forEach === "function") {
-                    stats.forEach((report) => {
+                const forEach = stats ? stats.forEach : null;
+                if (typeof forEach === "function") {
+                    forEach.call(stats, (report) => {
                         if (!report || typeof report !== "object") return;
-                        if (report.type === "inbound-rtp") {
+                        const type = report.type;
+                        if (type === "inbound-rtp") {
+                            const received = report.bytesReceived;
                             if (
-                                typeof report.bytesReceived === "number" &&
-                                Number.isFinite(report.bytesReceived) &&
-                                report.bytesReceived >= 0
+                                typeof received === "number" &&
+                                Number.isFinite(received) &&
+                                received >= 0
                             ) {
-                                bytesReceived += report.bytesReceived;
+                                bytesReceived += received;
                                 hasBytesReceived = true;
                             }
-                            if (
-                                typeof report.packetsLost === "number" &&
-                                Number.isFinite(report.packetsLost)
-                            ) {
-                                packetsLost += report.packetsLost;
+                            const lost = report.packetsLost;
+                            if (typeof lost === "number" && Number.isFinite(lost)) {
+                                packetsLost += lost;
                             }
-                            if (
-                                report.kind === "video" &&
-                                typeof report.framesPerSecond === "number" &&
-                                Number.isFinite(report.framesPerSecond) &&
-                                report.framesPerSecond >= 0
-                            ) {
-                                framesPerSecond = report.framesPerSecond;
+                            if (report.kind === "video") {
+                                const fps = report.framesPerSecond;
+                                if (
+                                    typeof fps === "number" &&
+                                    Number.isFinite(fps) &&
+                                    fps >= 0
+                                ) {
+                                    framesPerSecond = fps;
+                                }
                             }
-                        } else if (report.type === "outbound-rtp") {
+                        } else if (type === "outbound-rtp") {
+                            const sent = report.bytesSent;
                             if (
-                                typeof report.bytesSent === "number" &&
-                                Number.isFinite(report.bytesSent) &&
-                                report.bytesSent >= 0
+                                typeof sent === "number" &&
+                                Number.isFinite(sent) &&
+                                sent >= 0
                             ) {
-                                bytesSent += report.bytesSent;
+                                bytesSent += sent;
                                 hasBytesSent = true;
                             }
                         }

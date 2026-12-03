@@ -12806,3 +12806,161 @@ test("getDocumentElementById, revokeObjectUrl, getMediaSourceClass, and playVide
         assert.equal(fakeVideo.style.display, "none");
     }
 });
+
+test("LiveFrameSource.captureFrameB64 and G3RtcWebRtcManager.startStatsPolling use single bound reads", async () => {
+    function defineOneShot(target, prop, value) {
+        const probe = { reads: 0 };
+        Object.defineProperty(target, prop, {
+            configurable: true,
+            get() {
+                probe.reads++;
+                return probe.reads === 1 ? value : undefined;
+            },
+        });
+        return probe;
+    }
+
+    // 1. LiveFrameSource.captureFrameB64() reads ctx.drawImage and canvas.toDataURL once with bound receivers,
+    //    and does not re-read canvas.width / canvas.height after setting them.
+    {
+        const errors = [];
+        const { LiveVideoManager } = loadScript("live-media-manager.js", ["LiveVideoManager"], {
+            console: {
+                log() {},
+                warn() {},
+                error: (...args) => errors.push(args),
+            },
+        });
+
+        const drawCalls = [];
+        const fakeCtx = {};
+        const drawProbe = defineOneShot(fakeCtx, "drawImage", function (...args) {
+            drawCalls.push({ receiver: this, args });
+        });
+
+        let writtenWidth = null;
+        let writtenHeight = null;
+        const toDataUrlCalls = [];
+        const fakeCanvas = {
+            getContext: () => fakeCtx,
+        };
+        Object.defineProperty(fakeCanvas, "width", {
+            configurable: true,
+            set(v) {
+                writtenWidth = v;
+            },
+            get() {
+                throw new Error("canvas.width should not be re-read");
+            },
+        });
+        Object.defineProperty(fakeCanvas, "height", {
+            configurable: true,
+            set(v) {
+                writtenHeight = v;
+            },
+            get() {
+                throw new Error("canvas.height should not be re-read");
+            },
+        });
+        const toDataUrlProbe = defineOneShot(fakeCanvas, "toDataURL", function (...args) {
+            toDataUrlCalls.push({ receiver: this, args });
+            return "data:image/jpeg;base64,QUJD";
+        });
+
+        const fakeVideo = {};
+        const videoWidthProbe = defineOneShot(fakeVideo, "videoWidth", 2048);
+        const videoHeightProbe = defineOneShot(fakeVideo, "videoHeight", 1024);
+
+        const camera = new LiveVideoManager(fakeVideo, fakeCanvas);
+        camera.stream = { id: "s1" };
+        assert.equal(camera.captureFrameB64(), "QUJD");
+        assert.equal(errors.length, 0);
+        assert.equal(videoWidthProbe.reads, 1);
+        assert.equal(videoHeightProbe.reads, 1);
+        assert.equal(drawProbe.reads, 1);
+        assert.equal(toDataUrlProbe.reads, 1);
+        assert.equal(writtenWidth, 1024);
+        assert.equal(writtenHeight, 512);
+        assert.equal(drawCalls.length, 1);
+        assert.equal(drawCalls[0].receiver, fakeCtx);
+        assert.deepEqual(drawCalls[0].args, [fakeVideo, 0, 0, 1024, 512]);
+        assert.equal(toDataUrlCalls.length, 1);
+        assert.equal(toDataUrlCalls[0].receiver, fakeCanvas);
+        assert.deepEqual(toDataUrlCalls[0].args, ["image/jpeg", 0.8]);
+
+        // Short-circuits before reading canvas.toDataURL when ctx.drawImage is missing.
+        const noDrawCanvas = {
+            getContext: () => ({ drawImage: null }),
+        };
+        const skippedToDataUrl = defineOneShot(noDrawCanvas, "toDataURL", () => "data:image/jpeg;base64,AAAA");
+        const camNoDraw = new LiveVideoManager({ videoWidth: 640, videoHeight: 480 }, noDrawCanvas);
+        camNoDraw.stream = { id: "s2" };
+        assert.equal(camNoDraw.captureFrameB64(), "");
+        assert.equal(skippedToDataUrl.reads, 0);
+    }
+
+    // 2. G3RtcWebRtcManager.startStatsPolling() reads stats.forEach once with bound receiver
+    //    and reads each report field once.
+    {
+        const elements = new Map();
+        const element = (id) => {
+            if (!elements.has(id)) elements.set(id, { textContent: "--" });
+            return elements.get(id);
+        };
+        const ticks = [];
+        const warnings = [];
+        let now = 0;
+        const ctx = loadScript("live-media-manager.js", ["G3RtcWebRtcManager"], {
+            document: { getElementById: element },
+            setInterval: (fn) => ticks.push(fn),
+            clearInterval() {},
+            clearTimeout,
+            performance: { now: () => now },
+            console: { warn: (...args) => warnings.push(args.join(" ")), log() {}, error() {} },
+        });
+
+        const inbound = {};
+        const inTypeProbe = defineOneShot(inbound, "type", "inbound-rtp");
+        const inBrProbe = defineOneShot(inbound, "bytesReceived", 4096);
+        const inPlProbe = defineOneShot(inbound, "packetsLost", 3);
+        const inKindProbe = defineOneShot(inbound, "kind", "video");
+        const inFpsProbe = defineOneShot(inbound, "framesPerSecond", 24.5);
+
+        const outbound = {};
+        const outTypeProbe = defineOneShot(outbound, "type", "outbound-rtp");
+        const outBsProbe = defineOneShot(outbound, "bytesSent", 2048);
+
+        const forEachCalls = [];
+        const fakeStats = {};
+        const forEachProbe = defineOneShot(fakeStats, "forEach", function (cb) {
+            forEachCalls.push({ receiver: this });
+            cb(inbound);
+            cb(outbound);
+        });
+
+        const manager = new ctx.G3RtcWebRtcManager(null);
+        manager.pc = { getStats: async () => fakeStats, close() {} };
+        manager.startStatsPolling();
+
+        now = 2000;
+        await ticks[0]();
+
+        assert.deepEqual(warnings, []);
+        assert.equal(forEachProbe.reads, 1);
+        assert.equal(forEachCalls.length, 1);
+        assert.equal(forEachCalls[0].receiver, fakeStats);
+        assert.equal(inTypeProbe.reads, 1);
+        assert.equal(inBrProbe.reads, 1);
+        assert.equal(inPlProbe.reads, 1);
+        assert.equal(inKindProbe.reads, 1);
+        assert.equal(inFpsProbe.reads, 1);
+        assert.equal(outTypeProbe.reads, 1);
+        assert.equal(outBsProbe.reads, 1);
+        assert.equal(element("download-speed").textContent, "2.00");
+        assert.equal(element("upload-speed").textContent, "1.00");
+        assert.equal(element("webrtc-fps").textContent, "24.5");
+        assert.equal(element("webrtc-packet-loss").textContent, "3");
+        assert.equal(manager.lastBytesReceived, 4096);
+        assert.equal(manager.lastBytesSent, 2048);
+    }
+});
