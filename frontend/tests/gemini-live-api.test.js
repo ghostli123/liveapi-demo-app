@@ -8000,3 +8000,468 @@ test("cancelPrepare(), _closeWebRtcManager(), _teardownSession(), and resume() i
         assert.equal(api.cancelResumeClose, null);
     }
 });
+
+test("postWithRetry(), sendMessage(), httpErrorDetail(), and toFunctionDeclarations() guard throwing and one-shot getters", async () => {
+    // 1. postWithRetry(): throwing options getters fall back to defaults (attempts=4, isCurrent=true, signal=undefined),
+    //    primitive options work, explicit null attempts still maps to 1, and one-shot getters are read once.
+    {
+        const timers = [];
+        const { GeminiLiveAPI } = loadScript("gemini-live-api.js", ["GeminiLiveAPI"], {
+            AbortController,
+            setTimeout: (fn) => {
+                timers.push(fn);
+                return timers.length;
+            },
+            clearTimeout() {},
+        });
+        const api = new GeminiLiveAPI("ws://x/ws", "/api/control", "/api/post_endpoint");
+
+        // Throwing signal / isCurrent / attempts getters fall back to defaults instead of rejecting with the getter error.
+        let calls = 0;
+        api.sendPostRequest = async () => {
+            calls++;
+            return { ok: calls };
+        };
+        const throwingSignalOpts = {
+            get signal() {
+                throw new Error("options.signal boom");
+            },
+            get isCurrent() {
+                throw new Error("options.isCurrent boom");
+            },
+            get attempts() {
+                throw new Error("options.attempts boom");
+            },
+        };
+        assert.deepEqual(plain(await api.postWithRetry("/api/control", { a: 1 }, throwingSignalOpts)), { ok: 1 });
+        assert.equal(calls, 1);
+
+        // Throwing attempts getter defaults to 4 retries (matching omitted attempts).
+        timers.length = 0;
+        calls = 0;
+        api.sendPostRequest = async () => {
+            calls++;
+            throw Object.assign(new Error("HTTP 503"), { status: 503 });
+        };
+        const retryPromise = api.postWithRetry("/api/control", { a: 1 }, {
+            get attempts() {
+                throw new Error("attempts boom");
+            },
+        });
+        for (let i = 0; i < 3; i++) {
+            await new Promise((resolve) => setImmediate(resolve));
+            assert.equal(timers.length, 1);
+            timers.shift()();
+        }
+        await assert.rejects(() => retryPromise, /HTTP 503/);
+        assert.equal(calls, 4);
+
+        // Explicit attempts: null still resolves to 1 attempt (not default 4).
+        timers.length = 0;
+        calls = 0;
+        await assert.rejects(() => api.postWithRetry("/api/control", { a: 1 }, { attempts: null }), /HTTP 503/);
+        assert.equal(calls, 1);
+
+        // Primitive options fall back cleanly.
+        calls = 0;
+        api.sendPostRequest = async () => {
+            calls++;
+            return { ok: true };
+        };
+        assert.deepEqual(plain(await api.postWithRetry("/api/control", { a: 1 }, /** @type {any} */ (42))), {
+            ok: true,
+        });
+        assert.equal(calls, 1);
+
+        // One-shot getters on options (attempts, isCurrent, signal) are each read once and respected.
+        let attemptsReads = 0;
+        let isCurrentReads = 0;
+        let signalReads = 0;
+        let seenSignal = null;
+        const controller = new AbortController();
+        api.sendPostRequest = async (_url, _data, opts) => {
+            seenSignal = opts.signal;
+            return { ok: "once" };
+        };
+        const oneShotOpts = {
+            get attempts() {
+                attemptsReads++;
+                return attemptsReads === 1 ? 2 : 0;
+            },
+            get isCurrent() {
+                isCurrentReads++;
+                return isCurrentReads === 1 ? () => true : () => false;
+            },
+            get signal() {
+                signalReads++;
+                return signalReads === 1 ? controller.signal : undefined;
+            },
+        };
+        assert.deepEqual(plain(await api.postWithRetry("/api/control", { a: 1 }, oneShotOpts)), { ok: "once" });
+        assert.equal(attemptsReads, 1);
+        assert.equal(isCurrentReads, 1);
+        assert.equal(signalReads, 1);
+        assert.equal(seenSignal, controller.signal);
+    }
+
+    // 2. sendMessage() (and callers sendTextMessage/sendRealtimeInputMessage/sendAudioStreamEnd):
+    //    throwing webSocket / readyState / global WebSocket / WebSocket.OPEN getters return false,
+    //    non-numeric WebSocket.OPEN does not match undefined readyState, non-function send returns false,
+    //    and one-shot webSocket / send getters work with receiver binding.
+    {
+        const errors = [];
+        const ctx = loadScript("gemini-live-api.js", ["GeminiLiveAPI", "globalThis"], {
+            WebSocket: { OPEN: 1 },
+            console: {
+                log() {},
+                warn() {},
+                error: (...args) => errors.push(args.join(" ")),
+            },
+        });
+        const api = new ctx.GeminiLiveAPI("ws://x/ws", "/api/control", "/api/post_endpoint");
+
+        // Throwing webSocket.readyState getter returns false across sendMessage and its callers.
+        api.webSocket = {
+            get readyState() {
+                throw new Error("readyState boom");
+            },
+            send() {},
+        };
+        assert.equal(api.sendMessage({ hello: "world" }), false);
+        assert.equal(api.sendTextMessage("hi"), false);
+        assert.equal(api.sendRealtimeInputMessage("AAAA", "audio/pcm"), false);
+        assert.equal(api.sendAudioStreamEnd(), false);
+
+        // Throwing this.webSocket getter returns false without escaping.
+        Object.defineProperty(api, "webSocket", {
+            configurable: true,
+            get() {
+                throw new Error("this.webSocket boom");
+            },
+        });
+        assert.equal(api.sendMessage({ hello: "world" }), false);
+
+        // One-shot this.webSocket and webSocket.send getters succeed with receiver binding.
+        let wsReads = 0;
+        let sendReads = 0;
+        let sentPayload = null;
+        let sendReceiver = null;
+        const oneShotWs = {
+            readyState: 1,
+            get send() {
+                sendReads++;
+                return sendReads === 1
+                    ? function (payload) {
+                          sendReceiver = this;
+                          sentPayload = payload;
+                      }
+                    : undefined;
+            },
+        };
+        Object.defineProperty(api, "webSocket", {
+            configurable: true,
+            get() {
+                wsReads++;
+                return wsReads === 1 ? oneShotWs : null;
+            },
+        });
+        assert.equal(api.sendMessage({ ok: 1 }), true);
+        assert.equal(wsReads, 1);
+        assert.equal(sendReads, 1);
+        assert.equal(sendReceiver, oneShotWs);
+        assert.equal(sentPayload, '{"ok":1}');
+
+        // Non-function webSocket.send returns false cleanly.
+        Object.defineProperty(api, "webSocket", {
+            configurable: true,
+            writable: true,
+            value: { readyState: 1, send: null },
+        });
+        assert.equal(api.sendMessage({ ok: 2 }), false);
+
+        // Non-numeric WebSocket.OPEN (undefined) does not match undefined readyState.
+        ctx.globalThis.WebSocket = {};
+        api.webSocket = { readyState: undefined, send() {} };
+        assert.equal(api.sendMessage({ ok: 3 }), false);
+
+        // Throwing WebSocket.OPEN getter returns false.
+        ctx.globalThis.WebSocket = {
+            get OPEN() {
+                throw new Error("WebSocket.OPEN boom");
+            },
+        };
+        api.webSocket = { readyState: 1, send() {} };
+        assert.equal(api.sendMessage({ ok: 4 }), false);
+
+        // Throwing globalThis.WebSocket getter returns false.
+        Object.defineProperty(ctx.globalThis, "WebSocket", {
+            configurable: true,
+            get() {
+                throw new Error("global WebSocket boom");
+            },
+        });
+        assert.equal(api.sendMessage({ ok: 5 }), false);
+        assert.ok(errors.length >= 4);
+    }
+
+    // 3. httpErrorDetail() (direct and via fetchJson()): throwing error/message/status getters fall back cleanly,
+    //    and one-shot getters are read once.
+    {
+        const { GeminiLiveAPI, httpErrorDetail } = loadScript(
+            "gemini-live-api.js",
+            ["GeminiLiveAPI", "httpErrorDetail"],
+            {
+                fetch: async () => ({
+                    ok: false,
+                    status: 502,
+                    statusText: "Bad Gateway",
+                    headers: { get: () => "application/json" },
+                    json: async () => ({
+                        get error() {
+                            throw new Error("error getter boom");
+                        },
+                    }),
+                }),
+            }
+        );
+
+        assert.equal(
+            httpErrorDetail(
+                {
+                    get error() {
+                        throw new Error("error getter boom");
+                    },
+                },
+                "  Bad Gateway  "
+            ),
+            "Bad Gateway"
+        );
+        assert.equal(
+            httpErrorDetail(
+                {
+                    error: {
+                        get message() {
+                            throw new Error("message getter boom");
+                        },
+                        status: "  UNAVAILABLE  ",
+                    },
+                },
+                "Service Unavailable"
+            ),
+            "UNAVAILABLE"
+        );
+        assert.equal(
+            httpErrorDetail(
+                {
+                    error: {
+                        get message() {
+                            throw new Error("message getter boom");
+                        },
+                        get status() {
+                            throw new Error("status getter boom");
+                        },
+                    },
+                },
+                "Service Unavailable"
+            ),
+            "Service Unavailable"
+        );
+        assert.equal(
+            httpErrorDetail(
+                {
+                    error: {
+                        get message() {
+                            throw new Error("message getter boom");
+                        },
+                        get status() {
+                            throw new Error("status getter boom");
+                        },
+                    },
+                },
+                ""
+            ),
+            ""
+        );
+
+        // One-shot getters for error, message, and status are each read once.
+        let errReads = 0;
+        assert.equal(
+            httpErrorDetail(
+                {
+                    get error() {
+                        errReads++;
+                        return errReads === 1 ? "  top-level detail  " : "";
+                    },
+                },
+                "Fallback"
+            ),
+            "top-level detail"
+        );
+        assert.equal(errReads, 1);
+
+        let msgReads = 0;
+        assert.equal(
+            httpErrorDetail(
+                {
+                    error: {
+                        get message() {
+                            msgReads++;
+                            return msgReads === 1 ? "  nested message  " : "";
+                        },
+                    },
+                },
+                "Fallback"
+            ),
+            "nested message"
+        );
+        assert.equal(msgReads, 1);
+
+        let statusReads = 0;
+        assert.equal(
+            httpErrorDetail(
+                {
+                    error: {
+                        get status() {
+                            statusReads++;
+                            return statusReads === 1 ? "  PERMISSION_DENIED  " : "";
+                        },
+                    },
+                },
+                "Fallback"
+            ),
+            "PERMISSION_DENIED"
+        );
+        assert.equal(statusReads, 1);
+
+        // End-to-end through fetchJson(): throws HTTP 502: Bad Gateway instead of getter error.
+        const api = new GeminiLiveAPI("ws://x/ws", "/api/control", "/api/post_endpoint");
+        await assert.rejects(
+            () => api.fetchJson("/api/control", {}),
+            (err) => err.message === "HTTP 502: Bad Gateway" && err.status === 502
+        );
+    }
+
+    // 4. toFunctionDeclarations(): throwing property and array-slot getters do not escape,
+    //    valid siblings are preserved, and one-shot getters are read once.
+    {
+        const declA = { name: "fn_a", description: "a" };
+        const declB = { name: "fn_b", description: "b" };
+
+        // Throwing tools getter falls back to treating input as a single entry/wrapper.
+        const throwingToolsOnly = {
+            get tools() {
+                throw new Error("tools getter boom");
+            },
+        };
+        assert.equal(GeminiLiveAPI.toFunctionDeclarations(throwingToolsOnly).length, 1);
+
+        const throwingToolsWithCamel = {
+            get tools() {
+                throw new Error("tools getter boom");
+            },
+            functionDeclarations: [declA],
+        };
+        assert.deepEqual(plain(GeminiLiveAPI.toFunctionDeclarations(throwingToolsWithCamel)), [declA]);
+
+        // Throwing functionDeclarations still unpacks valid function_declarations (and vice versa).
+        const throwingCamel = {
+            get functionDeclarations() {
+                throw new Error("camel getter boom");
+            },
+            function_declarations: [declA],
+        };
+        assert.deepEqual(plain(GeminiLiveAPI.toFunctionDeclarations(throwingCamel)), [declA]);
+
+        const throwingSnake = {
+            functionDeclarations: [declA],
+            get function_declarations() {
+                throw new Error("snake getter boom");
+            },
+        };
+        assert.deepEqual(plain(GeminiLiveAPI.toFunctionDeclarations(throwingSnake)), [declA]);
+
+        // Throwing type and function getters in unwrap() do not escape.
+        const throwingType = {
+            name: "kept",
+            get type() {
+                throw new Error("type getter boom");
+            },
+        };
+        const typeResult = GeminiLiveAPI.toFunctionDeclarations([throwingType, declA]);
+        assert.equal(typeResult.length, 2);
+        assert.equal(typeResult[0], throwingType);
+        assert.deepEqual(plain(typeResult[1]), declA);
+
+        const throwingFn = {
+            type: "function",
+            get function() {
+                throw new Error("function getter boom");
+            },
+        };
+        const fnResult = GeminiLiveAPI.toFunctionDeclarations([throwingFn, declB]);
+        assert.equal(fnResult.length, 2);
+        assert.equal(fnResult[0], throwingFn);
+        assert.deepEqual(plain(fnResult[1]), declB);
+
+        // Throwing array element getters skip unreadable slots while preserving valid siblings.
+        const hostileArray = [undefined, declA];
+        Object.defineProperty(hostileArray, 0, {
+            enumerable: true,
+            get() {
+                throw new Error("slot 0 boom");
+            },
+        });
+        assert.deepEqual(plain(GeminiLiveAPI.toFunctionDeclarations(hostileArray)), [declA]);
+        assert.deepEqual(plain(GeminiLiveAPI.toFunctionDeclarations({ tools: hostileArray })), [declA]);
+        assert.deepEqual(
+            plain(GeminiLiveAPI.toFunctionDeclarations({ functionDeclarations: hostileArray })),
+            [declA]
+        );
+        assert.deepEqual(
+            plain(GeminiLiveAPI.toFunctionDeclarations({ function_declarations: hostileArray })),
+            [declA]
+        );
+
+        // One-shot getters for tools, functionDeclarations, function_declarations, type, and function are read once.
+        let toolsReads = 0;
+        let camelReads = 0;
+        let snakeReads = 0;
+        let typeReads = 0;
+        let fnReads = 0;
+        const oneShotOpenAi = {
+            get type() {
+                typeReads++;
+                return typeReads === 1 ? "function" : "other";
+            },
+            get function() {
+                fnReads++;
+                return fnReads === 1 ? declA : null;
+            },
+        };
+        const oneShotInput = {
+            get tools() {
+                toolsReads++;
+                return toolsReads === 1
+                    ? [
+                          {
+                              get functionDeclarations() {
+                                  camelReads++;
+                                  return camelReads === 1 ? [oneShotOpenAi] : [];
+                              },
+                              get function_declarations() {
+                                  snakeReads++;
+                                  return snakeReads === 1 ? [declB] : [];
+                              },
+                          },
+                      ]
+                    : [];
+            },
+        };
+        assert.deepEqual(plain(GeminiLiveAPI.toFunctionDeclarations(oneShotInput)), [declA, declB]);
+        assert.equal(toolsReads, 1);
+        assert.equal(camelReads, 1);
+        assert.equal(snakeReads, 1);
+        assert.equal(typeReads, 1);
+        assert.equal(fnReads, 1);
+    }
+});

@@ -414,16 +414,18 @@ function randomId() {
  */
 function httpErrorDetail(receivedData, statusText) {
     if (receivedData && typeof receivedData === "object" && !Array.isArray(receivedData)) {
-        const err = receivedData.error;
+        const err = readErrorProp(receivedData, "error");
         if (typeof err === "string" && err.trim()) {
             return err.trim();
         }
         if (err && typeof err === "object" && !Array.isArray(err)) {
-            if (typeof err.message === "string" && err.message.trim()) {
-                return err.message.trim();
+            const message = readErrorProp(err, "message");
+            if (typeof message === "string" && message.trim()) {
+                return message.trim();
             }
-            if (typeof err.status === "string" && err.status.trim()) {
-                return err.status.trim();
+            const status = readErrorProp(err, "status");
+            if (typeof status === "string" && status.trim()) {
+                return status.trim();
             }
         }
     }
@@ -878,27 +880,55 @@ class GeminiLiveAPI {
      * @returns {Object[]}
      */
     static toFunctionDeclarations(json) {
-        const list = Array.isArray(json) ? json : Array.isArray(json?.tools) ? json.tools : [json];
-        const unwrap = (entry) =>
-            entry &&
-            typeof entry === "object" &&
-            !Array.isArray(entry) &&
-            entry.type === "function" &&
-            entry.function &&
-            typeof entry.function === "object" &&
-            !Array.isArray(entry.function)
-                ? entry.function
-                : entry;
+        /**
+         * @param {any[]} arr
+         * @returns {any[]}
+         */
+        const safeItems = (arr) => {
+            /** @type {any[]} */
+            const items = [];
+            let len;
+            try {
+                len = arr.length;
+            } catch {
+                return items;
+            }
+            for (let i = 0; i < len; i++) {
+                try {
+                    if (i in arr) {
+                        items.push(arr[i]);
+                    }
+                } catch {
+                    // Skip unreadable array slot.
+                }
+            }
+            return items;
+        };
+        let list;
+        if (Array.isArray(json)) {
+            list = safeItems(json);
+        } else {
+            const tools = readErrorProp(json, "tools");
+            list = Array.isArray(tools) ? safeItems(tools) : [json];
+        }
+        const unwrap = (entry) => {
+            if (!entry || typeof entry !== "object" || Array.isArray(entry)) {
+                return entry;
+            }
+            if (readErrorProp(entry, "type") !== "function") {
+                return entry;
+            }
+            const fn = readErrorProp(entry, "function");
+            return fn && typeof fn === "object" && !Array.isArray(fn) ? fn : entry;
+        };
         return list.flatMap((entry) => {
             if (!entry || typeof entry !== "object" || Array.isArray(entry)) {
                 return [entry];
             }
-            const camel = Array.isArray(entry.functionDeclarations)
-                ? entry.functionDeclarations
-                : null;
-            const snake = Array.isArray(entry.function_declarations)
-                ? entry.function_declarations
-                : null;
+            const rawCamel = readErrorProp(entry, "functionDeclarations");
+            const camel = Array.isArray(rawCamel) ? safeItems(rawCamel) : null;
+            const rawSnake = readErrorProp(entry, "function_declarations");
+            const snake = Array.isArray(rawSnake) ? safeItems(rawSnake) : null;
             if (camel || snake) {
                 return [...(camel || []), ...(snake || [])].map(unwrap);
             }
@@ -1557,7 +1587,20 @@ class GeminiLiveAPI {
      * @returns {boolean} Whether the message was sent.
      */
     sendMessage(message) {
-        if (!this.webSocket || this.webSocket.readyState !== WebSocket.OPEN) {
+        let webSocket;
+        let isOpen = false;
+        try {
+            webSocket = this.webSocket;
+            const wsCtor = WebSocket;
+            if (webSocket && typeof webSocket === "object" && wsCtor) {
+                const openState = wsCtor.OPEN;
+                isOpen = typeof openState === "number" && webSocket.readyState === openState;
+            }
+        } catch (error) {
+            console.error("sendMessage(): Failed to check WebSocket state:", error);
+            return false;
+        }
+        if (!webSocket || !isOpen) {
             console.warn("sendMessage(): WebSocket is not open. Cannot send message:", message);
             return false;
         }
@@ -1573,7 +1616,12 @@ class GeminiLiveAPI {
             return false;
         }
         try {
-            this.webSocket.send(payload);
+            const send = webSocket.send;
+            if (typeof send !== "function") {
+                console.warn("sendMessage(): WebSocket.send is not a function.");
+                return false;
+            }
+            send.call(webSocket, payload);
             return true;
         } catch (error) {
             console.error("sendMessage(): Failed to send message:", error);
@@ -2519,7 +2567,10 @@ class GeminiLiveAPI {
      *     those).
      */
     async postWithRetry(url, data, options = {}) {
-        const { attempts = 4, isCurrent, signal } = options || {};
+        const rawAttempts = readErrorProp(options, "attempts");
+        const attempts = rawAttempts === undefined ? 4 : rawAttempts;
+        const isCurrent = readErrorProp(options, "isCurrent");
+        const signal = readErrorProp(options, "signal");
         const checkCurrent = typeof isCurrent === "function" ? isCurrent : () => true;
         const maxAttempts = parseRetryAttempts(attempts);
         let timeouts = 0;
