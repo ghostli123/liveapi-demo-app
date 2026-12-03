@@ -1547,7 +1547,8 @@ async function setAvatarImage(blob, name, attempt) {
     if (!blob || typeof blob !== "object") {
         throw new Error("use a PNG, JPEG or WebP image.");
     }
-    const mimeType = typeof blob.type === "string" ? blob.type.split(";", 1)[0].trim().toLowerCase() : "";
+    const rawType = blob.type;
+    const mimeType = typeof rawType === "string" ? rawType.split(";", 1)[0].trim().toLowerCase() : "";
     if (!AVATAR_IMAGE_TYPES.has(mimeType)) {
         throw new Error("use a PNG, JPEG or WebP image.");
     }
@@ -1599,7 +1600,8 @@ function takeSelectedFile(event) {
 function safeFileName(file) {
     if (!file || typeof file !== "object") return "file";
     try {
-        return typeof file.name === "string" && file.name.trim() ? file.name : "file";
+        const name = file.name;
+        return typeof name === "string" && name.trim() ? name : "file";
     } catch {
         return "file";
     }
@@ -2588,14 +2590,17 @@ function addMessageToChat(text, kind = "system", dom) {
     try {
         const appendFn = textChat.appendChild;
         if (typeof appendFn !== "function") return null;
-        if (dom && dom.doc && typeof dom.createElement === "function") {
-            doc = dom.doc;
-            createElement = dom.createElement;
+        const domDoc = dom ? dom.doc : null;
+        const domCreateFn = dom && domDoc ? dom.createElement : null;
+        if (domDoc && typeof domCreateFn === "function") {
+            doc = domDoc;
+            createElement = domCreateFn;
         } else {
-            if (typeof document === "undefined" || !document) return null;
-            doc = document;
-            const createFn = doc.createElement;
+            const candidateDoc = globalThis.document;
+            if (!candidateDoc) return null;
+            const createFn = candidateDoc.createElement;
             if (typeof createFn !== "function") return null;
+            doc = candidateDoc;
             createElement = createFn;
         }
         appendChild = appendFn;

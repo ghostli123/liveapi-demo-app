@@ -17172,3 +17172,211 @@ test("handleEnvironmentChange(), handleModelChange(), syncTransportForEnvironmen
         assert.ok(warnings.some((w) => w.includes("Could not read preferred transport:")));
     }
 });
+
+test("addMessageToChat(), setAvatarImage(), and safeFileName() use single bound reads", async () => {
+    const defineOneShotValue = (obj, prop, value) => {
+        const state = { reads: 0 };
+        Object.defineProperty(obj, prop, {
+            configurable: true,
+            get() {
+                state.reads++;
+                return state.reads === 1 ? value : undefined;
+            },
+        });
+        return state;
+    };
+    const defineOneShotMethod = (obj, prop, impl = () => {}) => {
+        const state = { reads: 0, calls: 0, receivers: [], argsList: [] };
+        Object.defineProperty(obj, prop, {
+            configurable: true,
+            get() {
+                state.reads++;
+                if (state.reads > 1) return undefined;
+                return function (...args) {
+                    state.calls++;
+                    state.receivers.push(this);
+                    state.argsList.push(args);
+                    return impl.apply(this, args);
+                };
+            },
+        });
+        return state;
+    };
+
+    // 1. addMessageToChat() with explicit dom reads dom.doc, dom.createElement, and textChat.appendChild once
+    //    with explicit receiver binding and never reads globalThis.document inside its try block.
+    {
+        const errors = [];
+        const { context, element } = loadApp({
+            console: { error: (...args) => errors.push(args.join(" ")), warn() {}, log() {} },
+        });
+        const textChat = element("text-chat");
+        const appended = [];
+        const appendState = defineOneShotMethod(textChat, "appendChild", (node) => {
+            appended.push(node);
+            return node;
+        });
+
+        const origGetElement = context.AppUI.getElement;
+        context.AppUI.getElement = (id) => (id === "text-chat" ? textChat : element(id));
+        const globalDocReads = { count: 0 };
+        Object.defineProperty(context.globalThis, "document", {
+            configurable: true,
+            get() {
+                globalDocReads.count++;
+                throw new Error("should not read global document when dom is valid");
+            },
+        });
+
+        const domDoc = {};
+        const dom = {};
+        const domDocState = defineOneShotValue(dom, "doc", domDoc);
+        const domCeState = defineOneShotMethod(dom, "createElement", (tag) => fakeElement(tag));
+
+        const line = context.addMessageToChat("hello from dom", "user", dom);
+        assert.equal(errors.length, 0);
+        assert.equal(globalDocReads.count, 0);
+        assert.equal(domDocState.reads, 1);
+        assert.equal(domCeState.reads, 1);
+        assert.equal(domCeState.calls, 1);
+        assert.deepEqual(domCeState.receivers, [domDoc]);
+        assert.deepEqual(domCeState.argsList, [["p"]]);
+        assert.equal(appendState.reads, 1);
+        assert.equal(appendState.calls, 1);
+        assert.deepEqual(appendState.receivers, [textChat]);
+        assert.ok(line);
+        assert.equal(line.className, "chat-line chat-user");
+        assert.equal(line.textContent, "hello from dom");
+        assert.deepEqual(appended, [line]);
+
+        // Throwing dom.doc or dom.createElement getters log and return null without escaping.
+        const throwingDomDoc = {};
+        Object.defineProperty(throwingDomDoc, "doc", {
+            configurable: true,
+            get() {
+                throw new Error("dom.doc boom");
+            },
+        });
+        Object.defineProperty(textChat, "appendChild", {
+            configurable: true,
+            value: (node) => node,
+        });
+        assert.equal(context.addMessageToChat("throw dom.doc", "system", throwingDomDoc), null);
+        assert.ok(errors.some((e) => e.includes("dom.doc boom")));
+
+        errors.length = 0;
+        const throwingDomCe = { doc: domDoc };
+        Object.defineProperty(throwingDomCe, "createElement", {
+            configurable: true,
+            get() {
+                throw new Error("dom.createElement boom");
+            },
+        });
+        assert.equal(context.addMessageToChat("throw dom.ce", "system", throwingDomCe), null);
+        assert.ok(errors.some((e) => e.includes("dom.createElement boom")));
+        context.AppUI.getElement = origGetElement;
+    }
+
+    // 2. addMessageToChat() without dom reads globalThis.document and doc.createElement once with explicit receiver.
+    {
+        const errors = [];
+        const { context, element } = loadApp({
+            console: { error: (...args) => errors.push(args.join(" ")), warn() {}, log() {} },
+        });
+        const textChat = element("text-chat");
+        const appended = [];
+        const appendState = defineOneShotMethod(textChat, "appendChild", (node) => {
+            appended.push(node);
+            return node;
+        });
+
+        const origGetElement = context.AppUI.getElement;
+        context.AppUI.getElement = (id) => (id === "text-chat" ? textChat : element(id));
+
+        const doc = {};
+        const createElState = defineOneShotMethod(doc, "createElement", (tag) => fakeElement(tag));
+        const docState = defineOneShotValue(context.globalThis, "document", doc);
+
+        const line = context.addMessageToChat("hello from doc", "model");
+        context.AppUI.getElement = origGetElement;
+
+        assert.equal(errors.length, 0);
+        assert.equal(docState.reads, 1);
+        assert.equal(createElState.reads, 1);
+        assert.equal(createElState.calls, 1);
+        assert.deepEqual(createElState.receivers, [doc]);
+        assert.deepEqual(createElState.argsList, [["p"]]);
+        assert.equal(appendState.reads, 1);
+        assert.equal(appendState.calls, 1);
+        assert.deepEqual(appendState.receivers, [textChat]);
+        assert.ok(line);
+        assert.equal(line.className, "chat-line chat-model");
+        assert.equal(line.textContent, "hello from doc");
+        assert.deepEqual(appended, [line]);
+    }
+
+    // 3. setAvatarImage() reads blob.type once and normalizes parameterized/mixed-case MIME types.
+    {
+        class StaticAvatarReader {
+            readAsDataURL() {
+                this.result = "data:image/png;base64,aGVsbG8=";
+                this.onload?.();
+            }
+        }
+        const { context, element } = loadApp({ FileReader: StaticAvatarReader });
+        const blob = {};
+        const typeState = defineOneShotValue(blob, "type", "IMAGE/PNG; charset=utf-8");
+        const sizeState = defineOneShotValue(blob, "size", 128);
+
+        const attempt = ++context.AppState.avatarAttempt;
+        await context.setAvatarImage(blob, "portrait.png", attempt);
+
+        assert.equal(typeState.reads, 1);
+        assert.equal(sizeState.reads, 1);
+        assert.deepEqual(JSON.parse(JSON.stringify(context.AppState.customAvatar)), {
+            image: "aGVsbG8=",
+            mimeType: "image/png",
+        });
+        assert.equal(element("avatarName").textContent, "Avatar: portrait.png");
+        assert.equal(element("avatarStockLink").hidden, false);
+
+        // Throwing blob.type getter rejects cleanly.
+        const throwingBlob = {};
+        Object.defineProperty(throwingBlob, "type", {
+            configurable: true,
+            get() {
+                throw new Error("blob.type boom");
+            },
+        });
+        await assert.rejects(() => context.setAvatarImage(throwingBlob, "bad.png", attempt), /blob\.type boom/);
+    }
+
+    // 4. safeFileName() reads file.name once across valid, blank, non-string, and throwing getters.
+    {
+        const { context } = loadApp();
+
+        const validFile = {};
+        const validState = defineOneShotValue(validFile, "name", "  portrait.png  ");
+        assert.equal(context.safeFileName(validFile), "  portrait.png  ");
+        assert.equal(validState.reads, 1);
+
+        const blankFile = {};
+        const blankState = defineOneShotValue(blankFile, "name", "   ");
+        assert.equal(context.safeFileName(blankFile), "file");
+        assert.equal(blankState.reads, 1);
+
+        const nonStringFile = {};
+        const nonStringState = defineOneShotValue(nonStringFile, "name", 42);
+        assert.equal(context.safeFileName(nonStringFile), "file");
+        assert.equal(nonStringState.reads, 1);
+
+        const throwingFile = {};
+        Object.defineProperty(throwingFile, "name", {
+            configurable: true,
+            get() {
+                throw new Error("file.name boom");
+            },
+        });
+        assert.equal(context.safeFileName(throwingFile), "file");
+    }
+});
