@@ -11925,3 +11925,318 @@ test("G3RtcWebRtcManager guards clearTimeout and clearInterval throws in waitFor
         }
     }
 });
+
+test("LiveVideoOutputManager uses single bound reads for DOM/buffered getters and skips orphan img creation without appendChild", () => {
+    const defineOneShot = (target, prop, value) => {
+        const probe = { reads: 0 };
+        Object.defineProperty(target, prop, {
+            configurable: true,
+            get() {
+                probe.reads++;
+                if (probe.reads > 1) throw new Error(`second ${prop} read`);
+                return value;
+            },
+        });
+        return probe;
+    };
+
+    // 1. hideAvatarFrame(): one-shot imgEl.style and imgEl.removeAttribute getters are read once with bound `this`.
+    {
+        const imgStyle = { display: "block" };
+        const removedAttrs = [];
+        let removeReceiver = null;
+        const imgEl = {};
+        const styleProbe = defineOneShot(imgEl, "style", imgStyle);
+        const removeProbe = defineOneShot(imgEl, "removeAttribute", function (attr) {
+            removeReceiver = this;
+            removedAttrs.push(attr);
+        });
+        const { LiveVideoOutputManager } = loadScript("live-media-manager.js", ["LiveVideoOutputManager"], {
+            document: {
+                getElementById: (id) => (id === "avatar_frame_img" ? imgEl : null),
+            },
+            console: { log() {}, warn() {}, error() {} },
+        });
+        const mgr = new LiveVideoOutputManager();
+        assert.doesNotThrow(() => mgr.hideAvatarFrame());
+        assert.equal(styleProbe.reads, 1);
+        assert.equal(imgStyle.display, "none");
+        assert.equal(removeProbe.reads, 1);
+        assert.equal(removeReceiver, imgEl);
+        assert.deepEqual(removedAttrs, ["src"]);
+    }
+
+    // 2. initMediaSource(): one-shot video.style getter is read once to set display="block".
+    {
+        const videoStyle = { display: "none" };
+        const videoEl = {
+            src: "",
+            addEventListener() {},
+            play: () => Promise.resolve(),
+        };
+        const styleProbe = defineOneShot(videoEl, "style", videoStyle);
+        class FakeMediaSource {
+            static isTypeSupported() {
+                return true;
+            }
+            addEventListener() {}
+        }
+        const { LiveVideoOutputManager } = loadScript("live-media-manager.js", ["LiveVideoOutputManager"], {
+            window: { MediaSource: FakeMediaSource },
+            MediaSource: FakeMediaSource,
+            URL: { createObjectURL: () => "blob:one-shot-init", revokeObjectURL() {} },
+            document: {
+                getElementById: (id) => (id === "video_player" ? videoEl : null),
+            },
+            console: { log() {}, warn() {}, error() {} },
+        });
+        const mgr = new LiveVideoOutputManager();
+        assert.doesNotThrow(() => mgr.initMediaSource());
+        assert.equal(styleProbe.reads, 1);
+        assert.equal(videoStyle.display, "block");
+        assert.equal(videoEl.src, "blob:one-shot-init");
+    }
+
+    // 3. playVideoChunk(): single style reads on newly created & existing imgEl/video, and no orphan <img>
+    //    when parentElement lacks an appendChild function or its appendChild getter throws.
+    {
+        // 3a. Newly created <img>: imgEl.style read once total (init + display="block"), video.style read once.
+        const videoStyle = { display: "block" };
+        const imgStyle = {};
+        const createdImg = { id: "", src: "" };
+        const imgStyleProbe = defineOneShot(createdImg, "style", imgStyle);
+        let appended = 0;
+        const videoEl = {
+            parentElement: {
+                appendChild(el) {
+                    assert.equal(el, createdImg);
+                    appended++;
+                    return el;
+                },
+            },
+        };
+        const videoStyleProbe = defineOneShot(videoEl, "style", videoStyle);
+        const { LiveVideoOutputManager } = loadScript("live-media-manager.js", ["LiveVideoOutputManager"], {
+            document: {
+                getElementById: (id) => (id === "video_player" ? videoEl : null),
+                createElement: (tag) => {
+                    assert.equal(tag, "img");
+                    return createdImg;
+                },
+            },
+            console: { log() {}, warn() {}, error() {} },
+        });
+        const mgr = new LiveVideoOutputManager();
+        assert.doesNotThrow(() => mgr.playVideoChunk("AQID", "image/jpeg"));
+        assert.equal(appended, 1);
+        assert.equal(videoStyleProbe.reads, 1);
+        assert.equal(videoStyle.display, "none");
+        assert.equal(imgStyleProbe.reads, 1);
+        assert.equal(imgStyle.width, "100%");
+        assert.equal(imgStyle.height, "100%");
+        assert.equal(imgStyle.objectFit, "contain");
+        assert.equal(imgStyle.display, "block");
+        assert.equal(createdImg.src, "data:image/jpeg;base64,AQID");
+
+        // 3b. Existing #avatar_frame_img: imgEl.style and video.style read once each.
+        const existingVideoStyle = { display: "block" };
+        const existingImgStyle = { display: "none" };
+        const existingVideo = {};
+        const existingImg = { id: "avatar_frame_img", src: "" };
+        const existingVideoProbe = defineOneShot(existingVideo, "style", existingVideoStyle);
+        const existingImgProbe = defineOneShot(existingImg, "style", existingImgStyle);
+        const ctxExisting = loadScript("live-media-manager.js", ["LiveVideoOutputManager"], {
+            document: {
+                getElementById: (id) => {
+                    if (id === "video_player") return existingVideo;
+                    if (id === "avatar_frame_img") return existingImg;
+                    return null;
+                },
+            },
+            console: { log() {}, warn() {}, error() {} },
+        });
+        const mgrExisting = new ctxExisting.LiveVideoOutputManager();
+        assert.doesNotThrow(() => mgrExisting.playVideoChunk("AQID", "image/png"));
+        assert.equal(existingVideoProbe.reads, 1);
+        assert.equal(existingVideoStyle.display, "none");
+        assert.equal(existingImgProbe.reads, 1);
+        assert.equal(existingImgStyle.display, "block");
+        assert.equal(existingImg.src, "data:image/png;base64,AQID");
+
+        // 3c. parentElement lacking appendChild (or throwing getter): createElement("img") is never called.
+        for (const badParent of [{}, { appendChild: "not-a-function" }, (() => {
+            const p = {};
+            Object.defineProperty(p, "appendChild", {
+                get() {
+                    throw new Error("appendChild getter boom");
+                },
+            });
+            return p;
+        })()]) {
+            let createCount = 0;
+            const noAppendVideo = { style: { display: "block" }, parentElement: badParent };
+            const ctxNoAppend = loadScript("live-media-manager.js", ["LiveVideoOutputManager"], {
+                document: {
+                    getElementById: (id) => (id === "video_player" ? noAppendVideo : null),
+                    createElement: () => {
+                        createCount++;
+                        return { id: "", style: {}, src: "" };
+                    },
+                },
+                console: { log() {}, warn() {}, error() {} },
+            });
+            const mgrNoAppend = new ctxNoAppend.LiveVideoOutputManager();
+            assert.doesNotThrow(() => mgrNoAppend.playVideoChunk("AQID", "image/jpeg"));
+            assert.doesNotThrow(() => mgrNoAppend.playVideoChunk("AQID", "image/jpeg"));
+            assert.equal(createCount, 0);
+            assert.equal(noAppendVideo.style.display, "none");
+        }
+    }
+
+    // 4. trimBuffer(), dropStaleBuffer(), and trimBufferIfLarge(): single sourceBuffer.buffered reads
+    //    and safe handling of null/undefined buffered ranges.
+    {
+        // 4a. trimBufferIfLarge() + trimBuffer() via playVideoChunk() -> processQueue() reads buffered once.
+        const videoEl = { currentTime: 30 };
+        const removed = [];
+        const errors = [];
+        const sb = {
+            updating: false,
+            remove(start, end) {
+                removed.push([start, end]);
+            },
+            appendBuffer() {},
+        };
+        const bufProbe = defineOneShot(sb, "buffered", { length: 1, start: () => 0, end: () => 30 });
+        const { LiveVideoOutputManager } = loadScript("live-media-manager.js", ["LiveVideoOutputManager"], {
+            window: { atob },
+            document: {
+                getElementById: (id) => (id === "video_player" ? videoEl : null),
+            },
+            console: { log() {}, warn() {}, error() {} },
+        });
+        const mgr = new LiveVideoOutputManager();
+        mgr.onPlaybackError = (msg) => errors.push(msg);
+        mgr.initialized = true;
+        mgr.mediaSource = { readyState: "open" };
+        mgr.sourceBuffer = sb;
+
+        assert.doesNotThrow(() => mgr.playVideoChunk("AQID", "video/mp4"));
+        assert.equal(bufProbe.reads, 1);
+        assert.deepEqual(removed, [[0, 20]]);
+        assert.equal(mgr.playbackFailed, false);
+        assert.deepEqual(errors, []);
+
+        // 4b. Direct trimBuffer() reads sourceBuffer.buffered once and trims.
+        const removedTrim = [];
+        const sbTrim = {
+            remove(start, end) {
+                removedTrim.push([start, end]);
+            },
+        };
+        const trimProbe = defineOneShot(sbTrim, "buffered", { length: 1, start: () => 2, end: () => 30 });
+        mgr.sourceBuffer = sbTrim;
+        assert.equal(mgr.trimBuffer(5), true);
+        assert.equal(trimProbe.reads, 1);
+        assert.deepEqual(removedTrim, [[2, 25]]);
+
+        // 4c. Direct dropStaleBuffer() reads sourceBuffer.buffered once, trims, and seeks playhead.
+        videoEl.currentTime = 0;
+        const removedStale = [];
+        const sbStale = {
+            remove(start, end) {
+                removedStale.push([start, end]);
+            },
+        };
+        const staleProbe = defineOneShot(sbStale, "buffered", { length: 1, start: () => 0, end: () => 30 });
+        mgr.sourceBuffer = sbStale;
+        assert.equal(mgr.dropStaleBuffer(), true);
+        assert.equal(staleProbe.reads, 1);
+        assert.deepEqual(removedStale, [[0, 20]]);
+        assert.equal(videoEl.currentTime, 29.7);
+
+        // 4d. Null/undefined buffered returns false cleanly in all three helpers without throwing.
+        for (const emptyBuffered of [null, undefined, { length: 0 }]) {
+            mgr.sourceBuffer = { buffered: emptyBuffered };
+            assert.equal(mgr.trimBuffer(5), false);
+            assert.equal(mgr.dropStaleBuffer(), false);
+            assert.equal(mgr.trimBufferIfLarge(), false);
+        }
+    }
+
+    // 5. resetPlayer(): one-shot getters on imgEl.style, imgEl.removeAttribute, video.style,
+    //    video.getAttribute, video.pause, video.removeAttribute, and video.load all run once with bound `this`.
+    {
+        const imgStyle = { display: "block" };
+        const imgRemoved = [];
+        let imgRemoveReceiver = null;
+        const imgEl = {};
+        const imgStyleProbe = defineOneShot(imgEl, "style", imgStyle);
+        const imgRemoveProbe = defineOneShot(imgEl, "removeAttribute", function (attr) {
+            imgRemoveReceiver = this;
+            imgRemoved.push(attr);
+        });
+
+        const videoStyle = { display: "none" };
+        const videoEvents = [];
+        const receivers = {};
+        const videoEl = {};
+        const videoStyleProbe = defineOneShot(videoEl, "style", videoStyle);
+        const getAttrProbe = defineOneShot(videoEl, "getAttribute", function (attr) {
+            receivers.getAttribute = this;
+            return attr === "src" ? "blob:reset-1" : null;
+        });
+        const pauseProbe = defineOneShot(videoEl, "pause", function () {
+            receivers.pause = this;
+            videoEvents.push("pause");
+        });
+        const removeAttrProbe = defineOneShot(videoEl, "removeAttribute", function (attr) {
+            receivers.removeAttribute = this;
+            videoEvents.push(`removeAttribute:${attr}`);
+        });
+        const loadProbe = defineOneShot(videoEl, "load", function () {
+            receivers.load = this;
+            videoEvents.push("load");
+        });
+
+        const revoked = [];
+        const bitrateEl = { textContent: "1234.56" };
+        const { LiveVideoOutputManager } = loadScript("live-media-manager.js", ["LiveVideoOutputManager"], {
+            document: {
+                getElementById: (id) => {
+                    if (id === "video_player") return videoEl;
+                    if (id === "avatar_frame_img") return imgEl;
+                    if (id === "recommended-video-bitrate") return bitrateEl;
+                    return null;
+                },
+            },
+            URL: {
+                revokeObjectURL: (url) => revoked.push(url),
+            },
+            console: { log() {}, warn() {}, error() {} },
+        });
+        const mgr = new LiveVideoOutputManager();
+        mgr.objectUrl = "blob:reset-1";
+        assert.doesNotThrow(() => mgr.resetPlayer());
+
+        assert.equal(imgStyleProbe.reads, 1);
+        assert.equal(imgStyle.display, "none");
+        assert.equal(imgRemoveProbe.reads, 1);
+        assert.equal(imgRemoveReceiver, imgEl);
+        assert.deepEqual(imgRemoved, ["src"]);
+
+        assert.equal(videoStyleProbe.reads, 1);
+        assert.equal(videoStyle.display, "block");
+        assert.equal(getAttrProbe.reads, 1);
+        assert.equal(pauseProbe.reads, 1);
+        assert.equal(removeAttrProbe.reads, 1);
+        assert.equal(loadProbe.reads, 1);
+        assert.equal(receivers.getAttribute, videoEl);
+        assert.equal(receivers.pause, videoEl);
+        assert.equal(receivers.removeAttribute, videoEl);
+        assert.equal(receivers.load, videoEl);
+        assert.deepEqual(videoEvents, ["pause", "removeAttribute:src", "load"]);
+        assert.deepEqual(revoked, ["blob:reset-1"]);
+        assert.equal(bitrateEl.textContent, "--");
+    }
+});

@@ -1523,13 +1523,15 @@ class LiveVideoOutputManager {
         const imgEl = getAvatarFrameElement();
         if (!imgEl) return;
         try {
-            if (imgEl.style) imgEl.style.display = "none";
+            const style = imgEl.style;
+            if (style) style.display = "none";
         } catch (e) {
             console.warn("hideAvatarFrame style warning:", e);
         }
         try {
             // Not `src = ""`, which resolves to the page URL and fires an image error event.
-            if (typeof imgEl.removeAttribute === "function") imgEl.removeAttribute("src");
+            const removeAttribute = imgEl.removeAttribute;
+            if (typeof removeAttribute === "function") removeAttribute.call(imgEl, "src");
         } catch (e) {
             console.warn("hideAvatarFrame removeAttribute warning:", e);
         }
@@ -1604,7 +1606,8 @@ class LiveVideoOutputManager {
             mediaSource.addEventListener('error', e => console.error('MediaSource error', e));
 
             try {
-                if (video.style) video.style.display = "block";
+                const style = video.style;
+                if (style) style.display = "block";
             } catch (e) {
                 console.warn("initMediaSource video style warning:", e);
             }
@@ -1735,48 +1738,64 @@ class LiveVideoOutputManager {
                     console.warn("playVideoChunk video parentElement warning:", e);
                 }
             }
+            /** @type {CSSStyleDeclaration | null} */
+            let imgStyle = null;
+            let imgStyleRead = false;
             if (!imgEl && parentElement) {
+                /** @type {((node: Node) => Node) | null} */
+                let appendChild = null;
                 try {
-                    if (typeof document !== "undefined" && document) {
-                        const doc = document;
-                        const createElement = doc.createElement;
-                        if (typeof createElement === "function") {
-                            imgEl = /** @type {HTMLImageElement | null} */ (createElement.call(doc, "img"));
-                        }
+                    const candidate = parentElement.appendChild;
+                    if (typeof candidate === "function") {
+                        appendChild = candidate;
                     }
                 } catch (e) {
-                    console.warn("playVideoChunk image create warning:", e);
-                    imgEl = null;
+                    console.warn("playVideoChunk image append warning:", e);
                 }
-                if (imgEl) {
+                if (appendChild) {
                     try {
-                        imgEl.id = "avatar_frame_img";
-                    } catch (e) {
-                        console.warn("playVideoChunk image id init warning:", e);
-                    }
-                    try {
-                        if (imgEl.style) {
-                            imgEl.style.width = "100%";
-                            imgEl.style.height = "100%";
-                            imgEl.style.objectFit = "contain";
+                        if (typeof document !== "undefined" && document) {
+                            const doc = document;
+                            const createElement = doc.createElement;
+                            if (typeof createElement === "function") {
+                                imgEl = /** @type {HTMLImageElement | null} */ (createElement.call(doc, "img"));
+                            }
                         }
                     } catch (e) {
-                        console.warn("playVideoChunk image style init warning:", e);
-                    }
-                    try {
-                        const appendChild = parentElement.appendChild;
-                        if (typeof appendChild === "function") {
-                            appendChild.call(parentElement, imgEl);
-                        }
-                    } catch (e) {
-                        console.warn("playVideoChunk image append warning:", e);
+                        console.warn("playVideoChunk image create warning:", e);
                         imgEl = null;
+                    }
+                    if (imgEl) {
+                        try {
+                            imgEl.id = "avatar_frame_img";
+                        } catch (e) {
+                            console.warn("playVideoChunk image id init warning:", e);
+                        }
+                        try {
+                            imgStyleRead = true;
+                            imgStyle = imgEl.style;
+                            if (imgStyle) {
+                                imgStyle.width = "100%";
+                                imgStyle.height = "100%";
+                                imgStyle.objectFit = "contain";
+                            }
+                        } catch (e) {
+                            console.warn("playVideoChunk image style init warning:", e);
+                        }
+                        try {
+                            appendChild.call(parentElement, imgEl);
+                        } catch (e) {
+                            console.warn("playVideoChunk image append warning:", e);
+                            imgEl = null;
+                            imgStyle = null;
+                        }
                     }
                 }
             }
             if (video) {
                 try {
-                    if (video.style) video.style.display = "none";
+                    const style = video.style;
+                    if (style) style.display = "none";
                 } catch (e) {
                     console.warn("playVideoChunk video style warning:", e);
                 }
@@ -1784,7 +1803,8 @@ class LiveVideoOutputManager {
             if (imgEl) {
                 const frameMime = /^image\/[a-z0-9.+-]+$/.test(mime) ? mime : "image/jpeg";
                 try {
-                    if (imgEl.style) imgEl.style.display = "block";
+                    const style = imgStyleRead ? imgStyle : imgEl.style;
+                    if (style) style.display = "block";
                 } catch (e) {
                     console.warn("playVideoChunk image style warning:", e);
                 }
@@ -1854,17 +1874,21 @@ class LiveVideoOutputManager {
 
     /**
      * Removes played video older than keepSeconds before the playhead.
+     * @param {number} keepSeconds
+     * @param {TimeRanges | null} [bufferedRanges] - Already-read sourceBuffer.buffered, if available.
      * @returns {boolean} Whether a removal started (wait for updateend).
      */
-    trimBuffer(keepSeconds) {
+    trimBuffer(keepSeconds, bufferedRanges = null) {
         const video = getAvatarVideoElement();
         const sourceBuffer = this.sourceBuffer;
-        if (!video || !sourceBuffer || sourceBuffer.buffered.length === 0) return false;
-        const buffered = sourceBuffer.buffered;
+        if (!video || !sourceBuffer) return false;
+        const buffered = bufferedRanges || sourceBuffer.buffered;
+        if (!buffered || buffered.length === 0) return false;
+        const bufferStart = buffered.start(0);
         const removeEnd = video.currentTime - keepSeconds;
-        if (removeEnd <= buffered.start(0)) return false;
+        if (removeEnd <= bufferStart) return false;
         try {
-            sourceBuffer.remove(buffered.start(0), removeEnd);
+            sourceBuffer.remove(bufferStart, removeEnd);
             return true;
         } catch (e) {
             console.warn("Error trimming video buffer:", e);
@@ -1928,13 +1952,15 @@ class LiveVideoOutputManager {
     dropStaleBuffer() {
         const video = getAvatarVideoElement();
         const sourceBuffer = this.sourceBuffer;
-        if (!video || !sourceBuffer || sourceBuffer.buffered.length === 0) return false;
+        if (!video || !sourceBuffer) return false;
         const buffered = sourceBuffer.buffered;
+        if (!buffered || buffered.length === 0) return false;
+        const bufferStart = buffered.start(0);
         const liveEdge = buffered.end(buffered.length - 1);
         const removeEnd = liveEdge - VIDEO_BACK_BUFFER_S;
-        if (removeEnd <= buffered.start(0)) return false;
+        if (removeEnd <= bufferStart) return false;
         try {
-            sourceBuffer.remove(buffered.start(0), removeEnd);
+            sourceBuffer.remove(bufferStart, removeEnd);
         } catch (e) {
             console.warn("Error dropping stale video:", e);
             return false;
@@ -1948,10 +1974,11 @@ class LiveVideoOutputManager {
     trimBufferIfLarge() {
         const video = getAvatarVideoElement();
         const sourceBuffer = this.sourceBuffer;
-        if (!video || !sourceBuffer || sourceBuffer.buffered.length === 0) return false;
+        if (!video || !sourceBuffer) return false;
         const buffered = sourceBuffer.buffered;
+        if (!buffered || buffered.length === 0) return false;
         if (video.currentTime - buffered.start(0) < 2 * VIDEO_BACK_BUFFER_S) return false;
-        return this.trimBuffer(VIDEO_BACK_BUFFER_S);
+        return this.trimBuffer(VIDEO_BACK_BUFFER_S, buffered);
     }
 
     /**
@@ -2050,7 +2077,8 @@ class LiveVideoOutputManager {
         const video = getAvatarVideoElement();
         if (video) {
             try {
-                if (video.style) video.style.display = "block";
+                const style = video.style;
+                if (style) style.display = "block";
             } catch (e) {
                 console.warn("resetPlayer video style warning:", e);
             }
@@ -2060,9 +2088,10 @@ class LiveVideoOutputManager {
             let hasMatchingSrc = false;
             if (objectUrl) {
                 try {
+                    const getAttribute = video.getAttribute;
                     hasMatchingSrc =
-                        typeof video.getAttribute === "function"
-                            ? video.getAttribute("src") === objectUrl
+                        typeof getAttribute === "function"
+                            ? getAttribute.call(video, "src") === objectUrl
                             : video.src === objectUrl;
                 } catch (e) {
                     console.warn("resetPlayer video src check warning:", e);
@@ -2070,18 +2099,21 @@ class LiveVideoOutputManager {
             }
             if (hasMatchingSrc) {
                 try {
-                    if (typeof video.pause === "function") video.pause();
+                    const pause = video.pause;
+                    if (typeof pause === "function") pause.call(video);
                 } catch (e) {
                     console.warn("resetPlayer video pause warning:", e);
                 }
                 try {
                     // Not `src = ""`, which makes Firefox try to load the page as media.
-                    if (typeof video.removeAttribute === "function") video.removeAttribute("src");
+                    const removeAttribute = video.removeAttribute;
+                    if (typeof removeAttribute === "function") removeAttribute.call(video, "src");
                 } catch (e) {
                     console.warn("resetPlayer video removeAttribute warning:", e);
                 }
                 try {
-                    if (typeof video.load === "function") video.load();
+                    const load = video.load;
+                    if (typeof load === "function") load.call(video);
                 } catch (e) {
                     console.warn("resetPlayer video load warning:", e);
                 }
