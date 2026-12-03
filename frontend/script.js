@@ -1405,7 +1405,27 @@ function validateUploadSize(size, { maxBytes, kind, formatLimit, allowEmpty = fa
  */
 function addBrandedVoice(name, base64) {
     const dropdown = AppUI.getControl("voice-dropdown");
-    if (!dropdown || typeof document === "undefined" || !document) {
+    if (!dropdown) {
+        return false;
+    }
+    /** @type {Document} */
+    let doc;
+    /** @type {(tagName: string) => HTMLElement | null} */
+    let createElement;
+    /** @type {(node: Node) => Node} */
+    let appendChild;
+    try {
+        const docCandidate = globalThis.document;
+        if (!docCandidate) return false;
+        const appendFn = dropdown.appendChild;
+        if (typeof appendFn !== "function") return false;
+        const createFn = docCandidate.createElement;
+        if (typeof createFn !== "function") return false;
+        doc = docCandidate;
+        createElement = createFn;
+        appendChild = appendFn;
+    } catch (error) {
+        console.error("Could not add branded voice option:", error);
         return false;
     }
     const id = `custom-${BrandedVoices.size + 1}`;
@@ -1416,14 +1436,11 @@ function addBrandedVoice(name, base64) {
         label = "";
     }
     try {
-        if (typeof dropdown.appendChild !== "function" || typeof document.createElement !== "function") {
-            return false;
-        }
-        const option = document.createElement("option");
+        const option = /** @type {HTMLOptionElement | null} */ (createElement.call(doc, "option"));
         if (!option || typeof option !== "object") return false;
         option.value = id;
         option.textContent = label;
-        dropdown.appendChild(option);
+        appendChild.call(dropdown, option);
     } catch (error) {
         console.error("Could not add branded voice option:", error);
         return false;
@@ -2530,9 +2547,12 @@ function newUserMessage() {
 
     const api = AppState.geminiLiveApi;
     let sent = false;
-    if (api && typeof api.sendTextMessage === "function") {
+    if (api) {
         try {
-            sent = !!api.sendTextMessage(val);
+            const sendTextMessage = api.sendTextMessage;
+            if (typeof sendTextMessage === "function") {
+                sent = !!sendTextMessage.call(api, val);
+            }
         } catch (error) {
             console.error("Failed to send text message:", error);
             AppUI.showModal(`Could not send message: ${errorReason(error)}`);
@@ -3142,32 +3162,34 @@ function setMaterialSelect(allOptions, selectElement) {
             ? options[0].id
             : "";
     try {
-        if (typeof selectElement.replaceChildren === "function") {
-            selectElement.replaceChildren(); // Clean old options securely
+        const replaceChildren = selectElement.replaceChildren;
+        if (typeof replaceChildren === "function") {
+            replaceChildren.call(selectElement); // Clean old options securely
         }
     } catch (error) {
         console.error("Failed to clear select options:", error);
     }
     try {
-        if (
-            typeof document !== "undefined" &&
-            document &&
-            typeof document.createElement === "function" &&
-            typeof selectElement.appendChild === "function"
-        ) {
+        const doc = globalThis.document;
+        const createElement = doc ? doc.createElement : null;
+        const appendChild = typeof createElement === "function" ? selectElement.appendChild : null;
+        if (doc && typeof createElement === "function" && typeof appendChild === "function") {
             for (const optionData of options) {
-                const option = /** @type {FormControl | null} */ (document.createElement("md-select-option"));
-                if (!option) continue;
+                const option = /** @type {FormControl | null} */ (createElement.call(doc, "md-select-option"));
+                if (!option || typeof option !== "object") continue;
                 option.value = optionData.id;
 
-                const slotDiv = document.createElement("div");
-                if (slotDiv && typeof option.appendChild === "function") {
-                    slotDiv.slot = "headline";
-                    slotDiv.textContent = optionData.name; // Secure against XSS
-                    option.appendChild(slotDiv);
+                const slotDiv = createElement.call(doc, "div");
+                if (slotDiv && typeof slotDiv === "object") {
+                    const optionAppendChild = option.appendChild;
+                    if (typeof optionAppendChild === "function") {
+                        slotDiv.slot = "headline";
+                        slotDiv.textContent = optionData.name; // Secure against XSS
+                        optionAppendChild.call(option, slotDiv);
+                    }
                 }
 
-                selectElement.appendChild(option);
+                appendChild.call(selectElement, option);
             }
         }
     } catch (error) {
@@ -3181,18 +3203,19 @@ function setMaterialSelect(allOptions, selectElement) {
         console.error("Failed to set select value:", error);
         return;
     }
-    if (typeof requestAnimationFrame === "function") {
-        try {
-            requestAnimationFrame(() => {
+    try {
+        const raf = globalThis.requestAnimationFrame;
+        if (typeof raf === "function") {
+            raf.call(globalThis, () => {
                 try {
                     if (selectElement.value === selectedId) selectElement.value = selectedId;
                 } catch (error) {
                     console.error("Failed to sync select value:", error);
                 }
             });
-        } catch (error) {
-            console.error("Failed to schedule select value sync:", error);
         }
+    } catch (error) {
+        console.error("Failed to schedule select value sync:", error);
     }
 }
 

@@ -13588,3 +13588,401 @@ test("addMessageToChat() and appendTranscript() guard throwing DOM getters, one-
         assert.equal(errors.length, 0);
     }
 });
+
+test("newUserMessage(), addBrandedVoice(), and setMaterialSelect() guard throwing and one-shot method/global getters", () => {
+    // 1. newUserMessage(): throwing api.sendTextMessage getter shows error modal and keeps text;
+    //    one-shot getter is read once with api as receiver.
+    {
+        const errors = [];
+        const { context, element } = loadApp({
+            console: { error: (...args) => errors.push(args.map(String).join(" ")), warn() {}, log() {} },
+        });
+        const input = element("text-message");
+        const dialog = element("dialog");
+        const dialogMessage = element("dialogMessage");
+        let dialogShown = 0;
+        dialog.show = () => {
+            dialogShown++;
+        };
+
+        input.value = "keep me";
+        context.AppState.geminiLiveApi = {
+            get sendTextMessage() {
+                throw new Error("sendTextMessage getter boom");
+            },
+        };
+        assert.doesNotThrow(() => context.newUserMessage());
+        assert.equal(input.value, "keep me");
+        assert.equal(dialogShown, 1);
+        assert.match(dialogMessage.textContent, /Could not send message: sendTextMessage getter boom/);
+        assert.ok(
+            errors.some((e) => e.includes("Failed to send text message") && e.includes("sendTextMessage getter boom"))
+        );
+
+        // One-shot getter returning a function: read once, receiver bound, input cleared.
+        errors.length = 0;
+        let sendReads = 0;
+        let sendThis = null;
+        const sentTexts = [];
+        const api = {
+            get sendTextMessage() {
+                sendReads++;
+                if (sendReads > 1) throw new Error("sendTextMessage second read");
+                return function (text) {
+                    sendThis = this;
+                    sentTexts.push(text);
+                    return true;
+                };
+            },
+        };
+        context.AppState.geminiLiveApi = api;
+        assert.doesNotThrow(() => context.newUserMessage());
+        assert.equal(sendReads, 1);
+        assert.equal(sendThis, api);
+        assert.deepEqual(sentTexts, ["keep me"]);
+        assert.equal(input.value, "");
+        assert.equal(errors.length, 0);
+
+        // One-shot non-function getter: read once, falls through to not-ready modal, keeps text.
+        let nonFnReads = 0;
+        input.value = "still here";
+        context.AppState.geminiLiveApi = {
+            get sendTextMessage() {
+                nonFnReads++;
+                if (nonFnReads > 1) throw new Error("nonFn second read");
+                return null;
+            },
+        };
+        assert.doesNotThrow(() => context.newUserMessage());
+        assert.equal(nonFnReads, 1);
+        assert.equal(input.value, "still here");
+        assert.equal(dialogShown, 2);
+    }
+
+    // 2. addBrandedVoice(): throwing globalThis.document, dropdown.appendChild, and
+    //    document.createElement getters return false without mutating state; one-shot getters succeed.
+    {
+        const errors = [];
+        const { context, element, document } = loadApp({
+            console: { error: (...args) => errors.push(args.map(String).join(" ")), warn() {}, log() {} },
+        });
+        const dropdown = element("voice-dropdown");
+        const origGetControl = context.AppUI.getControl;
+        context.AppUI.getControl = (id) => (id === "voice-dropdown" ? dropdown : origGetControl.call(context.AppUI, id));
+
+        // Throwing globalThis.document getter.
+        const origDoc = context.globalThis.document;
+        Object.defineProperty(context.globalThis, "document", {
+            configurable: true,
+            get() {
+                throw new Error("global document getter boom");
+            },
+        });
+        const attemptBefore = context.AppState.voiceAttempt;
+        assert.equal(context.addBrandedVoice("HostileDoc", "AQID"), false);
+        assert.equal(context.BrandedVoices.size, 0);
+        assert.equal(context.AppState.voiceAttempt, attemptBefore);
+        assert.ok(
+            errors.some((e) => e.includes("Could not add branded voice option") && e.includes("global document getter boom"))
+        );
+
+        // Undefined globalThis.document returns false quietly without logging.
+        errors.length = 0;
+        Object.defineProperty(context.globalThis, "document", {
+            configurable: true,
+            writable: true,
+            value: undefined,
+        });
+        assert.equal(context.addBrandedVoice("NoDoc", "AQID"), false);
+        assert.equal(errors.length, 0);
+
+        // Restore document and test throwing dropdown.appendChild and document.createElement getters.
+        Object.defineProperty(context.globalThis, "document", {
+            configurable: true,
+            writable: true,
+            value: origDoc,
+        });
+        Object.defineProperty(dropdown, "appendChild", {
+            configurable: true,
+            get() {
+                throw new Error("dropdown appendChild getter boom");
+            },
+        });
+        assert.equal(context.addBrandedVoice("BadAppend", "AQID"), false);
+        assert.equal(context.BrandedVoices.size, 0);
+        assert.ok(
+            errors.some(
+                (e) => e.includes("Could not add branded voice option") && e.includes("dropdown appendChild getter boom")
+            )
+        );
+
+        errors.length = 0;
+        const dropdownChildren = [];
+        Object.defineProperty(dropdown, "appendChild", {
+            configurable: true,
+            writable: true,
+            value(node) {
+                dropdownChildren.push(node);
+                return node;
+            },
+        });
+        Object.defineProperty(document, "createElement", {
+            configurable: true,
+            get() {
+                throw new Error("doc createElement getter boom");
+            },
+        });
+        assert.equal(context.addBrandedVoice("BadCreate", "AQID"), false);
+        assert.equal(context.BrandedVoices.size, 0);
+        assert.ok(
+            errors.some(
+                (e) => e.includes("Could not add branded voice option") && e.includes("doc createElement getter boom")
+            )
+        );
+
+        // One-shot globalThis.document, document.createElement, and dropdown.appendChild getters.
+        errors.length = 0;
+        let docReads = 0;
+        let createReads = 0;
+        let createThis = null;
+        let appendReads = 0;
+        let appendThis = null;
+        const appended = [];
+        const oneShotDoc = {};
+        Object.defineProperty(oneShotDoc, "createElement", {
+            configurable: true,
+            get() {
+                createReads++;
+                if (createReads > 1) throw new Error("createElement second read");
+                return function (tag) {
+                    createThis = this;
+                    const opt = fakeElement("");
+                    opt.tagName = tag;
+                    return opt;
+                };
+            },
+        });
+        Object.defineProperty(context.globalThis, "document", {
+            configurable: true,
+            get() {
+                docReads++;
+                if (docReads > 1) throw new Error("document second read");
+                return oneShotDoc;
+            },
+        });
+        Object.defineProperty(dropdown, "appendChild", {
+            configurable: true,
+            get() {
+                appendReads++;
+                if (appendReads > 1) throw new Error("appendChild second read");
+                return function (node) {
+                    appendThis = this;
+                    appended.push(node);
+                    return node;
+                };
+            },
+        });
+        assert.equal(context.addBrandedVoice("OneShot", "AQID"), true);
+        assert.equal(docReads, 1);
+        assert.equal(createReads, 1);
+        assert.equal(createThis, oneShotDoc);
+        assert.equal(appendReads, 1);
+        assert.equal(appendThis, dropdown);
+        assert.equal(appended.length, 1);
+        assert.equal(appended[0].textContent, "OneShot");
+        assert.equal(context.BrandedVoices.get("custom-1"), "AQID");
+        assert.equal(errors.length, 0);
+
+        context.AppUI.getControl = origGetControl;
+    }
+
+    // 3. setMaterialSelect(): throwing globalThis.requestAnimationFrame, globalThis.document,
+    //    replaceChildren, createElement, appendChild getters are isolated; one-shot getters work.
+    {
+        const errors = [];
+        const { context } = loadApp({
+            console: { error: (...args) => errors.push(args.map(String).join(" ")), warn() {}, log() {} },
+        });
+
+        // Throwing globalThis.requestAnimationFrame getter still populates and sets value.
+        Object.defineProperty(context.globalThis, "requestAnimationFrame", {
+            configurable: true,
+            get() {
+                throw new Error("global rAF getter boom");
+            },
+        });
+        const select1 = fakeElement("");
+        select1.children = [];
+        select1.appendChild = (node) => {
+            select1.children.push(node);
+            return node;
+        };
+        assert.doesNotThrow(() =>
+            context.setMaterialSelect(
+                [
+                    { id: "cam-1", name: "Cam 1" },
+                    { id: "cam-2", name: "Cam 2" },
+                ],
+                select1
+            )
+        );
+        assert.equal(select1.value, "cam-1");
+        assert.equal(select1.children.length, 2);
+        assert.ok(
+            errors.some((e) => e.includes("Failed to schedule select value sync") && e.includes("global rAF getter boom"))
+        );
+
+        // Throwing globalThis.document getter still clears, sets value, and schedules rAF.
+        errors.length = 0;
+        let rafScheduled = 0;
+        Object.defineProperty(context.globalThis, "requestAnimationFrame", {
+            configurable: true,
+            writable: true,
+            value(fn) {
+                rafScheduled++;
+                fn();
+            },
+        });
+        Object.defineProperty(context.globalThis, "document", {
+            configurable: true,
+            get() {
+                throw new Error("select global doc getter boom");
+            },
+        });
+        const select2 = fakeElement("old");
+        let cleared = false;
+        select2.replaceChildren = () => {
+            cleared = true;
+        };
+        assert.doesNotThrow(() => context.setMaterialSelect([{ id: "mic-1", name: "Mic 1" }], select2));
+        assert.equal(cleared, true);
+        assert.equal(select2.value, "mic-1");
+        assert.equal(rafScheduled, 1);
+        assert.ok(
+            errors.some(
+                (e) => e.includes("Failed to populate select options") && e.includes("select global doc getter boom")
+            )
+        );
+
+        // One-shot getters for replaceChildren, document, createElement, select.appendChild,
+        // option.appendChild, and requestAnimationFrame each read once with proper receivers.
+        errors.length = 0;
+        let replaceReads = 0;
+        let replaceThis = null;
+        let docReads = 0;
+        let createReads = 0;
+        let createThis = null;
+        let selectAppendReads = 0;
+        let selectAppendThis = null;
+        let optionAppendReads = 0;
+        let optionAppendThis = null;
+        let rafReads = 0;
+        let rafThis = null;
+        const rafCallbacks = [];
+        const appendedOptions = [];
+
+        const oneShotDoc = {};
+        Object.defineProperty(oneShotDoc, "createElement", {
+            configurable: true,
+            get() {
+                createReads++;
+                if (createReads > 1) throw new Error("setMaterialSelect createElement second read");
+                return function (tag) {
+                    createThis = this;
+                    const el = fakeElement("");
+                    el.tagName = tag;
+                    el.children = [];
+                    if (tag === "md-select-option") {
+                        Object.defineProperty(el, "appendChild", {
+                            configurable: true,
+                            get() {
+                                optionAppendReads++;
+                                if (optionAppendReads > 1) throw new Error("option appendChild second read");
+                                return function (child) {
+                                    optionAppendThis = this;
+                                    el.children.push(child);
+                                    return child;
+                                };
+                            },
+                        });
+                    }
+                    return el;
+                };
+            },
+        });
+        Object.defineProperty(context.globalThis, "document", {
+            configurable: true,
+            get() {
+                docReads++;
+                if (docReads > 1) throw new Error("setMaterialSelect document second read");
+                return oneShotDoc;
+            },
+        });
+        Object.defineProperty(context.globalThis, "requestAnimationFrame", {
+            configurable: true,
+            get() {
+                rafReads++;
+                if (rafReads > 1) throw new Error("requestAnimationFrame second read");
+                return function (cb) {
+                    rafThis = this;
+                    rafCallbacks.push(cb);
+                };
+            },
+        });
+
+        const select3 = fakeElement("cam-a");
+        Object.defineProperty(select3, "replaceChildren", {
+            configurable: true,
+            get() {
+                replaceReads++;
+                if (replaceReads > 1) throw new Error("replaceChildren second read");
+                return function () {
+                    replaceThis = this;
+                };
+            },
+        });
+        Object.defineProperty(select3, "appendChild", {
+            configurable: true,
+            get() {
+                selectAppendReads++;
+                if (selectAppendReads > 1) throw new Error("select appendChild second read");
+                return function (node) {
+                    selectAppendThis = this;
+                    appendedOptions.push(node);
+                    return node;
+                };
+            },
+        });
+
+        assert.doesNotThrow(() => context.setMaterialSelect([{ id: "cam-a", name: "Cam A" }], select3));
+        assert.equal(replaceReads, 1);
+        assert.equal(replaceThis, select3);
+        assert.equal(docReads, 1);
+        assert.equal(createReads, 1);
+        assert.equal(createThis, oneShotDoc);
+        assert.equal(selectAppendReads, 1);
+        assert.equal(selectAppendThis, select3);
+        assert.equal(optionAppendReads, 1);
+        assert.equal(optionAppendThis, appendedOptions[0]);
+        assert.equal(rafReads, 1);
+        assert.equal(rafThis, context.globalThis);
+        assert.equal(appendedOptions.length, 1);
+        assert.equal(appendedOptions[0].children[0].textContent, "Cam A");
+        assert.equal(select3.value, "cam-a");
+        assert.equal(rafCallbacks.length, 1);
+        assert.doesNotThrow(() => rafCallbacks[0]());
+        assert.equal(errors.length, 0);
+
+        // Absent requestAnimationFrame logs no error and still sets select value.
+        delete context.globalThis.requestAnimationFrame;
+        Object.defineProperty(context.globalThis, "document", {
+            configurable: true,
+            writable: true,
+            value: { createElement: () => fakeElement("") },
+        });
+        const select4 = fakeElement("");
+        assert.doesNotThrow(() => context.setMaterialSelect([{ id: "x", name: "X" }], select4));
+        assert.equal(select4.value, "x");
+        assert.equal(errors.length, 0);
+    }
+});
