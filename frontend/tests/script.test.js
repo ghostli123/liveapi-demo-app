@@ -16823,3 +16823,213 @@ test("toggleAvatarMode, recorderMimeType, getResponseModalityRadios, isInsecureC
         assert.deepEqual(plainJson(context.loadSavedSettings()), {});
     }
 });
+
+test('setAppStatus("disconnected"), releaseSavedVideoLinks(), and setModalOpen() use single bound global reads', () => {
+    const defineOneShotValue = (obj, prop, value) => {
+        const state = { reads: 0 };
+        Object.defineProperty(obj, prop, {
+            configurable: true,
+            get() {
+                state.reads++;
+                return state.reads === 1 ? value : undefined;
+            },
+        });
+        return state;
+    };
+    const defineOneShotMethod = (obj, prop, impl = () => {}) => {
+        const state = { reads: 0, calls: 0, receivers: [], argsList: [] };
+        Object.defineProperty(obj, prop, {
+            configurable: true,
+            get() {
+                state.reads++;
+                if (state.reads > 1) return undefined;
+                return function (...args) {
+                    state.calls++;
+                    state.receivers.push(this);
+                    state.argsList.push(args);
+                    return impl.apply(this, args);
+                };
+            },
+        });
+        return state;
+    };
+
+    // 1. setAppStatus("disconnected") reads globalThis.document, document.createElement, globalThis.URL,
+    //    and URL.createObjectURL once each for multi-part avatar recordings and binds receivers.
+    {
+        const errors = [];
+        const { context, element } = loadApp({
+            console: { error: (...a) => errors.push(a.join(" ")) },
+        });
+        const textChat = element("text-chat");
+        const lines = [];
+        textChat.appendChild = (node) => {
+            node.children = [];
+            node.append = (...items) => node.children.push(...items.filter((x) => typeof x !== "string"));
+            lines.push(node);
+            return node;
+        };
+
+        const origGetElement = context.AppUI.getElement;
+        context.AppUI.getElement = (id) => element(id);
+
+        const doc = {};
+        const createElState = defineOneShotMethod(doc, "createElement", (tag) => fakeElement(tag));
+        const urlApi = {};
+        let seq = 0;
+        const createUrlState = defineOneShotMethod(urlApi, "createObjectURL", (blob) => `blob:${++seq}:${blob}`);
+
+        const docState = defineOneShotValue(context.globalThis, "document", doc);
+        const urlState = defineOneShotValue(context.globalThis, "URL", urlApi);
+
+        let cleared = 0;
+        context.AppState.liveVideoOutputManager = {
+            getRecordings: () => ["partA", "partB"],
+            clearRecordedChunks: () => {
+                cleared++;
+            },
+        };
+
+        assert.doesNotThrow(() => context.setAppStatus("disconnected"));
+        assert.equal(errors.length, 0);
+        assert.equal(docState.reads, 1);
+        assert.equal(createElState.reads, 1);
+        assert.equal(createElState.calls, 3); // 1 <p> + 2 <a>
+        assert.deepEqual(createElState.receivers, [doc, doc, doc]);
+        assert.equal(urlState.reads, 1);
+        assert.equal(createUrlState.reads, 1);
+        assert.equal(createUrlState.calls, 2);
+        assert.deepEqual(createUrlState.receivers, [urlApi, urlApi]);
+        assert.equal(lines.length, 1);
+        assert.equal(lines[0].children.length, 2);
+        assert.equal(lines[0].children[0].href, "blob:1:partA");
+        assert.equal(lines[0].children[1].href, "blob:2:partB");
+        assert.equal(cleared, 1);
+
+        // Throwing globalThis.document / globalThis.URL getters still clear recorded chunks without throwing.
+        Object.defineProperty(context.globalThis, "document", {
+            configurable: true,
+            get() {
+                throw new Error("document blocked");
+            },
+        });
+        assert.doesNotThrow(() => context.setAppStatus("disconnected"));
+        assert.equal(cleared, 2);
+        assert.ok(errors.some((e) => e.includes("Failed to save avatar video:")));
+
+        Object.defineProperty(context.globalThis, "document", {
+            configurable: true,
+            value: { createElement: (tag) => fakeElement(tag) },
+        });
+        Object.defineProperty(context.globalThis, "URL", {
+            configurable: true,
+            get() {
+                throw new Error("URL blocked");
+            },
+        });
+        assert.doesNotThrow(() => context.setAppStatus("disconnected"));
+        assert.equal(cleared, 3);
+        context.AppUI.getElement = origGetElement;
+    }
+
+    // 2. releaseSavedVideoLinks() reads globalThis.URL and URL.revokeObjectURL once and binds URL as receiver.
+    {
+        const { context } = loadApp();
+        const urlApi = {};
+        const revoked = [];
+        const revokeState = defineOneShotMethod(urlApi, "revokeObjectURL", (url) => revoked.push(url));
+        const urlState = defineOneShotValue(context.globalThis, "URL", urlApi);
+
+        const makeLink = (href, text) => {
+            const removed = [];
+            return {
+                href,
+                download: "part.mp4",
+                textContent: text,
+                removed,
+                removeAttribute(name) {
+                    removed.push(name);
+                },
+            };
+        };
+        const link1 = makeLink("blob:part-1", "part 1");
+        const link2 = makeLink("blob:part-2", "part 2");
+        context.ChatState.savedVideoLinks = [link1, link2];
+
+        assert.doesNotThrow(() => context.releaseSavedVideoLinks());
+        assert.equal(urlState.reads, 1);
+        assert.equal(revokeState.reads, 1);
+        assert.equal(revokeState.calls, 2);
+        assert.deepEqual(revokeState.receivers, [urlApi, urlApi]);
+        assert.deepEqual(revoked, ["blob:part-1", "blob:part-2"]);
+        assert.deepEqual(link1.removed, ["href", "download"]);
+        assert.deepEqual(link2.removed, ["href", "download"]);
+        assert.equal(link1.textContent, "part 1 (expired)");
+        assert.equal(link2.textContent, "part 2 (expired)");
+        assert.equal(context.ChatState.savedVideoLinks.length, 0);
+
+        // Throwing globalThis.URL getter still expires links cleanly.
+        Object.defineProperty(context.globalThis, "URL", {
+            configurable: true,
+            get() {
+                throw new Error("URL blocked");
+            },
+        });
+        const link3 = makeLink("blob:part-3", "part 3");
+        context.ChatState.savedVideoLinks = [link3];
+        assert.doesNotThrow(() => context.releaseSavedVideoLinks());
+        assert.deepEqual(link3.removed, ["href", "download"]);
+        assert.equal(link3.textContent, "part 3 (expired)");
+    }
+
+    // 3. setModalOpen(true) reads globalThis.document and document.activeElement once to save modalOpener.
+    {
+        const { context, element } = loadApp();
+        const modal = element("brandedVoiceModal");
+        modal.style = { display: "none" };
+        const header = element("appHeader");
+        const container = element("appContainer");
+
+        const origGetElement = context.AppUI.getElement;
+        context.AppUI.getElement = (id) => element(id);
+
+        let focused = 0;
+        const opener = {
+            focus() {
+                focused++;
+            },
+        };
+        const doc = {};
+        const activeState = defineOneShotValue(doc, "activeElement", opener);
+        const docState = defineOneShotValue(context.globalThis, "document", doc);
+
+        assert.doesNotThrow(() => context.setModalOpen(true));
+        assert.equal(docState.reads, 1);
+        assert.equal(activeState.reads, 1);
+        assert.equal(context.AppState.modalOpener, opener);
+        assert.equal(modal.style.display, "flex");
+        assert.equal(header.inert, true);
+        assert.equal(container.inert, true);
+
+        assert.doesNotThrow(() => context.setModalOpen(false));
+        assert.equal(focused, 1);
+        assert.equal(context.AppState.modalOpener, null);
+        assert.equal(header.inert, false);
+        assert.equal(container.inert, false);
+
+        // Throwing globalThis.document getter clears modalOpener and still opens the modal.
+        context.AppState.modalOpener = opener;
+        Object.defineProperty(context.globalThis, "document", {
+            configurable: true,
+            get() {
+                throw new Error("document blocked");
+            },
+        });
+        assert.doesNotThrow(() => context.setModalOpen(true));
+        assert.equal(context.AppState.modalOpener, null);
+        assert.equal(modal.style.display, "flex");
+        assert.equal(header.inert, true);
+        assert.equal(container.inert, true);
+        context.AppUI.getElement = origGetElement;
+    }
+});

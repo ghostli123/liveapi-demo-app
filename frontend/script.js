@@ -3501,9 +3501,9 @@ function setAppStatus(status) {
                     if (Array.isArray(recordings) && recordings.length === 1) {
                         downloadBlob(recordings[0], `received_video_${stamp}.mp4`);
                     } else if (Array.isArray(recordings) && recordings.length > 1) {
-                        const doc = typeof document !== "undefined" && document ? document : null;
+                        const doc = globalThis.document ?? null;
                         const createElement = doc ? doc.createElement : null;
-                        const urlApi = typeof URL !== "undefined" && URL ? URL : null;
+                        const urlApi = globalThis.URL ?? null;
                         const createObjectURL = urlApi ? urlApi.createObjectURL : null;
                         if (
                             doc &&
@@ -3628,8 +3628,9 @@ function releaseSavedVideoLinks() {
     /** @type {((url: string) => void) | null} */
     let revokeObjectURL = null;
     try {
-        if (typeof URL !== "undefined" && URL) {
-            urlApi = URL;
+        const candidateUrl = globalThis.URL;
+        if (candidateUrl) {
+            urlApi = candidateUrl;
             const revokeFn = urlApi.revokeObjectURL;
             if (typeof revokeFn === "function") {
                 revokeObjectURL = revokeFn;
@@ -4117,9 +4118,8 @@ function setModalOpen(open) {
             return;
         }
         try {
-            AppState.modalOpener = /** @type {HTMLElement | null} */ (
-                (typeof document !== "undefined" && document && document.activeElement) || null
-            );
+            const doc = globalThis.document;
+            AppState.modalOpener = /** @type {HTMLElement | null} */ ((doc && doc.activeElement) || null);
         } catch {
             AppState.modalOpener = null;
         }
