@@ -260,11 +260,10 @@ function initApplicationManagers() {
         };
         api.onReceiveResponse = handleReceiveResponse;
         api.onTransportFallback = () => {
-            if (
-                AppState.liveVideoOutputManager &&
-                typeof AppState.liveVideoOutputManager.initMediaSource === "function"
-            ) {
-                AppState.liveVideoOutputManager.initMediaSource();
+            const videoOutput = AppState.liveVideoOutputManager;
+            const initMediaSource = videoOutput?.initMediaSource;
+            if (videoOutput && typeof initMediaSource === "function") {
+                initMediaSource.call(videoOutput);
             }
             AppUI.setText("active-transport", "WebSocket");
             AppUI.setText("webrtc-state", "n/a");
@@ -274,17 +273,15 @@ function initApplicationManagers() {
             // On a resume, input that was on went over the peer connection, which
             // is closed now (with the WebRTC mic). Send it over the WebSocket.
             if (isMicOn()) startAudioInput();
-            if (
-                AppState.liveVideoManager &&
-                typeof AppState.liveVideoManager.startSendingFrames === "function"
-            ) {
-                AppState.liveVideoManager.startSendingFrames();
+            const videoManager = AppState.liveVideoManager;
+            const startVideoFrames = videoManager?.startSendingFrames;
+            if (videoManager && typeof startVideoFrames === "function") {
+                startVideoFrames.call(videoManager);
             }
-            if (
-                AppState.liveScreenManager &&
-                typeof AppState.liveScreenManager.startSendingFrames === "function"
-            ) {
-                AppState.liveScreenManager.startSendingFrames();
+            const screenManager = AppState.liveScreenManager;
+            const startScreenFrames = screenManager?.startSendingFrames;
+            if (screenManager && typeof startScreenFrames === "function") {
+                startScreenFrames.call(screenManager);
             }
         };
         api.onReconnectNeeded = () => {
@@ -296,14 +293,23 @@ function initApplicationManagers() {
     }
     // Using the page counts as activity for the idle timeout. Capture, so
     // controls that stop propagation still count.
-    if (typeof document !== "undefined" && document) {
+    /** @type {Document | null} */
+    let doc = null;
+    try {
+        doc = globalThis.document || null;
+    } catch {
+        // Ignore throwing document getter in non-browser hosts.
+    }
+    if (doc) {
         const notePageActivity = () => {
-            if (AppState.geminiLiveApi && typeof AppState.geminiLiveApi.noteActivity === "function") {
-                AppState.geminiLiveApi.noteActivity();
+            const currentApi = AppState.geminiLiveApi;
+            const noteActivity = currentApi?.noteActivity;
+            if (currentApi && typeof noteActivity === "function") {
+                noteActivity.call(currentApi);
             }
         };
         for (const type of ["pointerdown", "keydown", "wheel"]) {
-            addElementListener(document, type, notePageActivity, {
+            addElementListener(doc, type, notePageActivity, {
                 capture: true,
                 passive: true,
             });
@@ -329,18 +335,32 @@ function initApplicationManagers() {
             }
         };
     }
-    if (api && api.webRtcManager) {
-        api.webRtcManager.onAutoplayBlocked = showAutoplayBlocked;
+    const webRtcManager = api?.webRtcManager;
+    if (webRtcManager) {
+        webRtcManager.onAutoplayBlocked = showAutoplayBlocked;
+        webRtcManager.onMicrophoneEnded = () => microphoneEnded();
     }
 
-    const micLevelBar = AppUI.getElement("micLevelBar");
+    /** @type {HTMLElement | null} */
+    let micLevelBar = null;
+    if (doc) {
+        try {
+            const getElementById = doc.getElementById;
+            if (typeof getElementById === "function") {
+                micLevelBar = getElementById.call(doc, "micLevelBar");
+            }
+        } catch {
+            // Ignore throwing getElementById in non-browser hosts.
+        }
+    }
     if (AppState.micLevelMeter) {
         AppState.micLevelMeter.onLevel = (level) => {
             if (!micLevelBar || typeof level !== "number" || !Number.isFinite(level)) return;
             const clamped = Math.min(1, Math.max(0, level));
             try {
-                if (micLevelBar.style) {
-                    micLevelBar.style.transform = `scaleY(${clamped.toFixed(3)})`;
+                const style = micLevelBar.style;
+                if (style) {
+                    style.transform = `scaleY(${clamped.toFixed(3)})`;
                 }
             } catch (error) {
                 console.error("Failed to update microphone level indicator:", error);
@@ -351,10 +371,11 @@ function initApplicationManagers() {
     if (AppState.liveAudioInputManager) {
         AppState.liveAudioInputManager.onNewAudioRecordingChunk = (audioData) => {
             const currentApi = AppState.geminiLiveApi;
+            const sendAudioMessage = currentApi?.sendAudioMessage;
             if (
                 currentApi &&
-                typeof currentApi.sendAudioMessage === "function" &&
-                currentApi.sendAudioMessage(audioData) &&
+                typeof sendAudioMessage === "function" &&
+                sendAudioMessage.call(currentApi, audioData) &&
                 currentApi.isSetupComplete &&
                 !isWebRtcTransport()
             ) {
@@ -377,11 +398,10 @@ function initApplicationManagers() {
 
     if (AppState.liveVideoManager) {
         AppState.liveVideoManager.onNewFrame = (b64Image) => {
-            if (
-                AppState.geminiLiveApi &&
-                typeof AppState.geminiLiveApi.sendImageMessage === "function"
-            ) {
-                AppState.geminiLiveApi.sendImageMessage(b64Image);
+            const currentApi = AppState.geminiLiveApi;
+            const sendImageMessage = currentApi?.sendImageMessage;
+            if (currentApi && typeof sendImageMessage === "function") {
+                sendImageMessage.call(currentApi, b64Image);
             }
         };
         AppState.liveVideoManager.onEnded = (track) => {
@@ -393,21 +413,16 @@ function initApplicationManagers() {
 
     if (AppState.liveScreenManager) {
         AppState.liveScreenManager.onNewFrame = (b64Image) => {
-            if (
-                AppState.geminiLiveApi &&
-                typeof AppState.geminiLiveApi.sendImageMessage === "function"
-            ) {
-                AppState.geminiLiveApi.sendImageMessage(b64Image);
+            const currentApi = AppState.geminiLiveApi;
+            const sendImageMessage = currentApi?.sendImageMessage;
+            if (currentApi && typeof sendImageMessage === "function") {
+                sendImageMessage.call(currentApi, b64Image);
             }
         };
         // The user ended the share with the browser's "Stop sharing" button.
         AppState.liveScreenManager.onEnded = (track) => {
             runCleanupStep("stopSendingVideoTrack", () => stopSendingVideoTrack(track, "screen"));
         };
-    }
-
-    if (api && api.webRtcManager) {
-        api.webRtcManager.onMicrophoneEnded = () => microphoneEnded();
     }
 }
 
@@ -2765,13 +2780,15 @@ async function startAudioInput() {
     try {
         const webRtcManager = webRtcManagerIfActive();
         if (webRtcManager) {
-            if (typeof webRtcManager.startMicrophone !== "function") {
+            const startMicrophone = webRtcManager.startMicrophone;
+            if (typeof startMicrophone !== "function") {
                 throw new Error("Microphone input is not available");
             }
-            await webRtcManager.startMicrophone(deviceId);
+            await startMicrophone.call(webRtcManager, deviceId);
         } else {
             const audioInput = AppState.liveAudioInputManager;
-            if (!audioInput || typeof audioInput.updateAudioInterval !== "function") {
+            const updateAudioInterval = audioInput?.updateAudioInterval;
+            if (!audioInput || typeof updateAudioInterval !== "function") {
                 throw new Error("Microphone input is not available");
             }
             // Switching mics: keep the open WebSocket stream marked active
@@ -2780,13 +2797,14 @@ async function startAudioInput() {
                 AppState.wsAudioStreamActive = true;
             }
             runCleanupStep("startAudioInput recordChunk", () => {
-                if (typeof audioInput.recordChunk === "function") {
-                    audioInput.recordChunk();
+                const recordChunk = audioInput.recordChunk;
+                if (typeof recordChunk === "function") {
+                    recordChunk.call(audioInput);
                 }
             });
             if (attempt !== AppState.micAttempt) return false;
             audioInput.deviceId = deviceId;
-            await audioInput.updateAudioInterval(AppUI.getValue("audioInterval"));
+            await updateAudioInterval.call(audioInput, AppUI.getValue("audioInterval"));
         }
         if (attempt !== AppState.micAttempt) return false;
         if (!isMicOn()) {
@@ -2963,21 +2981,23 @@ async function turnBtnClick() {
         // Over WebSocket, audio is sent every audioInterval ms; send what the mic
         // captured before the click first, or it arrives inside the turn.
         runCleanupStep("turnBtnClick recordChunk", () => {
-            if (
-                !isWebRtcTransport() &&
-                AppState.liveAudioInputManager &&
-                typeof AppState.liveAudioInputManager.recordChunk === "function"
-            ) {
-                AppState.liveAudioInputManager.recordChunk();
+            if (isWebRtcTransport()) return;
+            const audioInput = AppState.liveAudioInputManager;
+            const recordChunk = audioInput?.recordChunk;
+            if (audioInput && typeof recordChunk === "function") {
+                recordChunk.call(audioInput);
             }
         });
         if (attempt !== AppState.turnAttempt) return;
         // The session may have started resuming during the permission prompt.
         const api = AppState.geminiLiveApi;
         let sent = false;
-        if (api && typeof api.sendVoiceActivityMessage === "function") {
+        if (api) {
             try {
-                sent = !!api.sendVoiceActivityMessage(true);
+                const sendVoiceActivityMessage = api.sendVoiceActivityMessage;
+                if (typeof sendVoiceActivityMessage === "function") {
+                    sent = !!sendVoiceActivityMessage.call(api, true);
+                }
             } catch (err) {
                 console.error("Failed to start speaking turn:", err);
                 AppUI.showModal(`Could not start speaking: ${errorReason(err)}`);
@@ -3001,17 +3021,18 @@ function endUserTurn() {
     // Over WebSocket, audio is sent every audioInterval ms; send what is
     // buffered first, or the end of the utterance arrives after activity_end.
     runCleanupStep("endUserTurn recordChunk", () => {
-        if (
-            !isWebRtcTransport() &&
-            AppState.liveAudioInputManager &&
-            typeof AppState.liveAudioInputManager.recordChunk === "function"
-        ) {
-            AppState.liveAudioInputManager.recordChunk();
+        if (isWebRtcTransport()) return;
+        const audioInput = AppState.liveAudioInputManager;
+        const recordChunk = audioInput?.recordChunk;
+        if (audioInput && typeof recordChunk === "function") {
+            recordChunk.call(audioInput);
         }
     });
     runCleanupStep("endUserTurn sendVoiceActivityMessage", () => {
-        if (AppState.geminiLiveApi && typeof AppState.geminiLiveApi.sendVoiceActivityMessage === "function") {
-            AppState.geminiLiveApi.sendVoiceActivityMessage(false);
+        const api = AppState.geminiLiveApi;
+        const sendVoiceActivityMessage = api?.sendVoiceActivityMessage;
+        if (api && typeof sendVoiceActivityMessage === "function") {
+            sendVoiceActivityMessage.call(api, false);
         }
     });
     runCleanupStep("endUserTurn markUserTurnEnd", () => markUserTurnEnd("end of turn"));
@@ -3043,33 +3064,38 @@ async function startCameraCapture() {
     const attempt = ++AppState.videoAttempt;
     AppState.videoOwner = "camera";
     runCleanupStep("liveScreenManager.stopCapture", () => {
-        if (AppState.liveScreenManager && typeof AppState.liveScreenManager.stopCapture === "function") {
-            AppState.liveScreenManager.stopCapture();
+        const screenManager = AppState.liveScreenManager;
+        const stopCapture = screenManager?.stopCapture;
+        if (screenManager && typeof stopCapture === "function") {
+            stopCapture.call(screenManager);
         }
     });
     const camera = AppState.liveVideoManager;
     runCleanupStep("camera.stopWebcam", () => {
-        if (camera && typeof camera.stopWebcam === "function") {
-            camera.stopWebcam();
+        const stopWebcam = camera?.stopWebcam;
+        if (camera && typeof stopWebcam === "function") {
+            stopWebcam.call(camera);
         }
     });
     if (attempt !== AppState.videoAttempt) return;
     try {
-        if (!camera || typeof camera.startWebcam !== "function") {
+        const startWebcam = camera?.startWebcam;
+        if (!camera || typeof startWebcam !== "function") {
             throw new Error("Camera manager is not available");
         }
         camera.deviceId = AppUI.getValue("cameraSource") || null;
         camera.intervalMs = videoIntervalMs();
         // WebRTC sends the camera track itself; WebSocket sends JPEG frames.
-        const started = await camera.startWebcam({ sendFrames: !webRtcManagerIfActive() });
+        const started = await startWebcam.call(camera, { sendFrames: !webRtcManagerIfActive() });
         if (attempt !== AppState.videoAttempt) return;
         if (started === false) {
             AppState.videoOwner = null;
             runCleanupStep("showCameraState", () => showCameraState(false));
             runCleanupStep("webRtcManager.detachVideoStream", () => {
                 const webRtcManager = webRtcManagerIfActive();
-                if (webRtcManager && typeof webRtcManager.detachVideoStream === "function") {
-                    webRtcManager.detachVideoStream();
+                const detachVideoStream = webRtcManager?.detachVideoStream;
+                if (webRtcManager && typeof detachVideoStream === "function") {
+                    detachVideoStream.call(webRtcManager);
                 }
             });
             return;
@@ -3088,8 +3114,9 @@ async function startCameraCapture() {
         AppState.videoOwner = null;
         console.error("Failed to start camera:", err);
         runCleanupStep("camera.stopWebcam", () => {
-            if (camera && typeof camera.stopWebcam === "function") {
-                camera.stopWebcam();
+            const stopWebcam = camera?.stopWebcam;
+            if (camera && typeof stopWebcam === "function") {
+                stopWebcam.call(camera);
             }
         });
         runCleanupStep("showCameraState", () => showCameraState(false));
@@ -3097,8 +3124,9 @@ async function startCameraCapture() {
         // sender still holds its ended track, and no "ended" event will come.
         runCleanupStep("webRtcManager.detachVideoStream", () => {
             const webRtcManager = webRtcManagerIfActive();
-            if (webRtcManager && typeof webRtcManager.detachVideoStream === "function") {
-                webRtcManager.detachVideoStream();
+            const detachVideoStream = webRtcManager?.detachVideoStream;
+            if (webRtcManager && typeof detachVideoStream === "function") {
+                detachVideoStream.call(webRtcManager);
             }
         });
         AppUI.showModal(`Could not start the camera: ${deviceErrorReason(err)}`);
@@ -3108,13 +3136,14 @@ async function startCameraCapture() {
 async function startScreenCapture() {
     const screen = AppState.liveScreenManager;
     try {
-        if (!screen || typeof screen.startCapture !== "function") {
+        const startCapture = screen?.startCapture;
+        if (!screen || typeof startCapture !== "function") {
             throw new Error("Screen capture is not available");
         }
         screen.intervalMs = videoIntervalMs();
         // False: the session ended or the camera started while the picker
         // was open, and the pick was dropped.
-        if (!(await screen.startCapture({ sendFrames: !webRtcManagerIfActive() }))) return;
+        if (!(await startCapture.call(screen, { sendFrames: !webRtcManagerIfActive() }))) return;
     } catch (err) {
         // NotAllowedError means the user closed the picker.
         if (errorName(err) !== "NotAllowedError") {
@@ -3128,8 +3157,10 @@ async function startScreenCapture() {
     AppState.videoOwner = "screen";
     // The camera and the screen share the preview, so only one runs at a time.
     runCleanupStep("liveVideoManager.stopWebcam", () => {
-        if (AppState.liveVideoManager && typeof AppState.liveVideoManager.stopWebcam === "function") {
-            AppState.liveVideoManager.stopWebcam();
+        const videoManager = AppState.liveVideoManager;
+        const stopWebcam = videoManager?.stopWebcam;
+        if (videoManager && typeof stopWebcam === "function") {
+            stopWebcam.call(videoManager);
         }
     });
     runCleanupStep("showCameraState", () => showCameraState(false));
@@ -3148,15 +3179,17 @@ async function startScreenCapture() {
         AppState.videoOwner = null;
         console.error("Failed to attach screen share:", err);
         runCleanupStep("screen.stopCapture", () => {
-            if (screen && typeof screen.stopCapture === "function") {
-                screen.stopCapture();
+            const stopCapture = screen?.stopCapture;
+            if (screen && typeof stopCapture === "function") {
+                stopCapture.call(screen);
             }
         });
         // The camera stopped above may still sit on the WebRTC sender.
         runCleanupStep("webRtcManager.detachVideoStream", () => {
             const activeWebRtc = webRtcManagerIfActive();
-            if (activeWebRtc && typeof activeWebRtc.detachVideoStream === "function") {
-                activeWebRtc.detachVideoStream();
+            const detachVideoStream = activeWebRtc?.detachVideoStream;
+            if (activeWebRtc && typeof detachVideoStream === "function") {
+                detachVideoStream.call(activeWebRtc);
             }
         });
         AppUI.showModal(`Could not share the screen: ${deviceErrorReason(err)}`);
@@ -3167,8 +3200,10 @@ async function startScreenCapture() {
 // WebSocket (e.g. a resume during the prompt). The fallback's
 // startSendingFrames() ran before this source had a stream, so start it here.
 function sendFramesIfWebSocket(source) {
-    if (!webRtcManagerIfActive() && source && typeof source.startSendingFrames === "function") {
-        source.startSendingFrames();
+    if (webRtcManagerIfActive() || !source) return;
+    const startSendingFrames = source.startSendingFrames;
+    if (typeof startSendingFrames === "function") {
+        startSendingFrames.call(source);
     }
 }
 
@@ -3188,13 +3223,12 @@ function stopSendingVideoTrack(track, source) {
     }
     runCleanupStep("webRtcManager.detachVideoStream", () => {
         const webRtcManager = AppState.geminiLiveApi?.webRtcManager;
-        if (
-            webRtcManager &&
-            webRtcManager.videoTrack &&
-            (webRtcManager.videoTrack === track || webRtcManager.videoTrack.readyState === "ended") &&
-            typeof webRtcManager.detachVideoStream === "function"
-        ) {
-            webRtcManager.detachVideoStream();
+        const videoTrack = webRtcManager?.videoTrack;
+        if (!webRtcManager || !videoTrack) return;
+        if (videoTrack !== track && videoTrack.readyState !== "ended") return;
+        const detachVideoStream = webRtcManager.detachVideoStream;
+        if (typeof detachVideoStream === "function") {
+            detachVideoStream.call(webRtcManager);
         }
     });
 }
@@ -3204,13 +3238,16 @@ function cameraBtnClick() {
     AppState.videoOwner = null;
     runCleanupStep("webRtcManager.detachVideoStream", () => {
         const webRtcManager = webRtcManagerIfActive();
-        if (webRtcManager && typeof webRtcManager.detachVideoStream === "function") {
-            webRtcManager.detachVideoStream();
+        const detachVideoStream = webRtcManager?.detachVideoStream;
+        if (webRtcManager && typeof detachVideoStream === "function") {
+            detachVideoStream.call(webRtcManager);
         }
     });
     runCleanupStep("liveVideoManager.stopWebcam", () => {
-        if (AppState.liveVideoManager && typeof AppState.liveVideoManager.stopWebcam === "function") {
-            AppState.liveVideoManager.stopWebcam();
+        const videoManager = AppState.liveVideoManager;
+        const stopWebcam = videoManager?.stopWebcam;
+        if (videoManager && typeof stopWebcam === "function") {
+            stopWebcam.call(videoManager);
         }
     });
     runCleanupStep("showCameraState", () => showCameraState(false));

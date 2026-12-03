@@ -16028,3 +16028,326 @@ test("connectBtnClick(), handleSessionResumptionReconnect(), endAudioStream(), s
         assert.equal(element("dialog").shown, undefined);
     }
 });
+
+test("initApplicationManagers() callbacks and media/turn helpers use single bound reads", async () => {
+    /** Installs a one-shot getter that records read count, call count, and `this` receiver. */
+    function defineOneShotMethod(target, prop, impl = () => {}) {
+        const stats = { reads: 0, calls: 0, receiver: null, args: [] };
+        Object.defineProperty(target, prop, {
+            configurable: true,
+            get() {
+                stats.reads++;
+                if (stats.reads > 1) return undefined;
+                return function (...args) {
+                    stats.calls++;
+                    stats.receiver = this;
+                    stats.args.push(args);
+                    return impl.apply(this, args);
+                };
+            },
+        });
+        return stats;
+    }
+
+    // 1. initApplicationManagers() callbacks read initMediaSource, startSendingFrames, noteActivity,
+    //    micLevelBar.style, sendAudioMessage, and sendImageMessage once with explicit receivers.
+    {
+        const docListeners = {};
+        const micLevelBar = fakeElement("micLevelBar");
+        let styleReads = 0;
+        const styleObj = { transform: "" };
+        Object.defineProperty(micLevelBar, "style", {
+            configurable: true,
+            get() {
+                styleReads++;
+                return styleReads === 1 ? styleObj : null;
+            },
+        });
+        const customDoc = {
+            getElementById(id) {
+                return id === "micLevelBar" ? micLevelBar : null;
+            },
+            addEventListener(type, fn) {
+                (docListeners[type] ||= []).push(fn);
+            },
+        };
+        const { context } = loadSession();
+        const { AppState } = context;
+        const api = AppState.geminiLiveApi;
+        api.isSetupComplete = true;
+        api.transportMode = "websocket";
+
+        let docReads = 0;
+        Object.defineProperty(context.globalThis, "document", {
+            configurable: true,
+            get() {
+                docReads++;
+                return docReads === 1 ? customDoc : undefined;
+            },
+        });
+        // Re-wire managers with one-shot document and micLevelBar.style; restore normal document afterwards
+        // so AppUI lookups inside callbacks don't fail on the one-shot document.
+        const savedDoc = customDoc;
+        context.initApplicationManagers();
+        assert.equal(docReads, 1);
+        assert.equal((docListeners.pointerdown || []).length, 1);
+        Object.defineProperty(context.globalThis, "document", {
+            configurable: true,
+            value: savedDoc,
+        });
+
+        // onTransportFallback: initMediaSource, liveVideoManager.startSendingFrames, liveScreenManager.startSendingFrames
+        const initMse = defineOneShotMethod(AppState.liveVideoOutputManager, "initMediaSource");
+        const startVideoFrames = defineOneShotMethod(AppState.liveVideoManager, "startSendingFrames");
+        const startScreenFrames = defineOneShotMethod(AppState.liveScreenManager, "startSendingFrames");
+        api.onTransportFallback();
+        assert.equal(initMse.reads, 1);
+        assert.equal(initMse.calls, 1);
+        assert.equal(initMse.receiver, AppState.liveVideoOutputManager);
+        assert.equal(startVideoFrames.reads, 1);
+        assert.equal(startVideoFrames.calls, 1);
+        assert.equal(startVideoFrames.receiver, AppState.liveVideoManager);
+        assert.equal(startScreenFrames.reads, 1);
+        assert.equal(startScreenFrames.calls, 1);
+        assert.equal(startScreenFrames.receiver, AppState.liveScreenManager);
+
+        // notePageActivity: geminiLiveApi.noteActivity
+        const noteActivity = defineOneShotMethod(api, "noteActivity");
+        docListeners.pointerdown[0]();
+        assert.equal(noteActivity.reads, 1);
+        assert.equal(noteActivity.calls, 1);
+        assert.equal(noteActivity.receiver, api);
+
+        // micLevelMeter.onLevel: micLevelBar.style
+        AppState.micLevelMeter.onLevel(0.5);
+        assert.equal(styleReads, 1);
+        assert.equal(styleObj.transform, "scaleY(0.500)");
+
+        // onNewAudioRecordingChunk: sendAudioMessage
+        const sendAudio = defineOneShotMethod(api, "sendAudioMessage", () => true);
+        AppState.wsAudioStreamActive = false;
+        AppState.liveAudioInputManager.onNewAudioRecordingChunk("QUJD");
+        assert.equal(sendAudio.reads, 1);
+        assert.equal(sendAudio.calls, 1);
+        assert.equal(sendAudio.receiver, api);
+        assert.deepEqual(sendAudio.args[0], ["QUJD"]);
+        assert.equal(AppState.wsAudioStreamActive, true);
+
+        // liveVideoManager.onNewFrame & liveScreenManager.onNewFrame: sendImageMessage
+        const sendVideoImage = defineOneShotMethod(api, "sendImageMessage");
+        AppState.liveVideoManager.onNewFrame("VID_IMG");
+        assert.equal(sendVideoImage.reads, 1);
+        assert.equal(sendVideoImage.calls, 1);
+        assert.equal(sendVideoImage.receiver, api);
+        assert.deepEqual(sendVideoImage.args[0], ["VID_IMG"]);
+
+        const sendScreenImage = defineOneShotMethod(api, "sendImageMessage");
+        AppState.liveScreenManager.onNewFrame("SCR_IMG");
+        assert.equal(sendScreenImage.reads, 1);
+        assert.equal(sendScreenImage.calls, 1);
+        assert.equal(sendScreenImage.receiver, api);
+        assert.deepEqual(sendScreenImage.args[0], ["SCR_IMG"]);
+    }
+
+    // 2. startAudioInput() reads startMicrophone (WebRTC) and updateAudioInterval/recordChunk (WebSocket) once.
+    {
+        const { context, element } = loadSession();
+        const { AppState } = context;
+        const api = AppState.geminiLiveApi;
+        api.transportMode = "webrtc";
+        api.webRtcManager = { micStream: null };
+        element("micBtn").hidden = false;
+        element("audioSource").value = "mic-1";
+
+        const startMic = defineOneShotMethod(api.webRtcManager, "startMicrophone", () => Promise.resolve());
+        const okRtc = await context.startAudioInput();
+        assert.equal(okRtc, true);
+        assert.equal(startMic.reads, 1);
+        assert.equal(startMic.calls, 1);
+        assert.equal(startMic.receiver, api.webRtcManager);
+        assert.deepEqual(startMic.args[0], ["mic-1"]);
+
+        // WebSocket branch
+        api.transportMode = "websocket";
+        element("audioInterval").value = "150";
+        const recordChunk = defineOneShotMethod(AppState.liveAudioInputManager, "recordChunk");
+        const updateInterval = defineOneShotMethod(AppState.liveAudioInputManager, "updateAudioInterval", () =>
+            Promise.resolve()
+        );
+        const okWs = await context.startAudioInput();
+        assert.equal(okWs, true);
+        assert.equal(recordChunk.reads, 1);
+        assert.equal(recordChunk.calls, 1);
+        assert.equal(recordChunk.receiver, AppState.liveAudioInputManager);
+        assert.equal(updateInterval.reads, 1);
+        assert.equal(updateInterval.calls, 1);
+        assert.equal(updateInterval.receiver, AppState.liveAudioInputManager);
+        assert.deepEqual(updateInterval.args[0], ["150"]);
+    }
+
+    // 3. turnBtnClick() and endUserTurn() read recordChunk and sendVoiceActivityMessage once with receivers.
+    {
+        const { context, element } = loadSession();
+        const { AppState } = context;
+        const api = AppState.geminiLiveApi;
+        api.isSetupComplete = true;
+        api.transportMode = "websocket";
+        element("micBtn").hidden = false;
+
+        const startRecord = defineOneShotMethod(AppState.liveAudioInputManager, "recordChunk");
+        const startVad = defineOneShotMethod(api, "sendVoiceActivityMessage", () => true);
+        await context.turnBtnClick();
+        assert.equal(startRecord.reads, 1);
+        assert.equal(startRecord.calls, 1);
+        assert.equal(startRecord.receiver, AppState.liveAudioInputManager);
+        assert.equal(startVad.reads, 1);
+        assert.equal(startVad.calls, 1);
+        assert.equal(startVad.receiver, api);
+        assert.deepEqual(startVad.args[0], [true]);
+        assert.equal(AppState.userTurnActive, true);
+
+        const endRecord = defineOneShotMethod(AppState.liveAudioInputManager, "recordChunk");
+        const endVad = defineOneShotMethod(api, "sendVoiceActivityMessage", () => true);
+        context.endUserTurn();
+        assert.equal(endRecord.reads, 1);
+        assert.equal(endRecord.calls, 1);
+        assert.equal(endRecord.receiver, AppState.liveAudioInputManager);
+        assert.equal(endVad.reads, 1);
+        assert.equal(endVad.calls, 1);
+        assert.equal(endVad.receiver, api);
+        assert.deepEqual(endVad.args[0], [false]);
+        assert.equal(AppState.userTurnActive, false);
+    }
+
+    // 4. startCameraCapture(), startScreenCapture(), sendFramesIfWebSocket(), stopSendingVideoTrack(),
+    //    and cameraBtnClick() read manager and WebRTC methods once with explicit receivers.
+    {
+        // (a) startCameraCapture() happy path (WebSocket) and started === false + catch cleanup (WebRTC)
+        const { context, element } = loadSession();
+        const { AppState } = context;
+        const api = AppState.geminiLiveApi;
+        api.transportMode = "websocket";
+        element("cameraSource").value = "cam-1";
+
+        const stopScreen = defineOneShotMethod(AppState.liveScreenManager, "stopCapture");
+        const stopCamPre = defineOneShotMethod(AppState.liveVideoManager, "stopWebcam");
+        const startCam = defineOneShotMethod(AppState.liveVideoManager, "startWebcam", () => Promise.resolve(true));
+        const startFrames = defineOneShotMethod(AppState.liveVideoManager, "startSendingFrames");
+        await context.startCameraCapture();
+        assert.equal(stopScreen.reads, 1);
+        assert.equal(stopScreen.calls, 1);
+        assert.equal(stopScreen.receiver, AppState.liveScreenManager);
+        assert.equal(stopCamPre.reads, 1);
+        assert.equal(stopCamPre.calls, 1);
+        assert.equal(stopCamPre.receiver, AppState.liveVideoManager);
+        assert.equal(startCam.reads, 1);
+        assert.equal(startCam.calls, 1);
+        assert.equal(startCam.receiver, AppState.liveVideoManager);
+        assert.equal(startFrames.reads, 1);
+        assert.equal(startFrames.calls, 1);
+        assert.equal(startFrames.receiver, AppState.liveVideoManager);
+
+        // started === false branch detaches WebRTC video stream with a single bound read
+        api.transportMode = "webrtc";
+        api.webRtcManager = {};
+        defineOneShotMethod(AppState.liveScreenManager, "stopCapture");
+        defineOneShotMethod(AppState.liveVideoManager, "stopWebcam");
+        defineOneShotMethod(AppState.liveVideoManager, "startWebcam", () => Promise.resolve(false));
+        const detachFalse = defineOneShotMethod(api.webRtcManager, "detachVideoStream");
+        await context.startCameraCapture();
+        assert.equal(detachFalse.reads, 1);
+        assert.equal(detachFalse.calls, 1);
+        assert.equal(detachFalse.receiver, api.webRtcManager);
+
+        // catch branch cleans up camera.stopWebcam and webRtcManager.detachVideoStream with single bound reads
+        defineOneShotMethod(AppState.liveScreenManager, "stopCapture");
+        let camStopCalls = 0;
+        let camStopReads = 0;
+        let camStopPhase = 0;
+        Object.defineProperty(AppState.liveVideoManager, "stopWebcam", {
+            configurable: true,
+            get() {
+                camStopReads++;
+                // Read #1 is pre-start cleanup; read #2 is catch cleanup (each path must read only once).
+                if (camStopReads > camStopPhase + 1) return undefined;
+                return function () {
+                    camStopCalls++;
+                };
+            },
+        });
+        defineOneShotMethod(AppState.liveVideoManager, "startWebcam", () => {
+            camStopPhase = 1;
+            return Promise.reject(new Error("cam boom"));
+        });
+        const detachCatch = defineOneShotMethod(api.webRtcManager, "detachVideoStream");
+        await context.startCameraCapture();
+        assert.equal(camStopReads, 2);
+        assert.equal(camStopCalls, 2);
+        assert.equal(detachCatch.reads, 1);
+        assert.equal(detachCatch.calls, 1);
+        assert.equal(detachCatch.receiver, api.webRtcManager);
+
+        // (b) startScreenCapture() happy path (WebSocket) and attach-error cleanup (WebRTC)
+        api.transportMode = "websocket";
+        const startScr = defineOneShotMethod(AppState.liveScreenManager, "startCapture", () => Promise.resolve(true));
+        const stopCamForScr = defineOneShotMethod(AppState.liveVideoManager, "stopWebcam");
+        const startScrFrames = defineOneShotMethod(AppState.liveScreenManager, "startSendingFrames");
+        await context.startScreenCapture();
+        assert.equal(startScr.reads, 1);
+        assert.equal(startScr.calls, 1);
+        assert.equal(startScr.receiver, AppState.liveScreenManager);
+        assert.equal(stopCamForScr.reads, 1);
+        assert.equal(stopCamForScr.calls, 1);
+        assert.equal(stopCamForScr.receiver, AppState.liveVideoManager);
+        assert.equal(startScrFrames.reads, 1);
+        assert.equal(startScrFrames.calls, 1);
+        assert.equal(startScrFrames.receiver, AppState.liveScreenManager);
+
+        api.transportMode = "webrtc";
+        api.webRtcManager = {
+            attachVideoStream: () => Promise.reject(new Error("attach boom")),
+        };
+        defineOneShotMethod(AppState.liveScreenManager, "startCapture", () => Promise.resolve(true));
+        defineOneShotMethod(AppState.liveVideoManager, "stopWebcam");
+        const stopScrCatch = defineOneShotMethod(AppState.liveScreenManager, "stopCapture");
+        const detachScrCatch = defineOneShotMethod(api.webRtcManager, "detachVideoStream");
+        await context.startScreenCapture();
+        assert.equal(stopScrCatch.reads, 1);
+        assert.equal(stopScrCatch.calls, 1);
+        assert.equal(stopScrCatch.receiver, AppState.liveScreenManager);
+        assert.equal(detachScrCatch.reads, 1);
+        assert.equal(detachScrCatch.calls, 1);
+        assert.equal(detachScrCatch.receiver, api.webRtcManager);
+
+        // (c) stopSendingVideoTrack() reads videoTrack and detachVideoStream once with receiver
+        const track = { readyState: "ended" };
+        api.webRtcManager = {};
+        let trackReads = 0;
+        Object.defineProperty(api.webRtcManager, "videoTrack", {
+            configurable: true,
+            get() {
+                trackReads++;
+                return trackReads === 1 ? track : null;
+            },
+        });
+        const detachTrack = defineOneShotMethod(api.webRtcManager, "detachVideoStream");
+        context.stopSendingVideoTrack(track, "camera");
+        assert.equal(trackReads, 1);
+        assert.equal(detachTrack.reads, 1);
+        assert.equal(detachTrack.calls, 1);
+        assert.equal(detachTrack.receiver, api.webRtcManager);
+
+        // (d) cameraBtnClick() reads detachVideoStream and stopWebcam once with receivers
+        api.transportMode = "webrtc";
+        api.webRtcManager = {};
+        const detachBtn = defineOneShotMethod(api.webRtcManager, "detachVideoStream");
+        const stopCamBtn = defineOneShotMethod(AppState.liveVideoManager, "stopWebcam");
+        context.cameraBtnClick();
+        assert.equal(detachBtn.reads, 1);
+        assert.equal(detachBtn.calls, 1);
+        assert.equal(detachBtn.receiver, api.webRtcManager);
+        assert.equal(stopCamBtn.reads, 1);
+        assert.equal(stopCamBtn.calls, 1);
+        assert.equal(stopCamBtn.receiver, AppState.liveVideoManager);
+    }
+});
