@@ -7521,3 +7521,199 @@ test("GeminiLiveAPI guards throwing document.getElementById, callback, and funct
         assert.deepEqual(plain(tools), [{ function_declarations: [{ name: "weather", description: "desc" }] }]);
     }
 });
+
+test("stringByteSize() and calculateByteSize() guard throwing and one-shot TextEncoder/Blob global getters", () => {
+    const vm = require("node:vm");
+    const sample = "héllo 🌍";
+    const expectedUtf8Bytes = Buffer.byteLength(sample, "utf8");
+    assert.notEqual(expectedUtf8Bytes, sample.length);
+
+    // 1. Throwing globalThis.TextEncoder getter falls back to Blob for UTF-8 byte count.
+    {
+        const ctx = loadScript("gemini-live-api.js", ["GeminiLiveAPI", "globalThis"], { Blob });
+        Object.defineProperty(ctx.globalThis, "TextEncoder", {
+            configurable: true,
+            get() {
+                throw new Error("TextEncoder getter boom");
+            },
+        });
+        const api = new ctx.GeminiLiveAPI("ws://x/ws", "/api/control", "/api/post_endpoint");
+        assert.equal(api.calculateByteSize(sample), expectedUtf8Bytes);
+    }
+
+    // 2. Throwing globalThis.TextEncoder and Blob getters fall back to string.length across
+    //    calculateByteSize(), onReceiveMessage(), and sendMessage().
+    {
+        const sent = [];
+        class StubWS {
+            constructor() {
+                this.readyState = 1;
+            }
+            send(data) {
+                sent.push(data);
+            }
+            close() {}
+        }
+        StubWS.CONNECTING = 0;
+        StubWS.OPEN = 1;
+        const ctx = loadScript("gemini-live-api.js", ["GeminiLiveAPI", "globalThis"], {
+            WebSocket: StubWS,
+            URL,
+            setTimeout: () => 1,
+            clearTimeout() {},
+            setInterval: () => 1,
+            clearInterval() {},
+        });
+        Object.defineProperty(ctx.globalThis, "TextEncoder", {
+            configurable: true,
+            get() {
+                throw new Error("TextEncoder getter boom");
+            },
+        });
+        Object.defineProperty(ctx.globalThis, "Blob", {
+            configurable: true,
+            get() {
+                throw new Error("Blob getter boom");
+            },
+        });
+        const api = new ctx.GeminiLiveAPI("ws://x/ws", "/api/control", "/api/post_endpoint");
+        api.sessionId = "s-1";
+        api.transportMode = "websocket";
+        assert.equal(api.calculateByteSize(sample), sample.length);
+
+        const received = [];
+        api.onReceiveResponse = (msg) => received.push(msg);
+        api.setupWebSocketToService();
+        const incoming = JSON.stringify({ serverContent: { modelTurn: { parts: [{ text: sample }] } } });
+        assert.doesNotThrow(() => api.webSocket.onmessage({ data: incoming }));
+        assert.equal(api.bytesIn, incoming.length);
+        assert.equal(received.length, 1);
+
+        const outgoing = { client_content: { turns: [{ role: "user", parts: [{ text: sample }] }] } };
+        const outgoingJson = JSON.stringify(outgoing);
+        assert.equal(api.sendMessage(outgoing), true);
+        assert.equal(sent.length, 1);
+        assert.equal(api.bytesOut, outgoingJson.length);
+    }
+
+    // 3. Undeclared TextEncoder + throwing globalThis.Blob getter falls back to string.length.
+    {
+        const ctx = loadScript("gemini-live-api.js", ["GeminiLiveAPI", "globalThis"]);
+        delete ctx.globalThis.TextEncoder;
+        Object.defineProperty(ctx.globalThis, "Blob", {
+            configurable: true,
+            get() {
+                throw new Error("Blob getter boom");
+            },
+        });
+        const api = new ctx.GeminiLiveAPI("ws://x/ws", "/api/control", "/api/post_endpoint");
+        assert.equal(api.calculateByteSize(sample), sample.length);
+    }
+
+    // 4. One-shot globalThis.TextEncoder getter is read once; a subsequent throwing read
+    //    clears the cached encoder and falls back to Blob.
+    {
+        const ctx = loadScript("gemini-live-api.js", ["GeminiLiveAPI", "globalThis"], { Blob });
+        let constructions = 0;
+        class SpyTextEncoder {
+            constructor() {
+                constructions++;
+                this._enc = new TextEncoder();
+            }
+            encode(s) {
+                return this._enc.encode(s);
+            }
+        }
+        let reads = 0;
+        let shouldThrow = false;
+        Object.defineProperty(ctx.globalThis, "TextEncoder", {
+            configurable: true,
+            get() {
+                reads++;
+                if (shouldThrow) throw new Error("TextEncoder getter boom");
+                if (reads > 1 && constructions === 0) throw new Error("TextEncoder read more than once");
+                return SpyTextEncoder;
+            },
+        });
+        const api = new ctx.GeminiLiveAPI("ws://x/ws", "/api/control", "/api/post_endpoint");
+        assert.equal(api.calculateByteSize(sample), expectedUtf8Bytes);
+        assert.equal(reads, 1);
+        assert.equal(constructions, 1);
+
+        // Second call throws from TextEncoder getter, clears cache, and falls back to Blob.
+        shouldThrow = true;
+        assert.equal(api.calculateByteSize(sample), expectedUtf8Bytes);
+        assert.equal(constructions, 1);
+
+        // Third call with working getter again must reconstruct because cache was cleared.
+        shouldThrow = false;
+        const readsBeforeThird = reads;
+        assert.equal(api.calculateByteSize(sample), expectedUtf8Bytes);
+        assert.equal(reads - readsBeforeThird, 1);
+        assert.equal(constructions, 2);
+    }
+
+    // 5. Undeclared TextEncoder + one-shot globalThis.Blob getter is read once.
+    {
+        const ctx = loadScript("gemini-live-api.js", ["GeminiLiveAPI", "globalThis"]);
+        delete ctx.globalThis.TextEncoder;
+        let reads = 0;
+        Object.defineProperty(ctx.globalThis, "Blob", {
+            configurable: true,
+            get() {
+                reads++;
+                if (reads > 1) throw new Error("Blob read more than once");
+                return Blob;
+            },
+        });
+        const api = new ctx.GeminiLiveAPI("ws://x/ws", "/api/control", "/api/post_endpoint");
+        assert.equal(api.calculateByteSize(sample), expectedUtf8Bytes);
+        assert.equal(reads, 1);
+    }
+
+    // 6. Throwing globalThis.Blob getter in calculateByteSize() still falls back to
+    //    Object.prototype.toString for cross-realm Blob/File instances, and a one-shot
+    //    Blob getter is read once for instanceof checks.
+    {
+        const otherRealm = vm.createContext({});
+        const foreignBlob = vm.runInContext(
+            `class ForeignBlob { get size() { return 42; } get [Symbol.toStringTag]() { return "Blob"; } } new ForeignBlob();`,
+            otherRealm
+        );
+        const foreignFile = vm.runInContext(
+            `class ForeignFile { get size() { return 128; } get [Symbol.toStringTag]() { return "File"; } } new ForeignFile();`,
+            otherRealm
+        );
+
+        const ctxThrow = loadScript("gemini-live-api.js", ["GeminiLiveAPI", "globalThis"], { TextEncoder });
+        Object.defineProperty(ctxThrow.globalThis, "Blob", {
+            configurable: true,
+            get() {
+                throw new Error("Blob getter boom");
+            },
+        });
+        const apiThrow = new ctxThrow.GeminiLiveAPI("ws://x/ws", "/api/control", "/api/post_endpoint");
+        assert.equal(apiThrow.calculateByteSize(new Blob(["hello"])), 5);
+        assert.equal(apiThrow.calculateByteSize(foreignBlob), 42);
+        assert.equal(apiThrow.calculateByteSize(foreignFile), 128);
+
+        class CustomBlob {
+            constructor(size) {
+                this.size = size;
+            }
+        }
+        const ctxOnce = loadScript("gemini-live-api.js", ["GeminiLiveAPI", "globalThis"], { TextEncoder });
+        let blobReads = 0;
+        Object.defineProperty(ctxOnce.globalThis, "Blob", {
+            configurable: true,
+            get() {
+                blobReads++;
+                if (blobReads > 1) throw new Error("Blob read more than once");
+                return CustomBlob;
+            },
+        });
+        const apiOnce = new ctxOnce.GeminiLiveAPI("ws://x/ws", "/api/control", "/api/post_endpoint");
+        assert.equal(apiOnce.calculateByteSize(new CustomBlob(77)), 77);
+        assert.equal(blobReads, 1);
+    }
+});

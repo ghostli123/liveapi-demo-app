@@ -585,30 +585,32 @@ let cachedTextEncoder = null;
  * @returns {number}
  */
 function stringByteSize(value) {
-    if (typeof TextEncoder === "function") {
-        try {
-            if (cachedTextEncoderCtor !== TextEncoder || !cachedTextEncoder) {
-                cachedTextEncoder = new TextEncoder();
-                cachedTextEncoderCtor = TextEncoder;
+    try {
+        const TextEncoderCtor = TextEncoder;
+        if (typeof TextEncoderCtor === "function") {
+            if (cachedTextEncoderCtor !== TextEncoderCtor || !cachedTextEncoder) {
+                cachedTextEncoder = new TextEncoderCtor();
+                cachedTextEncoderCtor = TextEncoderCtor;
             }
             const byteLength = cachedTextEncoder.encode(value)?.byteLength;
             if (typeof byteLength === "number" && Number.isFinite(byteLength) && byteLength >= 0) {
                 return byteLength;
             }
-        } catch {
-            cachedTextEncoder = null;
-            cachedTextEncoderCtor = null;
         }
+    } catch {
+        cachedTextEncoder = null;
+        cachedTextEncoderCtor = null;
     }
-    if (typeof Blob === "function") {
-        try {
-            const size = new Blob([value]).size;
+    try {
+        const BlobCtor = Blob;
+        if (typeof BlobCtor === "function") {
+            const size = new BlobCtor([value]).size;
             if (typeof size === "number" && Number.isFinite(size) && size >= 0) {
                 return size;
             }
-        } catch {
-            // Fall through when Blob is not a working constructor.
         }
+    } catch {
+        // Fall through when Blob is unavailable or not a working constructor.
     }
     return value.length;
 }
@@ -2562,12 +2564,13 @@ class GeminiLiveAPI {
         }
         try {
             let isBlob = false;
-            if (typeof Blob === "function") {
-                try {
-                    isBlob = data instanceof Blob;
-                } catch {
-                    // Ignore non-constructible or broken Blob globals (e.g. arrow function).
+            try {
+                const BlobCtor = Blob;
+                if (typeof BlobCtor === "function") {
+                    isBlob = data instanceof BlobCtor;
                 }
+            } catch {
+                // Ignore unavailable, throwing, non-constructible, or broken Blob globals.
             }
             if (!isBlob) {
                 const tag = Object.prototype.toString.call(data);
