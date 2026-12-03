@@ -929,7 +929,8 @@ function initDOMEventListeners() {
             }
             if (isEscape) {
                 try {
-                    if (typeof event.preventDefault === "function") event.preventDefault();
+                    const preventDefault = event.preventDefault;
+                    if (typeof preventDefault === "function") preventDefault.call(event);
                 } catch {
                     // Ignore hostile or partial keydown events.
                 }
@@ -971,7 +972,8 @@ function initDOMEventListeners() {
             }
             if (shouldSend) {
                 try {
-                    if (typeof event.preventDefault === "function") event.preventDefault();
+                    const preventDefault = event.preventDefault;
+                    if (typeof preventDefault === "function") preventDefault.call(event);
                 } catch {
                     // Ignore hostile or partial keydown events.
                 }
@@ -2589,20 +2591,23 @@ function newSystemMessage(message) {
     const textChat = AppUI.getElement("text-chat");
     try {
         const last = /** @type {HTMLElement | null} */ (textChat && textChat.lastElementChild);
+        const classList = last?.classList;
+        const contains = classList?.contains;
         if (
             last &&
-            last.classList &&
-            typeof last.classList.contains === "function" &&
-            last.classList.contains("chat-system") &&
-            last.dataset &&
-            last.dataset.message === message
+            classList &&
+            typeof contains === "function" &&
+            contains.call(classList, "chat-system")
         ) {
-            const rawCount = Number(last.dataset.count);
-            const prevCount = Number.isSafeInteger(rawCount) && rawCount >= 1 ? rawCount : 1;
-            const nextCount = prevCount + 1;
-            last.dataset.count = String(nextCount);
-            last.textContent = `${message} (×${nextCount})`;
-            return last;
+            const dataset = last.dataset;
+            if (dataset && dataset.message === message) {
+                const rawCount = Number(dataset.count);
+                const prevCount = Number.isSafeInteger(rawCount) && rawCount >= 1 ? rawCount : 1;
+                const nextCount = prevCount + 1;
+                dataset.count = String(nextCount);
+                last.textContent = `${message} (×${nextCount})`;
+                return last;
+            }
         }
     } catch (error) {
         console.error("Failed to collapse repeated system message:", error);
@@ -2610,7 +2615,8 @@ function newSystemMessage(message) {
     const line = addMessageToChat(message, "system");
     if (line) {
         try {
-            if (line.dataset) line.dataset.message = message;
+            const dataset = line.dataset;
+            if (dataset) dataset.message = message;
         } catch (error) {
             console.error("Failed to record system message metadata:", error);
         }
@@ -3969,7 +3975,8 @@ function isModalOpen() {
     const modal = AppUI.getElement("brandedVoiceModal");
     if (!modal) return false;
     try {
-        return Boolean(modal.style && modal.style.display === "flex");
+        const style = modal.style;
+        return Boolean(style && style.display === "flex");
     } catch {
         return false;
     }
@@ -3979,7 +3986,8 @@ function isModalOpen() {
 function focusElement(element) {
     if (!element) return;
     try {
-        if (typeof element.focus === "function") element.focus();
+        const focus = element.focus;
+        if (typeof focus === "function") focus.call(element);
     } catch (error) {
         console.error("Failed to focus element:", error);
     }

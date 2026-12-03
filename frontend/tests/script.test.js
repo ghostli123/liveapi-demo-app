@@ -16351,3 +16351,118 @@ test("initApplicationManagers() callbacks and media/turn helpers use single boun
         assert.equal(stopCamBtn.receiver, AppState.liveVideoManager);
     }
 });
+
+test("newSystemMessage, isModalOpen, focusElement, and keydown listeners use single bound reads", () => {
+    const defineOneShotValue = (obj, prop, value) => {
+        const state = { reads: 0 };
+        Object.defineProperty(obj, prop, {
+            configurable: true,
+            get() {
+                state.reads++;
+                return state.reads === 1 ? value : undefined;
+            },
+        });
+        return state;
+    };
+    const defineOneShotMethod = (obj, prop, impl = () => {}) => {
+        const state = { reads: 0, calls: 0, receiver: null, args: null };
+        Object.defineProperty(obj, prop, {
+            configurable: true,
+            get() {
+                state.reads++;
+                if (state.reads > 1) return undefined;
+                return function (...args) {
+                    state.calls++;
+                    state.receiver = this;
+                    state.args = args;
+                    return impl.apply(this, args);
+                };
+            },
+        });
+        return state;
+    };
+
+    // 1. newSystemMessage() reads last.classList, classList.contains, last.dataset, and line.dataset once.
+    {
+        const { context, element } = loadApp();
+        const textChat = element("text-chat");
+        const createdLines = [];
+        const doc = context.document;
+        const origCreateElement = doc.createElement.bind(doc);
+        doc.createElement = (tag) => {
+            const node = origCreateElement(tag);
+            const datasetStore = {};
+            const dsState = defineOneShotValue(node, "dataset", datasetStore);
+            createdLines.push({ node, datasetStore, dsState });
+            return node;
+        };
+
+        const first = context.newSystemMessage("Interrupted");
+        assert.ok(first);
+        assert.equal(createdLines.length, 1);
+        assert.equal(createdLines[0].dsState.reads, 1);
+        assert.equal(createdLines[0].datasetStore.message, "Interrupted");
+
+        const classList = {};
+        const containsState = defineOneShotMethod(classList, "contains", (cls) => cls === "chat-system");
+        const lastDatasetStore = { message: "Interrupted" };
+        const last = { textContent: "Interrupted" };
+        const classListState = defineOneShotValue(last, "classList", classList);
+        const lastDatasetState = defineOneShotValue(last, "dataset", lastDatasetStore);
+        textChat.lastElementChild = last;
+
+        const collapsed = context.newSystemMessage("Interrupted");
+        assert.equal(collapsed, last);
+        assert.equal(classListState.reads, 1);
+        assert.equal(containsState.reads, 1);
+        assert.equal(containsState.calls, 1);
+        assert.equal(containsState.receiver, classList);
+        assert.deepEqual(containsState.args, ["chat-system"]);
+        assert.equal(lastDatasetState.reads, 1);
+        assert.equal(lastDatasetStore.count, "2");
+        assert.equal(last.textContent, "Interrupted (×2)");
+    }
+
+    // 2. isModalOpen() reads modal.style once; focusElement() reads element.focus once with receiver.
+    {
+        const { context, element } = loadApp();
+        const modal = element("brandedVoiceModal");
+        const styleState = defineOneShotValue(modal, "style", { display: "flex" });
+        assert.equal(context.isModalOpen(), true);
+        assert.equal(styleState.reads, 1);
+
+        const target = {};
+        const focusState = defineOneShotMethod(target, "focus");
+        context.focusElement(target);
+        assert.equal(focusState.reads, 1);
+        assert.equal(focusState.calls, 1);
+        assert.equal(focusState.receiver, target);
+    }
+
+    // 3. Modal Escape and #text-message Enter keydown listeners read event.preventDefault once with receiver.
+    {
+        const { context, element } = loadApp();
+        context.initDOMEventListeners();
+        const modal = element("brandedVoiceModal");
+        modal.style.display = "flex";
+        const modalKeydowns = modal.listeners.keydown || [];
+        assert.equal(modalKeydowns.length, 1);
+        const escEvent = { key: "Escape" };
+        const escPrevent = defineOneShotMethod(escEvent, "preventDefault");
+        modalKeydowns[0](escEvent);
+        assert.equal(escPrevent.reads, 1);
+        assert.equal(escPrevent.calls, 1);
+        assert.equal(escPrevent.receiver, escEvent);
+        assert.equal(modal.style.display, "none");
+
+        const textInput = element("text-message");
+        const inputKeydowns = textInput.listeners.keydown || [];
+        assert.equal(inputKeydowns.length, 1);
+        const enterEvent = { key: "Enter", shiftKey: false, isComposing: false };
+        const enterPrevent = defineOneShotMethod(enterEvent, "preventDefault");
+        inputKeydowns[0](enterEvent);
+        assert.equal(enterPrevent.reads, 1);
+        assert.equal(enterPrevent.calls, 1);
+        assert.equal(enterPrevent.receiver, enterEvent);
+    }
+});
