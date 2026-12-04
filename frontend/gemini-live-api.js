@@ -52,7 +52,18 @@ class GeminiLiveResponseMessage {
         const str = (value) => (typeof value === "string" ? value : "");
         const trimmedStr = (value) => (typeof value === "string" ? value.trim() : "");
         const nonBlankStr = (value) => (typeof value === "string" && value.trim() ? value : "");
-        const list = (value) => (Array.isArray(value) ? value : []);
+        const isArray = (value) => {
+            try {
+                return Array.isArray(value);
+            } catch {
+                return false;
+            }
+        };
+        const list = (value) => (isArray(value) ? value : []);
+        const listLength = (items) => {
+            const length = read(items, "length");
+            return typeof length === "number" && Number.isFinite(length) && length > 0 ? Math.floor(length) : 0;
+        };
 
         const setupComplete = field(raw, "setupComplete", "setup_complete");
         if (setupComplete) {
@@ -68,9 +79,9 @@ class GeminiLiveResponseMessage {
         const toolCall = field(raw, "toolCall", "tool_call");
         const rawFunctionCalls = list(field(toolCall, "functionCalls", "function_calls"));
         const functionCalls = [];
-        for (let i = 0; i < rawFunctionCalls.length; i++) {
+        for (let i = 0, len = listLength(rawFunctionCalls); i < len; i++) {
             const call = read(rawFunctionCalls, i);
-            if (call && typeof call === "object" && !Array.isArray(call)) {
+            if (call && typeof call === "object" && !isArray(call)) {
                 const name = read(call, "name");
                 if (typeof name === "string" && name.trim().length > 0) {
                     functionCalls.push(call);
@@ -113,7 +124,7 @@ class GeminiLiveResponseMessage {
                 });
             }
             const rawParts = list(read(field(content, "modelTurn", "model_turn"), "parts"));
-            for (let i = 0; i < rawParts.length; i++) {
+            for (let i = 0, len = listLength(rawParts); i < len; i++) {
                 const part = read(rawParts, i);
                 const text = str(read(part, "text"));
                 if (text) {
@@ -2269,17 +2280,25 @@ class GeminiLiveAPI {
 
         const declarations = this._functionDeclarations();
         if (declarations.length) {
-            if (!fcDef) {
-                fcDef = [];
-            }
             // `behavior` belongs to each FunctionDeclaration, not the Tool.
             // BLOCKING is the default, so it is only sent for NON_BLOCKING.
-            fcDef.push({
-                function_declarations:
-                    this.toolBehavior === "NON_BLOCKING"
-                        ? declarations.map((d) => ({ ...d, behavior: "NON_BLOCKING" }))
-                        : declarations,
-            });
+            let functionDeclarations = declarations;
+            if (this.toolBehavior === "NON_BLOCKING") {
+                functionDeclarations = [];
+                for (const d of declarations) {
+                    try {
+                        functionDeclarations.push({ ...d, behavior: "NON_BLOCKING" });
+                    } catch {
+                        // Skip declarations with throwing enumerable property getters.
+                    }
+                }
+            }
+            if (functionDeclarations.length) {
+                if (!fcDef) {
+                    fcDef = [];
+                }
+                fcDef.push({ function_declarations: functionDeclarations });
+            }
         }
         return fcDef;
     }
@@ -2683,12 +2702,22 @@ class GeminiLiveAPI {
                 const isTimeout = Boolean(readErrorProp(error, "timeout"));
                 const isSerializationError = Boolean(readErrorProp(error, "serializationError"));
                 const status = readErrorProp(error, "status");
+                let isTypeError = false;
+                try {
+                    isTypeError = error instanceof TypeError;
+                } catch {
+                    // Proxy with throwing getPrototypeOf trap.
+                }
                 if (isTimeout) timeouts++;
                 if (isSignalAborted(signal)) {
                     // An in-flight POST was aborted before we saw a network or
                     // HTTP failure: the server may still have created a record.
+                    // A caller can also pass a TypeError to AbortController.abort(),
+                    // so only exclude TypeErrors that did not come from signal.reason.
+                    const abortReason = readErrorProp(signal, "reason");
+                    const isAbortReason = abortReason !== undefined && Object.is(error, abortReason);
                     const abortedInFlight =
-                        !isTimeout && !status && !isSerializationError && !(error instanceof TypeError);
+                        !isTimeout && !status && !isSerializationError && (isAbortReason || !isTypeError);
                     throw Object.assign(new Error("cancelled"), {
                         cancelled: true,
                         abortedInFlight,
@@ -2696,7 +2725,7 @@ class GeminiLiveAPI {
                     });
                 }
                 const transient =
-                    (!isSerializationError && error instanceof TypeError) ||
+                    (!isSerializationError && isTypeError) ||
                     [502, 503, 504].includes(status) ||
                     (isTimeout && timeouts < 2);
                 if (!transient || attempt >= maxAttempts) {

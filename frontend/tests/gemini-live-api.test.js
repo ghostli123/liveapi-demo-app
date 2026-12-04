@@ -9387,3 +9387,193 @@ test("GeminiLiveAPI guards webRtcManager, options, endPoint, and G3RtcWebRtcMana
         assert.equal(posts[2].location, "us-central1");
     }
 });
+
+test("parseAll() guards Proxy array lengths, _buildToolsConfig() skips throwing NON_BLOCKING spreads, and postWithRetry() distinguishes abort(TypeError)", async () => {
+    // 1. parseAll() survives Proxy arrays with throwing/one-shot length getters and revoked Proxies.
+    {
+        const badParts = new Proxy([], {
+            get(target, prop) {
+                if (prop === "length") throw new Error("parts length boom");
+                return Reflect.get(target, prop);
+            },
+        });
+        const badCalls = new Proxy([], {
+            get(target, prop) {
+                if (prop === "length") throw new Error("calls length boom");
+                return Reflect.get(target, prop);
+            },
+        });
+        const events = GeminiLiveResponseMessage.parseAll({
+            setupComplete: { sessionId: "s-proxy" },
+            toolCall: { functionCalls: badCalls },
+            serverContent: { modelTurn: { parts: badParts }, turnComplete: true },
+        });
+        assert.deepEqual(
+            plain(events.map((e) => e.type)),
+            ["SETUP COMPLETE", "END_OF_TURN"]
+        );
+        assert.equal(events[0].sessionId, "s-proxy");
+
+        // Revoked Proxies for array fields and individual functionCall entries do not throw.
+        const revParts = Proxy.revocable([], {});
+        const revCalls = Proxy.revocable([], {});
+        const revEntry = Proxy.revocable({ name: "revoked" }, {});
+        revParts.revoke();
+        revCalls.revoke();
+        revEntry.revoke();
+        assert.deepEqual(
+            plain(
+                GeminiLiveResponseMessage.parseAll({
+                    toolCall: { functionCalls: revCalls.proxy },
+                    serverContent: { modelTurn: { parts: revParts.proxy }, turnComplete: true },
+                }).map((e) => e.type)
+            ),
+            ["END_OF_TURN"]
+        );
+        const mixedCalls = GeminiLiveResponseMessage.parseAll({
+            toolCall: { functionCalls: [revEntry.proxy, { name: "goodFn" }] },
+        });
+        assert.equal(mixedCalls.length, 1);
+        assert.equal(mixedCalls[0].type, "FUNCTION_CALL");
+        assert.deepEqual(plain(mixedCalls[0].data), [{ name: "goodFn" }]);
+
+        // One-shot Proxy length getter is read once and still emits the element.
+        let lenReads = 0;
+        const oneShotParts = new Proxy([{ text: "hello" }], {
+            get(target, prop) {
+                if (prop === "length") {
+                    lenReads++;
+                    if (lenReads > 1) throw new Error("length read twice");
+                    return target.length;
+                }
+                return Reflect.get(target, prop);
+            },
+        });
+        const parsedOneShot = GeminiLiveResponseMessage.parseAll({
+            serverContent: { modelTurn: { parts: oneShotParts } },
+        });
+        assert.equal(lenReads, 1);
+        assert.deepEqual(
+            plain(parsedOneShot.map((e) => [e.type, e.data])),
+            [["TEXT", "hello"]]
+        );
+    }
+
+    // 2. _buildToolsConfig() isolates throwing enumerable getters when spreading NON_BLOCKING declarations.
+    {
+        const api = new GeminiLiveAPI("ws://x/ws", "/api/control", "/api/post_endpoint");
+        api.toolBehavior = "NON_BLOCKING";
+        const badDecl = { name: "badFn" };
+        Object.defineProperty(badDecl, "parameters", {
+            enumerable: true,
+            get() {
+                throw new Error("parameters boom");
+            },
+        });
+        const goodDecl = { name: "goodFn", description: "valid" };
+
+        // Only throwing declaration -> omitted cleanly (no empty function_declarations wrapper).
+        api.setFunctionCall([badDecl]);
+        assert.equal(api._buildToolsConfig(), null);
+
+        // With Google Search enabled -> preserves googleSearch without empty function_declarations.
+        api.googleSearchEnabled = true;
+        assert.deepEqual(plain(api._buildToolsConfig()), [{ googleSearch: {} }]);
+
+        // Mixed throwing + valid declarations -> keeps valid declaration with NON_BLOCKING.
+        api.googleSearchEnabled = false;
+        api.setFunctionCall([badDecl, goodDecl]);
+        assert.deepEqual(plain(api._buildToolsConfig()), [
+            {
+                function_declarations: [{ name: "goodFn", description: "valid", behavior: "NON_BLOCKING" }],
+            },
+        ]);
+    }
+
+    // 3. postWithRetry() distinguishes caller abort(TypeError) from genuine network TypeErrors,
+    //    preserves serializationError exclusion, and guards throwing instanceof Proxies.
+    {
+        // 3a. In-flight abort with a same-realm TypeError marks abortedInFlight: true and abandons session.
+        const { api } = apiWithFetch(() => "hang");
+        const ac = new AbortController();
+        const abortErr = new TypeError("caller aborted with TypeError");
+        const p = api.postWithRetry("/api/control", { command: "connect" }, { signal: ac.signal });
+        await new Promise((resolve) => setImmediate(resolve));
+        ac.abort(abortErr);
+        await assert.rejects(
+            () => p,
+            (err) => err.cancelled === true && err.abortedInFlight === true && err.timeouts === 0
+        );
+
+        // initBackendService() abandons the session when aborted in-flight with a TypeError.
+        const abandoned = [];
+        api.abandonSession = (sid) => abandoned.push(sid);
+        const ac2 = new AbortController();
+        const initPromise = api.initBackendService("sid-abort-typeerror", () => true, ac2.signal);
+        await new Promise((resolve) => setImmediate(resolve));
+        ac2.abort(new TypeError("disconnect TypeError"));
+        await assert.rejects(() => initPromise, /Could not start the session/);
+        assert.deepEqual(abandoned, ["sid-abort-typeerror"]);
+
+        // 3b. Genuine network TypeError while signal aborted with a different reason stays abortedInFlight: false.
+        const netAc = new AbortController();
+        const { api: netApi } = apiWithFetch(() => {
+            netAc.abort(new TypeError("different abort TypeError"));
+            return "network";
+        });
+        const netAbandoned = [];
+        netApi.abandonSession = (sid) => netAbandoned.push(sid);
+        await assert.rejects(
+            () => netApi.postWithRetry("/api/control", { command: "connect" }, { signal: netAc.signal }),
+            (err) => err.cancelled === true && err.abortedInFlight === false && err.timeouts === 0
+        );
+        const netAc2 = new AbortController();
+        const { api: netApi2 } = apiWithFetch(() => {
+            netAc2.abort(new TypeError("different abort TypeError"));
+            return "network";
+        });
+        netApi2.abandonSession = (sid) => netAbandoned.push(sid);
+        await assert.rejects(
+            () => netApi2.initBackendService("sid-net-typeerror", () => true, netAc2.signal),
+            /Could not start the session/
+        );
+        assert.deepEqual(netAbandoned, []);
+
+        // 3c. Signal aborted with TypeError inside toJSON() keeps abortedInFlight: false (fetch never ran).
+        const { api: serApi, posts: serPosts } = apiWithFetch(() => ({ text: JSON.stringify({ ok: true }) }));
+        const serAc = new AbortController();
+        const serErr = new TypeError("aborted in toJSON");
+        await assert.rejects(
+            () =>
+                serApi.postWithRetry(
+                    "/api/control",
+                    {
+                        toJSON() {
+                            serAc.abort(serErr);
+                            throw serErr;
+                        },
+                    },
+                    { attempts: 3, signal: serAc.signal }
+                ),
+            (err) => err.cancelled === true && err.abortedInFlight === false && err.timeouts === 0
+        );
+        assert.equal(serPosts.length, 0);
+
+        // 3d. Proxy error whose getPrototypeOf trap throws does not crash instanceof TypeError.
+        const proxyErr = new Proxy(
+            { message: "proxy boom" },
+            {
+                getPrototypeOf() {
+                    throw new Error("getPrototypeOf boom");
+                },
+            }
+        );
+        serApi.sendPostRequest = async () => {
+            throw proxyErr;
+        };
+        await assert.rejects(
+            () => serApi.postWithRetry("/api/control", { command: "connect" }, { attempts: 1 }),
+            (err) => err === proxyErr && err.timeouts === 0
+        );
+    }
+});
