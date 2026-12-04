@@ -1265,11 +1265,9 @@ class GeminiLiveAPI {
      * @returns {boolean}
      */
     canResume() {
-        return (
-            Boolean(this.enableSessionResumption) &&
-            typeof this.latestResumptionHandle === "string" &&
-            this.latestResumptionHandle.trim().length > 0
-        );
+        if (!this.enableSessionResumption) return false;
+        const handle = this.latestResumptionHandle;
+        return typeof handle === "string" && handle.trim().length > 0;
     }
 
     /**
@@ -1566,29 +1564,31 @@ class GeminiLiveAPI {
         // Even with the timeout off, so a resume that turns it on has a start.
         // Also seed lastActivityAt when keepActivity is requested on a fresh
         // or ended instance with no activity timestamp yet (e.g. direct resume()).
-        const hasActivity =
-            keepActivity &&
-            typeof this.lastActivityAt === "number" &&
-            Number.isFinite(this.lastActivityAt);
+        const lastActivityAt = keepActivity ? this.lastActivityAt : null;
+        const hasActivity = typeof lastActivityAt === "number" && Number.isFinite(lastActivityAt);
         if (!hasActivity) this.noteActivity();
-        if (!(this.idleTimeoutMs > 0) || !Number.isFinite(this.idleTimeoutMs)) return;
+        const idleTimeoutMs = this.idleTimeoutMs;
+        if (!(idleTimeoutMs > 0) || !Number.isFinite(idleTimeoutMs)) return;
         // Browsers run a timeout longer than 2^31-1 ms (~24.8 days) at once,
         // so a longer --idle_timeout_s would make check() spin; it re-arms.
         const wait = (ms) => setTimeout(check, Math.min(Math.max(0, ms), MAX_TIMEOUT_MS));
         const check = () => {
             this.idleTimer = null;
             // A resume's prepare() may have turned the timeout off.
-            if (!(this.idleTimeoutMs > 0) || !Number.isFinite(this.idleTimeoutMs)) return;
+            const currentIdleTimeoutMs = this.idleTimeoutMs;
+            if (!(currentIdleTimeoutMs > 0) || !Number.isFinite(currentIdleTimeoutMs)) return;
+            const currentLastActivityAt = this.lastActivityAt;
+            const now = performance.now();
             const last =
-                typeof this.lastActivityAt === "number" && Number.isFinite(this.lastActivityAt)
-                    ? this.lastActivityAt
-                    : performance.now();
-            const left = last + this.idleTimeoutMs - performance.now();
+                typeof currentLastActivityAt === "number" && Number.isFinite(currentLastActivityAt)
+                    ? currentLastActivityAt
+                    : now;
+            const left = last + currentIdleTimeoutMs - now;
             if (left > 0) {
                 this.idleTimer = wait(left);
                 return;
             }
-            const message = `Disconnected after ${describeDuration(this.idleTimeoutMs)} without activity.`;
+            const message = `Disconnected after ${describeDuration(currentIdleTimeoutMs)} without activity.`;
             // Tear down before notifying so standalone callers that don't call
             // disconnect() in onIdleTimeout still release the socket, timers,
             // WebRTC peer connection, and any in-flight resume().
@@ -1596,8 +1596,8 @@ class GeminiLiveAPI {
             this._reportIdleTimeout(message);
         };
         const left = hasActivity
-            ? /** @type {number} */ (this.lastActivityAt) + this.idleTimeoutMs - performance.now()
-            : this.idleTimeoutMs;
+            ? /** @type {number} */ (lastActivityAt) + idleTimeoutMs - performance.now()
+            : idleTimeoutMs;
         this.idleTimer = wait(left);
     }
 
@@ -2246,11 +2246,12 @@ class GeminiLiveAPI {
     }
 
     _buildSystemInstructionConfig() {
-        if (typeof this.systemInstructions !== "string" || !this.systemInstructions.trim()) {
+        const instructions = this.systemInstructions;
+        if (typeof instructions !== "string" || !instructions.trim()) {
             return null;
         }
         return {
-            parts: [{ text: this.systemInstructions }],
+            parts: [{ text: instructions }],
         };
     }
 
@@ -2261,7 +2262,8 @@ class GeminiLiveAPI {
         const config = {};
         // A handle pasted into Advanced Settings can carry a trailing newline
         // or space; send only the handle itself.
-        const handle = typeof this.resumptionHandle === "string" ? this.resumptionHandle.trim() : "";
+        const rawHandle = this.resumptionHandle;
+        const handle = typeof rawHandle === "string" ? rawHandle.trim() : "";
         if (handle) {
             config.handle = handle;
         }

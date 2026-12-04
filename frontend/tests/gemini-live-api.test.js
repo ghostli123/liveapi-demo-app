@@ -8935,3 +8935,107 @@ test("randomId() and GeminiLiveAPI._setBandwidthText() use single bound reads", 
         assert.ok(warnings.some((w) => w.includes("upload-speed")));
     }
 });
+
+test("canResume(), startIdleTimer(), _buildSystemInstructionConfig(), and _buildSessionResumptionConfig() use single reads", () => {
+    function defineOneShot(target, prop, value) {
+        const probe = { reads: 0, writes: [] };
+        Object.defineProperty(target, prop, {
+            configurable: true,
+            get() {
+                probe.reads++;
+                return probe.reads === 1 ? value : undefined;
+            },
+            set(next) {
+                probe.writes.push(next);
+            },
+        });
+        return probe;
+    }
+
+    // 1. canResume() reads latestResumptionHandle once (and skips it when resumption is off).
+    {
+        const { GeminiLiveAPI } = loadScript("gemini-live-api.js", ["GeminiLiveAPI"]);
+        const api = new GeminiLiveAPI("ws://x/ws", "/api/control", "/api/post_endpoint");
+        api.enableSessionResumption = false;
+        const skippedProbe = defineOneShot(api, "latestResumptionHandle", "handle-off");
+        assert.equal(api.canResume(), false);
+        assert.equal(skippedProbe.reads, 0);
+
+        api.enableSessionResumption = true;
+        const handleProbe = defineOneShot(api, "latestResumptionHandle", "  resume-tok  ");
+        assert.equal(api.canResume(), true);
+        assert.equal(handleProbe.reads, 1);
+    }
+
+    // 2. _buildSystemInstructionConfig() reads systemInstructions once.
+    {
+        const { GeminiLiveAPI } = loadScript("gemini-live-api.js", ["GeminiLiveAPI"]);
+        const api = new GeminiLiveAPI("ws://x/ws", "/api/control", "/api/post_endpoint");
+        const siProbe = defineOneShot(api, "systemInstructions", "  Be concise.  ");
+        assert.deepEqual(JSON.parse(JSON.stringify(api._buildSystemInstructionConfig())), {
+            parts: [{ text: "  Be concise.  " }],
+        });
+        assert.equal(siProbe.reads, 1);
+    }
+
+    // 3. _buildSessionResumptionConfig() reads resumptionHandle once.
+    {
+        const { GeminiLiveAPI } = loadScript("gemini-live-api.js", ["GeminiLiveAPI"]);
+        const api = new GeminiLiveAPI("ws://x/ws", "/api/control", "/api/post_endpoint");
+        api.enableSessionResumption = true;
+        const handleProbe = defineOneShot(api, "resumptionHandle", "  handle-42\n");
+        assert.deepEqual(JSON.parse(JSON.stringify(api._buildSessionResumptionConfig())), {
+            handle: "handle-42",
+        });
+        assert.equal(handleProbe.reads, 1);
+    }
+
+    // 4. startIdleTimer() reads lastActivityAt and idleTimeoutMs once at arm time and once per check().
+    {
+        let now = 10000;
+        const timers = [];
+        const cleared = [];
+        const { GeminiLiveAPI } = loadScript("gemini-live-api.js", ["GeminiLiveAPI"], {
+            performance: { now: () => now },
+            setTimeout: (fn, ms) => {
+                timers.push({ fn, ms });
+                return timers.length;
+            },
+            clearTimeout: (id) => {
+                cleared.push(id);
+            },
+        });
+        const api = new GeminiLiveAPI("ws://x/ws", "/api/control", "/api/post_endpoint");
+        const idleMessages = [];
+        api.onIdleTimeout = (msg) => idleMessages.push(msg);
+
+        // 4a. Arm time with keepActivity: true reads lastActivityAt and idleTimeoutMs once each.
+        const armLastProbe = defineOneShot(api, "lastActivityAt", 7000);
+        const armTimeoutProbe = defineOneShot(api, "idleTimeoutMs", 5000);
+        api.startIdleTimer({ keepActivity: true });
+        assert.equal(armLastProbe.reads, 1);
+        assert.equal(armTimeoutProbe.reads, 1);
+        assert.equal(timers.length, 1);
+        assert.equal(timers[0].ms, 2000);
+
+        // 4b. check() re-arm reads idleTimeoutMs and lastActivityAt once each.
+        now = 11000;
+        const rearmLastProbe = defineOneShot(api, "lastActivityAt", 8500);
+        const rearmTimeoutProbe = defineOneShot(api, "idleTimeoutMs", 5000);
+        timers[0].fn();
+        assert.equal(rearmLastProbe.reads, 1);
+        assert.equal(rearmTimeoutProbe.reads, 1);
+        assert.equal(timers.length, 2);
+        assert.equal(timers[1].ms, 2500);
+        assert.equal(idleMessages.length, 0);
+
+        // 4c. check() expiration reads idleTimeoutMs and lastActivityAt once each and uses current timeout in message.
+        now = 16000;
+        const expireLastProbe = defineOneShot(api, "lastActivityAt", 8500);
+        const expireTimeoutProbe = defineOneShot(api, "idleTimeoutMs", 5000);
+        timers[1].fn();
+        assert.equal(expireLastProbe.reads, 1);
+        assert.equal(expireTimeoutProbe.reads, 1);
+        assert.deepEqual(idleMessages, ["Disconnected after 5 seconds without activity."]);
+    }
+});
