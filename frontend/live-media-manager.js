@@ -1737,12 +1737,15 @@ class LiveVideoOutputManager {
         // After a pause (or blocked autoplay) the playhead is behind the
         // stream; jump to the live edge instead of playing stale video.
         addVideoListener('play', () => {
-            if (!this.sourceBuffer || this.playbackFailed) return;
+            if (this.playbackFailed) return;
             try {
-                if (video.srcObject) return;
-                const buffered = this.sourceBuffer.buffered;
-                if (!buffered || buffered.length === 0) return;
-                const liveEdge = buffered.end(buffered.length - 1);
+                const sourceBuffer = this.sourceBuffer;
+                if (!sourceBuffer || video.srcObject) return;
+                const buffered = sourceBuffer.buffered;
+                if (!buffered) return;
+                const bufferedLength = buffered.length;
+                if (!Number.isInteger(bufferedLength) || bufferedLength <= 0) return;
+                const liveEdge = buffered.end(bufferedLength - 1);
                 if (Number.isFinite(liveEdge) && liveEdge - video.currentTime > VIDEO_MAX_LAG_S) {
                     video.currentTime = liveEdge - 0.3;
                 }
@@ -1914,20 +1917,16 @@ class LiveVideoOutputManager {
     }
 
     /**
-     * Removes played video older than keepSeconds before the playhead.
-     * @param {number} keepSeconds
-     * @param {TimeRanges | null} [bufferedRanges] - Already-read sourceBuffer.buffered, if available.
+     * Removes a [bufferStart, removeEnd) range from a SourceBuffer.
+     * @param {SourceBuffer} sourceBuffer
+     * @param {number} bufferStart
+     * @param {number} removeEnd
      * @returns {boolean} Whether a removal started (wait for updateend).
      */
-    trimBuffer(keepSeconds, bufferedRanges = null) {
-        const video = getAvatarVideoElement();
-        const sourceBuffer = this.sourceBuffer;
-        if (!video || !sourceBuffer) return false;
-        const buffered = bufferedRanges || sourceBuffer.buffered;
-        if (!buffered || buffered.length === 0) return false;
-        const bufferStart = buffered.start(0);
-        const removeEnd = video.currentTime - keepSeconds;
-        if (removeEnd <= bufferStart) return false;
+    _removeBufferRange(sourceBuffer, bufferStart, removeEnd) {
+        if (!Number.isFinite(bufferStart) || !Number.isFinite(removeEnd) || removeEnd <= bufferStart) {
+            return false;
+        }
         try {
             sourceBuffer.remove(bufferStart, removeEnd);
             return true;
@@ -1937,21 +1936,45 @@ class LiveVideoOutputManager {
         }
     }
 
+    /**
+     * Removes played video older than keepSeconds before the playhead.
+     * @param {number} keepSeconds
+     * @param {TimeRanges | null} [bufferedRanges] - Already-read sourceBuffer.buffered, if available.
+     * @param {SourceBuffer | null} [sourceBuffer] - Already-read this.sourceBuffer, if available.
+     * @returns {boolean} Whether a removal started (wait for updateend).
+     */
+    trimBuffer(keepSeconds, bufferedRanges = null, sourceBuffer = null) {
+        const video = getAvatarVideoElement();
+        const sb = sourceBuffer || this.sourceBuffer;
+        if (!video || !sb) return false;
+        const buffered = bufferedRanges || sb.buffered;
+        if (!buffered) return false;
+        const bufferedLength = buffered.length;
+        if (!Number.isInteger(bufferedLength) || bufferedLength <= 0) return false;
+        const bufferStart = buffered.start(0);
+        const removeEnd = video.currentTime - keepSeconds;
+        return this._removeBufferRange(sb, bufferStart, removeEnd);
+    }
+
     processQueue() {
         // mediaSource is set whenever sourceBuffer is.
-        if (this.playbackFailed || !this.initialized || !this.sourceBuffer || !this.mediaSource) return;
+        if (this.playbackFailed || !this.initialized) return;
         try {
-            if (this.sourceBuffer.updating) return;
+            const sourceBuffer = this.sourceBuffer;
+            if (!sourceBuffer) return;
+            const mediaSource = this.mediaSource;
+            if (!mediaSource) return;
+            if (sourceBuffer.updating) return;
             // Once open, a MediaSource only leaves "open" on a playback error
             // (e.g. a decode error ends it); resetPlayer() clears it first.
-            const readyState = this.mediaSource.readyState;
+            const readyState = mediaSource.readyState;
             if (readyState !== "open") {
                 this.failPlayback(`MediaSource is ${readyState}`, VIDEO_STOPPED_MESSAGE);
                 return;
             }
             // Trim in batches of VIDEO_BACK_BUFFER_S rather than on every append.
-            if (this.trimBufferIfLarge()) return;
-            if (this.chunkQueue.length > 0) this.appendNextChunk(this.sourceBuffer);
+            if (this.trimBufferIfLarge(sourceBuffer)) return;
+            if (this.chunkQueue.length > 0) this.appendNextChunk(sourceBuffer);
         } catch (e) {
             // Besides a full buffer, the SourceBuffer only throws when it can't
             // take data any more (removed from its MediaSource, or the video
@@ -1967,18 +1990,22 @@ class LiveVideoOutputManager {
     appendNextChunk(sourceBuffer) {
         const chunk = this.chunkQueue.shift();
         if (!chunk) return;
-        this.queuedBytes = Math.max(0, this.queuedBytes - chunk.byteLength);
+        const chunkBytes = chunk.byteLength;
+        this.queuedBytes = Math.max(0, this.queuedBytes - chunkBytes);
         try {
             sourceBuffer.appendBuffer(chunk);
         } catch (e) {
             if (mediaErrorName(e) !== "QuotaExceededError") throw e;
             // Make room and retry the same chunk on updateend.
             this.chunkQueue.unshift(chunk);
-            this.queuedBytes += chunk.byteLength;
-            if (!this.trimBuffer(1) && !this.dropStaleBuffer()) {
+            this.queuedBytes += chunkBytes;
+            if (!this.trimBuffer(1, null, sourceBuffer) && !this.dropStaleBuffer(sourceBuffer)) {
                 console.error("Video buffer full and nothing to trim; dropping chunk.");
                 const dropped = this.chunkQueue.shift();
-                if (dropped) this.queuedBytes = Math.max(0, this.queuedBytes - dropped.byteLength);
+                if (dropped) {
+                    const droppedBytes = dropped === chunk ? chunkBytes : dropped.byteLength;
+                    this.queuedBytes = Math.max(0, this.queuedBytes - droppedBytes);
+                }
             }
         }
     }
@@ -1988,38 +2015,63 @@ class LiveVideoOutputManager {
      * and so nothing is behind it to trim: removes all but the newest
      * VIDEO_BACK_BUFFER_S and moves the playhead to the live edge, so playback
      * resumes on live video instead of the buffer filling up for good.
+     * @param {SourceBuffer | null} [sourceBuffer] - Already-read this.sourceBuffer, if available.
      * @returns {boolean} Whether a removal started (wait for updateend).
      */
-    dropStaleBuffer() {
+    dropStaleBuffer(sourceBuffer = null) {
         const video = getAvatarVideoElement();
-        const sourceBuffer = this.sourceBuffer;
-        if (!video || !sourceBuffer) return false;
-        const buffered = sourceBuffer.buffered;
-        if (!buffered || buffered.length === 0) return false;
+        const sb = sourceBuffer || this.sourceBuffer;
+        if (!video || !sb) return false;
+        const buffered = sb.buffered;
+        if (!buffered) return false;
+        const bufferedLength = buffered.length;
+        if (!Number.isInteger(bufferedLength) || bufferedLength <= 0) return false;
         const bufferStart = buffered.start(0);
-        const liveEdge = buffered.end(buffered.length - 1);
+        const liveEdge = buffered.end(bufferedLength - 1);
         const removeEnd = liveEdge - VIDEO_BACK_BUFFER_S;
-        if (removeEnd <= bufferStart) return false;
+        if (!Number.isFinite(bufferStart) || !Number.isFinite(removeEnd) || removeEnd <= bufferStart) {
+            return false;
+        }
         try {
-            sourceBuffer.remove(bufferStart, removeEnd);
+            sb.remove(bufferStart, removeEnd);
         } catch (e) {
             console.warn("Error dropping stale video:", e);
             return false;
         }
-        if (video.currentTime < removeEnd) {
-            video.currentTime = liveEdge - 0.3;
+        try {
+            if (video.currentTime < removeEnd) {
+                video.currentTime = liveEdge - 0.3;
+            }
+        } catch (e) {
+            console.warn("Error seeking video to live edge:", e);
         }
         return true;
     }
 
-    trimBufferIfLarge() {
+    /**
+     * Trims the back buffer in batches of VIDEO_BACK_BUFFER_S once at least
+     * 2 * VIDEO_BACK_BUFFER_S sits behind the playhead.
+     * @param {SourceBuffer | null} [sourceBuffer] - Already-read this.sourceBuffer, if available.
+     * @returns {boolean} Whether a removal started (wait for updateend).
+     */
+    trimBufferIfLarge(sourceBuffer = null) {
         const video = getAvatarVideoElement();
-        const sourceBuffer = this.sourceBuffer;
-        if (!video || !sourceBuffer) return false;
-        const buffered = sourceBuffer.buffered;
-        if (!buffered || buffered.length === 0) return false;
-        if (video.currentTime - buffered.start(0) < 2 * VIDEO_BACK_BUFFER_S) return false;
-        return this.trimBuffer(VIDEO_BACK_BUFFER_S, buffered);
+        const sb = sourceBuffer || this.sourceBuffer;
+        if (!video || !sb) return false;
+        const buffered = sb.buffered;
+        if (!buffered) return false;
+        const bufferedLength = buffered.length;
+        if (!Number.isInteger(bufferedLength) || bufferedLength <= 0) return false;
+        const bufferStart = buffered.start(0);
+        const currentTime = video.currentTime;
+        if (
+            !Number.isFinite(bufferStart) ||
+            !Number.isFinite(currentTime) ||
+            currentTime - bufferStart < 2 * VIDEO_BACK_BUFFER_S
+        ) {
+            return false;
+        }
+        return this._removeBufferRange(sb, bufferStart, currentTime - VIDEO_BACK_BUFFER_S);
     }
 
     /**

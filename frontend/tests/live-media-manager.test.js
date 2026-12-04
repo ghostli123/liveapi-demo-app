@@ -13366,3 +13366,311 @@ test("LiveAudioOutputManager.initializeAudioContext, LiveAudioInputManager.conne
         cam.stopWebcam();
     }
 });
+
+test("LiveVideoOutputManager buffer helpers guard dropStaleBuffer video.currentTime throws and use single reads", () => {
+    function defineOneShotValue(target, prop, value) {
+        const probe = { reads: 0 };
+        Object.defineProperty(target, prop, {
+            configurable: true,
+            get() {
+                probe.reads++;
+                return probe.reads === 1 ? value : undefined;
+            },
+            set() {},
+        });
+        return probe;
+    }
+
+    // 1. dropStaleBuffer(): throwing video.currentTime getter or setter after sourceBuffer.remove()
+    //    warns and returns true without triggering failPlayback(); one-shot buffered.length is read once.
+    {
+        for (const throwMode of ["getter", "setter"]) {
+            let throwCurrentTime = false;
+            const warnings = [];
+            const errors = [];
+            const videoEl = {
+                get currentTime() {
+                    if (throwMode === "getter" && throwCurrentTime) {
+                        throw new Error("currentTime getter InvalidStateError");
+                    }
+                    return 0;
+                },
+                set currentTime(_v) {
+                    if (throwMode === "setter" && throwCurrentTime) {
+                        throw new Error("currentTime setter InvalidStateError");
+                    }
+                },
+            };
+            const { LiveVideoOutputManager } = loadScript("live-media-manager.js", ["LiveVideoOutputManager"], {
+                window: { atob },
+                document: {
+                    getElementById: (id) => (id === "video_player" ? videoEl : null),
+                },
+                console: {
+                    log() {},
+                    warn: (...args) => warnings.push(args),
+                    error() {},
+                },
+            });
+
+            const mgr = new LiveVideoOutputManager();
+            mgr.onPlaybackError = (msg) => errors.push(msg);
+            mgr.initialized = true;
+            mgr.mediaSource = { readyState: "open" };
+            const removed = [];
+            mgr.sourceBuffer = {
+                updating: false,
+                buffered: { length: 1, start: () => 0, end: () => 30 },
+                remove(start, end) {
+                    removed.push([start, end]);
+                    throwCurrentTime = true;
+                },
+                appendBuffer() {
+                    const err = new Error("quota");
+                    err.name = "QuotaExceededError";
+                    throw err;
+                },
+            };
+
+            assert.doesNotThrow(() => mgr.playVideoChunk("AQID", "video/mp4"));
+            assert.deepEqual(removed, [[0, 20]]);
+            assert.equal(mgr.playbackFailed, false);
+            assert.deepEqual(errors, []);
+            assert.equal(mgr.chunkQueue.length, 1);
+            assert.equal(mgr.queuedBytes, 3);
+            assert.ok(warnings.some((args) => String(args[0]).includes("Error seeking video to live edge")));
+        }
+
+        // One-shot buffered.length in direct dropStaleBuffer() and non-integer/non-finite bounds.
+        const videoEl = { currentTime: 0 };
+        const { LiveVideoOutputManager } = loadScript("live-media-manager.js", ["LiveVideoOutputManager"], {
+            window: { atob },
+            document: {
+                getElementById: (id) => (id === "video_player" ? videoEl : null),
+            },
+            console: { log() {}, warn() {}, error() {} },
+        });
+        const mgr = new LiveVideoOutputManager();
+        const removed = [];
+        const endArgs = [];
+        const oneShotBuffered = {
+            start: () => 0,
+            end(idx) {
+                endArgs.push(idx);
+                if (idx < 0) throw new RangeError("IndexSizeError");
+                return 30;
+            },
+        };
+        const lenProbe = defineOneShotValue(oneShotBuffered, "length", 1);
+        mgr.sourceBuffer = {
+            buffered: oneShotBuffered,
+            remove(start, end) {
+                removed.push([start, end]);
+            },
+        };
+        assert.equal(mgr.dropStaleBuffer(), true);
+        assert.equal(lenProbe.reads, 1);
+        assert.deepEqual(endArgs, [0]);
+        assert.deepEqual(removed, [[0, 20]]);
+        assert.equal(videoEl.currentTime, 29.7);
+
+        let unexpectedRemove = 0;
+        for (const badBuffered of [
+            { length: -1, start: () => 0, end: () => 30 },
+            { length: Number.NaN, start: () => 0, end: () => 30 },
+            { length: 1.5, start: () => 0, end: () => 30 },
+            { length: 1, start: () => Number.NaN, end: () => 30 },
+        ]) {
+            mgr.sourceBuffer = {
+                buffered: badBuffered,
+                remove() {
+                    unexpectedRemove++;
+                },
+            };
+            assert.equal(mgr.dropStaleBuffer(), false);
+            assert.equal(mgr.trimBuffer(1), false);
+            assert.equal(mgr.trimBufferIfLarge(), false);
+        }
+        mgr.sourceBuffer = {
+            buffered: { length: 1, start: () => 0, end: () => Number.NaN },
+            remove() {
+                unexpectedRemove++;
+            },
+        };
+        assert.equal(mgr.dropStaleBuffer(), false);
+        videoEl.currentTime = Number.NaN;
+        mgr.sourceBuffer = {
+            buffered: { length: 1, start: () => 0, end: () => 30 },
+            remove() {
+                unexpectedRemove++;
+            },
+        };
+        assert.equal(mgr.trimBuffer(1), false);
+        assert.equal(mgr.trimBufferIfLarge(), false);
+        assert.equal(unexpectedRemove, 0);
+    }
+
+    // 2. trimBufferIfLarge() reads buffered.length, buffered.start(0), video.currentTime, and this.sourceBuffer once
+    //    without re-reading them via trimBuffer().
+    {
+        const videoEl = {};
+        const curTimeProbe = defineOneShotValue(videoEl, "currentTime", 30);
+        const { LiveVideoOutputManager } = loadScript("live-media-manager.js", ["LiveVideoOutputManager"], {
+            window: { atob },
+            document: {
+                getElementById: (id) => (id === "video_player" ? videoEl : null),
+            },
+            console: { log() {}, warn() {}, error() {} },
+        });
+
+        const mgr = new LiveVideoOutputManager();
+        let startCalls = 0;
+        const removed = [];
+        const oneShotBuffered = {
+            start(idx) {
+                startCalls++;
+                assert.equal(idx, 0);
+                return startCalls === 1 ? 0 : Number.NaN;
+            },
+            end: () => 30,
+        };
+        const lenProbe = defineOneShotValue(oneShotBuffered, "length", 1);
+        const sb = {
+            buffered: oneShotBuffered,
+            remove(start, end) {
+                removed.push([start, end]);
+            },
+        };
+        const sbProbe = defineOneShotValue(mgr, "sourceBuffer", sb);
+
+        assert.equal(mgr.trimBufferIfLarge(), true);
+        assert.equal(sbProbe.reads, 1);
+        assert.equal(lenProbe.reads, 1);
+        assert.equal(startCalls, 1);
+        assert.equal(curTimeProbe.reads, 1);
+        assert.deepEqual(removed, [[0, 20]]);
+    }
+
+    // 3. processQueue() reads this.sourceBuffer and this.mediaSource once each (including across
+    //    trimBufferIfLarge() and appendNextChunk() -> QuotaExceededError -> dropStaleBuffer()),
+    //    catches throwing sourceBuffer/mediaSource getters via failPlayback(), and appendNextChunk()
+    //    reads chunk.byteLength once.
+    {
+        const videoEl = { currentTime: 0 };
+        const { LiveVideoOutputManager } = loadScript("live-media-manager.js", ["LiveVideoOutputManager"], {
+            window: { atob },
+            document: {
+                getElementById: (id) => (id === "video_player" ? videoEl : null),
+            },
+            console: { log() {}, warn() {}, error() {} },
+        });
+
+        // 3a. Single reads of this.sourceBuffer and this.mediaSource across processQueue() -> QuotaExceededError -> dropStaleBuffer().
+        const mgr = new LiveVideoOutputManager();
+        const errors = [];
+        const removed = [];
+        mgr.onPlaybackError = (msg) => errors.push(msg);
+        mgr.initialized = true;
+        const sb = {
+            updating: false,
+            buffered: { length: 1, start: () => 0, end: () => 30 },
+            remove(start, end) {
+                removed.push([start, end]);
+            },
+            appendBuffer() {
+                const err = new Error("quota");
+                err.name = "QuotaExceededError";
+                throw err;
+            },
+        };
+        const sbProbe = defineOneShotValue(mgr, "sourceBuffer", sb);
+        const msProbe = defineOneShotValue(mgr, "mediaSource", { readyState: "open" });
+
+        assert.doesNotThrow(() => mgr.playVideoChunk("AQID", "video/mp4"));
+        assert.equal(sbProbe.reads, 1);
+        assert.equal(msProbe.reads, 1);
+        assert.deepEqual(removed, [[0, 20]]);
+        assert.equal(videoEl.currentTime, 29.7);
+        assert.equal(mgr.playbackFailed, false);
+        assert.deepEqual(errors, []);
+
+        // 3b. Throwing this.sourceBuffer and this.mediaSource getters are caught by processQueue() -> failPlayback().
+        for (const prop of ["sourceBuffer", "mediaSource"]) {
+            const mgrThrow = new LiveVideoOutputManager();
+            const throwErrors = [];
+            mgrThrow.onPlaybackError = (msg) => throwErrors.push(msg);
+            mgrThrow.initialized = true;
+            mgrThrow.sourceBuffer = { updating: false };
+            mgrThrow.mediaSource = { readyState: "open" };
+            Object.defineProperty(mgrThrow, prop, {
+                configurable: true,
+                get() {
+                    throw new Error(`${prop} getter boom`);
+                },
+            });
+            assert.doesNotThrow(() => mgrThrow.playVideoChunk("AQID", "video/mp4"));
+            assert.equal(mgrThrow.playbackFailed, true);
+            assert.equal(throwErrors.length, 1);
+        }
+
+        // 3c. appendNextChunk() reads chunk.byteLength once even when dropping on QuotaExceededError.
+        const mgrDrop = new LiveVideoOutputManager();
+        const fakeChunk = {};
+        const byteLenProbe = defineOneShotValue(fakeChunk, "byteLength", 42);
+        mgrDrop.chunkQueue = [fakeChunk];
+        mgrDrop.queuedBytes = 42;
+        mgrDrop.appendNextChunk({
+            buffered: { length: 0 },
+            appendBuffer() {
+                const err = new Error("quota");
+                err.name = "QuotaExceededError";
+                throw err;
+            },
+        });
+        assert.equal(byteLenProbe.reads, 1);
+        assert.equal(mgrDrop.chunkQueue.length, 0);
+        assert.equal(mgrDrop.queuedBytes, 0);
+    }
+
+    // 4. attachVideoListeners() 'play' handler reads this.sourceBuffer and buffered.length once
+    //    and catches throwing this.sourceBuffer getters.
+    {
+        const { LiveVideoOutputManager } = loadScript("live-media-manager.js", ["LiveVideoOutputManager"], {
+            console: { log() {}, warn() {}, error() {} },
+        });
+        const listeners = {};
+        const videoEl = {
+            currentTime: 0,
+            srcObject: null,
+            addEventListener(type, fn) {
+                listeners[type] = fn;
+            },
+        };
+        const mgr = new LiveVideoOutputManager();
+        mgr.attachVideoListeners(videoEl);
+
+        const endArgs = [];
+        const oneShotBuffered = {
+            end(idx) {
+                endArgs.push(idx);
+                if (idx < 0) throw new RangeError("IndexSizeError");
+                return 10;
+            },
+        };
+        const lenProbe = defineOneShotValue(oneShotBuffered, "length", 1);
+        const sbProbe = defineOneShotValue(mgr, "sourceBuffer", { buffered: oneShotBuffered });
+        assert.doesNotThrow(() => listeners.play());
+        assert.equal(sbProbe.reads, 1);
+        assert.equal(lenProbe.reads, 1);
+        assert.deepEqual(endArgs, [0]);
+        assert.equal(videoEl.currentTime, 9.7);
+
+        Object.defineProperty(mgr, "sourceBuffer", {
+            configurable: true,
+            get() {
+                throw new Error("sourceBuffer play getter boom");
+            },
+        });
+        assert.doesNotThrow(() => listeners.play());
+    }
+});
