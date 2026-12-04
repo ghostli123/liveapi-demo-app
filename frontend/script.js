@@ -380,8 +380,8 @@ function initApplicationManagers() {
                 currentApi &&
                 typeof sendAudioMessage === "function" &&
                 sendAudioMessage.call(currentApi, audioData) &&
-                currentApi.isSetupComplete &&
-                !isWebRtcTransport()
+                readProp(currentApi, "isSetupComplete") &&
+                !isWebRtcTransport(currentApi)
             ) {
                 AppState.wsAudioStreamActive = true;
             }
@@ -1829,8 +1829,37 @@ function readTrimmedString(obj, key) {
     return typeof value === "string" ? value.trim() : "";
 }
 
-function isWebRtcTransport() {
-    return readProp(AppState.geminiLiveApi, "transportMode") === "webrtc";
+/**
+ * Safely checks whether a value is an array without throwing on revoked Proxies.
+ * @param {unknown} value
+ * @returns {boolean}
+ */
+function isArrayValue(value) {
+    try {
+        return Array.isArray(value);
+    } catch {
+        return false;
+    }
+}
+
+/**
+ * Reads an array-like object's `.length` once and returns a validated
+ * non-negative integer, or 0 if missing/invalid/throwing.
+ * @param {unknown} items
+ * @returns {number}
+ */
+function arrayLength(items) {
+    const length = readProp(items, "length");
+    return typeof length === "number" && Number.isFinite(length) && length > 0 ? Math.floor(length) : 0;
+}
+
+/**
+ * @param {unknown} [api]
+ * @returns {boolean}
+ */
+function isWebRtcTransport(api) {
+    const currentApi = arguments.length > 0 ? api : readProp(AppState, "geminiLiveApi");
+    return readProp(currentApi, "transportMode") === "webrtc";
 }
 
 function handleReceiveResponse(messageResponse) {
@@ -1845,7 +1874,7 @@ function handleReceiveResponse(messageResponse) {
     switch (messageType) {
         case "SETUP COMPLETE": {
             const api = AppState.geminiLiveApi;
-            const transport = isWebRtcTransport() ? "WebRTC" : "WebSocket";
+            const transport = isWebRtcTransport(api) ? "WebRTC" : "WebSocket";
             // The server's session ID finds this session in server-side logs.
             const sessionId = readTrimmedString(messageResponse, "sessionId");
             const session = sessionId ? `, session ${sessionId}` : "";
@@ -1859,15 +1888,17 @@ function handleReceiveResponse(messageResponse) {
             startConnectionTimer();
             break;
         }
-        case "GENERATION_STARTED":
+        case "GENERATION_STARTED": {
             // Over WebRTC without output transcripts, this is the only sign
             // of the response the client sees (audio arrives over RTP).
-            if (isWebRtcTransport() && !readProp(AppState.geminiLiveApi, "enableOutputTranscript")) {
+            const api = AppState.geminiLiveApi;
+            if (isWebRtcTransport(api) && !readProp(api, "enableOutputTranscript")) {
                 markModelResponse("generation start");
             }
             closeTranscriptLine("input");
             setModelSpeaking(true);
             break;
+        }
         case "AUDIO": {
             const audioData = readTrimmedString(messageResponse, "data");
             if (!audioData) break;
@@ -2435,16 +2466,17 @@ async function simulateFunctionResponse(funcCall, sessionId, webSocket, call) {
 }
 
 async function handleFunctionCallRequest(functionCalls) {
-    if (!Array.isArray(functionCalls)) return;
+    if (!isArrayValue(functionCalls)) return;
     /** @type {{name: string, id: string | undefined, args: unknown}[]} */
     const validCalls = [];
-    for (let i = 0; i < functionCalls.length; i++) {
+    const callCount = arrayLength(functionCalls);
+    for (let i = 0; i < callCount; i++) {
         let name;
         let id;
         let args;
         try {
             const rawCall = functionCalls[i];
-            if (!rawCall || typeof rawCall !== "object" || Array.isArray(rawCall)) continue;
+            if (!rawCall || typeof rawCall !== "object" || isArrayValue(rawCall)) continue;
             const rawName = rawCall.name;
             if (typeof rawName !== "string" || rawName.trim().length === 0) continue;
             name = rawName;
@@ -2820,8 +2852,21 @@ function newUserMessage() {
 }
 
 // --- Audio Input Operations ---
-function webRtcManagerIfActive() {
-    return isWebRtcTransport() ? AppState.geminiLiveApi.webRtcManager : null;
+/**
+ * @param {unknown} [api]
+ * @returns {G3RtcWebRtcManager | null}
+ */
+function webRtcManagerIfActive(api) {
+    const currentApi = arguments.length > 0 ? api : readProp(AppState, "geminiLiveApi");
+    if (!isWebRtcTransport(currentApi)) return null;
+    try {
+        return /** @type {G3RtcWebRtcManager | null} */ (
+            /** @type {Record<string, unknown>} */ (currentApi).webRtcManager || null
+        );
+    } catch (error) {
+        console.error("Failed to read WebRTC manager:", error);
+        return null;
+    }
 }
 
 function isMicOn() {
@@ -2865,6 +2910,8 @@ async function startAudioInput() {
     const deviceId = AppUI.getValue("audioSource") || null;
     try {
         const webRtcManager = webRtcManagerIfActive();
+        /** @type {LiveAudioInputManager | null} */
+        let audioInput = null;
         if (webRtcManager) {
             const startMicrophone = webRtcManager.startMicrophone;
             if (typeof startMicrophone !== "function") {
@@ -2872,25 +2919,29 @@ async function startAudioInput() {
             }
             await startMicrophone.call(webRtcManager, deviceId);
         } else {
-            const audioInput = AppState.liveAudioInputManager;
-            const updateAudioInterval = audioInput?.updateAudioInterval;
-            if (!audioInput || typeof updateAudioInterval !== "function") {
+            const currentAudioInput = AppState.liveAudioInputManager;
+            audioInput = currentAudioInput;
+            const updateAudioInterval = currentAudioInput?.updateAudioInterval;
+            if (!currentAudioInput || typeof updateAudioInterval !== "function") {
                 throw new Error("Microphone input is not available");
             }
             // Switching mics: keep the open WebSocket stream marked active
             // across disconnectMicrophone() and send what the old mic captured.
-            if (audioInput.processor && AppState.geminiLiveApi?.isSetupComplete) {
+            if (
+                readProp(currentAudioInput, "processor") &&
+                readProp(readProp(AppState, "geminiLiveApi"), "isSetupComplete")
+            ) {
                 AppState.wsAudioStreamActive = true;
             }
             runCleanupStep("startAudioInput recordChunk", () => {
-                const recordChunk = audioInput.recordChunk;
+                const recordChunk = currentAudioInput.recordChunk;
                 if (typeof recordChunk === "function") {
-                    recordChunk.call(audioInput);
+                    recordChunk.call(currentAudioInput);
                 }
             });
             if (attempt !== AppState.micAttempt) return false;
-            audioInput.deviceId = deviceId;
-            await updateAudioInterval.call(audioInput, AppUI.getValue("audioInterval"));
+            currentAudioInput.deviceId = deviceId;
+            await updateAudioInterval.call(currentAudioInput, AppUI.getValue("audioInterval"));
         }
         if (attempt !== AppState.micAttempt) return false;
         if (!isMicOn()) {
@@ -2898,10 +2949,14 @@ async function startAudioInput() {
             runCleanupStep("showMicState", () => showMicState(false));
             return false;
         }
-        if (!webRtcManager && AppState.liveAudioInputManager?.processor && AppState.geminiLiveApi?.isSetupComplete) {
+        if (
+            !webRtcManager &&
+            readProp(audioInput, "processor") &&
+            readProp(readProp(AppState, "geminiLiveApi"), "isSetupComplete")
+        ) {
             AppState.wsAudioStreamActive = true;
         }
-        const stream = webRtcManager ? webRtcManager.micStream : AppState.liveAudioInputManager?.stream;
+        const stream = webRtcManager ? readProp(webRtcManager, "micStream") : readProp(audioInput, "stream");
         startMicLevelMeter(stream);
         // Device names are only visible once the user has granted access.
         refreshDeviceListsSafely();
@@ -2955,7 +3010,15 @@ function runCleanupStep(label, step) {
 // track stop, and with detection off endUserTurn()'s activity_end does this.
 function endAudioStream() {
     const api = AppState.geminiLiveApi;
-    if (!api || !api.isSetupComplete || api.disableDetection || isWebRtcTransport() || !isMicOn()) return;
+    if (
+        !api ||
+        !readProp(api, "isSetupComplete") ||
+        readProp(api, "disableDetection") ||
+        isWebRtcTransport(api) ||
+        !isMicOn()
+    ) {
+        return;
+    }
     const audioInput = AppState.liveAudioInputManager;
     if (!AppState.wsAudioStreamActive && !audioInput?.processor) return;
     runCleanupStep("endAudioStream recordChunk", () => {
@@ -3050,7 +3113,8 @@ async function turnBtnClick() {
         return;
     }
     if (AppState.turnStarting) return; // Already waiting for the microphone.
-    if (!AppState.geminiLiveApi || !AppState.geminiLiveApi.isSetupComplete) {
+    const initialApi = readProp(AppState, "geminiLiveApi");
+    if (!initialApi || !readProp(initialApi, "isSetupComplete")) {
         AppUI.showModal(notReadyMessage("speaking"));
         return;
     }
@@ -3557,9 +3621,10 @@ function setAppStatus(status) {
                     const recordings =
                         typeof getRecordings === "function" ? getRecordings.call(videoOutputManager) : [];
                     const stamp = Date.now();
-                    if (Array.isArray(recordings) && recordings.length === 1) {
+                    const recordingCount = isArrayValue(recordings) ? arrayLength(recordings) : 0;
+                    if (recordingCount === 1) {
                         downloadBlob(recordings[0], `received_video_${stamp}.mp4`);
-                    } else if (Array.isArray(recordings) && recordings.length > 1) {
+                    } else if (recordingCount > 1) {
                         const doc = globalThis.document ?? null;
                         const createElement = doc ? doc.createElement : null;
                         const urlApi = globalThis.URL ?? null;
@@ -3579,7 +3644,7 @@ function setAppStatus(status) {
                             if (line && typeof appendToLine === "function") {
                                 /** @type {((url: string) => void) | null | undefined} */
                                 let revokeObjectURL;
-                                for (let i = 0; i < recordings.length; i++) {
+                                for (let i = 0; i < recordingCount; i++) {
                                     /** @type {string | null} */
                                     let url = null;
                                     let appended = false;

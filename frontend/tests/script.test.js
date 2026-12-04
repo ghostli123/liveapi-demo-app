@@ -201,6 +201,10 @@ function loadApp(globals = {}, { radios = [] } = {}) {
         "setAvatarImage",
         "activeFunctionCalls",
         "pendingFunctionCalls",
+        "isWebRtcTransport",
+        "webRtcManagerIfActive",
+        "sendFramesIfWebSocket",
+        "endAudioStream",
         "globalThis",
     ];
     const context = loadScript("script.js", exportNames, {
@@ -17786,5 +17790,343 @@ test("initApplicationManagers() reads each AppState manager once", () => {
         assert.equal(warnings.length, 1);
         assert.equal(typeof videoManager.onNewFrame, "function");
         assert.equal(typeof videoManager.onEnded, "function");
+    }
+});
+
+test("isWebRtcTransport/webRtcManagerIfActive, turnBtnClick, startAudioInput, handleFunctionCallRequest, and setAppStatus use single guarded reads", async () => {
+    const defineOneShotValue = (obj, prop, value) => {
+        const state = { reads: 0 };
+        Object.defineProperty(obj, prop, {
+            configurable: true,
+            get() {
+                state.reads++;
+                return state.reads === 1 ? value : undefined;
+            },
+        });
+        return state;
+    };
+
+    // 1. webRtcManagerIfActive(), isWebRtcTransport(), and callers read AppState.geminiLiveApi once.
+    {
+        // 1a. webRtcManagerIfActive() / sendFramesIfWebSocket() with one-shot AppState.geminiLiveApi
+        //     and throwing webRtcManager getter; explicit undefined does not re-read AppState.
+        const { context } = loadApp();
+        const mgr = { id: "rtc-mgr" };
+        const rtcApi = { transportMode: "webrtc", webRtcManager: mgr };
+        const state1 = defineOneShotValue(context.AppState, "geminiLiveApi", rtcApi);
+        assert.equal(context.webRtcManagerIfActive(), mgr);
+        assert.equal(state1.reads, 1);
+
+        let framesStarted = 0;
+        const state2 = defineOneShotValue(context.AppState, "geminiLiveApi", rtcApi);
+        assert.doesNotThrow(() =>
+            context.sendFramesIfWebSocket({
+                startSendingFrames() {
+                    framesStarted++;
+                },
+            })
+        );
+        assert.equal(state2.reads, 1);
+        assert.equal(framesStarted, 0);
+
+        const throwingRtcApi = { transportMode: "webrtc" };
+        Object.defineProperty(throwingRtcApi, "webRtcManager", {
+            configurable: true,
+            get() {
+                throw new Error("webRtcManager boom");
+            },
+        });
+        const state3 = defineOneShotValue(context.AppState, "geminiLiveApi", throwingRtcApi);
+        assert.equal(context.webRtcManagerIfActive(), null);
+        assert.equal(state3.reads, 1);
+
+        const stateExplicitUndef = defineOneShotValue(context.AppState, "geminiLiveApi", rtcApi);
+        assert.equal(context.isWebRtcTransport(undefined), false);
+        assert.equal(context.webRtcManagerIfActive(undefined), null);
+        assert.equal(stateExplicitUndef.reads, 0);
+    }
+
+    {
+        // 1b. onNewAudioRecordingChunk(), SETUP COMPLETE, GENERATION_STARTED, and endAudioStream()
+        //     each read AppState.geminiLiveApi once.
+        const { context, element } = loadApp({
+            setInterval: () => 1,
+            clearInterval() {},
+        });
+        const audioInput = {};
+        context.AppState.liveAudioInputManager = audioInput;
+        context.initApplicationManagers();
+
+        const rtcAudioApi = {
+            transportMode: "webrtc",
+            isSetupComplete: true,
+            sendAudioMessage: () => true,
+        };
+        const chunkState = defineOneShotValue(context.AppState, "geminiLiveApi", rtcAudioApi);
+        audioInput.onNewAudioRecordingChunk("QUJD");
+        assert.equal(chunkState.reads, 1);
+        assert.equal(context.AppState.wsAudioStreamActive, false);
+
+        const chatLines = [];
+        element("text-chat").appendChild = (node) => {
+            chatLines.push(node.textContent);
+        };
+        const setupApi = {
+            transportMode: "webrtc",
+            resolvedModel: "gemini-3.8-live",
+            endPoint: "aiplatform.us.rep.googleapis.com",
+        };
+        const setupState = defineOneShotValue(context.AppState, "geminiLiveApi", setupApi);
+        context.handleReceiveResponse({ type: "SETUP COMPLETE", sessionId: "srv-1" });
+        assert.equal(setupState.reads, 1);
+        assert.ok(chatLines.some((line) => line.includes("over WebRTC")));
+
+        context.LatencyState.turnEndedAt = 100;
+        const genApi = { transportMode: "webrtc", enableOutputTranscript: false };
+        const genState = defineOneShotValue(context.AppState, "geminiLiveApi", genApi);
+        context.handleReceiveResponse({ type: "GENERATION_STARTED" });
+        assert.equal(genState.reads, 1);
+        assert.equal(context.LatencyState.turnEndedAt, null);
+
+        element("micBtn").hidden = false;
+        context.AppState.wsAudioStreamActive = true;
+        let streamEndCalls = 0;
+        const endRtcApi = {
+            transportMode: "webrtc",
+            isSetupComplete: true,
+            disableDetection: false,
+            sendAudioStreamEnd() {
+                streamEndCalls++;
+            },
+        };
+        const endRtcState = defineOneShotValue(context.AppState, "geminiLiveApi", endRtcApi);
+        context.endAudioStream();
+        assert.equal(endRtcState.reads, 1);
+        assert.equal(streamEndCalls, 0);
+
+        const endWsApi = {
+            transportMode: "websocket",
+            isSetupComplete: true,
+            disableDetection: false,
+            sendAudioStreamEnd() {
+                streamEndCalls++;
+            },
+        };
+        const endWsState = defineOneShotValue(context.AppState, "geminiLiveApi", endWsApi);
+        context.endAudioStream();
+        assert.equal(endWsState.reads, 1);
+        assert.equal(streamEndCalls, 1);
+    }
+
+    // 2. turnBtnClick() reads AppState.geminiLiveApi once and guards throwing isSetupComplete.
+    {
+        const { context, element } = loadApp();
+        let shown = 0;
+        element("dialog").show = () => {
+            shown++;
+        };
+        const stateOneShot = defineOneShotValue(context.AppState, "geminiLiveApi", { isSetupComplete: false });
+        await assert.doesNotReject(() => context.turnBtnClick());
+        assert.equal(stateOneShot.reads, 1);
+        assert.equal(shown, 1);
+
+        const throwingApi = {};
+        Object.defineProperty(throwingApi, "isSetupComplete", {
+            configurable: true,
+            get() {
+                throw new Error("isSetupComplete boom");
+            },
+        });
+        const stateThrowing = defineOneShotValue(context.AppState, "geminiLiveApi", throwingApi);
+        await assert.doesNotReject(() => context.turnBtnClick());
+        assert.equal(stateThrowing.reads, 1);
+        assert.equal(shown, 2);
+    }
+
+    // 3. startAudioInput() reuses cached audioInput across await and reads isSetupComplete safely.
+    {
+        const { context, element } = loadApp();
+        element("micBtn").hidden = false;
+        element("micOffBtn").hidden = true;
+        element("micLevel").hidden = true;
+        context.AppState.geminiLiveApi = { transportMode: "websocket", isSetupComplete: true };
+
+        let meterStream = null;
+        context.AppState.micLevelMeter = {
+            start(s) {
+                meterStream = s;
+            },
+            stop() {},
+        };
+        const fakeStream = { id: "mic-stream-1" };
+        const audioInput = {
+            processor: null,
+            stream: null,
+            deviceId: null,
+            recordChunk() {},
+            async updateAudioInterval() {
+                this.processor = { id: "proc-1" };
+                this.stream = fakeStream;
+            },
+        };
+        const inputState = defineOneShotValue(context.AppState, "liveAudioInputManager", audioInput);
+        const ok = await context.startAudioInput();
+        assert.equal(ok, true);
+        assert.equal(inputState.reads, 1);
+        assert.equal(context.AppState.wsAudioStreamActive, true);
+        assert.equal(meterStream, fakeStream);
+        assert.equal(element("micLevel").hidden, false);
+
+        // Throwing isSetupComplete getter does not fail startAudioInput().
+        const { context: ctx2, element: el2 } = loadApp();
+        el2("micBtn").hidden = false;
+        el2("micOffBtn").hidden = true;
+        ctx2.AppState.micLevelMeter = { start() {}, stop() {} };
+        const throwingSetupApi = { transportMode: "websocket" };
+        Object.defineProperty(throwingSetupApi, "isSetupComplete", {
+            configurable: true,
+            get() {
+                throw new Error("setup getter boom");
+            },
+        });
+        ctx2.AppState.geminiLiveApi = throwingSetupApi;
+        ctx2.AppState.wsAudioStreamActive = false;
+        ctx2.AppState.liveAudioInputManager = {
+            processor: { id: "proc-old" },
+            stream: fakeStream,
+            deviceId: null,
+            recordChunk() {},
+            async updateAudioInterval() {},
+        };
+        const ok2 = await ctx2.startAudioInput();
+        assert.equal(ok2, true);
+        assert.equal(ctx2.AppState.wsAudioStreamActive, false);
+    }
+
+    // 4. handleFunctionCallRequest() and setAppStatus("disconnected") guard Proxy arrays and read .length once.
+    {
+        // 4a. Revoked Proxy and throwing .length Proxy do not reject uncaught.
+        const { context } = loadApp({ setTimeout: () => 1, clearTimeout() {} });
+        const { proxy: revokedCalls, revoke } = Proxy.revocable([], {});
+        revoke();
+        await assert.doesNotReject(() => context.handleFunctionCallRequest(revokedCalls));
+
+        const throwingLenCalls = new Proxy([{ id: "c1", name: "fn1", args: {} }], {
+            get(target, prop, receiver) {
+                if (prop === "length") throw new Error("proxy length boom");
+                return Reflect.get(target, prop, receiver);
+            },
+        });
+        await assert.doesNotReject(() => context.handleFunctionCallRequest(throwingLenCalls));
+
+        // 4b. One-shot .length Proxy (2 then 0) processes both sequential calls and reads .length once.
+        const posted = [];
+        const sent = [];
+        const fakeWs = { readyState: 1 };
+        context.AppState.geminiLiveApi = {
+            webSocket: fakeWs,
+            sessionId: "sess-f4",
+            toolBehavior: "BLOCKING",
+            sendPostRequest: async (payload) => {
+                posted.push(payload);
+                return { response: `ok-${posted.length}` };
+            },
+            sendMessage: (msg) => {
+                sent.push(msg);
+                return true;
+            },
+        };
+        let fcLenReads = 0;
+        const oneShotCalls = new Proxy(
+            [
+                { id: "c1", name: "fn1", args: { a: 1 } },
+                { id: "c2", name: "fn2", args: { b: 2 } },
+            ],
+            {
+                get(target, prop, receiver) {
+                    if (prop === "length") {
+                        fcLenReads++;
+                        return fcLenReads === 1 ? 2 : 0;
+                    }
+                    return Reflect.get(target, prop, receiver);
+                },
+            }
+        );
+        await context.handleFunctionCallRequest(oneShotCalls);
+        assert.equal(fcLenReads, 1);
+        assert.equal(posted.length, 2);
+        assert.equal(sent.length, 1);
+        assert.equal(sent[0].toolResponse.functionResponses.length, 2);
+
+        // 4c. setAppStatus("disconnected") reads recordings.length once for both 1-part and multi-part Proxies
+        //     and tolerates throwing .length Proxies.
+        const createdUrls = [];
+        let downloadClicks = 0;
+        const { context: discCtx, element: discEl } = loadApp({
+            URL: {
+                createObjectURL(blob) {
+                    const url = `blob:rec-${createdUrls.length + 1}`;
+                    createdUrls.push({ url, blob });
+                    return url;
+                },
+                revokeObjectURL() {},
+            },
+        });
+        const origCreateElement = discCtx.globalThis.document.createElement;
+        discCtx.globalThis.document.createElement = (tag) => {
+            const el = origCreateElement(tag);
+            if (tag === "a") {
+                el.click = () => {
+                    downloadClicks++;
+                };
+            }
+            return el;
+        };
+        discEl("text-chat").appendChild = (node) => {
+            node.children = [];
+            node.append = (...items) => node.children.push(...items.filter((x) => typeof x !== "string"));
+        };
+
+        const throwingRecs = new Proxy([{}], {
+            get(target, prop, receiver) {
+                if (prop === "length") throw new Error("rec length boom");
+                return Reflect.get(target, prop, receiver);
+            },
+        });
+        discCtx.AppState.liveVideoOutputManager = { getRecordings: () => throwingRecs };
+        assert.doesNotThrow(() => discCtx.setAppStatus("disconnected"));
+        assert.equal(createdUrls.length, 0);
+
+        let singleLenReads = 0;
+        const singleRecs = new Proxy([{ part: 1 }], {
+            get(target, prop, receiver) {
+                if (prop === "length") {
+                    singleLenReads++;
+                    return singleLenReads === 1 ? 1 : 0;
+                }
+                return Reflect.get(target, prop, receiver);
+            },
+        });
+        discCtx.AppState.liveVideoOutputManager = { getRecordings: () => singleRecs };
+        discCtx.setAppStatus("disconnected");
+        assert.equal(singleLenReads, 1);
+        assert.equal(downloadClicks, 1);
+        assert.equal(createdUrls.length, 1);
+
+        let multiLenReads = 0;
+        const multiRecs = new Proxy([{ part: 1 }, { part: 2 }], {
+            get(target, prop, receiver) {
+                if (prop === "length") {
+                    multiLenReads++;
+                    return multiLenReads === 1 ? 2 : 0;
+                }
+                return Reflect.get(target, prop, receiver);
+            },
+        });
+        discCtx.AppState.liveVideoOutputManager = { getRecordings: () => multiRecs };
+        discCtx.setAppStatus("disconnected");
+        assert.equal(multiLenReads, 1);
+        assert.equal(discCtx.ChatState.savedVideoLinks.length, 2);
+        assert.equal(createdUrls.length, 3);
     }
 });
