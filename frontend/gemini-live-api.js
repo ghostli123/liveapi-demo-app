@@ -1879,11 +1879,12 @@ class GeminiLiveAPI {
      * Establishes the WebSocket connection to the proxy service and binds event handlers.
      */
     setupWebSocketToService() {
-        console.log("connecting: ", this.proxyUrl);
+        const proxyUrl = this.proxyUrl;
+        console.log("connecting: ", proxyUrl);
 
         const sessionId = this.sessionId;
         const connectAttempt = this.connectAttempt;
-        const wsUrl = new URL(this.proxyUrl);
+        const wsUrl = new URL(proxyUrl);
         wsUrl.searchParams.append("session_id", sessionId);
         const webSocket = new WebSocket(wsUrl);
         this.webSocket = webSocket;
@@ -2103,13 +2104,14 @@ class GeminiLiveAPI {
             ? `models/${resolvedModel}`
             : `projects/${projectId}/locations/${location}/publishers/google/models/${resolvedModel}`;
 
+        const responseModalities = this._responseModalities();
         const sessionSetupMessage = {
             setup: {
                 model: modelUri,
-                generation_config: this._buildGenerationConfig(),
+                generation_config: this._buildGenerationConfig(responseModalities),
             },
         };
-        const avatarConfig = this._buildAvatarConfig();
+        const avatarConfig = this._buildAvatarConfig(responseModalities);
         if (avatarConfig && Object.keys(avatarConfig).length > 0) {
             sessionSetupMessage.setup.avatar_config = avatarConfig;
         }
@@ -2124,7 +2126,7 @@ class GeminiLiveAPI {
         if (this.transportMode === "webrtc") {
             const webRtcManager = this.webRtcManager;
             if (webRtcManager) {
-                const wantsVideo = this._responseModalities().includes("VIDEO");
+                const wantsVideo = responseModalities.includes("VIDEO");
                 console.log(
                     `[WebRTC] Generating SDP offer (wantsVideo=${wantsVideo})...`
                 );
@@ -2196,7 +2198,11 @@ class GeminiLiveAPI {
         return Array.isArray(modalities) ? modalities : [];
     }
 
-    _buildGenerationConfig() {
+    /**
+     * @param {string[]} [responseModalities]
+     */
+    _buildGenerationConfig(responseModalities) {
+        const modalities = responseModalities === undefined ? this._responseModalities() : responseModalities;
         const customVoiceSample = normalizeTrimmedString(this.customVoiceSample);
         const voiceConfig = customVoiceSample
             ? {
@@ -2216,7 +2222,7 @@ class GeminiLiveAPI {
             : normalizeTrimmedString(this.voiceLocale);
 
         return {
-            response_modalities: this._responseModalities(),
+            response_modalities: modalities,
             speech_config: {
                 voice_config: voiceConfig,
                 language_code: languageCode,
@@ -2224,8 +2230,12 @@ class GeminiLiveAPI {
         };
     }
 
-    _buildAvatarConfig() {
-        if (!this._responseModalities().includes("VIDEO")) {
+    /**
+     * @param {string[]} [responseModalities]
+     */
+    _buildAvatarConfig(responseModalities) {
+        const modalities = responseModalities === undefined ? this._responseModalities() : responseModalities;
+        if (!modalities.includes("VIDEO")) {
             return null;
         }
         const config = {};
@@ -2670,7 +2680,7 @@ class GeminiLiveAPI {
         const checkCurrent = typeof isCurrent === "function" ? isCurrent : () => true;
         const maxAttempts = parseRetryAttempts(attempts);
         let timeouts = 0;
-        const withTimeouts = (error) => {
+        const withTimeouts = (error, meta = {}) => {
             if (error && typeof error === "object") {
                 try {
                     return Object.assign(error, { timeouts });
@@ -2678,9 +2688,13 @@ class GeminiLiveAPI {
                     // Frozen or non-extensible error object; fall through to wrap.
                 }
             }
-            const cancelled = Boolean(readErrorProp(error, "cancelled"));
-            const status = readErrorProp(error, "status");
-            const serializationError = Boolean(readErrorProp(error, "serializationError"));
+            const cancelled =
+                "cancelled" in meta ? Boolean(meta.cancelled) : Boolean(readErrorProp(error, "cancelled"));
+            const status = "status" in meta ? meta.status : readErrorProp(error, "status");
+            const serializationError =
+                "serializationError" in meta
+                    ? Boolean(meta.serializationError)
+                    : Boolean(readErrorProp(error, "serializationError"));
             return Object.assign(new Error(formatErrorReason(error), { cause: error }), {
                 timeouts,
                 ...(cancelled ? { cancelled: true } : {}),
@@ -2696,7 +2710,7 @@ class GeminiLiveAPI {
                 return await this.sendPostRequest(url, data, { signal, timeoutMs: CONTROL_TIMEOUT_MS });
             } catch (error) {
                 if (readErrorProp(error, "cancelled")) {
-                    throw withTimeouts(error);
+                    throw withTimeouts(error, { cancelled: true });
                 }
                 // fetch() rejects with a TypeError when the server is
                 // unreachable; a proxy in front of it answers 502-504. A
@@ -2734,7 +2748,11 @@ class GeminiLiveAPI {
                     [502, 503, 504].includes(status) ||
                     (isTimeout && timeouts < 2);
                 if (!transient || attempt >= maxAttempts) {
-                    throw withTimeouts(error);
+                    throw withTimeouts(error, {
+                        cancelled: false,
+                        status,
+                        serializationError: isSerializationError,
+                    });
                 }
                 if (!checkCurrent()) {
                     throw Object.assign(new Error("cancelled"), { cancelled: true, timeouts });

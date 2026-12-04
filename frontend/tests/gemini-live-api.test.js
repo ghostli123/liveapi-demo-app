@@ -9714,3 +9714,126 @@ test("takeAutoResume(), updateBandwidthUsage(), and fetchJson() use single prope
         assert.equal(statusProbe2.reads, 1);
     }
 });
+
+test("setupWebSocketToService(), sendInitialSetupMessages(), and postWithRetry() use single property reads", async () => {
+    function defineOneShot(target, prop, value) {
+        const probe = { reads: 0 };
+        Object.defineProperty(target, prop, {
+            configurable: true,
+            get() {
+                probe.reads++;
+                return probe.reads === 1 ? value : undefined;
+            },
+        });
+        return probe;
+    }
+
+    // 1. setupWebSocketToService() reads this.proxyUrl once (logging + URL construction).
+    {
+        const openedUrls = [];
+        class RecordingWebSocket {
+            constructor(url) {
+                openedUrls.push(String(url));
+                this.readyState = 1;
+            }
+            send() {}
+            close() {}
+        }
+        const { GeminiLiveAPI: API } = loadScript("gemini-live-api.js", ["GeminiLiveAPI"], {
+            WebSocket: RecordingWebSocket,
+            setTimeout: () => 1,
+            clearTimeout: () => {},
+            setInterval: () => 1,
+            clearInterval: () => {},
+        });
+        const api = new API("ws://x/ws", "/api/control", "/api/post_endpoint");
+        api.sessionId = "sid-proxy-url";
+        const proxyProbe = defineOneShot(api, "proxyUrl", "ws://example.test/ws");
+        api.setupWebSocketToService();
+        assert.equal(proxyProbe.reads, 1);
+        assert.deepEqual(openedUrls, ["ws://example.test/ws?session_id=sid-proxy-url"]);
+        api.disconnect();
+    }
+
+    // 2. sendInitialSetupMessages() reads this.responseModalities once across generation_config,
+    //    avatar_config, and WebRTC wantsVideo.
+    {
+        const sent = [];
+        const ws = {
+            readyState: 1,
+            send(msg) {
+                sent.push(JSON.parse(msg));
+            },
+            close() {},
+        };
+        const initCalls = [];
+        const { GeminiLiveAPI: API } = loadScript("gemini-live-api.js", ["GeminiLiveAPI"], {
+            WebSocket: { OPEN: 1 },
+        });
+        const api = new API("ws://x/ws", "/api/control", "/api/post_endpoint");
+        api.setProjectId("proj-1");
+        api.setLocation("us-central1");
+        api.setModel("gemini-3.8-live");
+        api.setTransportMode("webrtc");
+        api.webRtcManager = {
+            async initiateSession(opts) {
+                initCalls.push(opts);
+                return "v=0\r\n";
+            },
+            close() {},
+        };
+        api.webSocket = ws;
+        const modalitiesProbe = defineOneShot(api, "responseModalities", ["AUDIO", "VIDEO"]);
+        await api.sendInitialSetupMessages(ws);
+        assert.equal(modalitiesProbe.reads, 1);
+        assert.deepEqual(plain(initCalls), [{ wantsVideo: true }]);
+        assert.equal(sent.length, 1);
+        assert.deepEqual(sent[0].setup.generation_config.response_modalities, ["AUDIO", "VIDEO"]);
+        assert.deepEqual(sent[0].setup.avatar_config, { avatar_name: "Piper" });
+        assert.deepEqual(sent[0].setup.rtc_setup, { offer_sdp: "v=0\r\n" });
+    }
+
+    // 3. postWithRetry() reuses already-read cancelled, status, and serializationError metadata
+    //    when wrapping frozen error objects in withTimeouts().
+    {
+        let nextError;
+        const { GeminiLiveAPI: API } = loadScript("gemini-live-api.js", ["GeminiLiveAPI"]);
+        const api = new API("ws://x/ws", "/api/control", "/api/post_endpoint");
+        api.sendPostRequest = async () => {
+            throw nextError;
+        };
+
+        // 3a. Frozen cancelled error: cancelled is read once, not re-read in withTimeouts().
+        const cancelledErr = {};
+        const cancelledProbe = defineOneShot(cancelledErr, "cancelled", true);
+        Object.defineProperty(cancelledErr, "message", { value: "cancelled by user" });
+        Object.freeze(cancelledErr);
+        nextError = cancelledErr;
+        await assert.rejects(
+            () => api.postWithRetry("/api/control", {}, { attempts: 1 }),
+            (err) => err !== cancelledErr && err.cancelled === true && err.timeouts === 0
+        );
+        assert.equal(cancelledProbe.reads, 1);
+
+        // 3b. Frozen HTTP error with one-shot status and serializationError getters: each read once.
+        const httpErr = {};
+        const cancelledProbe2 = defineOneShot(httpErr, "cancelled", false);
+        const statusProbe = defineOneShot(httpErr, "status", 400);
+        const serProbe = defineOneShot(httpErr, "serializationError", true);
+        Object.defineProperty(httpErr, "message", { value: "bad payload" });
+        Object.freeze(httpErr);
+        nextError = httpErr;
+        await assert.rejects(
+            () => api.postWithRetry("/api/control", {}, { attempts: 2 }),
+            (err) =>
+                err !== httpErr &&
+                err.cancelled === undefined &&
+                err.status === 400 &&
+                err.serializationError === true &&
+                err.timeouts === 0
+        );
+        assert.equal(cancelledProbe2.reads, 1);
+        assert.equal(statusProbe.reads, 1);
+        assert.equal(serProbe.reads, 1);
+    }
+});
