@@ -1886,25 +1886,29 @@ class LiveVideoOutputManager {
             console.error("Error decoding video chunk:", error);
             return;
         }
-        if (arrayBuffer.byteLength === 0) return;
+        const byteLength = arrayBuffer.byteLength;
+        if (byteLength === 0) return;
         // Recording is the user's choice and doesn't need the player.
         if (this.recordingEnabled && !this.recordingLimitReached) this.recordChunk(arrayBuffer);
         if (this.playbackFailed) return;
-        if (this.unplayableDetail) {
-            this.failPlayback(this.unplayableDetail, VIDEO_UNSUPPORTED_MESSAGE);
+        const unplayableDetail = this.unplayableDetail;
+        if (unplayableDetail) {
+            this.failPlayback(unplayableDetail, VIDEO_UNSUPPORTED_MESSAGE);
             return;
         }
         const maxQueuedBytes = parseByteLimit(this.maxQueuedBytes, MAX_QUEUED_VIDEO_BYTES);
-        if (this.queuedBytes + arrayBuffer.byteLength > maxQueuedBytes) {
-            const detail = this.initialized
+        const queuedBytes = this.queuedBytes;
+        if (queuedBytes + byteLength > maxQueuedBytes) {
+            const initialized = this.initialized;
+            const detail = initialized
                 ? `Video buffer queue exceeded ${maxQueuedBytes} bytes`
                 : `MediaSource did not open before queued video exceeded ${maxQueuedBytes} bytes`;
-            const userMessage = this.initialized ? VIDEO_STOPPED_MESSAGE : VIDEO_UNSUPPORTED_MESSAGE;
+            const userMessage = initialized ? VIDEO_STOPPED_MESSAGE : VIDEO_UNSUPPORTED_MESSAGE;
             this.failPlayback(detail, userMessage);
             return;
         }
         this.chunkQueue.push(arrayBuffer);
-        this.queuedBytes += arrayBuffer.byteLength;
+        this.queuedBytes = queuedBytes + byteLength;
         this.processQueue();
     }
 
@@ -1993,7 +1997,8 @@ class LiveVideoOutputManager {
             }
             // Trim in batches of VIDEO_BACK_BUFFER_S rather than on every append.
             if (this.trimBufferIfLarge(sourceBuffer)) return;
-            if (this.chunkQueue.length > 0) this.appendNextChunk(sourceBuffer);
+            const chunkQueue = this.chunkQueue;
+            if (chunkQueue.length > 0) this.appendNextChunk(sourceBuffer, chunkQueue);
         } catch (e) {
             // Besides a full buffer, the SourceBuffer only throws when it can't
             // take data any more (removed from its MediaSource, or the video
@@ -2005,25 +2010,29 @@ class LiveVideoOutputManager {
     /**
      * Appends the oldest queued chunk; a full buffer is trimmed and the chunk retried.
      * @param {SourceBuffer} sourceBuffer - this.sourceBuffer.
+     * @param {ArrayBuffer[] | null} [chunkQueue] - Already-read this.chunkQueue, if available.
      */
-    appendNextChunk(sourceBuffer) {
-        const chunk = this.chunkQueue.shift();
+    appendNextChunk(sourceBuffer, chunkQueue = null) {
+        const queue = chunkQueue || this.chunkQueue;
+        const chunk = queue.shift();
         if (!chunk) return;
         const chunkBytes = chunk.byteLength;
-        this.queuedBytes = Math.max(0, this.queuedBytes - chunkBytes);
+        const queuedBytes = Math.max(0, this.queuedBytes - chunkBytes);
+        this.queuedBytes = queuedBytes;
         try {
             sourceBuffer.appendBuffer(chunk);
         } catch (e) {
             if (mediaErrorName(e) !== "QuotaExceededError") throw e;
             // Make room and retry the same chunk on updateend.
-            this.chunkQueue.unshift(chunk);
-            this.queuedBytes += chunkBytes;
+            queue.unshift(chunk);
+            const restoredQueuedBytes = queuedBytes + chunkBytes;
+            this.queuedBytes = restoredQueuedBytes;
             if (!this.trimBuffer(1, null, sourceBuffer) && !this.dropStaleBuffer(sourceBuffer)) {
                 console.error("Video buffer full and nothing to trim; dropping chunk.");
-                const dropped = this.chunkQueue.shift();
+                const dropped = queue.shift();
                 if (dropped) {
                     const droppedBytes = dropped === chunk ? chunkBytes : dropped.byteLength;
-                    this.queuedBytes = Math.max(0, this.queuedBytes - droppedBytes);
+                    this.queuedBytes = Math.max(0, restoredQueuedBytes - droppedBytes);
                 }
             }
         }

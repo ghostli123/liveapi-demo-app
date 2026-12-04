@@ -14369,3 +14369,154 @@ test("backOff/processorFailed, connectMicrophone, and initMediaSource use single
         assert.equal(supportedMgr.initialized, true);
     }
 });
+
+test("LiveVideoOutputManager playVideoChunk, processQueue, and appendNextChunk use single property reads", () => {
+    function defineOneShotValue(target, prop, value) {
+        const probe = { reads: 0, writes: [] };
+        Object.defineProperty(target, prop, {
+            configurable: true,
+            get() {
+                probe.reads++;
+                return probe.reads === 1 ? value : undefined;
+            },
+            set(next) {
+                probe.writes.push(next);
+            },
+        });
+        return probe;
+    }
+
+    const errors = [];
+    const { LiveVideoOutputManager, VIDEO_STOPPED_MESSAGE, VIDEO_UNSUPPORTED_MESSAGE } = loadScript(
+        "live-media-manager.js",
+        ["LiveVideoOutputManager", "VIDEO_STOPPED_MESSAGE", "VIDEO_UNSUPPORTED_MESSAGE"],
+        {
+            atob,
+            document: { getElementById: () => null },
+            console: {
+                log() {},
+                warn() {},
+                error: (...args) => errors.push(args.join(" ")),
+            },
+        }
+    );
+
+    // 1. playVideoChunk() reads this.unplayableDetail once.
+    {
+        errors.length = 0;
+        const mgr = new LiveVideoOutputManager();
+        const notifications = [];
+        mgr.onPlaybackError = (msg) => notifications.push(msg);
+        const detailProbe = defineOneShotValue(mgr, "unplayableDetail", "codec unsupported detail");
+        mgr.playVideoChunk(Buffer.from("abcd").toString("base64"), "video/mp4");
+        assert.equal(detailProbe.reads, 1);
+        assert.deepEqual(errors, ["codec unsupported detail"]);
+        assert.deepEqual(notifications, [VIDEO_UNSUPPORTED_MESSAGE]);
+        assert.equal(mgr.playbackFailed, true);
+    }
+
+    // 2. playVideoChunk() reads this.initialized once on queue overflow (initialized = true).
+    {
+        errors.length = 0;
+        const mgr = new LiveVideoOutputManager();
+        const notifications = [];
+        mgr.onPlaybackError = (msg) => notifications.push(msg);
+        mgr.maxQueuedBytes = 10;
+        mgr.queuedBytes = 8;
+        const initProbe = defineOneShotValue(mgr, "initialized", true);
+        mgr.playVideoChunk(Buffer.from("abcd").toString("base64"), "video/mp4");
+        assert.equal(initProbe.reads, 1);
+        assert.deepEqual(errors, ["Video buffer queue exceeded 10 bytes"]);
+        assert.deepEqual(notifications, [VIDEO_STOPPED_MESSAGE]);
+        assert.equal(mgr.playbackFailed, true);
+    }
+
+    // 3. playVideoChunk() reads this.queuedBytes once on normal queueing (no NaN write).
+    {
+        const mgr = new LiveVideoOutputManager();
+        mgr.maxQueuedBytes = 100;
+        const queuedProbe = defineOneShotValue(mgr, "queuedBytes", 10);
+        mgr.playVideoChunk(Buffer.from("abcd").toString("base64"), "video/mp4");
+        assert.equal(queuedProbe.reads, 1);
+        assert.deepEqual(queuedProbe.writes, [14]);
+        assert.equal(mgr.chunkQueue.length, 1);
+        assert.equal(mgr.chunkQueue[0].byteLength, 4);
+    }
+
+    // 4. appendNextChunk() reads this.chunkQueue and this.queuedBytes once on QuotaExceededError (trim succeeds).
+    {
+        const mgr = new LiveVideoOutputManager();
+        const chunk = new Uint8Array([1, 2, 3, 4]).buffer;
+        const queue = [chunk];
+        const queueProbe = defineOneShotValue(mgr, "chunkQueue", queue);
+        const queuedProbe = defineOneShotValue(mgr, "queuedBytes", 10);
+        let trimCalls = 0;
+        mgr.trimBuffer = () => {
+            trimCalls++;
+            return true;
+        };
+        const quotaErr = Object.assign(new Error("quota"), { name: "QuotaExceededError" });
+        mgr.appendNextChunk({
+            appendBuffer() {
+                throw quotaErr;
+            },
+        });
+        assert.equal(queueProbe.reads, 1);
+        assert.equal(queuedProbe.reads, 1);
+        assert.equal(trimCalls, 1);
+        assert.equal(queue.length, 1);
+        assert.equal(queue[0], chunk);
+        assert.deepEqual(queuedProbe.writes, [6, 10]);
+    }
+
+    // 5. appendNextChunk() reads this.chunkQueue and this.queuedBytes once on QuotaExceededError (drop path).
+    {
+        errors.length = 0;
+        const mgr = new LiveVideoOutputManager();
+        const chunk = new Uint8Array([1, 2, 3, 4]).buffer;
+        const queue = [chunk];
+        const queueProbe = defineOneShotValue(mgr, "chunkQueue", queue);
+        const queuedProbe = defineOneShotValue(mgr, "queuedBytes", 10);
+        mgr.trimBuffer = () => false;
+        mgr.dropStaleBuffer = () => false;
+        const quotaErr = Object.assign(new Error("quota"), { name: "QuotaExceededError" });
+        mgr.appendNextChunk({
+            appendBuffer() {
+                throw quotaErr;
+            },
+        });
+        assert.equal(queueProbe.reads, 1);
+        assert.equal(queuedProbe.reads, 1);
+        assert.equal(queue.length, 0);
+        assert.deepEqual(queuedProbe.writes, [6, 10, 6]);
+        assert.ok(errors.some((line) => line.includes("dropping chunk")));
+    }
+
+    // 6. processQueue() -> appendNextChunk() reads this.chunkQueue once across both methods.
+    {
+        errors.length = 0;
+        const mgr = new LiveVideoOutputManager();
+        mgr.initialized = true;
+        mgr.mediaSource = { readyState: "open" };
+        const appended = [];
+        mgr.sourceBuffer = {
+            updating: false,
+            buffered: { length: 0 },
+            appendBuffer(buf) {
+                appended.push(buf);
+            },
+        };
+        const chunk = new Uint8Array([9, 8, 7, 6]).buffer;
+        const queue = [chunk];
+        const queueProbe = defineOneShotValue(mgr, "chunkQueue", queue);
+        const queuedProbe = defineOneShotValue(mgr, "queuedBytes", 4);
+        mgr.processQueue();
+        assert.equal(queueProbe.reads, 1);
+        assert.equal(queuedProbe.reads, 1);
+        assert.equal(appended.length, 1);
+        assert.equal(appended[0], chunk);
+        assert.equal(queue.length, 0);
+        assert.deepEqual(queuedProbe.writes, [0]);
+        assert.equal(mgr.playbackFailed, false);
+    }
+});
