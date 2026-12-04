@@ -273,10 +273,12 @@ class LiveAudioOutputManager {
     clear() {
         // Through the same promise as playAudioChunk(), so chunks queued
         // before this call are posted (and dropped) before the clear.
-        if (this.ready && readAudioContextState(this.audioContext) !== "closed") {
+        const ready = this.ready;
+        if (!ready) return;
+        const audioContext = this.audioContext;
+        if (readAudioContextState(audioContext) !== "closed") {
             const generation = this.generation;
-            const audioContext = this.audioContext;
-            this.ready
+            ready
                 .then((workletNode) => {
                     if (this.generation !== generation || readAudioContextState(audioContext) === "closed") return;
                     workletNode.port.postMessage("clear");
@@ -816,7 +818,13 @@ class LiveAudioInputManager {
                     console.warn("Ignoring unreadable microphone audio chunk:", error);
                     return;
                 }
-                if (this.pcmData.length >= maxBufferedSamples) this.recordChunk();
+                try {
+                    if (this.pcmData.length >= maxBufferedSamples) {
+                        this.recordChunk();
+                    }
+                } catch (error) {
+                    console.error("Error sending buffered microphone audio chunk:", error);
+                }
             };
 
             // Connect the microphone source to the worklet.
@@ -1019,8 +1027,8 @@ class MicLevelMeter {
                 // Best effort; continue teardown even if cancelAnimationFrame throws.
             }
         }
-        if (this.context) {
-            const context = this.context;
+        const context = this.context;
+        if (context) {
             this.context = null;
             closeAudioContext(context);
         }
@@ -1096,8 +1104,9 @@ class LiveFrameSource {
         }
         this.stream = stream;
         try {
-            if (this.previewVideoElement) {
-                this.previewVideoElement.srcObject = stream;
+            const previewVideoElement = this.previewVideoElement;
+            if (previewVideoElement) {
+                previewVideoElement.srcObject = stream;
             }
             if (sendFrames) {
                 this.startSendingFrames();
@@ -1140,13 +1149,14 @@ class LiveFrameSource {
                 // Best effort; continue teardown even if clearInterval throws.
             }
         }
-        if (!this.stream) return;
         const stream = this.stream;
+        if (!stream) return;
         this.stream = null;
-        if (this.previewVideoElement) {
+        const previewVideoElement = this.previewVideoElement;
+        if (previewVideoElement) {
             try {
-                if (this.previewVideoElement.srcObject === stream) {
-                    this.previewVideoElement.srcObject = null;
+                if (previewVideoElement.srcObject === stream) {
+                    previewVideoElement.srcObject = null;
                 }
             } catch (error) {
                 console.warn("Error clearing preview video srcObject:", error);
@@ -2316,9 +2326,13 @@ class G3RtcWebRtcManager {
             resultLines.push(line);
             if (line.startsWith("a=mid:")) {
                 const mid = line.substring(6).trim();
-                const groupId = getGroupId.call(midToGroupId, mid);
-                if (groupId) {
-                    resultLines.push(`a=g3rtc-attrs group-id:${groupId}`);
+                try {
+                    const groupId = getGroupId.call(midToGroupId, mid);
+                    if (groupId) {
+                        resultLines.push(`a=g3rtc-attrs group-id:${groupId}`);
+                    }
+                } catch {
+                    // Ignore throwing map lookups or unstringifiable group IDs.
                 }
             }
         }
@@ -2534,7 +2548,25 @@ class G3RtcWebRtcManager {
                 return;
             }
             if (settled) return;
-            timer = setTimeout(finish, effectiveTimeoutMs);
+            try {
+                timer = setTimeout(finish, effectiveTimeoutMs);
+            } catch (error) {
+                console.warn("[WebRTC] Error scheduling ICE gathering timeout:", error);
+                finish();
+                return;
+            }
+            if (settled) {
+                const activeTimer = timer;
+                timer = null;
+                if (activeTimer !== null && activeTimer !== undefined) {
+                    try {
+                        clearTimeout(activeTimer);
+                    } catch {
+                        // Best effort.
+                    }
+                }
+                return;
+            }
             this.onSendersDropped.add(finish);
         }));
     }

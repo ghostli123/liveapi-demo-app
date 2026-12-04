@@ -13898,3 +13898,219 @@ test("G3RtcWebRtcManager waitForIceGathering, completeSession, startMicrophone, 
         assert.equal(droppedSet.size, 0);
     }
 });
+
+test("port.onmessage recordChunk, waitForIceGathering setTimeout, applyG3rtcAttributesToSdp map.get, and clear/stop/_attach/_detach single reads are guarded", async () => {
+    function defineOneShotValue(target, prop, value) {
+        const probe = { reads: 0 };
+        Object.defineProperty(target, prop, {
+            configurable: true,
+            get() {
+                probe.reads++;
+                return probe.reads === 1 ? value : undefined;
+            },
+            set() {},
+        });
+        return probe;
+    }
+
+    // 1. LiveAudioInputManager port.onmessage catches throws from recordChunk() (e.g. btoa failure)
+    //    without escaping, logs the error, and still allows later chunks to be sent once btoa recovers.
+    {
+        let createdNode = null;
+        let btoaThrows = true;
+        const errors = [];
+        const sent = [];
+        const track = fakeTrack();
+        const { LiveAudioInputManager } = loadScript("live-media-manager.js", ["LiveAudioInputManager"], {
+            AudioContext: class {
+                constructor() {
+                    this.state = "running";
+                    this.audioWorklet = { addModule: async () => {} };
+                }
+                createMediaStreamSource() {
+                    return { connect() {} };
+                }
+                close() {
+                    return Promise.resolve();
+                }
+            },
+            AudioWorkletNode: class {
+                constructor() {
+                    this.port = { onmessage: null };
+                    createdNode = this;
+                }
+                connect() {}
+                disconnect() {}
+            },
+            navigator: {
+                mediaDevices: {
+                    getUserMedia: async () => ({
+                        getTracks: () => [track],
+                        getAudioTracks: () => [track],
+                    }),
+                },
+            },
+            btoa: (s) => {
+                if (btoaThrows) throw new Error("btoa boom");
+                return btoa(s);
+            },
+            setInterval: () => 1,
+            clearInterval() {},
+            console: { log() {}, warn() {}, error: (...args) => errors.push(args) },
+        });
+
+        const mgr = new LiveAudioInputManager();
+        mgr.intervalMs = 20; // maxBufferedSamples = 2 * 20 * 16 = 640
+        mgr.onNewAudioRecordingChunk = (chunk) => sent.push(chunk);
+        await mgr.connectMicrophone();
+        assert.doesNotThrow(() => createdNode.port.onmessage({ data: new Int16Array(700) }));
+        assert.equal(sent.length, 0);
+        assert.equal(mgr.pcmData.length, 0);
+        assert.ok(errors.some((args) => String(args[0]).includes("Error sending buffered microphone audio chunk")));
+
+        btoaThrows = false;
+        assert.doesNotThrow(() => createdNode.port.onmessage({ data: new Int16Array(700) }));
+        assert.equal(sent.length, 1);
+        mgr.disconnectMicrophone();
+    }
+
+    // 2. LiveAudioOutputManager.clear() reads this.ready and this.audioContext once each.
+    {
+        const { LiveAudioOutputManager } = loadScript("live-media-manager.js", ["LiveAudioOutputManager"], {
+            console: { log() {}, warn() {}, error() {} },
+        });
+
+        // Case A: one-shot this.ready does not throw and still posts "clear".
+        const mgr1 = new LiveAudioOutputManager();
+        const posted1 = [];
+        mgr1.audioContext = { state: "running" };
+        const readyPromise1 = Promise.resolve({ port: { postMessage: (msg) => posted1.push(msg) } });
+        const readyProbe1 = defineOneShotValue(mgr1, "ready", readyPromise1);
+        assert.doesNotThrow(() => mgr1.clear());
+        await readyPromise1;
+        assert.equal(readyProbe1.reads, 1);
+        assert.deepEqual(posted1, ["clear"]);
+
+        // Case B: one-shot this.audioContext preserves the context reference across the microtask
+        // so closing it before ready resolves suppresses postMessage("clear").
+        const mgr2 = new LiveAudioOutputManager();
+        const posted2 = [];
+        const ac2 = { state: "running" };
+        const acProbe2 = defineOneShotValue(mgr2, "audioContext", ac2);
+        const readyPromise2 = Promise.resolve({ port: { postMessage: (msg) => posted2.push(msg) } });
+        mgr2.ready = readyPromise2;
+        mgr2.clear();
+        ac2.state = "closed";
+        await readyPromise2;
+        assert.equal(acProbe2.reads, 1);
+        assert.deepEqual(posted2, []);
+
+        // Case C: when this.ready is null, this.audioContext is not read.
+        const mgr3 = new LiveAudioOutputManager();
+        const acProbe3 = defineOneShotValue(mgr3, "audioContext", { state: "running" });
+        mgr3.clear();
+        assert.equal(acProbe3.reads, 0);
+    }
+
+    // 3. MicLevelMeter.stop() reads this.context once, and LiveFrameSource._attach()/_detach()
+    //    read this.previewVideoElement and this.stream once each.
+    {
+        const { MicLevelMeter, LiveVideoManager } = loadScript(
+            "live-media-manager.js",
+            ["MicLevelMeter", "LiveVideoManager"],
+            { console: { log() {}, warn() {}, error() {} } }
+        );
+
+        // MicLevelMeter.stop()
+        const meter = new MicLevelMeter();
+        let ctxClosed = 0;
+        const fakeCtx = {
+            state: "running",
+            close() {
+                ctxClosed++;
+                return Promise.resolve();
+            },
+        };
+        const ctxProbe = defineOneShotValue(meter, "context", fakeCtx);
+        meter.stop();
+        assert.equal(ctxProbe.reads, 1);
+        assert.equal(ctxClosed, 1);
+
+        // LiveFrameSource._attach() one-shot previewVideoElement
+        const previewAttach = { srcObject: null };
+        const camAttach = new LiveVideoManager(previewAttach, null);
+        const previewAttachProbe = defineOneShotValue(camAttach, "previewVideoElement", previewAttach);
+        const attachTrack = fakeTrack();
+        const attachStream = {
+            getTracks: () => [attachTrack],
+            getVideoTracks: () => [attachTrack],
+        };
+        assert.equal(camAttach._attach(attachStream, false), true);
+        assert.equal(previewAttachProbe.reads, 1);
+        assert.equal(previewAttach.srcObject, attachStream);
+
+        // LiveFrameSource._detach() one-shot stream and previewVideoElement
+        const detachTrack = fakeTrack();
+        const detachStream = {
+            getTracks: () => [detachTrack],
+            getVideoTracks: () => [detachTrack],
+        };
+        const previewDetach = { srcObject: detachStream };
+        const camDetach = new LiveVideoManager(previewDetach, null);
+        const streamProbe = defineOneShotValue(camDetach, "stream", detachStream);
+        const previewDetachProbe = defineOneShotValue(camDetach, "previewVideoElement", previewDetach);
+        camDetach._detach();
+        assert.equal(streamProbe.reads, 1);
+        assert.equal(previewDetachProbe.reads, 1);
+        assert.equal(previewDetach.srcObject, null);
+        assert.equal(detachTrack.readyState, "ended");
+    }
+
+    // 4. G3RtcWebRtcManager.waitForIceGathering() resolves and removes its listener if setTimeout throws,
+    //    and applyG3rtcAttributesToSdp() tolerates throwing map.get() calls and unstringifiable group IDs.
+    {
+        const warnings = [];
+        const { G3RtcWebRtcManager } = loadScript("live-media-manager.js", ["G3RtcWebRtcManager"], {
+            setTimeout: () => {
+                throw new Error("setTimeout boom");
+            },
+            clearTimeout() {},
+            console: { log() {}, warn: (...args) => warnings.push(args), error() {} },
+        });
+
+        const rtc = new G3RtcWebRtcManager(null);
+        const added = [];
+        const removed = [];
+        rtc.pc = {
+            iceGatheringState: "gathering",
+            addEventListener(type, fn) {
+                added.push({ type, fn });
+            },
+            removeEventListener(type, fn) {
+                removed.push({ type, fn });
+            },
+        };
+        await assert.doesNotReject(() => rtc.waitForIceGathering(100));
+        assert.equal(added.length, 1);
+        assert.equal(removed.length, 1);
+        assert.equal(removed[0].fn, added[0].fn);
+        assert.equal(rtc.onSendersDropped.size, 0);
+        assert.ok(warnings.some((args) => String(args[0]).includes("Error scheduling ICE gathering timeout")));
+
+        // applyG3rtcAttributesToSdp(): throwing map.get() on one mid skips only that mid;
+        // Symbol / throwing toString groupId is also ignored without throwing.
+        const badMap = {
+            get(mid) {
+                if (mid === "0") throw new Error("map.get() call boom");
+                if (mid === "1") return Symbol("bad-group");
+                if (mid === "2") return "g2";
+                return null;
+            },
+        };
+        const sdp = "v=0\r\na=mid:0\r\na=mid:1\r\na=mid:2\r\n";
+        assert.equal(
+            G3RtcWebRtcManager.applyG3rtcAttributesToSdp(sdp, badMap),
+            "v=0\r\na=mid:0\r\na=mid:1\r\na=mid:2\r\na=g3rtc-attrs group-id:g2\r\n"
+        );
+    }
+});
