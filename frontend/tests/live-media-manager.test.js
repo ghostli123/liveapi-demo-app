@@ -13213,3 +13213,156 @@ test("LiveVideoOutputManager recording helpers and G3RtcWebRtcManager.initiateSe
         assert.match(sdp, /a=mid:3\r\na=g3rtc-attrs group-id:recv-group/);
     }
 });
+
+test("LiveAudioOutputManager.initializeAudioContext, LiveAudioInputManager.connectMicrophone, and LiveVideoManager.startWebcam use single reads", async () => {
+    function defineOneShotValue(target, prop, value) {
+        const probe = { reads: 0, writes: [] };
+        Object.defineProperty(target, prop, {
+            configurable: true,
+            get() {
+                probe.reads++;
+                return probe.reads === 1 ? value : undefined;
+            },
+            set(next) {
+                probe.writes.push(next);
+            },
+        });
+        return probe;
+    }
+
+    // 1. LiveAudioOutputManager.initializeAudioContext() reads this.ready and this.failed once each.
+    {
+        let audioCtxCreated = 0;
+        let nowMs = 1000;
+        class CountingAudioContext {
+            constructor() {
+                audioCtxCreated++;
+                this.state = "running";
+                this.audioWorklet = { addModule: async () => {} };
+            }
+            close() {
+                this.state = "closed";
+                return Promise.resolve();
+            }
+        }
+        const { LiveAudioOutputManager } = loadScript("live-media-manager.js", ["LiveAudioOutputManager"], {
+            AudioContext: CountingAudioContext,
+            performance: { now: () => nowMs },
+        });
+
+        // Cached ready promise via one-shot getter.
+        const mgr1 = new LiveAudioOutputManager();
+        const readyPromise = Promise.resolve({ kind: "worklet" });
+        const readyProbe = defineOneShotValue(mgr1, "ready", readyPromise);
+        const returnedReady = mgr1.initializeAudioContext();
+        assert.equal(readyProbe.reads, 1);
+        assert.equal(returnedReady, readyPromise);
+        assert.equal(audioCtxCreated, 0);
+
+        // Cached failed backoff promise via one-shot getter.
+        const mgr2 = new LiveAudioOutputManager();
+        const failedPromise = Promise.reject(new Error("backoff"));
+        failedPromise.catch(() => {});
+        const failedProbe = defineOneShotValue(mgr2, "failed", failedPromise);
+        mgr2.retryAt = nowMs + 5000;
+        const returnedFailed = mgr2.initializeAudioContext();
+        assert.equal(failedProbe.reads, 1);
+        assert.equal(returnedFailed, failedPromise);
+        assert.equal(audioCtxCreated, 0);
+    }
+
+    // 2. LiveAudioInputManager.connectMicrophone() reads this.deviceId once and cleans up AudioContext on throw.
+    {
+        const seenConstraints = [];
+        const createdContexts = [];
+        class FakeAudioContext {
+            constructor() {
+                this.state = "running";
+                this.closeCalls = 0;
+                this.audioWorklet = { addModule: async () => {} };
+                createdContexts.push(this);
+            }
+            createMediaStreamSource() {
+                return { connect() {} };
+            }
+            close() {
+                this.closeCalls++;
+                this.state = "closed";
+                return Promise.resolve();
+            }
+        }
+        class FakeAudioWorkletNode {
+            constructor() {
+                this.port = { onmessage: null };
+                this.onprocessorerror = null;
+            }
+            disconnect() {}
+        }
+        const { LiveAudioInputManager } = loadScript("live-media-manager.js", ["LiveAudioInputManager"], {
+            AudioContext: FakeAudioContext,
+            AudioWorkletNode: FakeAudioWorkletNode,
+            setInterval() {
+                return 1;
+            },
+            clearInterval() {},
+            navigator: {
+                mediaDevices: {
+                    async getUserMedia(constraints) {
+                        seenConstraints.push(constraints);
+                        const track = { readyState: "live", stop() {}, addEventListener() {} };
+                        return { getAudioTracks: () => [track], getTracks: () => [track] };
+                    },
+                },
+            },
+        });
+
+        const mic = new LiveAudioInputManager();
+        const deviceIdProbe = defineOneShotValue(mic, "deviceId", "mic-1");
+        await mic.connectMicrophone();
+        assert.equal(deviceIdProbe.reads, 1);
+        assert.equal(seenConstraints.length, 1);
+        assert.deepEqual(JSON.parse(JSON.stringify(seenConstraints[0].audio.deviceId)), { exact: "mic-1" });
+        mic.disconnectMicrophone();
+
+        // Throwing deviceId getter cleans up the pre-prompt AudioContext.
+        const micThrow = new LiveAudioInputManager();
+        Object.defineProperty(micThrow, "deviceId", {
+            configurable: true,
+            get() {
+                throw new Error("deviceId boom");
+            },
+        });
+        await assert.rejects(() => micThrow.connectMicrophone(), /deviceId boom/);
+        assert.equal(micThrow.audioContext, null);
+        assert.equal(createdContexts[createdContexts.length - 1].state, "closed");
+        assert.equal(createdContexts[createdContexts.length - 1].closeCalls, 1);
+    }
+
+    // 3. LiveVideoManager.startWebcam() reads this.deviceId once.
+    {
+        const seenConstraints = [];
+        const { LiveVideoManager } = loadScript("live-media-manager.js", ["LiveVideoManager"], {
+            navigator: {
+                mediaDevices: {
+                    async getUserMedia(constraints) {
+                        seenConstraints.push(constraints);
+                        const track = { readyState: "live", stop() {}, addEventListener() {} };
+                        return { getVideoTracks: () => [track], getTracks: () => [track] };
+                    },
+                },
+            },
+        });
+
+        const videoEl = { srcObject: null };
+        const cam = new LiveVideoManager(videoEl, null);
+        const deviceIdProbe = defineOneShotValue(cam, "deviceId", "cam-1");
+        const started = await cam.startWebcam({ sendFrames: false });
+        assert.equal(started, true);
+        assert.equal(deviceIdProbe.reads, 1);
+        assert.equal(seenConstraints.length, 1);
+        assert.deepEqual(JSON.parse(JSON.stringify(seenConstraints[0])), {
+            video: { deviceId: { exact: "cam-1" } },
+        });
+        cam.stopWebcam();
+    }
+});

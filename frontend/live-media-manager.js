@@ -385,8 +385,10 @@ class LiveAudioOutputManager {
         if (readAudioContextState(this.audioContext) === "closed") {
             this.close();
         }
-        if (this.ready) return this.ready;
-        if (this.failed && performance.now() < this.retryAt) return this.failed;
+        const existingReady = this.ready;
+        if (existingReady) return existingReady;
+        const existingFailed = this.failed;
+        if (existingFailed && performance.now() < this.retryAt) return existingFailed;
         const generation = this.generation;
         let audioContext;
         try {
@@ -693,12 +695,12 @@ class LiveAudioInputManager {
             },
         };
 
-        if (this.deviceId) {
-            constraints.audio.deviceId = { exact: this.deviceId };
-        }
-
         let stream;
         try {
+            const deviceId = this.deviceId;
+            if (deviceId) {
+                constraints.audio.deviceId = { exact: deviceId };
+            }
             stream = await navigator.mediaDevices.getUserMedia(constraints);
         } catch (error) {
             if (this.audioContext === audioContext) this.audioContext = null;
@@ -1229,8 +1231,9 @@ class LiveVideoManager extends LiveFrameSource {
         const generation = ++this.generation;
         let stream;
         try {
+            const deviceId = this.deviceId;
             stream = await navigator.mediaDevices.getUserMedia({
-                video: this.deviceId ? { deviceId: { exact: this.deviceId } } : true,
+                video: deviceId ? { deviceId: { exact: deviceId } } : true,
             });
         } catch (error) {
             // Abandoned (e.g. by a device change); the caller would stop the newer camera.
