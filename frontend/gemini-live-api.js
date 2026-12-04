@@ -718,12 +718,19 @@ class GeminiLiveAPI {
         // Internal State
         this.webSocket = null;
         this.transportMode = "webrtc";
-        this.webRtcManager =
-            typeof G3RtcWebRtcManager !== "undefined"
-                ? new G3RtcWebRtcManager()
-                : null;
-        if (this.webRtcManager) {
-            this.webRtcManager.onConnectionFailed = () => {
+        /** @type {G3RtcWebRtcManager | null} */
+        let webRtcManager = null;
+        try {
+            const WebRtcManagerCtor = G3RtcWebRtcManager;
+            if (typeof WebRtcManagerCtor === "function") {
+                webRtcManager = new WebRtcManagerCtor();
+            }
+        } catch {
+            // G3RtcWebRtcManager is unavailable, threw on lookup, or could not be constructed.
+        }
+        this.webRtcManager = webRtcManager;
+        if (webRtcManager) {
+            webRtcManager.onConnectionFailed = () => {
                 this.disconnect();
                 this._reportError(
                     "The WebRTC connection failed. UDP may be blocked on this network; " +
@@ -799,46 +806,51 @@ class GeminiLiveAPI {
     /**
      * Configures the API hostname based on the execution environment.
      * @param {string} environment - Target environment ('prod', 'staging', 'autopush', 'autopush-common', 'staging-common').
+     * @returns {string} The resolved endpoint host or environment alias.
      */
     setApiHost(environment) {
-        this.environment = normalizeEnvironment(environment);
-        switch (this.environment) {
+        const normalizedEnv = normalizeEnvironment(environment);
+        this.environment = normalizedEnv;
+        let resolvedEndPoint;
+        switch (normalizedEnv) {
             case "autopush-common":
             case "staging-common":
             case "autopush-vertex-bidi":
             case "autopush-vertex-us-bidi":
-                this.endPoint = this.environment;
+                resolvedEndPoint = normalizedEnv;
                 break;
             case "autopush-us-rep":
             case "autopush-aiplatform.us.rep.sandbox.googleapis.com":
-                this.endPoint =
+                resolvedEndPoint =
                     "autopush-aiplatform.us.rep.sandbox.googleapis.com";
                 break;
             case "staging-us-rep":
             case "staging-aiplatform.us.rep.sandbox.googleapis.com":
-                this.endPoint =
+                resolvedEndPoint =
                     "staging-aiplatform.us.rep.sandbox.googleapis.com";
                 break;
             case "prod-us-rep":
             case "aiplatform.us.rep.googleapis.com":
-                this.endPoint = "aiplatform.us.rep.googleapis.com";
+                resolvedEndPoint = "aiplatform.us.rep.googleapis.com";
                 break;
             case "autopush":
-                this.endPoint = "autopush-aiplatform.sandbox.googleapis.com";
+                resolvedEndPoint = "autopush-aiplatform.sandbox.googleapis.com";
                 break;
             case "staging":
-                this.endPoint = "staging-aiplatform.sandbox.googleapis.com";
+                resolvedEndPoint = "staging-aiplatform.sandbox.googleapis.com";
                 break;
             case "prod":
             default:
-                if (this.environment !== "prod") {
+                if (normalizedEnv !== "prod") {
                     console.error(
-                        `Unknown environment: ${this.environment}. Using production API host.`
+                        `Unknown environment: ${normalizedEnv}. Using production API host.`
                     );
                 }
-                this.endPoint = "aiplatform.googleapis.com";
+                resolvedEndPoint = "aiplatform.googleapis.com";
                 break;
         }
+        this.endPoint = resolvedEndPoint;
+        return resolvedEndPoint;
     }
 
     /**
@@ -1142,11 +1154,16 @@ class GeminiLiveAPI {
      * @param {{abandonConnecting?: boolean, closeWebRtc?: boolean, markClosed?: boolean} | null} [options]
      */
     _teardownSession(options = {}) {
-        const {
-            abandonConnecting = true,
-            closeWebRtc = true,
-            markClosed = this.transportMode === "webrtc",
-        } = options || {};
+        const abandonConnectingOpt = readErrorProp(options, "abandonConnecting");
+        const abandonConnecting =
+            abandonConnectingOpt === undefined ? true : Boolean(abandonConnectingOpt);
+        const closeWebRtcOpt = readErrorProp(options, "closeWebRtc");
+        const closeWebRtc = closeWebRtcOpt === undefined ? true : Boolean(closeWebRtcOpt);
+        const markClosedOpt = readErrorProp(options, "markClosed");
+        const markClosed =
+            markClosedOpt === undefined
+                ? readErrorProp(this, "transportMode") === "webrtc"
+                : Boolean(markClosedOpt);
         this.clearSetupTimer();
         this.stopUpdateBandwidthUsage();
         this.clearIdleTimer();
@@ -1431,35 +1448,52 @@ class GeminiLiveAPI {
      * @returns {Promise<Object>} The server's reply: project_id, idle_timeout_s.
      */
     async initBackendService(sessionId = this.sessionId, isCurrent = () => true, signal = undefined) {
-        const endpoint = normalizeEnvironment(this.endPoint);
+        const rawEndPoint = this.endPoint;
+        let endpoint = normalizeEnvironment(rawEndPoint);
         if (!endpoint) {
-            this.setApiHost(this.environment);
-        } else if (endpoint !== this.endPoint) {
+            const resolved = this.setApiHost(this.environment);
+            endpoint =
+                typeof resolved === "string" && resolved
+                    ? resolved
+                    : normalizeEnvironment(this.endPoint);
+        } else if (endpoint !== rawEndPoint) {
             this.endPoint = endpoint;
         }
+        let location;
         if (normalizeTrimmedString(this.model) === "gemini-3.5-live-early-exp") {
-            this.location = "us-central1";
+            location = "us-central1";
+            this.location = location;
+            let remappedEnvironment = "";
             if (
-                this.endPoint === "staging-aiplatform.us.rep.sandbox.googleapis.com" ||
-                this.endPoint === "staging-common"
+                endpoint === "staging-aiplatform.us.rep.sandbox.googleapis.com" ||
+                endpoint === "staging-common"
             ) {
-                this.setApiHost("staging");
+                remappedEnvironment = "staging";
             } else if (
-                this.endPoint === "autopush-aiplatform.us.rep.sandbox.googleapis.com" ||
-                this.endPoint === "autopush-common" ||
-                this.endPoint === "autopush-vertex-bidi" ||
-                this.endPoint === "autopush-vertex-us-bidi"
+                endpoint === "autopush-aiplatform.us.rep.sandbox.googleapis.com" ||
+                endpoint === "autopush-common" ||
+                endpoint === "autopush-vertex-bidi" ||
+                endpoint === "autopush-vertex-us-bidi"
             ) {
-                this.setApiHost("autopush");
-            } else if (this.endPoint === "aiplatform.us.rep.googleapis.com") {
-                this.setApiHost("prod");
+                remappedEnvironment = "autopush";
+            } else if (endpoint === "aiplatform.us.rep.googleapis.com") {
+                remappedEnvironment = "prod";
             }
+            if (remappedEnvironment) {
+                const resolved = this.setApiHost(remappedEnvironment);
+                endpoint =
+                    typeof resolved === "string" && resolved
+                        ? resolved
+                        : normalizeEnvironment(this.endPoint);
+            }
+        } else {
+            location = normalizeLocation(this.location);
         }
         const postRequestBody = {
             command: "connect",
             session_id: sessionId,
-            endpoint: this.endPoint,
-            location: normalizeLocation(this.location),
+            endpoint,
+            location,
         };
         try {
             return await this.postWithRetry(this.controlUrl, postRequestBody, { isCurrent, signal });
@@ -1559,7 +1593,7 @@ class GeminiLiveAPI {
      *     the last noteActivity() (a resume) instead of from now (a connect).
      */
     startIdleTimer(options = {}) {
-        const { keepActivity = false } = options || {};
+        const keepActivity = Boolean(readErrorProp(options, "keepActivity"));
         this.clearIdleTimer();
         // Even with the timeout off, so a resume that turns it on has a start.
         // Also seed lastActivityAt when keepActivity is requested on a fresh
@@ -1688,7 +1722,7 @@ class GeminiLiveAPI {
             if (message.type === "SETUP COMPLETE") {
                 this.isSetupComplete = true;
                 this.clearSetupTimer();
-                if (this.transportMode === "webrtc" && !message.answerSdp) {
+                if (!message.answerSdp && this.transportMode === "webrtc") {
                     // Like onConnectionStarted below: a throw or rejection here
                     // would skip it and leave the UI "connecting" with the timer cleared.
                     const ok = runWithErrorHandler(
@@ -1716,16 +1750,18 @@ class GeminiLiveAPI {
             }
             if (
                 message.type === "SETUP COMPLETE" &&
-                this.transportMode === "webrtc" &&
                 message.answerSdp &&
-                this.webRtcManager
+                this.transportMode === "webrtc"
             ) {
-                console.log(
-                    "[WebRTC] Received answerSdp in setupComplete, completing WebRTC session..."
-                );
-                const webRtcManager = this.webRtcManager;
                 const ok = runWithErrorHandler(
-                    () => webRtcManager.completeSession(message.answerSdp),
+                    () => {
+                        const webRtcManager = this.webRtcManager;
+                        if (!webRtcManager) return undefined;
+                        console.log(
+                            "[WebRTC] Received answerSdp in setupComplete, completing WebRTC session..."
+                        );
+                        return webRtcManager.completeSession(message.answerSdp);
+                    },
                     (err) => {
                         if (!isCurrent()) return;
                         console.error(
@@ -2070,19 +2106,22 @@ class GeminiLiveAPI {
             sessionSetupMessage.setup.output_audio_transcription = {};
         }
 
-        if (this.transportMode === "webrtc" && this.webRtcManager) {
-            const wantsVideo = this._responseModalities().includes("VIDEO");
-            console.log(
-                `[WebRTC] Generating SDP offer (wantsVideo=${wantsVideo})...`
-            );
-            const offerSdp = await this.webRtcManager.initiateSession({
-                wantsVideo,
-            });
-            // ICE gathering takes up to 3 s; the user may have disconnected.
-            if (this.webSocket !== webSocket) return;
-            sessionSetupMessage.setup.rtc_setup = {
-                offer_sdp: offerSdp,
-            };
+        if (this.transportMode === "webrtc") {
+            const webRtcManager = this.webRtcManager;
+            if (webRtcManager) {
+                const wantsVideo = this._responseModalities().includes("VIDEO");
+                console.log(
+                    `[WebRTC] Generating SDP offer (wantsVideo=${wantsVideo})...`
+                );
+                const offerSdp = await webRtcManager.initiateSession({
+                    wantsVideo,
+                });
+                // ICE gathering takes up to 3 s; the user may have disconnected.
+                if (this.webSocket !== webSocket) return;
+                sessionSetupMessage.setup.rtc_setup = {
+                    offer_sdp: offerSdp,
+                };
+            }
         }
 
         const toolsConfig = this._buildToolsConfig();

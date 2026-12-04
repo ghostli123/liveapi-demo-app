@@ -9134,3 +9134,256 @@ test("_responseModalities(), _functionDeclarations(), and _buildRealtimeInputCon
         assert.equal(emptyIntr.reads, 1);
     }
 });
+
+test("GeminiLiveAPI guards webRtcManager, options, endPoint, and G3RtcWebRtcManager reads", async () => {
+    function defineOneShot(target, prop, value, { writable = false } = {}) {
+        const probe = { reads: 0, writes: [] };
+        Object.defineProperty(target, prop, {
+            configurable: true,
+            get() {
+                probe.reads++;
+                return probe.reads === 1 ? value : undefined;
+            },
+            ...(writable
+                ? {
+                      set(v) {
+                          probe.writes.push(v);
+                      },
+                  }
+                : {}),
+        });
+        return probe;
+    }
+
+    // 1. onReceiveMessage() guards throwing and one-shot webRtcManager and transportMode getters.
+    {
+        const { GeminiLiveAPI } = loadScript("gemini-live-api.js", ["GeminiLiveAPI"], {
+            WebSocket: FakeWebSocket,
+        });
+        const api = new GeminiLiveAPI("ws://x/ws", "/api/control", "/api/post_endpoint");
+        api.setTransportMode("webrtc");
+        api.webSocket = new FakeWebSocket("ws://x/ws?session_id=s1");
+        api.webSocket.readyState = FakeWebSocket.OPEN;
+        const errors = [];
+        let started = 0;
+        api.onErrorMessage = (msg) => errors.push(msg);
+        api.onConnectionStarted = () => {
+            started++;
+        };
+        Object.defineProperty(api, "webRtcManager", {
+            configurable: true,
+            get() {
+                throw new Error("webRtcManager boom");
+            },
+        });
+        assert.doesNotThrow(() =>
+            api.onReceiveMessage({
+                data: JSON.stringify({
+                    setupComplete: { rtcSetupComplete: { answerSdp: "v=0\r\n" } },
+                }),
+            })
+        );
+        assert.equal(started, 0);
+        assert.equal(api.webSocket, null);
+        assert.equal(errors.length, 1);
+        assert.match(errors[0], /WebRTC answer negotiation failed: webRtcManager boom/);
+
+        const api2 = new GeminiLiveAPI("ws://x/ws", "/api/control", "/api/post_endpoint");
+        api2.setTransportMode("webrtc");
+        api2.webSocket = new FakeWebSocket("ws://x/ws?session_id=s2");
+        api2.webSocket.readyState = FakeWebSocket.OPEN;
+        const completed = [];
+        const errors2 = [];
+        let started2 = 0;
+        api2.onErrorMessage = (msg) => errors2.push(msg);
+        api2.onConnectionStarted = () => {
+            started2++;
+        };
+        const rtcProbe = defineOneShot(api2, "webRtcManager", {
+            completeSession(sdp) {
+                completed.push(sdp);
+            },
+            close() {},
+        });
+        const modeProbe = defineOneShot(api2, "transportMode", "webrtc");
+        api2.onReceiveMessage({
+            data: JSON.stringify({
+                setupComplete: { rtcSetupComplete: { answerSdp: "v=0\r\n" } },
+            }),
+        });
+        assert.equal(rtcProbe.reads, 1);
+        assert.equal(modeProbe.reads, 1);
+        assert.deepEqual(completed, ["v=0\r\n"]);
+        assert.equal(started2, 1);
+        assert.deepEqual(errors2, []);
+    }
+
+    // 2. sendInitialSetupMessages() reads this.webRtcManager once.
+    {
+        const { GeminiLiveAPI } = loadScript("gemini-live-api.js", ["GeminiLiveAPI"], {
+            WebSocket: FakeWebSocket,
+        });
+        const api = new GeminiLiveAPI("ws://x/ws", "/api/control", "/api/post_endpoint");
+        api.setTransportMode("webrtc");
+        const ws = new FakeWebSocket("ws://x/ws?session_id=s3");
+        ws.readyState = FakeWebSocket.OPEN;
+        api.webSocket = ws;
+        const initiateCalls = [];
+        const rtcProbe = defineOneShot(api, "webRtcManager", {
+            async initiateSession(opts) {
+                initiateCalls.push(JSON.parse(JSON.stringify(opts)));
+                return "v=0\r\noffer\r\n";
+            },
+        });
+        await api.sendInitialSetupMessages();
+        assert.equal(rtcProbe.reads, 1);
+        assert.deepEqual(initiateCalls, [{ wantsVideo: true }]);
+        assert.equal(ws.sent.length, 1);
+        assert.equal(ws.sent[0].setup.rtc_setup.offer_sdp, "v=0\r\noffer\r\n");
+    }
+
+    // 3. _teardownSession(options) and startIdleTimer(options) tolerate throwing option getters.
+    {
+        let now = 5000;
+        const timers = [];
+        const cleared = [];
+        const { GeminiLiveAPI } = loadScript("gemini-live-api.js", ["GeminiLiveAPI"], {
+            WebSocket: FakeWebSocket,
+            performance: { now: () => now },
+            setTimeout: (fn, ms) => {
+                timers.push({ fn, ms });
+                return timers.length;
+            },
+            clearTimeout: (id) => {
+                cleared.push(id);
+            },
+        });
+        const api = new GeminiLiveAPI("ws://x/ws", "/api/control", "/api/post_endpoint");
+        const closedRtc = [];
+        const abandoned = [];
+        let closedWs = 0;
+        api.webRtcManager = {
+            close(opts) {
+                closedRtc.push(JSON.parse(JSON.stringify(opts || {})));
+            },
+        };
+        api.abandonSession = (sid) => abandoned.push(sid);
+        api.sessionId = "sid-teardown";
+        api.webSocket = {
+            readyState: FakeWebSocket.CONNECTING,
+            close() {
+                closedWs++;
+            },
+        };
+        api.setupTimer = 11;
+        api.idleTimer = 12;
+        Object.defineProperty(api, "transportMode", {
+            configurable: true,
+            get() {
+                throw new Error("transportMode boom");
+            },
+        });
+        assert.doesNotThrow(() =>
+            api._teardownSession({
+                get abandonConnecting() {
+                    throw new Error("abandonConnecting boom");
+                },
+                get closeWebRtc() {
+                    throw new Error("closeWebRtc boom");
+                },
+                get markClosed() {
+                    throw new Error("markClosed boom");
+                },
+            })
+        );
+        assert.equal(api.webSocket, null);
+        assert.equal(api.setupTimer, null);
+        assert.equal(api.idleTimer, null);
+        assert.equal(closedWs, 1);
+        assert.deepEqual(abandoned, ["sid-teardown"]);
+        assert.deepEqual(closedRtc, [{ markClosed: false }]);
+        assert.deepEqual(cleared, [11, 12]);
+
+        api.idleTimeoutMs = 10000;
+        api.lastActivityAt = 1000;
+        api.startIdleTimer({ keepActivity: true });
+        const firstTimer = api.idleTimer;
+        assert.equal(timers[0].ms, 6000);
+        now = 7000;
+        assert.doesNotThrow(() =>
+            api.startIdleTimer({
+                get keepActivity() {
+                    throw new Error("keepActivity boom");
+                },
+            })
+        );
+        assert.ok(cleared.includes(firstTimer));
+        assert.notEqual(api.idleTimer, firstTimer);
+        assert.equal(api.lastActivityAt, 7000);
+        assert.equal(timers[1].ms, 10000);
+        api.clearIdleTimer();
+    }
+
+    // 4. Constructor reads G3RtcWebRtcManager once and handles throwing/non-function globals;
+    //    initBackendService() reads this.endPoint once across normal, empty, and early-exp paths.
+    {
+        const ctx = loadScript("gemini-live-api.js", ["GeminiLiveAPI", "globalThis"]);
+        let ctorReads = 0;
+        class FakeRtc {}
+        Object.defineProperty(ctx.globalThis, "G3RtcWebRtcManager", {
+            configurable: true,
+            get() {
+                ctorReads++;
+                return ctorReads === 1 ? FakeRtc : undefined;
+            },
+        });
+        const api = new ctx.GeminiLiveAPI("ws://x/ws", "/api/control", "/api/post_endpoint");
+        assert.equal(ctorReads, 1);
+        assert.ok(api.webRtcManager instanceof FakeRtc);
+        assert.equal(typeof api.webRtcManager.onConnectionFailed, "function");
+
+        Object.defineProperty(ctx.globalThis, "G3RtcWebRtcManager", {
+            configurable: true,
+            get() {
+                throw new Error("G3RtcWebRtcManager getter boom");
+            },
+        });
+        const apiThrow = new ctx.GeminiLiveAPI("ws://x/ws", "/api/control", "/api/post_endpoint");
+        assert.equal(apiThrow.webRtcManager, null);
+
+        Object.defineProperty(ctx.globalThis, "G3RtcWebRtcManager", {
+            configurable: true,
+            value: 123,
+        });
+        const apiNonFn = new ctx.GeminiLiveAPI("ws://x/ws", "/api/control", "/api/post_endpoint");
+        assert.equal(apiNonFn.webRtcManager, null);
+
+        const posts = [];
+        const apiNet = new ctx.GeminiLiveAPI("ws://x/ws", "/api/control", "/api/post_endpoint");
+        apiNet.postWithRetry = async (url, body) => {
+            posts.push(JSON.parse(JSON.stringify(body)));
+            return { project_id: "p1" };
+        };
+
+        // 4a. Normal one-shot endPoint getter.
+        const epProbe = defineOneShot(apiNet, "endPoint", "autopush-common", { writable: true });
+        await apiNet.initBackendService("sid-1", () => true);
+        assert.equal(epProbe.reads, 1);
+        assert.equal(posts[0].endpoint, "autopush-common");
+
+        // 4b. Empty one-shot endPoint falls back to setApiHost(this.environment) without re-reading endPoint.
+        apiNet.environment = "prod-us-rep";
+        const emptyEpProbe = defineOneShot(apiNet, "endPoint", "", { writable: true });
+        await apiNet.initBackendService("sid-2", () => true);
+        assert.equal(emptyEpProbe.reads, 1);
+        assert.equal(posts[1].endpoint, "aiplatform.us.rep.googleapis.com");
+
+        // 4c. Early-exp model remaps endpoint and location with a single endPoint read.
+        apiNet.model = "gemini-3.5-live-early-exp";
+        const earlyEpProbe = defineOneShot(apiNet, "endPoint", "autopush-common", { writable: true });
+        await apiNet.initBackendService("sid-3", () => true);
+        assert.equal(earlyEpProbe.reads, 1);
+        assert.equal(posts[2].endpoint, "autopush-aiplatform.sandbox.googleapis.com");
+        assert.equal(posts[2].location, "us-central1");
+    }
+});
