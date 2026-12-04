@@ -2460,10 +2460,10 @@ class G3RtcWebRtcManager {
      * @param {number} [timeoutMs]
      */
     waitForIceGathering(timeoutMs = WEBRTC_ICE_GATHERING_TIMEOUT_MS) {
-        if (!this.pc) {
+        const pc = this.pc;
+        if (!pc) {
             return Promise.resolve();
         }
-        const pc = this.pc;
         let initialState;
         try {
             initialState = pc.iceGatheringState;
@@ -2563,7 +2563,8 @@ class G3RtcWebRtcManager {
         } catch (error) {
             console.warn("[WebRTC] Error looking up video_player:", error);
         }
-        if (videoEl && this.remoteStream) {
+        const remoteStream = videoEl ? this.remoteStream : null;
+        if (videoEl && remoteStream) {
             try {
                 // Not `src = ""`, which makes Firefox try to load the page as media.
                 const removeAttribute = videoEl.removeAttribute;
@@ -2576,7 +2577,7 @@ class G3RtcWebRtcManager {
             if (this.pc !== pc) return;
             let attachedStream = false;
             try {
-                videoEl.srcObject = this.remoteStream;
+                videoEl.srcObject = remoteStream;
                 attachedStream = true;
             } catch (error) {
                 console.warn("[WebRTC] Error setting video srcObject:", error);
@@ -2692,16 +2693,19 @@ class G3RtcWebRtcManager {
             throw error;
         }
         if (generation !== this.micGeneration || this.micStream !== stream) return;
-        if (this.audioSender && audioTrack) {
-            try {
-                await this._replaceTrack(this.audioSender, audioTrack);
-            } catch (error) {
-                if (this.micStream === stream) {
-                    this.micStream = null;
+        if (audioTrack) {
+            const audioSender = this.audioSender;
+            if (audioSender) {
+                try {
+                    await this._replaceTrack(audioSender, audioTrack);
+                } catch (error) {
+                    if (this.micStream === stream) {
+                        this.micStream = null;
+                    }
+                    stopStreamTracks(stream, "microphone");
+                    if (generation !== this.micGeneration) return;
+                    throw error;
                 }
-                stopStreamTracks(stream, "microphone");
-                if (generation !== this.micGeneration) return;
-                throw error;
             }
         }
     }
@@ -2756,9 +2760,10 @@ class G3RtcWebRtcManager {
         // Remembered so a renegotiated session (resumption) keeps sending it.
         const track = stream.getVideoTracks()[0] || null;
         this.videoTrack = track;
-        if (this.videoSender) {
+        const videoSender = this.videoSender;
+        if (videoSender) {
             try {
-                await this._replaceTrack(this.videoSender, track);
+                await this._replaceTrack(videoSender, track);
             } catch (error) {
                 if (this.videoTrack === track && generation === this.videoGeneration) {
                     this.videoTrack = null;
@@ -2942,8 +2947,8 @@ class G3RtcWebRtcManager {
             this.stopMicrophone();
             this.detachVideoStream();
         }
-        if (this.dataChannel) {
-            const dataChannel = this.dataChannel;
+        const dataChannel = this.dataChannel;
+        if (dataChannel) {
             this.dataChannel = null;
             try {
                 const close = dataChannel.close;
@@ -2952,8 +2957,8 @@ class G3RtcWebRtcManager {
                 // Closing is best effort; the channel is dropped either way.
             }
         }
-        if (this.pc) {
-            const pc = this.pc;
+        const pc = this.pc;
+        if (pc) {
             this.pc = null;
             try {
                 const close = pc.close;
@@ -2964,8 +2969,9 @@ class G3RtcWebRtcManager {
         }
         this.audioSender = null;
         this.videoSender = null;
-        const droppedCallbacks = Array.from(this.onSendersDropped);
-        this.onSendersDropped.clear();
+        const onSendersDropped = this.onSendersDropped;
+        const droppedCallbacks = Array.from(onSendersDropped);
+        onSendersDropped.clear();
         this.remoteStream = null;
         for (const markDropped of droppedCallbacks) {
             try {

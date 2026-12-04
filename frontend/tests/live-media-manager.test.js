@@ -13674,3 +13674,227 @@ test("LiveVideoOutputManager buffer helpers guard dropStaleBuffer video.currentT
         assert.doesNotThrow(() => listeners.play());
     }
 });
+
+test("G3RtcWebRtcManager waitForIceGathering, completeSession, startMicrophone, attachVideoStream, and close use single reads", async () => {
+    function defineOneShotValue(target, prop, value) {
+        const probe = { reads: 0 };
+        Object.defineProperty(target, prop, {
+            configurable: true,
+            get() {
+                probe.reads++;
+                return probe.reads === 1 ? value : undefined;
+            },
+            set() {},
+        });
+        return probe;
+    }
+
+    // 1. waitForIceGathering() reads this.pc once on entry and still waits for ICE gathering.
+    {
+        const timers = [];
+        const cleared = [];
+        const { G3RtcWebRtcManager } = loadScript("live-media-manager.js", ["G3RtcWebRtcManager"], {
+            setTimeout(fn, ms) {
+                timers.push({ fn, ms });
+                return timers.length;
+            },
+            clearTimeout(id) {
+                cleared.push(id);
+            },
+            console: { log() {}, warn() {}, error() {} },
+        });
+
+        const rtc = new G3RtcWebRtcManager(null);
+        const listeners = [];
+        const removed = [];
+        const fakePc = {
+            iceGatheringState: "gathering",
+            addEventListener(type, fn) {
+                listeners.push({ type, fn });
+            },
+            removeEventListener(type, fn) {
+                removed.push({ type, fn });
+            },
+        };
+        const pcProbe = defineOneShotValue(rtc, "pc", fakePc);
+
+        let resolved = false;
+        const waiting = rtc.waitForIceGathering(500).then(() => {
+            resolved = true;
+        });
+        assert.equal(pcProbe.reads, 1);
+        assert.equal(listeners.length, 1);
+        assert.equal(listeners[0].type, "icegatheringstatechange");
+        assert.equal(timers.length, 1);
+        assert.equal(timers[0].ms, 500);
+        assert.equal(resolved, false);
+
+        timers[0].fn();
+        await waiting;
+        assert.equal(resolved, true);
+        assert.deepEqual(cleared, [1]);
+        assert.equal(removed.length, 1);
+        assert.equal(removed[0].fn, listeners[0].fn);
+    }
+
+    // 2. completeSession() reads this.remoteStream once when videoEl is present, and 0 times when absent.
+    {
+        let played = 0;
+        let removedSrc = 0;
+        const videoEl = {
+            srcObject: null,
+            removeAttribute(attr) {
+                if (attr === "src") removedSrc++;
+            },
+            play() {
+                played++;
+                return Promise.resolve();
+            },
+        };
+        const { G3RtcWebRtcManager } = loadScript("live-media-manager.js", ["G3RtcWebRtcManager"], {
+            setInterval: () => 1,
+            clearInterval() {},
+            setTimeout: () => 1,
+            clearTimeout() {},
+            console: { log() {}, warn() {}, error() {} },
+        });
+
+        const rtc = new G3RtcWebRtcManager(null);
+        rtc.videoPlayerElement = videoEl;
+        rtc.pc = {
+            connectionState: "connected",
+            setRemoteDescription: async () => {},
+            getStats: async () => new Map(),
+            close() {},
+        };
+        const realRemote = { id: "remote-stream-1" };
+        const remoteProbe = defineOneShotValue(rtc, "remoteStream", realRemote);
+
+        await rtc.completeSession("v=0\r\n");
+        assert.equal(remoteProbe.reads, 1);
+        assert.equal(removedSrc, 1);
+        assert.equal(videoEl.srcObject, realRemote);
+        assert.equal(played, 1);
+        rtc.close();
+
+        // When no video element exists, this.remoteStream is not read.
+        const rtcNoVideo = new G3RtcWebRtcManager(null);
+        rtcNoVideo.pc = {
+            connectionState: "connected",
+            setRemoteDescription: async () => {},
+            getStats: async () => new Map(),
+            close() {},
+        };
+        const noVideoRemoteProbe = defineOneShotValue(rtcNoVideo, "remoteStream", realRemote);
+        await rtcNoVideo.completeSession("v=0\r\n");
+        assert.equal(noVideoRemoteProbe.reads, 0);
+        rtcNoVideo.close();
+    }
+
+    // 3. startMicrophone() reads this.audioSender once after getUserMedia (plus once in stopMicrophone()).
+    {
+        const track = fakeTrack();
+        let nextStream = { getTracks: () => [track], getAudioTracks: () => [track] };
+        const { G3RtcWebRtcManager } = loadScript("live-media-manager.js", ["G3RtcWebRtcManager"], {
+            navigator: {
+                mediaDevices: {
+                    getUserMedia: async () => nextStream,
+                },
+            },
+            console: { log() {}, warn() {}, error() {} },
+        });
+
+        const rtc = new G3RtcWebRtcManager(null);
+        const replaced = [];
+        const sender = {
+            async replaceTrack(t) {
+                replaced.push(t);
+            },
+        };
+        let audioSenderReads = 0;
+        Object.defineProperty(rtc, "audioSender", {
+            configurable: true,
+            get() {
+                audioSenderReads++;
+                // Read 1 is inside stopMicrophone(); read 2 is the single read after getUserMedia.
+                return audioSenderReads <= 2 ? sender : undefined;
+            },
+            set() {},
+        });
+
+        await rtc.startMicrophone();
+        assert.equal(audioSenderReads, 2);
+        assert.deepEqual(replaced, [null, track]);
+        assert.equal(rtc.micStream, nextStream);
+
+        // When getAudioTracks() returns no track, startMicrophone() does not read this.audioSender after getUserMedia.
+        nextStream = { getTracks: () => [], getAudioTracks: () => [] };
+        const rtcNoTrack = new G3RtcWebRtcManager(null);
+        let noTrackReads = 0;
+        Object.defineProperty(rtcNoTrack, "audioSender", {
+            configurable: true,
+            get() {
+                noTrackReads++;
+                return sender;
+            },
+            set() {},
+        });
+        await rtcNoTrack.startMicrophone();
+        assert.equal(noTrackReads, 1);
+    }
+
+    // 4. attachVideoStream() reads this.videoSender once before calling _replaceTrack().
+    {
+        const { G3RtcWebRtcManager } = loadScript("live-media-manager.js", ["G3RtcWebRtcManager"], {
+            console: { log() {}, warn() {}, error() {} },
+        });
+        const rtc = new G3RtcWebRtcManager(null);
+        const replaced = [];
+        const videoSenderProbe = defineOneShotValue(rtc, "videoSender", {
+            async replaceTrack(t) {
+                replaced.push(t);
+            },
+        });
+        const vTrack = fakeTrack();
+        await rtc.attachVideoStream({ getVideoTracks: () => [vTrack] });
+        assert.equal(videoSenderProbe.reads, 1);
+        assert.deepEqual(replaced, [vTrack]);
+        assert.equal(rtc.videoTrack, vTrack);
+    }
+
+    // 5. close() reads this.dataChannel, this.pc, and this.onSendersDropped once each.
+    {
+        const { G3RtcWebRtcManager } = loadScript("live-media-manager.js", ["G3RtcWebRtcManager"], {
+            console: { log() {}, warn() {}, error() {} },
+        });
+        const rtc = new G3RtcWebRtcManager(null);
+        let dcClosed = 0;
+        let pcClosed = 0;
+        let droppedFired = 0;
+        const dcProbe = defineOneShotValue(rtc, "dataChannel", {
+            close() {
+                dcClosed++;
+            },
+        });
+        const pcProbe = defineOneShotValue(rtc, "pc", {
+            close() {
+                pcClosed++;
+            },
+        });
+        const droppedSet = new Set([
+            () => {
+                droppedFired++;
+            },
+        ]);
+        const droppedProbe = defineOneShotValue(rtc, "onSendersDropped", droppedSet);
+
+        assert.doesNotThrow(() => rtc.close());
+        assert.equal(dcProbe.reads, 1);
+        assert.equal(pcProbe.reads, 1);
+        assert.equal(droppedProbe.reads, 1);
+        assert.equal(dcClosed, 1);
+        assert.equal(pcClosed, 1);
+        assert.equal(droppedFired, 1);
+        assert.equal(droppedSet.size, 0);
+    }
+});
