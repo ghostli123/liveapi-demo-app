@@ -956,8 +956,8 @@ class MicLevelMeter {
             if (!AudioContextCtor) {
                 throw new Error("AudioContext is not supported in this browser");
             }
-            this.context = new AudioContextCtor();
-            const context = this.context;
+            const context = new AudioContextCtor();
+            this.context = context;
             // Created after awaiting getUserMedia, i.e. possibly without a user
             // gesture, so it can start suspended (always in Safari).
             if (readAudioContextState(context) === "suspended") {
@@ -970,7 +970,10 @@ class MicLevelMeter {
                     // Best effort; the meter still reads silence if resume is blocked.
                 }
             }
-            if (this.context !== context) return;
+            if (this.context !== context) {
+                closeAudioContext(context);
+                return;
+            }
             const analyser = context.createAnalyser();
             analyser.fftSize = 512;
             context.createMediaStreamSource(stream).connect(analyser);
@@ -989,7 +992,7 @@ class MicLevelMeter {
                 const dbfs = 10 * Math.log10(sum / samples.length + 1e-12);
                 this._emitLevel(Math.min(1, Math.max(0, (dbfs + 60) / 60)));
                 if (this.context === context) {
-                    if (readAudioContextState(this.context) === "closed") {
+                    if (readAudioContextState(context) === "closed") {
                         this.stop();
                     } else {
                         this.frame = requestAnimationFrame(onFrame);
@@ -1064,14 +1067,15 @@ const FRAME_JPEG_QUALITY = 0.8;
  */
 class LiveFrameSource {
     constructor(previewVideoElement, previewCanvasElement) {
+        const canvas = previewCanvasElement || null;
         this.previewVideoElement = previewVideoElement || null;
-        this.previewCanvasElement = previewCanvasElement || null;
+        this.previewCanvasElement = canvas;
         this.ctx = null;
-        if (this.previewCanvasElement) {
+        if (canvas) {
             try {
-                const getContext = this.previewCanvasElement.getContext;
+                const getContext = canvas.getContext;
                 if (typeof getContext === "function") {
-                    this.ctx = getContext.call(this.previewCanvasElement, "2d") || null;
+                    this.ctx = getContext.call(canvas, "2d") || null;
                 }
             } catch (error) {
                 console.warn("Error initializing preview canvas context:", error);
@@ -1140,7 +1144,9 @@ class LiveFrameSource {
      * started for WebRTC when media moves to the WebSocket. No-op if stopped.
      */
     startSendingFrames() {
-        if (this.stream && (this.interval === null || this.interval === undefined)) {
+        if (!this.stream) return;
+        const interval = this.interval;
+        if (interval === null || interval === undefined) {
             const intervalMs = parseIntervalMs(this.intervalMs, VIDEO_INTERVAL_MS);
             this.intervalMs = intervalMs;
             this.interval = setInterval(() => this.newFrame(), intervalMs);

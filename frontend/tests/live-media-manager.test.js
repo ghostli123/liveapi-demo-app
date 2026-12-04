@@ -14520,3 +14520,210 @@ test("LiveVideoOutputManager playVideoChunk, processQueue, and appendNextChunk u
         assert.equal(mgr.playbackFailed, false);
     }
 });
+
+test("MicLevelMeter.start, LiveFrameSource constructor, and startSendingFrames use single property reads", () => {
+    // 1. MicLevelMeter.start() uses local context instead of re-reading this.context after assignment.
+    {
+        const created = [];
+        let rafCalls = 0;
+        class FakeAudioContext {
+            constructor() {
+                this.state = "suspended";
+                this.resumed = 0;
+                this.closed = 0;
+                this.analyserCalls = 0;
+                created.push(this);
+            }
+            resume() {
+                this.resumed++;
+                this.state = "running";
+                return Promise.resolve();
+            }
+            createAnalyser() {
+                this.analyserCalls++;
+                return { fftSize: 512, getFloatTimeDomainData() {} };
+            }
+            createMediaStreamSource() {
+                return { connect() {} };
+            }
+            close() {
+                this.closed++;
+                this.state = "closed";
+                return Promise.resolve();
+            }
+        }
+        const { MicLevelMeter } = loadScript("live-media-manager.js", ["MicLevelMeter"], {
+            window: { AudioContext: FakeAudioContext },
+            requestAnimationFrame: () => {
+                rafCalls++;
+                return rafCalls;
+            },
+            cancelAnimationFrame: () => {},
+        });
+
+        const meter = new MicLevelMeter(() => {});
+        let ctxReads = 0;
+        const ctxWrites = [];
+        Object.defineProperty(meter, "context", {
+            configurable: true,
+            get() {
+                ctxReads++;
+                return undefined;
+            },
+            set(next) {
+                ctxWrites.push(next);
+            },
+        });
+
+        assert.doesNotThrow(() => meter.start({}));
+        assert.equal(created.length, 1);
+        assert.equal(created[0].resumed, 1);
+        assert.equal(created[0].analyserCalls, 0);
+        assert.equal(created[0].closed, 1);
+        assert.equal(rafCalls, 0);
+        assert.equal(ctxReads, 2); // 1 in initial stop(), 1 in post-resume staleness check
+        assert.deepEqual(ctxWrites, [created[0]]);
+    }
+
+    // 2. MicLevelMeter.start() runTick() reuses local context in post-onLevel closed check.
+    {
+        let activeContext = null;
+        let rafCalls = 0;
+        class FakeAudioContext {
+            constructor() {
+                this.state = "running";
+                this.closed = 0;
+                activeContext = this;
+            }
+            createAnalyser() {
+                return {
+                    fftSize: 512,
+                    getFloatTimeDomainData(arr) {
+                        arr.fill(0.25);
+                    },
+                };
+            }
+            createMediaStreamSource() {
+                return { connect() {} };
+            }
+            close() {
+                this.closed++;
+                this.state = "closed";
+                return Promise.resolve();
+            }
+        }
+        const { MicLevelMeter } = loadScript("live-media-manager.js", ["MicLevelMeter"], {
+            window: { AudioContext: FakeAudioContext },
+            requestAnimationFrame: () => {
+                rafCalls++;
+                return rafCalls;
+            },
+            cancelAnimationFrame: () => {},
+        });
+
+        const levels = [];
+        let ctxReads = 0;
+        let storedContext = null;
+        let expireAfterCheck = false;
+        const meter = new MicLevelMeter((level) => {
+            levels.push(level);
+            if (level > 0 && activeContext) {
+                activeContext.state = "closed";
+                expireAfterCheck = true;
+            }
+        });
+        let readsAfterExpire = 0;
+        Object.defineProperty(meter, "context", {
+            configurable: true,
+            get() {
+                ctxReads++;
+                if (expireAfterCheck) {
+                    readsAfterExpire++;
+                    // Read 1 after expire is `if (this.context === context)`;
+                    // any redundant read before stop() gets undefined.
+                    return readsAfterExpire === 1 ? storedContext : undefined;
+                }
+                return storedContext;
+            },
+            set(next) {
+                storedContext = next;
+            },
+        });
+
+        meter.start({});
+        assert.equal(rafCalls, 0);
+        assert.equal(levels.at(-1), 0);
+        // Reads: initial stop() (1), post-resume check (2), runTick entry (3),
+        // post-onLevel check (4), stop() triggered by closed state (5).
+        assert.equal(ctxReads, 5);
+        assert.equal(readsAfterExpire, 2);
+    }
+
+    // 3. LiveFrameSource constructor caches previewCanvasElement instead of re-reading this.previewCanvasElement.
+    {
+        const { LiveVideoManager } = loadScript("live-media-manager.js", ["LiveVideoManager"], {});
+        const LiveFrameSourceProto = Object.getPrototypeOf(LiveVideoManager.prototype);
+        let canvasReads = 0;
+        const canvasWrites = [];
+        Object.defineProperty(LiveFrameSourceProto, "previewCanvasElement", {
+            configurable: true,
+            get() {
+                canvasReads++;
+                return canvasReads === 1 ? canvasWrites.at(-1) : undefined;
+            },
+            set(next) {
+                canvasWrites.push(next);
+            },
+        });
+
+        const fakeCtx = { drawImage() {} };
+        const fakeCanvas = {
+            getContext(kind) {
+                return kind === "2d" ? fakeCtx : null;
+            },
+        };
+        const mgr = new LiveVideoManager(null, fakeCanvas);
+        assert.equal(canvasReads, 0);
+        assert.deepEqual(canvasWrites, [fakeCanvas]);
+        assert.equal(mgr.ctx, fakeCtx);
+    }
+
+    // 4. LiveFrameSource.startSendingFrames() reads this.interval once.
+    {
+        let intervalCount = 0;
+        const { LiveVideoManager } = loadScript("live-media-manager.js", ["LiveVideoManager"], {
+            setInterval: () => {
+                intervalCount++;
+                return intervalCount;
+            },
+            clearInterval: () => {},
+        });
+
+        const mgr = new LiveVideoManager(null, null);
+        mgr.stream = {};
+        let intervalReads = 0;
+        const intervalWrites = [];
+        Object.defineProperty(mgr, "interval", {
+            configurable: true,
+            get() {
+                intervalReads++;
+                // Timer ID 0 on first read, undefined on second read.
+                return intervalReads === 1 ? 0 : undefined;
+            },
+            set(next) {
+                intervalWrites.push(next);
+            },
+        });
+
+        mgr.startSendingFrames();
+        assert.equal(intervalReads, 1);
+        assert.equal(intervalCount, 0);
+        assert.deepEqual(intervalWrites, []);
+
+        // When stream is absent, startSendingFrames() short-circuits without reading this.interval.
+        mgr.stream = null;
+        mgr.startSendingFrames();
+        assert.equal(intervalReads, 1);
+        assert.equal(intervalCount, 0);
+    }
+});
