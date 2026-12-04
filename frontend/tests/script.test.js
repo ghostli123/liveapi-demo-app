@@ -17699,3 +17699,92 @@ test("offersValue(), markModelResponse(), newCameraSelected()/newMicSelected(), 
         assert.deepEqual(openState.written, [null]);
     }
 });
+
+test("initApplicationManagers() reads each AppState manager once", () => {
+    const defineOneShotValue = (obj, prop, value) => {
+        const state = { reads: 0 };
+        Object.defineProperty(obj, prop, {
+            configurable: true,
+            get() {
+                state.reads++;
+                return state.reads === 1 ? value : undefined;
+            },
+        });
+        return state;
+    };
+
+    // 1. All six AppState managers are read once and fully wired on one-shot getters.
+    {
+        const { context } = loadApp();
+        const previewListeners = {};
+        const previewVideo = {
+            addEventListener(type, fn) {
+                previewListeners[type] = fn;
+            },
+        };
+        const videoOutput = {};
+        const audioOutput = {};
+        const micLevelMeter = {};
+        const audioInput = {};
+        const videoManager = { previewVideoElement: previewVideo };
+        const screenManager = {};
+
+        const states = {
+            liveVideoOutputManager: defineOneShotValue(context.AppState, "liveVideoOutputManager", videoOutput),
+            liveAudioOutputManager: defineOneShotValue(context.AppState, "liveAudioOutputManager", audioOutput),
+            micLevelMeter: defineOneShotValue(context.AppState, "micLevelMeter", micLevelMeter),
+            liveAudioInputManager: defineOneShotValue(context.AppState, "liveAudioInputManager", audioInput),
+            liveVideoManager: defineOneShotValue(context.AppState, "liveVideoManager", videoManager),
+            liveScreenManager: defineOneShotValue(context.AppState, "liveScreenManager", screenManager),
+        };
+
+        assert.doesNotThrow(() => context.initApplicationManagers());
+
+        for (const [name, state] of Object.entries(states)) {
+            assert.equal(state.reads, 1, `AppState.${name} should be read once`);
+        }
+
+        assert.equal(typeof videoOutput.onAutoplayBlocked, "function");
+        assert.equal(typeof videoOutput.onPlaybackError, "function");
+        assert.equal(typeof videoOutput.onRecordingLimit, "function");
+        assert.equal(typeof audioOutput.onPlayerError, "function");
+        assert.equal(typeof micLevelMeter.onLevel, "function");
+        assert.equal(typeof audioInput.onNewAudioRecordingChunk, "function");
+        assert.equal(typeof audioInput.onMicrophoneEnded, "function");
+        assert.equal(typeof audioInput.onMicrophoneFailed, "function");
+        assert.equal(typeof previewListeners.loadedmetadata, "function");
+        assert.equal(typeof previewListeners.emptied, "function");
+        assert.equal(typeof videoManager.onNewFrame, "function");
+        assert.equal(typeof videoManager.onEnded, "function");
+        assert.equal(typeof screenManager.onNewFrame, "function");
+        assert.equal(typeof screenManager.onEnded, "function");
+    }
+
+    // 2. A throwing previewVideoElement getter still reads AppState.liveVideoManager once and wires callbacks.
+    {
+        const warnings = [];
+        const { context } = loadApp({
+            console: {
+                log() {},
+                warn(...args) {
+                    warnings.push(args);
+                },
+                error() {},
+            },
+        });
+        const videoManager = {};
+        Object.defineProperty(videoManager, "previewVideoElement", {
+            configurable: true,
+            get() {
+                throw new Error("preview getter failed");
+            },
+        });
+        const videoState = defineOneShotValue(context.AppState, "liveVideoManager", videoManager);
+
+        assert.doesNotThrow(() => context.initApplicationManagers());
+        assert.equal(videoState.reads, 1);
+        assert.equal(warnings.length, 1);
+        assert.equal(typeof videoManager.onNewFrame, "function");
+        assert.equal(typeof videoManager.onEnded, "function");
+    }
+});

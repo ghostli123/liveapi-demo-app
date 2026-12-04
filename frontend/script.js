@@ -321,15 +321,17 @@ function initApplicationManagers() {
             "The browser blocked audio and video playback. Press play on the avatar video to start it."
         );
     };
-    if (AppState.liveVideoOutputManager) {
-        AppState.liveVideoOutputManager.onAutoplayBlocked = showAutoplayBlocked;
-        AppState.liveVideoOutputManager.onPlaybackError = (message) =>
+    const liveVideoOutputManager = AppState.liveVideoOutputManager;
+    if (liveVideoOutputManager) {
+        liveVideoOutputManager.onAutoplayBlocked = showAutoplayBlocked;
+        liveVideoOutputManager.onPlaybackError = (message) =>
             runCleanupStep("report playback error in chat", () => newErrorMessage(message));
-        AppState.liveVideoOutputManager.onRecordingLimit = (message) =>
+        liveVideoOutputManager.onRecordingLimit = (message) =>
             runCleanupStep("report recording limit in chat", () => newSystemMessage(message));
     }
-    if (AppState.liveAudioOutputManager) {
-        AppState.liveAudioOutputManager.onPlayerError = (message) => {
+    const liveAudioOutputManager = AppState.liveAudioOutputManager;
+    if (liveAudioOutputManager) {
+        liveAudioOutputManager.onPlayerError = (message) => {
             if (AppUI.isHidden("disconnected")) {
                 runCleanupStep("report audio player error in chat", () => newErrorMessage(message));
             }
@@ -353,8 +355,9 @@ function initApplicationManagers() {
             // Ignore throwing getElementById in non-browser hosts.
         }
     }
-    if (AppState.micLevelMeter) {
-        AppState.micLevelMeter.onLevel = (level) => {
+    const micLevelMeter = AppState.micLevelMeter;
+    if (micLevelMeter) {
+        micLevelMeter.onLevel = (level) => {
             if (!micLevelBar || typeof level !== "number" || !Number.isFinite(level)) return;
             const clamped = Math.min(1, Math.max(0, level));
             try {
@@ -368,8 +371,9 @@ function initApplicationManagers() {
         };
     }
 
-    if (AppState.liveAudioInputManager) {
-        AppState.liveAudioInputManager.onNewAudioRecordingChunk = (audioData) => {
+    const liveAudioInputManager = AppState.liveAudioInputManager;
+    if (liveAudioInputManager) {
+        liveAudioInputManager.onNewAudioRecordingChunk = (audioData) => {
             const currentApi = AppState.geminiLiveApi;
             const sendAudioMessage = currentApi?.sendAudioMessage;
             if (
@@ -382,13 +386,14 @@ function initApplicationManagers() {
                 AppState.wsAudioStreamActive = true;
             }
         };
-        AppState.liveAudioInputManager.onMicrophoneEnded = () => microphoneEnded();
-        AppState.liveAudioInputManager.onMicrophoneFailed = () => microphoneEnded(MIC_FAILED_MESSAGE);
+        liveAudioInputManager.onMicrophoneEnded = () => microphoneEnded();
+        liveAudioInputManager.onMicrophoneFailed = () => microphoneEnded(MIC_FAILED_MESSAGE);
     }
 
+    const liveVideoManager = AppState.liveVideoManager;
     let videoElement = null;
     try {
-        videoElement = AppState.liveVideoManager ? AppState.liveVideoManager.previewVideoElement : null;
+        videoElement = liveVideoManager ? liveVideoManager.previewVideoElement : null;
     } catch (error) {
         console.warn("Could not access preview video element:", error);
     }
@@ -396,23 +401,24 @@ function initApplicationManagers() {
     addElementListener(videoElement, "loadedmetadata", () => AppUI.setHidden("previewPlaceholder", true));
     addElementListener(videoElement, "emptied", () => AppUI.setHidden("previewPlaceholder", false));
 
-    if (AppState.liveVideoManager) {
-        AppState.liveVideoManager.onNewFrame = (b64Image) => {
+    if (liveVideoManager) {
+        liveVideoManager.onNewFrame = (b64Image) => {
             const currentApi = AppState.geminiLiveApi;
             const sendImageMessage = currentApi?.sendImageMessage;
             if (currentApi && typeof sendImageMessage === "function") {
                 sendImageMessage.call(currentApi, b64Image);
             }
         };
-        AppState.liveVideoManager.onEnded = (track) => {
+        liveVideoManager.onEnded = (track) => {
             runCleanupStep("stopSendingVideoTrack", () => stopSendingVideoTrack(track, "camera"));
             runCleanupStep("showCameraState", () => showCameraState(false));
             AppUI.showModal(CAMERA_ENDED_MESSAGE);
         };
     }
 
-    if (AppState.liveScreenManager) {
-        AppState.liveScreenManager.onNewFrame = (b64Image) => {
+    const liveScreenManager = AppState.liveScreenManager;
+    if (liveScreenManager) {
+        liveScreenManager.onNewFrame = (b64Image) => {
             const currentApi = AppState.geminiLiveApi;
             const sendImageMessage = currentApi?.sendImageMessage;
             if (currentApi && typeof sendImageMessage === "function") {
@@ -420,7 +426,7 @@ function initApplicationManagers() {
             }
         };
         // The user ended the share with the browser's "Stop sharing" button.
-        AppState.liveScreenManager.onEnded = (track) => {
+        liveScreenManager.onEnded = (track) => {
             runCleanupStep("stopSendingVideoTrack", () => stopSendingVideoTrack(track, "screen"));
         };
     }
