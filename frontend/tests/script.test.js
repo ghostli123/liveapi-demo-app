@@ -17580,3 +17580,122 @@ test("restoreSettings(), handleFcFileInputChange(), markUserTurnEnd(), and handl
         assert.match(element("dialogMessage").textContent, /at least 10 seconds/);
     }
 });
+
+test("offersValue(), markModelResponse(), newCameraSelected()/newMicSelected(), and setModalOpen() use single bound reads", () => {
+    const defineOneShotValue = (obj, prop, value) => {
+        const state = { reads: 0, written: [] };
+        Object.defineProperty(obj, prop, {
+            configurable: true,
+            get() {
+                state.reads++;
+                return state.reads === 1 ? value : undefined;
+            },
+            set(next) {
+                state.written.push(next);
+            },
+        });
+        return state;
+    };
+
+    // 1. offersValue() reads options[Symbol.iterator] once and binds `this === options`.
+    {
+        const { context } = loadApp();
+        const receivers = [];
+        const options = {
+            _entries: [{ value: "websocket" }, { value: "webrtc" }],
+        };
+        const iterState = defineOneShotValue(options, Symbol.iterator, function () {
+            receivers.push(this);
+            return this._entries[Symbol.iterator]();
+        });
+        assert.equal(context.offersValue({ options }, "webrtc"), true);
+        assert.equal(iterState.reads, 1);
+        assert.deepEqual(receivers, [options]);
+
+        const missOptions = { _entries: [{ value: "websocket" }] };
+        const missIterState = defineOneShotValue(missOptions, Symbol.iterator, function () {
+            return this._entries[Symbol.iterator]();
+        });
+        assert.equal(context.offersValue({ options: missOptions }, "webrtc"), false);
+        assert.equal(missIterState.reads, 1);
+    }
+
+    // 2. markModelResponse() reads LatencyState.source once and preserves the turn-end label.
+    {
+        const { context, element } = loadApp({ performance: { now: () => 1500 } });
+        context.LatencyState.responding = false;
+        context.LatencyState.speechOverModel = false;
+        context.LatencyState.turnEndedAt = 1000;
+        const sourceState = defineOneShotValue(context.LatencyState, "source", "text");
+
+        context.markModelResponse();
+        assert.equal(sourceState.reads, 1);
+        assert.equal(element("response-latency").textContent, "500 ms after text");
+
+        context.LatencyState.responding = false;
+        context.LatencyState.turnEndedAt = 1000;
+        const nonStringSource = defineOneShotValue(context.LatencyState, "source", 42);
+        context.markModelResponse("generation start");
+        assert.equal(nonStringSource.reads, 1);
+        assert.equal(element("response-latency").textContent, "500 ms (to generation start)");
+    }
+
+    // 3. newCameraSelected() and newMicSelected() read their AppState managers once.
+    {
+        const { context, element } = loadApp();
+        element("cameraBtn").hidden = true;
+        element("micBtn").hidden = true;
+
+        const videoManager = { deviceId: null };
+        const camState = defineOneShotValue(context.AppState, "liveVideoManager", videoManager);
+        element("cameraSource").value = "cam-2";
+        assert.doesNotThrow(() => context.newCameraSelected());
+        assert.equal(camState.reads, 1);
+        assert.equal(videoManager.deviceId, "cam-2");
+
+        const videoManagerEmpty = { deviceId: "cam-old" };
+        const camEmptyState = defineOneShotValue(context.AppState, "liveVideoManager", videoManagerEmpty);
+        element("cameraSource").value = "";
+        assert.doesNotThrow(() => context.newCameraSelected());
+        assert.equal(camEmptyState.reads, 1);
+        assert.equal(videoManagerEmpty.deviceId, null);
+
+        const audioInputManager = { deviceId: null };
+        const micState = defineOneShotValue(context.AppState, "liveAudioInputManager", audioInputManager);
+        element("audioSource").value = "mic-3";
+        assert.doesNotThrow(() => context.newMicSelected());
+        assert.equal(micState.reads, 1);
+        assert.equal(audioInputManager.deviceId, "mic-3");
+
+        const audioInputEmpty = { deviceId: "mic-old" };
+        const micEmptyState = defineOneShotValue(context.AppState, "liveAudioInputManager", audioInputEmpty);
+        element("audioSource").value = "";
+        assert.doesNotThrow(() => context.newMicSelected());
+        assert.equal(micEmptyState.reads, 1);
+        assert.equal(audioInputEmpty.deviceId, null);
+    }
+
+    // 4. setModalOpen(false) reads AppState.modalOpener once, clears it, and restores focus.
+    {
+        const { context, element } = loadApp();
+        element("brandedVoiceModal").style.display = "flex";
+        let focusCalls = 0;
+        const opener = {
+            focus() {
+                focusCalls++;
+            },
+        };
+        const openerState = defineOneShotValue(context.AppState, "modalOpener", opener);
+
+        assert.doesNotThrow(() => context.setModalOpen(false));
+        assert.equal(openerState.reads, 1);
+        assert.deepEqual(openerState.written, [null]);
+        assert.equal(focusCalls, 1);
+
+        // Opening the modal does not read AppState.modalOpener before replacing it.
+        const openState = defineOneShotValue(context.AppState, "modalOpener", opener);
+        assert.doesNotThrow(() => context.setModalOpen(true));
+        assert.equal(openState.reads, 0);
+        assert.deepEqual(openState.written, [null]);
+    }
+});

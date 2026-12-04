@@ -695,8 +695,13 @@ function offersValue(element, value) {
     }
     if (!options) return true;
     try {
-        if (typeof options[Symbol.iterator] !== "function") return false;
-        for (const option of options) {
+        const iterator = options[Symbol.iterator];
+        if (typeof iterator !== "function") return false;
+        for (const option of {
+            [Symbol.iterator]() {
+                return iterator.call(options);
+            },
+        }) {
             try {
                 if (option && typeof option === "object" && option.value === value) {
                     return true;
@@ -2134,7 +2139,8 @@ function markModelResponse(what = "") {
     LatencyState.turnEndedAt = null;
     const elapsedMs = typeof turnEndedAt === "number" ? performance.now() - turnEndedAt : NaN;
     const ms = Number.isFinite(elapsedMs) ? Math.max(0, Math.round(elapsedMs)) : 0;
-    const source = typeof LatencyState.source === "string" ? LatencyState.source : "";
+    const rawSource = LatencyState.source;
+    const source = typeof rawSource === "string" ? rawSource : "";
     const after = Object.hasOwn(TURN_END_LABELS, source) ? TURN_END_LABELS[source] : "";
     const whatText = typeof what === "string" ? what : "";
     AppUI.setText(
@@ -3337,8 +3343,9 @@ function screenShareBtnClick() {
 }
 
 function newCameraSelected() {
-    if (AppState.liveVideoManager) {
-        AppState.liveVideoManager.deviceId = AppUI.getValue("cameraSource") || null;
+    const videoManager = AppState.liveVideoManager;
+    if (videoManager) {
+        videoManager.deviceId = AppUI.getValue("cameraSource") || null;
     }
     if (isCameraOn()) {
         startCameraCapture();
@@ -3346,8 +3353,9 @@ function newCameraSelected() {
 }
 
 function newMicSelected() {
-    if (AppState.liveAudioInputManager) {
-        AppState.liveAudioInputManager.deviceId = AppUI.getValue("audioSource") || null;
+    const audioInput = AppState.liveAudioInputManager;
+    if (audioInput) {
+        audioInput.deviceId = AppUI.getValue("audioSource") || null;
     }
     if (isMicOn()) {
         cancelTurnStart();
@@ -4184,10 +4192,12 @@ function setModalOpen(open) {
             console.error(`Failed to update inert state for "${id}":`, error);
         }
     }
-    if (!open && AppState.modalOpener) {
+    if (!open) {
         const opener = AppState.modalOpener;
-        AppState.modalOpener = null;
-        focusElement(opener);
+        if (opener) {
+            AppState.modalOpener = null;
+            focusElement(opener);
+        }
     }
 }
 
