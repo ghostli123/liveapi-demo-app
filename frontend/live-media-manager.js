@@ -496,12 +496,14 @@ class LiveAudioOutputManager {
         this.ready = null;
         this.workletNode = null;
         this._closeAudioContext(audioContext);
-        if (performance.now() - this.startedAt >= PLAYER_CRASH_RESET_MS) this.crashDelayMs = 0;
-        this.crashDelayMs = Math.min(30000, this.crashDelayMs * 2 || 1000);
+        const previousDelayMs =
+            performance.now() - this.startedAt >= PLAYER_CRASH_RESET_MS ? 0 : this.crashDelayMs;
+        const crashDelayMs = Math.min(30000, previousDelayMs * 2 || 1000);
+        this.crashDelayMs = crashDelayMs;
         const failed = Promise.reject(new Error("The audio player stopped"));
         failed.catch(() => {});
         this.failed = failed;
-        this.retryAt = performance.now() + this.crashDelayMs;
+        this.retryAt = performance.now() + crashDelayMs;
         this.reportFailure("The audio player stopped, so some of the model's speech wasn't played.");
     }
 
@@ -522,8 +524,9 @@ class LiveAudioOutputManager {
 
     /** @param {Promise<AudioWorkletNode>} failed */
     backOff(failed) {
-        this.retryDelayMs = Math.min(30000, this.retryDelayMs * 2 || 1000);
-        this.retryAt = performance.now() + this.retryDelayMs;
+        const retryDelayMs = Math.min(30000, this.retryDelayMs * 2 || 1000);
+        this.retryDelayMs = retryDelayMs;
+        this.retryAt = performance.now() + retryDelayMs;
         this.failed = failed;
     }
 
@@ -775,7 +778,7 @@ class LiveAudioInputManager {
         this.intervalMs = intervalMs;
         const maxBufferedSamples = (2 * intervalMs * MIC_SAMPLE_RATE) / 1000;
         try {
-            const source = this.audioContext.createMediaStreamSource(this.stream);
+            const source = audioContext.createMediaStreamSource(stream);
 
             // Force mono downmix at the node input: input-processor.js reads only
             // channel 0, so a stereo mic whose left channel is silent would send
@@ -784,7 +787,7 @@ class LiveAudioInputManager {
             if (!AudioWorkletNodeCtor) {
                 throw new Error("AudioWorkletNode is not supported in this browser");
             }
-            const processor = new AudioWorkletNodeCtor(this.audioContext, "input-processor", {
+            const processor = new AudioWorkletNodeCtor(audioContext, "input-processor", {
                 channelCount: 1,
                 channelCountMode: "explicit",
             });
@@ -801,25 +804,30 @@ class LiveAudioInputManager {
             // arriving in a hidden tab, where the browser throttles the timer below
             // (Chrome: to once a second, once a minute after 5 minutes hidden), so
             // audio the timer hasn't sent within two intervals is sent from here.
-            this.processor.port.onmessage = (event) => {
+            processor.port.onmessage = (event) => {
                 if (this.processor !== processor) return;
                 let samples;
                 let length;
+                let pcmData;
                 try {
                     samples = event && event.data;
                     if (!samples || typeof samples !== "object") return;
                     length = samples.length;
                     if (!Number.isFinite(length) || length <= 0) return;
-                    if (!Array.isArray(this.pcmData)) this.pcmData = [];
+                    pcmData = this.pcmData;
+                    if (!Array.isArray(pcmData)) {
+                        pcmData = [];
+                        this.pcmData = pcmData;
+                    }
                     for (let i = 0; i < length; i++) {
-                        this.pcmData.push(samples[i]);
+                        pcmData.push(samples[i]);
                     }
                 } catch (error) {
                     console.warn("Ignoring unreadable microphone audio chunk:", error);
                     return;
                 }
                 try {
-                    if (this.pcmData.length >= maxBufferedSamples) {
+                    if (pcmData.length >= maxBufferedSamples) {
                         this.recordChunk();
                     }
                 } catch (error) {
@@ -828,7 +836,7 @@ class LiveAudioInputManager {
             };
 
             // Connect the microphone source to the worklet.
-            source.connect(this.processor);
+            source.connect(processor);
 
             onTrackEnded(audioTracks, () => {
                 if (this.stream === stream) {
@@ -1612,19 +1620,20 @@ class LiveVideoOutputManager {
         }
 
         const MediaSourceClass = getMediaSourceClass();
+        const codec = this.codec;
         let codecSupported = false;
         if (MediaSourceClass) {
             try {
                 const isTypeSupported = MediaSourceClass.isTypeSupported;
                 if (typeof isTypeSupported === "function") {
-                    codecSupported = Boolean(isTypeSupported.call(MediaSourceClass, this.codec));
+                    codecSupported = Boolean(isTypeSupported.call(MediaSourceClass, codec));
                 }
             } catch (e) {
                 console.warn("MediaSource.isTypeSupported warning:", e);
             }
         }
         if (!MediaSourceClass || !codecSupported) {
-            this.markUnplayable(`Media Source Extensions can't play ${this.codec}`);
+            this.markUnplayable(`Media Source Extensions can't play ${codec}`);
             return;
         }
 
@@ -1643,7 +1652,7 @@ class LiveVideoOutputManager {
                     return;
                 }
                 try {
-                    const sourceBuffer = mediaSource.addSourceBuffer(this.codec);
+                    const sourceBuffer = mediaSource.addSourceBuffer(codec);
                     sourceBuffer.addEventListener('updateend', () => {
                         if (this.sourceBuffer === sourceBuffer) this.processQueue();
                     });

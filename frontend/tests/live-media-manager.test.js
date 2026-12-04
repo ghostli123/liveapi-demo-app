@@ -14114,3 +14114,258 @@ test("port.onmessage recordChunk, waitForIceGathering setTimeout, applyG3rtcAttr
         );
     }
 });
+
+test("backOff/processorFailed, connectMicrophone, and initMediaSource use single property reads", async () => {
+    function defineOneShotValue(target, prop, value) {
+        const probe = { reads: 0, writes: [] };
+        Object.defineProperty(target, prop, {
+            configurable: true,
+            get() {
+                probe.reads++;
+                return probe.reads === 1 ? value : undefined;
+            },
+            set(next) {
+                probe.writes.push(next);
+            },
+        });
+        return probe;
+    }
+
+    // 1. LiveAudioOutputManager.backOff() and processorFailed() read retryDelayMs / crashDelayMs at most once
+    //    and compute retryAt from the local delay value rather than re-reading the property.
+    {
+        const fake = { now: 10000 };
+        const { LiveAudioOutputManager } = loadScript("live-media-manager.js", ["LiveAudioOutputManager"], {
+            performance: { now: () => fake.now },
+            console: { log() {}, warn() {}, error() {} },
+        });
+
+        // 1a. backOff()
+        const outBackoff = new LiveAudioOutputManager();
+        const retryProbe = defineOneShotValue(outBackoff, "retryDelayMs", 2000);
+        const failedPromise = Promise.reject(new Error("init failed"));
+        failedPromise.catch(() => {});
+        outBackoff.backOff(failedPromise);
+        assert.equal(retryProbe.reads, 1);
+        assert.deepEqual(retryProbe.writes, [4000]);
+        assert.equal(outBackoff.retryAt, 14000);
+
+        // 1b. processorFailed() without reset (elapsed < PLAYER_CRASH_RESET_MS)
+        const outCrash = new LiveAudioOutputManager();
+        const workletNode = {};
+        outCrash.workletNode = workletNode;
+        outCrash.startedAt = 9000;
+        const crashProbe = defineOneShotValue(outCrash, "crashDelayMs", 2000);
+        outCrash.processorFailed(workletNode, { type: "processorerror" });
+        assert.equal(crashProbe.reads, 1);
+        assert.deepEqual(crashProbe.writes, [4000]);
+        assert.equal(outCrash.retryAt, 14000);
+
+        // 1c. processorFailed() with reset (elapsed >= PLAYER_CRASH_RESET_MS)
+        const outReset = new LiveAudioOutputManager();
+        const resetNode = {};
+        outReset.workletNode = resetNode;
+        outReset.startedAt = 0;
+        fake.now = 60000;
+        const resetProbe = defineOneShotValue(outReset, "crashDelayMs", 8000);
+        outReset.processorFailed(resetNode, { type: "processorerror" });
+        assert.equal(resetProbe.reads, 0);
+        assert.deepEqual(resetProbe.writes, [1000]);
+        assert.equal(outReset.retryAt, 61000);
+    }
+
+    // 2. LiveAudioInputManager.connectMicrophone() reuses local audioContext/stream/processor constants
+    //    and port.onmessage reads this.pcmData once per message.
+    {
+        const createdContexts = [];
+        const createdProcessors = [];
+        const sourceConnectArgs = [];
+        const createSourceArgs = [];
+        const workletCtorContexts = [];
+        const track = fakeTrack();
+        const stream = { getTracks: () => [track], getAudioTracks: () => [track] };
+        const { LiveAudioInputManager } = loadScript("live-media-manager.js", ["LiveAudioInputManager"], {
+            AudioContext: class {
+                constructor() {
+                    this.state = "running";
+                    this.audioWorklet = { addModule: async () => {} };
+                    createdContexts.push(this);
+                }
+                createMediaStreamSource(s) {
+                    createSourceArgs.push(s);
+                    return { connect: (node) => sourceConnectArgs.push(node) };
+                }
+                close() {
+                    this.state = "closed";
+                    return Promise.resolve();
+                }
+            },
+            AudioWorkletNode: class {
+                constructor(ctx) {
+                    workletCtorContexts.push(ctx);
+                    this.port = { onmessage: null };
+                    this.onprocessorerror = null;
+                    createdProcessors.push(this);
+                }
+                disconnect() {}
+            },
+            navigator: {
+                mediaDevices: {
+                    getUserMedia: async () => stream,
+                },
+            },
+            btoa,
+            setInterval: () => 1,
+            clearInterval() {},
+            console: { log() {}, warn() {}, error() {} },
+        });
+
+        // 2a. Non-storing accessors on audioContext, stream, and processor during connectMicrophone().
+        const mgr = new LiveAudioInputManager();
+        mgr.intervalMs = 20; // maxBufferedSamples = 640
+        let ctxReadsAfterSet = 0;
+        let streamReadsAfterSet = 0;
+        let procReadsAfterSet = 0;
+        let ctxSet = false;
+        let streamSet = false;
+        let procSet = false;
+        let storedProc = null;
+        Object.defineProperty(mgr, "audioContext", {
+            configurable: true,
+            get() {
+                if (ctxSet) ctxReadsAfterSet++;
+                return null;
+            },
+            set(v) {
+                if (v) ctxSet = true;
+            },
+        });
+        Object.defineProperty(mgr, "stream", {
+            configurable: true,
+            get() {
+                if (streamSet) streamReadsAfterSet++;
+                return null;
+            },
+            set(v) {
+                if (v) streamSet = true;
+            },
+        });
+        Object.defineProperty(mgr, "processor", {
+            configurable: true,
+            get() {
+                if (procSet) procReadsAfterSet++;
+                return storedProc;
+            },
+            set(v) {
+                if (v) procSet = true;
+                storedProc = null; // non-storing during setup
+            },
+        });
+
+        await assert.doesNotReject(() => mgr.connectMicrophone());
+        assert.equal(ctxReadsAfterSet, 0);
+        assert.equal(streamReadsAfterSet, 0);
+        assert.equal(procReadsAfterSet, 0);
+        assert.equal(createSourceArgs[0], stream);
+        assert.equal(workletCtorContexts[0], createdContexts[0]);
+        assert.equal(sourceConnectArgs[0], createdProcessors[0]);
+        assert.equal(typeof createdProcessors[0].port.onmessage, "function");
+
+        // 2b. port.onmessage with one-shot this.pcmData array reads it once and buffers all samples,
+        //     and triggers recordChunk() once the buffered count reaches maxBufferedSamples.
+        storedProc = createdProcessors[0];
+        let recordCalls = 0;
+        let readsAtRecord = null;
+        const arr = [];
+        const pcmProbe = defineOneShotValue(mgr, "pcmData", arr);
+        mgr.recordChunk = () => {
+            recordCalls++;
+            readsAtRecord = pcmProbe.reads;
+        };
+        createdProcessors[0].port.onmessage({ data: new Int16Array([10, 20, 30]) });
+        assert.equal(pcmProbe.reads, 1);
+        assert.deepEqual(arr, [10, 20, 30]);
+        assert.equal(recordCalls, 0);
+
+        // Trigger threshold flush on a second one-shot array.
+        const arr2 = new Array(638).fill(1);
+        const pcmProbe2 = defineOneShotValue(mgr, "pcmData", arr2);
+        mgr.recordChunk = () => {
+            recordCalls++;
+            readsAtRecord = pcmProbe2.reads;
+        };
+        createdProcessors[0].port.onmessage({ data: new Int16Array([2, 3, 4]) });
+        assert.equal(pcmProbe2.reads, 1);
+        assert.equal(arr2.length, 641);
+        assert.equal(recordCalls, 1);
+        assert.equal(readsAtRecord, 1);
+
+        // Non-array one-shot this.pcmData initializes a fresh array once and appends all samples without re-reading.
+        const nullProbe = defineOneShotValue(mgr, "pcmData", null);
+        createdProcessors[0].port.onmessage({ data: new Int16Array([7, 8]) });
+        assert.equal(nullProbe.reads, 1);
+        assert.equal(nullProbe.writes.length, 1);
+        assert.deepEqual(Array.from(nullProbe.writes[0]), [7, 8]);
+        mgr.disconnectMicrophone();
+    }
+
+    // 3. LiveVideoOutputManager.initMediaSource() reads this.codec once on both unsupported and supported paths.
+    {
+        const addedCodecs = [];
+        const listenersBySource = new Map();
+        const videoEl = {
+            style: {},
+            src: "",
+            addEventListener() {},
+            play: () => Promise.resolve(),
+        };
+        let supported = false;
+        class FakeMediaSource {
+            constructor() {
+                this.listeners = new Map();
+                listenersBySource.set(this, this.listeners);
+            }
+            static isTypeSupported(codec) {
+                return supported && typeof codec === "string";
+            }
+            addEventListener(type, fn) {
+                this.listeners.set(type, fn);
+            }
+            addSourceBuffer(codec) {
+                addedCodecs.push(codec);
+                return { addEventListener() {}, updating: false, buffered: { length: 0 } };
+            }
+        }
+        const { LiveVideoOutputManager } = loadScript("live-media-manager.js", ["LiveVideoOutputManager"], {
+            MediaSource: FakeMediaSource,
+            URL: {
+                createObjectURL: () => "blob:test-video",
+                revokeObjectURL() {},
+            },
+            document: {
+                getElementById: (id) => (id === "video_player" ? videoEl : null),
+            },
+            console: { log() {}, warn() {}, error() {} },
+        });
+
+        // 3a. Unsupported codec path
+        const unsupportedMgr = new LiveVideoOutputManager();
+        const defaultCodec = unsupportedMgr.codec;
+        const unsupportedProbe = defineOneShotValue(unsupportedMgr, "codec", defaultCodec);
+        unsupportedMgr.initMediaSource();
+        assert.equal(unsupportedProbe.reads, 1);
+        assert.equal(unsupportedMgr.unplayableDetail, `Media Source Extensions can't play ${defaultCodec}`);
+
+        // 3b. Supported codec + sourceopen path
+        supported = true;
+        const supportedMgr = new LiveVideoOutputManager();
+        const supportedProbe = defineOneShotValue(supportedMgr, "codec", defaultCodec);
+        supportedMgr.initMediaSource();
+        assert.equal(supportedProbe.reads, 1);
+        const onSourceOpen = listenersBySource.get(supportedMgr.mediaSource).get("sourceopen");
+        onSourceOpen();
+        assert.equal(supportedProbe.reads, 1);
+        assert.deepEqual(addedCodecs, [defaultCodec]);
+        assert.equal(supportedMgr.initialized, true);
+    }
+});
