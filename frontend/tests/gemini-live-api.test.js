@@ -9577,3 +9577,140 @@ test("parseAll() guards Proxy array lengths, _buildToolsConfig() skips throwing 
         );
     }
 });
+
+test("takeAutoResume(), updateBandwidthUsage(), and fetchJson() use single property reads", async () => {
+    function defineOneShot(target, prop, value, { writable = false } = {}) {
+        const probe = { reads: 0, writes: [] };
+        Object.defineProperty(target, prop, {
+            configurable: true,
+            get() {
+                probe.reads++;
+                return probe.reads === 1 ? value : undefined;
+            },
+            ...(writable
+                ? {
+                      set(v) {
+                          probe.writes.push(v);
+                      },
+                  }
+                : {}),
+        });
+        return probe;
+    }
+
+    // 1. takeAutoResume() reads this.autoResumeTimes once on both allow and rate-limited paths.
+    {
+        const fake = { now: 100000 };
+        const { GeminiLiveAPI: API } = loadScript("gemini-live-api.js", ["GeminiLiveAPI"], {
+            performance: { now: () => fake.now },
+        });
+        const api = new API("ws://x/ws", "/api/control", "/api/post_endpoint");
+
+        const allowProbe = defineOneShot(api, "autoResumeTimes", [1000, 99000], { writable: true });
+        assert.equal(api.takeAutoResume(), true);
+        assert.equal(allowProbe.reads, 1);
+        assert.equal(allowProbe.writes.length, 1);
+        assert.deepEqual(plain(allowProbe.writes[0]), [99000, 100000]);
+
+        const limitProbe = defineOneShot(api, "autoResumeTimes", [97000, 98000, 99000], { writable: true });
+        assert.equal(api.takeAutoResume(), false);
+        assert.equal(limitProbe.reads, 1);
+        assert.equal(limitProbe.writes.length, 1);
+        assert.deepEqual(plain(limitProbe.writes[0]), [97000, 98000, 99000]);
+    }
+
+    // 2. updateBandwidthUsage() reads this.intervalId once and reads this.history once per tick.
+    {
+        const intervals = [];
+        const dom = {
+            "upload-speed": { textContent: "" },
+            "download-speed": { textContent: "" },
+        };
+        const { GeminiLiveAPI: API } = loadScript("gemini-live-api.js", ["GeminiLiveAPI"], {
+            setInterval: (fn, ms) => {
+                intervals.push({ fn, ms });
+                return intervals.length;
+            },
+            clearInterval: () => {},
+            document: { getElementById: (id) => dom[id] || null },
+        });
+
+        // 2a. Already-running intervalId (including 0) is read once and does not schedule a duplicate interval.
+        const runningApi = new API("ws://x/ws", "/api/control", "/api/post_endpoint");
+        const idProbe = defineOneShot(runningApi, "intervalId", 0, { writable: true });
+        runningApi.updateBandwidthUsage();
+        assert.equal(idProbe.reads, 1);
+        assert.equal(intervals.length, 0);
+
+        // 2b. Tick pushes stats and trims >60 entries with a single this.history read per tick.
+        const api = new API("ws://x/ws", "/api/control", "/api/post_endpoint");
+        api.updateBandwidthUsage();
+        assert.equal(intervals.length, 1);
+        const tick = intervals[0].fn;
+
+        const shortHistory = [];
+        const shortProbe = defineOneShot(api, "history", shortHistory);
+        api.bytesOut = 2048;
+        api.bytesIn = 1024;
+        tick();
+        assert.equal(shortProbe.reads, 1);
+        assert.equal(shortHistory.length, 1);
+        assert.equal(shortHistory[0].uploadKbps, 1);
+        assert.equal(shortHistory[0].downloadKbps, 0.5);
+        assert.equal(dom["upload-speed"].textContent, "1.00");
+        assert.equal(dom["download-speed"].textContent, "0.50");
+        assert.equal(api.bytesOut, 0);
+        assert.equal(api.bytesIn, 0);
+
+        const fullHistory = Array.from({ length: 60 }, (_, i) => ({
+            uploadKbps: i,
+            downloadKbps: 0,
+            totalKbps: i,
+        }));
+        const fullProbe = defineOneShot(api, "history", fullHistory);
+        api.bytesOut = 4096;
+        api.bytesIn = 0;
+        tick();
+        assert.equal(fullProbe.reads, 1);
+        assert.equal(fullHistory.length, 60);
+        assert.equal(fullHistory[0].uploadKbps, 1);
+        assert.equal(fullHistory[59].uploadKbps, 2);
+    }
+
+    // 3. fetchJson() reads response.status once when constructing HTTP errors.
+    {
+        let nextResponse;
+        const { GeminiLiveAPI: API } = loadScript("gemini-live-api.js", ["GeminiLiveAPI"], {
+            fetch: async () => nextResponse,
+        });
+        const api = new API("ws://x/ws", "/api/control", "/api/post_endpoint");
+
+        const jsonResp = {
+            ok: false,
+            statusText: "Service Unavailable",
+            json: async () => ({ error: "overloaded" }),
+        };
+        const statusProbe1 = defineOneShot(jsonResp, "status", 503);
+        nextResponse = jsonResp;
+        await assert.rejects(
+            () => api.fetchJson("/api/control", { command: "connect" }),
+            (err) => err.name === "Error" && err.message === "HTTP 503: overloaded" && err.status === 503
+        );
+        assert.equal(statusProbe1.reads, 1);
+
+        const textResp = {
+            ok: false,
+            statusText: "Bad Gateway",
+            json: async () => {
+                throw new SyntaxError("not json");
+            },
+        };
+        const statusProbe2 = defineOneShot(textResp, "status", 502);
+        nextResponse = textResp;
+        await assert.rejects(
+            () => api.fetchJson("/api/control", { command: "connect" }),
+            (err) => err.name === "Error" && err.message === "HTTP 502: Bad Gateway" && err.status === 502
+        );
+        assert.equal(statusProbe2.reads, 1);
+    }
+});

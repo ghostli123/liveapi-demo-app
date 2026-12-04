@@ -1305,11 +1305,13 @@ class GeminiLiveAPI {
      */
     takeAutoResume() {
         const now = performance.now();
-        this.autoResumeTimes = this.autoResumeTimes.filter((t) => now - t < 60000);
-        if (this.autoResumeTimes.length >= AUTO_RESUME_LIMIT) {
+        const recent = this.autoResumeTimes.filter((t) => now - t < 60000);
+        if (recent.length >= AUTO_RESUME_LIMIT) {
+            this.autoResumeTimes = recent;
             return false;
         }
-        this.autoResumeTimes.push(now);
+        recent.push(now);
+        this.autoResumeTimes = recent;
         return true;
     }
 
@@ -2019,7 +2021,8 @@ class GeminiLiveAPI {
      * Starts periodic calculation and DOM reporting of upload/download bandwidth usage.
      */
     updateBandwidthUsage() {
-        if (this.intervalId !== null && this.intervalId !== undefined) return;
+        const interval = this.intervalId;
+        if (interval !== null && interval !== undefined) return;
 
         const intervalMs = parseBandwidthIntervalMs(this.intervalMs);
         const timeSec = intervalMs / 1000;
@@ -2034,8 +2037,9 @@ class GeminiLiveAPI {
                 totalKbps: uploadSpeed + downloadSpeed,
             };
 
-            this.history.push(stats);
-            if (this.history.length > 60) this.history.shift(); // Keep last minute of history
+            const history = this.history;
+            history.push(stats);
+            if (history.length > 60) history.shift(); // Keep last minute of history
 
             this._setBandwidthText("upload-speed", uploadSpeed.toFixed(2));
             this._setBandwidthText("download-speed", downloadSpeed.toFixed(2));
@@ -2613,10 +2617,11 @@ class GeminiLiveAPI {
             // Not JSON; fall through to the status check.
         }
         if (!response.ok) {
+            const status = response.status;
             const detail = httpErrorDetail(receivedData, response.statusText);
             throw Object.assign(
-                new Error(`HTTP ${response.status}${detail ? `: ${detail}` : ""}`),
-                { status: response.status }
+                new Error(`HTTP ${status}${detail ? `: ${detail}` : ""}`),
+                { status }
             );
         }
         // The backend answers every POST with a JSON object. Anything else
