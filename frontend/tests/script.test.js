@@ -17380,3 +17380,203 @@ test("addMessageToChat(), setAvatarImage(), and safeFileName() use single bound 
         assert.equal(context.safeFileName(throwingFile), "file");
     }
 });
+
+test("restoreSettings(), handleFcFileInputChange(), markUserTurnEnd(), and handleRecordClick() use single reads", async () => {
+    const defineOneShotValue = (obj, prop, value) => {
+        const state = { reads: 0, written: [] };
+        Object.defineProperty(obj, prop, {
+            configurable: true,
+            get() {
+                state.reads++;
+                return state.reads === 1 ? value : undefined;
+            },
+            set(next) {
+                state.written.push(next);
+            },
+        });
+        return state;
+    };
+
+    // 1. restoreSettings() reads saved.responseModality once and isolates throwing getters.
+    {
+        const radioAudio = fakeElement("modality-audio");
+        radioAudio.value = "AUDIO";
+        radioAudio.checked = false;
+        const radioVideo = fakeElement("modality-video");
+        radioVideo.value = "VIDEO";
+        radioVideo.checked = true;
+        const warnings = [];
+        const { context, element } = loadApp(
+            { console: { warn: (...args) => warnings.push(args.join(" ")), error() {}, log() {} } },
+            { radios: [radioAudio, radioVideo] }
+        );
+        const saved = { systemInstructions: "kept" };
+        const modalityState = defineOneShotValue(saved, "responseModality", "AUDIO");
+        context.loadSavedSettings = () => saved;
+
+        await context.restoreSettings();
+        assert.equal(modalityState.reads, 1);
+        assert.equal(radioAudio.checked, true);
+        assert.equal(radioVideo.checked, false);
+        assert.equal(element("systemInstructions").value, "kept");
+        assert.equal(warnings.length, 0);
+
+        // Throwing saved.responseModality getter logs a warning and still restores listeners and other fields.
+        const throwRadioAudio = fakeElement("modality-audio");
+        throwRadioAudio.value = "AUDIO";
+        throwRadioAudio.checked = false;
+        const throwRadioVideo = fakeElement("modality-video");
+        throwRadioVideo.value = "VIDEO";
+        throwRadioVideo.checked = true;
+        const throwWarnings = [];
+        const app2 = loadApp(
+            { console: { warn: (...args) => throwWarnings.push(args.join(" ")), error() {}, log() {} } },
+            { radios: [throwRadioAudio, throwRadioVideo] }
+        );
+        const throwingSaved = { systemInstructions: "still restored" };
+        Object.defineProperty(throwingSaved, "responseModality", {
+            configurable: true,
+            get() {
+                throw new Error("responseModality boom");
+            },
+        });
+        app2.context.loadSavedSettings = () => throwingSaved;
+
+        await assert.doesNotReject(() => app2.context.restoreSettings());
+        assert.equal(throwRadioAudio.checked, false);
+        assert.equal(throwRadioVideo.checked, true);
+        assert.equal(throwRadioAudio.listeners.change.length, 1);
+        assert.equal(throwRadioVideo.listeners.change.length, 1);
+        assert.equal(app2.element("systemInstructions").value, "still restored");
+        assert.ok(throwWarnings.some((w) => w.includes('Could not restore setting "responseModality":')));
+    }
+
+    // 2. handleFcFileInputChange() reads each declaration's .name once across valid, invalid, and throwing getters.
+    {
+        const decl1 = {};
+        const decl1State = defineOneShotValue(decl1, "name", "  get_weather  ");
+        const decl2 = {};
+        const decl2State = defineOneShotValue(decl2, "name", "search_docs");
+        let returnedDeclarations = [decl1, decl2];
+        class FcGeminiLiveAPI extends FakeGeminiLiveAPI {
+            static toFunctionDeclarations() {
+                return returnedDeclarations;
+            }
+        }
+        const { context, element } = loadApp({ GeminiLiveAPI: FcGeminiLiveAPI });
+
+        await context.handleFcFileInputChange({
+            target: {
+                value: "tools.json",
+                files: [{ name: "tools.json", size: 32, text: async () => "[]" }],
+            },
+        });
+        assert.equal(decl1State.reads, 1);
+        assert.equal(decl2State.reads, 1);
+        assert.equal(context.AppState.functionCallDefinition.length, 2);
+        assert.equal(element("fcFileName").textContent, "File: tools.json (get_weather, search_docs)");
+        assert.equal(element("fcRemove").hidden, false);
+        assert.match(element("dialogMessage").textContent, /Loaded 2 function declaration\(s\)/);
+
+        // Blank one-shot name is read once and rejected with the expected validation error.
+        const blankDecl = {};
+        const blankState = defineOneShotValue(blankDecl, "name", "   ");
+        returnedDeclarations = [blankDecl];
+        element("dialogMessage").textContent = "";
+        await context.handleFcFileInputChange({
+            target: {
+                value: "blank.json",
+                files: [{ name: "blank.json", size: 16, text: async () => "[]" }],
+            },
+        });
+        assert.equal(blankState.reads, 1);
+        assert.match(element("dialogMessage").textContent, /non-empty name/);
+
+        // Throwing name getter is caught and shown in the modal.
+        const throwingDecl = {};
+        Object.defineProperty(throwingDecl, "name", {
+            configurable: true,
+            get() {
+                throw new Error("decl.name boom");
+            },
+        });
+        returnedDeclarations = [throwingDecl];
+        element("dialogMessage").textContent = "";
+        await context.handleFcFileInputChange({
+            target: {
+                value: "boom.json",
+                files: [{ name: "boom.json", size: 16, text: async () => "[]" }],
+            },
+        });
+        assert.match(element("dialogMessage").textContent, /decl\.name boom/);
+    }
+
+    // 3. markUserTurnEnd() reads LatencyState.source and LatencyState.responding once.
+    {
+        let now = 2000;
+        const { context } = loadApp({ performance: { now: () => now } });
+
+        // Lower-ranked "speech" does not overwrite higher-ranked one-shot "end of turn".
+        context.LatencyState.responding = false;
+        context.LatencyState.speechOverModel = false;
+        context.LatencyState.turnEndedAt = 1000;
+        const highSourceState = defineOneShotValue(context.LatencyState, "source", "end of turn");
+        context.markUserTurnEnd("speech");
+        assert.equal(highSourceState.reads, 1);
+        assert.deepEqual(highSourceState.written, []);
+        assert.equal(context.LatencyState.turnEndedAt, 1000);
+
+        // Higher-ranked "end of turn" replaces lower-ranked one-shot "speech" with a single read.
+        now = 2500;
+        const lowSourceState = defineOneShotValue(context.LatencyState, "source", "speech");
+        context.markUserTurnEnd("end of turn");
+        assert.equal(lowSourceState.reads, 1);
+        assert.deepEqual(lowSourceState.written, ["end of turn"]);
+        assert.equal(context.LatencyState.turnEndedAt, 2500);
+
+        // force: true reads LatencyState.responding once and sets speechOverModel.
+        const app2 = loadApp({ performance: { now: () => 3000 } });
+        app2.context.LatencyState.speechOverModel = false;
+        app2.context.LatencyState.turnEndedAt = null;
+        const respondingState = defineOneShotValue(app2.context.LatencyState, "responding", true);
+        app2.context.markUserTurnEnd("text", { force: true });
+        assert.equal(respondingState.reads, 1);
+        assert.equal(app2.context.LatencyState.speechOverModel, true);
+        assert.equal(app2.context.LatencyState.turnEndedAt, 3000);
+        assert.equal(app2.context.LatencyState.source, "text");
+    }
+
+    // 4. handleRecordClick() reads AppState.recordingStartTime once when stopping a recording.
+    {
+        let now = 50_000;
+        const { context, element } = loadApp({ performance: { now: () => now } });
+        let stopCalls = 0;
+        const fakeRecorder = {
+            state: "recording",
+            stop() {
+                stopCalls++;
+            },
+        };
+
+        // >= 10 s recording stops cleanly on a one-shot recordingStartTime getter.
+        element("dialogMessage").textContent = "";
+        context.AppState.isRecording = true;
+        context.AppState.mediaRecorder = fakeRecorder;
+        const okStartState = defineOneShotValue(context.AppState, "recordingStartTime", 39_500);
+        await context.handleRecordClick();
+        assert.equal(okStartState.reads, 1);
+        assert.equal(stopCalls, 1);
+        assert.equal(context.AppState.isRecording, false);
+        assert.equal(element("dialogMessage").textContent, "");
+
+        // < 10 s recording is refused with a single read.
+        context.AppState.isRecording = true;
+        context.AppState.mediaRecorder = fakeRecorder;
+        const shortStartState = defineOneShotValue(context.AppState, "recordingStartTime", 45_000);
+        await context.handleRecordClick();
+        assert.equal(shortStartState.reads, 1);
+        assert.equal(stopCalls, 1);
+        assert.equal(context.AppState.isRecording, true);
+        assert.match(element("dialogMessage").textContent, /at least 10 seconds/);
+    }
+});

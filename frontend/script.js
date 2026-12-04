@@ -591,8 +591,16 @@ async function restoreSettings() {
     }
     const radios = [...getResponseModalityRadios()];
     // An unknown saved value would leave every radio unchecked.
-    const savedModality =
-        typeof saved.responseModality === "string" && saved.responseModality ? saved.responseModality : null;
+    /** @type {string | null} */
+    let savedModality = null;
+    try {
+        const rawModality = saved.responseModality;
+        if (typeof rawModality === "string" && rawModality) {
+            savedModality = rawModality;
+        }
+    } catch (error) {
+        console.warn('Could not restore setting "responseModality":', error);
+    }
     const unreadableRadio = Symbol("unreadable-radio");
     /** @type {unknown[]} */
     const radioValues =
@@ -1690,12 +1698,23 @@ async function handleFcFileInputChange(event) {
         });
         if (attempt !== AppState.fcAttempt) return;
         const declarations = GeminiLiveAPI.toFunctionDeclarations(JSON.parse(text));
-        const unnamed = declarations.filter((d) => !d || typeof d.name !== "string" || !d.name.trim());
-        if (declarations.length === 0 || unnamed.length > 0) {
+        /** @type {string[]} */
+        const declarationNames = [];
+        let hasUnnamed = false;
+        for (const d of declarations) {
+            const rawName = d && typeof d === "object" ? d.name : null;
+            const trimmedName = typeof rawName === "string" ? rawName.trim() : "";
+            if (!trimmedName) {
+                hasUnnamed = true;
+                break;
+            }
+            declarationNames.push(trimmedName);
+        }
+        if (declarations.length === 0 || hasUnnamed) {
             throw new Error("expected a list of function declarations, each with a non-empty name");
         }
         AppState.functionCallDefinition = declarations;
-        const names = declarations.map((d) => d.name.trim()).join(", ");
+        const names = declarationNames.join(", ");
         AppUI.setText("fcFileName", `File: ${fileName} (${names})`);
         AppUI.setHidden("fcRemove", false);
         AppUI.showModal(
@@ -2078,12 +2097,19 @@ function markUserTurnEnd(source, options) {
             force = false;
         }
     }
-    if (force && LatencyState.responding) LatencyState.speechOverModel = true;
-    if (LatencyState.responding && !LatencyState.speechOverModel) return;
+    const responding = Boolean(LatencyState.responding);
+    if (responding) {
+        if (force) {
+            LatencyState.speechOverModel = true;
+        } else if (!LatencyState.speechOverModel) {
+            return;
+        }
+    }
     const incomingRank = TURN_END_RANK[source];
+    const currentSource = LatencyState.source;
     const currentRank =
-        typeof LatencyState.source === "string" && Object.hasOwn(TURN_END_RANK, LatencyState.source)
-            ? TURN_END_RANK[LatencyState.source]
+        typeof currentSource === "string" && Object.hasOwn(TURN_END_RANK, currentSource)
+            ? TURN_END_RANK[currentSource]
             : -1;
     if (!force && LatencyState.turnEndedAt !== null && incomingRank < currentRank) {
         return;
@@ -4203,10 +4229,8 @@ async function handleRecordClick() {
     if (AppState.isRecording) {
         // The take is saved under the name it started with, so Stop works
         // even if the name box has since been cleared.
-        const duration =
-            typeof AppState.recordingStartTime === "number"
-                ? (performance.now() - AppState.recordingStartTime) / 1000
-                : NaN;
+        const startTime = AppState.recordingStartTime;
+        const duration = typeof startTime === "number" ? (performance.now() - startTime) / 1000 : NaN;
         if (!Number.isFinite(duration) || duration < 10) {
             AppUI.showModal(
                 "A recording of at least 10 seconds is required to ensure reference voice quality."
