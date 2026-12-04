@@ -68,8 +68,18 @@ jobs:
           cache: npm
       - run: pip install -r backend/requirements.txt
       - run: npm ci
-      - if: matrix.browser == 'firefox'
-        run: npx playwright-core install --with-deps firefox
+      - name: Install Playwright Firefox system deps
+        if: matrix.browser == 'firefox'
+        run: npx playwright-core install-deps firefox
+      - name: Install Playwright Firefox
+        if: matrix.browser == 'firefox'
+        run: |
+          for attempt in 1 2 3; do
+            timeout -k 15 180 npx playwright-core install --no-progress firefox && break
+            if [ "$attempt" -eq 3 ]; then exit 1; fi
+            echo "playwright-core install failed or timed out (attempt $attempt); retrying..."
+            sleep 5
+          done
       - name: Browser e2e against the mock Live API
         run: |
           python scripts/mock_live_api.py --port=8765 > mock.log 2>&1 &
