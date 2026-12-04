@@ -2138,7 +2138,8 @@ class GeminiLiveAPI {
      * @returns {string[]}
      */
     _responseModalities() {
-        return Array.isArray(this.responseModalities) ? this.responseModalities : [];
+        const modalities = this.responseModalities;
+        return Array.isArray(modalities) ? modalities : [];
     }
 
     _buildGenerationConfig() {
@@ -2201,12 +2202,11 @@ class GeminiLiveAPI {
      * @returns {Object[]}
      */
     _functionDeclarations() {
-        if (!this.functionCallDefinition) {
+        const definition = this.functionCallDefinition;
+        if (!definition) {
             return [];
         }
-        const entries = Array.isArray(this.functionCallDefinition)
-            ? this.functionCallDefinition
-            : [this.functionCallDefinition];
+        const entries = Array.isArray(definition) ? definition : [definition];
         return entries.filter((entry) => {
             if (!entry || typeof entry !== "object" || Array.isArray(entry)) {
                 return false;
@@ -2273,8 +2273,9 @@ class GeminiLiveAPI {
     _buildRealtimeInputConfig() {
         const startSensitivity = normalizeVadSensitivity(this.startSensitivity);
         const endSensitivity = normalizeVadSensitivity(this.endSensitivity);
+        const disableDetection = Boolean(this.disableDetection);
         const hasDetectionConfig =
-            Boolean(this.disableDetection) ||
+            disableDetection ||
             Boolean(startSensitivity) ||
             Boolean(endSensitivity);
 
@@ -2297,7 +2298,7 @@ class GeminiLiveAPI {
                 config.automatic_activity_detection.end_of_speech_sensitivity =
                     endSensitivity === "low" ? "END_SENSITIVITY_LOW" : "END_SENSITIVITY_HIGH";
             }
-            if (this.disableDetection) {
+            if (disableDetection) {
                 config.automatic_activity_detection.disabled = true;
             }
         }

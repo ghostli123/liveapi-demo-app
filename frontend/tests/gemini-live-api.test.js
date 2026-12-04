@@ -9039,3 +9039,98 @@ test("canResume(), startIdleTimer(), _buildSystemInstructionConfig(), and _build
         assert.deepEqual(idleMessages, ["Disconnected after 5 seconds without activity."]);
     }
 });
+
+test("_responseModalities(), _functionDeclarations(), and _buildRealtimeInputConfig() use single reads", () => {
+    function defineOneShot(target, prop, value) {
+        const probe = { reads: 0 };
+        Object.defineProperty(target, prop, {
+            configurable: true,
+            get() {
+                probe.reads++;
+                return probe.reads === 1 ? value : undefined;
+            },
+        });
+        return probe;
+    }
+
+    // 1. _responseModalities() reads responseModalities once for both array and non-array values.
+    {
+        const { GeminiLiveAPI } = loadScript("gemini-live-api.js", ["GeminiLiveAPI"]);
+        const api = new GeminiLiveAPI("ws://x/ws", "/api/control", "/api/post_endpoint");
+        const arrProbe = defineOneShot(api, "responseModalities", ["AUDIO", "VIDEO"]);
+        assert.deepEqual(JSON.parse(JSON.stringify(api._responseModalities())), ["AUDIO", "VIDEO"]);
+        assert.equal(arrProbe.reads, 1);
+
+        const nonArrProbe = defineOneShot(api, "responseModalities", "AUDIO");
+        assert.deepEqual(JSON.parse(JSON.stringify(api._responseModalities())), []);
+        assert.equal(nonArrProbe.reads, 1);
+    }
+
+    // 2. _functionDeclarations() reads functionCallDefinition once for arrays, single objects, and falsy values.
+    {
+        const { GeminiLiveAPI } = loadScript("gemini-live-api.js", ["GeminiLiveAPI"]);
+        const api = new GeminiLiveAPI("ws://x/ws", "/api/control", "/api/post_endpoint");
+
+        const arrProbe = defineOneShot(api, "functionCallDefinition", [
+            { name: "get_weather", description: "Weather lookup" },
+            { name: "  " },
+            null,
+        ]);
+        assert.deepEqual(JSON.parse(JSON.stringify(api._functionDeclarations())), [
+            { name: "get_weather", description: "Weather lookup" },
+        ]);
+        assert.equal(arrProbe.reads, 1);
+
+        const objProbe = defineOneShot(api, "functionCallDefinition", {
+            name: "lookup_order",
+            description: "Order lookup",
+        });
+        assert.deepEqual(JSON.parse(JSON.stringify(api._functionDeclarations())), [
+            { name: "lookup_order", description: "Order lookup" },
+        ]);
+        assert.equal(objProbe.reads, 1);
+
+        const falsyProbe = defineOneShot(api, "functionCallDefinition", null);
+        assert.deepEqual(JSON.parse(JSON.stringify(api._functionDeclarations())), []);
+        assert.equal(falsyProbe.reads, 1);
+    }
+
+    // 3. _buildRealtimeInputConfig() reads disableDetection and sibling VAD/interruption properties once each.
+    {
+        const { GeminiLiveAPI } = loadScript("gemini-live-api.js", ["GeminiLiveAPI"]);
+        const api = new GeminiLiveAPI("ws://x/ws", "/api/control", "/api/post_endpoint");
+
+        const disOnlyProbe = defineOneShot(api, "disableDetection", true);
+        assert.deepEqual(JSON.parse(JSON.stringify(api._buildRealtimeInputConfig())), {
+            automatic_activity_detection: { disabled: true },
+        });
+        assert.equal(disOnlyProbe.reads, 1);
+
+        const startProbe = defineOneShot(api, "startSensitivity", "high");
+        const endProbe = defineOneShot(api, "endSensitivity", "low");
+        const disProbe = defineOneShot(api, "disableDetection", true);
+        const intrProbe = defineOneShot(api, "disableInterruption", true);
+        assert.deepEqual(JSON.parse(JSON.stringify(api._buildRealtimeInputConfig())), {
+            automatic_activity_detection: {
+                start_of_speech_sensitivity: "START_SENSITIVITY_HIGH",
+                end_of_speech_sensitivity: "END_SENSITIVITY_LOW",
+                disabled: true,
+            },
+            activity_handling: "NO_INTERRUPTION",
+        });
+        assert.equal(startProbe.reads, 1);
+        assert.equal(endProbe.reads, 1);
+        assert.equal(disProbe.reads, 1);
+        assert.equal(intrProbe.reads, 1);
+
+        const emptyStart = defineOneShot(api, "startSensitivity", "");
+        const emptyEnd = defineOneShot(api, "endSensitivity", "");
+        const emptyDis = defineOneShot(api, "disableDetection", false);
+        const emptyIntr = defineOneShot(api, "disableInterruption", false);
+        assert.equal(api._buildRealtimeInputConfig(), null);
+        assert.equal(emptyStart.reads, 1);
+        assert.equal(emptyEnd.reads, 1);
+        assert.equal(emptyDis.reads, 1);
+        assert.equal(emptyIntr.reads, 1);
+    }
+});
