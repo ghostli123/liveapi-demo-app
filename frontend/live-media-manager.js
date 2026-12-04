@@ -2025,12 +2025,14 @@ class LiveVideoOutputManager {
      * @param {ArrayBuffer} chunk
      */
     recordChunk(chunk) {
-        if (!chunk || !Number.isFinite(chunk.byteLength) || chunk.byteLength <= 0) return;
-        if (!Array.isArray(this.recordedChunks)) this.recordedChunks = [];
+        if (!chunk) return;
+        const byteLength = chunk.byteLength;
+        if (!Number.isFinite(byteLength) || byteLength <= 0) return;
+        const currentRecordedBytes = this.recordedBytes;
         const recordedBytes =
-            Number.isFinite(this.recordedBytes) && this.recordedBytes >= 0 ? this.recordedBytes : 0;
+            Number.isFinite(currentRecordedBytes) && currentRecordedBytes >= 0 ? currentRecordedBytes : 0;
         const maxRecordedBytes = parseByteLimit(this.maxRecordedBytes, MAX_RECORDED_VIDEO_BYTES);
-        if (recordedBytes + chunk.byteLength > maxRecordedBytes) {
+        if (recordedBytes + byteLength > maxRecordedBytes) {
             this.recordedBytes = recordedBytes;
             this.recordingLimitReached = true;
             // Ends the file like Disconnect does, between two chunks; this
@@ -2045,33 +2047,58 @@ class LiveVideoOutputManager {
             );
             return;
         }
-        this.recordedChunks.push(chunk);
-        this.recordedBytes = recordedBytes + chunk.byteLength;
+        let recordedChunks = this.recordedChunks;
+        if (!Array.isArray(recordedChunks)) {
+            recordedChunks = [];
+            this.recordedChunks = recordedChunks;
+        }
+        recordedChunks.push(chunk);
+        this.recordedBytes = recordedBytes + byteLength;
+    }
+
+    /**
+     * Closes the current stream's recording and returns the finished-recordings
+     * list when a new Blob was appended, or null when nothing was finalized.
+     * @returns {Blob[] | null}
+     */
+    _finishRecording() {
+        const chunks = this.recordedChunks;
+        if (!Array.isArray(chunks)) {
+            this.recordedChunks = [];
+            return null;
+        }
+        if (chunks.length === 0) return null;
+        this.recordedChunks = [];
+        try {
+            const recording = new Blob(chunks, { type: "video/mp4" });
+            let finishedRecordings = this.finishedRecordings;
+            if (!Array.isArray(finishedRecordings)) {
+                finishedRecordings = [];
+                this.finishedRecordings = finishedRecordings;
+            }
+            finishedRecordings.push(recording);
+            return finishedRecordings;
+        } catch (error) {
+            console.error("Error finalizing avatar video recording:", error);
+            return null;
+        }
     }
 
     /** Closes the current stream's recording; each stream is its own MP4. */
     finishRecording() {
-        if (!Array.isArray(this.recordedChunks)) {
-            this.recordedChunks = [];
-            return;
-        }
-        if (this.recordedChunks.length === 0) return;
-        const chunks = this.recordedChunks;
-        this.recordedChunks = [];
-        try {
-            const recording = new Blob(chunks, { type: "video/mp4" });
-            if (!Array.isArray(this.finishedRecordings)) this.finishedRecordings = [];
-            this.finishedRecordings.push(recording);
-        } catch (error) {
-            console.error("Error finalizing avatar video recording:", error);
-        }
+        this._finishRecording();
     }
 
     /** @returns {Blob[]} One MP4 per stream received since the last clear. */
     getRecordings() {
-        this.finishRecording();
-        if (!Array.isArray(this.finishedRecordings)) this.finishedRecordings = [];
-        return this.finishedRecordings;
+        const finalized = this._finishRecording();
+        if (finalized) return finalized;
+        let finishedRecordings = this.finishedRecordings;
+        if (!Array.isArray(finishedRecordings)) {
+            finishedRecordings = [];
+            this.finishedRecordings = finishedRecordings;
+        }
+        return finishedRecordings;
     }
 
     clearRecordedChunks() {
@@ -2304,22 +2331,26 @@ class G3RtcWebRtcManager {
             const sendAudioTransceiver = pc.addTransceiver("audio", {
                 direction: "sendonly",
             });
-            this.audioSender = sendAudioTransceiver.sender;
+            const sendAudioSender = sendAudioTransceiver.sender;
+            this.audioSender = sendAudioSender;
             transceiverToGroupId.set(sendAudioTransceiver, sendStreamGroupId);
 
             const sendVideoTransceiver = pc.addTransceiver("video", {
                 direction: "sendonly",
             });
-            this.videoSender = sendVideoTransceiver.sender;
+            const sendVideoSender = sendVideoTransceiver.sender;
+            this.videoSender = sendVideoSender;
             transceiverToGroupId.set(sendVideoTransceiver, sendStreamGroupId);
 
-            const micTrack = this.micStream && this.micStream.getAudioTracks()[0];
+            const micStream = this.micStream;
+            const micTrack = micStream && micStream.getAudioTracks()[0];
             if (micTrack && micTrack.readyState === "live") {
-                await this._replaceTrack(sendAudioTransceiver.sender, micTrack);
+                await this._replaceTrack(sendAudioSender, micTrack);
                 ensureOpen();
             }
-            if (this.videoTrack && this.videoTrack.readyState === "live") {
-                await this._replaceTrack(sendVideoTransceiver.sender, this.videoTrack);
+            const videoTrack = this.videoTrack;
+            if (videoTrack && videoTrack.readyState === "live") {
+                await this._replaceTrack(sendVideoSender, videoTrack);
                 ensureOpen();
             }
 
@@ -2350,12 +2381,14 @@ class G3RtcWebRtcManager {
 
             const midToGroupId = new Map();
             for (const [transceiver, groupId] of transceiverToGroupId.entries()) {
-                if (transceiver.mid) {
-                    midToGroupId.set(transceiver.mid, groupId);
+                const mid = transceiver.mid;
+                if (mid) {
+                    midToGroupId.set(mid, groupId);
                 }
             }
 
-            const rawSdp = pc.localDescription ? pc.localDescription.sdp : "";
+            const localDescription = pc.localDescription;
+            const rawSdp = localDescription ? localDescription.sdp : "";
             return G3RtcWebRtcManager.applyG3rtcAttributesToSdp(rawSdp, midToGroupId);
         } catch (error) {
             if (this.pc === pc) {

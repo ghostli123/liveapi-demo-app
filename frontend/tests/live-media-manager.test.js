@@ -12964,3 +12964,252 @@ test("LiveFrameSource.captureFrameB64 and G3RtcWebRtcManager.startStatsPolling u
         assert.equal(manager.lastBytesSent, 2048);
     }
 });
+
+test("LiveVideoOutputManager recording helpers and G3RtcWebRtcManager.initiateSession use single reads", async () => {
+    function defineOneShotValue(target, prop, value) {
+        const probe = { reads: 0, writes: [] };
+        Object.defineProperty(target, prop, {
+            configurable: true,
+            get() {
+                probe.reads++;
+                return probe.reads === 1 ? value : undefined;
+            },
+            set(next) {
+                probe.writes.push(next);
+            },
+        });
+        return probe;
+    }
+
+    // 1. LiveVideoOutputManager.recordChunk() reads chunk.byteLength, recordedBytes, and recordedChunks once.
+    {
+        const { LiveVideoOutputManager } = loadScript("live-media-manager.js", ["LiveVideoOutputManager"]);
+        const manager = new LiveVideoOutputManager();
+        manager.maxRecordedBytes = 1024;
+        const chunks = [];
+        const chunksProbe = defineOneShotValue(manager, "recordedChunks", chunks);
+        const bytesProbe = defineOneShotValue(manager, "recordedBytes", 256);
+
+        const chunk = {};
+        const byteLengthProbe = defineOneShotValue(chunk, "byteLength", 128);
+
+        manager.recordChunk(chunk);
+        assert.equal(byteLengthProbe.reads, 1);
+        assert.equal(bytesProbe.reads, 1);
+        assert.equal(chunksProbe.reads, 1);
+        assert.deepEqual(chunks, [chunk]);
+        assert.deepEqual(bytesProbe.writes, [384]);
+    }
+
+    // 2. LiveVideoOutputManager.recordChunk() hitting maxRecordedBytes reads each field once across finishRecording().
+    {
+        const blobs = [];
+        class FakeBlob {
+            constructor(parts, opts) {
+                this.parts = parts;
+                this.type = opts?.type;
+                blobs.push(this);
+            }
+        }
+        const { LiveVideoOutputManager } = loadScript("live-media-manager.js", ["LiveVideoOutputManager"], {
+            Blob: FakeBlob,
+        });
+        const manager = new LiveVideoOutputManager();
+        manager.maxRecordedBytes = 1024 * 1024;
+        const limitMessages = [];
+        manager.onRecordingLimit = (msg) => limitMessages.push(msg);
+
+        const prevChunk = new Uint8Array([1, 2, 3]).buffer;
+        const recordedChunks = [prevChunk];
+        const finishedRecordings = [];
+        const chunksProbe = defineOneShotValue(manager, "recordedChunks", recordedChunks);
+        const bytesProbe = defineOneShotValue(manager, "recordedBytes", 1024 * 1024 - 10);
+        const finishedProbe = defineOneShotValue(manager, "finishedRecordings", finishedRecordings);
+
+        const overflowChunk = {};
+        const byteLengthProbe = defineOneShotValue(overflowChunk, "byteLength", 64);
+
+        manager.recordChunk(overflowChunk);
+        assert.equal(byteLengthProbe.reads, 1);
+        assert.equal(bytesProbe.reads, 1);
+        assert.equal(chunksProbe.reads, 1);
+        assert.equal(finishedProbe.reads, 1);
+        assert.deepEqual(bytesProbe.writes, [1024 * 1024 - 10]);
+        assert.equal(chunksProbe.writes.length, 1);
+        assert.equal(Array.isArray(chunksProbe.writes[0]), true);
+        assert.equal(chunksProbe.writes[0].length, 0);
+        assert.equal(manager.recordingLimitReached, true);
+        assert.equal(blobs.length, 1);
+        assert.deepEqual(blobs[0].parts, [prevChunk]);
+        assert.equal(finishedRecordings.length, 1);
+        assert.equal(finishedRecordings[0], blobs[0]);
+        assert.equal(limitMessages.length, 1);
+        assert.match(limitMessages[0], /1 MB/);
+    }
+
+    // 3. LiveVideoOutputManager.finishRecording() and getRecordings() read recordedChunks and finishedRecordings once.
+    {
+        class FakeBlob {
+            constructor(parts, opts) {
+                this.parts = parts;
+                this.type = opts?.type;
+            }
+        }
+        const { LiveVideoOutputManager } = loadScript("live-media-manager.js", ["LiveVideoOutputManager"], {
+            Blob: FakeBlob,
+        });
+
+        // Direct finishRecording() with one-shot recordedChunks and finishedRecordings.
+        const mgr1 = new LiveVideoOutputManager();
+        const chunk1 = new Uint8Array([9, 8]).buffer;
+        const existingFinished1 = [];
+        const chunksProbe1 = defineOneShotValue(mgr1, "recordedChunks", [chunk1]);
+        const finishedProbe1 = defineOneShotValue(mgr1, "finishedRecordings", existingFinished1);
+        mgr1.finishRecording();
+        assert.equal(chunksProbe1.reads, 1);
+        assert.equal(finishedProbe1.reads, 1);
+        assert.equal(chunksProbe1.writes.length, 1);
+        assert.equal(Array.isArray(chunksProbe1.writes[0]), true);
+        assert.equal(chunksProbe1.writes[0].length, 0);
+        assert.equal(existingFinished1.length, 1);
+        assert.deepEqual(existingFinished1[0].parts, [chunk1]);
+
+        // getRecordings() with pending chunks reads finishedRecordings only once across finalize + return.
+        const mgr2 = new LiveVideoOutputManager();
+        const chunk2 = new Uint8Array([7, 6]).buffer;
+        const priorBlob = new FakeBlob([new Uint8Array([5]).buffer], { type: "video/mp4" });
+        const existingFinished2 = [priorBlob];
+        const chunksProbe2 = defineOneShotValue(mgr2, "recordedChunks", [chunk2]);
+        const finishedProbe2 = defineOneShotValue(mgr2, "finishedRecordings", existingFinished2);
+        const recordings2 = mgr2.getRecordings();
+        assert.equal(chunksProbe2.reads, 1);
+        assert.equal(finishedProbe2.reads, 1);
+        assert.equal(recordings2, existingFinished2);
+        assert.equal(recordings2.length, 2);
+        assert.equal(recordings2[0], priorBlob);
+        assert.deepEqual(recordings2[1].parts, [chunk2]);
+
+        // getRecordings() with empty recordedChunks reads finishedRecordings once.
+        const mgr3 = new LiveVideoOutputManager();
+        const existingFinished3 = [priorBlob];
+        const chunksProbe3 = defineOneShotValue(mgr3, "recordedChunks", []);
+        const finishedProbe3 = defineOneShotValue(mgr3, "finishedRecordings", existingFinished3);
+        const recordings3 = mgr3.getRecordings();
+        assert.equal(chunksProbe3.reads, 1);
+        assert.equal(finishedProbe3.reads, 1);
+        assert.equal(recordings3, existingFinished3);
+
+        // getRecordings() with corrupted non-array finishedRecordings reads it once and returns a fresh [].
+        const mgr4 = new LiveVideoOutputManager();
+        const chunksProbe4 = defineOneShotValue(mgr4, "recordedChunks", []);
+        const finishedProbe4 = defineOneShotValue(mgr4, "finishedRecordings", "not-an-array");
+        const recordings4 = mgr4.getRecordings();
+        assert.equal(chunksProbe4.reads, 1);
+        assert.equal(finishedProbe4.reads, 1);
+        assert.equal(finishedProbe4.writes.length, 1);
+        assert.equal(recordings4, finishedProbe4.writes[0]);
+        assert.equal(Array.isArray(recordings4), true);
+        assert.equal(recordings4.length, 0);
+    }
+
+    // 4. G3RtcWebRtcManager.initiateSession() reads micStream, videoTrack, transceiver.sender/mid,
+    //    and pc.localDescription once.
+    {
+        const replaced = [];
+        const midProbes = [];
+        let audioSenderProbe = null;
+        let videoSenderProbe = null;
+        let localDescProbe = null;
+
+        class FakeMediaStream {
+            constructor() {
+                this.id = "recv-group";
+                this.tracks = [];
+            }
+            addTrack(track) {
+                this.tracks.push(track);
+            }
+        }
+
+        class FakeRTCPeerConnection {
+            constructor() {
+                this.iceGatheringState = "complete";
+                this.transceivers = [];
+                this.closed = false;
+                localDescProbe = defineOneShotValue(this, "localDescription", {
+                    sdp: [
+                        "v=0",
+                        "m=audio 9 UDP/TLS/RTP/SAVPF 111",
+                        "a=mid:0",
+                        "m=video 9 UDP/TLS/RTP/SAVPF 96",
+                        "a=mid:1",
+                        "m=audio 9 UDP/TLS/RTP/SAVPF 111",
+                        "a=mid:2",
+                        "m=video 9 UDP/TLS/RTP/SAVPF 96",
+                        "a=mid:3",
+                        "",
+                    ].join("\r\n"),
+                });
+            }
+            createDataChannel(name) {
+                return { label: name, close() {} };
+            }
+            addTransceiver(kind, init) {
+                const idx = this.transceivers.length;
+                const sender = {
+                    kind,
+                    async replaceTrack(track) {
+                        replaced.push({ kind, track });
+                    },
+                };
+                const transceiver = {
+                    kind,
+                    direction: init.direction,
+                    receiver: { track: { kind, id: `recv-${idx}` } },
+                };
+                const senderProbe = defineOneShotValue(transceiver, "sender", sender);
+                if (init.direction === "sendonly" && kind === "audio") audioSenderProbe = senderProbe;
+                if (init.direction === "sendonly" && kind === "video") videoSenderProbe = senderProbe;
+                midProbes.push(defineOneShotValue(transceiver, "mid", String(idx)));
+                this.transceivers.push(transceiver);
+                return transceiver;
+            }
+            async setLocalDescription() {}
+            close() {
+                this.closed = true;
+            }
+        }
+
+        const ctx = loadScript("live-media-manager.js", ["G3RtcWebRtcManager"], {
+            RTCPeerConnection: FakeRTCPeerConnection,
+            MediaStream: FakeMediaStream,
+            randomId: () => "send-group",
+            document: { getElementById: () => null },
+            clearTimeout,
+            clearInterval,
+        });
+        const manager = new ctx.G3RtcWebRtcManager(null);
+        const micTrack = { readyState: "live", id: "mic-1" };
+        const micStream = { getAudioTracks: () => [micTrack] };
+        const videoTrack = { readyState: "live", id: "cam-1" };
+        const micStreamProbe = defineOneShotValue(manager, "micStream", micStream);
+        const videoTrackProbe = defineOneShotValue(manager, "videoTrack", videoTrack);
+
+        const sdp = await manager.initiateSession({ wantsVideo: true });
+        assert.equal(micStreamProbe.reads, 1);
+        assert.equal(videoTrackProbe.reads, 1);
+        assert.equal(audioSenderProbe.reads, 1);
+        assert.equal(videoSenderProbe.reads, 1);
+        assert.equal(localDescProbe.reads, 1);
+        assert.equal(midProbes.length, 4);
+        for (const p of midProbes) assert.equal(p.reads, 1);
+        assert.deepEqual(replaced, [
+            { kind: "audio", track: micTrack },
+            { kind: "video", track: videoTrack },
+        ]);
+        assert.match(sdp, /a=mid:0\r\na=g3rtc-attrs group-id:send-group/);
+        assert.match(sdp, /a=mid:1\r\na=g3rtc-attrs group-id:send-group/);
+        assert.match(sdp, /a=mid:2\r\na=g3rtc-attrs group-id:recv-group/);
+        assert.match(sdp, /a=mid:3\r\na=g3rtc-attrs group-id:recv-group/);
+    }
+});
