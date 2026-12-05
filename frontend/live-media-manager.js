@@ -2519,6 +2519,8 @@ class G3RtcWebRtcManager {
             let settled = false;
             /** @type {ReturnType<typeof setTimeout> | null} */
             let timer = null;
+            /** @type {Set<() => void> | null} */
+            let registeredSendersDropped = null;
             const checkState = () => {
                 if (this.pc !== pc) {
                     finish();
@@ -2547,7 +2549,18 @@ class G3RtcWebRtcManager {
                         // Best effort; continue listener cleanup and resolve.
                     }
                 }
-                this.onSendersDropped.delete(finish);
+                const sendersDropped = registeredSendersDropped;
+                registeredSendersDropped = null;
+                if (sendersDropped) {
+                    try {
+                        const remove = sendersDropped.delete;
+                        if (typeof remove === "function") {
+                            remove.call(sendersDropped, finish);
+                        }
+                    } catch (error) {
+                        console.warn("[WebRTC] Error removing sender-dropped listener:", error);
+                    }
+                }
                 try {
                     const removeEventListener = pc.removeEventListener;
                     if (typeof removeEventListener === "function") {
@@ -2591,7 +2604,23 @@ class G3RtcWebRtcManager {
                 }
                 return;
             }
-            this.onSendersDropped.add(finish);
+            try {
+                const onSendersDropped = this.onSendersDropped;
+                const add = onSendersDropped ? onSendersDropped.add : null;
+                if (typeof add === "function") {
+                    add.call(onSendersDropped, finish);
+                    if (settled) {
+                        const remove = onSendersDropped.delete;
+                        if (typeof remove === "function") {
+                            remove.call(onSendersDropped, finish);
+                        }
+                    } else {
+                        registeredSendersDropped = onSendersDropped;
+                    }
+                }
+            } catch (error) {
+                console.warn("[WebRTC] Error registering sender-dropped listener:", error);
+            }
         }));
     }
 
@@ -2778,11 +2807,31 @@ class G3RtcWebRtcManager {
     async _replaceTrack(sender, track) {
         let markDropped = () => {};
         const dropped = new Promise((resolve) => (markDropped = () => resolve(undefined)));
-        this.onSendersDropped.add(markDropped);
+        /** @type {Set<() => void> | null} */
+        let registeredSendersDropped = null;
+        try {
+            const onSendersDropped = this.onSendersDropped;
+            const add = onSendersDropped ? onSendersDropped.add : null;
+            if (typeof add === "function") {
+                add.call(onSendersDropped, markDropped);
+                registeredSendersDropped = onSendersDropped;
+            }
+        } catch (error) {
+            console.warn("[WebRTC] Error registering sender-dropped listener:", error);
+        }
         try {
             await Promise.race([sender.replaceTrack(track), dropped]);
         } finally {
-            this.onSendersDropped.delete(markDropped);
+            if (registeredSendersDropped) {
+                try {
+                    const remove = registeredSendersDropped.delete;
+                    if (typeof remove === "function") {
+                        remove.call(registeredSendersDropped, markDropped);
+                    }
+                } catch (error) {
+                    console.warn("[WebRTC] Error removing sender-dropped listener:", error);
+                }
+            }
         }
     }
 

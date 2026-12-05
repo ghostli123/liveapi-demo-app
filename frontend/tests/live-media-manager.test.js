@@ -14727,3 +14727,247 @@ test("MicLevelMeter.start, LiveFrameSource constructor, and startSendingFrames u
         assert.equal(intervalCount, 0);
     }
 });
+
+test("G3RtcWebRtcManager waitForIceGathering and _replaceTrack use single guarded reads for this.onSendersDropped", async () => {
+    // 1. waitForIceGathering() reads this.onSendersDropped once, deletes from the cached set,
+    //    and removes its icegatheringstatechange listener when gathering completes.
+    {
+        const warnings = [];
+        const listeners = new Set();
+        const timers = new Map();
+        const clearedTimers = [];
+        let nextTimerId = 1;
+        const pc = {
+            iceGatheringState: "gathering",
+            addEventListener(type, fn) {
+                if (type === "icegatheringstatechange") listeners.add(fn);
+            },
+            removeEventListener(type, fn) {
+                if (type === "icegatheringstatechange") listeners.delete(fn);
+            },
+        };
+        const { G3RtcWebRtcManager } = loadScript("live-media-manager.js", ["G3RtcWebRtcManager"], {
+            setTimeout: (fn) => {
+                const id = nextTimerId++;
+                timers.set(id, fn);
+                return id;
+            },
+            clearTimeout: (id) => {
+                clearedTimers.push(id);
+                timers.delete(id);
+            },
+            console: { warn: (...args) => warnings.push(args.join(" ")), error() {}, log() {} },
+        });
+
+        const rtc = new G3RtcWebRtcManager(null);
+        rtc.pc = pc;
+        const droppedSet = new Set();
+        let reads = 0;
+        Object.defineProperty(rtc, "onSendersDropped", {
+            configurable: true,
+            get() {
+                reads++;
+                return reads === 1 ? droppedSet : undefined;
+            },
+        });
+
+        let settled = false;
+        const waiting = rtc.waitForIceGathering(500).then(() => {
+            settled = true;
+        });
+        assert.equal(reads, 1);
+        assert.equal(droppedSet.size, 1);
+        assert.equal(listeners.size, 1);
+
+        pc.iceGatheringState = "complete";
+        for (const fn of Array.from(listeners)) fn();
+        await waiting;
+
+        assert.equal(settled, true);
+        assert.equal(reads, 1);
+        assert.equal(droppedSet.size, 0);
+        assert.equal(listeners.size, 0);
+        assert.equal(clearedTimers.length, 1);
+        assert.equal(warnings.length, 0);
+    }
+
+    // 2. waitForIceGathering() tolerates throwing delete(), missing/throwing this.onSendersDropped,
+    //    and an add() that synchronously settles via finish().
+    {
+        const warnings = [];
+        const listeners = new Set();
+        const timers = new Map();
+        let nextTimerId = 1;
+        const { G3RtcWebRtcManager } = loadScript("live-media-manager.js", ["G3RtcWebRtcManager"], {
+            setTimeout: (fn) => {
+                const id = nextTimerId++;
+                timers.set(id, fn);
+                return id;
+            },
+            clearTimeout: (id) => timers.delete(id),
+            console: { warn: (...args) => warnings.push(args.join(" ")), error() {}, log() {} },
+        });
+
+        // 2a. delete() throwing inside finish() still removes the event listener and resolves.
+        {
+            const pc = {
+                iceGatheringState: "gathering",
+                addEventListener(type, fn) {
+                    if (type === "icegatheringstatechange") listeners.add(fn);
+                },
+                removeEventListener(type, fn) {
+                    if (type === "icegatheringstatechange") listeners.delete(fn);
+                },
+            };
+            const rtc = new G3RtcWebRtcManager(null);
+            rtc.pc = pc;
+            let added = 0;
+            rtc.onSendersDropped = {
+                add() {
+                    added++;
+                },
+                delete() {
+                    throw new Error("delete boom");
+                },
+            };
+            const waiting = rtc.waitForIceGathering(500);
+            assert.equal(added, 1);
+            assert.equal(listeners.size, 1);
+            pc.iceGatheringState = "complete";
+            for (const fn of Array.from(listeners)) fn();
+            await waiting;
+            assert.equal(listeners.size, 0);
+            assert.equal(timers.size, 0);
+            assert.ok(warnings.some((w) => w.includes("Error removing sender-dropped listener:")));
+        }
+
+        // 2b. Throwing this.onSendersDropped getter does not reject waitForIceGathering() and still resolves on complete.
+        {
+            warnings.length = 0;
+            const pc = {
+                iceGatheringState: "gathering",
+                addEventListener(type, fn) {
+                    if (type === "icegatheringstatechange") listeners.add(fn);
+                },
+                removeEventListener(type, fn) {
+                    if (type === "icegatheringstatechange") listeners.delete(fn);
+                },
+            };
+            const rtc = new G3RtcWebRtcManager(null);
+            rtc.pc = pc;
+            Object.defineProperty(rtc, "onSendersDropped", {
+                configurable: true,
+                get() {
+                    throw new Error("getter boom");
+                },
+            });
+            const waiting = rtc.waitForIceGathering(500);
+            assert.equal(listeners.size, 1);
+            pc.iceGatheringState = "complete";
+            for (const fn of Array.from(listeners)) fn();
+            await waiting;
+            assert.equal(listeners.size, 0);
+            assert.equal(timers.size, 0);
+            assert.ok(warnings.some((w) => w.includes("Error registering sender-dropped listener:")));
+        }
+
+        // 2c. Re-entrant add() that synchronously invokes finish() still removes the entry from onSendersDropped.
+        {
+            const pc = {
+                iceGatheringState: "gathering",
+                addEventListener(type, fn) {
+                    if (type === "icegatheringstatechange") listeners.add(fn);
+                },
+                removeEventListener(type, fn) {
+                    if (type === "icegatheringstatechange") listeners.delete(fn);
+                },
+            };
+            const rtc = new G3RtcWebRtcManager(null);
+            rtc.pc = pc;
+            const backing = new Set();
+            rtc.onSendersDropped = {
+                add(fn) {
+                    backing.add(fn);
+                    fn();
+                },
+                delete(fn) {
+                    return backing.delete(fn);
+                },
+            };
+            await rtc.waitForIceGathering(500);
+            assert.equal(backing.size, 0);
+            assert.equal(listeners.size, 0);
+            assert.equal(timers.size, 0);
+        }
+    }
+
+    // 3. _replaceTrack() reads this.onSendersDropped once and deletes from the cached set on both resolve and reject.
+    {
+        const warnings = [];
+        const { G3RtcWebRtcManager } = loadScript("live-media-manager.js", ["G3RtcWebRtcManager"], {
+            console: { warn: (...args) => warnings.push(args.join(" ")), error() {}, log() {} },
+        });
+
+        // 3a. Successful replaceTrack with one-shot this.onSendersDropped getter.
+        {
+            const rtc = new G3RtcWebRtcManager(null);
+            const droppedSet = new Set();
+            let reads = 0;
+            Object.defineProperty(rtc, "onSendersDropped", {
+                configurable: true,
+                get() {
+                    reads++;
+                    return reads === 1 ? droppedSet : undefined;
+                },
+            });
+            const sender = {
+                replaceTrack: async () => {
+                    assert.equal(droppedSet.size, 1);
+                },
+            };
+            await rtc._replaceTrack(sender, null);
+            assert.equal(reads, 1);
+            assert.equal(droppedSet.size, 0);
+            assert.equal(warnings.length, 0);
+        }
+
+        // 3b. Rejecting replaceTrack preserves the sender error even if delete() throws,
+        //     and a throwing this.onSendersDropped getter still awaits replaceTrack().
+        {
+            const rtc = new G3RtcWebRtcManager(null);
+            rtc.onSendersDropped = {
+                add() {},
+                delete() {
+                    throw new Error("delete boom");
+                },
+            };
+            const sender = {
+                replaceTrack: async () => {
+                    throw new Error("replaceTrack boom");
+                },
+            };
+            await assert.rejects(() => rtc._replaceTrack(sender, null), { message: "replaceTrack boom" });
+            assert.ok(warnings.some((w) => w.includes("Error removing sender-dropped listener:")));
+
+            warnings.length = 0;
+            const rtcThrow = new G3RtcWebRtcManager(null);
+            Object.defineProperty(rtcThrow, "onSendersDropped", {
+                configurable: true,
+                get() {
+                    throw new Error("getter boom");
+                },
+            });
+            let replaced = false;
+            await rtcThrow._replaceTrack(
+                {
+                    replaceTrack: async () => {
+                        replaced = true;
+                    },
+                },
+                null
+            );
+            assert.equal(replaced, true);
+            assert.ok(warnings.some((w) => w.includes("Error registering sender-dropped listener:")));
+        }
+    }
+});
