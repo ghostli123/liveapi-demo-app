@@ -1925,9 +1925,10 @@ class GeminiLiveAPI {
                 this.clearIdleTimer();
                 this.lastActivityAt = null;
             }
+            const isWebRtc = this.transportMode === "webrtc";
             this._closeWebRtcManager({
                 keepLocalMedia: resumable,
-                markClosed: this.transportMode === "webrtc",
+                markClosed: isWebRtc,
             });
             if (resumable) {
                 runWithErrorHandler(
@@ -1946,7 +1947,7 @@ class GeminiLiveAPI {
                         this.clearIdleTimer();
                         this.lastActivityAt = null;
                         this._closeWebRtcManager({
-                            markClosed: this.transportMode === "webrtc",
+                            markClosed: isWebRtc,
                         });
                         this._reportError(
                             `Could not resume the session: ${formatErrorReason(error)}`
@@ -2105,10 +2106,11 @@ class GeminiLiveAPI {
             : `projects/${projectId}/locations/${location}/publishers/google/models/${resolvedModel}`;
 
         const responseModalities = this._responseModalities();
+        const enableS2ST = Boolean(this.enableS2ST);
         const sessionSetupMessage = {
             setup: {
                 model: modelUri,
-                generation_config: this._buildGenerationConfig(responseModalities),
+                generation_config: this._buildGenerationConfig(responseModalities, enableS2ST),
             },
         };
         const avatarConfig = this._buildAvatarConfig(responseModalities);
@@ -2166,7 +2168,7 @@ class GeminiLiveAPI {
             sessionSetupMessage.setup.proactivity = proactivityConfig;
         }
 
-        if (this.enableS2ST) {
+        if (enableS2ST) {
             sessionSetupMessage.setup.enable_speech_to_speech_translation = true;
         }
 
@@ -2200,9 +2202,11 @@ class GeminiLiveAPI {
 
     /**
      * @param {string[]} [responseModalities]
+     * @param {boolean} [enableS2ST]
      */
-    _buildGenerationConfig(responseModalities) {
+    _buildGenerationConfig(responseModalities, enableS2ST) {
         const modalities = responseModalities === undefined ? this._responseModalities() : responseModalities;
+        const s2stEnabled = enableS2ST === undefined ? Boolean(this.enableS2ST) : Boolean(enableS2ST);
         const customVoiceSample = normalizeTrimmedString(this.customVoiceSample);
         const voiceConfig = customVoiceSample
             ? {
@@ -2217,7 +2221,7 @@ class GeminiLiveAPI {
                 },
             };
 
-        const languageCode = this.enableS2ST
+        const languageCode = s2stEnabled
             ? normalizeTrimmedString(this.s2stTargetLanguage)
             : normalizeTrimmedString(this.voiceLocale);
 
@@ -2810,12 +2814,16 @@ class GeminiLiveAPI {
         if (!data || typeof data !== "object") {
             return 0;
         }
+        let tagRead = false;
+        let tag = "";
         try {
-            if (
-                data instanceof ArrayBuffer ||
-                ArrayBuffer.isView(data) ||
-                Object.prototype.toString.call(data) === "[object ArrayBuffer]"
-            ) {
+            let isArrayBuffer = data instanceof ArrayBuffer || ArrayBuffer.isView(data);
+            if (!isArrayBuffer) {
+                tagRead = true;
+                tag = Object.prototype.toString.call(data);
+                isArrayBuffer = tag === "[object ArrayBuffer]";
+            }
+            if (isArrayBuffer) {
                 const byteLength = /** @type {ArrayBuffer | ArrayBufferView} */ (
                     /** @type {unknown} */ (data)
                 ).byteLength;
@@ -2837,7 +2845,10 @@ class GeminiLiveAPI {
                 // Ignore unavailable, throwing, non-constructible, or broken Blob globals.
             }
             if (!isBlob) {
-                const tag = Object.prototype.toString.call(data);
+                if (!tagRead) {
+                    tagRead = true;
+                    tag = Object.prototype.toString.call(data);
+                }
                 isBlob = tag === "[object Blob]" || tag === "[object File]";
             }
             if (isBlob) {

@@ -9837,3 +9837,167 @@ test("setupWebSocketToService(), sendInitialSetupMessages(), and postWithRetry()
         assert.equal(serProbe.reads, 1);
     }
 });
+
+test("sendInitialSetupMessages()/_buildGenerationConfig(), webSocket.onclose, and calculateByteSize() use single reads", async () => {
+    function defineOneShot(target, prop, value) {
+        const probe = { reads: 0 };
+        Object.defineProperty(target, prop, {
+            configurable: true,
+            get() {
+                probe.reads++;
+                return probe.reads === 1 ? value : undefined;
+            },
+        });
+        return probe;
+    }
+
+    // 1. sendInitialSetupMessages() reads this.enableS2ST once and shares it with _buildGenerationConfig().
+    {
+        const sent = [];
+        const ws = {
+            readyState: 1,
+            send(msg) {
+                sent.push(JSON.parse(msg));
+            },
+            close() {},
+        };
+        const { GeminiLiveAPI: API } = loadScript("gemini-live-api.js", ["GeminiLiveAPI"], {
+            WebSocket: { OPEN: 1 },
+        });
+        const api = new API("ws://x/ws", "/api/control", "/api/post_endpoint");
+        api.setProjectId("proj-1");
+        api.setLocation("us-central1");
+        api.setModel("gemini-3.8-live");
+        api.setVoice("Puck", "en-US");
+        api.setS2ST(true, "es-ES");
+        api.webSocket = ws;
+        const s2stProbe = defineOneShot(api, "enableS2ST", true);
+
+        await api.sendInitialSetupMessages(ws);
+        assert.equal(s2stProbe.reads, 1);
+        assert.equal(sent.length, 1);
+        assert.equal(sent[0].setup.generation_config.speech_config.language_code, "es-ES");
+        assert.equal(sent[0].setup.enable_speech_to_speech_translation, true);
+
+        // Direct _buildGenerationConfig() without a second argument still reads this.enableS2ST once.
+        const s2stDirectProbe = defineOneShot(api, "enableS2ST", true);
+        const genConfig = api._buildGenerationConfig(["AUDIO"]);
+        assert.equal(s2stDirectProbe.reads, 1);
+        assert.equal(genConfig.speech_config.language_code, "es-ES");
+    }
+
+    // 2. setupWebSocketToService() webSocket.onclose reads this.transportMode once across initial
+    //    WebRTC teardown and the 1001 onReconnectNeeded error handler (both sync throw and async reject).
+    for (const mode of ["sync", "async"]) {
+        let lastWs;
+        class FakeWebSocket {
+            constructor() {
+                this.readyState = 1;
+                lastWs = this;
+            }
+            send() {}
+            close() {}
+        }
+        const { GeminiLiveAPI: API } = loadScript("gemini-live-api.js", ["GeminiLiveAPI"], {
+            WebSocket: FakeWebSocket,
+            setTimeout: () => 1,
+            clearTimeout: () => {},
+            setInterval: () => 1,
+            clearInterval: () => {},
+        });
+        const api = new API("ws://example.test/ws", "/api/control", "/api/post_endpoint");
+        api.sessionId = `sid-onclose-${mode}`;
+        api.setResumption(true, "handle-1");
+        api.latestResumptionHandle = "handle-1";
+        api.setTransportMode("webrtc");
+        const closeCalls = [];
+        const reportedErrors = [];
+        api._closeWebRtcManager = (opts) => closeCalls.push(opts);
+        api.onErrorMessage = (msg) => reportedErrors.push(msg);
+        api.onReconnectNeeded =
+            mode === "sync"
+                ? () => {
+                      throw new Error("sync resume boom");
+                  }
+                : () => Promise.reject(new Error("async resume boom"));
+
+        api.setupWebSocketToService();
+        api.isSetupComplete = true;
+        const transportProbe = defineOneShot(api, "transportMode", "webrtc");
+
+        lastWs.onclose({ code: 1001, reason: "redeploy" });
+        await new Promise((r) => setImmediate(r));
+
+        assert.equal(transportProbe.reads, 1);
+        assert.deepEqual(plain(closeCalls), [
+            { keepLocalMedia: true, markClosed: true },
+            { markClosed: true },
+        ]);
+        assert.equal(reportedErrors.length, 1);
+        assert.ok(reportedErrors[0].includes(`${mode} resume boom`));
+    }
+
+    // 3. calculateByteSize() invokes Object.prototype.toString.call(data) at most once for Blob/File-like
+    //    objects, throwing Symbol.toStringTag getters, and objects whose instanceof ArrayBuffer throws.
+    {
+        const { GeminiLiveAPI: API } = loadScript("gemini-live-api.js", ["GeminiLiveAPI"]);
+        const api = new API("ws://x/ws", "/api/control", "/api/post_endpoint");
+
+        // 3a. One-shot Symbol.toStringTag returning "Blob".
+        let blobTagReads = 0;
+        const blobLike = {
+            size: 1234,
+            get [Symbol.toStringTag]() {
+                blobTagReads++;
+                return blobTagReads === 1 ? "Blob" : undefined;
+            },
+        };
+        assert.equal(api.calculateByteSize(blobLike), 1234);
+        assert.equal(blobTagReads, 1);
+
+        // 3b. One-shot Symbol.toStringTag returning "File".
+        let fileTagReads = 0;
+        const fileLike = {
+            size: 5678,
+            get [Symbol.toStringTag]() {
+                fileTagReads++;
+                return fileTagReads === 1 ? "File" : undefined;
+            },
+        };
+        assert.equal(api.calculateByteSize(fileLike), 5678);
+        assert.equal(fileTagReads, 1);
+
+        // 3c. Throwing Symbol.toStringTag getter is read once and returns 0.
+        let throwingTagReads = 0;
+        const throwingTagObj = {
+            size: 99,
+            get [Symbol.toStringTag]() {
+                throwingTagReads++;
+                throw new Error("tag boom");
+            },
+        };
+        assert.equal(api.calculateByteSize(throwingTagObj), 0);
+        assert.equal(throwingTagReads, 1);
+
+        // 3d. Proxy whose getPrototypeOf throws during `instanceof ArrayBuffer` still detects
+        //     a one-shot Symbol.toStringTag === "Blob" in the Blob check with 1 tag read.
+        let proxyTagReads = 0;
+        const protoThrowBlob = new Proxy(
+            { size: 42 },
+            {
+                getPrototypeOf() {
+                    throw new Error("proto boom");
+                },
+                get(target, prop, receiver) {
+                    if (prop === Symbol.toStringTag) {
+                        proxyTagReads++;
+                        return proxyTagReads === 1 ? "Blob" : undefined;
+                    }
+                    return Reflect.get(target, prop, receiver);
+                },
+            }
+        );
+        assert.equal(api.calculateByteSize(protoThrowBlob), 42);
+        assert.equal(proxyTagReads, 1);
+    }
+});
