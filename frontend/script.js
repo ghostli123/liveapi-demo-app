@@ -1240,20 +1240,27 @@ function handleModelChange() {
 
     const envSelect = AppUI.getControl("envApiHost");
     if (envSelect) {
+        let nextEnv = "";
         try {
             const rawEnv = envSelect.value;
             const envVal = typeof rawEnv === "string" ? rawEnv : "";
+            nextEnv = envVal;
+            let targetEnv = "";
             if (envVal === "staging-us-rep" || envVal === "staging-common") {
-                envSelect.value = "staging";
+                targetEnv = "staging";
             } else if (envVal === "autopush-us-rep" || isCommonEnvironment(envVal)) {
-                envSelect.value = "autopush";
+                targetEnv = "autopush";
             } else if (envVal === "prod-us-rep") {
-                envSelect.value = "prod";
+                targetEnv = "prod";
+            }
+            if (targetEnv) {
+                envSelect.value = targetEnv;
+                nextEnv = targetEnv;
             }
         } catch (error) {
             console.error("Failed to update environment for model:", error);
         }
-        syncTransportForEnvironment(AppUI.getValue("envApiHost"));
+        syncTransportForEnvironment(nextEnv);
     }
     saveSettings(); // Programmatic changes don't fire change events.
 }
@@ -2371,8 +2378,22 @@ function abortPendingFunctionCalls(reason) {
 
 /** Handles a toolCallCancellation: the calls with these IDs get no response. */
 function cancelFunctionCalls(ids) {
-    if (!Array.isArray(ids)) return;
-    const validIds = ids.filter((id) => typeof id === "string" && id.length > 0);
+    if (!isArrayValue(ids)) return;
+    /** @type {string[]} */
+    const validIds = [];
+    const idCount = arrayLength(ids);
+    for (let i = 0; i < idCount; i++) {
+        let id;
+        try {
+            id = ids[i];
+        } catch (error) {
+            console.error("Skipping malformed function call cancellation ID:", error);
+            continue;
+        }
+        if (typeof id === "string" && id.length > 0) {
+            validIds.push(id);
+        }
+    }
     if (!validIds.length) return;
     for (const id of validIds) {
         const pending = pendingFunctionCalls.get(id);
@@ -2399,8 +2420,9 @@ function cancelFunctionCalls(ids) {
  */
 async function simulateFunctionResponse(funcCall, sessionId, webSocket, call) {
     const api = AppState.geminiLiveApi;
-    if (!api || !funcCall || !call || !call.controller) return null;
-    const { controller } = call;
+    if (!api || !funcCall || !call) return null;
+    const controller = /** @type {AbortController | null | undefined} */ (readProp(call, "controller"));
+    if (!controller) return null;
     const timer = setTimeout(() => {
         try {
             controller.abort("timeout");
@@ -2408,11 +2430,13 @@ async function simulateFunctionResponse(funcCall, sessionId, webSocket, call) {
             console.error(`Failed to abort timed-out function call "${funcCall.name}":`, error);
         }
     }, FUNCTION_RESPONSE_TIMEOUT_MS);
+    let signal;
     try {
         const sendPostRequest = api.sendPostRequest;
         if (typeof sendPostRequest !== "function") {
             throw new Error("Function simulator client is unavailable");
         }
+        signal = controller.signal;
         return {
             result: await sendPostRequest.call(
                 api,
@@ -2423,13 +2447,18 @@ async function simulateFunctionResponse(funcCall, sessionId, webSocket, call) {
                     functionName: funcCall.name,
                     functionArgs: funcCall.args,
                 },
-                { signal: controller.signal }
+                { signal }
             ),
         };
     } catch (error) {
-        const signal = readProp(controller, "signal");
-        const reason = readProp(signal, "reason");
-        if (call.cancelled || reason === "cancelled" || reason === "disconnected" || reason === "replaced") {
+        const activeSignal = signal ?? readProp(controller, "signal");
+        const reason = readProp(activeSignal, "reason");
+        if (
+            readProp(call, "cancelled") ||
+            reason === "cancelled" ||
+            reason === "disconnected" ||
+            reason === "replaced"
+        ) {
             return null;
         }
         const message =

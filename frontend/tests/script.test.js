@@ -17117,7 +17117,7 @@ test("handleEnvironmentChange(), handleModelChange(), syncTransportForEnvironmen
         });
 
         assert.doesNotThrow(() => context.handleModelChange());
-        assert.equal(reads, 3); // once in handleModelChange(), once in syncTransportForEnvironment arg, once in saveSettings()
+        assert.equal(reads, 2); // once in handleModelChange(), once in saveSettings()
         assert.equal(written, "prod");
         assert.equal(element("transportMode").value, "websocket");
     }
@@ -18128,5 +18128,219 @@ test("isWebRtcTransport/webRtcManagerIfActive, turnBtnClick, startAudioInput, ha
         assert.equal(multiLenReads, 1);
         assert.equal(discCtx.ChatState.savedVideoLinks.length, 2);
         assert.equal(createdUrls.length, 3);
+    }
+});
+
+test("handleModelChange(), simulateFunctionResponse(), and cancelFunctionCalls() use single guarded reads", async () => {
+    // 1. handleModelChange() tracks nextEnv without re-reading envSelect.value before syncTransportForEnvironment().
+    {
+        // 1a. Non-storing / one-shot envSelect.value accessor still switches #transportMode to websocket.
+        const items = new Map();
+        const { context, element } = loadApp({ localStorage: fakeStorage(items) });
+        element("liveApiModel").value = "gemini-3.5-live-early-exp";
+        element("location").value = "us-central1";
+        element("transportMode").value = "webrtc";
+        const envSelect = element("envApiHost");
+        let envReads = 0;
+        const envWrites = [];
+        Object.defineProperty(envSelect, "value", {
+            configurable: true,
+            get() {
+                envReads++;
+                return envReads === 1 ? "prod-us-rep" : "";
+            },
+            set(v) {
+                envWrites.push(v);
+            },
+        });
+        assert.doesNotThrow(() => context.handleModelChange());
+        assert.equal(envReads, 2); // once in handleModelChange(), once in saveSettings()
+        assert.deepEqual(envWrites, ["prod"]);
+        assert.equal(element("transportMode").value, "websocket");
+
+        // 1b. One-shot envSelect.value already on "prod" (no rewrite) still syncs #transportMode to websocket.
+        const { context: ctxProd, element: elProd } = loadApp({ localStorage: fakeStorage(new Map()) });
+        elProd("liveApiModel").value = "gemini-3.5-live-early-exp";
+        elProd("location").value = "us-central1";
+        elProd("transportMode").value = "webrtc";
+        let prodReads = 0;
+        const prodWrites = [];
+        Object.defineProperty(elProd("envApiHost"), "value", {
+            configurable: true,
+            get() {
+                prodReads++;
+                return prodReads === 1 ? "prod" : "";
+            },
+            set(v) {
+                prodWrites.push(v);
+            },
+        });
+        assert.doesNotThrow(() => ctxProd.handleModelChange());
+        assert.equal(prodReads, 2); // once in handleModelChange(), once in saveSettings()
+        assert.deepEqual(prodWrites, []);
+        assert.equal(elProd("transportMode").value, "websocket");
+
+        // 1c. Throwing envSelect.value setter keeps nextEnv on the prior value ("prod-us-rep") instead of "prod".
+        const errors = [];
+        const { context: ctxThrow, element: elThrow } = loadApp({
+            localStorage: fakeStorage(new Map()),
+            console: { error: (...a) => errors.push(a.join(" ")), warn() {}, log() {} },
+        });
+        elThrow("liveApiModel").value = "gemini-3.5-live-early-exp";
+        elThrow("location").value = "us-central1";
+        elThrow("transportMode").value = "webrtc";
+        let throwReads = 0;
+        Object.defineProperty(elThrow("envApiHost"), "value", {
+            configurable: true,
+            get() {
+                throwReads++;
+                return throwReads === 1 ? "prod-us-rep" : "";
+            },
+            set() {
+                throw new Error("env write boom");
+            },
+        });
+        assert.doesNotThrow(() => ctxThrow.handleModelChange());
+        assert.equal(throwReads, 2);
+        assert.equal(elThrow("transportMode").value, "webrtc");
+        assert.ok(errors.some((e) => e.includes("Failed to update environment for model")));
+    }
+
+    // 2. simulateFunctionResponse() reads call.controller and controller.signal once and guards throwing getters.
+    {
+        const { context, api } = loadFunctionCalls();
+        const posted = [];
+        api.sendPostRequest = async (url, body, opts) => {
+            posted.push({ url, body, signal: opts && opts.signal });
+            return { answer: 42 };
+        };
+
+        // 2a. One-shot call.controller getter posts and returns { result }.
+        const realCtrl = new context.AbortController();
+        let ctrlReads = 0;
+        const oneShotCall = {
+            cancelled: false,
+            get controller() {
+                ctrlReads++;
+                return ctrlReads === 1 ? realCtrl : undefined;
+            },
+        };
+        const res1 = await context.simulateFunctionResponse(
+            { id: "f1", name: "getWeather", args: { city: "NYC" } },
+            api.sessionId,
+            api.webSocket,
+            oneShotCall
+        );
+        assert.equal(ctrlReads, 1);
+        assert.equal(posted.length, 1);
+        assert.equal(posted[0].signal, realCtrl.signal);
+        assert.deepEqual(JSON.parse(JSON.stringify(res1)), { result: { answer: 42 } });
+
+        // 2b. Throwing call.controller getter returns null without rejecting.
+        const throwingCtrlCall = {
+            cancelled: false,
+            get controller() {
+                throw new Error("controller boom");
+            },
+        };
+        const res2 = await context.simulateFunctionResponse(
+            { id: "f2", name: "getWeather", args: {} },
+            api.sessionId,
+            api.webSocket,
+            throwingCtrlCall
+        );
+        assert.equal(res2, null);
+
+        // 2c. One-shot controller.signal getter on a cancelled rejection reuses the cached signal and returns null.
+        const abortCtrl = new context.AbortController();
+        let signalReads = 0;
+        const oneShotSignalCtrl = {
+            abort: (reason) => abortCtrl.abort(reason),
+            get signal() {
+                signalReads++;
+                return signalReads === 1 ? abortCtrl.signal : undefined;
+            },
+        };
+        api.sendPostRequest = async () => {
+            abortCtrl.abort("cancelled");
+            throw new Error("aborted");
+        };
+        const res3 = await context.simulateFunctionResponse(
+            { id: "f3", name: "getWeather", args: {} },
+            api.sessionId,
+            api.webSocket,
+            { controller: oneShotSignalCtrl, cancelled: false }
+        );
+        assert.equal(signalReads, 1);
+        assert.equal(res3, null);
+
+        // 2d. Throwing call.cancelled getter in the error path still returns { error }.
+        api.sendPostRequest = async () => {
+            throw new Error("backend down");
+        };
+        const res4 = await context.simulateFunctionResponse(
+            { id: "f4", name: "getWeather", args: {} },
+            api.sessionId,
+            api.webSocket,
+            {
+                controller: new context.AbortController(),
+                get cancelled() {
+                    throw new Error("cancelled boom");
+                },
+            }
+        );
+        assert.deepEqual(JSON.parse(JSON.stringify(res4)), { error: "backend down" });
+    }
+
+    // 3. cancelFunctionCalls() guards revoked Proxies, throwing .length, one-shot .length, and throwing element slots.
+    {
+        const errors = [];
+        const { context, element } = loadApp({
+            console: { error: (...a) => errors.push(a.join(" ")), warn() {}, log() {} },
+        });
+        const chatLines = [];
+        element("text-chat").appendChild = (node) => chatLines.push(node.textContent);
+
+        // 3a. Revoked Proxy ids returns cleanly without throwing.
+        const { proxy: revokedIds, revoke } = Proxy.revocable(["c1"], {});
+        revoke();
+        assert.doesNotThrow(() => context.cancelFunctionCalls(revokedIds));
+        assert.equal(chatLines.length, 0);
+
+        // 3b. Proxy ids with throwing length getter returns cleanly without throwing.
+        const throwingLenIds = new Proxy(["c1"], {
+            get(target, prop, receiver) {
+                if (prop === "length") throw new Error("length boom");
+                return Reflect.get(target, prop, receiver);
+            },
+        });
+        assert.doesNotThrow(() => context.cancelFunctionCalls(throwingLenIds));
+        assert.equal(chatLines.length, 0);
+
+        // 3c. Proxy ids with one-shot length and throwing element slot skips the bad slot and cancels valid IDs.
+        const c1 = { controller: new context.AbortController(), cancelled: false };
+        const c2 = { controller: new context.AbortController(), cancelled: false };
+        context.pendingFunctionCalls.set("c1", new Set([c1]));
+        context.pendingFunctionCalls.set("c2", new Set([c2]));
+        let lenReads = 0;
+        const mixedIds = new Proxy(["c1", "bad", "c2", ""], {
+            get(target, prop, receiver) {
+                if (prop === "length") {
+                    lenReads++;
+                    return lenReads === 1 ? 4 : 0;
+                }
+                if (prop === "1") throw new Error("slot 1 boom");
+                return Reflect.get(target, prop, receiver);
+            },
+        });
+        assert.doesNotThrow(() => context.cancelFunctionCalls(mixedIds));
+        assert.equal(lenReads, 1);
+        assert.equal(c1.cancelled, true);
+        assert.equal(c1.controller.signal.aborted, true);
+        assert.equal(c2.cancelled, true);
+        assert.equal(c2.controller.signal.aborted, true);
+        assert.equal(chatLines.length, 1);
+        assert.ok(chatLines[0].includes("c1, c2"));
+        assert.ok(errors.some((e) => e.includes("Skipping malformed function call cancellation ID")));
     }
 });
