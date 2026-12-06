@@ -10629,3 +10629,421 @@ test("onReceiveMessage(), fallBackToWebSocketMedia(), resume(), and setupWebSock
         assert.match(errors1001[0], /Could not resume the session: reconnect boom/);
     }
 });
+
+test("takeAutoResume(), updateBandwidthUsage(), and postWithRetry() guard corrupted state and silent setters", async () => {
+    const plain = (value) => JSON.parse(JSON.stringify(value));
+
+    // 1. takeAutoResume(): null, non-array, revoked Proxy, throwing-length/slot Proxies,
+    //    Symbol/non-finite entries, throwing getter/setter, and 1001 onclose teardown isolation.
+    {
+        const fake = { now: 100000 };
+        const { GeminiLiveAPI: API } = loadScript("gemini-live-api.js", ["GeminiLiveAPI"], {
+            performance: { now: () => fake.now },
+            WebSocket: FakeWebSocket,
+            setTimeout: () => 1,
+            clearTimeout: () => {},
+            setInterval: () => 1,
+            clearInterval: () => {},
+        });
+
+        // 1a. null, non-array object, and revoked Proxy recover cleanly.
+        const revoked = Proxy.revocable([99000], {});
+        revoked.revoke();
+        for (const badTimes of [null, { notArray: true }, revoked.proxy]) {
+            const api = new API("ws://x/ws", "/api/control", "/api/post_endpoint");
+            api.autoResumeTimes = badTimes;
+            assert.equal(api.takeAutoResume(), true);
+            assert.deepEqual(plain(api.autoResumeTimes), [100000]);
+        }
+
+        // 1b. Proxy with throwing length, non-finite length, or throwing slot + Symbol/non-finite entries.
+        {
+            const api = new API("ws://x/ws", "/api/control", "/api/post_endpoint");
+            api.autoResumeTimes = new Proxy([99000], {
+                get(target, prop, receiver) {
+                    if (prop === "length") throw new Error("length boom");
+                    return Reflect.get(target, prop, receiver);
+                },
+            });
+            assert.equal(api.takeAutoResume(), true);
+            assert.deepEqual(plain(api.autoResumeTimes), [100000]);
+
+            api.autoResumeTimes = new Proxy([99000], {
+                get(target, prop, receiver) {
+                    if (prop === "length") return Infinity;
+                    return Reflect.get(target, prop, receiver);
+                },
+            });
+            assert.equal(api.takeAutoResume(), true);
+            assert.deepEqual(plain(api.autoResumeTimes), [100000]);
+
+            // Throwing slot 1 is skipped while valid slots 0, 2, 3 still enforce AUTO_RESUME_LIMIT (3).
+            api.autoResumeTimes = new Proxy([97000, 98000, 98500, 99000], {
+                get(target, prop, receiver) {
+                    if (prop === "1") throw new Error("slot 1 boom");
+                    return Reflect.get(target, prop, receiver);
+                },
+            });
+            assert.equal(api.takeAutoResume(), false);
+            assert.deepEqual(plain(api.autoResumeTimes), [97000, 98500, 99000]);
+
+            // Symbol, NaN, Infinity, string, and null entries are ignored without throwing.
+            api.autoResumeTimes = [Symbol("bad"), NaN, Infinity, "99000", null, 99500];
+            assert.equal(api.takeAutoResume(), true);
+            assert.deepEqual(plain(api.autoResumeTimes), [99500, 100000]);
+        }
+
+        // 1c. Throwing setter enforces rate limit and refuses auto-resume; inside 1001 onclose,
+        //     clearIdleTimer(), _closeWebRtcManager(), and _reportError() still run.
+        {
+            const apiLimited = new API("ws://x/ws", "/api/control", "/api/post_endpoint");
+            Object.defineProperty(apiLimited, "autoResumeTimes", {
+                configurable: true,
+                get: () => [97000, 98000, 99000],
+                set() {
+                    throw new Error("setter boom");
+                },
+            });
+            assert.equal(apiLimited.takeAutoResume(), false);
+
+            const apiUnwritable = new API("ws://x/ws", "/api/control", "/api/post_endpoint");
+            const rtcCloses = [];
+            const errors = [];
+            let reconnectCalls = 0;
+            apiUnwritable.enableSessionResumption = true;
+            apiUnwritable.latestResumptionHandle = "h-unwritable";
+            apiUnwritable.webRtcManager = { close: (opts) => rtcCloses.push(plain(opts)) };
+            apiUnwritable.onReconnectNeeded = () => reconnectCalls++;
+            apiUnwritable.onErrorMessage = (msg) => errors.push(msg);
+            Object.defineProperty(apiUnwritable, "autoResumeTimes", {
+                configurable: true,
+                get: () => [],
+                set() {
+                    throw new Error("cannot store resume times");
+                },
+            });
+            apiUnwritable.setupWebSocketToService();
+            apiUnwritable.isSetupComplete = true;
+            apiUnwritable.idleTimeoutMs = 30000;
+            apiUnwritable.startIdleTimer();
+            assert.notEqual(apiUnwritable.idleTimer, null);
+
+            assert.doesNotThrow(() => apiUnwritable.webSocket.onclose({ code: 1001, reason: "restart" }));
+            assert.equal(reconnectCalls, 0);
+            assert.equal(apiUnwritable.idleTimer, null);
+            assert.equal(rtcCloses.length, 1);
+            assert.equal(errors.length, 1);
+        }
+
+        // 1d. Revoked autoResumeTimes inside 1001 onclose recovers cleanly and triggers reconnect.
+        {
+            const api = new API("ws://x/ws", "/api/control", "/api/post_endpoint");
+            let reconnectCalls = 0;
+            api.enableSessionResumption = true;
+            api.latestResumptionHandle = "h-revoked";
+            api.onReconnectNeeded = () => reconnectCalls++;
+            const revTimes = Proxy.revocable([], {});
+            revTimes.revoke();
+            api.autoResumeTimes = revTimes.proxy;
+            api.setupWebSocketToService();
+            api.isSetupComplete = true;
+
+            assert.doesNotThrow(() => api.webSocket.onclose({ code: 1001, reason: "restart" }));
+            assert.equal(reconnectCalls, 1);
+            assert.deepEqual(plain(api.autoResumeTimes), [100000]);
+        }
+    }
+
+    // 2. updateBandwidthUsage(): throwing intervalId/intervalMs getters, corrupted/frozen/
+    //    revoked/throwing history, non-finite/negative/throwing bytesOut & bytesIn, and
+    //    throwing counter setters.
+    {
+        const intervals = [];
+        const dom = {
+            "upload-speed": { textContent: "" },
+            "download-speed": { textContent: "" },
+        };
+        const { GeminiLiveAPI: API } = loadScript("gemini-live-api.js", ["GeminiLiveAPI"], {
+            setInterval: (fn, ms) => {
+                intervals.push({ fn, ms });
+                return intervals.length;
+            },
+            clearInterval: () => {},
+            document: { getElementById: (id) => dom[id] || null },
+        });
+
+        // 2a. Throwing intervalId and intervalMs getters fall back cleanly and start the interval.
+        {
+            const api = new API("ws://x/ws", "/api/control", "/api/post_endpoint");
+            let storedId = null;
+            Object.defineProperty(api, "intervalId", {
+                configurable: true,
+                get() {
+                    throw new Error("intervalId getter boom");
+                },
+                set(v) {
+                    storedId = v;
+                },
+            });
+            Object.defineProperty(api, "intervalMs", {
+                configurable: true,
+                get() {
+                    throw new Error("intervalMs getter boom");
+                },
+            });
+            assert.doesNotThrow(() => api.updateBandwidthUsage());
+            assert.equal(intervals.length, 1);
+            assert.equal(intervals[0].ms, 2000);
+            assert.equal(storedId, 1);
+        }
+
+        // 2b. null, non-array, and revoked Proxy history recover, update DOM, and reset counters.
+        {
+            const api = new API("ws://x/ws", "/api/control", "/api/post_endpoint");
+            intervals.length = 0;
+            api.updateBandwidthUsage();
+            const tick = intervals[0].fn;
+
+            const revHist = Proxy.revocable([], {});
+            revHist.revoke();
+            for (const badHistory of [null, { bad: true }, revHist.proxy]) {
+                api.history = badHistory;
+                api.bytesOut = 4096;
+                api.bytesIn = 2048;
+                dom["upload-speed"].textContent = "";
+                dom["download-speed"].textContent = "";
+
+                assert.doesNotThrow(() => tick());
+                assert.equal(Array.isArray(api.history), true);
+                assert.equal(api.history.length, 1);
+                assert.equal(dom["upload-speed"].textContent, "2.00");
+                assert.equal(dom["download-speed"].textContent, "1.00");
+                assert.equal(api.bytesOut, 0);
+                assert.equal(api.bytesIn, 0);
+            }
+
+            // 2c. Frozen history preserves prior entries when replacing this.history.
+            const prev = { uploadKbps: 5, downloadKbps: 6, totalKbps: 11 };
+            api.history = Object.freeze([prev]);
+            api.bytesOut = 2048;
+            api.bytesIn = 1024;
+            assert.doesNotThrow(() => tick());
+            assert.equal(api.history.length, 2);
+            assert.deepEqual(plain(api.history[0]), prev);
+            assert.equal(api.history[1].uploadKbps, 1);
+            assert.equal(api.history[1].downloadKbps, 0.5);
+            assert.equal(dom["upload-speed"].textContent, "1.00");
+            assert.equal(dom["download-speed"].textContent, "0.50");
+
+            // 2d. Proxy where push() succeeds on a 60-item array and shift() throws trims to 60 without duplicating stats.
+            const backing = Array.from({ length: 60 }, (_, i) => ({
+                uploadKbps: i,
+                downloadKbps: i,
+                totalKbps: i * 2,
+            }));
+            api.history = new Proxy(backing, {
+                get(target, prop, receiver) {
+                    if (prop === "shift") {
+                        return () => {
+                            throw new Error("shift boom");
+                        };
+                    }
+                    return Reflect.get(target, prop, receiver);
+                },
+            });
+            api.bytesOut = 6144;
+            api.bytesIn = 2048;
+            assert.doesNotThrow(() => tick());
+            assert.equal(api.history.length, 60);
+            assert.equal(api.history[0].uploadKbps, 1);
+            assert.equal(api.history[59].uploadKbps, 3);
+            assert.equal(api.history[58].uploadKbps, 59);
+            assert.equal(dom["upload-speed"].textContent, "3.00");
+            assert.equal(dom["download-speed"].textContent, "1.00");
+
+            // 2e. Non-finite, negative, non-number, and throwing bytesOut/bytesIn clamp to 0 ("0.00").
+            for (const [badOut, badIn] of [
+                [NaN, Infinity],
+                [-1024, -Infinity],
+                ["bad", null],
+            ]) {
+                api.bytesOut = badOut;
+                api.bytesIn = badIn;
+                assert.doesNotThrow(() => tick());
+                assert.equal(dom["upload-speed"].textContent, "0.00");
+                assert.equal(dom["download-speed"].textContent, "0.00");
+                assert.equal(api.history.at(-1).uploadKbps, 0);
+                assert.equal(api.history.at(-1).downloadKbps, 0);
+                assert.equal(api.bytesOut, 0);
+                assert.equal(api.bytesIn, 0);
+            }
+
+            // 2f. Throwing history getter/setter and throwing bytesIn getter/setter still update DOM and reset bytesOut.
+            const apiHostile = new API("ws://x/ws", "/api/control", "/api/post_endpoint");
+            intervals.length = 0;
+            apiHostile.updateBandwidthUsage();
+            const hostileTick = intervals[0].fn;
+            Object.defineProperty(apiHostile, "history", {
+                configurable: true,
+                get() {
+                    throw new Error("history getter boom");
+                },
+                set() {
+                    throw new Error("history setter boom");
+                },
+            });
+            Object.defineProperty(apiHostile, "bytesIn", {
+                configurable: true,
+                get() {
+                    throw new Error("bytesIn getter boom");
+                },
+                set() {
+                    throw new Error("bytesIn setter boom");
+                },
+            });
+            apiHostile.bytesOut = 2048;
+            dom["upload-speed"].textContent = "";
+            dom["download-speed"].textContent = "";
+            assert.doesNotThrow(() => hostileTick());
+            assert.equal(dom["upload-speed"].textContent, "1.00");
+            assert.equal(dom["download-speed"].textContent, "0.00");
+            assert.equal(apiHostile.bytesOut, 0);
+        }
+    }
+
+    // 3. postWithRetry() withTimeouts(): silent no-op or throwing timeouts accessor falls back to wrapping
+    //    so timeouts/status/cancelled/abortedInFlight/serializationError survive and initBackendService abandons.
+    {
+        // 3a. Attempt 1 times out, attempt 2 fails with HTTP 500 error whose timeouts setter is a silent no-op:
+        //     withTimeouts() wraps it with timeouts: 1, status: 500, and initBackendService() abandons the session.
+        {
+            const { api, timers } = apiWithFetch();
+            let calls = 0;
+            const abandoned = [];
+            const silentErr = new Error("HTTP 500: backend down");
+            silentErr.status = 500;
+            Object.defineProperty(silentErr, "timeouts", {
+                configurable: true,
+                enumerable: true,
+                get() {
+                    return 0;
+                },
+                set() {
+                    // Silent no-op setter drops assigned timeouts value.
+                },
+            });
+            api.sendPostRequest = async () => {
+                calls++;
+                if (calls === 1) {
+                    throw Object.assign(new Error("request timed out"), { timeout: true });
+                }
+                throw silentErr;
+            };
+            api.abandonSession = (id) => abandoned.push(id);
+
+            const req = api.initBackendService("s-silent-timeouts");
+            const caught = req.catch((e) => e);
+            await fireNextTimer(timers);
+            const err = await caught;
+            assert.equal(calls, 2);
+            assert.match(err.message, /HTTP 500: backend down/);
+            assert.equal(err.cause.timeouts, 1);
+            assert.equal(err.cause.status, 500);
+            assert.equal(err.cause.cause, silentErr);
+            assert.deepEqual(abandoned, ["s-silent-timeouts"]);
+        }
+
+        // 3b. Throwing timeouts getter with silent setter wraps with timeouts: 1 and preserves status.
+        {
+            const { api, timers } = apiWithFetch();
+            let calls = 0;
+            const throwingErr = new Error("HTTP 400: bad payload");
+            throwingErr.status = 400;
+            Object.defineProperty(throwingErr, "timeouts", {
+                configurable: true,
+                enumerable: true,
+                get() {
+                    throw new Error("timeouts getter boom");
+                },
+                set() {},
+            });
+            api.sendPostRequest = async () => {
+                calls++;
+                if (calls === 1) {
+                    throw Object.assign(new Error("request timed out"), { timeout: true });
+                }
+                throw throwingErr;
+            };
+
+            const req = api.postWithRetry("/api/control", { a: 1 });
+            const caught = req.catch((e) => e);
+            await fireNextTimer(timers);
+            const err = await caught;
+            assert.notEqual(err, throwingErr);
+            assert.equal(err.timeouts, 1);
+            assert.equal(err.status, 400);
+            assert.equal(err.cause, throwingErr);
+        }
+
+        // 3c. Cancelled error with abortedInFlight: true and silent timeouts setter preserves both flags when wrapped.
+        {
+            const { api, timers } = apiWithFetch();
+            let calls = 0;
+            const cancelledSilent = new Error("cancelled");
+            cancelledSilent.cancelled = true;
+            cancelledSilent.abortedInFlight = true;
+            Object.defineProperty(cancelledSilent, "timeouts", {
+                configurable: true,
+                enumerable: true,
+                get() {
+                    return undefined;
+                },
+                set() {},
+            });
+            api.sendPostRequest = async () => {
+                calls++;
+                if (calls === 1) {
+                    throw Object.assign(new Error("request timed out"), { timeout: true });
+                }
+                throw cancelledSilent;
+            };
+
+            const req = api.postWithRetry("/api/control", { a: 1 });
+            const caught = req.catch((e) => e);
+            await fireNextTimer(timers);
+            const err = await caught;
+            assert.notEqual(err, cancelledSilent);
+            assert.equal(err.timeouts, 1);
+            assert.equal(err.cancelled, true);
+            assert.equal(err.abortedInFlight, true);
+            assert.equal(err.cause, cancelledSilent);
+        }
+
+        // 3d. Silent timeouts setter returning undefined even with timeouts === 0 wraps and keeps serializationError.
+        {
+            const { api } = apiWithFetch();
+            const serSilent = new Error("bad json");
+            serSilent.serializationError = true;
+            Object.defineProperty(serSilent, "timeouts", {
+                configurable: true,
+                enumerable: true,
+                get() {
+                    return undefined;
+                },
+                set() {},
+            });
+            api.sendPostRequest = async () => {
+                throw serSilent;
+            };
+
+            await assert.rejects(
+                () => api.postWithRetry("/api/control", { a: 1 }),
+                (err) =>
+                    err !== serSilent &&
+                    err.timeouts === 0 &&
+                    err.serializationError === true &&
+                    err.cause === serSilent
+            );
+        }
+    }
+});

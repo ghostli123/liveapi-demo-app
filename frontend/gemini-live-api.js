@@ -1332,13 +1332,26 @@ class GeminiLiveAPI {
      */
     takeAutoResume() {
         const now = performance.now();
-        const recent = this.autoResumeTimes.filter((t) => now - t < 60000);
+        const rawTimes = readErrorProp(this, "autoResumeTimes");
+        const times = isSafeArray(rawTimes) ? safeArrayItems(rawTimes) : [];
+        const recent = times.filter(
+            (t) => typeof t === "number" && Number.isFinite(t) && now - t < 60000
+        );
         if (recent.length >= AUTO_RESUME_LIMIT) {
-            this.autoResumeTimes = recent;
+            try {
+                this.autoResumeTimes = recent;
+            } catch {
+                // Best effort; still enforce the rate limit.
+            }
             return false;
         }
         recent.push(now);
-        this.autoResumeTimes = recent;
+        try {
+            this.autoResumeTimes = recent;
+        } catch {
+            // Cannot record the resume timestamp; refuse auto-resume to avoid a reconnect loop.
+            return false;
+        }
         return true;
     }
 
@@ -2063,15 +2076,26 @@ class GeminiLiveAPI {
      * Starts periodic calculation and DOM reporting of upload/download bandwidth usage.
      */
     updateBandwidthUsage() {
-        const interval = this.intervalId;
+        const interval = readErrorProp(this, "intervalId");
         if (interval !== null && interval !== undefined) return;
 
-        const intervalMs = parseBandwidthIntervalMs(this.intervalMs);
+        const intervalMs = parseBandwidthIntervalMs(readErrorProp(this, "intervalMs"));
         const timeSec = intervalMs / 1000;
         this.intervalId = setInterval(() => {
+            const rawBytesOut = readErrorProp(this, "bytesOut");
+            const rawBytesIn = readErrorProp(this, "bytesIn");
+            const bytesOut =
+                typeof rawBytesOut === "number" && Number.isFinite(rawBytesOut) && rawBytesOut >= 0
+                    ? rawBytesOut
+                    : 0;
+            const bytesIn =
+                typeof rawBytesIn === "number" && Number.isFinite(rawBytesIn) && rawBytesIn >= 0
+                    ? rawBytesIn
+                    : 0;
+
             // Convert to Kilobytes per second (KB/s)
-            const uploadSpeed = (this.bytesOut / 1024) / timeSec;
-            const downloadSpeed = (this.bytesIn / 1024) / timeSec;
+            const uploadSpeed = (bytesOut / 1024) / timeSec;
+            const downloadSpeed = (bytesIn / 1024) / timeSec;
 
             const stats = {
                 uploadKbps: uploadSpeed,
@@ -2079,16 +2103,49 @@ class GeminiLiveAPI {
                 totalKbps: uploadSpeed + downloadSpeed,
             };
 
-            const history = this.history;
-            history.push(stats);
-            if (history.length > 60) history.shift(); // Keep last minute of history
+            const rawHistory = readErrorProp(this, "history");
+            const historyIsArray = isSafeArray(rawHistory);
+            let historyUpdated = false;
+            let pushed = false;
+            if (historyIsArray) {
+                try {
+                    rawHistory.push(stats);
+                    pushed = true;
+                    if (rawHistory.length > 60) rawHistory.shift(); // Keep last minute of history
+                    historyUpdated = true;
+                } catch {
+                    // Frozen array or Proxy with throwing push/shift/length; replace below.
+                }
+            }
+            if (!historyUpdated) {
+                const nextHistory = historyIsArray ? safeArrayItems(rawHistory) : [];
+                if (!pushed || nextHistory[nextHistory.length - 1] !== stats) {
+                    nextHistory.push(stats);
+                }
+                if (nextHistory.length > 60) {
+                    nextHistory.splice(0, nextHistory.length - 60);
+                }
+                try {
+                    this.history = nextHistory;
+                } catch {
+                    // Non-writable or throwing history setter; continue updating DOM and resetting counters.
+                }
+            }
 
             this._setBandwidthText("upload-speed", uploadSpeed.toFixed(2));
             this._setBandwidthText("download-speed", downloadSpeed.toFixed(2));
 
             // Reset counters for the next interval
-            this.bytesIn = 0;
-            this.bytesOut = 0;
+            try {
+                this.bytesIn = 0;
+            } catch {
+                // Non-writable or throwing setter; continue resetting bytesOut.
+            }
+            try {
+                this.bytesOut = 0;
+            } catch {
+                // Non-writable or throwing setter.
+            }
         }, intervalMs);
     }
 
@@ -2734,13 +2791,20 @@ class GeminiLiveAPI {
         const withTimeouts = (error, meta = {}) => {
             if (error && typeof error === "object") {
                 try {
-                    return Object.assign(error, { timeouts });
+                    const candidate = Object.assign(error, { timeouts });
+                    if (readErrorProp(candidate, "timeouts") === timeouts) {
+                        return candidate;
+                    }
                 } catch {
                     // Frozen or non-extensible error object; fall through to wrap.
                 }
             }
             const cancelled =
                 "cancelled" in meta ? Boolean(meta.cancelled) : Boolean(readErrorProp(error, "cancelled"));
+            const abortedInFlight =
+                "abortedInFlight" in meta
+                    ? Boolean(meta.abortedInFlight)
+                    : Boolean(readErrorProp(error, "abortedInFlight"));
             const status = "status" in meta ? meta.status : readErrorProp(error, "status");
             const serializationError =
                 "serializationError" in meta
@@ -2749,6 +2813,7 @@ class GeminiLiveAPI {
             return Object.assign(new Error(formatErrorReason(error), { cause: error }), {
                 timeouts,
                 ...(cancelled ? { cancelled: true } : {}),
+                ...(abortedInFlight ? { abortedInFlight: true } : {}),
                 ...(status !== undefined ? { status } : {}),
                 ...(serializationError ? { serializationError: true } : {}),
             });
