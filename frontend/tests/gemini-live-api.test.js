@@ -10296,3 +10296,336 @@ test("toFunctionDeclarations(), _functionDeclarations(), _responseModalities(), 
         assert.equal(apiThrowCtrl.idleTimeoutMs, 0);
     }
 });
+
+test("onReceiveMessage(), fallBackToWebSocketMedia(), resume(), and setupWebSocketToService() guard hostile transportMode accessors", async () => {
+    const makeLocalCtx = () => {
+        const localTimers = [];
+        const localIntervals = [];
+        const sockets = [];
+        class LocalWS extends FakeWebSocket {
+            constructor(url) {
+                super();
+                this.url = String(url);
+                this.closed = 0;
+                sockets.push(this);
+            }
+            close(code = 1000) {
+                this.closed++;
+                this.readyState = LocalWS.CLOSED;
+                if (typeof this.onclose === "function") {
+                    this.onclose({ code, reason: "" });
+                }
+            }
+        }
+        const ctx = loadScript("gemini-live-api.js", ["GeminiLiveAPI"], {
+            WebSocket: LocalWS,
+            AbortController,
+            document: { getElementById: () => null },
+            setTimeout: (fn, ms) => {
+                localTimers.push({ fn, ms, cleared: false });
+                return localTimers.length;
+            },
+            clearTimeout: (id) => {
+                if (localTimers[id - 1]) localTimers[id - 1].cleared = true;
+            },
+            setInterval: (fn, ms) => {
+                localIntervals.push({ fn, ms, cleared: false });
+                return localIntervals.length;
+            },
+            clearInterval: (id) => {
+                if (localIntervals[id - 1]) localIntervals[id - 1].cleared = true;
+            },
+        });
+        return { ctx, LocalWS, localTimers, localIntervals, sockets };
+    };
+
+    // 1. onReceiveMessage(): throwing this.transportMode getter on SETUP COMPLETE (with and
+    //    without answerSdp) tears down the session, closes WebRTC once, reports the error,
+    //    and skips onReceiveResponse, onConnectionStarted, and trailing events.
+    for (const testCase of [
+        {
+            name: "without answerSdp",
+            payload: { setupComplete: {}, serverContent: { turnComplete: true } },
+            expectedError: /Could not switch media to the WebSocket: transportMode boom/,
+        },
+        {
+            name: "with answerSdp",
+            payload: {
+                setupComplete: { rtcSetupComplete: { answerSdp: "v=0\r\n" } },
+                serverContent: { turnComplete: true },
+            },
+            expectedError: /WebRTC answer negotiation failed: transportMode boom/,
+        },
+    ]) {
+        const { ctx, LocalWS } = makeLocalCtx();
+        const api = new ctx.GeminiLiveAPI("ws://x/ws", "/api/control", "/api/post_endpoint");
+        const ws = new LocalWS("ws://x/ws?session_id=s1");
+        api.webSocket = ws;
+        api.setupTimer = 1;
+        let rtcCloses = 0;
+        api.webRtcManager = { close: () => rtcCloses++ };
+        const received = [];
+        const errors = [];
+        let started = 0;
+        api.onReceiveResponse = (m) => received.push(m.type);
+        api.onConnectionStarted = () => started++;
+        api.onErrorMessage = (msg) => errors.push(msg);
+        Object.defineProperty(api, "transportMode", {
+            configurable: true,
+            get() {
+                throw new Error("transportMode boom");
+            },
+        });
+
+        assert.doesNotThrow(
+            () => api.onReceiveMessage({ data: JSON.stringify(testCase.payload) }),
+            testCase.name
+        );
+        assert.equal(api.isSetupComplete, false, testCase.name);
+        assert.equal(api.setupTimer, null, testCase.name);
+        assert.equal(api.webSocket, null, testCase.name);
+        assert.equal(ws.closed, 1, testCase.name);
+        assert.equal(rtcCloses, 1, testCase.name);
+        assert.deepEqual(received, [], testCase.name);
+        assert.equal(started, 0, testCase.name);
+        assert.equal(errors.length, 1, testCase.name);
+        assert.match(errors[0], testCase.expectedError, testCase.name);
+    }
+
+    // 2. onReceiveMessage() + fallBackToWebSocketMedia(): throwing this.transportMode setter
+    //    and throwing this.fallBackToWebSocketMedia getter each close webRtcManager once.
+    {
+        const { ctx, LocalWS } = makeLocalCtx();
+        const api = new ctx.GeminiLiveAPI("ws://x/ws", "/api/control", "/api/post_endpoint");
+        const ws = new LocalWS("ws://x/ws?session_id=s-setter");
+        api.webSocket = ws;
+        let rtcCloses = 0;
+        const errors = [];
+        let started = 0;
+        api.webRtcManager = { close: () => rtcCloses++ };
+        api.onConnectionStarted = () => started++;
+        api.onErrorMessage = (msg) => errors.push(msg);
+        Object.defineProperty(api, "transportMode", {
+            configurable: true,
+            get() {
+                return "webrtc";
+            },
+            set() {
+                throw new Error("setter boom");
+            },
+        });
+        assert.doesNotThrow(() => api.onReceiveMessage({ data: JSON.stringify({ setupComplete: {} }) }));
+        assert.equal(rtcCloses, 1);
+        assert.equal(ws.closed, 1);
+        assert.equal(api.webSocket, null);
+        assert.equal(api.isSetupComplete, false);
+        assert.equal(started, 0);
+        assert.equal(errors.length, 1);
+        assert.match(errors[0], /Could not switch media to the WebSocket: setter boom/);
+
+        // Direct fallBackToWebSocketMedia() call with throwing setter still closes webRtcManager.
+        const apiDirect = new ctx.GeminiLiveAPI("ws://x/ws", "/api/control", "/api/post_endpoint");
+        let directCloses = 0;
+        apiDirect.webRtcManager = { close: () => directCloses++ };
+        Object.defineProperty(apiDirect, "transportMode", {
+            configurable: true,
+            get() {
+                return "webrtc";
+            },
+            set() {
+                throw new Error("direct setter boom");
+            },
+        });
+        assert.throws(() => apiDirect.fallBackToWebSocketMedia(), /direct setter boom/);
+        assert.equal(directCloses, 1);
+
+        // Throwing fallBackToWebSocketMedia getter closes webRtcManager via _teardownSession.
+        const apiBadGetter = new ctx.GeminiLiveAPI("ws://x/ws", "/api/control", "/api/post_endpoint");
+        const wsBad = new LocalWS("ws://x/ws?session_id=s-getter");
+        apiBadGetter.webSocket = wsBad;
+        apiBadGetter.transportMode = "webrtc";
+        let getterCloses = 0;
+        const getterErrors = [];
+        apiBadGetter.webRtcManager = { close: () => getterCloses++ };
+        apiBadGetter.onErrorMessage = (msg) => getterErrors.push(msg);
+        Object.defineProperty(apiBadGetter, "fallBackToWebSocketMedia", {
+            configurable: true,
+            get() {
+                throw new Error("fallback getter boom");
+            },
+        });
+        assert.doesNotThrow(() => apiBadGetter.onReceiveMessage({ data: JSON.stringify({ setupComplete: {} }) }));
+        assert.equal(getterCloses, 1);
+        assert.equal(wsBad.closed, 1);
+        assert.equal(getterErrors.length, 1);
+        assert.match(getterErrors[0], /Could not switch media to the WebSocket: fallback getter boom/);
+    }
+
+    // 3. onReceiveMessage(): re-entrant transportMode getter that disconnects skips fallback /
+    //    completeSession, and one-shot transportMode getter is read once.
+    for (const withAnswer of [false, true]) {
+        const { ctx, LocalWS, localIntervals } = makeLocalCtx();
+        const api = new ctx.GeminiLiveAPI("ws://x/ws", "/api/control", "/api/post_endpoint");
+        api.webSocket = new LocalWS("ws://x/ws?session_id=s-reent");
+        let fallbackCalled = 0;
+        let completedCalled = 0;
+        let started = 0;
+        api.onTransportFallback = () => fallbackCalled++;
+        api.onConnectionStarted = () => started++;
+        api.webRtcManager = {
+            close() {},
+            completeSession() {
+                completedCalled++;
+            },
+        };
+        let reads = 0;
+        Object.defineProperty(api, "transportMode", {
+            configurable: true,
+            get() {
+                reads++;
+                if (reads === 1) api.disconnect();
+                return "webrtc";
+            },
+            set() {},
+        });
+        const payload = withAnswer
+            ? { setupComplete: { rtcSetupComplete: { answerSdp: "v=0\r\n" } } }
+            : { setupComplete: {} };
+        assert.doesNotThrow(() => api.onReceiveMessage({ data: JSON.stringify(payload) }));
+        assert.equal(fallbackCalled, 0);
+        assert.equal(completedCalled, 0);
+        assert.equal(started, 0);
+        assert.equal(api.webSocket, null);
+        assert.equal(localIntervals.length, 0);
+
+        // One-shot getter returning "webrtc" on first read (and "websocket" thereafter).
+        const apiOnce = new ctx.GeminiLiveAPI("ws://x/ws", "/api/control", "/api/post_endpoint");
+        apiOnce.webSocket = new LocalWS("ws://x/ws?session_id=s-once");
+        let onceReads = 0;
+        let onceFallbacks = 0;
+        let onceCompletes = 0;
+        let onceStarted = 0;
+        let currentMode = "webrtc";
+        apiOnce.onTransportFallback = () => onceFallbacks++;
+        apiOnce.onConnectionStarted = () => onceStarted++;
+        apiOnce.webRtcManager = {
+            close() {},
+            completeSession() {
+                onceCompletes++;
+            },
+        };
+        Object.defineProperty(apiOnce, "transportMode", {
+            configurable: true,
+            get() {
+                onceReads++;
+                return onceReads === 1 ? currentMode : "websocket";
+            },
+            set(v) {
+                currentMode = v;
+            },
+        });
+        apiOnce.onReceiveMessage({ data: JSON.stringify(payload) });
+        assert.equal(onceReads, 1);
+        assert.equal(onceFallbacks, withAnswer ? 0 : 1);
+        assert.equal(onceCompletes, withAnswer ? 1 : 0);
+        assert.equal(onceStarted, 1);
+    }
+
+    // 4. resume(): throwing this.transportMode getter closes oldWebSocket and webRtcManager,
+    //    aborts prepareController, bumps connectAttempt, and completes resume cleanly.
+    {
+        const { ctx, LocalWS, localIntervals, sockets } = makeLocalCtx();
+        const api = new ctx.GeminiLiveAPI("ws://x/ws", "/api/control", "/api/post_endpoint");
+        const oldWs = new LocalWS("ws://x/ws?session_id=old-s");
+        api.webSocket = oldWs;
+        const rtcCloseOpts = [];
+        api.webRtcManager = { close: (opts) => rtcCloseOpts.push(plain(opts)) };
+        let prepareAborted = 0;
+        api.prepareController = { abort: () => prepareAborted++ };
+        api.idleTimeoutMs = 30000;
+        api.startIdleTimer();
+        api.prepare = async () => true;
+        const prevAttempt = api.connectAttempt;
+        Object.defineProperty(api, "transportMode", {
+            configurable: true,
+            get() {
+                throw new Error("resume transportMode boom");
+            },
+        });
+
+        await api.resume("h-resume");
+        assert.equal(oldWs.closed, 1);
+        assert.deepEqual(rtcCloseOpts, [{ keepLocalMedia: true, markClosed: false }]);
+        assert.equal(prepareAborted, 1);
+        assert.equal(api.connectAttempt, prevAttempt + 1);
+        assert.equal(sockets.length, 2);
+        assert.equal(api.webSocket, sockets[1]);
+        assert.equal(localIntervals.length, 1);
+        api.disconnect();
+    }
+
+    // 5. setupWebSocketToService() and webSocket.onclose: throwing this.transportMode getter
+    //    does not escape, still closes WebRTC, and runs onErrorMessage or onReconnectNeeded.
+    {
+        const { ctx, localIntervals } = makeLocalCtx();
+        const api = new ctx.GeminiLiveAPI("ws://x/ws", "/api/control", "/api/post_endpoint");
+        const rtcCloseOpts = [];
+        const errors = [];
+        api.webRtcManager = { close: (opts) => rtcCloseOpts.push(plain(opts)) };
+        api.onErrorMessage = (msg) => errors.push(msg);
+        api.idleTimeoutMs = 30000;
+        api.startIdleTimer();
+        Object.defineProperty(api, "transportMode", {
+            configurable: true,
+            get() {
+                throw new Error("ws transportMode boom");
+            },
+        });
+
+        assert.doesNotThrow(() => api.setupWebSocketToService());
+        assert.ok(api.webSocket);
+        assert.equal(localIntervals.length, 1);
+
+        // Non-resumable close: still closes WebRTC, clears idleTimer, and reports error.
+        assert.doesNotThrow(() => api.webSocket.onclose({ code: 1006, reason: "" }));
+        assert.equal(api.webSocket, null);
+        assert.equal(api.idleTimer, null);
+        assert.deepEqual(rtcCloseOpts, [{ keepLocalMedia: false, markClosed: false }]);
+        assert.deepEqual(errors, ["Lost the connection to the server."]);
+
+        // Resumable 1001 close (with throwing onReconnectNeeded): closes WebRTC before and
+        // after reconnect error without throwing, and reports the reconnect failure.
+        const api1001 = new ctx.GeminiLiveAPI("ws://x/ws", "/api/control", "/api/post_endpoint");
+        const rtcClose1001 = [];
+        const errors1001 = [];
+        let reconnectCalls = 0;
+        api1001.enableSessionResumption = true;
+        api1001.latestResumptionHandle = "h-1001";
+        api1001.webRtcManager = { close: (opts) => rtcClose1001.push(plain(opts)) };
+        api1001.onReconnectNeeded = () => {
+            reconnectCalls++;
+            throw new Error("reconnect boom");
+        };
+        api1001.onErrorMessage = (msg) => errors1001.push(msg);
+        Object.defineProperty(api1001, "transportMode", {
+            configurable: true,
+            get() {
+                throw new Error("1001 transportMode boom");
+            },
+        });
+        api1001.setupWebSocketToService();
+        api1001.isSetupComplete = true;
+        api1001.idleTimeoutMs = 30000;
+        api1001.startIdleTimer();
+
+        assert.doesNotThrow(() => api1001.webSocket.onclose({ code: 1001, reason: "restart" }));
+        assert.equal(reconnectCalls, 1);
+        assert.equal(api1001.idleTimer, null);
+        assert.deepEqual(rtcClose1001, [
+            { keepLocalMedia: true, markClosed: false },
+            { markClosed: false },
+        ]);
+        assert.equal(errors1001.length, 1);
+        assert.match(errors1001[0], /Could not resume the session: reconnect boom/);
+    }
+});

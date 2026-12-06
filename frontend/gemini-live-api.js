@@ -1373,7 +1373,7 @@ class GeminiLiveAPI {
         // overwrite metrics or abort the resume while prepare() runs.
         this._closeWebRtcManager({
             keepLocalMedia: true,
-            markClosed: this.transportMode === "webrtc",
+            markClosed: readErrorProp(this, "transportMode") === "webrtc",
         });
         this.setResumption(true, handle);
         // A new session ID keeps the backend from mixing up the two connections.
@@ -1762,16 +1762,27 @@ class GeminiLiveAPI {
             if (message.type === "SETUP COMPLETE") {
                 this.isSetupComplete = true;
                 this.clearSetupTimer();
-                if (!message.answerSdp && this.transportMode === "webrtc") {
+                if (!message.answerSdp) {
                     // Like onConnectionStarted below: a throw or rejection here
                     // would skip it and leave the UI "connecting" with the timer cleared.
+                    let closedWebRtc = false;
                     const ok = runWithErrorHandler(
-                        () => this.fallBackToWebSocketMedia(),
+                        () => {
+                            if (this.transportMode !== "webrtc" || !isCurrent()) {
+                                return undefined;
+                            }
+                            const fallback = this.fallBackToWebSocketMedia;
+                            if (typeof fallback !== "function") {
+                                throw new TypeError("fallBackToWebSocketMedia is not a function");
+                            }
+                            closedWebRtc = true;
+                            return fallback.call(this);
+                        },
                         (error) => {
                             console.error("Error switching media to the WebSocket:", error);
                             if (!isCurrent()) return;
-                            // fallBackToWebSocketMedia() already closed webRtcManager.
-                            this._teardownSession({ closeWebRtc: false });
+                            // fallBackToWebSocketMedia() closes webRtcManager once entered.
+                            this._teardownSession({ closeWebRtc: !closedWebRtc });
                             this._reportError(
                                 `Could not switch media to the WebSocket: ${formatErrorReason(error)}`
                             );
@@ -1788,15 +1799,12 @@ class GeminiLiveAPI {
             ) {
                 this.noteActivity();
             }
-            if (
-                message.type === "SETUP COMPLETE" &&
-                message.answerSdp &&
-                this.transportMode === "webrtc"
-            ) {
+            if (message.type === "SETUP COMPLETE" && message.answerSdp) {
                 const ok = runWithErrorHandler(
                     () => {
+                        if (this.transportMode !== "webrtc" || !isCurrent()) return undefined;
                         const webRtcManager = this.webRtcManager;
-                        if (!webRtcManager) return undefined;
+                        if (!webRtcManager || !isCurrent()) return undefined;
                         console.log(
                             "[WebRTC] Received answerSdp in setupComplete, completing WebRTC session..."
                         );
@@ -1862,7 +1870,12 @@ class GeminiLiveAPI {
      */
     fallBackToWebSocketMedia() {
         console.warn("[WebRTC] setupComplete has no SDP answer; using WebSocket media.");
-        this.transportMode = "websocket";
+        try {
+            this.transportMode = "websocket";
+        } catch (error) {
+            this._closeWebRtcManager();
+            throw error;
+        }
         this._closeWebRtcManager();
         this.updateBandwidthUsage();
         const onTransportFallback = this.onTransportFallback;
@@ -1952,7 +1965,7 @@ class GeminiLiveAPI {
                 this.clearIdleTimer();
                 this.lastActivityAt = null;
             }
-            const isWebRtc = this.transportMode === "webrtc";
+            const isWebRtc = readErrorProp(this, "transportMode") === "webrtc";
             this._closeWebRtcManager({
                 keepLocalMedia: resumable,
                 markClosed: isWebRtc,
@@ -2021,7 +2034,7 @@ class GeminiLiveAPI {
         };
 
         // Start periodic bandwidth updates for WebSocket mode
-        if (this.transportMode !== "webrtc") {
+        if (readErrorProp(this, "transportMode") !== "webrtc") {
             this.updateBandwidthUsage();
         }
     }
