@@ -13006,7 +13006,7 @@ test("LiveVideoOutputManager recording helpers and G3RtcWebRtcManager.initiateSe
         const blobs = [];
         class FakeBlob {
             constructor(parts, opts) {
-                this.parts = parts;
+                this.parts = Array.from(parts);
                 this.type = opts?.type;
                 blobs.push(this);
             }
@@ -13051,7 +13051,7 @@ test("LiveVideoOutputManager recording helpers and G3RtcWebRtcManager.initiateSe
     {
         class FakeBlob {
             constructor(parts, opts) {
-                this.parts = parts;
+                this.parts = Array.from(parts);
                 this.type = opts?.type;
             }
         }
@@ -14969,5 +14969,347 @@ test("G3RtcWebRtcManager waitForIceGathering and _replaceTrack use single guarde
             assert.equal(replaced, true);
             assert.ok(warnings.some((w) => w.includes("Error registering sender-dropped listener:")));
         }
+    }
+});
+
+test("LiveAudioInputManager and LiveVideoOutputManager guard revoked, throwing-length, and frozen Proxy arrays", async () => {
+    // 1. LiveAudioInputManager port.onmessage resets revoked/throwing-length Proxies and preserves frozen arrays.
+    {
+        let workletNode = null;
+        const errors = [];
+        const warnings = [];
+        const { LiveAudioInputManager } = loadScript("live-media-manager.js", ["LiveAudioInputManager"], {
+            AudioContext: class {
+                constructor() {
+                    this.state = "running";
+                    this.audioWorklet = { addModule: async () => {} };
+                }
+                createMediaStreamSource() {
+                    return { connect() {} };
+                }
+                close() {
+                    return Promise.resolve();
+                }
+            },
+            AudioWorkletNode: class {
+                constructor() {
+                    this.port = { onmessage: null };
+                    workletNode = this;
+                }
+                connect() {}
+                disconnect() {}
+            },
+            navigator: {
+                mediaDevices: {
+                    getUserMedia: async () => ({
+                        getTracks: () => [],
+                        getAudioTracks: () => [{ readyState: "live", addEventListener() {}, stop() {} }],
+                    }),
+                },
+            },
+            setInterval: () => 1,
+            clearInterval() {},
+            console: {
+                log() {},
+                warn: (...args) => warnings.push(args.join(" ")),
+                error: (...args) => errors.push(args.join(" ")),
+            },
+        });
+
+        const mgr = new LiveAudioInputManager();
+        await mgr.connectMicrophone();
+
+        // 1a. Revoked Proxy pcmData is normalized to [] and captures incoming samples.
+        const rev = Proxy.revocable([], {});
+        rev.revoke();
+        mgr.pcmData = rev.proxy;
+        workletNode.port.onmessage({ data: new Int16Array([100, 200]) });
+        assert.deepEqual(JSON.parse(JSON.stringify(mgr.pcmData)), [100, 200]);
+
+        // 1b. Throwing-length and NaN-length Proxies reset cleanly and capture incoming samples.
+        mgr.pcmData = new Proxy([], {
+            get(target, prop, recv) {
+                if (prop === "length") throw new Error("len boom");
+                return Reflect.get(target, prop, recv);
+            },
+        });
+        workletNode.port.onmessage({ data: new Int16Array([300, 400]) });
+        assert.deepEqual(JSON.parse(JSON.stringify(mgr.pcmData)), [300, 400]);
+
+        mgr.pcmData = new Proxy([], {
+            get(target, prop, recv) {
+                if (prop === "length") return NaN;
+                return Reflect.get(target, prop, recv);
+            },
+        });
+        workletNode.port.onmessage({ data: new Int16Array([500]) });
+        assert.deepEqual(JSON.parse(JSON.stringify(mgr.pcmData)), [500]);
+
+        // 1c. Frozen array preserves prior samples when push() throws.
+        mgr.pcmData = Object.freeze([10, 20]);
+        workletNode.port.onmessage({ data: new Int16Array([30, 40]) });
+        assert.deepEqual(JSON.parse(JSON.stringify(mgr.pcmData)), [10, 20, 30, 40]);
+
+        // 1d. Post-push throwing length read resets pcmData without uncaught throw.
+        let postPushLenReads = 0;
+        mgr.pcmData = new Proxy([], {
+            get(target, prop, recv) {
+                if (prop === "length") {
+                    postPushLenReads++;
+                    // Read 1: initial readArrayLength check; Read 2: inside push; Read 3: post-loop readArrayLength.
+                    if (postPushLenReads >= 3) throw new Error("post-push len boom");
+                }
+                return Reflect.get(target, prop, recv);
+            },
+        });
+        workletNode.port.onmessage({ data: new Int16Array([600]) });
+        assert.deepEqual(JSON.parse(JSON.stringify(mgr.pcmData)), []);
+        assert.equal(warnings.length, 0);
+        assert.equal(errors.length, 0);
+
+        mgr.disconnectMicrophone();
+    }
+
+    // 2. LiveAudioInputManager.recordChunk() guards revoked/throwing/one-shot/huge Proxies and bad slots.
+    {
+        const errors = [];
+        const emitted = [];
+        const { LiveAudioInputManager } = loadScript("live-media-manager.js", ["LiveAudioInputManager"], {
+            btoa,
+            console: {
+                log() {},
+                warn() {},
+                error: (...args) => errors.push(args.join(" ")),
+            },
+        });
+        const mgr = new LiveAudioInputManager();
+        mgr.onNewAudioRecordingChunk = (b64) => emitted.push(b64);
+
+        // 2a. Revoked Proxy resets pcmData without throwing.
+        const rev = Proxy.revocable([], {});
+        rev.revoke();
+        mgr.pcmData = rev.proxy;
+        mgr.recordChunk();
+        assert.deepEqual(JSON.parse(JSON.stringify(mgr.pcmData)), []);
+        assert.equal(emitted.length, 0);
+
+        // 2b. Throwing, NaN, and negative length Proxies reset pcmData without throwing.
+        for (const makeBad of [
+            () =>
+                new Proxy([], {
+                    get(t, p, r) {
+                        if (p === "length") throw new Error("len boom");
+                        return Reflect.get(t, p, r);
+                    },
+                }),
+            () =>
+                new Proxy([], {
+                    get(t, p, r) {
+                        if (p === "length") return NaN;
+                        return Reflect.get(t, p, r);
+                    },
+                }),
+            () =>
+                new Proxy([], {
+                    get(t, p, r) {
+                        if (p === "length") return -5;
+                        return Reflect.get(t, p, r);
+                    },
+                }),
+        ]) {
+            mgr.pcmData = makeBad();
+            mgr.recordChunk();
+            assert.deepEqual(JSON.parse(JSON.stringify(mgr.pcmData)), []);
+        }
+        assert.equal(emitted.length, 0);
+
+        // 2c. One-shot length Proxy reads .length once and encodes both Int16 samples.
+        let lenReads = 0;
+        mgr.pcmData = new Proxy([100, -200], {
+            get(target, prop, recv) {
+                if (prop === "length") {
+                    lenReads++;
+                    return lenReads === 1 ? 2 : 0;
+                }
+                return Reflect.get(target, prop, recv);
+            },
+        });
+        mgr.recordChunk();
+        assert.equal(lenReads, 1);
+        assert.equal(emitted.length, 1);
+        const decoded1 = Buffer.from(emitted[0], "base64");
+        assert.equal(decoded1.byteLength, 4);
+        assert.equal(decoded1.readInt16LE(0), 100);
+        assert.equal(decoded1.readInt16LE(2), -200);
+
+        // 2d. Throwing slot getter leaves silence (0) at that slot and encodes neighbors.
+        mgr.pcmData = new Proxy([123, 0, 456], {
+            get(target, prop, recv) {
+                if (prop === "1") throw new Error("slot boom");
+                return Reflect.get(target, prop, recv);
+            },
+        });
+        mgr.recordChunk();
+        assert.equal(emitted.length, 2);
+        const decoded2 = Buffer.from(emitted[1], "base64");
+        assert.equal(decoded2.byteLength, 6);
+        assert.equal(decoded2.readInt16LE(0), 123);
+        assert.equal(decoded2.readInt16LE(2), 0);
+        assert.equal(decoded2.readInt16LE(4), 456);
+
+        // 2e. Huge length Proxy catches ArrayBuffer RangeError without throwing.
+        mgr.pcmData = new Proxy([], {
+            get(target, prop, recv) {
+                if (prop === "length") return Number.MAX_SAFE_INTEGER;
+                return Reflect.get(target, prop, recv);
+            },
+        });
+        mgr.recordChunk();
+        assert.deepEqual(JSON.parse(JSON.stringify(mgr.pcmData)), []);
+        assert.equal(emitted.length, 2);
+        assert.ok(errors.some((e) => e.includes("Error allocating microphone audio buffer:")));
+    }
+
+    // 3. LiveVideoOutputManager.recordChunk(), _finishRecording(), and getRecordings() guard Proxy and frozen arrays.
+    {
+        class FakeBlob {
+            constructor(parts, opts) {
+                this.parts = Array.from(parts);
+                this.type = opts?.type;
+            }
+        }
+        const errors = [];
+        const { LiveVideoOutputManager } = loadScript("live-media-manager.js", ["LiveVideoOutputManager"], {
+            Blob: FakeBlob,
+            console: {
+                log() {},
+                warn() {},
+                error: (...args) => errors.push(args.join(" ")),
+            },
+        });
+
+        const chunkA = new Uint8Array([1, 2]).buffer;
+        const chunkB = new Uint8Array([3, 4]).buffer;
+
+        // 3a. recordChunk() normalizes revoked Proxy and throwing-length Proxy in recordedChunks.
+        const mgr1 = new LiveVideoOutputManager();
+        const revRc = Proxy.revocable([], {});
+        revRc.revoke();
+        mgr1.recordedChunks = revRc.proxy;
+        mgr1.recordChunk(chunkA);
+        assert.equal(mgr1.recordedChunks.length, 1);
+        assert.equal(mgr1.recordedChunks[0], chunkA);
+        assert.equal(mgr1.recordedBytes, 2);
+
+        mgr1.recordedChunks = new Proxy([], {
+            get(target, prop, recv) {
+                if (prop === "length") throw new Error("rc len boom");
+                return Reflect.get(target, prop, recv);
+            },
+        });
+        mgr1.recordChunk(chunkB);
+        assert.equal(mgr1.recordedChunks.length, 1);
+        assert.equal(mgr1.recordedChunks[0], chunkB);
+        assert.equal(mgr1.recordedBytes, 4);
+
+        // 3b. recordChunk() preserves prior chunks when recordedChunks is frozen.
+        mgr1.recordedChunks = Object.freeze([chunkA]);
+        mgr1.recordChunk(chunkB);
+        assert.equal(mgr1.recordedChunks.length, 2);
+        assert.equal(mgr1.recordedChunks[0], chunkA);
+        assert.equal(mgr1.recordedChunks[1], chunkB);
+
+        // 4a. _finishRecording() resets revoked/throwing-length recordedChunks and returns null.
+        const mgr2 = new LiveVideoOutputManager();
+        const revRc2 = Proxy.revocable([], {});
+        revRc2.revoke();
+        mgr2.recordedChunks = revRc2.proxy;
+        assert.equal(mgr2._finishRecording(), null);
+        assert.equal(mgr2.recordedChunks.length, 0);
+
+        mgr2.recordedChunks = new Proxy([], {
+            get(target, prop, recv) {
+                if (prop === "length") throw new Error("finish len boom");
+                return Reflect.get(target, prop, recv);
+            },
+        });
+        assert.equal(mgr2._finishRecording(), null);
+        assert.equal(mgr2.recordedChunks.length, 0);
+
+        // 4b. _finishRecording() handles one-shot length, throwing slot, and all-unreadable slots.
+        let finishLenReads = 0;
+        mgr2.recordedChunks = new Proxy([chunkA], {
+            get(target, prop, recv) {
+                if (prop === "length") {
+                    finishLenReads++;
+                    if (finishLenReads > 1) throw new Error("second len boom");
+                    return 1;
+                }
+                return Reflect.get(target, prop, recv);
+            },
+        });
+        const recOneShot = mgr2._finishRecording();
+        assert.equal(finishLenReads, 1);
+        assert.equal(recOneShot.length, 1);
+        assert.deepEqual(recOneShot[0].parts, [chunkA]);
+
+        mgr2.recordedChunks = new Proxy([chunkA, null, chunkB], {
+            get(target, prop, recv) {
+                if (prop === "1") throw new Error("chunk slot boom");
+                return Reflect.get(target, prop, recv);
+            },
+        });
+        const recSkipped = mgr2._finishRecording();
+        assert.equal(recSkipped.length, 2);
+        assert.deepEqual(recSkipped[1].parts, [chunkA, chunkB]);
+
+        mgr2.recordedChunks = new Proxy([chunkA], {
+            get(target, prop, recv) {
+                if (prop === "0") throw new Error("only slot boom");
+                return Reflect.get(target, prop, recv);
+            },
+        });
+        assert.equal(mgr2._finishRecording(), null);
+        assert.equal(mgr2.finishedRecordings.length, 2);
+
+        // 4c. _finishRecording() recovers revoked Proxy finishedRecordings without dropping the new recording.
+        const mgr3 = new LiveVideoOutputManager();
+        const revFin = Proxy.revocable([], {});
+        revFin.revoke();
+        mgr3.recordedChunks = [chunkA];
+        mgr3.finishedRecordings = revFin.proxy;
+        const recovered = mgr3._finishRecording();
+        assert.equal(recovered.length, 1);
+        assert.deepEqual(recovered[0].parts, [chunkA]);
+        assert.equal(mgr3.finishedRecordings, recovered);
+
+        // 4d. _finishRecording() preserves prior blobs when finishedRecordings is frozen.
+        const priorBlob = new FakeBlob([chunkA], { type: "video/mp4" });
+        mgr3.recordedChunks = [chunkB];
+        mgr3.finishedRecordings = Object.freeze([priorBlob]);
+        const withFrozen = mgr3._finishRecording();
+        assert.equal(withFrozen.length, 2);
+        assert.equal(withFrozen[0], priorBlob);
+        assert.deepEqual(withFrozen[1].parts, [chunkB]);
+
+        // 5. getRecordings() normalizes revoked and throwing-length Proxies in finishedRecordings.
+        const mgr4 = new LiveVideoOutputManager();
+        const revFin2 = Proxy.revocable([], {});
+        revFin2.revoke();
+        mgr4.finishedRecordings = revFin2.proxy;
+        const empty1 = mgr4.getRecordings();
+        assert.equal(empty1.length, 0);
+        assert.equal(mgr4.finishedRecordings, empty1);
+
+        mgr4.finishedRecordings = new Proxy([], {
+            get(target, prop, recv) {
+                if (prop === "length") throw new Error("fin len boom");
+                return Reflect.get(target, prop, recv);
+            },
+        });
+        const empty2 = mgr4.getRecordings();
+        assert.equal(empty2.length, 0);
+        assert.equal(mgr4.finishedRecordings, empty2);
+        assert.equal(errors.length, 0);
     }
 });

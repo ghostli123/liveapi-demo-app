@@ -201,6 +201,59 @@ function closeAudioContext(audioContext, errorMessage) {
     }
 }
 
+/**
+ * Returns `true` when `value` is an Array (returning `false` for revoked
+ * Proxies instead of throwing from `Array.isArray()`).
+ * @param {unknown} value
+ * @returns {value is any[]}
+ */
+function isArrayValue(value) {
+    try {
+        return Array.isArray(value);
+    } catch {
+        return false;
+    }
+}
+
+/**
+ * Reads an array's `.length` once and returns a validated non-negative
+ * integer, or `null` if reading `.length` throws or yields a non-finite /
+ * negative value.
+ * @param {any} items
+ * @returns {number | null}
+ */
+function readArrayLength(items) {
+    try {
+        const length = items.length;
+        return typeof length === "number" && Number.isFinite(length) && length >= 0 ? Math.floor(length) : null;
+    } catch {
+        return null;
+    }
+}
+
+/**
+ * Copies readable elements from an array (or array-like Proxy) up to `length`
+ * into a plain array, guarding throwing `in` and index getters and skipping
+ * holes.
+ * @param {any} items
+ * @param {number} length
+ * @returns {any[]}
+ */
+function copyArrayItems(items, length) {
+    /** @type {any[]} */
+    const copy = [];
+    for (let i = 0; i < length; i++) {
+        try {
+            if (i in items) {
+                copy.push(items[i]);
+            }
+        } catch {
+            // Skip unreadable array slot.
+        }
+    }
+    return copy;
+}
+
 class LiveAudioOutputManager {
     constructor() {
         this.audioContext = null;
@@ -815,19 +868,31 @@ class LiveAudioInputManager {
                     length = samples.length;
                     if (!Number.isFinite(length) || length <= 0) return;
                     pcmData = this.pcmData;
-                    if (!Array.isArray(pcmData)) {
+                    if (!isArrayValue(pcmData) || readArrayLength(pcmData) === null) {
                         pcmData = [];
                         this.pcmData = pcmData;
                     }
                     for (let i = 0; i < length; i++) {
-                        pcmData.push(samples[i]);
+                        const sample = samples[i];
+                        try {
+                            pcmData.push(sample);
+                        } catch {
+                            const priorLen = readArrayLength(pcmData);
+                            pcmData = priorLen === null ? [sample] : [...copyArrayItems(pcmData, priorLen), sample];
+                            this.pcmData = pcmData;
+                        }
                     }
                 } catch (error) {
                     console.warn("Ignoring unreadable microphone audio chunk:", error);
                     return;
                 }
                 try {
-                    if (pcmData.length >= maxBufferedSamples) {
+                    const bufferedLength = readArrayLength(pcmData);
+                    if (bufferedLength === null) {
+                        this.pcmData = [];
+                        return;
+                    }
+                    if (bufferedLength >= maxBufferedSamples) {
                         this.recordChunk();
                     }
                 } catch (error) {
@@ -860,13 +925,35 @@ class LiveAudioInputManager {
 
     recordChunk() {
         const pcmData = this.pcmData;
-        if (!Array.isArray(pcmData) || pcmData.length === 0) return;
+        if (!isArrayValue(pcmData)) {
+            this.pcmData = [];
+            return;
+        }
+        const length = readArrayLength(pcmData);
+        if (length === null) {
+            this.pcmData = [];
+            return;
+        }
+        if (length === 0) return;
         this.pcmData = [];
-        const buffer = new ArrayBuffer(pcmData.length * 2);
+        /** @type {ArrayBuffer} */
+        let buffer;
+        try {
+            buffer = new ArrayBuffer(length * 2);
+        } catch (error) {
+            console.error("Error allocating microphone audio buffer:", error);
+            return;
+        }
         const view = new DataView(buffer);
-        pcmData.forEach((value, index) => {
-            view.setInt16(index * 2, value, true);
-        });
+        for (let i = 0; i < length; i++) {
+            try {
+                if (i in pcmData) {
+                    view.setInt16(i * 2, pcmData[i], true);
+                }
+            } catch {
+                // Leave unreadable sample slot as silence (0).
+            }
+        }
 
         const uint8Array = new Uint8Array(buffer);
         let binaryString = "";
@@ -2137,11 +2224,17 @@ class LiveVideoOutputManager {
             return;
         }
         let recordedChunks = this.recordedChunks;
-        if (!Array.isArray(recordedChunks)) {
+        if (!isArrayValue(recordedChunks) || readArrayLength(recordedChunks) === null) {
             recordedChunks = [];
             this.recordedChunks = recordedChunks;
         }
-        recordedChunks.push(chunk);
+        try {
+            recordedChunks.push(chunk);
+        } catch {
+            const priorLen = readArrayLength(recordedChunks);
+            recordedChunks = priorLen === null ? [chunk] : [...copyArrayItems(recordedChunks, priorLen), chunk];
+            this.recordedChunks = recordedChunks;
+        }
         this.recordedBytes = recordedBytes + byteLength;
     }
 
@@ -2152,20 +2245,34 @@ class LiveVideoOutputManager {
      */
     _finishRecording() {
         const chunks = this.recordedChunks;
-        if (!Array.isArray(chunks)) {
+        if (!isArrayValue(chunks)) {
             this.recordedChunks = [];
             return null;
         }
-        if (chunks.length === 0) return null;
+        const chunkCount = readArrayLength(chunks);
+        if (chunkCount === null) {
+            this.recordedChunks = [];
+            return null;
+        }
+        if (chunkCount === 0) return null;
         this.recordedChunks = [];
         try {
-            const recording = new Blob(chunks, { type: "video/mp4" });
+            const safeChunks = copyArrayItems(chunks, chunkCount);
+            if (safeChunks.length === 0) return null;
+            const recording = new Blob(safeChunks, { type: "video/mp4" });
             let finishedRecordings = this.finishedRecordings;
-            if (!Array.isArray(finishedRecordings)) {
+            if (!isArrayValue(finishedRecordings) || readArrayLength(finishedRecordings) === null) {
                 finishedRecordings = [];
                 this.finishedRecordings = finishedRecordings;
             }
-            finishedRecordings.push(recording);
+            try {
+                finishedRecordings.push(recording);
+            } catch {
+                const priorLen = readArrayLength(finishedRecordings);
+                finishedRecordings =
+                    priorLen === null ? [recording] : [...copyArrayItems(finishedRecordings, priorLen), recording];
+                this.finishedRecordings = finishedRecordings;
+            }
             return finishedRecordings;
         } catch (error) {
             console.error("Error finalizing avatar video recording:", error);
@@ -2183,7 +2290,7 @@ class LiveVideoOutputManager {
         const finalized = this._finishRecording();
         if (finalized) return finalized;
         let finishedRecordings = this.finishedRecordings;
-        if (!Array.isArray(finishedRecordings)) {
+        if (!isArrayValue(finishedRecordings) || readArrayLength(finishedRecordings) === null) {
             finishedRecordings = [];
             this.finishedRecordings = finishedRecordings;
         }
