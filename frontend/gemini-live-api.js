@@ -430,12 +430,12 @@ function randomId() {
  * @returns {string}
  */
 function httpErrorDetail(receivedData, statusText) {
-    if (receivedData && typeof receivedData === "object" && !Array.isArray(receivedData)) {
+    if (isNonArrayObject(receivedData)) {
         const err = readErrorProp(receivedData, "error");
         if (typeof err === "string" && err.trim()) {
             return err.trim();
         }
-        if (err && typeof err === "object" && !Array.isArray(err)) {
+        if (isNonArrayObject(err)) {
             const message = readErrorProp(err, "message");
             if (typeof message === "string" && message.trim()) {
                 return message.trim();
@@ -491,6 +491,58 @@ function readErrorProp(error, key) {
     } catch {
         return undefined;
     }
+}
+
+/**
+ * Safe `Array.isArray()` check that returns `false` for revoked Proxies.
+ * @param {unknown} value
+ * @returns {boolean}
+ */
+function isSafeArray(value) {
+    try {
+        return Array.isArray(value);
+    } catch {
+        return false;
+    }
+}
+
+/**
+ * Returns `true` when `value` is a non-null, non-array object (returning
+ * `false` for revoked Proxies instead of throwing from `Array.isArray()`).
+ * @param {unknown} value
+ * @returns {boolean}
+ */
+function isNonArrayObject(value) {
+    if (!value || typeof value !== "object") return false;
+    try {
+        return !Array.isArray(value);
+    } catch {
+        return false;
+    }
+}
+
+/**
+ * Copies readable elements from an array (or array-like Proxy) into a plain
+ * array, guarding throwing `.length`, `in`, and index getters and skipping
+ * holes. Non-finite or non-positive lengths yield `[]`.
+ * @param {any} arr
+ * @returns {any[]}
+ */
+function safeArrayItems(arr) {
+    /** @type {any[]} */
+    const items = [];
+    const rawLen = readErrorProp(arr, "length");
+    const len = typeof rawLen === "number" && Number.isFinite(rawLen) && rawLen > 0 ? Math.floor(rawLen) : 0;
+    for (let i = 0; i < len; i++) {
+        try {
+            if (i in arr) {
+                items.push(arr[i]);
+            }
+        } catch {
+            // Skip unreadable array slot.
+        }
+    }
+    return items;
 }
 
 /**
@@ -909,55 +961,31 @@ class GeminiLiveAPI {
      * @returns {Object[]}
      */
     static toFunctionDeclarations(json) {
-        /**
-         * @param {any[]} arr
-         * @returns {any[]}
-         */
-        const safeItems = (arr) => {
-            /** @type {any[]} */
-            const items = [];
-            let len;
-            try {
-                len = arr.length;
-            } catch {
-                return items;
-            }
-            for (let i = 0; i < len; i++) {
-                try {
-                    if (i in arr) {
-                        items.push(arr[i]);
-                    }
-                } catch {
-                    // Skip unreadable array slot.
-                }
-            }
-            return items;
-        };
         let list;
-        if (Array.isArray(json)) {
-            list = safeItems(json);
+        if (isSafeArray(json)) {
+            list = safeArrayItems(json);
         } else {
             const tools = readErrorProp(json, "tools");
-            list = Array.isArray(tools) ? safeItems(tools) : [json];
+            list = isSafeArray(tools) ? safeArrayItems(tools) : [json];
         }
         const unwrap = (entry) => {
-            if (!entry || typeof entry !== "object" || Array.isArray(entry)) {
+            if (!isNonArrayObject(entry)) {
                 return entry;
             }
             if (readErrorProp(entry, "type") !== "function") {
                 return entry;
             }
             const fn = readErrorProp(entry, "function");
-            return fn && typeof fn === "object" && !Array.isArray(fn) ? fn : entry;
+            return isNonArrayObject(fn) ? fn : entry;
         };
         return list.flatMap((entry) => {
-            if (!entry || typeof entry !== "object" || Array.isArray(entry)) {
+            if (!isNonArrayObject(entry)) {
                 return [entry];
             }
             const rawCamel = readErrorProp(entry, "functionDeclarations");
-            const camel = Array.isArray(rawCamel) ? safeItems(rawCamel) : null;
+            const camel = isSafeArray(rawCamel) ? safeArrayItems(rawCamel) : null;
             const rawSnake = readErrorProp(entry, "function_declarations");
-            const snake = Array.isArray(rawSnake) ? safeItems(rawSnake) : null;
+            const snake = isSafeArray(rawSnake) ? safeArrayItems(rawSnake) : null;
             if (camel || snake) {
                 return [...(camel || []), ...(snake || [])].map(unwrap);
             }
@@ -1073,13 +1101,12 @@ class GeminiLiveAPI {
                 this.abandonSession(sessionId);
                 return false;
             }
-            const controlObj =
-                control && typeof control === "object" && !Array.isArray(control) ? control : null;
-            const projectId = normalizeTrimmedString(controlObj?.project_id);
+            const controlObj = isNonArrayObject(control) ? control : null;
+            const projectId = normalizeTrimmedString(readErrorProp(controlObj, "project_id"));
             if (projectId) {
                 this.setProjectId(projectId);
             }
-            this.idleTimeoutMs = parseIdleTimeoutMs(controlObj?.idle_timeout_s);
+            this.idleTimeoutMs = parseIdleTimeoutMs(readErrorProp(controlObj, "idle_timeout_s"));
 
             console.log("prepare(): Setting up function declarations...");
             await this.setupFuncDeclarationToService(sessionId, signal);
@@ -2192,12 +2219,13 @@ class GeminiLiveAPI {
     }
 
     /**
-     * Returns `this.responseModalities` when it is an array, or `[]` otherwise.
+     * Copies `this.responseModalities` into a plain array when it is an array,
+     * or returns `[]` otherwise.
      * @returns {string[]}
      */
     _responseModalities() {
         const modalities = this.responseModalities;
-        return Array.isArray(modalities) ? modalities : [];
+        return isSafeArray(modalities) ? safeArrayItems(modalities) : [];
     }
 
     /**
@@ -2205,7 +2233,12 @@ class GeminiLiveAPI {
      * @param {boolean} [enableS2ST]
      */
     _buildGenerationConfig(responseModalities, enableS2ST) {
-        const modalities = responseModalities === undefined ? this._responseModalities() : responseModalities;
+        const modalities =
+            responseModalities === undefined
+                ? this._responseModalities()
+                : isSafeArray(responseModalities)
+                    ? safeArrayItems(responseModalities)
+                    : [];
         const s2stEnabled = enableS2ST === undefined ? Boolean(this.enableS2ST) : Boolean(enableS2ST);
         const customVoiceSample = normalizeTrimmedString(this.customVoiceSample);
         const voiceConfig = customVoiceSample
@@ -2238,7 +2271,12 @@ class GeminiLiveAPI {
      * @param {string[]} [responseModalities]
      */
     _buildAvatarConfig(responseModalities) {
-        const modalities = responseModalities === undefined ? this._responseModalities() : responseModalities;
+        const modalities =
+            responseModalities === undefined
+                ? this._responseModalities()
+                : isSafeArray(responseModalities)
+                    ? safeArrayItems(responseModalities)
+                    : [];
         if (!modalities.includes("VIDEO")) {
             return null;
         }
@@ -2274,17 +2312,13 @@ class GeminiLiveAPI {
         if (!definition) {
             return [];
         }
-        const entries = Array.isArray(definition) ? definition : [definition];
+        const entries = isSafeArray(definition) ? safeArrayItems(definition) : [definition];
         return entries.filter((entry) => {
-            if (!entry || typeof entry !== "object" || Array.isArray(entry)) {
+            if (!isNonArrayObject(entry)) {
                 return false;
             }
-            try {
-                const name = entry.name;
-                return typeof name === "string" && name.trim().length > 0;
-            } catch {
-                return false;
-            }
+            const name = readErrorProp(entry, "name");
+            return typeof name === "string" && name.trim().length > 0;
         });
     }
 
@@ -2641,7 +2675,7 @@ class GeminiLiveAPI {
         // The backend answers every POST with a JSON object. Anything else
         // (e.g. a captive portal's HTML page) means the request never reached
         // it, so a "connect" must not be taken as a session the server created.
-        if (typeof receivedData !== "object" || receivedData === null || Array.isArray(receivedData)) {
+        if (!isNonArrayObject(receivedData)) {
             let contentType = "";
             try {
                 const rawType = response.headers?.get?.("Content-Type");

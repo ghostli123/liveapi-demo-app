@@ -10001,3 +10001,298 @@ test("sendInitialSetupMessages()/_buildGenerationConfig(), webSocket.onclose, an
         assert.equal(proxyTagReads, 1);
     }
 });
+
+test("toFunctionDeclarations(), _functionDeclarations(), _responseModalities(), httpErrorDetail(), prepare(), and fetchJson() guard revoked and throwing Proxy arrays", async () => {
+    const makeRevoked = (target = []) => {
+        const pair = Proxy.revocable(target, {});
+        pair.revoke();
+        return pair.proxy;
+    };
+
+    // 1. _functionDeclarations(): revoked Proxy, throwing/non-finite length, throwing slot, revoked element.
+    {
+        const { GeminiLiveAPI: API } = loadScript("gemini-live-api.js", ["GeminiLiveAPI"]);
+
+        const apiRevoked = new API("ws://x/ws", "/api/control", "/api/post_endpoint");
+        apiRevoked.functionCallDefinition = makeRevoked([{ name: "fn" }]);
+        assert.deepEqual(plain(apiRevoked._functionDeclarations()), []);
+
+        const apiThrowingLen = new API("ws://x/ws", "/api/control", "/api/post_endpoint");
+        apiThrowingLen.functionCallDefinition = new Proxy([{ name: "fn" }], {
+            get(target, prop) {
+                if (prop === "length") throw new Error("fc length boom");
+                return Reflect.get(target, prop);
+            },
+        });
+        assert.deepEqual(plain(apiThrowingLen._functionDeclarations()), []);
+
+        const apiInfLen = new API("ws://x/ws", "/api/control", "/api/post_endpoint");
+        apiInfLen.functionCallDefinition = new Proxy([{ name: "fn" }], {
+            get(target, prop) {
+                if (prop === "length") return Infinity;
+                return Reflect.get(target, prop);
+            },
+        });
+        assert.deepEqual(plain(apiInfLen._functionDeclarations()), []);
+
+        const apiThrowingSlot = new API("ws://x/ws", "/api/control", "/api/post_endpoint");
+        apiThrowingSlot.functionCallDefinition = new Proxy([{ name: "bad" }, { name: "ok" }], {
+            get(target, prop) {
+                if (prop === "0") throw new Error("slot 0 boom");
+                return Reflect.get(target, prop);
+            },
+        });
+        assert.deepEqual(plain(apiThrowingSlot._functionDeclarations()), [{ name: "ok" }]);
+
+        const apiRevokedElem = new API("ws://x/ws", "/api/control", "/api/post_endpoint");
+        apiRevokedElem.functionCallDefinition = [makeRevoked({ name: "rev" }), { name: "ok" }];
+        assert.deepEqual(plain(apiRevokedElem._functionDeclarations()), [{ name: "ok" }]);
+    }
+
+    // 2. toFunctionDeclarations(): revoked Proxies across json, tools, entry, function, camel/snake wrappers,
+    //    and non-finite Proxy lengths.
+    {
+        const { GeminiLiveAPI: API } = loadScript("gemini-live-api.js", ["GeminiLiveAPI"]);
+        const api = new API("ws://x/ws", "/api/control", "/api/post_endpoint");
+
+        const topRevoked = makeRevoked([{ name: "fn" }]);
+        const topOut = API.toFunctionDeclarations(topRevoked);
+        assert.equal(topOut.length, 1);
+        assert.equal(topOut[0], topRevoked);
+        api.setFunctionCall(topOut);
+        assert.deepEqual(plain(api._functionDeclarations()), []);
+
+        const toolsRevoked = { tools: makeRevoked([{ name: "fn" }]) };
+        assert.equal(API.toFunctionDeclarations(toolsRevoked).length, 1);
+
+        const elemRevoked = makeRevoked({ name: "rev" });
+        const elemOut = API.toFunctionDeclarations([elemRevoked, { name: "keep" }]);
+        assert.equal(elemOut.length, 2);
+        assert.equal(elemOut[0], elemRevoked);
+        assert.deepEqual(plain(elemOut[1]), { name: "keep" });
+
+        const fnRevoked = makeRevoked({ name: "fn" });
+        const fnWrapper = { type: "function", function: fnRevoked };
+        const fnOut = API.toFunctionDeclarations(fnWrapper);
+        assert.equal(fnOut.length, 1);
+        assert.equal(fnOut[0], fnWrapper);
+
+        assert.deepEqual(
+            plain(
+                API.toFunctionDeclarations({
+                    functionDeclarations: makeRevoked([{ name: "a" }]),
+                    function_declarations: [{ name: "snake_ok" }],
+                })
+            ),
+            [{ name: "snake_ok" }]
+        );
+        assert.deepEqual(
+            plain(
+                API.toFunctionDeclarations({
+                    functionDeclarations: [{ name: "camel_ok" }],
+                    function_declarations: makeRevoked([{ name: "b" }]),
+                })
+            ),
+            [{ name: "camel_ok" }]
+        );
+
+        const infProxy = new Proxy([{ name: "fn" }], {
+            get(target, prop) {
+                if (prop === "length") return Infinity;
+                return Reflect.get(target, prop);
+            },
+        });
+        assert.deepEqual(plain(API.toFunctionDeclarations(infProxy)), []);
+    }
+
+    // 3. _responseModalities(), _buildGenerationConfig(), _buildAvatarConfig(), sendInitialSetupMessages():
+    //    revoked Proxy, throwing .includes, throwing .length/slot, and direct-arg Proxy safety.
+    {
+        const sent = [];
+        const ws = {
+            readyState: 1,
+            send(msg) {
+                sent.push(JSON.parse(msg));
+            },
+            close() {},
+        };
+        const initCalls = [];
+        const { GeminiLiveAPI: API } = loadScript("gemini-live-api.js", ["GeminiLiveAPI"], {
+            WebSocket: { OPEN: 1 },
+        });
+        const api = new API("ws://x/ws", "/api/control", "/api/post_endpoint");
+        api.setProjectId("proj-1");
+        api.setLocation("us-central1");
+        api.setModel("gemini-3.8-live");
+        api.setTransportMode("webrtc");
+        api.webRtcManager = {
+            async initiateSession(opts) {
+                initCalls.push(opts);
+                return "v=0\r\n";
+            },
+            close() {},
+        };
+        api.webSocket = ws;
+
+        const revokedMod = makeRevoked(["VIDEO"]);
+        api.responseModalities = revokedMod;
+        assert.deepEqual(plain(api._responseModalities()), []);
+        assert.deepEqual(plain(api._buildGenerationConfig().response_modalities), []);
+        assert.equal(api._buildAvatarConfig(), null);
+        assert.deepEqual(plain(api._buildGenerationConfig(revokedMod).response_modalities), []);
+        assert.equal(api._buildAvatarConfig(revokedMod), null);
+
+        const badIncludes = new Proxy(["AUDIO", "VIDEO"], {
+            get(target, prop) {
+                if (prop === "includes") throw new Error("includes getter boom");
+                return Reflect.get(target, prop);
+            },
+        });
+        api.responseModalities = badIncludes;
+        assert.deepEqual(plain(api._responseModalities()), ["AUDIO", "VIDEO"]);
+        assert.deepEqual(plain(api._buildAvatarConfig()), { avatar_name: "Piper" });
+        assert.deepEqual(plain(api._buildAvatarConfig(badIncludes)), { avatar_name: "Piper" });
+        await api.sendInitialSetupMessages(ws);
+        assert.deepEqual(plain(initCalls), [{ wantsVideo: true }]);
+        assert.equal(sent.length, 1);
+        assert.deepEqual(sent[0].setup.generation_config.response_modalities, ["AUDIO", "VIDEO"]);
+        assert.deepEqual(sent[0].setup.avatar_config, { avatar_name: "Piper" });
+
+        const partialSlotProxy = new Proxy(["BAD", "VIDEO"], {
+            get(target, prop) {
+                if (prop === "0") throw new Error("slot 0 boom");
+                return Reflect.get(target, prop);
+            },
+        });
+        api.responseModalities = partialSlotProxy;
+        assert.deepEqual(plain(api._responseModalities()), ["VIDEO"]);
+        assert.deepEqual(plain(api._buildAvatarConfig()), { avatar_name: "Piper" });
+    }
+
+    // 4. httpErrorDetail(), fetchJson(), postWithRetry(), and prepare(): revoked Proxies do not
+    //    throw TypeError or cause HTTP 4xx retries.
+    {
+        const { GeminiLiveAPI: API, httpErrorDetail } = loadScript(
+            "gemini-live-api.js",
+            ["GeminiLiveAPI", "httpErrorDetail"],
+            { AbortController, setTimeout, clearTimeout }
+        );
+        assert.equal(httpErrorDetail(makeRevoked({ error: "x" }), "  Bad Request "), "Bad Request");
+        assert.equal(httpErrorDetail({ error: makeRevoked({ message: "x" }) }, "Bad Request"), "Bad Request");
+
+        const http400Responses = [
+            // Revoked nested `error` field in JSON object.
+            () => ({
+                ok: false,
+                status: 400,
+                statusText: "Bad Request",
+                headers: { get: () => "application/json" },
+                json: async () => ({ error: makeRevoked({ message: "bad" }) }),
+            }),
+            // Top-level body revoked immediately after response.json() settles.
+            () => {
+                const pair = Proxy.revocable({ error: "bad" }, {});
+                return {
+                    get ok() {
+                        pair.revoke();
+                        return false;
+                    },
+                    status: 400,
+                    statusText: "Bad Request",
+                    headers: { get: () => "application/json" },
+                    json: async () => pair.proxy,
+                };
+            },
+        ];
+
+        for (const makeResponse of http400Responses) {
+            let fetches = 0;
+            const timers = [];
+            const { GeminiLiveAPI: FetchAPI } = loadScript("gemini-live-api.js", ["GeminiLiveAPI"], {
+                AbortController,
+                setTimeout: (fn, ms) => timers.push({ fn, ms, cleared: false }),
+                clearTimeout: (id) => {
+                    if (timers[id - 1]) timers[id - 1].cleared = true;
+                },
+                fetch: async () => {
+                    fetches++;
+                    return makeResponse();
+                },
+            });
+            const api = new FetchAPI("ws://x/ws", "/api/control", "/api/post_endpoint");
+            const err = await api
+                .postWithRetry("/api/control", { command: "connect" }, { attempts: 4 })
+                .then(
+                    () => null,
+                    (e) => e
+                );
+            assert.ok(err && typeof err === "object");
+            assert.equal(err.status, 400);
+            assert.equal(err.message, "HTTP 400: Bad Request");
+            assert.equal(fetches, 1);
+            assert.ok(timers.every((t) => t.cleared));
+        }
+
+        // fetchJson() with 200 OK whose body is revoked after response.json() reports non-JSON
+        // cleanly instead of throwing a raw Proxy IsArray TypeError.
+        const pair200 = Proxy.revocable({ project_id: "p1", idle_timeout_s: 30 }, {});
+        const { GeminiLiveAPI: OkAPI } = loadScript("gemini-live-api.js", ["GeminiLiveAPI"], {
+            AbortController,
+            setTimeout: () => 1,
+            clearTimeout: () => {},
+            fetch: async () => ({
+                get ok() {
+                    pair200.revoke();
+                    return true;
+                },
+                status: 200,
+                statusText: "OK",
+                headers: { get: () => "application/json" },
+                json: async () => pair200.proxy,
+            }),
+        });
+        const okApi = new OkAPI("ws://x/ws", "/api/control", "/api/post_endpoint");
+        await assert.rejects(
+            () => okApi.fetchJson("/api/control", { command: "connect" }),
+            /the server's reply wasn't JSON \(HTTP 200, application\/json\)/
+        );
+
+        // prepare() tolerates a control Proxy revoked after initBackendService() settles.
+        const pairCtrl = Proxy.revocable({ project_id: "p1", idle_timeout_s: 30 }, {});
+        const apiRevCtrl = new API("ws://x/ws", "/api/control", "/api/post_endpoint");
+        apiRevCtrl.setProjectId("existing-proj");
+        apiRevCtrl.initBackendService = async () => pairCtrl.proxy;
+        apiRevCtrl.setupFuncDeclarationToService = async () => {};
+        let attemptReads = 0;
+        Object.defineProperty(apiRevCtrl, "connectAttempt", {
+            configurable: true,
+            get() {
+                attemptReads++;
+                // Read 1: default arg; Read 2: before initBackendService; Read 3: right after await initBackendService.
+                if (attemptReads === 3) pairCtrl.revoke();
+                return 0;
+            },
+        });
+        const prepared = await apiRevCtrl.prepare();
+        assert.equal(prepared, true);
+        assert.equal(apiRevCtrl.projectId, "existing-proj");
+        assert.equal(apiRevCtrl.idleTimeoutMs, 0);
+
+        // prepare() also tolerates throwing project_id / idle_timeout_s getters on control object.
+        const throwingControl = {
+            get project_id() {
+                throw new Error("project_id boom");
+            },
+            get idle_timeout_s() {
+                throw new Error("idle_timeout_s boom");
+            },
+        };
+        const apiThrowCtrl = new API("ws://x/ws", "/api/control", "/api/post_endpoint");
+        apiThrowCtrl.setProjectId("keep-proj");
+        apiThrowCtrl.initBackendService = async () => throwingControl;
+        apiThrowCtrl.setupFuncDeclarationToService = async () => {};
+        assert.equal(await apiThrowCtrl.prepare(), true);
+        assert.equal(apiThrowCtrl.projectId, "keep-proj");
+        assert.equal(apiThrowCtrl.idleTimeoutMs, 0);
+    }
+});
