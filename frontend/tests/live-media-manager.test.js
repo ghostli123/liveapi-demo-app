@@ -15725,3 +15725,484 @@ test("LiveVideoOutputManager guards video.currentTime in trim helpers and chunkQ
         }
     }
 });
+
+test("G3RtcWebRtcManager.close, options readers, and startStatsPolling isolate hostile options, onSendersDropped, reports, and DOM writes", async () => {
+    // 1. G3RtcWebRtcManager.close() guards revoked Proxy, throwing-getter, and primitive options.
+    {
+        const makeDom = () => {
+            const elements = {
+                "webrtc-fps": { textContent: "24.0" },
+                "webrtc-packet-loss": { textContent: "7" },
+                "webrtc-state": { textContent: "connected" },
+            };
+            return {
+                elements,
+                document: {
+                    getElementById: (id) => elements[id] || null,
+                },
+            };
+        };
+
+        // 1a. Revoked Proxy options defaults keepLocalMedia=false and markClosed=true and completes teardown.
+        {
+            const { elements, document } = makeDom();
+            const { G3RtcWebRtcManager } = loadScript("live-media-manager.js", ["G3RtcWebRtcManager"], {
+                document,
+                clearInterval() {},
+                clearTimeout() {},
+                console: { log() {}, warn() {}, error() {} },
+            });
+            const videoEl = { srcObject: { id: "remote" } };
+            const rtc = new G3RtcWebRtcManager(videoEl);
+            let dcClosed = false;
+            let pcClosed = false;
+            let micStopped = false;
+            let videoDetached = false;
+            rtc.dataChannel = { close() { dcClosed = true; } };
+            rtc.pc = { close() { pcClosed = true; } };
+            rtc.remoteStream = { id: "remote" };
+            rtc.stopMicrophone = () => { micStopped = true; };
+            rtc.detachVideoStream = () => { videoDetached = true; };
+            const rev = Proxy.revocable({}, {});
+            rev.revoke();
+
+            rtc.close(rev.proxy);
+            assert.equal(dcClosed, true);
+            assert.equal(pcClosed, true);
+            assert.equal(micStopped, true);
+            assert.equal(videoDetached, true);
+            assert.equal(rtc.remoteStream, null);
+            assert.equal(videoEl.srcObject, null);
+            assert.equal(elements["webrtc-fps"].textContent, "--");
+            assert.equal(elements["webrtc-packet-loss"].textContent, "0");
+            assert.equal(elements["webrtc-state"].textContent, "closed");
+        }
+
+        // 1b. Throwing keepLocalMedia getter defaults to false while still reading markClosed=false.
+        {
+            const { elements, document } = makeDom();
+            const { G3RtcWebRtcManager } = loadScript("live-media-manager.js", ["G3RtcWebRtcManager"], {
+                document,
+                clearInterval() {},
+                clearTimeout() {},
+                console: { log() {}, warn() {}, error() {} },
+            });
+            const rtc = new G3RtcWebRtcManager(null);
+            let micStopped = false;
+            rtc.stopMicrophone = () => { micStopped = true; };
+            rtc.close({
+                get keepLocalMedia() {
+                    throw new Error("keepLocalMedia boom");
+                },
+                markClosed: false,
+            });
+            assert.equal(micStopped, true);
+            assert.equal(elements["webrtc-state"].textContent, "connected");
+        }
+
+        // 1c. Throwing markClosed getter defaults to true while honoring keepLocalMedia=true.
+        {
+            const { elements, document } = makeDom();
+            const { G3RtcWebRtcManager } = loadScript("live-media-manager.js", ["G3RtcWebRtcManager"], {
+                document,
+                clearInterval() {},
+                clearTimeout() {},
+                console: { log() {}, warn() {}, error() {} },
+            });
+            const rtc = new G3RtcWebRtcManager(null);
+            let micStopped = false;
+            let videoDetached = false;
+            rtc.stopMicrophone = () => { micStopped = true; };
+            rtc.detachVideoStream = () => { videoDetached = true; };
+            rtc.close({
+                keepLocalMedia: true,
+                get markClosed() {
+                    throw new Error("markClosed boom");
+                },
+            });
+            assert.equal(micStopped, false);
+            assert.equal(videoDetached, false);
+            assert.equal(elements["webrtc-state"].textContent, "closed");
+        }
+
+        // 1d. Primitive options fall back to defaults without throwing.
+        for (const badOpts of [false, 0, 123, "bad"]) {
+            const { elements, document } = makeDom();
+            const { G3RtcWebRtcManager } = loadScript("live-media-manager.js", ["G3RtcWebRtcManager"], {
+                document,
+                clearInterval() {},
+                clearTimeout() {},
+                console: { log() {}, warn() {}, error() {} },
+            });
+            const rtc = new G3RtcWebRtcManager(null);
+            rtc.remoteStream = { id: "remote" };
+            rtc.close(badOpts);
+            assert.equal(rtc.remoteStream, null);
+            assert.equal(elements["webrtc-state"].textContent, "closed");
+        }
+    }
+
+    // 2. G3RtcWebRtcManager.close() isolates hostile, null, non-iterable, throwing, and partial onSendersDropped.
+    {
+        const makeRtc = () => {
+            const elements = {
+                "webrtc-fps": { textContent: "30.0" },
+                "webrtc-packet-loss": { textContent: "5" },
+                "webrtc-state": { textContent: "connected" },
+            };
+            const { G3RtcWebRtcManager } = loadScript("live-media-manager.js", ["G3RtcWebRtcManager"], {
+                document: { getElementById: (id) => elements[id] || null },
+                clearInterval() {},
+                clearTimeout() {},
+                console: { log() {}, warn() {}, error() {} },
+            });
+            const videoEl = { srcObject: { id: "remote" } };
+            const rtc = new G3RtcWebRtcManager(videoEl);
+            rtc.remoteStream = { id: "remote" };
+            return { rtc, videoEl, elements };
+        };
+
+        // 2a. Null, primitive, non-iterable (with working clear), revoked Proxy, and throwing getter.
+        for (const setup of [
+            (rtc) => { rtc.onSendersDropped = null; },
+            (rtc) => { rtc.onSendersDropped = 42; },
+            (rtc) => {
+                const rev = Proxy.revocable(new Set(), {});
+                rev.revoke();
+                rtc.onSendersDropped = rev.proxy;
+            },
+            (rtc) => {
+                Object.defineProperty(rtc, "onSendersDropped", {
+                    configurable: true,
+                    get() {
+                        throw new Error("onSendersDropped getter boom");
+                    },
+                });
+            },
+        ]) {
+            const { rtc, videoEl, elements } = makeRtc();
+            setup(rtc);
+            rtc.close();
+            assert.equal(rtc.remoteStream, null);
+            assert.equal(videoEl.srcObject, null);
+            assert.equal(elements["webrtc-fps"].textContent, "--");
+            assert.equal(elements["webrtc-packet-loss"].textContent, "0");
+            assert.equal(elements["webrtc-state"].textContent, "closed");
+        }
+
+        {
+            const { rtc, videoEl, elements } = makeRtc();
+            let cleared = false;
+            rtc.onSendersDropped = {
+                clear() {
+                    cleared = true;
+                },
+            };
+            rtc.close();
+            assert.equal(cleared, true);
+            assert.equal(rtc.remoteStream, null);
+            assert.equal(videoEl.srcObject, null);
+            assert.equal(elements["webrtc-state"].textContent, "closed");
+        }
+
+        // 2b. One-shot this.onSendersDropped getter is read only once and still invokes and clears callbacks.
+        {
+            const { rtc, videoEl, elements } = makeRtc();
+            let cbCalls = 0;
+            const backingSet = new Set([() => { cbCalls++; }]);
+            let reads = 0;
+            Object.defineProperty(rtc, "onSendersDropped", {
+                configurable: true,
+                get() {
+                    reads++;
+                    return reads === 1 ? backingSet : undefined;
+                },
+            });
+            rtc.close();
+            assert.equal(reads, 1);
+            assert.equal(cbCalls, 1);
+            assert.equal(backingSet.size, 0);
+            assert.equal(rtc.remoteStream, null);
+            assert.equal(videoEl.srcObject, null);
+            assert.equal(elements["webrtc-state"].textContent, "closed");
+        }
+
+        // 2c. Partial-iteration error still runs yielded callbacks, calls clear(), and finishes teardown.
+        {
+            const { rtc, videoEl, elements } = makeRtc();
+            let cbCalls = 0;
+            let cleared = false;
+            rtc.onSendersDropped = {
+                [Symbol.iterator]() {
+                    let step = 0;
+                    return {
+                        next() {
+                            step++;
+                            if (step === 1) return { value: () => { cbCalls++; }, done: false };
+                            throw new Error("iterator boom");
+                        },
+                    };
+                },
+                clear() {
+                    cleared = true;
+                },
+            };
+            rtc.close();
+            assert.equal(cbCalls, 1);
+            assert.equal(cleared, true);
+            assert.equal(rtc.remoteStream, null);
+            assert.equal(videoEl.srcObject, null);
+            assert.equal(elements["webrtc-fps"].textContent, "--");
+            assert.equal(elements["webrtc-packet-loss"].textContent, "0");
+            assert.equal(elements["webrtc-state"].textContent, "closed");
+        }
+
+        // 2d. Throwing clear() still runs yielded callbacks and finishes teardown.
+        {
+            const { rtc, videoEl, elements } = makeRtc();
+            let cbCalls = 0;
+            const badSet = new Set([() => { cbCalls++; }]);
+            badSet.clear = () => {
+                throw new Error("clear boom");
+            };
+            rtc.onSendersDropped = badSet;
+            rtc.close();
+            assert.equal(cbCalls, 1);
+            assert.equal(rtc.remoteStream, null);
+            assert.equal(videoEl.srcObject, null);
+            assert.equal(elements["webrtc-fps"].textContent, "--");
+            assert.equal(elements["webrtc-packet-loss"].textContent, "0");
+            assert.equal(elements["webrtc-state"].textContent, "closed");
+        }
+    }
+
+    // 3. initiateSession(), startWebcam(), and startCapture() guard revoked Proxy and throwing-getter options.
+    {
+        // 3a. G3RtcWebRtcManager.initiateSession() defaults wantsVideo=true and calls close({ keepLocalMedia: true }).
+        for (const makeBadOpts of [
+            () => {
+                const rev = Proxy.revocable({}, {});
+                rev.revoke();
+                return rev.proxy;
+            },
+            () => ({
+                get wantsVideo() {
+                    throw new Error("wantsVideo boom");
+                },
+            }),
+        ]) {
+            const addedTransceivers = [];
+            class FakePC {
+                constructor() {
+                    this.iceGatheringState = "complete";
+                    this.localDescription = { sdp: "m=audio 9\r\na=mid:0\r\nm=video 9\r\na=mid:1\r\n" };
+                }
+                createDataChannel() {
+                    return { close() {} };
+                }
+                addTransceiver(kind, init) {
+                    const t = {
+                        kind,
+                        init,
+                        mid: String(addedTransceivers.length),
+                        sender: { replaceTrack: async () => {} },
+                        receiver: { track: {} },
+                    };
+                    addedTransceivers.push(t);
+                    return t;
+                }
+                async createOffer() {
+                    return { type: "offer", sdp: this.localDescription.sdp };
+                }
+                async setLocalDescription(desc) {
+                    this.localDescription = desc;
+                }
+                close() {}
+            }
+            const { G3RtcWebRtcManager } = loadScript("live-media-manager.js", ["G3RtcWebRtcManager"], {
+                RTCPeerConnection: FakePC,
+                MediaStream: class {
+                    constructor() {
+                        this.id = "remote-1";
+                    }
+                    addTrack() {}
+                },
+                document: { getElementById: () => null },
+                randomId: () => "uuid-1",
+                clearInterval() {},
+                clearTimeout() {},
+                console: { log() {}, warn() {}, error() {} },
+            });
+            const rtc = new G3RtcWebRtcManager(null);
+            const closeCalls = [];
+            const origClose = rtc.close.bind(rtc);
+            rtc.close = (opts) => {
+                closeCalls.push(opts);
+                return origClose(opts);
+            };
+            const offer = await rtc.initiateSession(makeBadOpts());
+            assert.equal(typeof offer, "string");
+            assert.deepEqual(JSON.parse(JSON.stringify(closeCalls)), [{ keepLocalMedia: true }]);
+            assert.equal(
+                addedTransceivers.some((t) => t.kind === "video" && t.init?.direction === "recvonly"),
+                true
+            );
+            rtc.close();
+        }
+
+        // 3b & 3c. LiveVideoManager.startWebcam() and LiveScreenManager.startCapture() default sendFrames=true.
+        for (const makeBadOpts of [
+            () => {
+                const rev = Proxy.revocable({}, {});
+                rev.revoke();
+                return rev.proxy;
+            },
+            () => ({
+                get sendFrames() {
+                    throw new Error("sendFrames boom");
+                },
+            }),
+        ]) {
+            let intervalStarts = 0;
+            const makeStream = () => {
+                const track = fakeTrack();
+                return { getTracks: () => [track], getVideoTracks: () => [track] };
+            };
+            const { LiveVideoManager, LiveScreenManager } = loadScript(
+                "live-media-manager.js",
+                ["LiveVideoManager", "LiveScreenManager"],
+                {
+                    navigator: {
+                        mediaDevices: {
+                            getUserMedia: async () => makeStream(),
+                            getDisplayMedia: async () => makeStream(),
+                        },
+                    },
+                    setInterval: () => ++intervalStarts,
+                    clearInterval() {},
+                    console: { log() {}, warn() {}, error() {} },
+                }
+            );
+            const cam = new LiveVideoManager(null, null);
+            assert.equal(await cam.startWebcam(makeBadOpts()), true);
+            assert.equal(intervalStarts, 1);
+            cam.stopWebcam();
+
+            const screen = new LiveScreenManager(null, null);
+            assert.equal(await screen.startCapture(makeBadOpts()), true);
+            assert.equal(intervalStarts, 2);
+            screen.stopCapture();
+        }
+    }
+
+    // 4. startStatsPolling() isolates per-report getter throws and per-element DOM throws.
+    {
+        // 4a. Throwing report getters and revoked Proxy reports do not drop subsequent valid reports.
+        {
+            let intervalFn = null;
+            let now = 1000;
+            const elements = {
+                "download-speed": { textContent: "stale" },
+                "upload-speed": { textContent: "stale" },
+                "webrtc-fps": { textContent: "stale" },
+                "webrtc-packet-loss": { textContent: "stale" },
+            };
+            const { G3RtcWebRtcManager } = loadScript("live-media-manager.js", ["G3RtcWebRtcManager"], {
+                performance: { now: () => now },
+                setInterval: (fn) => {
+                    intervalFn = fn;
+                    return 1;
+                },
+                clearInterval() {},
+                document: { getElementById: (id) => elements[id] || null },
+                console: { log() {}, warn() {}, error() {} },
+            });
+            const revReport = Proxy.revocable({}, {});
+            revReport.revoke();
+            const reports = [
+                {
+                    get type() {
+                        throw new Error("bad type getter");
+                    },
+                },
+                revReport.proxy,
+                {
+                    type: "inbound-rtp",
+                    get bytesReceived() {
+                        throw new Error("bad bytesReceived getter");
+                    },
+                },
+                {
+                    type: "inbound-rtp",
+                    kind: "video",
+                    bytesReceived: 2048,
+                    packetsLost: 3,
+                    framesPerSecond: 29.5,
+                },
+                {
+                    type: "outbound-rtp",
+                    bytesSent: 4096,
+                },
+            ];
+            const rtc = new G3RtcWebRtcManager(null);
+            rtc.pc = {
+                getStats: async () => reports,
+            };
+            rtc.startStatsPolling();
+            now = 2000;
+            await intervalFn();
+            assert.equal(rtc.lastBytesReceived, 2048);
+            assert.equal(rtc.lastBytesSent, 4096);
+            assert.equal(elements["download-speed"].textContent, "2.00");
+            assert.equal(elements["upload-speed"].textContent, "4.00");
+            assert.equal(elements["webrtc-fps"].textContent, "29.5");
+            assert.equal(elements["webrtc-packet-loss"].textContent, "3");
+        }
+
+        // 4b. Throwing #download-speed setter and throwing getElementById("upload-speed") still update remaining metrics.
+        {
+            let intervalFn = null;
+            let now = 1000;
+            const fpsEl = { textContent: "stale" };
+            const lossEl = { textContent: "stale" };
+            const { G3RtcWebRtcManager } = loadScript("live-media-manager.js", ["G3RtcWebRtcManager"], {
+                performance: { now: () => now },
+                setInterval: (fn) => {
+                    intervalFn = fn;
+                    return 1;
+                },
+                clearInterval() {},
+                document: {
+                    getElementById(id) {
+                        if (id === "download-speed") {
+                            return {
+                                set textContent(_v) {
+                                    throw new Error("download-speed setter boom");
+                                },
+                            };
+                        }
+                        if (id === "upload-speed") {
+                            throw new Error("upload-speed lookup boom");
+                        }
+                        if (id === "webrtc-fps") return fpsEl;
+                        if (id === "webrtc-packet-loss") return lossEl;
+                        return null;
+                    },
+                },
+                console: { log() {}, warn() {}, error() {} },
+            });
+            const rtc = new G3RtcWebRtcManager(null);
+            rtc.pc = {
+                getStats: async () => [
+                    { type: "inbound-rtp", kind: "video", bytesReceived: 2048, packetsLost: 2, framesPerSecond: 24 },
+                    { type: "outbound-rtp", bytesSent: 1024 },
+                ],
+            };
+            rtc.startStatsPolling();
+            now = 2000;
+            await intervalFn();
+            assert.equal(fpsEl.textContent, "24.0");
+            assert.equal(lossEl.textContent, "2");
+        }
+    }
+});

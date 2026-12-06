@@ -280,6 +280,27 @@ function readVideoCurrentTime(video) {
     }
 }
 
+/**
+ * Safely reads a boolean option property from `options`, returning
+ * `defaultValue` when `options` is nullish, non-object, a revoked Proxy, or
+ * its property getter throws or returns `undefined`.
+ * @param {unknown} options
+ * @param {string} key
+ * @param {boolean} defaultValue
+ * @returns {boolean}
+ */
+function readBooleanOption(options, key, defaultValue) {
+    if (!options || (typeof options !== "object" && typeof options !== "function")) {
+        return defaultValue;
+    }
+    try {
+        const value = /** @type {Record<string, unknown>} */ (options)[key];
+        return value === undefined ? defaultValue : Boolean(value);
+    } catch {
+        return defaultValue;
+    }
+}
+
 class LiveAudioOutputManager {
     constructor() {
         this.audioContext = null;
@@ -1361,7 +1382,7 @@ class LiveVideoManager extends LiveFrameSource {
      *     video track had already ended.
      */
     async startWebcam(options = {}) {
-        const { sendFrames = true } = options || {};
+        const sendFrames = readBooleanOption(options, "sendFrames", true);
         if (this.stream) {
             return true; // Already started
         }
@@ -1405,7 +1426,7 @@ class LiveScreenManager extends LiveFrameSource {
      *     track had already ended; the pick, or the picker's failure, is dropped.
      */
     async startCapture(options = {}) {
-        const { sendFrames = true } = options || {};
+        const sendFrames = readBooleanOption(options, "sendFrames", true);
         const generation = ++this.generation;
         let stream;
         try {
@@ -2575,7 +2596,7 @@ class G3RtcWebRtcManager {
 
     /** @param {{wantsVideo?: boolean} | null} [options] */
     async initiateSession(options = {}) {
-        const { wantsVideo = true } = options || {};
+        const wantsVideo = readBooleanOption(options, "wantsVideo", true);
         // Session resumption renegotiates; keep sending the same mic and camera.
         this.close({ keepLocalMedia: true });
 
@@ -3107,42 +3128,46 @@ class G3RtcWebRtcManager {
                 const forEach = stats ? stats.forEach : null;
                 if (typeof forEach === "function") {
                     forEach.call(stats, (report) => {
-                        if (!report || typeof report !== "object") return;
-                        const type = report.type;
-                        if (type === "inbound-rtp") {
-                            const received = report.bytesReceived;
-                            if (
-                                typeof received === "number" &&
-                                Number.isFinite(received) &&
-                                received >= 0
-                            ) {
-                                bytesReceived += received;
-                                hasBytesReceived = true;
-                            }
-                            const lost = report.packetsLost;
-                            if (typeof lost === "number" && Number.isFinite(lost)) {
-                                packetsLost += lost;
-                            }
-                            if (report.kind === "video") {
-                                const fps = report.framesPerSecond;
+                        try {
+                            if (!report || typeof report !== "object") return;
+                            const type = report.type;
+                            if (type === "inbound-rtp") {
+                                const received = report.bytesReceived;
                                 if (
-                                    typeof fps === "number" &&
-                                    Number.isFinite(fps) &&
-                                    fps >= 0
+                                    typeof received === "number" &&
+                                    Number.isFinite(received) &&
+                                    received >= 0
                                 ) {
-                                    framesPerSecond = fps;
+                                    bytesReceived += received;
+                                    hasBytesReceived = true;
+                                }
+                                const lost = report.packetsLost;
+                                if (typeof lost === "number" && Number.isFinite(lost)) {
+                                    packetsLost += lost;
+                                }
+                                if (report.kind === "video") {
+                                    const fps = report.framesPerSecond;
+                                    if (
+                                        typeof fps === "number" &&
+                                        Number.isFinite(fps) &&
+                                        fps >= 0
+                                    ) {
+                                        framesPerSecond = fps;
+                                    }
+                                }
+                            } else if (type === "outbound-rtp") {
+                                const sent = report.bytesSent;
+                                if (
+                                    typeof sent === "number" &&
+                                    Number.isFinite(sent) &&
+                                    sent >= 0
+                                ) {
+                                    bytesSent += sent;
+                                    hasBytesSent = true;
                                 }
                             }
-                        } else if (type === "outbound-rtp") {
-                            const sent = report.bytesSent;
-                            if (
-                                typeof sent === "number" &&
-                                Number.isFinite(sent) &&
-                                sent >= 0
-                            ) {
-                                bytesSent += sent;
-                                hasBytesSent = true;
-                            }
+                        } catch (reportErr) {
+                            console.warn("[WebRTC] stats report error:", reportErr);
                         }
                     });
                 }
@@ -3177,18 +3202,13 @@ class G3RtcWebRtcManager {
                 if (!Number.isFinite(packetsLost)) packetsLost = 0;
                 if (Number.isFinite(nowMs)) this.lastStatsTimeMs = nowMs;
 
-                const downEl = G3RtcWebRtcManager._getElementById("download-speed");
-                const upEl = G3RtcWebRtcManager._getElementById("upload-speed");
-                const fpsEl = G3RtcWebRtcManager._getElementById("webrtc-fps");
-                const lossEl = G3RtcWebRtcManager._getElementById("webrtc-packet-loss");
-
-                if (downEl) downEl.textContent = downKbps.toFixed(2);
-                if (upEl) upEl.textContent = upKbps.toFixed(2);
-                if (fpsEl) {
-                    fpsEl.textContent =
-                        framesPerSecond !== null ? framesPerSecond.toFixed(1) : "--";
-                }
-                if (lossEl) lossEl.textContent = String(packetsLost);
+                G3RtcWebRtcManager._setElementText("download-speed", downKbps.toFixed(2));
+                G3RtcWebRtcManager._setElementText("upload-speed", upKbps.toFixed(2));
+                G3RtcWebRtcManager._setElementText(
+                    "webrtc-fps",
+                    framesPerSecond !== null ? framesPerSecond.toFixed(1) : "--"
+                );
+                G3RtcWebRtcManager._setElementText("webrtc-packet-loss", String(packetsLost));
             } catch (err) {
                 console.warn("[WebRTC] stats polling error:", err);
             }
@@ -3242,7 +3262,8 @@ class G3RtcWebRtcManager {
      *     shows "n/a" there.
      */
     close(options = {}) {
-        const { keepLocalMedia = false, markClosed = true } = options || {};
+        const keepLocalMedia = readBooleanOption(options, "keepLocalMedia", false);
+        const markClosed = readBooleanOption(options, "markClosed", true);
         this.stopStatsPolling();
         this.clearConnectTimer();
         this.hasConnected = false;
@@ -3272,9 +3293,55 @@ class G3RtcWebRtcManager {
         }
         this.audioSender = null;
         this.videoSender = null;
-        const onSendersDropped = this.onSendersDropped;
-        const droppedCallbacks = Array.from(onSendersDropped);
-        onSendersDropped.clear();
+        /** @type {unknown} */
+        let onSendersDropped = null;
+        try {
+            onSendersDropped = this.onSendersDropped;
+        } catch (error) {
+            console.warn("[WebRTC] Error reading onSendersDropped:", error);
+        }
+        /** @type {unknown[]} */
+        const droppedCallbacks = [];
+        if (
+            onSendersDropped &&
+            (typeof onSendersDropped === "object" || typeof onSendersDropped === "function")
+        ) {
+            try {
+                const getIterator =
+                    /** @type {{ [Symbol.iterator]?: unknown }} */ (onSendersDropped)[
+                        Symbol.iterator
+                    ];
+                if (typeof getIterator === "function") {
+                    const iter = getIterator.call(onSendersDropped);
+                    if (iter && (typeof iter === "object" || typeof iter === "function")) {
+                        const next = /** @type {{ next?: unknown }} */ (iter).next;
+                        if (typeof next === "function") {
+                            while (true) {
+                                const step = next.call(iter);
+                                if (
+                                    !step ||
+                                    (typeof step !== "object" && typeof step !== "function") ||
+                                    step.done
+                                ) {
+                                    break;
+                                }
+                                droppedCallbacks.push(step.value);
+                            }
+                        }
+                    }
+                }
+            } catch (error) {
+                console.warn("[WebRTC] Error reading sender-dropped callbacks:", error);
+            }
+            try {
+                const clear = /** @type {{ clear?: unknown }} */ (onSendersDropped).clear;
+                if (typeof clear === "function") {
+                    clear.call(onSendersDropped);
+                }
+            } catch (error) {
+                console.warn("[WebRTC] Error clearing onSendersDropped:", error);
+            }
+        }
         this.remoteStream = null;
         for (const markDropped of droppedCallbacks) {
             try {
