@@ -254,6 +254,32 @@ function copyArrayItems(items, length) {
     return copy;
 }
 
+/**
+ * Normalizes a byte count to a non-negative finite number, returning `0` for
+ * `NaN`, non-finite, negative, or non-number values.
+ * @param {unknown} value
+ * @returns {number}
+ */
+function normalizeByteCount(value) {
+    return typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : 0;
+}
+
+/**
+ * Safely reads `video.currentTime`, returning `null` if the getter throws or
+ * produces a non-finite value.
+ * @param {HTMLVideoElement} video
+ * @returns {number | null}
+ */
+function readVideoCurrentTime(video) {
+    try {
+        const currentTime = video.currentTime;
+        return typeof currentTime === "number" && Number.isFinite(currentTime) ? currentTime : null;
+    } catch (e) {
+        console.warn("Error reading video currentTime:", e);
+        return null;
+    }
+}
+
 class LiveAudioOutputManager {
     constructor() {
         this.audioContext = null;
@@ -1990,7 +2016,7 @@ class LiveVideoOutputManager {
             return;
         }
         const maxQueuedBytes = parseByteLimit(this.maxQueuedBytes, MAX_QUEUED_VIDEO_BYTES);
-        const queuedBytes = this.queuedBytes;
+        const queuedBytes = normalizeByteCount(this.queuedBytes);
         if (queuedBytes + byteLength > maxQueuedBytes) {
             const initialized = this.initialized;
             const detail = initialized
@@ -2000,9 +2026,22 @@ class LiveVideoOutputManager {
             this.failPlayback(detail, userMessage);
             return;
         }
-        this.chunkQueue.push(arrayBuffer);
-        this.queuedBytes = queuedBytes + byteLength;
-        this.processQueue();
+        let chunkQueue = this.chunkQueue;
+        const queueLen = isArrayValue(chunkQueue) ? readArrayLength(chunkQueue) : null;
+        if (queueLen === null) {
+            chunkQueue = [];
+            this.chunkQueue = chunkQueue;
+        }
+        try {
+            chunkQueue.push(arrayBuffer);
+        } catch {
+            chunkQueue =
+                queueLen === null ? [arrayBuffer] : [...copyArrayItems(chunkQueue, queueLen), arrayBuffer];
+            this.chunkQueue = chunkQueue;
+        }
+        const nextQueuedBytes = (queueLen === null ? 0 : queuedBytes) + byteLength;
+        this.queuedBytes = nextQueuedBytes;
+        this.processQueue(chunkQueue, nextQueuedBytes);
     }
 
     /**
@@ -2012,7 +2051,14 @@ class LiveVideoOutputManager {
      */
     markUnplayable(detail) {
         this.unplayableDetail = detail;
-        if (this.chunkQueue.length > 0) this.failPlayback(detail, VIDEO_UNSUPPORTED_MESSAGE);
+        const chunkQueue = this.chunkQueue;
+        const queueLen = isArrayValue(chunkQueue) ? readArrayLength(chunkQueue) : null;
+        if (queueLen === null) {
+            this.chunkQueue = [];
+            this.queuedBytes = 0;
+            return;
+        }
+        if (queueLen > 0) this.failPlayback(detail, VIDEO_UNSUPPORTED_MESSAGE);
     }
 
     /**
@@ -2068,11 +2114,18 @@ class LiveVideoOutputManager {
         const bufferedLength = buffered.length;
         if (!Number.isInteger(bufferedLength) || bufferedLength <= 0) return false;
         const bufferStart = buffered.start(0);
-        const removeEnd = video.currentTime - keepSeconds;
+        const currentTime = readVideoCurrentTime(video);
+        if (currentTime === null) return false;
+        const removeEnd = currentTime - keepSeconds;
         return this._removeBufferRange(sb, bufferStart, removeEnd);
     }
 
-    processQueue() {
+    /**
+     * Trims back buffer if needed and appends the next queued chunk.
+     * @param {ArrayBuffer[] | null} [chunkQueue] - Already-read this.chunkQueue, if available.
+     * @param {number | null} [queuedBytes] - Already-read/updated this.queuedBytes, if available.
+     */
+    processQueue(chunkQueue = null, queuedBytes = null) {
         // mediaSource is set whenever sourceBuffer is.
         if (this.playbackFailed || !this.initialized) return;
         try {
@@ -2090,8 +2143,14 @@ class LiveVideoOutputManager {
             }
             // Trim in batches of VIDEO_BACK_BUFFER_S rather than on every append.
             if (this.trimBufferIfLarge(sourceBuffer)) return;
-            const chunkQueue = this.chunkQueue;
-            if (chunkQueue.length > 0) this.appendNextChunk(sourceBuffer, chunkQueue);
+            const queue = chunkQueue || this.chunkQueue;
+            const queueLen = isArrayValue(queue) ? readArrayLength(queue) : null;
+            if (queueLen === null) {
+                this.chunkQueue = [];
+                this.queuedBytes = 0;
+                return;
+            }
+            if (queueLen > 0) this.appendNextChunk(sourceBuffer, queue, queuedBytes);
         } catch (e) {
             // Besides a full buffer, the SourceBuffer only throws when it can't
             // take data any more (removed from its MediaSource, or the video
@@ -2104,27 +2163,59 @@ class LiveVideoOutputManager {
      * Appends the oldest queued chunk; a full buffer is trimmed and the chunk retried.
      * @param {SourceBuffer} sourceBuffer - this.sourceBuffer.
      * @param {ArrayBuffer[] | null} [chunkQueue] - Already-read this.chunkQueue, if available.
+     * @param {number | null} [queuedBytes] - Already-read/updated this.queuedBytes, if available.
      */
-    appendNextChunk(sourceBuffer, chunkQueue = null) {
-        const queue = chunkQueue || this.chunkQueue;
-        const chunk = queue.shift();
+    appendNextChunk(sourceBuffer, chunkQueue = null, queuedBytes = null) {
+        let queue = chunkQueue || this.chunkQueue;
+        const queueLen = isArrayValue(queue) ? readArrayLength(queue) : null;
+        if (queueLen === null) {
+            this.chunkQueue = [];
+            this.queuedBytes = 0;
+            return;
+        }
+        if (queueLen === 0) return;
+        let chunk;
+        try {
+            chunk = queue.shift();
+        } catch {
+            const copy = copyArrayItems(queue, queueLen);
+            chunk = copy.shift();
+            queue = copy;
+            this.chunkQueue = queue;
+        }
         if (!chunk) return;
-        const chunkBytes = chunk.byteLength;
-        const queuedBytes = Math.max(0, this.queuedBytes - chunkBytes);
-        this.queuedBytes = queuedBytes;
+        const chunkBytes = normalizeByteCount(chunk.byteLength);
+        const currentQueuedBytes = normalizeByteCount(typeof queuedBytes === "number" ? queuedBytes : this.queuedBytes);
+        const remainingQueuedBytes = Math.max(0, currentQueuedBytes - chunkBytes);
+        this.queuedBytes = remainingQueuedBytes;
         try {
             sourceBuffer.appendBuffer(chunk);
         } catch (e) {
             if (mediaErrorName(e) !== "QuotaExceededError") throw e;
             // Make room and retry the same chunk on updateend.
-            queue.unshift(chunk);
-            const restoredQueuedBytes = queuedBytes + chunkBytes;
+            try {
+                queue.unshift(chunk);
+            } catch {
+                const restLen = readArrayLength(queue);
+                queue = restLen === null ? [chunk] : [chunk, ...copyArrayItems(queue, restLen)];
+                this.chunkQueue = queue;
+            }
+            const restoredQueuedBytes = remainingQueuedBytes + chunkBytes;
             this.queuedBytes = restoredQueuedBytes;
             if (!this.trimBuffer(1, null, sourceBuffer) && !this.dropStaleBuffer(sourceBuffer)) {
                 console.error("Video buffer full and nothing to trim; dropping chunk.");
-                const dropped = queue.shift();
+                let dropped;
+                try {
+                    dropped = queue.shift();
+                } catch {
+                    const dropLen = readArrayLength(queue);
+                    const copy = dropLen === null ? [] : copyArrayItems(queue, dropLen);
+                    dropped = copy.shift();
+                    queue = copy;
+                    this.chunkQueue = queue;
+                }
                 if (dropped) {
-                    const droppedBytes = dropped === chunk ? chunkBytes : dropped.byteLength;
+                    const droppedBytes = dropped === chunk ? chunkBytes : normalizeByteCount(dropped.byteLength);
                     this.queuedBytes = Math.max(0, restoredQueuedBytes - droppedBytes);
                 }
             }
@@ -2184,10 +2275,10 @@ class LiveVideoOutputManager {
         const bufferedLength = buffered.length;
         if (!Number.isInteger(bufferedLength) || bufferedLength <= 0) return false;
         const bufferStart = buffered.start(0);
-        const currentTime = video.currentTime;
+        const currentTime = readVideoCurrentTime(video);
         if (
             !Number.isFinite(bufferStart) ||
-            !Number.isFinite(currentTime) ||
+            currentTime === null ||
             currentTime - bufferStart < 2 * VIDEO_BACK_BUFFER_S
         ) {
             return false;

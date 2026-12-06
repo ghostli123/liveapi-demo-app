@@ -15313,3 +15313,415 @@ test("LiveAudioInputManager and LiveVideoOutputManager guard revoked, throwing-l
         assert.equal(errors.length, 0);
     }
 });
+
+test("LiveVideoOutputManager guards video.currentTime in trim helpers and chunkQueue/queuedBytes across playback helpers", () => {
+    // 1. trimBufferIfLarge() and trimBuffer() guard throwing and non-finite video.currentTime getters.
+    {
+        let currentTimeValue = null;
+        let throwCurrentTime = true;
+        const warnings = [];
+        const errors = [];
+        const videoEl = {
+            get currentTime() {
+                if (throwCurrentTime) throw new Error("currentTime InvalidStateError");
+                return currentTimeValue;
+            },
+            set currentTime(_v) {
+                throw new Error("currentTime setter InvalidStateError");
+            },
+        };
+        const { LiveVideoOutputManager } = loadScript("live-media-manager.js", ["LiveVideoOutputManager"], {
+            atob,
+            document: { getElementById: (id) => (id === "video_player" ? videoEl : null) },
+            console: {
+                log() {},
+                warn: (...args) => warnings.push(args.join(" ")),
+                error: (...args) => errors.push(args.join(" ")),
+            },
+        });
+
+        // 1a. Throwing video.currentTime in trimBufferIfLarge() does not kill MSE playback.
+        const mgrA = new LiveVideoOutputManager();
+        const notificationsA = [];
+        mgrA.onPlaybackError = (msg) => notificationsA.push(msg);
+        mgrA.initialized = true;
+        mgrA.mediaSource = { readyState: "open" };
+        const appendedA = [];
+        mgrA.sourceBuffer = {
+            updating: false,
+            buffered: { length: 1, start: () => 0, end: () => 30 },
+            appendBuffer(buf) {
+                appendedA.push(buf);
+            },
+        };
+        mgrA.playVideoChunk(Buffer.from("abcd").toString("base64"), "video/mp4");
+        assert.equal(appendedA.length, 1);
+        assert.equal(mgrA.playbackFailed, false);
+        assert.deepEqual(notificationsA, []);
+        assert.ok(warnings.some((w) => w.includes("Error reading video currentTime:")));
+
+        // 1b. Throwing video.currentTime in trimBuffer() falls through to dropStaleBuffer() on QuotaExceededError.
+        const mgrB = new LiveVideoOutputManager();
+        const notificationsB = [];
+        mgrB.onPlaybackError = (msg) => notificationsB.push(msg);
+        mgrB.initialized = true;
+        mgrB.mediaSource = { readyState: "open" };
+        let lenCalls = 0;
+        const removedB = [];
+        mgrB.sourceBuffer = {
+            updating: false,
+            buffered: {
+                get length() {
+                    lenCalls++;
+                    return lenCalls === 1 ? 0 : 1;
+                },
+                start: () => 0,
+                end: () => 30,
+            },
+            remove(start, end) {
+                removedB.push([start, end]);
+            },
+            appendBuffer() {
+                throw Object.assign(new Error("quota"), { name: "QuotaExceededError" });
+            },
+        };
+        mgrB.playVideoChunk(Buffer.from("abcd").toString("base64"), "video/mp4");
+        assert.equal(removedB.length, 1);
+        assert.equal(removedB[0][0], 0);
+        assert.ok(removedB[0][1] > 0);
+        assert.equal(mgrB.playbackFailed, false);
+        assert.equal(mgrB.chunkQueue.length, 1);
+        assert.deepEqual(notificationsB, []);
+
+        // 1c. Non-finite / non-number video.currentTime returns false without calling remove().
+        throwCurrentTime = false;
+        let removeCalls = 0;
+        const sbC = {
+            buffered: { length: 1, start: () => 0, end: () => 30 },
+            remove() {
+                removeCalls++;
+            },
+        };
+        const mgrC = new LiveVideoOutputManager();
+        mgrC.sourceBuffer = sbC;
+        for (const bad of [NaN, Infinity, -Infinity, null, undefined, "25"]) {
+            currentTimeValue = bad;
+            assert.equal(mgrC.trimBuffer(-5), false);
+            assert.equal(mgrC.trimBufferIfLarge(), false);
+        }
+        assert.equal(removeCalls, 0);
+        assert.equal(errors.length, 0);
+    }
+
+    // 2. playVideoChunk() normalizes corrupted queuedBytes and guards revoked, throwing, frozen, and one-shot chunkQueue.
+    {
+        const errors = [];
+        const { LiveVideoOutputManager } = loadScript("live-media-manager.js", ["LiveVideoOutputManager"], {
+            atob,
+            document: { getElementById: () => null },
+            console: {
+                log() {},
+                warn() {},
+                error: (...args) => errors.push(args.join(" ")),
+            },
+        });
+
+        const payload16 = Buffer.from("1234567890123456").toString("base64");
+        const payload4 = Buffer.from("ABCD").toString("base64");
+
+        // 2a. Corrupted queuedBytes (NaN, negative, Infinity, non-number) cannot bypass maxQueuedBytes.
+        for (const badQueued of [NaN, -50, Infinity, -Infinity, "bad", null, undefined]) {
+            const mgr = new LiveVideoOutputManager();
+            mgr.maxQueuedBytes = 10;
+            mgr.queuedBytes = badQueued;
+            mgr.playVideoChunk(payload16, "video/mp4");
+            assert.equal(mgr.playbackFailed, true);
+            assert.equal(mgr.chunkQueue.length, 0);
+            assert.equal(mgr.queuedBytes, 0);
+        }
+
+        // 2b. Within-limit chunk heals corrupted queuedBytes to byteLength.
+        for (const badQueued of [NaN, -50, Infinity, "bad"]) {
+            const mgr = new LiveVideoOutputManager();
+            mgr.maxQueuedBytes = 100;
+            mgr.queuedBytes = badQueued;
+            mgr.playVideoChunk(payload4, "video/mp4");
+            assert.equal(mgr.playbackFailed, false);
+            assert.equal(mgr.chunkQueue.length, 1);
+            assert.equal(mgr.queuedBytes, 4);
+        }
+
+        // 2c. Revoked Proxy, non-array, throwing-length, and NaN-length chunkQueue reset cleanly without leaking queuedBytes.
+        const badQueues = [
+            () => {
+                const rev = Proxy.revocable([], {});
+                rev.revoke();
+                return rev.proxy;
+            },
+            () => null,
+            () => ({ length: 1 }),
+            () =>
+                new Proxy([], {
+                    get(target, prop, recv) {
+                        if (prop === "length") throw new Error("len boom");
+                        return Reflect.get(target, prop, recv);
+                    },
+                }),
+            () =>
+                new Proxy([], {
+                    get(target, prop, recv) {
+                        if (prop === "length") return NaN;
+                        return Reflect.get(target, prop, recv);
+                    },
+                }),
+        ];
+        for (const makeBad of badQueues) {
+            const mgr = new LiveVideoOutputManager();
+            mgr.maxQueuedBytes = 100;
+            mgr.queuedBytes = 50;
+            mgr.chunkQueue = makeBad();
+            mgr.playVideoChunk(payload4, "video/mp4");
+            assert.equal(mgr.playbackFailed, false);
+            assert.equal(mgr.chunkQueue.length, 1);
+            assert.equal(mgr.chunkQueue[0].byteLength, 4);
+            assert.equal(mgr.queuedBytes, 4);
+        }
+
+        // 2d. Frozen chunkQueue preserves prior chunks when push() throws.
+        {
+            const mgr = new LiveVideoOutputManager();
+            const prior = new Uint8Array([1, 2]).buffer;
+            mgr.queuedBytes = 2;
+            mgr.chunkQueue = Object.freeze([prior]);
+            mgr.playVideoChunk(payload4, "video/mp4");
+            assert.equal(mgr.chunkQueue.length, 2);
+            assert.equal(mgr.chunkQueue[0], prior);
+            assert.equal(mgr.chunkQueue[1].byteLength, 4);
+            assert.equal(mgr.queuedBytes, 6);
+        }
+
+        // 2e. One-shot chunkQueue and queuedBytes getters across playVideoChunk() -> processQueue() -> appendNextChunk().
+        {
+            const mgr = new LiveVideoOutputManager();
+            const notifications = [];
+            mgr.onPlaybackError = (msg) => notifications.push(msg);
+            mgr.initialized = true;
+            mgr.mediaSource = { readyState: "open" };
+            const appended = [];
+            mgr.sourceBuffer = {
+                updating: false,
+                buffered: { length: 0 },
+                appendBuffer(buf) {
+                    appended.push(buf);
+                },
+            };
+            const backingQueue = [];
+            let cqReads = 0;
+            Object.defineProperty(mgr, "chunkQueue", {
+                configurable: true,
+                get() {
+                    cqReads++;
+                    return cqReads === 1 ? backingQueue : undefined;
+                },
+                set() {},
+            });
+            let qbReads = 0;
+            const qbWrites = [];
+            Object.defineProperty(mgr, "queuedBytes", {
+                configurable: true,
+                get() {
+                    qbReads++;
+                    return qbReads === 1 ? 10 : undefined;
+                },
+                set(v) {
+                    qbWrites.push(v);
+                },
+            });
+            mgr.playVideoChunk(payload4, "video/mp4");
+            assert.equal(cqReads, 1);
+            assert.equal(qbReads, 1);
+            assert.deepEqual(qbWrites, [14, 10]);
+            assert.equal(appended.length, 1);
+            assert.equal(appended[0].byteLength, 4);
+            assert.equal(backingQueue.length, 0);
+            assert.equal(mgr.playbackFailed, false);
+            assert.deepEqual(notifications, []);
+        }
+    }
+
+    // 3. markUnplayable() guards revoked, non-array, and invalid-length chunkQueue.
+    {
+        const { LiveVideoOutputManager } = loadScript("live-media-manager.js", ["LiveVideoOutputManager"], {
+            atob,
+            document: { getElementById: () => null },
+            console: { log() {}, warn() {}, error() {} },
+        });
+        for (const makeBad of [
+            () => {
+                const rev = Proxy.revocable([], {});
+                rev.revoke();
+                return rev.proxy;
+            },
+            () => null,
+            () =>
+                new Proxy([], {
+                    get(target, prop, recv) {
+                        if (prop === "length") throw new Error("markUnplayable len boom");
+                        return Reflect.get(target, prop, recv);
+                    },
+                }),
+            () =>
+                new Proxy([], {
+                    get(target, prop, recv) {
+                        if (prop === "length") return -1;
+                        return Reflect.get(target, prop, recv);
+                    },
+                }),
+        ]) {
+            const mgr = new LiveVideoOutputManager();
+            const notifications = [];
+            mgr.onPlaybackError = (msg) => notifications.push(msg);
+            mgr.chunkQueue = makeBad();
+            mgr.queuedBytes = 20;
+            mgr.markUnplayable("bad codec");
+            assert.equal(mgr.unplayableDetail, "bad codec");
+            assert.equal(mgr.playbackFailed, false);
+            assert.equal(mgr.chunkQueue.length, 0);
+            assert.equal(mgr.queuedBytes, 0);
+            // Next video chunk still reports unplayable cleanly.
+            mgr.playVideoChunk(Buffer.from("ABCD").toString("base64"), "video/mp4");
+            assert.equal(mgr.playbackFailed, true);
+            assert.equal(notifications.length, 1);
+        }
+    }
+
+    // 4. processQueue() and appendNextChunk() guard corrupted chunkQueue/queuedBytes and frozen/throwing arrays.
+    {
+        const { LiveVideoOutputManager } = loadScript("live-media-manager.js", ["LiveVideoOutputManager"], {
+            atob,
+            document: { getElementById: () => null },
+            console: { log() {}, warn() {}, error() {} },
+        });
+
+        // 4a. processQueue() resets revoked/throwing-length chunkQueue without failing playback.
+        for (const makeBad of [
+            () => {
+                const rev = Proxy.revocable([], {});
+                rev.revoke();
+                return rev.proxy;
+            },
+            () => null,
+            () =>
+                new Proxy([], {
+                    get(target, prop, recv) {
+                        if (prop === "length") throw new Error("pq len boom");
+                        return Reflect.get(target, prop, recv);
+                    },
+                }),
+        ]) {
+            const mgr = new LiveVideoOutputManager();
+            mgr.initialized = true;
+            mgr.mediaSource = { readyState: "open" };
+            mgr.sourceBuffer = { updating: false, buffered: { length: 0 }, appendBuffer() {} };
+            mgr.chunkQueue = makeBad();
+            mgr.queuedBytes = 12;
+            mgr.processQueue();
+            assert.equal(mgr.playbackFailed, false);
+            assert.equal(mgr.chunkQueue.length, 0);
+            assert.equal(mgr.queuedBytes, 0);
+        }
+
+        // 4b. appendNextChunk() heals NaN/negative/Infinity queuedBytes on normal dequeue and QuotaExceededError.
+        for (const badQueued of [NaN, -10, Infinity, "bad"]) {
+            const mgr = new LiveVideoOutputManager();
+            mgr.initialized = true;
+            mgr.mediaSource = { readyState: "open" };
+            const appended = [];
+            mgr.sourceBuffer = {
+                updating: false,
+                buffered: { length: 0 },
+                appendBuffer(buf) {
+                    appended.push(buf);
+                },
+            };
+            mgr.chunkQueue = [new ArrayBuffer(8)];
+            mgr.queuedBytes = badQueued;
+            mgr.processQueue();
+            assert.equal(appended.length, 1);
+            assert.equal(mgr.queuedBytes, 0);
+        }
+
+        {
+            const mgr = new LiveVideoOutputManager();
+            mgr.chunkQueue = [new ArrayBuffer(8)];
+            mgr.queuedBytes = NaN;
+            mgr.trimBuffer = () => true;
+            mgr.appendNextChunk({
+                appendBuffer() {
+                    throw Object.assign(new Error("quota"), { name: "QuotaExceededError" });
+                },
+            });
+            assert.equal(mgr.chunkQueue.length, 1);
+            assert.equal(mgr.queuedBytes, 8);
+        }
+
+        // 4c. Direct appendNextChunk() resets revoked/throwing-length chunkQueue without throwing.
+        {
+            const mgr = new LiveVideoOutputManager();
+            const rev = Proxy.revocable([], {});
+            rev.revoke();
+            mgr.chunkQueue = rev.proxy;
+            mgr.queuedBytes = 16;
+            mgr.appendNextChunk({ appendBuffer() {} });
+            assert.equal(mgr.chunkQueue.length, 0);
+            assert.equal(mgr.queuedBytes, 0);
+        }
+
+        // 4d. Frozen chunkQueue in processQueue()/appendNextChunk() shifts cleanly and recovers on QuotaExceededError.
+        {
+            const mgr = new LiveVideoOutputManager();
+            const chunkA = new Uint8Array([1, 2, 3, 4]).buffer;
+            const chunkB = new Uint8Array([5, 6]).buffer;
+            mgr.chunkQueue = Object.freeze([chunkA, chunkB]);
+            mgr.queuedBytes = 6;
+            const appended = [];
+            mgr.appendNextChunk({
+                appendBuffer(buf) {
+                    appended.push(buf);
+                },
+            });
+            assert.deepEqual(appended, [chunkA]);
+            assert.equal(mgr.chunkQueue.length, 1);
+            assert.equal(mgr.chunkQueue[0], chunkB);
+            assert.equal(mgr.queuedBytes, 2);
+        }
+
+        // 4e. Proxy throwing on unshift() and drop-path shift() recovers cleanly during QuotaExceededError.
+        {
+            const mgr = new LiveVideoOutputManager();
+            const chunkA = new Uint8Array([1, 2, 3, 4]).buffer;
+            const chunkB = new Uint8Array([5, 6]).buffer;
+            mgr.chunkQueue = new Proxy([chunkA, chunkB], {
+                get(target, prop, recv) {
+                    if (prop === "unshift") {
+                        return () => {
+                            throw new Error("unshift boom");
+                        };
+                    }
+                    return Reflect.get(target, prop, recv);
+                },
+            });
+            mgr.queuedBytes = 6;
+            mgr.trimBuffer = () => true;
+            mgr.appendNextChunk({
+                appendBuffer() {
+                    throw Object.assign(new Error("quota"), { name: "QuotaExceededError" });
+                },
+            });
+            assert.equal(mgr.chunkQueue.length, 2);
+            assert.equal(mgr.chunkQueue[0], chunkA);
+            assert.equal(mgr.chunkQueue[1], chunkB);
+            assert.equal(mgr.queuedBytes, 6);
+        }
+    }
+});
