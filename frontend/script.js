@@ -461,7 +461,7 @@ function loadSavedSettings() {
         const getItem = storage ? storage.getItem : null;
         if (storage && typeof getItem === "function") {
             const parsed = JSON.parse(getItem.call(storage, SETTINGS_KEY) ?? "null");
-            if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+            if (isNonArrayObject(parsed)) {
                 saved = parsed;
             }
         }
@@ -1854,6 +1854,21 @@ function isArrayValue(value) {
 }
 
 /**
+ * Returns `true` when `value` is a non-null, non-array object (returning
+ * `false` for revoked Proxies instead of throwing from `Array.isArray()`).
+ * @param {unknown} value
+ * @returns {value is Record<string, unknown>}
+ */
+function isNonArrayObject(value) {
+    if (!value || typeof value !== "object") return false;
+    try {
+        return !Array.isArray(value);
+    } catch {
+        return false;
+    }
+}
+
+/**
  * Reads an array-like object's `.length` once and returns a validated
  * non-negative integer, or 0 if missing/invalid/throwing.
  * @param {unknown} items
@@ -2270,7 +2285,7 @@ function readUsageCount(usage, camelKey, snakeKey) {
 }
 
 function showUsage(usage) {
-    if (!usage || typeof usage !== "object" || Array.isArray(usage)) return;
+    if (!isNonArrayObject(usage)) return;
     const prompt = readUsageCount(usage, "promptTokenCount", "prompt_token_count");
     const total = readUsageCount(usage, "totalTokenCount", "total_token_count");
     AppUI.setText("usage-tokens", `${prompt.toLocaleString()} in / ${total.toLocaleString()} total`);
@@ -3476,12 +3491,19 @@ async function getAvailableDevices(deviceType, fallbackName) {
             return [];
         }
         const allDevices = await enumerateDevices.call(mediaDevices);
-        if (!Array.isArray(allDevices)) {
+        if (!isArrayValue(allDevices)) {
             return [];
         }
         /** @type {{id: string, name: string}[]} */
         const devices = [];
-        for (const device of allDevices) {
+        const deviceCount = arrayLength(allDevices);
+        for (let i = 0; i < deviceCount; i++) {
+            let device;
+            try {
+                device = allDevices[i];
+            } catch {
+                continue;
+            }
             if (!device || typeof device !== "object") continue;
             let kind;
             let deviceId;
@@ -3685,6 +3707,9 @@ function setAppStatus(status) {
                             if (line && typeof appendToLine === "function") {
                                 /** @type {((url: string) => void) | null | undefined} */
                                 let revokeObjectURL;
+                                /** @type {unknown} */
+                                let savedLinks = null;
+                                let savedLinksLoaded = false;
                                 for (let i = 0; i < recordingCount; i++) {
                                     /** @type {string | null} */
                                     let url = null;
@@ -3701,22 +3726,47 @@ function setAppStatus(status) {
                                         appendToLine.call(line, " ", link);
                                         appended = true;
                                         try {
-                                            if (!Array.isArray(ChatState.savedVideoLinks)) {
-                                                ChatState.savedVideoLinks = [];
+                                            if (!savedLinksLoaded) {
+                                                savedLinksLoaded = true;
+                                                savedLinks = readProp(ChatState, "savedVideoLinks");
                                             }
-                                            ChatState.savedVideoLinks.push(link);
-                                        } catch {
-                                            try {
-                                                const existing = Array.isArray(ChatState.savedVideoLinks)
-                                                    ? ChatState.savedVideoLinks
-                                                    : [];
-                                                ChatState.savedVideoLinks = [...existing, link];
-                                            } catch (trackError) {
-                                                console.error(
-                                                    "Failed to track saved avatar video link:",
-                                                    trackError
-                                                );
+                                            if (!isArrayValue(savedLinks)) {
+                                                const nextLinks = [link];
+                                                ChatState.savedVideoLinks = nextLinks;
+                                                savedLinks = nextLinks;
+                                            } else {
+                                                let pushed = false;
+                                                try {
+                                                    const pushFn = readProp(savedLinks, "push");
+                                                    if (typeof pushFn === "function") {
+                                                        pushFn.call(savedLinks, link);
+                                                        pushed = true;
+                                                    }
+                                                } catch {
+                                                    // Fall back to replacing frozen/read-only array below.
+                                                }
+                                                if (!pushed) {
+                                                    /** @type {HTMLAnchorElement[]} */
+                                                    const existing = [];
+                                                    const existingCount = arrayLength(savedLinks);
+                                                    for (let j = 0; j < existingCount; j++) {
+                                                        try {
+                                                            if (j in /** @type {object} */ (savedLinks)) {
+                                                                existing.push(
+                                                                    /** @type {HTMLAnchorElement[]} */ (savedLinks)[j]
+                                                                );
+                                                            }
+                                                        } catch {
+                                                            // Skip unreadable savedVideoLinks slot.
+                                                        }
+                                                    }
+                                                    existing.push(link);
+                                                    ChatState.savedVideoLinks = existing;
+                                                    savedLinks = existing;
+                                                }
                                             }
+                                        } catch (trackError) {
+                                            console.error("Failed to track saved avatar video link:", trackError);
                                         }
                                     } catch (error) {
                                         if (url && !appended) {
@@ -3787,7 +3837,9 @@ function releaseSavedVideoLinks() {
     } catch {
         // Ignore unwritable ChatState.savedVideoLinks.
     }
-    if (!Array.isArray(links)) return;
+    if (!isArrayValue(links)) return;
+    const length = arrayLength(links);
+    if (!length) return;
     /** @type {typeof URL | null} */
     let urlApi = null;
     /** @type {((url: string) => void) | null} */
@@ -3804,17 +3856,12 @@ function releaseSavedVideoLinks() {
     } catch {
         // Continue expiring links even when URL / URL.revokeObjectURL lookup throws.
     }
-    let length;
-    try {
-        length = links.length;
-    } catch {
-        return;
-    }
+    const linkList = /** @type {unknown[]} */ (links);
     for (let i = 0; i < length; i++) {
         /** @type {HTMLAnchorElement | null} */
         let link;
         try {
-            link = links[i];
+            link = /** @type {HTMLAnchorElement | null} */ (linkList[i]);
         } catch {
             continue;
         }

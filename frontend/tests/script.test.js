@@ -18559,3 +18559,275 @@ test("setModalOpen(), addBrandedVoice(), and setMaterialSelect() use single guar
         assert.ok(errors.some((e) => e.includes("Failed to read select option") && e.includes("slot 0 boom")));
     }
 });
+
+test('showUsage(), releaseSavedVideoLinks(), setAppStatus("disconnected"), and getAvailableDevices() guard Proxies and savedVideoLinks reads', async () => {
+    // 1. showUsage() ignores revoked object/array Proxies without throwing or clobbering #usage-tokens.
+    {
+        const { context, element } = loadApp();
+        element("usage-tokens").textContent = "12 in / 34 total";
+
+        const revokedObj = Proxy.revocable({ promptTokenCount: 1, totalTokenCount: 2 }, {});
+        revokedObj.revoke();
+        assert.doesNotThrow(() => context.showUsage(revokedObj.proxy));
+        assert.equal(element("usage-tokens").textContent, "12 in / 34 total");
+
+        const revokedArr = Proxy.revocable([], {});
+        revokedArr.revoke();
+        assert.doesNotThrow(() => context.showUsage(revokedArr.proxy));
+        assert.equal(element("usage-tokens").textContent, "12 in / 34 total");
+    }
+
+    // 2. releaseSavedVideoLinks() ignores revoked Proxies and non-finite Proxy lengths and resets savedVideoLinks.
+    {
+        const { context } = loadApp();
+
+        const revokedLinks = Proxy.revocable([], {});
+        revokedLinks.revoke();
+        context.ChatState.savedVideoLinks = revokedLinks.proxy;
+        assert.doesNotThrow(() => context.releaseSavedVideoLinks());
+        assert.equal(Array.isArray(context.ChatState.savedVideoLinks), true);
+        assert.equal(context.ChatState.savedVideoLinks.length, 0);
+
+        const infiniteLinks = new Proxy([], {
+            get(target, prop, receiver) {
+                if (prop === "length") return Infinity;
+                return Reflect.get(target, prop, receiver);
+            },
+        });
+        context.ChatState.savedVideoLinks = infiniteLinks;
+        assert.doesNotThrow(() => context.releaseSavedVideoLinks());
+        assert.equal(Array.isArray(context.ChatState.savedVideoLinks), true);
+        assert.equal(context.ChatState.savedVideoLinks.length, 0);
+    }
+
+    // 3. setAppStatus("disconnected") reads ChatState.savedVideoLinks once per disconnect, handles
+    //    one-shot frozen getters, revoked Proxies, throwing iterators/slots, and throwing getters.
+    {
+        const makeDisconnectApp = (errors = []) => {
+            const revoked = [];
+            const lines = [];
+            const app = loadApp({
+                console: { error: (...a) => errors.push(a.join(" ")), warn() {}, log() {} },
+                URL: {
+                    createObjectURL: (blob) => `blob:${blob}`,
+                    revokeObjectURL: (url) => revoked.push(url),
+                },
+            });
+            app.element("text-chat").appendChild = (node) => {
+                node.children = [];
+                node.append = (...items) => node.children.push(...items.filter((x) => typeof x !== "string"));
+                lines.push(node);
+            };
+            app.context.AppState.liveVideoOutputManager = {
+                getRecordings: () => ["p1", "p2"],
+                clearRecordedChunks() {},
+            };
+            return { ...app, revoked, lines, errors };
+        };
+
+        // 3a. Normal mutable savedVideoLinks is read once across both parts and keeps prior link.
+        {
+            const { context, errors, lines } = makeDisconnectApp();
+            const existing = { href: "blob:old" };
+            const backing = [existing];
+            let reads = 0;
+            Object.defineProperty(context.ChatState, "savedVideoLinks", {
+                configurable: true,
+                get() {
+                    reads++;
+                    return backing;
+                },
+                set() {
+                    throw new Error("unexpected setter");
+                },
+            });
+            assert.doesNotThrow(() => context.setAppStatus("disconnected"));
+            assert.equal(errors.length, 0);
+            assert.equal(reads, 1);
+            assert.equal(backing.length, 3);
+            assert.equal(backing[0], existing);
+            assert.deepEqual(
+                backing.slice(1).map((l) => l.href),
+                ["blob:p1", "blob:p2"]
+            );
+            assert.equal(lines[0].children.length, 2);
+        }
+
+        // 3b. One-shot frozen getter preserves existing link plus both new parts with 1 read.
+        {
+            const { context, errors } = makeDisconnectApp();
+            const existing = { href: "blob:old" };
+            const frozenInitial = Object.freeze([existing]);
+            let reads = 0;
+            let stored = null;
+            Object.defineProperty(context.ChatState, "savedVideoLinks", {
+                configurable: true,
+                get() {
+                    reads++;
+                    return reads === 1 ? frozenInitial : undefined;
+                },
+                set(value) {
+                    stored = value;
+                },
+            });
+            assert.doesNotThrow(() => context.setAppStatus("disconnected"));
+            assert.equal(errors.length, 0);
+            assert.equal(reads, 1);
+            assert.ok(Array.isArray(stored));
+            assert.equal(stored.length, 3);
+            assert.equal(stored[0], existing);
+            assert.deepEqual(
+                plainJson(stored.slice(1).map((l) => l.href)),
+                ["blob:p1", "blob:p2"]
+            );
+        }
+
+        // 3c. Revoked Proxy in ChatState.savedVideoLinks resets cleanly and tracks both parts.
+        {
+            const { context, errors } = makeDisconnectApp();
+            const revokedLinks = Proxy.revocable([], {});
+            revokedLinks.revoke();
+            context.ChatState.savedVideoLinks = revokedLinks.proxy;
+            assert.doesNotThrow(() => context.setAppStatus("disconnected"));
+            assert.equal(errors.length, 0);
+            assert.equal(Array.isArray(context.ChatState.savedVideoLinks), true);
+            assert.equal(context.ChatState.savedVideoLinks.length, 2);
+        }
+
+        // 3d. Unpushable Proxy with throwing Symbol.iterator and throwing slot 0 keeps slot 1 + new parts.
+        {
+            const { context, errors } = makeDisconnectApp();
+            const validOld = { href: "blob:keep" };
+            const hostileSaved = new Proxy([{ href: "blob:bad" }, validOld], {
+                get(target, prop, receiver) {
+                    if (prop === "push") {
+                        return () => {
+                            throw new Error("push boom");
+                        };
+                    }
+                    if (prop === Symbol.iterator) throw new Error("iter boom");
+                    if (prop === "0") throw new Error("slot 0 boom");
+                    return Reflect.get(target, prop, receiver);
+                },
+            });
+            context.ChatState.savedVideoLinks = hostileSaved;
+            assert.doesNotThrow(() => context.setAppStatus("disconnected"));
+            assert.equal(errors.length, 0);
+            assert.equal(context.ChatState.savedVideoLinks.length, 3);
+            assert.equal(context.ChatState.savedVideoLinks[0], validOld);
+            assert.deepEqual(
+                plainJson(context.ChatState.savedVideoLinks.slice(1).map((l) => l.href)),
+                ["blob:p1", "blob:p2"]
+            );
+        }
+
+        // 3e. Throwing ChatState.savedVideoLinks getter with normal setter still tracks both parts.
+        {
+            const { context, errors } = makeDisconnectApp();
+            let stored = null;
+            Object.defineProperty(context.ChatState, "savedVideoLinks", {
+                configurable: true,
+                get() {
+                    throw new Error("getter boom");
+                },
+                set(value) {
+                    stored = value;
+                },
+            });
+            assert.doesNotThrow(() => context.setAppStatus("disconnected"));
+            assert.equal(errors.length, 0);
+            assert.ok(Array.isArray(stored));
+            assert.equal(stored.length, 2);
+        }
+    }
+
+    // 4. getAvailableDevices() guards revoked Proxies, throwing Symbol.iterator, one-shot length,
+    //    throwing slots, and non-finite lengths.
+    {
+        // 4a. Proxy revoked right before Array.isArray() returns [] cleanly without logging an error.
+        {
+            const errors = [];
+            let revokeDevices = () => {};
+            const rev = Proxy.revocable([], {
+                get(target, prop, receiver) {
+                    if (prop === "then") {
+                        revokeDevices();
+                        return undefined;
+                    }
+                    return Reflect.get(target, prop, receiver);
+                },
+            });
+            revokeDevices = rev.revoke;
+            const { context } = loadApp({
+                console: { error: (...a) => errors.push(a.join(" ")), warn() {}, log() {} },
+                navigator: {
+                    mediaDevices: {
+                        enumerateDevices: () => rev.proxy,
+                    },
+                },
+            });
+            assert.deepEqual(plainJson(await context.getAvailableDevices("videoinput", "Camera")), []);
+            assert.equal(errors.length, 0);
+        }
+
+        // 4b. Proxy with throwing Symbol.iterator, one-shot length, and throwing slot 1 returns slots 0 and 2.
+        {
+            const errors = [];
+            let lenReads = 0;
+            const hostileDevices = new Proxy(
+                [
+                    { kind: "audioinput", deviceId: "m1", label: "Mic 1" },
+                    { kind: "audioinput", deviceId: "bad", label: "Bad Mic" },
+                    { kind: "audioinput", deviceId: "m2", label: "Mic 2" },
+                ],
+                {
+                    get(target, prop, receiver) {
+                        if (prop === Symbol.iterator) throw new Error("iter boom");
+                        if (prop === "length") {
+                            lenReads++;
+                            return lenReads === 1 ? 3 : 0;
+                        }
+                        if (prop === "1") throw new Error("slot 1 boom");
+                        return Reflect.get(target, prop, receiver);
+                    },
+                }
+            );
+            const { context } = loadApp({
+                console: { error: (...a) => errors.push(a.join(" ")), warn() {}, log() {} },
+                navigator: {
+                    mediaDevices: {
+                        enumerateDevices: async () => hostileDevices,
+                    },
+                },
+            });
+            const found = plainJson(await context.getAvailableDevices("audioinput", "Microphone"));
+            assert.equal(lenReads, 1);
+            assert.deepEqual(found, [
+                { id: "m1", name: "Mic 1" },
+                { id: "m2", name: "Mic 2" },
+            ]);
+            assert.equal(errors.length, 0);
+        }
+
+        // 4c. Proxy with non-finite length (Infinity) returns [] cleanly.
+        {
+            const errors = [];
+            const infiniteDevices = new Proxy([], {
+                get(target, prop, receiver) {
+                    if (prop === "length") return Infinity;
+                    return Reflect.get(target, prop, receiver);
+                },
+            });
+            const { context } = loadApp({
+                console: { error: (...a) => errors.push(a.join(" ")), warn() {}, log() {} },
+                navigator: {
+                    mediaDevices: {
+                        enumerateDevices: async () => infiniteDevices,
+                    },
+                },
+            });
+            assert.deepEqual(plainJson(await context.getAvailableDevices("audioinput", "Microphone")), []);
+            assert.equal(errors.length, 0);
+        }
+    }
+});
