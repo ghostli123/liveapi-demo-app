@@ -1552,17 +1552,21 @@ function addBrandedVoice(name, base64) {
     }
     AppState.voiceAttempt++; // Supersedes voice files still being read.
     BrandedVoices.set(id, typeof base64 === "string" ? base64 : "");
+    let selectedId = id;
     try {
         dropdown.value = id;
     } catch {
         // Keep the registered voice and sync selection from the dropdown's current value.
+        const currentValue = readProp(dropdown, "value");
+        selectedId = typeof currentValue === "string" ? currentValue : "";
     }
-    selectBrandedVoice();
+    selectBrandedVoice(selectedId);
     return true;
 }
 
-function selectBrandedVoice() {
-    const selected = AppUI.getValue("voice-dropdown");
+/** @param {string} [selectedValue] */
+function selectBrandedVoice(selectedValue) {
+    const selected = typeof selectedValue === "string" ? selectedValue : AppUI.getValue("voice-dropdown");
     const voice = selected ? BrandedVoices.get(selected) : "";
     AppState.customVoiceBase64 = typeof voice === "string" ? voice : "";
 }
@@ -3507,8 +3511,16 @@ function setMaterialSelect(allOptions, selectElement) {
     if (!selectElement) return;
     /** @type {{id: string, name: string}[]} */
     const options = [];
-    if (Array.isArray(allOptions)) {
-        for (const o of allOptions) {
+    if (isArrayValue(allOptions)) {
+        const optionCount = arrayLength(allOptions);
+        for (let i = 0; i < optionCount; i++) {
+            let o;
+            try {
+                o = allOptions[i];
+            } catch (error) {
+                console.error("Failed to read select option:", error);
+                continue;
+            }
             if (!o || typeof o !== "object") continue;
             try {
                 options.push({ id: o.id, name: o.name });
@@ -4256,7 +4268,14 @@ function setModalOpen(open) {
         console.error("Failed to read modal style:", error);
         return;
     }
-    if (!style || open === isModalOpen()) return;
+    if (!style) return;
+    let currentlyOpen = false;
+    try {
+        currentlyOpen = style.display === "flex";
+    } catch {
+        // Treat unreadable display as closed, matching isModalOpen().
+    }
+    if (open === currentlyOpen) return;
     if (open) {
         try {
             style.display = "flex";

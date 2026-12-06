@@ -9965,7 +9965,8 @@ test("selectBrandedVoice() tolerates throwing voice-dropdown getters and non-str
 
     assert.doesNotThrow(() => context.addBrandedVoice("Hostile", "RVFG"));
     assert.equal(storedValue, "custom-3");
-    assert.equal(context.AppState.customVoiceBase64, "");
+    // addBrandedVoice() applied the new id directly without re-reading the throwing getter.
+    assert.equal(context.AppState.customVoiceBase64, "RVFG");
 });
 
 test("handleSessionResumptionReconnect() tolerates partial liveVideoOutputManager without initMediaSource", async () => {
@@ -18342,5 +18343,219 @@ test("handleModelChange(), simulateFunctionResponse(), and cancelFunctionCalls()
         assert.equal(chatLines.length, 1);
         assert.ok(chatLines[0].includes("c1, c2"));
         assert.ok(errors.some((e) => e.includes("Skipping malformed function call cancellation ID")));
+    }
+});
+
+test("setModalOpen(), addBrandedVoice(), and setMaterialSelect() use single guarded reads", () => {
+    // 1. setModalOpen() reads modal.style once without re-querying modal.style through isModalOpen().
+    {
+        const { context, element } = loadApp();
+        const modal = element("brandedVoiceModal");
+        const header = element("appHeader");
+        const container = element("appContainer");
+        header.inert = true;
+        container.inert = true;
+
+        let openerFocused = 0;
+        const opener = {
+            focus() {
+                openerFocused++;
+            },
+        };
+        context.AppState.modalOpener = opener;
+
+        // 1a. setModalOpen(false) closes the modal when modal.style is a one-shot getter.
+        const styleObj = { display: "flex" };
+        let styleReads = 0;
+        Object.defineProperty(modal, "style", {
+            configurable: true,
+            get() {
+                styleReads++;
+                return styleReads === 1 ? styleObj : null;
+            },
+        });
+        assert.doesNotThrow(() => context.setModalOpen(false));
+        assert.equal(styleReads, 1);
+        assert.equal(styleObj.display, "none");
+        assert.equal(header.inert, false);
+        assert.equal(container.inert, false);
+        assert.equal(openerFocused, 1);
+        assert.equal(context.AppState.modalOpener, null);
+
+        // 1b. setModalOpen(true) on an already-open modal with a one-shot style getter returns early without clobbering modalOpener.
+        styleObj.display = "flex";
+        styleReads = 0;
+        context.AppState.modalOpener = opener;
+        assert.doesNotThrow(() => context.setModalOpen(true));
+        assert.equal(styleReads, 1);
+        assert.equal(context.AppState.modalOpener, opener);
+
+        // 1c. setModalOpen(false) with a throwing style.display getter reads modal.style once and returns cleanly.
+        const throwingDisplayStyle = {
+            get display() {
+                throw new Error("display boom");
+            },
+            set display(_v) {
+                throw new Error("should not write display");
+            },
+        };
+        let throwingStyleReads = 0;
+        Object.defineProperty(modal, "style", {
+            configurable: true,
+            get() {
+                throwingStyleReads++;
+                return throwingStyleReads === 1 ? throwingDisplayStyle : null;
+            },
+        });
+        assert.doesNotThrow(() => context.setModalOpen(false));
+        assert.equal(throwingStyleReads, 1);
+    }
+
+    // 2. addBrandedVoice() passes the applied voice ID directly without re-reading #voice-dropdown,
+    //    and falls back to reading dropdown.value on the cached element when the setter throws.
+    {
+        const { context, element, document } = loadApp();
+        const dropdown = element("voice-dropdown");
+
+        // 2a. Non-storing dropdown.value accessor keeps customVoiceBase64 set to the new voice with 0 getter reads.
+        const writes = [];
+        let valueReads = 0;
+        Object.defineProperty(dropdown, "value", {
+            configurable: true,
+            get() {
+                valueReads++;
+                return "";
+            },
+            set(v) {
+                writes.push(v);
+            },
+        });
+        const origGetById = document.getElementById;
+        let dropdownLookups = 0;
+        document.getElementById = (id) => {
+            if (id === "voice-dropdown") dropdownLookups++;
+            return origGetById(id);
+        };
+        assert.equal(context.addBrandedVoice("OneShotVoice", "QUJD"), true);
+        assert.deepEqual(writes, ["custom-1"]);
+        assert.equal(valueReads, 0);
+        assert.equal(dropdownLookups, 1);
+        assert.equal(context.AppState.customVoiceBase64, "QUJD");
+
+        // 2b. Throwing dropdown.value setter reads the cached dropdown.value once even if getElementById is one-shot.
+        let currentValue = "custom-1";
+        let fallbackReads = 0;
+        Object.defineProperty(dropdown, "value", {
+            configurable: true,
+            get() {
+                fallbackReads++;
+                return currentValue;
+            },
+            set() {
+                throw new Error("setter boom");
+            },
+        });
+        let oneShotLookups = 0;
+        document.getElementById = (id) => {
+            if (id === "voice-dropdown") {
+                oneShotLookups++;
+                return oneShotLookups === 1 ? dropdown : null;
+            }
+            return origGetById(id);
+        };
+        context.AppState.customVoiceBase64 = "STALE";
+        assert.equal(context.addBrandedVoice("ThrowSetterVoice", "RVFG"), true);
+        assert.equal(oneShotLookups, 1);
+        assert.equal(fallbackReads, 1);
+        assert.equal(context.AppState.customVoiceBase64, "QUJD");
+
+        // 2c. Throwing setter + throwing getter falls back cleanly to "".
+        oneShotLookups = 0;
+        Object.defineProperty(dropdown, "value", {
+            configurable: true,
+            get() {
+                throw new Error("getter boom");
+            },
+            set() {
+                throw new Error("setter boom");
+            },
+        });
+        assert.equal(context.addBrandedVoice("ThrowBothVoice", "R0hJ"), true);
+        assert.equal(oneShotLookups, 1);
+        assert.equal(context.AppState.customVoiceBase64, "");
+
+        // 2d. Direct selectBrandedVoice() with no argument (or non-string) still reads AppUI.getValue("voice-dropdown").
+        document.getElementById = origGetById;
+        Object.defineProperty(dropdown, "value", {
+            configurable: true,
+            writable: true,
+            value: "custom-2",
+        });
+        context.selectBrandedVoice();
+        assert.equal(context.AppState.customVoiceBase64, "RVFG");
+        context.AppState.customVoiceBase64 = "";
+        context.selectBrandedVoice(/** @type {any} */ ({ type: "change" }));
+        assert.equal(context.AppState.customVoiceBase64, "RVFG");
+    }
+
+    // 3. setMaterialSelect() guards revoked Proxies, throwing .length, throwing Symbol.iterator,
+    //    one-shot .length, and throwing element slots.
+    {
+        const errors = [];
+        const { context, element } = loadApp({
+            console: { error: (...a) => errors.push(a.join(" ")), warn() {}, log() {} },
+        });
+        const select = element("cameraSource");
+        const populated = [];
+        select.replaceChildren = () => {
+            populated.length = 0;
+        };
+        select.appendChild = (node) => {
+            populated.push(node.value);
+            return node;
+        };
+
+        // 3a. Revoked Proxy options array does not throw and resets select cleanly.
+        const { proxy: revokedOptions, revoke } = Proxy.revocable([{ id: "c1", name: "Cam 1" }], {});
+        revoke();
+        assert.doesNotThrow(() => context.setMaterialSelect(revokedOptions, select));
+        assert.deepEqual(populated, []);
+        assert.equal(select.value, "");
+
+        // 3b. Proxy with throwing length getter does not throw.
+        const throwingLenOptions = new Proxy([{ id: "c1", name: "Cam 1" }], {
+            get(target, prop, receiver) {
+                if (prop === "length") throw new Error("len boom");
+                return Reflect.get(target, prop, receiver);
+            },
+        });
+        assert.doesNotThrow(() => context.setMaterialSelect(throwingLenOptions, select));
+        assert.deepEqual(populated, []);
+
+        // 3c. Proxy with throwing Symbol.iterator, one-shot length, and throwing slot 0 populates slots 1-2.
+        let lenReads = 0;
+        const hostileOptions = new Proxy(
+            [
+                { id: "c0", name: "Bad Slot" },
+                { id: "c1", name: "Good Cam" },
+                { id: "c2", name: "Backup Cam" },
+            ],
+            {
+                get(target, prop, receiver) {
+                    if (prop === Symbol.iterator) throw new Error("iter boom");
+                    if (prop === "length") {
+                        lenReads++;
+                        return lenReads === 1 ? 3 : 0;
+                    }
+                    if (prop === "0") throw new Error("slot 0 boom");
+                    return Reflect.get(target, prop, receiver);
+                },
+            }
+        );
+        assert.doesNotThrow(() => context.setMaterialSelect(hostileOptions, select));
+        assert.equal(lenReads, 1);
+        assert.deepEqual(populated, ["c1", "c2"]);
+        assert.equal(select.value, "c1");
+        assert.ok(errors.some((e) => e.includes("Failed to read select option") && e.includes("slot 0 boom")));
     }
 });
