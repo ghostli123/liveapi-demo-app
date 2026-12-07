@@ -1719,18 +1719,35 @@ async function handleFcFileInputChange(event) {
             throw new Error(`the file can't be read (${errorReason(error)})`);
         });
         if (attempt !== AppState.fcAttempt) return;
-        const declarations = GeminiLiveAPI.toFunctionDeclarations(JSON.parse(text));
+        const rawDeclarations = GeminiLiveAPI.toFunctionDeclarations(JSON.parse(text));
+        /** @type {Record<string, unknown>[]} */
+        const declarations = [];
         /** @type {string[]} */
         const declarationNames = [];
         let hasUnnamed = false;
-        for (const d of declarations) {
-            const rawName = d && typeof d === "object" ? d.name : null;
-            const trimmedName = typeof rawName === "string" ? rawName.trim() : "";
-            if (!trimmedName) {
-                hasUnnamed = true;
-                break;
+        if (isArrayValue(rawDeclarations)) {
+            const declarationCount = arrayLength(rawDeclarations);
+            for (let i = 0; i < declarationCount; i++) {
+                let d;
+                try {
+                    d = /** @type {unknown[]} */ (rawDeclarations)[i];
+                } catch {
+                    hasUnnamed = true;
+                    break;
+                }
+                if (!isNonArrayObject(d)) {
+                    hasUnnamed = true;
+                    break;
+                }
+                const rawName = d.name;
+                const trimmedName = typeof rawName === "string" ? rawName.trim() : "";
+                if (!trimmedName) {
+                    hasUnnamed = true;
+                    break;
+                }
+                declarations.push(d);
+                declarationNames.push(trimmedName);
             }
-            declarationNames.push(trimmedName);
         }
         if (declarations.length === 0 || hasUnnamed) {
             throw new Error("expected a list of function declarations, each with a non-empty name");
@@ -1768,25 +1785,49 @@ function getResponseModalityRadios() {
         );
         if (!nodes || typeof nodes !== "object") return [];
         /** @type {unknown[]} */
-        let list = [];
-        const iterator = /** @type {Iterable<unknown>} */ (nodes)[Symbol.iterator];
+        const list = [];
+        let iteratedCleanly = false;
+        let iterator;
+        try {
+            iterator = /** @type {Iterable<unknown>} */ (nodes)[Symbol.iterator];
+        } catch {
+            iterator = null;
+        }
         if (typeof iterator === "function") {
-            list = Array.from({
-                [Symbol.iterator]() {
-                    return iterator.call(nodes);
-                },
-            });
-        } else {
-            const len = /** @type {{length?: unknown}} */ (nodes).length;
-            if (typeof len === "number" && len > 0) {
-                const count = Math.trunc(len);
-                list = new Array(count);
+            try {
+                const iter = iterator.call(nodes);
+                if (iter && typeof iter === "object") {
+                    const next = iter.next;
+                    if (typeof next === "function") {
+                        while (true) {
+                            const step = next.call(iter);
+                            if (!step || typeof step !== "object") break;
+                            if (step.done) {
+                                iteratedCleanly = true;
+                                break;
+                            }
+                            list.push(step.value);
+                        }
+                    }
+                }
+            } catch {
+                // Fall back to indexed reads below if iteration fails.
+            }
+        }
+        if (!iteratedCleanly) {
+            const count = arrayLength(nodes);
+            if (count > 0) {
+                list.length = 0;
                 for (let i = 0; i < count; i++) {
-                    list[i] = /** @type {Record<number, unknown>} */ (nodes)[i];
+                    try {
+                        list.push(/** @type {Record<number, unknown>} */ (nodes)[i]);
+                    } catch {
+                        // Skip unreadable radio slot.
+                    }
                 }
             }
         }
-        return /** @type {FormControl[]} */ (list.filter((node) => Boolean(node && typeof node === "object")));
+        return /** @type {FormControl[]} */ (/** @type {unknown} */ (list.filter((node) => isNonArrayObject(node))));
     } catch {
         return [];
     }

@@ -18831,3 +18831,266 @@ test('showUsage(), releaseSavedVideoLinks(), setAppStatus("disconnected"), and g
         }
     }
 });
+
+test("getResponseModalityRadios() and handleFcFileInputChange() guard hostile array/NodeList iteration and multi-read .length", async () => {
+    const makeRadio = (value, checked) => Object.assign(fakeElement(`radio-${value}`), { value, checked });
+
+    // 1. getResponseModalityRadios(): hostile NodeList / Proxy iteration, slots, length, and revoked elements.
+    {
+        // 1a. Array-like NodeList (no Symbol.iterator) with one-shot length and a throwing slot skips the bad slot.
+        {
+            const radioAudio = makeRadio("AUDIO", false);
+            const radioText = makeRadio("TEXT", true);
+            let lenReads = 0;
+            const hostileNodeList = {
+                0: radioAudio,
+                2: radioText,
+                get length() {
+                    lenReads++;
+                    return lenReads === 1 ? 3 : 0;
+                },
+                get 1() {
+                    throw new Error("slot 1 boom");
+                },
+            };
+            const { context } = loadApp();
+            context.globalThis.document = {
+                querySelectorAll: () => hostileNodeList,
+            };
+            const radios = Array.from(context.getResponseModalityRadios());
+            assert.equal(lenReads, 1);
+            assert.deepEqual(radios, [radioAudio, radioText]);
+            assert.equal(context.getSelectedResponseModality(), "VIDEO"); // lenReads > 1 now returns [] -> default VIDEO
+        }
+
+        // 1b. Proxy array whose Symbol.iterator throws falls back to indexed reads and skips throwing slots.
+        {
+            const radioAudio = makeRadio("AUDIO", true);
+            const radioVideo = makeRadio("VIDEO", false);
+            let lenReads = 0;
+            const hostileProxy = new Proxy([radioAudio, null, radioVideo], {
+                get(target, prop, receiver) {
+                    if (prop === Symbol.iterator) throw new Error("iterator boom");
+                    if (prop === "length") {
+                        lenReads++;
+                        return lenReads === 1 ? 3 : 0;
+                    }
+                    if (prop === "1") throw new Error("slot 1 boom");
+                    return Reflect.get(target, prop, receiver);
+                },
+            });
+            const { context } = loadApp();
+            context.globalThis.document = {
+                querySelectorAll: () => hostileProxy,
+            };
+            const radios = Array.from(context.getResponseModalityRadios());
+            assert.equal(lenReads, 1);
+            assert.deepEqual(radios, [radioAudio, radioVideo]);
+        }
+
+        // 1c. Iterable Proxy array whose slot 1 throws mid-iteration falls back to indexed reads without duplicating slot 0.
+        {
+            const radioAudio = makeRadio("AUDIO", false);
+            const radioText = makeRadio("TEXT", true);
+            const throwingMidIter = new Proxy([radioAudio, null, radioText], {
+                get(target, prop, receiver) {
+                    if (prop === "1") throw new Error("mid-iter slot 1 boom");
+                    return Reflect.get(target, prop, receiver);
+                },
+            });
+            const { context } = loadApp();
+            context.globalThis.document = {
+                querySelectorAll: () => throwingMidIter,
+            };
+            const radios = Array.from(context.getResponseModalityRadios());
+            assert.deepEqual(radios, [radioAudio, radioText]);
+            assert.equal(context.getSelectedResponseModality(), "TEXT");
+        }
+
+        // 1d. Pure iterable (no length) that yields one valid radio then throws keeps the yielded item.
+        {
+            const radioAudio = makeRadio("AUDIO", true);
+            const partialIterable = {
+                [Symbol.iterator]() {
+                    let count = 0;
+                    return {
+                        next() {
+                            if (count++ === 0) return { value: radioAudio, done: false };
+                            throw new Error("next boom");
+                        },
+                    };
+                },
+            };
+            const { context } = loadApp();
+            context.globalThis.document = {
+                querySelectorAll: () => partialIterable,
+            };
+            assert.deepEqual(Array.from(context.getResponseModalityRadios()), [radioAudio]);
+            assert.equal(context.getSelectedResponseModality(), "AUDIO");
+        }
+
+        // 1e. Array-like with non-finite length (Infinity) returns [] cleanly instead of RangeError.
+        {
+            const { context } = loadApp();
+            context.globalThis.document = {
+                querySelectorAll: () => ({ length: Infinity }),
+            };
+            assert.deepEqual(Array.from(context.getResponseModalityRadios()), []);
+        }
+
+        // 1f. Revoked Proxy elements and array elements are filtered out; revoked Proxy NodeList returns [].
+        {
+            const radioText = makeRadio("TEXT", true);
+            const revokedRadio = Proxy.revocable(makeRadio("AUDIO", true), {});
+            revokedRadio.revoke();
+            const revokedList = Proxy.revocable([radioText], {});
+            revokedList.revoke();
+
+            const { context } = loadApp();
+            context.globalThis.document = {
+                querySelectorAll: () => [revokedRadio.proxy, [radioText], null, "x", radioText],
+            };
+            const radios = Array.from(context.getResponseModalityRadios());
+            assert.deepEqual(radios, [radioText]);
+            assert.equal(context.getSelectedResponseModality(), "TEXT");
+
+            context.globalThis.document = {
+                querySelectorAll: () => revokedList.proxy,
+            };
+            assert.deepEqual(Array.from(context.getResponseModalityRadios()), []);
+        }
+
+        // 1g. Broken iterator returning a non-object step falls back to indexed reads.
+        {
+            const radioAudio = makeRadio("AUDIO", true);
+            const brokenIterNodes = {
+                0: radioAudio,
+                length: 1,
+                [Symbol.iterator]() {
+                    return { next: () => null };
+                },
+            };
+            const { context } = loadApp();
+            context.globalThis.document = {
+                querySelectorAll: () => brokenIterNodes,
+            };
+            assert.deepEqual(Array.from(context.getResponseModalityRadios()), [radioAudio]);
+            assert.equal(context.getSelectedResponseModality(), "AUDIO");
+        }
+    }
+
+    // 2. handleFcFileInputChange(): single .length read, plain-array normalization, and hostile return guards.
+    {
+        let returnedDeclarations;
+        class HostileFcGeminiLiveAPI extends FakeGeminiLiveAPI {
+            static toFunctionDeclarations() {
+                return returnedDeclarations;
+            }
+        }
+        const { context, element } = loadApp({ GeminiLiveAPI: HostileFcGeminiLiveAPI });
+        const runPick = (name) =>
+            context.handleFcFileInputChange({
+                target: {
+                    value: name,
+                    files: [{ name, size: 32, text: async () => "[]" }],
+                },
+            });
+
+        // 2a. One-shot .length Proxy (2 -> 0) reads length once and stores a plain array.
+        {
+            let lenReads = 0;
+            const d1 = { name: "get_weather" };
+            const d2 = { name: "search_docs" };
+            returnedDeclarations = new Proxy([d1, d2], {
+                get(target, prop, receiver) {
+                    if (prop === "length") {
+                        lenReads++;
+                        return lenReads === 1 ? target.length : 0;
+                    }
+                    return Reflect.get(target, prop, receiver);
+                },
+            });
+            await runPick("oneshot.json");
+            assert.equal(lenReads, 1);
+            assert.equal(Array.isArray(context.AppState.functionCallDefinition), true);
+            assert.notEqual(context.AppState.functionCallDefinition, returnedDeclarations);
+            assert.equal(context.AppState.functionCallDefinition.length, 2);
+            assert.deepEqual(Array.from(context.AppState.functionCallDefinition), [d1, d2]);
+            assert.equal(element("fcFileName").textContent, "File: oneshot.json (get_weather, search_docs)");
+            assert.equal(element("fcRemove").hidden, false);
+            assert.match(element("dialogMessage").textContent, /Loaded 2 function declaration\(s\)/);
+        }
+
+        // 2b. Proxy array whose Symbol.iterator throws still loads via indexed reads.
+        {
+            const d1 = { name: "lookup_order" };
+            returnedDeclarations = new Proxy([d1], {
+                get(target, prop, receiver) {
+                    if (prop === Symbol.iterator) throw new Error("iter boom");
+                    return Reflect.get(target, prop, receiver);
+                },
+            });
+            await runPick("noiter.json");
+            assert.equal(context.AppState.functionCallDefinition.length, 1);
+            assert.deepEqual(Array.from(context.AppState.functionCallDefinition), [d1]);
+            assert.equal(element("fcFileName").textContent, "File: noiter.json (lookup_order)");
+            assert.match(element("dialogMessage").textContent, /Loaded 1 function declaration\(s\)/);
+        }
+
+        const savedValid = context.AppState.functionCallDefinition;
+
+        // 2c. Revoked Proxy, non-array, and non-finite length fail validation cleanly without clobbering prior state.
+        {
+            const revokedDecls = Proxy.revocable([{ name: "x" }], {});
+            revokedDecls.revoke();
+            const infiniteDecls = new Proxy([], {
+                get(target, prop, receiver) {
+                    if (prop === "length") return Infinity;
+                    return Reflect.get(target, prop, receiver);
+                },
+            });
+            for (const [label, badReturn] of [
+                ["revoked.json", revokedDecls.proxy],
+                ["null.json", null],
+                ["obj.json", { name: "not_array" }],
+                ["inf.json", infiniteDecls],
+            ]) {
+                returnedDeclarations = badReturn;
+                element("dialogMessage").textContent = "";
+                await runPick(label);
+                assert.match(
+                    element("dialogMessage").textContent,
+                    /expected a list of function declarations, each with a non-empty name/,
+                    `case ${label}`
+                );
+                assert.equal(context.AppState.functionCallDefinition, savedValid);
+            }
+        }
+
+        // 2d. Throwing slot getter and revoked Proxy declaration fail validation cleanly without clobbering prior state.
+        {
+            const throwingSlotDecls = new Proxy([null, { name: "ok" }], {
+                get(target, prop, receiver) {
+                    if (prop === "0") throw new Error("slot 0 boom");
+                    return Reflect.get(target, prop, receiver);
+                },
+            });
+            const revokedItem = Proxy.revocable({ name: "revoked" }, {});
+            revokedItem.revoke();
+            for (const [label, badReturn] of [
+                ["badslot.json", throwingSlotDecls],
+                ["revokeditem.json", [{ name: "ok" }, revokedItem.proxy]],
+            ]) {
+                returnedDeclarations = badReturn;
+                element("dialogMessage").textContent = "";
+                await runPick(label);
+                assert.match(
+                    element("dialogMessage").textContent,
+                    /expected a list of function declarations, each with a non-empty name/,
+                    `case ${label}`
+                );
+                assert.equal(context.AppState.functionCallDefinition, savedValid);
+            }
+        }
+    }
+});
