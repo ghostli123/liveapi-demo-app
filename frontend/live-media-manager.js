@@ -347,9 +347,8 @@ class LiveAudioOutputManager {
             return;
         }
         if (float32Data.length === 0) return;
-        const ready = this.initializeAudioContext();
+        const { ready, audioContext } = this._initializeAudioContext();
         const generation = this.generation;
-        const audioContext = this.audioContext;
         ready
             .then(
                 (workletNode) => {
@@ -366,7 +365,7 @@ class LiveAudioOutputManager {
                 }
             )
             .catch((error) => console.error("Error playing audio chunk:", error));
-        this.resumeContext();
+        this._resumeAudioContext(audioContext);
     }
 
     /** Drops audio that hasn't played yet, e.g. when the model is interrupted. */
@@ -392,11 +391,12 @@ class LiveAudioOutputManager {
      * the output device between sessions. Also invalidates any in-flight
      * worklet load or queued chunks so they can't start or report errors after
      * Disconnect.
+     * @param {AudioContext | null} [cachedAudioContext] - Already-read this.audioContext, if available.
      */
-    close() {
+    close(cachedAudioContext) {
         this.generation++;
         const workletNode = this.workletNode;
-        const audioContext = this.audioContext;
+        const audioContext = arguments.length > 0 ? cachedAudioContext || null : this.audioContext;
         this.workletNode = null;
         this.audioContext = null;
         this.ready = null;
@@ -444,23 +444,32 @@ class LiveAudioOutputManager {
         // A new Connect retries a player that failed to start right away, and
         // abandons an in-flight worklet load or externally closed context from
         // a prior connection so it starts cleanly.
-        if (readAudioContextState(this.audioContext) === "closed" || (this.ready && !this.workletNode)) {
-            this.close();
+        let audioContext = this.audioContext;
+        /** @type {Promise<AudioWorkletNode> | null} */
+        let ready = null;
+        if (readAudioContextState(audioContext) === "closed") {
+            this.close(audioContext);
+            audioContext = null;
         } else {
-            if (this.failed) this.generation++;
-            this.failed = null;
-            this.retryAt = 0;
-            this.retryDelayMs = 0;
-            this.crashDelayMs = 0;
-            this.crashReported = false;
+            ready = this.ready || null;
+            if (ready && !this.workletNode) {
+                this.close(audioContext);
+                audioContext = null;
+                ready = null;
+            } else {
+                if (this.failed) this.generation++;
+                this.failed = null;
+                this.retryAt = 0;
+                this.retryDelayMs = 0;
+                this.crashDelayMs = 0;
+                this.crashReported = false;
+            }
         }
-        this.resumeContext();
+        this.resumeContext(audioContext, ready);
     }
 
-    resumeContext() {
-        // Failures are logged where they happen; Connect goes on without sound.
-        this.initializeAudioContext().catch(() => {});
-        const audioContext = this.audioContext;
+    /** @param {AudioContext | null} audioContext */
+    _resumeAudioContext(audioContext) {
         if (audioContext && readAudioContextState(audioContext) === "suspended") {
             try {
                 const resume = audioContext.resume;
@@ -476,6 +485,22 @@ class LiveAudioOutputManager {
     }
 
     /**
+     * @param {AudioContext | null} [cachedAudioContext] - Already-read this.audioContext, if available.
+     * @param {Promise<AudioWorkletNode> | null} [cachedReady] - Already-read this.ready, if available.
+     */
+    resumeContext(cachedAudioContext, cachedReady) {
+        // Failures are logged where they happen; Connect goes on without sound.
+        const init =
+            arguments.length >= 2
+                ? this._initializeAudioContext(cachedAudioContext, cachedReady)
+                : arguments.length === 1
+                  ? this._initializeAudioContext(cachedAudioContext)
+                  : this._initializeAudioContext();
+        init.ready.catch(() => {});
+        this._resumeAudioContext(init.audioContext);
+    }
+
+    /**
      * Creates the audio context and worklet once; later calls return the same
      * promise, so concurrent chunks can't create a second context. If the
      * worklet fails to load (e.g. during a deploy), or the browser refuses
@@ -484,13 +509,37 @@ class LiveAudioOutputManager {
      * the worklet; the first call after that, or a resume(), starts over.
      */
     initializeAudioContext() {
-        if (readAudioContextState(this.audioContext) === "closed") {
-            this.close();
+        return this._initializeAudioContext().ready;
+    }
+
+    /**
+     * @param {AudioContext | null} [cachedAudioContext] - Already-read this.audioContext, if available.
+     * @param {Promise<AudioWorkletNode> | null} [cachedReady] - Already-read this.ready, if available.
+     * @returns {{ ready: Promise<AudioWorkletNode>, audioContext: AudioContext | null }}
+     */
+    _initializeAudioContext(cachedAudioContext, cachedReady) {
+        let currentAudioContext = arguments.length >= 1 ? cachedAudioContext || null : this.audioContext;
+        let hasCachedReady = arguments.length >= 2;
+        /** @type {Promise<AudioWorkletNode> | null | undefined} */
+        let existingReady = cachedReady;
+        if (readAudioContextState(currentAudioContext) === "closed") {
+            this.close(currentAudioContext);
+            currentAudioContext = null;
+            hasCachedReady = true;
+            existingReady = null;
         }
-        const existingReady = this.ready;
-        if (existingReady) return existingReady;
+        if (!hasCachedReady) {
+            existingReady = this.ready;
+        }
+        if (existingReady) return { ready: existingReady, audioContext: currentAudioContext || null };
         const existingFailed = this.failed;
-        if (existingFailed && performance.now() < this.retryAt) return existingFailed;
+        if (existingFailed && performance.now() < this.retryAt) {
+            return { ready: existingFailed, audioContext: null };
+        }
+        if (currentAudioContext) {
+            this.audioContext = null;
+            this._closeAudioContext(currentAudioContext);
+        }
         const generation = this.generation;
         let audioContext;
         try {
@@ -507,7 +556,7 @@ class LiveAudioOutputManager {
             const failed = Promise.reject(error);
             failed.catch(() => {});
             this.backOff(failed);
-            return failed;
+            return { ready: failed, audioContext: null };
         }
         // Browsers leave out audioWorklet on insecure pages (plain http from
         // another machine); reject like a failed load rather than throw.
@@ -529,7 +578,7 @@ class LiveAudioOutputManager {
             const failed = Promise.reject(error);
             failed.catch(() => {});
             this.backOff(failed);
-            return failed;
+            return { ready: failed, audioContext: null };
         }
         const ready = loaded.then(() => {
             if (this.generation !== generation) {
@@ -573,7 +622,7 @@ class LiveAudioOutputManager {
         });
         this.audioContext = audioContext;
         this.ready = ready;
-        return ready;
+        return { ready, audioContext };
     }
 
     /**
@@ -874,10 +923,11 @@ class LiveAudioInputManager {
             invokeMediaCallback(this, "onMicrophoneEnded");
             return;
         }
-        const intervalMs = parseIntervalMs(this.intervalMs, AUDIO_INTERVAL_MS);
-        this.intervalMs = intervalMs;
-        const maxBufferedSamples = (2 * intervalMs * MIC_SAMPLE_RATE) / 1000;
         try {
+            const intervalMs = parseIntervalMs(this.intervalMs, AUDIO_INTERVAL_MS);
+            this.intervalMs = intervalMs;
+            if (generation !== this.generation) return;
+            const maxBufferedSamples = (2 * intervalMs * MIC_SAMPLE_RATE) / 1000;
             const source = audioContext.createMediaStreamSource(stream);
 
             // Force mono downmix at the node input: input-processor.js reads only

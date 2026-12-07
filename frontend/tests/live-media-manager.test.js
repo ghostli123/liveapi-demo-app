@@ -16206,3 +16206,533 @@ test("G3RtcWebRtcManager.close, options readers, and startStatsPolling isolate h
         }
     }
 });
+
+test("connectMicrophone guards this.intervalMs inside cleanup try/catch and LiveAudioOutputManager single-reads audioContext and ready", async () => {
+    function defineOneShotValue(target, prop, value) {
+        const probe = { reads: 0, writes: [] };
+        Object.defineProperty(target, prop, {
+            configurable: true,
+            get() {
+                probe.reads++;
+                return probe.reads === 1 ? value : undefined;
+            },
+            set(next) {
+                probe.writes.push(next);
+            },
+        });
+        return probe;
+    }
+
+    function makeAudioTrack() {
+        const track = {
+            kind: "audio",
+            readyState: "live",
+            stopCalls: 0,
+            stop() {
+                this.stopCalls++;
+                this.readyState = "ended";
+            },
+            addEventListener() {},
+        };
+        return track;
+    }
+
+    function makeAudioStream(track) {
+        return {
+            getTracks: () => [track],
+            getAudioTracks: () => [track],
+        };
+    }
+
+    // 1. LiveAudioInputManager.connectMicrophone() guards this.intervalMs inside cleanup try/catch.
+    {
+        // 1a. Throwing this.intervalMs getter releases live mic stream and AudioContext.
+        {
+            const track = makeAudioTrack();
+            let ctxClosed = 0;
+            const { LiveAudioInputManager } = loadScript("live-media-manager.js", ["LiveAudioInputManager"], {
+                AudioContext: class {
+                    constructor() {
+                        this.state = "running";
+                        this.audioWorklet = { addModule: async () => {} };
+                    }
+                    close() {
+                        ctxClosed++;
+                        this.state = "closed";
+                        return Promise.resolve();
+                    }
+                },
+                navigator: {
+                    mediaDevices: {
+                        getUserMedia: async () => makeAudioStream(track),
+                    },
+                },
+                console: { log() {}, warn() {}, error() {} },
+            });
+            const mgr = new LiveAudioInputManager();
+            Object.defineProperty(mgr, "intervalMs", {
+                configurable: true,
+                get() {
+                    throw new Error("intervalMs getter boom");
+                },
+            });
+            await assert.rejects(() => mgr.connectMicrophone(), /intervalMs getter boom/);
+            assert.equal(track.readyState, "ended");
+            assert.equal(track.stopCalls, 1);
+            assert.equal(ctxClosed, 1);
+            assert.equal(mgr.stream, null);
+            assert.equal(mgr.audioContext, null);
+        }
+
+        // 1b. Throwing this.intervalMs setter releases live mic stream and AudioContext.
+        {
+            const track = makeAudioTrack();
+            let ctxClosed = 0;
+            const { LiveAudioInputManager } = loadScript("live-media-manager.js", ["LiveAudioInputManager"], {
+                AudioContext: class {
+                    constructor() {
+                        this.state = "running";
+                        this.audioWorklet = { addModule: async () => {} };
+                    }
+                    close() {
+                        ctxClosed++;
+                        this.state = "closed";
+                        return Promise.resolve();
+                    }
+                },
+                navigator: {
+                    mediaDevices: {
+                        getUserMedia: async () => makeAudioStream(track),
+                    },
+                },
+                console: { log() {}, warn() {}, error() {} },
+            });
+            const mgr = new LiveAudioInputManager();
+            Object.defineProperty(mgr, "intervalMs", {
+                configurable: true,
+                get() {
+                    return 250;
+                },
+                set() {
+                    throw new Error("intervalMs setter boom");
+                },
+            });
+            await assert.rejects(() => mgr.connectMicrophone(), /intervalMs setter boom/);
+            assert.equal(track.readyState, "ended");
+            assert.equal(track.stopCalls, 1);
+            assert.equal(ctxClosed, 1);
+            assert.equal(mgr.stream, null);
+            assert.equal(mgr.audioContext, null);
+        }
+
+        // 1c. Re-entrant disconnectMicrophone() inside this.intervalMs getter stops setup cleanly without leaking nodes/intervals.
+        {
+            const track = makeAudioTrack();
+            let ctxClosed = 0;
+            let sourceCreated = 0;
+            let workletCreated = 0;
+            let intervalsCreated = 0;
+            const { LiveAudioInputManager } = loadScript("live-media-manager.js", ["LiveAudioInputManager"], {
+                AudioContext: class {
+                    constructor() {
+                        this.state = "running";
+                        this.audioWorklet = { addModule: async () => {} };
+                    }
+                    createMediaStreamSource() {
+                        sourceCreated++;
+                        return { connect() {} };
+                    }
+                    close() {
+                        ctxClosed++;
+                        this.state = "closed";
+                        return Promise.resolve();
+                    }
+                },
+                AudioWorkletNode: class {
+                    constructor() {
+                        workletCreated++;
+                        this.port = { onmessage: null };
+                    }
+                    disconnect() {}
+                },
+                navigator: {
+                    mediaDevices: {
+                        getUserMedia: async () => makeAudioStream(track),
+                    },
+                },
+                setInterval() {
+                    intervalsCreated++;
+                    return 1;
+                },
+                clearInterval() {},
+                console: { log() {}, warn() {}, error() {} },
+            });
+            const mgr = new LiveAudioInputManager();
+            let storedInterval = 200;
+            Object.defineProperty(mgr, "intervalMs", {
+                configurable: true,
+                get() {
+                    mgr.disconnectMicrophone();
+                    return storedInterval;
+                },
+                set(v) {
+                    storedInterval = v;
+                },
+            });
+            await mgr.connectMicrophone();
+            assert.equal(track.readyState, "ended");
+            assert.equal(ctxClosed, 1);
+            assert.equal(sourceCreated, 0);
+            assert.equal(workletCreated, 0);
+            assert.equal(intervalsCreated, 0);
+            assert.equal(mgr.stream, null);
+            assert.equal(mgr.processor, null);
+            assert.equal(mgr.interval, null);
+        }
+
+        // 1d. Superseded throw in this.intervalMs getter does not tear down a newer generation's connection.
+        {
+            const track = makeAudioTrack();
+            const newerTrack = makeAudioTrack();
+            const { LiveAudioInputManager } = loadScript("live-media-manager.js", ["LiveAudioInputManager"], {
+                AudioContext: class {
+                    constructor() {
+                        this.state = "running";
+                        this.audioWorklet = { addModule: async () => {} };
+                    }
+                    close() {
+                        this.state = "closed";
+                        return Promise.resolve();
+                    }
+                },
+                navigator: {
+                    mediaDevices: {
+                        getUserMedia: async () => makeAudioStream(track),
+                    },
+                },
+                console: { log() {}, warn() {}, error() {} },
+            });
+            const mgr = new LiveAudioInputManager();
+            Object.defineProperty(mgr, "intervalMs", {
+                configurable: true,
+                get() {
+                    mgr.disconnectMicrophone();
+                    mgr.stream = makeAudioStream(newerTrack);
+                    throw new Error("stale intervalMs boom");
+                },
+            });
+            await assert.rejects(() => mgr.connectMicrophone(), /stale intervalMs boom/);
+            assert.equal(track.readyState, "ended");
+            assert.equal(newerTrack.readyState, "live");
+            assert.notEqual(mgr.stream, null);
+            mgr.disconnectMicrophone();
+        }
+    }
+
+    // 2. LiveAudioOutputManager single-reads this.audioContext and this.ready across lifecycle helpers.
+    {
+        // 2a. playAudioChunk() reads this.audioContext once and skips postMessage when that context closes before ready resolves.
+        {
+            const posted = [];
+            const { LiveAudioOutputManager } = loadScript("live-media-manager.js", ["LiveAudioOutputManager"], {
+                atob,
+                console: { log() {}, warn() {}, error() {} },
+            });
+            const mgr = new LiveAudioOutputManager();
+            const ac = { state: "running" };
+            const ready = Promise.resolve({ port: { postMessage: (msg) => posted.push(msg) } });
+            mgr.ready = ready;
+            const acProbe = defineOneShotValue(mgr, "audioContext", ac);
+            mgr.playAudioChunk(btoa("AAAA"));
+            ac.state = "closed";
+            await ready;
+            await Promise.resolve();
+            assert.equal(acProbe.reads, 1);
+            assert.equal(posted.length, 0);
+        }
+
+        // 2b. playAudioChunk() with one-shot suspended this.audioContext reads it once and still calls resume().
+        {
+            const posted = [];
+            let resumeCalls = 0;
+            const { LiveAudioOutputManager } = loadScript("live-media-manager.js", ["LiveAudioOutputManager"], {
+                atob,
+                console: { log() {}, warn() {}, error() {} },
+            });
+            const mgr = new LiveAudioOutputManager();
+            const ac = {
+                state: "suspended",
+                resume() {
+                    resumeCalls++;
+                    return Promise.resolve();
+                },
+            };
+            const ready = Promise.resolve({ port: { postMessage: (msg) => posted.push(msg) } });
+            mgr.ready = ready;
+            const acProbe = defineOneShotValue(mgr, "audioContext", ac);
+            mgr.playAudioChunk(btoa("AAAA"));
+            await ready;
+            await Promise.resolve();
+            assert.equal(acProbe.reads, 1);
+            assert.equal(resumeCalls, 1);
+            assert.equal(posted.length, 1);
+        }
+
+        // 2c. playAudioChunk() on a fresh manager with a non-storing this.audioContext setter still resumes and enforces closed guard.
+        {
+            const posted = [];
+            let resumeCalls = 0;
+            let createdCtx = null;
+            let resolveLoad = null;
+            const { LiveAudioOutputManager } = loadScript("live-media-manager.js", ["LiveAudioOutputManager"], {
+                atob,
+                AudioContext: class {
+                    constructor() {
+                        createdCtx = this;
+                        this.state = "suspended";
+                        this.destination = {};
+                        this.audioWorklet = {
+                            addModule: () =>
+                                new Promise((resolve) => {
+                                    resolveLoad = resolve;
+                                }),
+                        };
+                    }
+                    resume() {
+                        resumeCalls++;
+                        return Promise.resolve();
+                    }
+                    close() {
+                        this.state = "closed";
+                        return Promise.resolve();
+                    }
+                },
+                AudioWorkletNode: class {
+                    constructor() {
+                        this.port = { postMessage: (msg) => posted.push(msg) };
+                    }
+                    connect() {}
+                },
+                console: { log() {}, warn() {}, error() {} },
+            });
+            const mgr = new LiveAudioOutputManager();
+            const acProbe = defineOneShotValue(mgr, "audioContext", null);
+            mgr.playAudioChunk(btoa("AAAA"));
+            assert.equal(acProbe.reads, 1);
+            assert.equal(resumeCalls, 1);
+            assert.ok(createdCtx);
+            createdCtx.state = "closed";
+            resolveLoad();
+            await new Promise((r) => setTimeout(r, 0));
+            assert.equal(posted.length, 0);
+        }
+
+        // 2d. resume() with one-shot suspended this.audioContext and one-shot this.ready reads each once, resumes, and builds no duplicate context.
+        {
+            let createdContexts = 0;
+            let resumeCalls = 0;
+            const { LiveAudioOutputManager } = loadScript("live-media-manager.js", ["LiveAudioOutputManager"], {
+                AudioContext: class {
+                    constructor() {
+                        createdContexts++;
+                        this.state = "running";
+                        this.audioWorklet = { addModule: async () => {} };
+                        this.destination = {};
+                    }
+                    close() {
+                        this.state = "closed";
+                        return Promise.resolve();
+                    }
+                },
+                console: { log() {}, warn() {}, error() {} },
+            });
+            const mgr = new LiveAudioOutputManager();
+            const suspendedAc = {
+                state: "suspended",
+                resume() {
+                    resumeCalls++;
+                    return Promise.resolve();
+                },
+                close() {
+                    this.state = "closed";
+                    return Promise.resolve();
+                },
+            };
+            const workletNode = { port: { postMessage() {} }, disconnect() {} };
+            mgr.workletNode = workletNode;
+            const acProbe = defineOneShotValue(mgr, "audioContext", suspendedAc);
+            const readyProbe = defineOneShotValue(mgr, "ready", Promise.resolve(workletNode));
+            mgr.resume();
+            assert.equal(acProbe.reads, 1);
+            assert.equal(readyProbe.reads, 1);
+            assert.equal(resumeCalls, 1);
+            assert.equal(createdContexts, 0);
+        }
+
+        // 2e. resume() during an in-flight load with one-shot this.audioContext closes the in-flight context and rebuilds once.
+        {
+            let createdContexts = 0;
+            let closeCalls = 0;
+            const { LiveAudioOutputManager } = loadScript("live-media-manager.js", ["LiveAudioOutputManager"], {
+                AudioContext: class {
+                    constructor() {
+                        createdContexts++;
+                        this.state = "running";
+                        this.audioWorklet = { addModule: async () => {} };
+                        this.destination = {};
+                    }
+                    close() {
+                        this.state = "closed";
+                        return Promise.resolve();
+                    }
+                },
+                AudioWorkletNode: class {
+                    constructor() {
+                        this.port = { postMessage() {} };
+                    }
+                    connect() {}
+                    disconnect() {}
+                },
+                console: { log() {}, warn() {}, error() {} },
+            });
+            const mgr = new LiveAudioOutputManager();
+            const inFlightAc = {
+                state: "running",
+                close() {
+                    closeCalls++;
+                    this.state = "closed";
+                    return Promise.resolve();
+                },
+            };
+            const acProbe = defineOneShotValue(mgr, "audioContext", inFlightAc);
+            const readyProbe = defineOneShotValue(mgr, "ready", new Promise(() => {}));
+            mgr.resume();
+            assert.equal(acProbe.reads, 1);
+            assert.equal(readyProbe.reads, 1);
+            assert.equal(closeCalls, 1);
+            assert.equal(createdContexts, 1);
+            mgr.close();
+        }
+
+        // 2f. resume() and initializeAudioContext() with one-shot closed this.audioContext each read it once and pass it to close().
+        {
+            let createdContexts = 0;
+            const { LiveAudioOutputManager } = loadScript("live-media-manager.js", ["LiveAudioOutputManager"], {
+                AudioContext: class {
+                    constructor() {
+                        createdContexts++;
+                        this.state = "running";
+                        this.audioWorklet = { addModule: async () => {} };
+                        this.destination = {};
+                    }
+                    close() {
+                        this.state = "closed";
+                        return Promise.resolve();
+                    }
+                },
+                AudioWorkletNode: class {
+                    constructor() {
+                        this.port = { postMessage() {} };
+                    }
+                    connect() {}
+                    disconnect() {}
+                },
+                console: { log() {}, warn() {}, error() {} },
+            });
+
+            const mgr1 = new LiveAudioOutputManager();
+            const closedAc1 = { state: "closed" };
+            const closeArgs1 = [];
+            const origClose1 = mgr1.close.bind(mgr1);
+            mgr1.close = (ctx) => {
+                closeArgs1.push(ctx);
+                return origClose1(ctx);
+            };
+            const acProbe1 = defineOneShotValue(mgr1, "audioContext", closedAc1);
+            mgr1.resume();
+            assert.equal(acProbe1.reads, 1);
+            assert.deepEqual(closeArgs1, [closedAc1]);
+            assert.equal(createdContexts, 1);
+            origClose1();
+
+            const mgr2 = new LiveAudioOutputManager();
+            const closedAc2 = { state: "closed" };
+            const closeArgs2 = [];
+            const origClose2 = mgr2.close.bind(mgr2);
+            mgr2.close = (ctx) => {
+                closeArgs2.push(ctx);
+                return origClose2(ctx);
+            };
+            const acProbe2 = defineOneShotValue(mgr2, "audioContext", closedAc2);
+            const ready2 = mgr2.initializeAudioContext();
+            ready2.catch(() => {});
+            assert.equal(acProbe2.reads, 1);
+            assert.deepEqual(closeArgs2, [closedAc2]);
+            assert.equal(createdContexts, 2);
+            origClose2();
+        }
+
+        // 2g. resumeContext() with one-shot suspended this.audioContext reads it once and calls resume().
+        {
+            let resumeCalls = 0;
+            const { LiveAudioOutputManager } = loadScript("live-media-manager.js", ["LiveAudioOutputManager"], {
+                console: { log() {}, warn() {}, error() {} },
+            });
+            const mgr = new LiveAudioOutputManager();
+            const ac = {
+                state: "suspended",
+                resume() {
+                    resumeCalls++;
+                    return Promise.resolve();
+                },
+            };
+            mgr.ready = Promise.resolve({ port: { postMessage() {} } });
+            const acProbe = defineOneShotValue(mgr, "audioContext", ac);
+            mgr.resumeContext();
+            assert.equal(acProbe.reads, 1);
+            assert.equal(resumeCalls, 1);
+        }
+
+        // 2h. initializeAudioContext() closes an orphaned live audioContext when this.ready is null before replacing it.
+        {
+            let orphanClosed = 0;
+            let createdContexts = 0;
+            const { LiveAudioOutputManager } = loadScript("live-media-manager.js", ["LiveAudioOutputManager"], {
+                AudioContext: class {
+                    constructor() {
+                        createdContexts++;
+                        this.state = "running";
+                        this.audioWorklet = { addModule: async () => {} };
+                        this.destination = {};
+                    }
+                    close() {
+                        this.state = "closed";
+                        return Promise.resolve();
+                    }
+                },
+                AudioWorkletNode: class {
+                    constructor() {
+                        this.port = { postMessage() {} };
+                    }
+                    connect() {}
+                    disconnect() {}
+                },
+                console: { log() {}, warn() {}, error() {} },
+            });
+            const mgr = new LiveAudioOutputManager();
+            mgr.audioContext = {
+                state: "suspended",
+                close() {
+                    orphanClosed++;
+                    this.state = "closed";
+                    return Promise.resolve();
+                },
+            };
+            const ready = mgr.initializeAudioContext();
+            ready.catch(() => {});
+            assert.equal(orphanClosed, 1);
+            assert.equal(createdContexts, 1);
+            mgr.close();
+        }
+    }
+});
