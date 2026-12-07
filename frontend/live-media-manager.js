@@ -694,16 +694,150 @@ class LiveAudioOutputManager {
 }
 
 /**
+ * Safely reads `track.readyState`, returning `null` if the track is missing,
+ * non-object, or its `readyState` getter throws.
+ * @param {unknown} track
+ * @returns {MediaStreamTrackState | null}
+ */
+function readTrackReadyState(track) {
+    if (!track || typeof track !== "object") return null;
+    try {
+        return /** @type {MediaStreamTrack} */ (track).readyState ?? null;
+    } catch {
+        return null;
+    }
+}
+
+/**
+ * Reads and validates a MediaStream's track list (`getAudioTracks` or
+ * `getVideoTracks`) once into a plain array of non-null track objects.
+ * Throws TypeError if `stream` is not an object, lacks a callable
+ * `methodName`, or `methodName()` does not return an array or iterable.
+ * @param {MediaStream} stream
+ * @param {"getAudioTracks" | "getVideoTracks"} methodName
+ * @returns {MediaStreamTrack[]}
+ */
+function readStreamTracks(stream, methodName) {
+    if (!stream || (typeof stream !== "object" && typeof stream !== "function")) {
+        throw new TypeError(`Invalid media stream for ${methodName}()`);
+    }
+    const getTracks = stream[methodName];
+    if (typeof getTracks !== "function") {
+        throw new TypeError(`Media stream is missing ${methodName}()`);
+    }
+    /** @type {unknown} */
+    const rawTracks = getTracks.call(stream);
+    if (!rawTracks || typeof rawTracks !== "object") {
+        throw new TypeError(`${methodName}() did not return a track list`);
+    }
+    /** @type {MediaStreamTrack[]} */
+    const tracks = [];
+    if (isArrayValue(rawTracks)) {
+        const length = readArrayLength(rawTracks);
+        if (length === null) {
+            throw new TypeError(`${methodName}() returned an unreadable track array`);
+        }
+        for (let i = 0; i < length; i++) {
+            const track = rawTracks[i];
+            if (track && typeof track === "object") {
+                tracks.push(track);
+            }
+        }
+        return tracks;
+    }
+    const getIterator = /** @type {any} */ (rawTracks)[Symbol.iterator];
+    if (typeof getIterator !== "function") {
+        throw new TypeError(`${methodName}() did not return an iterable track list`);
+    }
+    const iterator = getIterator.call(rawTracks);
+    if (!iterator || typeof iterator !== "object") {
+        throw new TypeError(`${methodName}() returned an invalid track iterator`);
+    }
+    const next = iterator.next;
+    if (typeof next !== "function") {
+        throw new TypeError(`${methodName}() returned an invalid track iterator`);
+    }
+    while (true) {
+        const step = next.call(iterator);
+        if (!step || typeof step !== "object") {
+            throw new TypeError(`${methodName}() returned an invalid track iterator result`);
+        }
+        if (step.done) break;
+        const track = step.value;
+        if (track && typeof track === "object") {
+            tracks.push(track);
+        }
+    }
+    return tracks;
+}
+
+/**
+ * Best-effort wrapper around `readStreamTracks()` for optional track reads
+ * (such as re-attaching an existing microphone stream during WebRTC offer
+ * creation), returning `[]` if the stream is missing, malformed, or throws.
+ * @param {MediaStream | null | undefined} stream
+ * @param {"getAudioTracks" | "getVideoTracks"} methodName
+ * @param {string} label
+ * @returns {MediaStreamTrack[]}
+ */
+function readStreamTracksSafe(stream, methodName, label) {
+    if (!stream) return [];
+    try {
+        return readStreamTracks(stream, methodName);
+    } catch (error) {
+        console.warn(`Ignoring unreadable ${label} stream tracks:`, error);
+        return [];
+    }
+}
+
+/**
  * Calls `listener(track)` when one of `tracks` ends without the app stopping
  * it: a device unplugged, access revoked, or the browser's own "Stop" button.
  * MediaStreamTrack.stop() doesn't fire "ended", so turning a source off
  * doesn't reach the listener.
- * @param {MediaStreamTrack[]} tracks
+ * @param {MediaStreamTrack[] | null | undefined} tracks
  * @param {(track: MediaStreamTrack) => void} listener
  */
 function onTrackEnded(tracks, listener) {
-    for (const track of tracks) {
-        track.addEventListener("ended", () => listener(track));
+    if (typeof listener !== "function") return;
+    /** @type {unknown} */
+    const list = tracks;
+    if (!list || typeof list !== "object") return;
+    /** @type {unknown[]} */
+    let entries;
+    if (isArrayValue(list)) {
+        const length = readArrayLength(list);
+        if (length === null) return;
+        entries = [];
+        for (let i = 0; i < length; i++) {
+            entries.push(list[i]);
+        }
+    } else {
+        let getIterator;
+        try {
+            getIterator = /** @type {any} */ (list)[Symbol.iterator];
+        } catch {
+            return;
+        }
+        if (typeof getIterator !== "function") return;
+        const iterator = getIterator.call(list);
+        if (!iterator || typeof iterator !== "object") return;
+        const next = iterator.next;
+        if (typeof next !== "function") return;
+        entries = [];
+        while (true) {
+            const step = next.call(iterator);
+            if (!step || typeof step !== "object" || step.done) break;
+            entries.push(step.value);
+        }
+    }
+    for (let i = 0; i < entries.length; i++) {
+        const track = entries[i];
+        if (!track || typeof track !== "object") continue;
+        const addEventListener = /** @type {MediaStreamTrack} */ (track).addEventListener;
+        if (typeof addEventListener === "function") {
+            addEventListener.call(track, "ended", () => listener(/** @type {MediaStreamTrack} */ (track)));
+        }
     }
 }
 
@@ -747,13 +881,13 @@ function stopStreamTracks(stream, label) {
         let track;
         try {
             const step = next.call(iterator);
-            if (!step || step.done) break;
+            if (!step || typeof step !== "object" || step.done) break;
             track = step.value;
         } catch (error) {
             console.error(`Error iterating ${label} stream tracks:`, error);
             return;
         }
-        if (!track) continue;
+        if (!track || typeof track !== "object") continue;
         try {
             const stop = track.stop;
             if (typeof stop === "function") {
@@ -882,7 +1016,9 @@ class LiveAudioInputManager {
         // like a later unplug.
         let endedBeforeAttach;
         try {
-            endedBeforeAttach = stream.getAudioTracks().some((track) => track.readyState === "ended");
+            endedBeforeAttach = readStreamTracks(stream, "getAudioTracks").some(
+                (track) => readTrackReadyState(track) === "ended"
+            );
         } catch (error) {
             if (generation === this.generation) this.disconnectMicrophone();
             throw error;
@@ -912,8 +1048,8 @@ class LiveAudioInputManager {
         let audioTracks;
         let endedDuringLoad;
         try {
-            audioTracks = stream.getAudioTracks();
-            endedDuringLoad = audioTracks.some((track) => track.readyState === "ended");
+            audioTracks = readStreamTracks(stream, "getAudioTracks");
+            endedDuringLoad = audioTracks.some((track) => readTrackReadyState(track) === "ended");
         } catch (error) {
             if (generation === this.generation) this.disconnectMicrophone();
             throw error;
@@ -1286,8 +1422,8 @@ class LiveFrameSource {
         let videoTracks;
         let endedTrack;
         try {
-            videoTracks = stream.getVideoTracks();
-            endedTrack = videoTracks.find((track) => track.readyState === "ended");
+            videoTracks = readStreamTracks(stream, "getVideoTracks");
+            endedTrack = videoTracks.find((track) => readTrackReadyState(track) === "ended");
         } catch (error) {
             stopStreamTracks(stream, "video");
             throw error;
@@ -2705,13 +2841,14 @@ class G3RtcWebRtcManager {
             transceiverToGroupId.set(sendVideoTransceiver, sendStreamGroupId);
 
             const micStream = this.micStream;
-            const micTrack = micStream && micStream.getAudioTracks()[0];
-            if (micTrack && micTrack.readyState === "live") {
+            const micTracks = readStreamTracksSafe(micStream, "getAudioTracks", "microphone");
+            const micTrack = micTracks.find((track) => readTrackReadyState(track) === "live") || null;
+            if (micTrack) {
                 await this._replaceTrack(sendAudioSender, micTrack);
                 ensureOpen();
             }
             const videoTrack = this.videoTrack;
-            if (videoTrack && videoTrack.readyState === "live") {
+            if (readTrackReadyState(videoTrack) === "live") {
                 await this._replaceTrack(sendVideoSender, videoTrack);
                 ensureOpen();
             }
@@ -3019,8 +3156,8 @@ class G3RtcWebRtcManager {
         let audioTracks;
         let endedBeforeAttach;
         try {
-            audioTracks = stream.getAudioTracks();
-            endedBeforeAttach = audioTracks.some((track) => track.readyState === "ended");
+            audioTracks = readStreamTracks(stream, "getAudioTracks");
+            endedBeforeAttach = audioTracks.some((track) => readTrackReadyState(track) === "ended");
         } catch (error) {
             stopStreamTracks(stream, "microphone");
             throw error;
@@ -3130,9 +3267,10 @@ class G3RtcWebRtcManager {
 
     async attachVideoStream(stream) {
         if (!stream) return;
+        const videoTracks = readStreamTracks(stream, "getVideoTracks");
+        const track = videoTracks[0] || null;
         const generation = ++this.videoGeneration;
         // Remembered so a renegotiated session (resumption) keeps sending it.
-        const track = stream.getVideoTracks()[0] || null;
         this.videoTrack = track;
         const videoSender = this.videoSender;
         if (videoSender) {

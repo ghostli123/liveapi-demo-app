@@ -8154,8 +8154,8 @@ test("LiveVideoOutputManager.attachVideoListeners() guards missing addEventListe
 test("G3RtcWebRtcManager.startMicrophone() clears micStream and stops tracks when getAudioTracks or onTrackEnded throws", async () => {
     for (const mode of [
         "getAudioTracks-throws",
-        "readyState-throws",
-        "missing-addEventListener",
+        "getAudioTracks-returns-null",
+        "addEventListener-getter-throws",
         "addEventListener-throws",
         "index0-throws",
     ]) {
@@ -8169,14 +8169,12 @@ test("G3RtcWebRtcManager.startMicrophone() clears micStream and stops tracks whe
                 },
                 addEventListener() {},
             };
-            if (mode === "readyState-throws") {
-                Object.defineProperty(base, "readyState", {
+            if (mode === "addEventListener-getter-throws") {
+                Object.defineProperty(base, "addEventListener", {
                     get() {
-                        throw new Error("readyState boom");
+                        throw new Error("addEventListener getter boom");
                     },
                 });
-            } else if (mode === "missing-addEventListener") {
-                delete base.addEventListener;
             } else if (mode === "addEventListener-throws") {
                 base.addEventListener = () => {
                     throw new Error("addEventListener boom");
@@ -8191,16 +8189,15 @@ test("G3RtcWebRtcManager.startMicrophone() clears micStream and stops tracks whe
                 if (mode === "getAudioTracks-throws") {
                     throw new Error("getAudioTracks boom");
                 }
+                if (mode === "getAudioTracks-returns-null") {
+                    return null;
+                }
                 if (mode === "index0-throws") {
-                    let reads = 0;
                     const arr = [track];
                     Object.defineProperty(arr, 0, {
                         enumerable: true,
                         get() {
-                            reads++;
-                            // First read is in some(), second is in onTrackEnded(), third is audioTracks[0].
-                            if (reads >= 3) throw new Error("index0 boom");
-                            return track;
+                            throw new Error("index0 boom");
                         },
                     });
                     return arr;
@@ -16734,5 +16731,375 @@ test("connectMicrophone guards this.intervalMs inside cleanup try/catch and Live
             assert.equal(createdContexts, 1);
             mgr.close();
         }
+    }
+});
+
+test("G3RtcWebRtcManager, LiveFrameSource, LiveAudioInputManager, and onTrackEnded guard malformed track lists and null/throwing track entries", async () => {
+    // 1. G3RtcWebRtcManager.attachVideoStream(): malformed streams reject without bumping
+    //    videoGeneration, clobbering videoTrack, or invalidating an in-flight valid attach.
+    {
+        const { G3RtcWebRtcManager } = loadScript("live-media-manager.js", ["G3RtcWebRtcManager"], {
+            console: { log() {}, warn() {}, error() {} },
+        });
+        const rtc = new G3RtcWebRtcManager();
+        const existingTrack = fakeTrack("video");
+        let resolveFirst;
+        const replaced = [];
+        rtc.videoSender = {
+            replaceTrack: (t) => {
+                replaced.push(t);
+                if (t === existingTrack) {
+                    return new Promise((r) => {
+                        resolveFirst = r;
+                    });
+                }
+                return Promise.resolve();
+            },
+        };
+
+        const inFlight = rtc.attachVideoStream({ getVideoTracks: () => [existingTrack] });
+        const genAfterStart = rtc.videoGeneration;
+        assert.equal(rtc.videoTrack, existingTrack);
+
+        const revokedTracks = Proxy.revocable([], {});
+        revokedTracks.revoke();
+        const badStreams = [
+            42,
+            {},
+            { getVideoTracks: () => null },
+            { getVideoTracks: () => ({}) },
+            { getVideoTracks: () => revokedTracks.proxy },
+            {
+                getVideoTracks: () => {
+                    throw new Error("getVideoTracks boom");
+                },
+            },
+            {
+                getVideoTracks: () => ({
+                    [Symbol.iterator]: () => ({
+                        next: () => 42,
+                    }),
+                }),
+            },
+        ];
+        for (const bad of badStreams) {
+            await assert.rejects(() => rtc.attachVideoStream(bad));
+            assert.equal(rtc.videoGeneration, genAfterStart);
+            assert.equal(rtc.videoTrack, existingTrack);
+        }
+
+        // Complete the in-flight attach; it must not have been invalidated.
+        resolveFirst();
+        await inFlight;
+        assert.equal(rtc.videoTrack, existingTrack);
+
+        // Stream with leading null entry still attaches the valid track.
+        const secondTrack = fakeTrack("video");
+        await rtc.attachVideoStream({ getVideoTracks: () => [null, "bad", secondTrack] });
+        assert.equal(rtc.videoTrack, secondTrack);
+        assert.deepStrictEqual(replaced, [existingTrack, secondTrack]);
+    }
+
+    // 2. G3RtcWebRtcManager.initiateSession(): malformed/throwing micStream and throwing
+    //    track.readyState do not abort WebRTC setup; valid live tracks after null/ended still attach.
+    {
+        const makeRtcEnv = () => {
+            const audioReplaced = [];
+            const videoReplaced = [];
+            const { G3RtcWebRtcManager } = loadScript("live-media-manager.js", ["G3RtcWebRtcManager"], {
+                console: { log() {}, warn() {}, error() {} },
+                randomId: () => "group-1",
+                MediaStream: class {
+                    constructor() {
+                        this.id = "remote-1";
+                        this.tracks = [];
+                    }
+                    addTrack(t) {
+                        this.tracks.push(t);
+                    }
+                },
+                RTCPeerConnection: class {
+                    constructor() {
+                        this.iceGatheringState = "complete";
+                        this.localDescription = { sdp: "v=0\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\na=mid:0\r\n" };
+                    }
+                    createDataChannel() {
+                        return { close() {} };
+                    }
+                    addTransceiver(kind, opts) {
+                        const mid = kind === "audio" ? "0" : "1";
+                        const target = kind === "audio" ? audioReplaced : videoReplaced;
+                        return {
+                            mid,
+                            sender: {
+                                replaceTrack: async (t) => {
+                                    if (opts && opts.direction === "sendonly") target.push(t);
+                                },
+                            },
+                            receiver: { track: { kind } },
+                        };
+                    }
+                    setLocalDescription() {
+                        return Promise.resolve();
+                    }
+                    close() {}
+                },
+            });
+            return { G3RtcWebRtcManager, audioReplaced, videoReplaced };
+        };
+
+        // 2a. Throwing/malformed micStream and throwing videoTrack.readyState do not abort initiateSession().
+        const revokedMic = Proxy.revocable([], {});
+        revokedMic.revoke();
+        const badMicStreams = [
+            {},
+            { getAudioTracks: () => null },
+            { getAudioTracks: () => ({}) },
+            { getAudioTracks: () => revokedMic.proxy },
+            {
+                getAudioTracks: () => {
+                    throw new Error("getAudioTracks boom");
+                },
+            },
+        ];
+        for (const badMic of badMicStreams) {
+            const { G3RtcWebRtcManager, audioReplaced, videoReplaced } = makeRtcEnv();
+            const rtc = new G3RtcWebRtcManager(null);
+            rtc.micStream = badMic;
+            rtc.videoTrack = {
+                get readyState() {
+                    throw new Error("video readyState boom");
+                },
+            };
+            const sdp = await rtc.initiateSession();
+            assert.equal(typeof sdp, "string");
+            assert.deepStrictEqual(audioReplaced, []);
+            assert.deepStrictEqual(videoReplaced, []);
+            rtc.close();
+        }
+
+        // 2b. micStream with [null, throwingReadyState, ended, live] skips bad entries and attaches live track.
+        {
+            const { G3RtcWebRtcManager, audioReplaced } = makeRtcEnv();
+            const rtc = new G3RtcWebRtcManager(null);
+            const throwingTrack = {
+                get readyState() {
+                    throw new Error("readyState boom");
+                },
+            };
+            const endedTrack = fakeTrack("audio");
+            endedTrack.readyState = "ended";
+            const liveTrack = fakeTrack("audio");
+            rtc.micStream = {
+                getAudioTracks: () => [null, throwingTrack, endedTrack, liveTrack],
+            };
+            const sdp = await rtc.initiateSession();
+            assert.equal(typeof sdp, "string");
+            assert.deepStrictEqual(audioReplaced, [liveTrack]);
+            rtc.close();
+        }
+    }
+
+    // 3. LiveFrameSource._attach(): malformed track lists stop tracks and throw; null,
+    //    missing-addEventListener, and throwing-readyState track entries are tolerated.
+    {
+        const { LiveVideoManager } = loadScript("live-media-manager.js", ["LiveVideoManager"], {
+            console: { log() {}, warn() {}, error() {} },
+        });
+
+        // 3a. Non-iterable / null / revoked track lists throw and stop stream tracks.
+        const revoked = Proxy.revocable([], {});
+        revoked.revoke();
+        for (const badList of [null, {}, revoked.proxy]) {
+            const t = fakeTrack("video");
+            const mgr = new LiveVideoManager({ srcObject: null }, null);
+            assert.throws(
+                () =>
+                    mgr._attach(
+                        {
+                            getTracks: () => [t],
+                            getVideoTracks: () => badList,
+                        },
+                        false
+                    ),
+                { name: "TypeError" }
+            );
+            assert.equal(t.readyState, "ended");
+            assert.equal(mgr.stream, null);
+        }
+
+        // 3b. [null, trackWithoutAddEventListener, validTrack] attaches and reports validTrack end.
+        {
+            const endedCalls = [];
+            const validTrack = fakeTrack("video");
+            const partialTrack = { readyState: "live", stop() {} };
+            const mgr = new LiveVideoManager({ srcObject: null }, null);
+            mgr.onEnded = (tr) => endedCalls.push(tr);
+            const ok = mgr._attach(
+                {
+                    getTracks: () => [validTrack],
+                    getVideoTracks: () => [null, partialTrack, validTrack],
+                },
+                false
+            );
+            assert.equal(ok, true);
+            validTrack.end();
+            assert.deepStrictEqual(endedCalls, [validTrack]);
+            assert.equal(mgr.stream, null);
+        }
+
+        // 3c. [throwingReadyStateTrack, endedTrack] still detects endedTrack and returns false.
+        {
+            const endedCalls = [];
+            const throwingTrack = {
+                get readyState() {
+                    throw new Error("readyState boom");
+                },
+                stop() {},
+            };
+            const endedTrack = fakeTrack("video");
+            endedTrack.readyState = "ended";
+            const liveSibling = fakeTrack("video");
+            const mgr = new LiveVideoManager({ srcObject: null }, null);
+            mgr.onEnded = (tr) => endedCalls.push(tr);
+            const ok = mgr._attach(
+                {
+                    getTracks: () => [endedTrack, liveSibling],
+                    getVideoTracks: () => [throwingTrack, endedTrack],
+                },
+                false
+            );
+            assert.equal(ok, false);
+            assert.equal(liveSibling.readyState, "ended");
+            assert.deepStrictEqual(endedCalls, [endedTrack]);
+            assert.equal(mgr.stream, null);
+        }
+    }
+
+    // 4. LiveAudioInputManager.connectMicrophone() and G3RtcWebRtcManager.startMicrophone():
+    //    handle null/throwing-readyState/missing-addEventListener entries and malformed lists.
+    {
+        const contexts = [];
+        let nextStream;
+        const { LiveAudioInputManager } = loadScript("live-media-manager.js", ["LiveAudioInputManager"], {
+            console: { log() {}, warn() {}, error() {} },
+            setInterval: () => 1,
+            clearInterval: () => {},
+            AudioContext: class {
+                constructor() {
+                    this.state = "running";
+                    this.closed = false;
+                    this.audioWorklet = { addModule: async () => {} };
+                    contexts.push(this);
+                }
+                createMediaStreamSource() {
+                    return { connect() {}, disconnect() {} };
+                }
+                close() {
+                    this.closed = true;
+                    this.state = "closed";
+                    return Promise.resolve();
+                }
+            },
+            AudioWorkletNode: class {
+                constructor() {
+                    this.port = { onmessage: null };
+                }
+                disconnect() {}
+            },
+            navigator: {
+                mediaDevices: {
+                    getUserMedia: async () => nextStream(),
+                },
+            },
+        });
+
+        // 4a. getAudioTracks() returning null rejects and closes context + stops stream tracks.
+        const tBad = fakeTrack("audio");
+        nextStream = () => ({ getTracks: () => [tBad], getAudioTracks: () => null });
+        const aIn = new LiveAudioInputManager();
+        await assert.rejects(() => aIn.connectMicrophone(), { name: "TypeError" });
+        assert.equal(contexts[0].closed, true);
+        assert.equal(tBad.readyState, "ended");
+        assert.equal(aIn.stream, null);
+
+        // 4b. [null, throwingReadyStateWithoutAddEventListener, liveTrack] succeeds and fires onMicrophoneEnded.
+        const liveMic = fakeTrack("audio");
+        const weirdTrack = {
+            get readyState() {
+                throw new Error("readyState boom");
+            },
+        };
+        nextStream = () => ({
+            getTracks: () => [liveMic],
+            getAudioTracks: () => [null, weirdTrack, liveMic],
+        });
+        let micEnded = 0;
+        aIn.onMicrophoneEnded = () => micEnded++;
+        await aIn.connectMicrophone();
+        liveMic.end();
+        assert.equal(micEnded, 1);
+        aIn.disconnectMicrophone();
+    }
+
+    {
+        const replaced = [];
+        const liveMic = fakeTrack("audio");
+        const partialTrack = { readyState: "live" };
+        const { G3RtcWebRtcManager } = loadScript("live-media-manager.js", ["G3RtcWebRtcManager"], {
+            console: { log() {}, warn() {}, error() {} },
+            navigator: {
+                mediaDevices: {
+                    getUserMedia: async () => ({
+                        getTracks: () => [liveMic],
+                        getAudioTracks: () => [null, partialTrack, liveMic],
+                    }),
+                },
+            },
+        });
+        const rtc = new G3RtcWebRtcManager();
+        rtc.audioSender = {
+            replaceTrack: async (t) => {
+                replaced.push(t);
+            },
+        };
+        let ended = 0;
+        rtc.onMicrophoneEnded = () => ended++;
+        await rtc.startMicrophone();
+        // partialTrack is a non-null object (first non-null track); liveMic listener still fires on end.
+        assert.deepStrictEqual(replaced, [null, partialTrack]);
+        liveMic.end();
+        assert.equal(ended, 1);
+        rtc.stopMicrophone();
+    }
+
+    // 5. onTrackEnded() and stopStreamTracks() handle null, non-iterable, revoked Proxy,
+    //    non-function listener, and iterators returning non-object step results without hanging.
+    {
+        const { onTrackEnded, stopStreamTracks } = loadScript(
+            "live-media-manager.js",
+            ["onTrackEnded", "stopStreamTracks"],
+            { console: { log() {}, warn() {}, error() {} } }
+        );
+        const revoked = Proxy.revocable([], {});
+        revoked.revoke();
+        const nonObjStepIterable = {
+            [Symbol.iterator]: () => ({
+                next: () => 42,
+            }),
+        };
+        const validTrack = fakeTrack("video");
+        let fired = 0;
+
+        assert.doesNotThrow(() => onTrackEnded(null, () => {}));
+        assert.doesNotThrow(() => onTrackEnded({}, () => {}));
+        assert.doesNotThrow(() => onTrackEnded(revoked.proxy, () => {}));
+        assert.doesNotThrow(() => onTrackEnded(nonObjStepIterable, () => {}));
+        assert.doesNotThrow(() => onTrackEnded([validTrack], null));
+        assert.doesNotThrow(() => onTrackEnded([null, { readyState: "live" }, validTrack], () => fired++));
+        validTrack.end();
+        assert.equal(fired, 1);
+
+        assert.doesNotThrow(() => stopStreamTracks({ getTracks: () => nonObjStepIterable }, "test"));
     }
 });
