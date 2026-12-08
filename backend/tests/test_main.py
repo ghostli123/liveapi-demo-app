@@ -3490,16 +3490,127 @@ class ServerTest(unittest.IsolatedAsyncioTestCase):
                 ).encode()
                 + body,
             ),
+            (
+                "http11_absolute_uri_port_vs_portless_host",
+                (
+                    f"POST http://127.0.0.1:9999/api/control HTTP/1.1\r\n"
+                    f"Host: 127.0.0.1\r\n"
+                    f"Content-Type: application/json\r\n"
+                    f"Content-Length: {len(body)}\r\n"
+                    f"Connection: close\r\n\r\n"
+                ).encode()
+                + body,
+            ),
+            (
+                "http11_absolute_uri_portless_vs_host_port",
+                (
+                    f"POST http://127.0.0.1/api/control HTTP/1.1\r\n"
+                    f"Host: 127.0.0.1:{port}\r\n"
+                    f"Content-Type: application/json\r\n"
+                    f"Content-Length: {len(body)}\r\n"
+                    f"Connection: close\r\n\r\n"
+                ).encode()
+                + body,
+            ),
+            (
+                "http11_absolute_uri_https_vs_host_port_80",
+                (
+                    f"POST https://127.0.0.1/api/control HTTP/1.1\r\n"
+                    f"Host: 127.0.0.1:80\r\n"
+                    f"Content-Type: application/json\r\n"
+                    f"Content-Length: {len(body)}\r\n"
+                    f"Connection: close\r\n\r\n"
+                ).encode()
+                + body,
+            ),
+            (
+                "http11_absolute_uri_ipv6_port_vs_portless_host",
+                (
+                    f"POST http://[::1]:9999/api/control HTTP/1.1\r\n"
+                    f"Host: [::1]\r\n"
+                    f"Content-Type: application/json\r\n"
+                    f"Content-Length: {len(body)}\r\n"
+                    f"Connection: close\r\n\r\n"
+                ).encode()
+                + body,
+            ),
+            (
+                "http11_absolute_uri_ipv6_portless_vs_host_port",
+                (
+                    f"POST http://[::1]/api/control HTTP/1.1\r\n"
+                    f"Host: [::1]:{port}\r\n"
+                    f"Content-Type: application/json\r\n"
+                    f"Content-Length: {len(body)}\r\n"
+                    f"Connection: close\r\n\r\n"
+                ).encode()
+                + body,
+            ),
+            (
+                "http11_absolute_uri_userinfo",
+                (
+                    f"POST http://user:pass@127.0.0.1:{port}/api/control HTTP/1.1\r\n"
+                    f"Host: 127.0.0.1:{port}\r\n"
+                    f"Content-Type: application/json\r\n"
+                    f"Content-Length: {len(body)}\r\n"
+                    f"Connection: close\r\n\r\n"
+                ).encode()
+                + body,
+            ),
+            (
+                "http11_absolute_uri_non_http_scheme",
+                (
+                    f"POST ftp://127.0.0.1:{port}/api/control HTTP/1.1\r\n"
+                    f"Host: 127.0.0.1:{port}\r\n"
+                    f"Content-Type: application/json\r\n"
+                    f"Content-Length: {len(body)}\r\n"
+                    f"Connection: close\r\n\r\n"
+                ).encode()
+                + body,
+            ),
+            (
+                "http11_ws_absolute_uri_port_vs_portless_host",
+                (
+                    "GET http://127.0.0.1:9999/ws?session_id=s-abs HTTP/1.1\r\n"
+                    "Host: 127.0.0.1\r\n"
+                    "Connection: close\r\n\r\n"
+                ).encode(),
+            ),
         ):
             with self.subTest(case=name):
                 status, response = await self._raw_bytes_exchange(raw)
                 self.assertEqual(status, 400, response)
                 self.assertIn(b"Invalid Host header", response)
 
-        # Valid absolute-form HTTP/1.1 with matching Host (including IPv6) works.
+        # Valid absolute-form HTTP/1.1 with matching Host (including IPv6 and
+        # equivalent scheme default ports) works.
         for label, target, host_hdr in (
             ("ipv4", f"http://127.0.0.1:{port}/api/control", f"127.0.0.1:{port}"),
             ("ipv6", f"http://[::1]:{port}/api/control", f"[::1]:{port}"),
+            (
+                "case_insensitive",
+                f"http://LOCALHOST:{port}/api/control",
+                f"localhost:{port}",
+            ),
+            (
+                "http_explicit_80_vs_portless",
+                "http://127.0.0.1:80/api/control",
+                "127.0.0.1",
+            ),
+            (
+                "http_portless_vs_explicit_80",
+                "http://127.0.0.1/api/control",
+                "127.0.0.1:80",
+            ),
+            (
+                "https_portless_vs_explicit_443",
+                "https://127.0.0.1/api/control",
+                "127.0.0.1:443",
+            ),
+            (
+                "https_explicit_443_vs_portless",
+                "https://127.0.0.1:443/api/control",
+                "127.0.0.1",
+            ),
         ):
             with self.subTest(absolute_ok=label):
                 status, response = await self._raw_bytes_exchange(
