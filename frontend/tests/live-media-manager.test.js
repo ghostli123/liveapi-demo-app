@@ -17103,3 +17103,414 @@ test("G3RtcWebRtcManager, LiveFrameSource, LiveAudioInputManager, and onTrackEnd
         assert.doesNotThrow(() => stopStreamTracks({ getTracks: () => nonObjStepIterable }, "test"));
     }
 });
+
+test("connectMicrophone, startMicrophone, and MicLevelMeter.start clean up local resources when resource-field setters throw", async () => {
+    function makeTrack(kind = "audio") {
+        return {
+            kind,
+            readyState: "live",
+            stopped: 0,
+            stop() {
+                this.stopped++;
+                this.readyState = "ended";
+            },
+            addEventListener() {},
+        };
+    }
+
+    function makeStream(track) {
+        return {
+            getTracks: () => [track],
+            getAudioTracks: () => [track],
+        };
+    }
+
+    // 1. LiveAudioInputManager.connectMicrophone(): throwing this.audioContext and this.stream setters,
+    //    frozen instance mid-connect, and throwing rollback accessors.
+    {
+        // 1a. Throwing this.audioContext setter closes the newly created AudioContext once.
+        let ctxClosed = 0;
+        const { LiveAudioInputManager } = loadScript("live-media-manager.js", ["LiveAudioInputManager"], {
+            console: { log() {}, warn() {}, error() {} },
+            AudioContext: class {
+                constructor() {
+                    this.state = "running";
+                }
+                close() {
+                    ctxClosed++;
+                    this.state = "closed";
+                    return Promise.resolve();
+                }
+            },
+        });
+        const mgr = new LiveAudioInputManager();
+        Object.defineProperty(mgr, "audioContext", {
+            configurable: true,
+            get() {
+                return null;
+            },
+            set(v) {
+                if (v !== null) throw new Error("audioContext setter boom");
+            },
+        });
+        await assert.rejects(() => mgr.connectMicrophone(), /audioContext setter boom/);
+        assert.equal(ctxClosed, 1);
+
+        // Unconditional throwing setter that also stores the context before throwing still closes once and keeps error.
+        let storedCtx = null;
+        let storedClosed = 0;
+        const { LiveAudioInputManager: LiveAudioInputManagerStored } = loadScript(
+            "live-media-manager.js",
+            ["LiveAudioInputManager"],
+            {
+                console: { log() {}, warn() {}, error() {} },
+                AudioContext: class {
+                    constructor() {
+                        this.state = "running";
+                    }
+                    close() {
+                        storedClosed++;
+                        this.state = "closed";
+                        return Promise.resolve();
+                    }
+                },
+            }
+        );
+        const mgrStored = new LiveAudioInputManagerStored();
+        let nonNullSeen = false;
+        Object.defineProperty(mgrStored, "audioContext", {
+            configurable: true,
+            get() {
+                return storedCtx;
+            },
+            set(v) {
+                if (v !== null) {
+                    nonNullSeen = true;
+                    storedCtx = v;
+                    throw new Error("store-then-throw audioContext");
+                }
+                if (nonNullSeen) throw new Error("rollback audioContext boom");
+                storedCtx = null;
+            },
+        });
+        await assert.rejects(() => mgrStored.connectMicrophone(), /store-then-throw audioContext/);
+        assert.equal(storedClosed, 1);
+    }
+
+    {
+        // 1b. Throwing this.stream setter stops granted mic tracks, clears this.audioContext, and closes context once.
+        let ctxClosed = 0;
+        const track = makeTrack("audio");
+        const { LiveAudioInputManager } = loadScript("live-media-manager.js", ["LiveAudioInputManager"], {
+            console: { log() {}, warn() {}, error() {} },
+            AudioContext: class {
+                constructor() {
+                    this.state = "running";
+                }
+                close() {
+                    ctxClosed++;
+                    this.state = "closed";
+                    return Promise.resolve();
+                }
+            },
+            navigator: {
+                mediaDevices: {
+                    getUserMedia: async () => makeStream(track),
+                },
+            },
+        });
+        const mgr = new LiveAudioInputManager();
+        Object.defineProperty(mgr, "stream", {
+            configurable: true,
+            get() {
+                return null;
+            },
+            set(v) {
+                if (v !== null) throw new Error("stream setter boom");
+            },
+        });
+        await assert.rejects(() => mgr.connectMicrophone(), /stream setter boom/);
+        assert.equal(track.readyState, "ended");
+        assert.equal(track.stopped, 1);
+        assert.equal(ctxClosed, 1);
+        assert.equal(mgr.audioContext, null);
+    }
+
+    {
+        // 1c. Freezing LiveAudioInputManager while getUserMedia is pending still stops tracks and closes context.
+        let ctxClosed = 0;
+        const track = makeTrack("audio");
+        let mgr;
+        const { LiveAudioInputManager } = loadScript("live-media-manager.js", ["LiveAudioInputManager"], {
+            console: { log() {}, warn() {}, error() {} },
+            AudioContext: class {
+                constructor() {
+                    this.state = "running";
+                }
+                close() {
+                    ctxClosed++;
+                    this.state = "closed";
+                    return Promise.resolve();
+                }
+            },
+            navigator: {
+                mediaDevices: {
+                    getUserMedia: async () => {
+                        Object.freeze(mgr);
+                        return makeStream(track);
+                    },
+                },
+            },
+        });
+        mgr = new LiveAudioInputManager();
+        await assert.rejects(() => mgr.connectMicrophone(), { name: "TypeError" });
+        assert.equal(track.readyState, "ended");
+        assert.equal(track.stopped, 1);
+        assert.equal(ctxClosed, 1);
+    }
+
+    {
+        // 1d. Throwing this.audioContext getter during getUserMedia rejection still closes local AudioContext.
+        let ctxClosed = 0;
+        let failRead = false;
+        const { LiveAudioInputManager } = loadScript("live-media-manager.js", ["LiveAudioInputManager"], {
+            console: { log() {}, warn() {}, error() {} },
+            AudioContext: class {
+                constructor() {
+                    this.state = "running";
+                }
+                close() {
+                    ctxClosed++;
+                    this.state = "closed";
+                    return Promise.resolve();
+                }
+            },
+            navigator: {
+                mediaDevices: {
+                    getUserMedia: async () => {
+                        failRead = true;
+                        throw new Error("mic denied");
+                    },
+                },
+            },
+        });
+        const mgr = new LiveAudioInputManager();
+        let backingCtx = null;
+        Object.defineProperty(mgr, "audioContext", {
+            configurable: true,
+            get() {
+                if (failRead) throw new Error("audioContext getter boom");
+                return backingCtx;
+            },
+            set(v) {
+                backingCtx = v;
+            },
+        });
+        await assert.rejects(() => mgr.connectMicrophone(), /mic denied/);
+        assert.equal(ctxClosed, 1);
+    }
+
+    // 2. G3RtcWebRtcManager.startMicrophone(): throwing this.micStream setter, frozen instance, and rollback throws.
+    {
+        // 2a. Throwing this.micStream setter stops granted mic stream tracks.
+        const track = makeTrack("audio");
+        const { G3RtcWebRtcManager } = loadScript("live-media-manager.js", ["G3RtcWebRtcManager"], {
+            console: { log() {}, warn() {}, error() {} },
+            navigator: {
+                mediaDevices: {
+                    getUserMedia: async () => makeStream(track),
+                },
+            },
+        });
+        const rtc = new G3RtcWebRtcManager(null);
+        Object.defineProperty(rtc, "micStream", {
+            configurable: true,
+            get() {
+                return null;
+            },
+            set(v) {
+                if (v !== null) throw new Error("micStream setter boom");
+            },
+        });
+        await assert.rejects(() => rtc.startMicrophone(), /micStream setter boom/);
+        assert.equal(track.readyState, "ended");
+        assert.equal(track.stopped, 1);
+    }
+
+    {
+        // 2b. Freezing G3RtcWebRtcManager while getUserMedia is pending stops tracks without masking TypeError.
+        const track = makeTrack("audio");
+        let rtc;
+        const { G3RtcWebRtcManager } = loadScript("live-media-manager.js", ["G3RtcWebRtcManager"], {
+            console: { log() {}, warn() {}, error() {} },
+            navigator: {
+                mediaDevices: {
+                    getUserMedia: async () => {
+                        Object.freeze(rtc);
+                        return makeStream(track);
+                    },
+                },
+            },
+        });
+        rtc = new G3RtcWebRtcManager(null);
+        await assert.rejects(() => rtc.startMicrophone(), { name: "TypeError" });
+        assert.equal(track.readyState, "ended");
+        assert.equal(track.stopped, 1);
+    }
+
+    {
+        // 2c. Throwing this.micStream getter during _replaceTrack failure still stops stream tracks and keeps original error.
+        const track = makeTrack("audio");
+        let failMicRead = false;
+        let backingStream = null;
+        const { G3RtcWebRtcManager } = loadScript("live-media-manager.js", ["G3RtcWebRtcManager"], {
+            console: { log() {}, warn() {}, error() {} },
+            navigator: {
+                mediaDevices: {
+                    getUserMedia: async () => makeStream(track),
+                },
+            },
+        });
+        const rtc = new G3RtcWebRtcManager(null);
+        Object.defineProperty(rtc, "micStream", {
+            configurable: true,
+            get() {
+                if (failMicRead) throw new Error("micStream getter boom");
+                return backingStream;
+            },
+            set(v) {
+                backingStream = v;
+            },
+        });
+        rtc.audioSender = {
+            replaceTrack: async (nextTrack) => {
+                if (!nextTrack) return;
+                failMicRead = true;
+                throw new Error("replaceTrack boom");
+            },
+        };
+        await assert.rejects(() => rtc.startMicrophone(), /replaceTrack boom/);
+        assert.equal(track.readyState, "ended");
+        assert.equal(track.stopped, 1);
+    }
+
+    // 3. MicLevelMeter.start(): throwing this.context setter, frozen instance after context set, and single close.
+    {
+        // 3a. Throwing this.context setter closes newly created AudioContext once and emits level 0.
+        let ctxClosed = 0;
+        const levels = [];
+        const { MicLevelMeter } = loadScript("live-media-manager.js", ["MicLevelMeter"], {
+            console: { log() {}, warn() {}, error() {} },
+            AudioContext: class {
+                constructor() {
+                    this.state = "running";
+                }
+                close() {
+                    ctxClosed++;
+                    this.state = "closed";
+                    return Promise.resolve();
+                }
+            },
+        });
+        const meter = new MicLevelMeter((level) => levels.push(level));
+        Object.defineProperty(meter, "context", {
+            configurable: true,
+            get() {
+                return null;
+            },
+            set(v) {
+                if (v !== null) throw new Error("context setter boom");
+            },
+        });
+        assert.throws(() => meter.start(makeStream(makeTrack("audio"))), /context setter boom/);
+        assert.equal(ctxClosed, 1);
+        assert.deepStrictEqual(levels, [0, 0]);
+    }
+
+    {
+        // 3b. Store-then-throw this.context setter (where null rollback also throws) closes AudioContext once.
+        let ctxClosed = 0;
+        let stored = null;
+        let nonNullSeen = false;
+        const { MicLevelMeter } = loadScript("live-media-manager.js", ["MicLevelMeter"], {
+            console: { log() {}, warn() {}, error() {} },
+            AudioContext: class {
+                constructor() {
+                    this.state = "running";
+                }
+                close() {
+                    ctxClosed++;
+                    // Intentionally do not update state to verify single close.
+                    return Promise.resolve();
+                }
+            },
+        });
+        const meter = new MicLevelMeter();
+        Object.defineProperty(meter, "context", {
+            configurable: true,
+            get() {
+                return stored;
+            },
+            set(v) {
+                if (v !== null) {
+                    nonNullSeen = true;
+                    stored = v;
+                    throw new Error("store-then-throw context");
+                }
+                if (nonNullSeen) throw new Error("rollback context boom");
+                stored = null;
+            },
+        });
+        assert.throws(() => meter.start(makeStream(makeTrack("audio"))), /store-then-throw context/);
+        assert.equal(ctxClosed, 1);
+    }
+
+    {
+        // 3c. Freezing MicLevelMeter inside createAnalyser() before throwing still closes AudioContext once.
+        let ctxClosed = 0;
+        let meter;
+        const { MicLevelMeter } = loadScript("live-media-manager.js", ["MicLevelMeter"], {
+            console: { log() {}, warn() {}, error() {} },
+            AudioContext: class {
+                constructor() {
+                    this.state = "running";
+                }
+                createAnalyser() {
+                    Object.freeze(meter);
+                    throw new Error("analyser boom");
+                }
+                close() {
+                    ctxClosed++;
+                    return Promise.resolve();
+                }
+            },
+        });
+        meter = new MicLevelMeter();
+        assert.throws(() => meter.start(makeStream(makeTrack("audio"))), /analyser boom/);
+        assert.equal(ctxClosed, 1);
+    }
+
+    {
+        // 3d. Normal createAnalyser() throw with a mock AudioContext whose close() leaves state='running' closes once.
+        let ctxClosed = 0;
+        const { MicLevelMeter } = loadScript("live-media-manager.js", ["MicLevelMeter"], {
+            console: { log() {}, warn() {}, error() {} },
+            AudioContext: class {
+                constructor() {
+                    this.state = "running";
+                }
+                createAnalyser() {
+                    throw new Error("plain analyser boom");
+                }
+                close() {
+                    ctxClosed++;
+                    return Promise.resolve();
+                }
+            },
+        });
+        const meter = new MicLevelMeter();
+        assert.throws(() => meter.start(makeStream(makeTrack("audio"))), /plain analyser boom/);
+        assert.equal(ctxClosed, 1);
+        assert.equal(meter.context, null);
+    }
+});

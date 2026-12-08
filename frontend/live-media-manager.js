@@ -974,7 +974,12 @@ class LiveAudioInputManager {
         });
         // Held before getUserMedia() so disconnectMicrophone() while the
         // permission prompt is open closes it right away.
-        this.audioContext = audioContext;
+        try {
+            this.audioContext = audioContext;
+        } catch (error) {
+            this._releaseConnectResources(audioContext);
+            throw error;
+        }
 
         let constraints = {
             audio: {
@@ -991,22 +996,25 @@ class LiveAudioInputManager {
             }
             stream = await navigator.mediaDevices.getUserMedia(constraints);
         } catch (error) {
-            if (this.audioContext === audioContext) this.audioContext = null;
-            this._closeAudioContext(audioContext);
+            this._releaseConnectResources(audioContext);
             // A refusal for a connect that was superseded while the prompt was
             // open isn't reported: the caller would turn off the newer mic.
             if (generation !== this.generation) return;
             throw error;
         }
         if (generation !== this.generation) {
-            stopStreamTracks(stream, "microphone");
-            if (this.audioContext === audioContext) this.audioContext = null;
-            this._closeAudioContext(audioContext);
+            this._releaseConnectResources(audioContext, stream);
             return;
         }
         // Held before the worklet module loads, so a disconnectMicrophone()
         // during the load releases the mic at once, not when the load ends.
-        this.stream = stream;
+        try {
+            this.stream = stream;
+        } catch (error) {
+            this._releaseConnectResources(audioContext, stream);
+            throw error;
+        }
+        if (generation !== this.generation) return;
         if (readAudioContextState(audioContext) === "closed") {
             this.disconnectMicrophone();
             throw new Error("Audio context closed during initialization");
@@ -1200,6 +1208,31 @@ class LiveAudioInputManager {
         this.newAudioRecording(base64);
     }
 
+    /**
+     * Releases local connectMicrophone() resources when storing them fails or
+     * the connect is superseded before disconnectMicrophone() owns them.
+     * @param {AudioContext | null} audioContext
+     * @param {MediaStream | null} [stream]
+     */
+    _releaseConnectResources(audioContext, stream = null) {
+        if (stream) {
+            stopStreamTracks(stream, "microphone");
+            try {
+                if (this.stream === stream) this.stream = null;
+            } catch {
+                // Best effort; stream tracks are already stopped.
+            }
+        }
+        if (audioContext) {
+            try {
+                if (this.audioContext === audioContext) this.audioContext = null;
+            } catch {
+                // Best effort; close the local audioContext below.
+            }
+            this._closeAudioContext(audioContext);
+        }
+    }
+
     /** @param {AudioContext | null} audioContext */
     _closeAudioContext(audioContext) {
         closeAudioContext(audioContext, "Error closing microphone audio context");
@@ -1271,13 +1304,27 @@ class MicLevelMeter {
         const generation = ++this.generation;
         this.stop();
         if (!stream || this.generation !== generation) return;
+        /** @type {AudioContext | null} */
+        let createdContext = null;
         try {
             const AudioContextCtor = getAudioContextConstructor();
             if (!AudioContextCtor) {
                 throw new Error("AudioContext is not supported in this browser");
             }
             const context = new AudioContextCtor();
-            this.context = context;
+            createdContext = context;
+            try {
+                this.context = context;
+            } catch (error) {
+                try {
+                    if (this.context === context) this.context = null;
+                } catch {
+                    // Best effort; close the local context below.
+                }
+                closeAudioContext(context);
+                createdContext = null;
+                throw error;
+            }
             // Created after awaiting getUserMedia, i.e. possibly without a user
             // gesture, so it can start suspended (always in Safari).
             if (readAudioContextState(context) === "suspended") {
@@ -1337,12 +1384,27 @@ class MicLevelMeter {
             };
             runTick();
         } catch (error) {
+            let contextOwnedByStop = false;
             if (this.generation === generation) {
+                try {
+                    contextOwnedByStop = Boolean(createdContext && this.context === createdContext);
+                } catch {
+                    contextOwnedByStop = false;
+                }
                 try {
                     this.stop();
                 } catch {
-                    // Keep the original start() error if onLevel(0) also throws.
+                    contextOwnedByStop = false;
+                    // Keep the original start() error if stop() or onLevel(0) also throws.
                 }
+            }
+            if (createdContext && !contextOwnedByStop) {
+                try {
+                    if (this.context === createdContext) this.context = null;
+                } catch {
+                    // Best effort; still close the local context below.
+                }
+                closeAudioContext(createdContext);
             }
             throw error;
         }
@@ -3167,9 +3229,9 @@ class G3RtcWebRtcManager {
             invokeMediaCallback(this, "onMicrophoneEnded");
             return;
         }
-        this.micStream = stream;
         let audioTrack;
         try {
+            this.micStream = stream;
             onTrackEnded(audioTracks, () => {
                 if (this.micStream === stream) {
                     invokeMediaCallback(this, "onMicrophoneEnded");
@@ -3177,8 +3239,12 @@ class G3RtcWebRtcManager {
             });
             audioTrack = audioTracks[0] || null;
         } catch (error) {
-            if (this.micStream === stream) {
-                this.micStream = null;
+            try {
+                if (this.micStream === stream) {
+                    this.micStream = null;
+                }
+            } catch {
+                // Best effort; still stop stream tracks below.
             }
             stopStreamTracks(stream, "microphone");
             throw error;
@@ -3190,8 +3256,12 @@ class G3RtcWebRtcManager {
                 try {
                     await this._replaceTrack(audioSender, audioTrack);
                 } catch (error) {
-                    if (this.micStream === stream) {
-                        this.micStream = null;
+                    try {
+                        if (this.micStream === stream) {
+                            this.micStream = null;
+                        }
+                    } catch {
+                        // Best effort; still stop stream tracks below.
                     }
                     stopStreamTracks(stream, "microphone");
                     if (generation !== this.micGeneration) return;
