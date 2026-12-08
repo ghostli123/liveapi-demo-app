@@ -704,6 +704,35 @@ function stringByteSize(value) {
 }
 
 /**
+ * Counts `_closeWebRtcManager()` calls per instance (works on frozen instances)
+ * so fallback error teardown closes WebRTC when an overridden fallback threw
+ * before doing so, without double-closing when it already did.
+ * @type {WeakMap<object, number>}
+ */
+const webRtcCloseCounts = new WeakMap();
+
+/**
+ * @param {unknown} instance
+ * @returns {number}
+ */
+function getWebRtcCloseCount(instance) {
+    if (!instance || (typeof instance !== "object" && typeof instance !== "function")) {
+        return 0;
+    }
+    return webRtcCloseCounts.get(instance) || 0;
+}
+
+/**
+ * @param {unknown} instance
+ */
+function recordWebRtcClose(instance) {
+    if (!instance || (typeof instance !== "object" && typeof instance !== "function")) {
+        return;
+    }
+    webRtcCloseCounts.set(instance, (webRtcCloseCounts.get(instance) || 0) + 1);
+}
+
+/**
  * Main Client API class for interacting with Gemini Live Realtime connections.
  * Manages WebSocket connections, HTTP backend control requests, tool declarations,
  * and real-time bandwidth statistics.
@@ -1253,6 +1282,7 @@ class GeminiLiveAPI {
      * @param {{keepLocalMedia?: boolean, markClosed?: boolean}} [options]
      */
     _closeWebRtcManager(options) {
+        recordWebRtcClose(this);
         try {
             const manager = this.webRtcManager;
             if (!manager) return;
@@ -2030,12 +2060,23 @@ class GeminiLiveAPI {
         for (const message of events) {
             if (!isCurrent()) return;
             if (message.type === "SETUP COMPLETE") {
-                this.isSetupComplete = true;
                 this.clearSetupTimer();
+                try {
+                    this.isSetupComplete = true;
+                } catch (error) {
+                    console.error("Error recording setup completion:", error);
+                    if (isCurrent()) {
+                        this._teardownSession();
+                        this._reportError(
+                            `Could not start the session: ${formatErrorReason(error)}`
+                        );
+                    }
+                    return;
+                }
                 if (!message.answerSdp) {
                     // Like onConnectionStarted below: a throw or rejection here
                     // would skip it and leave the UI "connecting" with the timer cleared.
-                    let closedWebRtc = false;
+                    const closeCountBefore = getWebRtcCloseCount(this);
                     const ok = runWithErrorHandler(
                         () => {
                             if (this.transportMode !== "webrtc" || !isCurrent()) {
@@ -2045,13 +2086,13 @@ class GeminiLiveAPI {
                             if (typeof fallback !== "function") {
                                 throw new TypeError("fallBackToWebSocketMedia is not a function");
                             }
-                            closedWebRtc = true;
                             return fallback.call(this);
                         },
                         (error) => {
                             console.error("Error switching media to the WebSocket:", error);
                             if (!isCurrent()) return;
-                            // fallBackToWebSocketMedia() closes webRtcManager once entered.
+                            // Skip closing again if fallBackToWebSocketMedia() already closed WebRTC.
+                            const closedWebRtc = getWebRtcCloseCount(this) !== closeCountBefore;
                             this._teardownSession({ closeWebRtc: !closedWebRtc });
                             this._reportError(
                                 `Could not switch media to the WebSocket: ${formatErrorReason(error)}`
@@ -2342,8 +2383,12 @@ class GeminiLiveAPI {
             const originalSend = webSocket.send.bind(webSocket);
             webSocket.send = (data) => {
                 originalSend(data);
-                if (this.webSocket === webSocket) {
-                    this.bytesOut += this.calculateByteSize(data);
+                try {
+                    if (this.webSocket === webSocket) {
+                        this.bytesOut += this.calculateByteSize(data);
+                    }
+                } catch {
+                    // Best-effort bandwidth accounting; the frame was already transmitted.
                 }
             };
 

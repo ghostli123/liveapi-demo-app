@@ -12816,3 +12816,337 @@ test("disconnect(), webSocket.onclose, abandonSession(), _teardownSession(), and
         );
     }
 });
+
+test("onReceiveMessage() guards isSetupComplete and fallback WebRTC teardown, and webSocket.send isolates bytesOut accounting", async () => {
+    const makeHarness = () => {
+        const timers = [];
+        const intervals = [];
+        const sockets = [];
+        class FakeWebSocket {
+            constructor(url) {
+                this.url = url;
+                this.readyState = FakeWebSocket.CONNECTING;
+                this.sent = [];
+                this.closedWith = [];
+                sockets.push(this);
+            }
+            send(data) {
+                this.sent.push(data);
+            }
+            close(code) {
+                this.closedWith.push(code);
+                this.readyState = FakeWebSocket.CLOSED;
+            }
+        }
+        FakeWebSocket.CONNECTING = 0;
+        FakeWebSocket.OPEN = 1;
+        FakeWebSocket.CLOSED = 3;
+
+        const ctx = loadScript("gemini-live-api.js", ["GeminiLiveAPI"], {
+            WebSocket: FakeWebSocket,
+            setTimeout: (fn, ms) => {
+                const entry = { id: timers.length + 1, fn, ms, cleared: false };
+                timers.push(entry);
+                return entry.id;
+            },
+            clearTimeout: (id) => {
+                const entry = timers.find((t) => t.id === id);
+                if (entry) entry.cleared = true;
+            },
+            setInterval: (fn, ms) => {
+                const entry = { id: intervals.length + 1, fn, ms, cleared: false };
+                intervals.push(entry);
+                return entry.id;
+            },
+            clearInterval: (id) => {
+                const entry = intervals.find((t) => t.id === id);
+                if (entry) entry.cleared = true;
+            },
+            performance: { now: () => 1000 },
+        });
+        return { GeminiLiveAPI: ctx.GeminiLiveAPI, FakeWebSocket, timers, intervals, sockets };
+    };
+
+    // 1a. Throwing isSetupComplete setter clears setupTimer, tears down the session,
+    //     reports an error, and skips fallback/callbacks/trailing events without throwing.
+    {
+        const { GeminiLiveAPI: Api, FakeWebSocket, timers, intervals } = makeHarness();
+        const api = new Api("ws://x/ws", "/api/control", "/api/post_endpoint");
+        api.transportMode = "webrtc";
+        const ws = new FakeWebSocket("ws://x/ws?session_id=s-setup-err");
+        ws.readyState = FakeWebSocket.OPEN;
+        api.webSocket = ws;
+        api.setupTimer = 1;
+        timers.push({ id: 1, cleared: false });
+        api.intervalId = 1;
+        intervals.push({ id: 1, cleared: false });
+        let rtcCloses = 0;
+        api.webRtcManager = { close: () => rtcCloses++ };
+        const errors = [];
+        const responses = [];
+        let started = 0;
+        let fallbacks = 0;
+        api.onErrorMessage = (msg) => errors.push(msg);
+        api.onReceiveResponse = (msg) => responses.push(msg);
+        api.onConnectionStarted = () => started++;
+        api.onTransportFallback = () => fallbacks++;
+
+        Object.defineProperty(api, "isSetupComplete", {
+            configurable: true,
+            get() {
+                return false;
+            },
+            set(value) {
+                if (value) throw new Error("setupComplete setter boom");
+            },
+        });
+
+        assert.doesNotThrow(() =>
+            api.onReceiveMessage({
+                data: JSON.stringify({
+                    setupComplete: {},
+                    serverContent: { modelTurn: { parts: [{ text: "trailing" }] } },
+                }),
+            })
+        );
+        assert.equal(timers[0].cleared, true);
+        assert.equal(api.setupTimer, null);
+        assert.equal(intervals[0].cleared, true);
+        assert.equal(rtcCloses, 1);
+        assert.equal(api.webSocket, null);
+        assert.deepEqual(ws.closedWith, [1000]);
+        assert.equal(fallbacks, 0);
+        assert.equal(responses.length, 0);
+        assert.equal(started, 0);
+        assert.equal(errors.length, 1);
+        assert.match(errors[0], /setupComplete setter boom/);
+    }
+
+    // 1b. Re-entrant isSetupComplete setter that disconnects then throws clears setupTimer
+    //     without double-tearing down or reporting a stale error.
+    {
+        const { GeminiLiveAPI: Api, FakeWebSocket, timers } = makeHarness();
+        const api = new Api("ws://x/ws", "/api/control", "/api/post_endpoint");
+        const ws = new FakeWebSocket("ws://x/ws?session_id=s-setup-reentrant");
+        ws.readyState = FakeWebSocket.OPEN;
+        api.webSocket = ws;
+        api.setupTimer = 1;
+        timers.push({ id: 1, cleared: false });
+        let rtcCloses = 0;
+        api.webRtcManager = { close: () => rtcCloses++ };
+        const errors = [];
+        api.onErrorMessage = (msg) => errors.push(msg);
+
+        Object.defineProperty(api, "isSetupComplete", {
+            configurable: true,
+            get() {
+                return false;
+            },
+            set(value) {
+                if (value) {
+                    api.disconnect();
+                    throw new Error("post-disconnect setter boom");
+                }
+            },
+        });
+
+        assert.doesNotThrow(() =>
+            api.onReceiveMessage({ data: JSON.stringify({ setupComplete: {} }) })
+        );
+        assert.equal(timers[0].cleared, true);
+        assert.equal(rtcCloses, 1);
+        assert.deepEqual(errors, []);
+    }
+
+    // 2a. Overridden fallBackToWebSocketMedia() that throws synchronously or rejects asynchronously
+    //     before closing webRtcManager still closes webRtcManager once and reports the error.
+    for (const mode of ["sync", "async"]) {
+        const { GeminiLiveAPI: Api, FakeWebSocket } = makeHarness();
+        const api = new Api("ws://x/ws", "/api/control", "/api/post_endpoint");
+        api.transportMode = "webrtc";
+        const ws = new FakeWebSocket(`ws://x/ws?session_id=s-fb-${mode}`);
+        ws.readyState = FakeWebSocket.OPEN;
+        api.webSocket = ws;
+        let rtcCloses = 0;
+        api.webRtcManager = { close: () => rtcCloses++ };
+        const errors = [];
+        const responses = [];
+        let started = 0;
+        api.onErrorMessage = (msg) => errors.push(msg);
+        api.onReceiveResponse = (msg) => responses.push(msg);
+        api.onConnectionStarted = () => started++;
+        api.fallBackToWebSocketMedia =
+            mode === "sync"
+                ? () => {
+                      throw new Error("custom sync fallback boom");
+                  }
+                : () => Promise.reject(new Error("custom async fallback boom"));
+
+        assert.doesNotThrow(() =>
+            api.onReceiveMessage({
+                data: JSON.stringify({
+                    setupComplete: {},
+                    serverContent: { modelTurn: { parts: [{ text: "after" }] } },
+                }),
+            })
+        );
+        if (mode === "async") {
+            await new Promise((resolve) => setImmediate(resolve));
+        }
+        assert.equal(rtcCloses, 1, mode);
+        assert.equal(api.webSocket, null, mode);
+        assert.deepEqual(ws.closedWith, [1000], mode);
+        assert.equal(errors.length, 1, mode);
+        assert.match(errors[0], new RegExp(`custom ${mode} fallback boom`), mode);
+        if (mode === "sync") {
+            assert.equal(responses.length, 0);
+            assert.equal(started, 0);
+        }
+    }
+
+    // 2b. Overridden fallBackToWebSocketMedia() that closes via _closeWebRtcManager() and then
+    //     throws or rejects closes webRtcManager once (no double-close).
+    for (const mode of ["sync", "async"]) {
+        const { GeminiLiveAPI: Api, FakeWebSocket } = makeHarness();
+        const api = new Api("ws://x/ws", "/api/control", "/api/post_endpoint");
+        api.transportMode = "webrtc";
+        const ws = new FakeWebSocket(`ws://x/ws?session_id=s-fb-closed-${mode}`);
+        ws.readyState = FakeWebSocket.OPEN;
+        api.webSocket = ws;
+        let rtcCloses = 0;
+        api.webRtcManager = { close: () => rtcCloses++ };
+        const errors = [];
+        api.onErrorMessage = (msg) => errors.push(msg);
+        api.fallBackToWebSocketMedia =
+            mode === "sync"
+                ? function () {
+                      this._closeWebRtcManager();
+                      throw new Error("after-close sync boom");
+                  }
+                : function () {
+                      this._closeWebRtcManager();
+                      return Promise.reject(new Error("after-close async boom"));
+                  };
+
+        assert.doesNotThrow(() =>
+            api.onReceiveMessage({ data: JSON.stringify({ setupComplete: {} }) })
+        );
+        if (mode === "async") {
+            await new Promise((resolve) => setImmediate(resolve));
+        }
+        assert.equal(rtcCloses, 1, mode);
+        assert.equal(errors.length, 1, mode);
+        assert.match(errors[0], new RegExp(`after-close ${mode} boom`), mode);
+    }
+
+    // 2c. Default fallBackToWebSocketMedia() with throwing transportMode setter still closes
+    //     webRtcManager exactly once.
+    {
+        const { GeminiLiveAPI: Api, FakeWebSocket } = makeHarness();
+        const api = new Api("ws://x/ws", "/api/control", "/api/post_endpoint");
+        const ws = new FakeWebSocket("ws://x/ws?session_id=s-fb-default");
+        ws.readyState = FakeWebSocket.OPEN;
+        api.webSocket = ws;
+        let rtcCloses = 0;
+        api.webRtcManager = { close: () => rtcCloses++ };
+        const errors = [];
+        api.onErrorMessage = (msg) => errors.push(msg);
+        Object.defineProperty(api, "transportMode", {
+            configurable: true,
+            get() {
+                return "webrtc";
+            },
+            set() {
+                throw new Error("transportMode write boom");
+            },
+        });
+        assert.doesNotThrow(() =>
+            api.onReceiveMessage({ data: JSON.stringify({ setupComplete: {} }) })
+        );
+        assert.equal(rtcCloses, 1);
+        assert.equal(errors.length, 1);
+        assert.match(errors[0], /transportMode write boom/);
+    }
+
+    // 3a. setupWebSocketToService() webSocket.send isolates throwing bytesOut setter/getter,
+    //     throwing calculateByteSize, and frozen instances after originalSend() succeeds.
+    for (const kind of ["setter", "getter", "calcThrow", "frozen"]) {
+        const { GeminiLiveAPI: Api } = makeHarness();
+        const api = new Api("ws://x/ws", "/api/control", "/api/post_endpoint");
+        api.sessionId = `s-send-${kind}`;
+        api.setupWebSocketToService();
+        const ws = api.webSocket;
+        ws.readyState = 1;
+        api.isSetupComplete = true;
+
+        if (kind === "setter") {
+            Object.defineProperty(api, "bytesOut", {
+                configurable: true,
+                get() {
+                    return 0;
+                },
+                set() {
+                    throw new Error("bytesOut setter boom");
+                },
+            });
+        } else if (kind === "getter") {
+            Object.defineProperty(api, "bytesOut", {
+                configurable: true,
+                get() {
+                    throw new Error("bytesOut getter boom");
+                },
+                set() {},
+            });
+        } else if (kind === "calcThrow") {
+            api.calculateByteSize = () => {
+                throw new Error("calc boom");
+            };
+        } else {
+            Object.freeze(api);
+        }
+
+        const before = ws.sent.length;
+        const ok =
+            kind === "frozen"
+                ? api.sendMessage({ client_content: { turns: [], turn_complete: true } })
+                : api.sendTextMessage("hello world");
+        assert.equal(ws.sent.length, before + 1, kind);
+        assert.equal(ok, true, kind);
+        if (kind !== "frozen") {
+            api.disconnect();
+        }
+    }
+
+    // 3b. When originalSend() itself throws, sendMessage() still returns false without bumping bytesOut.
+    {
+        let failOriginal = false;
+        const ctx2 = loadScript("gemini-live-api.js", ["GeminiLiveAPI"], {
+            WebSocket: class ThrowingWebSocket {
+                static CONNECTING = 0;
+                static OPEN = 1;
+                static CLOSED = 3;
+                constructor() {
+                    this.readyState = 1;
+                }
+                send() {
+                    if (failOriginal) throw new Error("wire send failed");
+                }
+                close() {
+                    this.readyState = 3;
+                }
+            },
+            setTimeout: () => 1,
+            clearTimeout: () => {},
+            setInterval: () => 1,
+            clearInterval: () => {},
+            performance: { now: () => 1000 },
+        });
+        const api2 = new ctx2.GeminiLiveAPI("ws://x/ws", "/api/control", "/api/post_endpoint");
+        api2.sessionId = "s-wire-fail";
+        api2.setupWebSocketToService();
+        failOriginal = true;
+        assert.equal(api2.sendMessage({ hello: "world" }), false);
+        assert.equal(api2.bytesOut, 0);
+        api2.disconnect();
+    }
+});
