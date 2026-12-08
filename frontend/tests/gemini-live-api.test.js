@@ -11047,3 +11047,293 @@ test("takeAutoResume(), updateBandwidthUsage(), and postWithRetry() guard corrup
         }
     }
 });
+
+test("setupWebSocketToService(), prepare(), cancelPrepare(), and teardown guard throwing resource-field setters", async () => {
+    const makeHarness = (overrides = {}) => {
+        const timers = [];
+        const intervals = [];
+        const sockets = [];
+        const startId = overrides.startTimerId ?? 1;
+        class TrackingWebSocket {
+            constructor(url) {
+                this.url = url;
+                this.readyState = TrackingWebSocket.CONNECTING;
+                this.closedWith = [];
+                this.onopen = null;
+                this.onclose = null;
+                this.onerror = null;
+                this.onmessage = null;
+                if (!overrides.omitSend) {
+                    this.send = () => {};
+                }
+                sockets.push(this);
+            }
+            close(code) {
+                this.closedWith.push(code);
+                this.readyState = TrackingWebSocket.CLOSED;
+            }
+        }
+        TrackingWebSocket.CONNECTING = 0;
+        TrackingWebSocket.OPEN = 1;
+        TrackingWebSocket.CLOSING = 2;
+        TrackingWebSocket.CLOSED = 3;
+
+        const ctx = loadScript("gemini-live-api.js", ["GeminiLiveAPI"], {
+            WebSocket: TrackingWebSocket,
+            AbortController,
+            document: { getElementById: () => null },
+            setTimeout: (fn, ms) => {
+                const id = startId + timers.length;
+                timers.push({ id, fn, ms, cleared: false });
+                return id;
+            },
+            clearTimeout: (id) => {
+                if (overrides.clearTimeoutThrows) throw new Error("clearTimeout boom");
+                const entry = timers.find((t) => t.id === id);
+                if (entry) entry.cleared = true;
+            },
+            setInterval: (fn, ms) => {
+                const id = 1 + intervals.length;
+                intervals.push({ id, fn, ms, cleared: false });
+                return id;
+            },
+            clearInterval: (id) => {
+                const entry = intervals.find((i) => i.id === id);
+                if (entry) entry.cleared = true;
+            },
+        });
+        return { GeminiLiveAPI: ctx.GeminiLiveAPI, timers, intervals, sockets };
+    };
+
+    // 1a. Throwing this.webSocket setter in openPreparedWebSocket() closes the socket once,
+    //     abandons the session, reports the original error, and rethrows it.
+    {
+        const { GeminiLiveAPI: Api, sockets } = makeHarness();
+        const api = new Api("ws://x/ws", "/api/control", "/api/post_endpoint");
+        const abandoned = [];
+        const errors = [];
+        api.abandonSession = (id) => abandoned.push(id);
+        api.onErrorMessage = (msg) => errors.push(msg);
+        const wsErr = new Error("webSocket setter boom");
+        Object.defineProperty(api, "webSocket", {
+            configurable: true,
+            get() {
+                return null;
+            },
+            set() {
+                throw wsErr;
+            },
+        });
+        assert.throws(() => api.openPreparedWebSocket("s-ws-setter"), (err) => err === wsErr);
+        assert.equal(sockets.length, 1);
+        assert.deepEqual(sockets[0].closedWith, [1000]);
+        assert.equal(sockets[0].onclose, null);
+        assert.deepEqual(abandoned, ["s-ws-setter"]);
+        assert.deepEqual(errors, ["Could not open the WebSocket connection: webSocket setter boom"]);
+    }
+
+    // 1b. Frozen GeminiLiveAPI in openPreparedWebSocket() closes the created socket,
+    //     abandons once, reports error, and rethrows TypeError without teardown masking.
+    {
+        const { GeminiLiveAPI: Api, sockets } = makeHarness();
+        const api = new Api("ws://x/ws", "/api/control", "/api/post_endpoint");
+        const abandoned = [];
+        const errors = [];
+        api.abandonSession = (id) => abandoned.push(id);
+        api.onErrorMessage = (msg) => errors.push(msg);
+        Object.freeze(api);
+        assert.throws(() => api.openPreparedWebSocket("s-frozen"), { name: "TypeError" });
+        assert.equal(sockets.length, 1);
+        assert.deepEqual(sockets[0].closedWith, [1000]);
+        assert.deepEqual(abandoned, ["s-frozen"]);
+        assert.equal(errors.length, 1);
+        assert.match(errors[0], /^Could not open the WebSocket connection:/);
+    }
+
+    // 1c. Throwing this.setupTimer setter (including timer ID 0) clears the setup timer,
+    //     resets this.webSocket, closes the socket once, abandons once, and reports the original error.
+    {
+        const { GeminiLiveAPI: Api, timers, sockets } = makeHarness({ startTimerId: 0 });
+        const api = new Api("ws://x/ws", "/api/control", "/api/post_endpoint");
+        const abandoned = [];
+        const errors = [];
+        api.abandonSession = (id) => abandoned.push(id);
+        api.onErrorMessage = (msg) => errors.push(msg);
+        const timerErr = new Error("setupTimer setter boom");
+        Object.defineProperty(api, "setupTimer", {
+            configurable: true,
+            get() {
+                return null;
+            },
+            set() {
+                throw timerErr;
+            },
+        });
+        assert.throws(() => api.openPreparedWebSocket("s-timer-0"), (err) => err === timerErr);
+        assert.equal(timers.length, 1);
+        assert.equal(timers[0].id, 0);
+        assert.equal(timers[0].cleared, true);
+        assert.equal(api.webSocket, null);
+        assert.equal(sockets.length, 1);
+        assert.deepEqual(sockets[0].closedWith, [1000]);
+        assert.deepEqual(abandoned, ["s-timer-0"]);
+        assert.deepEqual(errors, ["Could not open the WebSocket connection: setupTimer setter boom"]);
+    }
+
+    // 1d. Direct setupWebSocketToService() throw after setupTimer/webSocket are stored
+    //     cleans up both even without openPreparedWebSocket(), and tolerates throwing clearTimeout.
+    {
+        const { GeminiLiveAPI: Api, timers, sockets } = makeHarness({
+            omitSend: true,
+            clearTimeoutThrows: true,
+        });
+        const api = new Api("ws://x/ws", "/api/control", "/api/post_endpoint");
+        assert.throws(() => api.setupWebSocketToService(), { name: "TypeError" });
+        assert.equal(timers.length, 1);
+        assert.equal(api.setupTimer, null);
+        assert.equal(api.webSocket, null);
+        assert.equal(sockets.length, 1);
+        assert.deepEqual(sockets[0].closedWith, [1000]);
+        assert.equal(sockets[0].onclose, null);
+        assert.equal(sockets[0].onopen, null);
+        assert.equal(sockets[0].onmessage, null);
+        assert.equal(sockets[0].onerror, null);
+    }
+
+    // 1e. Setup timer callback tolerates a throwing setupTimer setter and does not clobber a newer timer.
+    {
+        const { GeminiLiveAPI: Api, timers, sockets } = makeHarness();
+        const api = new Api("ws://x/ws", "/api/control", "/api/post_endpoint");
+        const errors = [];
+        api.onErrorMessage = (msg) => errors.push(msg);
+        api.setupWebSocketToService();
+        const firstTimer = timers[0];
+        api.setupTimer = 999; // Simulate a newer timer replacing it.
+        const firstSocket = sockets[0];
+        api.webSocket = null;
+        assert.doesNotThrow(() => firstTimer.fn());
+        assert.equal(api.setupTimer, 999);
+        assert.deepEqual(errors, []);
+
+        // Restore socket and make setupTimer setter throw on reset.
+        api.webSocket = firstSocket;
+        Object.defineProperty(api, "setupTimer", {
+            configurable: true,
+            get() {
+                return firstTimer.id;
+            },
+            set() {
+                throw new Error("cannot clear setupTimer");
+            },
+        });
+        assert.doesNotThrow(() => firstTimer.fn());
+        assert.deepEqual(firstSocket.closedWith, [1000]);
+        assert.equal(errors.length, 1);
+        assert.match(errors[0], /Timed out waiting for the server/);
+    }
+
+    // 2a. Throwing this.prepareController setter (and frozen instance) in prepare() aborts
+    //     the superseded previousController, tears down safely, reports error, and rejects with setter error.
+    {
+        const { GeminiLiveAPI: Api } = makeHarness();
+        const api = new Api("ws://x/ws", "/api/control", "/api/post_endpoint");
+        let prevAborted = 0;
+        const previousController = { abort: () => prevAborted++ };
+        const errors = [];
+        let rtcClosed = 0;
+        api.webRtcManager = { close: () => rtcClosed++ };
+        api.onErrorMessage = (msg) => errors.push(msg);
+        const ctrlErr = new Error("prepareController setter boom");
+        Object.defineProperty(api, "prepareController", {
+            configurable: true,
+            get() {
+                return previousController;
+            },
+            set() {
+                throw ctrlErr;
+            },
+        });
+        await assert.rejects(() => api.prepare(), (err) => err === ctrlErr);
+        assert.equal(prevAborted, 1);
+        assert.equal(rtcClosed, 1);
+        assert.deepEqual(errors, ["prepareController setter boom"]);
+
+        // Frozen instance with an active previousController.
+        const frozenApi = new Api("ws://x/ws", "/api/control", "/api/post_endpoint");
+        let frozenPrevAborted = 0;
+        const frozenErrors = [];
+        frozenApi.prepareController = { abort: () => frozenPrevAborted++ };
+        frozenApi.onErrorMessage = (msg) => frozenErrors.push(msg);
+        Object.freeze(frozenApi);
+        await assert.rejects(() => frozenApi.prepare(), { name: "TypeError" });
+        assert.equal(frozenPrevAborted, 1);
+        assert.equal(frozenErrors.length, 1);
+    }
+
+    // 2b. Throwing this.prepareController getter/setter in prepare()'s finally neither masks
+    //     an upstream failure nor fails a successful prepare().
+    {
+        const { GeminiLiveAPI: Api } = makeHarness();
+        const apiFail = new Api("ws://x/ws", "/api/control", "/api/post_endpoint");
+        const initErr = new Error("backend connect failed");
+        apiFail.initBackendService = async () => {
+            throw initErr;
+        };
+        apiFail.onErrorMessage = () => {};
+        let stored = null;
+        let writes = 0;
+        Object.defineProperty(apiFail, "prepareController", {
+            configurable: true,
+            get() {
+                return stored;
+            },
+            set(value) {
+                writes++;
+                if (writes === 2) throw new Error("finally setter boom");
+                stored = value;
+            },
+        });
+        await assert.rejects(() => apiFail.prepare(), (err) => err === initErr);
+
+        const apiOk = new Api("ws://x/ws", "/api/control", "/api/post_endpoint");
+        apiOk.initBackendService = async () => ({ project_id: "p", idle_timeout_s: 0 });
+        apiOk.setupFuncDeclarationToService = async () => {};
+        let reads = 0;
+        let storedOk = null;
+        Object.defineProperty(apiOk, "prepareController", {
+            configurable: true,
+            get() {
+                reads++;
+                if (reads === 2) throw new Error("finally getter boom");
+                return storedOk;
+            },
+            set(value) {
+                storedOk = value;
+            },
+        });
+        assert.equal(await apiOk.prepare(), true);
+    }
+
+    // 2c. cancelPrepare() and disconnect() on a frozen instance still abort prepareController,
+    //     run cancelResumeClose, clear timers/interval, and close the active WebSocket.
+    {
+        const { GeminiLiveAPI: Api, timers, intervals, sockets } = makeHarness();
+        const api = new Api("ws://x/ws", "/api/control", "/api/post_endpoint");
+        api.transportMode = "websocket";
+        api.setupWebSocketToService();
+        let ctrlAborted = 0;
+        let resumeCancelled = 0;
+        api.prepareController = { abort: () => ctrlAborted++ };
+        api.cancelResumeClose = () => resumeCancelled++;
+        Object.freeze(api);
+
+        assert.doesNotThrow(() => api.cancelPrepare());
+        assert.equal(ctrlAborted, 1);
+        assert.equal(resumeCancelled, 1);
+
+        assert.doesNotThrow(() => api._teardownSession({ abandonConnecting: false }));
+        assert.equal(timers[0].cleared, true);
+        assert.equal(intervals[0].cleared, true);
+        assert.deepEqual(sockets[0].closedWith, [1000]);
+    }
+});

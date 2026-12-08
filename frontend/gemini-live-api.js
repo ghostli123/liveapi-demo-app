@@ -1083,17 +1083,22 @@ class GeminiLiveAPI {
         // (which would end the next attempt's session) nor touch its state.
         const isCurrent = () => attempt === this.connectAttempt;
         const controller = new AbortController();
-        if (isCurrent()) {
-            const previousController = this.prepareController;
-            this.prepareController = controller;
-            abortControllerSafely(previousController);
-        } else {
-            controller.abort();
-        }
         const { signal } = controller;
         const sessionId = this.sessionId;
         let created = false;
         try {
+            if (isCurrent()) {
+                const previousController = readErrorProp(this, "prepareController");
+                try {
+                    this.prepareController = controller;
+                } catch (error) {
+                    abortControllerSafely(previousController);
+                    throw error;
+                }
+                abortControllerSafely(previousController);
+            } else {
+                controller.abort();
+            }
             console.log("prepare(): Initializing backend service...");
             const control = await this.initBackendService(sessionId, isCurrent, signal);
             created = true;
@@ -1121,8 +1126,12 @@ class GeminiLiveAPI {
             this._reportError(formatErrorReason(error));
             throw error;
         } finally {
-            if (this.prepareController === controller) {
-                this.prepareController = null;
+            if (readErrorProp(this, "prepareController") === controller) {
+                try {
+                    this.prepareController = null;
+                } catch {
+                    // Best effort; never mask prepare() results or errors.
+                }
             }
         }
         if (!isCurrent()) {
@@ -1149,17 +1158,49 @@ class GeminiLiveAPI {
 
     /** Aborts any in-flight prepare() POST or retry backoff. */
     cancelPrepare() {
-        const controller = this.prepareController;
-        this.prepareController = null;
+        const controller = readErrorProp(this, "prepareController");
+        try {
+            this.prepareController = null;
+        } catch {
+            // Best effort; still abort any captured controller and cancel resume close.
+        }
         abortControllerSafely(controller);
-        const cancelClose = this.cancelResumeClose;
-        this.cancelResumeClose = null;
+        const cancelClose = readErrorProp(this, "cancelResumeClose");
+        try {
+            this.cancelResumeClose = null;
+        } catch {
+            // Best effort; still run any captured resume-close canceller.
+        }
         if (typeof cancelClose === "function") {
             try {
                 cancelClose();
             } catch (error) {
                 console.warn("Error cancelling resume close:", error);
             }
+        }
+    }
+
+    /**
+     * Detaches event handlers and closes a WebSocket without letting hostile
+     * setters or a throwing `close()` escape cleanup.
+     * @param {any} webSocket
+     */
+    static _closeWebSocketQuietly(webSocket) {
+        if (!webSocket) return;
+        for (const prop of /** @type {const} */ (["onopen", "onclose", "onerror", "onmessage"])) {
+            try {
+                webSocket[prop] = null;
+            } catch {
+                // Best-effort detachment of a half-initialized or hostile socket.
+            }
+        }
+        try {
+            const close = webSocket.close;
+            if (typeof close === "function") {
+                close.call(webSocket, 1000);
+            }
+        } catch {
+            // Best-effort cleanup of a half-initialized or broken socket.
         }
     }
 
@@ -1205,13 +1246,25 @@ class GeminiLiveAPI {
         this.clearSetupTimer();
         this.stopUpdateBandwidthUsage();
         this.clearIdleTimer();
-        this.lastActivityAt = null;
+        try {
+            this.lastActivityAt = null;
+        } catch {
+            // Best effort on frozen/hostile instances.
+        }
         if (closeWebRtc) {
             this._closeWebRtcManager({ markClosed });
         }
-        const webSocket = this.webSocket;
-        this.webSocket = null;
-        this.isSetupComplete = false;
+        const webSocket = readErrorProp(this, "webSocket");
+        try {
+            this.webSocket = null;
+        } catch {
+            // Best effort; still detach and close webSocket below.
+        }
+        try {
+            this.isSetupComplete = false;
+        } catch {
+            // Best effort on frozen/hostile instances.
+        }
         if (webSocket) {
             for (const prop of /** @type {const} */ (["onopen", "onclose", "onerror", "onmessage"])) {
                 try {
@@ -1596,8 +1649,12 @@ class GeminiLiveAPI {
 
     /** Stops any pending setup timeout. */
     clearSetupTimer() {
-        const timer = this.setupTimer;
-        this.setupTimer = null;
+        const timer = readErrorProp(this, "setupTimer");
+        try {
+            this.setupTimer = null;
+        } catch {
+            // Best effort; still clear any captured timer below.
+        }
         if (timer !== null && timer !== undefined) {
             try {
                 clearTimeout(timer);
@@ -1609,8 +1666,12 @@ class GeminiLiveAPI {
 
     /** Stops the idle-inactivity timer, if one is armed. */
     clearIdleTimer() {
-        const timer = this.idleTimer;
-        this.idleTimer = null;
+        const timer = readErrorProp(this, "idleTimer");
+        try {
+            this.idleTimer = null;
+        } catch {
+            // Best effort; still clear any captured timer below.
+        }
         if (timer !== null && timer !== undefined) {
             try {
                 clearTimeout(timer);
@@ -1940,115 +2001,153 @@ class GeminiLiveAPI {
         const wsUrl = new URL(proxyUrl);
         wsUrl.searchParams.append("session_id", sessionId);
         const webSocket = new WebSocket(wsUrl);
-        this.webSocket = webSocket;
-        let opened = false;
-        this.isSetupComplete = false;
-        this.clearSetupTimer();
-        this.setupTimer = setTimeout(() => {
-            this.setupTimer = null;
-            if (this.webSocket === webSocket && !this.isSetupComplete) {
-                this._teardownSession();
-                this._reportError("Timed out waiting for the server to set up the session.");
-            }
-        }, SETUP_TIMEOUT_MS);
-
-        webSocket.onclose = (event) => {
-            const code = readErrorProp(event, "code");
-            const reason = readErrorProp(event, "reason");
-            console.log("websocket closed: ", code, reason);
-            if (this.webSocket !== webSocket) {
-                return; // Superseded by disconnect() or resume().
-            }
-            const wasSetUp = this.isSetupComplete;
-            this.webSocket = null;
+        /** @type {ReturnType<typeof setTimeout> | null} */
+        let setupTimer = null;
+        try {
+            this.webSocket = webSocket;
+            let opened = false;
             this.isSetupComplete = false;
             this.clearSetupTimer();
-            this.stopUpdateBandwidthUsage();
-            if (!opened) {
-                // The handshake failed (e.g. a proxy that drops upgrades), so
-                // the server may still hold the record waiting for it.
-                this.abandonSession(sessionId);
-            }
-            // 1001 means the server is going away (e.g. the backend restarts
-            // for a deploy); resume the session on a new connection if this
-            // one worked and we aren't already resuming in a loop.
-            const resumable =
-                code === 1001 && wasSetUp && this.canResume() && this.takeAutoResume();
-            if (!resumable) {
-                this.clearIdleTimer();
-                this.lastActivityAt = null;
-            }
-            const isWebRtc = readErrorProp(this, "transportMode") === "webrtc";
-            this._closeWebRtcManager({
-                keepLocalMedia: resumable,
-                markClosed: isWebRtc,
-            });
-            if (resumable) {
-                runWithErrorHandler(
-                    () => {
-                        const onReconnectNeeded = this.onReconnectNeeded;
-                        if (typeof onReconnectNeeded === "function") {
-                            return onReconnectNeeded.call(this);
-                        }
-                        return undefined;
-                    },
-                    (error) => {
-                        console.error("Error resuming the session:", error);
-                        if (this.connectAttempt !== connectAttempt || this.webSocket !== null) {
-                            return;
-                        }
-                        this.clearIdleTimer();
-                        this.lastActivityAt = null;
-                        this._closeWebRtcManager({
-                            markClosed: isWebRtc,
-                        });
-                        this._reportError(
-                            `Could not resume the session: ${formatErrorReason(error)}`
-                        );
+            setupTimer = setTimeout(() => {
+                if (readErrorProp(this, "setupTimer") === setupTimer) {
+                    try {
+                        this.setupTimer = null;
+                    } catch {
+                        // Best effort on frozen/hostile instances.
                     }
-                );
-                return;
+                }
+                if (
+                    readErrorProp(this, "webSocket") === webSocket &&
+                    !readErrorProp(this, "isSetupComplete")
+                ) {
+                    this._teardownSession();
+                    this._reportError("Timed out waiting for the server to set up the session.");
+                }
+            }, SETUP_TIMEOUT_MS);
+            this.setupTimer = setupTimer;
+
+            webSocket.onclose = (event) => {
+                const code = readErrorProp(event, "code");
+                const reason = readErrorProp(event, "reason");
+                console.log("websocket closed: ", code, reason);
+                if (this.webSocket !== webSocket) {
+                    return; // Superseded by disconnect() or resume().
+                }
+                const wasSetUp = this.isSetupComplete;
+                this.webSocket = null;
+                this.isSetupComplete = false;
+                this.clearSetupTimer();
+                this.stopUpdateBandwidthUsage();
+                if (!opened) {
+                    // The handshake failed (e.g. a proxy that drops upgrades), so
+                    // the server may still hold the record waiting for it.
+                    this.abandonSession(sessionId);
+                }
+                // 1001 means the server is going away (e.g. the backend restarts
+                // for a deploy); resume the session on a new connection if this
+                // one worked and we aren't already resuming in a loop.
+                const resumable =
+                    code === 1001 && wasSetUp && this.canResume() && this.takeAutoResume();
+                if (!resumable) {
+                    this.clearIdleTimer();
+                    this.lastActivityAt = null;
+                }
+                const isWebRtc = readErrorProp(this, "transportMode") === "webrtc";
+                this._closeWebRtcManager({
+                    keepLocalMedia: resumable,
+                    markClosed: isWebRtc,
+                });
+                if (resumable) {
+                    runWithErrorHandler(
+                        () => {
+                            const onReconnectNeeded = this.onReconnectNeeded;
+                            if (typeof onReconnectNeeded === "function") {
+                                return onReconnectNeeded.call(this);
+                            }
+                            return undefined;
+                        },
+                        (error) => {
+                            console.error("Error resuming the session:", error);
+                            if (this.connectAttempt !== connectAttempt || this.webSocket !== null) {
+                                return;
+                            }
+                            this.clearIdleTimer();
+                            this.lastActivityAt = null;
+                            this._closeWebRtcManager({
+                                markClosed: isWebRtc,
+                            });
+                            this._reportError(
+                                `Could not resume the session: ${formatErrorReason(error)}`
+                            );
+                        }
+                    );
+                    return;
+                }
+                this._reportError(GeminiLiveAPI.describeClose({ code, reason }));
+            };
+
+            // An error is always followed by a close event, which reports it.
+            webSocket.onerror = (event) => {
+                console.warn("websocket error: ", event);
+            };
+
+            webSocket.onopen = async () => {
+                if (this.webSocket !== webSocket) return; // Superseded by disconnect() or resume().
+                opened = true;
+                console.log("websocket open");
+                try {
+                    // onConnectionStarted() runs when the server confirms setup.
+                    await this.sendInitialSetupMessages(webSocket);
+                } catch (err) {
+                    if (this.webSocket !== webSocket) return; // Cancelled meanwhile.
+                    console.error("Failed during initial setup:", err);
+                    this._teardownSession();
+                    this._reportError(`Setup failed: ${formatErrorReason(err)}`);
+                }
+            };
+
+            webSocket.onmessage = (event) => {
+                if (this.webSocket !== webSocket) return; // Superseded by disconnect() or resume().
+                this.onReceiveMessage(event);
+            };
+
+            // Override send to track outbound bandwidth
+            const originalSend = webSocket.send.bind(webSocket);
+            webSocket.send = (data) => {
+                originalSend(data);
+                if (this.webSocket === webSocket) {
+                    this.bytesOut += this.calculateByteSize(data);
+                }
+            };
+
+            // Start periodic bandwidth updates for WebSocket mode
+            if (readErrorProp(this, "transportMode") !== "webrtc") {
+                this.updateBandwidthUsage();
             }
-            this._reportError(GeminiLiveAPI.describeClose({ code, reason }));
-        };
-
-        // An error is always followed by a close event, which reports it.
-        webSocket.onerror = (event) => {
-            console.warn("websocket error: ", event);
-        };
-
-        webSocket.onopen = async () => {
-            if (this.webSocket !== webSocket) return; // Superseded by disconnect() or resume().
-            opened = true;
-            console.log("websocket open");
-            try {
-                // onConnectionStarted() runs when the server confirms setup.
-                await this.sendInitialSetupMessages(webSocket);
-            } catch (err) {
-                if (this.webSocket !== webSocket) return; // Cancelled meanwhile.
-                console.error("Failed during initial setup:", err);
-                this._teardownSession();
-                this._reportError(`Setup failed: ${formatErrorReason(err)}`);
+        } catch (error) {
+            if (setupTimer !== null && setupTimer !== undefined) {
+                if (readErrorProp(this, "setupTimer") === setupTimer) {
+                    try {
+                        this.setupTimer = null;
+                    } catch {
+                        // Best effort; still clear the local setup timer below.
+                    }
+                }
+                try {
+                    clearTimeout(setupTimer);
+                } catch {
+                    // Best effort; continue cleaning up the socket below.
+                }
             }
-        };
-
-        webSocket.onmessage = (event) => {
-            if (this.webSocket !== webSocket) return; // Superseded by disconnect() or resume().
-            this.onReceiveMessage(event);
-        };
-
-        // Override send to track outbound bandwidth
-        const originalSend = webSocket.send.bind(webSocket);
-        webSocket.send = (data) => {
-            originalSend(data);
-            if (this.webSocket === webSocket) {
-                this.bytesOut += this.calculateByteSize(data);
+            if (readErrorProp(this, "webSocket") === webSocket) {
+                try {
+                    this.webSocket = null;
+                } catch {
+                    // Best effort; still detach and close the local socket below.
+                }
             }
-        };
-
-        // Start periodic bandwidth updates for WebSocket mode
-        if (readErrorProp(this, "transportMode") !== "webrtc") {
-            this.updateBandwidthUsage();
+            GeminiLiveAPI._closeWebSocketQuietly(webSocket);
+            throw error;
         }
     }
 
@@ -2155,8 +2254,12 @@ class GeminiLiveAPI {
      * figures on screen or in the next connection's first reading.
      */
     stopUpdateBandwidthUsage() {
-        const interval = this.intervalId;
-        this.intervalId = null;
+        const interval = readErrorProp(this, "intervalId");
+        try {
+            this.intervalId = null;
+        } catch {
+            // Best effort; still clear any captured interval and reset DOM below.
+        }
         if (interval !== null && interval !== undefined) {
             try {
                 clearInterval(interval);
@@ -2164,9 +2267,17 @@ class GeminiLiveAPI {
                 // Best effort; continue resetting counters and speed readouts even if clearInterval throws.
             }
         }
-        this.bytesIn = 0;
-        this.bytesOut = 0;
-        this.history = [];
+        for (const [key, value] of /** @type {const} */ ([
+            ["bytesIn", 0],
+            ["bytesOut", 0],
+            ["history", []],
+        ])) {
+            try {
+                /** @type {any} */ (this)[key] = value;
+            } catch {
+                // Best effort on frozen/hostile instances.
+            }
+        }
         for (const id of ["upload-speed", "download-speed"]) {
             this._setBandwidthText(id, "0.00");
         }
