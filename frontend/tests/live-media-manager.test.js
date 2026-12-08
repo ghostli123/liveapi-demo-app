@@ -20824,3 +20824,571 @@ test("LiveVideoOutputManager resetPlayer/initMediaSource and LiveAudioOutputMana
         assert.equal(outThrowDelay.failed, failedThrow);
     }
 });
+
+test("MicLevelMeter.stop, LiveScreenManager.startCapture, G3RtcWebRtcManager.startMicrophone, and LiveAudioInputManager.connectMicrophone guard accessors and stream leaks", async () => {
+    const makeTrack = (kind = "audio", readyState = "live") => {
+        const track = {
+            kind,
+            readyState,
+            stopped: 0,
+            stop() {
+                this.stopped++;
+                this.readyState = "ended";
+            },
+            addEventListener() {},
+        };
+        return track;
+    };
+    const makeStream = (...tracks) => ({
+        getTracks: () => tracks,
+        getAudioTracks: () => tracks.filter((t) => t.kind === "audio"),
+        getVideoTracks: () => tracks.filter((t) => t.kind === "video"),
+    });
+
+    // 1. MicLevelMeter.stop(): frozen instance, throwing context/stopping/_emitLevel/onLevel accessors,
+    //    and re-entrant stop() on a frozen instance.
+    {
+        const cancelled = [];
+        const errors = [];
+        const { MicLevelMeter } = loadScript("live-media-manager.js", ["MicLevelMeter"], {
+            cancelAnimationFrame: (id) => cancelled.push(id),
+            console: {
+                log() {},
+                warn() {},
+                error(...args) {
+                    errors.push(args.join(" "));
+                },
+            },
+        });
+
+        // 1a. Frozen instance still cancels frame, closes AudioContext, emits 0 once, and blocks re-entrant recursion.
+        let closed = 0;
+        const levels = [];
+        const meterFrozen = new MicLevelMeter((level) => {
+            levels.push(level);
+            if (levels.length === 1) meterFrozen.stop();
+        });
+        meterFrozen.frame = 0;
+        meterFrozen.context = {
+            state: "running",
+            close() {
+                closed++;
+                this.state = "closed";
+                return Promise.resolve();
+            },
+        };
+        Object.freeze(meterFrozen);
+        assert.doesNotThrow(() => meterFrozen.stop());
+        assert.deepStrictEqual(cancelled, [0, 0]);
+        assert.equal(closed, 1);
+        assert.deepStrictEqual(levels, [0]);
+        // Subsequent stop() after the first returns emits 0 again (WeakSet cleaned up in finally).
+        assert.doesNotThrow(() => meterFrozen.stop());
+        assert.deepStrictEqual(levels, [0, 0]);
+
+        // 1b. Throwing context getter still emits 0; throwing context setter still closes AudioContext and emits 0.
+        const levelsThrowGetter = [];
+        const meterThrowGetter = new MicLevelMeter((level) => levelsThrowGetter.push(level));
+        Object.defineProperty(meterThrowGetter, "context", {
+            configurable: true,
+            get() {
+                throw new Error("context getter boom");
+            },
+        });
+        assert.doesNotThrow(() => meterThrowGetter.stop());
+        assert.deepStrictEqual(levelsThrowGetter, [0]);
+
+        let closedOnSetter = 0;
+        const levelsThrowSetter = [];
+        const meterThrowSetter = new MicLevelMeter((level) => levelsThrowSetter.push(level));
+        const ctxSetter = {
+            state: "running",
+            close() {
+                closedOnSetter++;
+                this.state = "closed";
+                return Promise.resolve();
+            },
+        };
+        Object.defineProperty(meterThrowSetter, "context", {
+            configurable: true,
+            get() {
+                return ctxSetter;
+            },
+            set() {
+                throw new Error("context setter boom");
+            },
+        });
+        assert.doesNotThrow(() => meterThrowSetter.stop());
+        assert.equal(closedOnSetter, 1);
+        assert.deepStrictEqual(levelsThrowSetter, [0]);
+
+        // 1c. Throwing stopping getter/setter still closes AudioContext, emits 0, and prevents recursion.
+        let closedOnStopping = 0;
+        const levelsStopping = [];
+        const meterStopping = new MicLevelMeter((level) => {
+            levelsStopping.push(level);
+            if (levelsStopping.length === 1) meterStopping.stop();
+        });
+        meterStopping.context = {
+            state: "running",
+            close() {
+                closedOnStopping++;
+                this.state = "closed";
+                return Promise.resolve();
+            },
+        };
+        Object.defineProperty(meterStopping, "stopping", {
+            configurable: true,
+            get() {
+                throw new Error("stopping getter boom");
+            },
+            set() {
+                throw new Error("stopping setter boom");
+            },
+        });
+        assert.doesNotThrow(() => meterStopping.stop());
+        assert.equal(closedOnStopping, 1);
+        assert.deepStrictEqual(levelsStopping, [0]);
+
+        // 1d. Overridden throwing/non-function _emitLevel still leaves stop() non-throwing and logs / falls back.
+        const levelsFallback = [];
+        const meterNonFnEmit = new MicLevelMeter((level) => levelsFallback.push(level));
+        meterNonFnEmit._emitLevel = "not-a-function";
+        assert.doesNotThrow(() => meterNonFnEmit.stop());
+        assert.deepStrictEqual(levelsFallback, [0]);
+
+        const meterThrowEmit = new MicLevelMeter(() => {});
+        meterThrowEmit._emitLevel = () => {
+            throw new Error("emit override boom");
+        };
+        assert.doesNotThrow(() => meterThrowEmit.stop());
+        assert.ok(errors.some((e) => e.includes("Error in MicLevelMeter stop:")));
+    }
+
+    // 2. LiveScreenManager.startCapture(): stops newly granted screen stream when _detach() or generation getter throws.
+    {
+        const track1 = makeTrack("video");
+        const track2 = makeTrack("video");
+        const track3 = makeTrack("video");
+        const track4 = makeTrack("video");
+        let pickQueue = [makeStream(track2), makeStream(track3), makeStream(track4)];
+        const { LiveScreenManager } = loadScript("live-media-manager.js", ["LiveScreenManager"], {
+            navigator: {
+                mediaDevices: {
+                    getDisplayMedia: async () => {
+                        const next = pickQueue.shift();
+                        if (next instanceof Error) throw next;
+                        return next;
+                    },
+                },
+            },
+            console: { log() {}, warn() {}, error() {} },
+        });
+
+        // 2a. Throwing overridden _detach() stops the newly picked stream before rethrowing.
+        const scr1 = new LiveScreenManager(null, null);
+        scr1.stream = makeStream(track1);
+        scr1._detach = () => {
+            throw new Error("detach override boom");
+        };
+        await assert.rejects(() => scr1.startCapture(), /detach override boom/);
+        assert.equal(track2.readyState, "ended");
+        assert.equal(track2.stopped, 1);
+
+        // 2b. Throwing generation getter after getDisplayMedia settles stops the picked stream before rethrowing.
+        const scr2 = new LiveScreenManager(null, null);
+        let genReads = 0;
+        let genVal = 0;
+        Object.defineProperty(scr2, "generation", {
+            configurable: true,
+            get() {
+                genReads++;
+                if (genReads >= 2) throw new Error("screen generation boom");
+                return genVal;
+            },
+            set(v) {
+                genVal = v;
+            },
+        });
+        await assert.rejects(() => scr2.startCapture(), /screen generation boom/);
+        assert.equal(track3.readyState, "ended");
+        assert.equal(track3.stopped, 1);
+
+        // 2c. Throwing generation getter during getDisplayMedia rejection preserves the picker error.
+        pickQueue = [new Error("picker cancelled")];
+        const scr3 = new LiveScreenManager(null, null);
+        let errGenReads = 0;
+        let errGenVal = 0;
+        Object.defineProperty(scr3, "generation", {
+            configurable: true,
+            get() {
+                errGenReads++;
+                if (errGenReads >= 2) throw new Error("screen catch generation boom");
+                return errGenVal;
+            },
+            set(v) {
+                errGenVal = v;
+            },
+        });
+        await assert.rejects(() => scr3.startCapture(), /picker cancelled/);
+    }
+
+    // 3. G3RtcWebRtcManager.startMicrophone(): stops stream on silent/mismatched micStream, throwing getters,
+    //    and throwing audioSender getter; preserves original error when micGeneration throws in catch.
+    {
+        const makeRtcHarness = (getUserMediaImpl) => {
+            const { G3RtcWebRtcManager } = loadScript("live-media-manager.js", ["G3RtcWebRtcManager"], {
+                navigator: {
+                    mediaDevices: {
+                        getUserMedia: getUserMediaImpl,
+                    },
+                },
+                console: { log() {}, warn() {}, error() {} },
+            });
+            return G3RtcWebRtcManager;
+        };
+
+        // 3a. Silent/non-storing micStream setter stops granted stream instead of leaking it.
+        const silentTrack = makeTrack("audio");
+        let replaced = 0;
+        const RtcA = makeRtcHarness(async () => makeStream(silentTrack));
+        const rtcA = new RtcA(null);
+        rtcA.audioSender = {
+            replaceTrack: async (nextTrack) => {
+                if (nextTrack) replaced++;
+            },
+        };
+        Object.defineProperty(rtcA, "micStream", {
+            configurable: true,
+            get() {
+                return null;
+            },
+            set() {},
+        });
+        await assert.doesNotReject(() => rtcA.startMicrophone());
+        assert.equal(silentTrack.readyState, "ended");
+        assert.equal(silentTrack.stopped, 1);
+        assert.equal(replaced, 0);
+
+        // 3b. Throwing micGeneration getter after getUserMedia stops granted stream.
+        const genTrack1 = makeTrack("audio");
+        const RtcB = makeRtcHarness(async () => makeStream(genTrack1));
+        const rtcB = new RtcB(null);
+        let bReads = 0;
+        let bVal = 0;
+        Object.defineProperty(rtcB, "micGeneration", {
+            configurable: true,
+            get() {
+                bReads++;
+                // Read 1 in stopMicrophone() ++, Read 2 in startMicrophone() const generation, Read 3 after gUM.
+                if (bReads >= 3) throw new Error("micGeneration after gUM boom");
+                return bVal;
+            },
+            set(v) {
+                bVal = v;
+            },
+        });
+        await assert.rejects(() => rtcB.startMicrophone(), /micGeneration after gUM boom/);
+        assert.equal(genTrack1.readyState, "ended");
+        assert.equal(genTrack1.stopped, 1);
+
+        // 3c. Throwing micGeneration getter after this.micStream = stream clears micStream and stops stream.
+        const genTrack2 = makeTrack("audio");
+        const RtcC = makeRtcHarness(async () => makeStream(genTrack2));
+        const rtcC = new RtcC(null);
+        let cReads = 0;
+        let cVal = 0;
+        Object.defineProperty(rtcC, "micGeneration", {
+            configurable: true,
+            get() {
+                cReads++;
+                // Read 1 stopMicrophone++, Read 2 const generation, Read 3 after gUM, Read 4 after micStream set.
+                if (cReads >= 4) throw new Error("micGeneration post-set boom");
+                return cVal;
+            },
+            set(v) {
+                cVal = v;
+            },
+        });
+        await assert.rejects(() => rtcC.startMicrophone(), /micGeneration post-set boom/);
+        assert.equal(genTrack2.readyState, "ended");
+        assert.equal(genTrack2.stopped, 1);
+        assert.equal(rtcC.micStream, null);
+
+        // 3d. Throwing micStream getter on post-set verification stops granted stream.
+        const readThrowTrack = makeTrack("audio");
+        const RtcD = makeRtcHarness(async () => makeStream(readThrowTrack));
+        const rtcD = new RtcD(null);
+        let dBacking = null;
+        let dSet = false;
+        Object.defineProperty(rtcD, "micStream", {
+            configurable: true,
+            get() {
+                if (dSet) throw new Error("micStream post-set getter boom");
+                return dBacking;
+            },
+            set(v) {
+                dBacking = v;
+                if (v) dSet = true;
+            },
+        });
+        await assert.rejects(() => rtcD.startMicrophone(), /micStream post-set getter boom/);
+        assert.equal(readThrowTrack.readyState, "ended");
+        assert.equal(readThrowTrack.stopped, 1);
+
+        // 3e. Throwing audioSender getter after micStream set clears micStream and stops stream.
+        const senderThrowTrack = makeTrack("audio");
+        const RtcE = makeRtcHarness(async () => makeStream(senderThrowTrack));
+        const rtcE = new RtcE(null);
+        let eReads = 0;
+        Object.defineProperty(rtcE, "audioSender", {
+            configurable: true,
+            get() {
+                eReads++;
+                // Read 1 in stopMicrophone(); Read 2 in startMicrophone() throws.
+                if (eReads >= 2) throw new Error("audioSender getter boom");
+                return null;
+            },
+            set() {},
+        });
+        await assert.rejects(() => rtcE.startMicrophone(), /audioSender getter boom/);
+        assert.equal(senderThrowTrack.readyState, "ended");
+        assert.equal(senderThrowTrack.stopped, 1);
+        assert.equal(rtcE.micStream, null);
+
+        // 3f. Throwing micGeneration getter in getUserMedia and _replaceTrack catch preserves original errors.
+        const RtcF1 = makeRtcHarness(async () => {
+            throw new Error("gum denied");
+        });
+        const rtcF1 = new RtcF1(null);
+        let f1Reads = 0;
+        let f1Val = 0;
+        Object.defineProperty(rtcF1, "micGeneration", {
+            configurable: true,
+            get() {
+                f1Reads++;
+                if (f1Reads >= 3) throw new Error("catch gen boom");
+                return f1Val;
+            },
+            set(v) {
+                f1Val = v;
+            },
+        });
+        await assert.rejects(() => rtcF1.startMicrophone(), /gum denied/);
+
+        const f2Track = makeTrack("audio");
+        const RtcF2 = makeRtcHarness(async () => makeStream(f2Track));
+        const rtcF2 = new RtcF2(null);
+        let f2FailGen = false;
+        let f2Val = 0;
+        Object.defineProperty(rtcF2, "micGeneration", {
+            configurable: true,
+            get() {
+                if (f2FailGen) throw new Error("replace catch gen boom");
+                return f2Val;
+            },
+            set(v) {
+                f2Val = v;
+            },
+        });
+        rtcF2.audioSender = {
+            replaceTrack: async (nextTrack) => {
+                if (!nextTrack) return;
+                f2FailGen = true;
+                throw new Error("replaceTrack failed");
+            },
+        };
+        await assert.rejects(() => rtcF2.startMicrophone(), /replaceTrack failed/);
+        assert.equal(f2Track.readyState, "ended");
+        assert.equal(rtcF2.micStream, null);
+    }
+
+    // 4. LiveAudioInputManager.connectMicrophone(): guards throwing this.generation at every post-await
+    //    check and catch block without leaking AudioContext, MediaStream, processor, or interval.
+    {
+        const runScenario = async (scenario) => {
+            let ctxClosed = 0;
+            let procDisconnected = 0;
+            let clearedIntervals = 0;
+            let nextIntervalId = 10;
+            const track = makeTrack("audio");
+            let streamToReturn = makeStream(track);
+            if (scenario.badAudioTracksBeforeModule) {
+                streamToReturn = {
+                    getTracks: () => [track],
+                    getAudioTracks() {
+                        throw new Error("pre-module getAudioTracks boom");
+                    },
+                };
+            } else if (scenario.badAudioTracksAfterModule) {
+                let calls = 0;
+                streamToReturn = {
+                    getTracks: () => [track],
+                    getAudioTracks() {
+                        calls++;
+                        if (calls >= 2) throw new Error("post-module getAudioTracks boom");
+                        return [track];
+                    },
+                };
+            }
+            const { LiveAudioInputManager } = loadScript("live-media-manager.js", ["LiveAudioInputManager"], {
+                AudioContext: class {
+                    constructor() {
+                        this.state = "running";
+                        this.audioWorklet = {
+                            addModule: async () => {
+                                if (scenario.addModuleFail) throw new Error("addModule boom");
+                            },
+                        };
+                    }
+                    createMediaStreamSource() {
+                        if (scenario.createSourceFail) throw new Error("createSource boom");
+                        return { connect() {} };
+                    }
+                    close() {
+                        ctxClosed++;
+                        this.state = "closed";
+                        return Promise.resolve();
+                    }
+                },
+                AudioWorkletNode: class {
+                    constructor() {
+                        this.port = { onmessage: null };
+                        this.onprocessorerror = null;
+                    }
+                    disconnect() {
+                        procDisconnected++;
+                    }
+                },
+                navigator: {
+                    mediaDevices: {
+                        getUserMedia: async () => {
+                            if (scenario.gumFail) throw new Error("gum boom");
+                            return streamToReturn;
+                        },
+                    },
+                },
+                setInterval: () => {
+                    if (scenario.setIntervalFail) throw new Error("setInterval boom");
+                    return nextIntervalId++;
+                },
+                clearInterval: () => {
+                    clearedIntervals++;
+                },
+                console: { log() {}, warn() {}, error() {} },
+            });
+
+            const mgr = new LiveAudioInputManager();
+            if (scenario.silentStreamSetter) {
+                Object.defineProperty(mgr, "stream", {
+                    configurable: true,
+                    get() {
+                        return null;
+                    },
+                    set() {},
+                });
+            }
+            let genReads = 0;
+            let genVal = 0;
+            Object.defineProperty(mgr, "generation", {
+                configurable: true,
+                get() {
+                    genReads++;
+                    if (genReads >= scenario.throwOnGenRead) {
+                        throw new Error(`generation boom @${scenario.throwOnGenRead}`);
+                    }
+                    return genVal;
+                },
+                set(v) {
+                    genVal = v;
+                },
+            });
+
+            await assert.rejects(() => mgr.connectMicrophone(), scenario.expectedError, scenario.name);
+            assert.equal(ctxClosed, 1, `${scenario.name}: AudioContext closed once`);
+            if (!scenario.gumFail) {
+                assert.equal(track.readyState, "ended", `${scenario.name}: mic track stopped`);
+                assert.equal(track.stopped, 1, `${scenario.name}: mic track stopped once`);
+            }
+            if (scenario.expectProcDisconnected) {
+                assert.equal(procDisconnected, 1, `${scenario.name}: processor disconnected`);
+            }
+            if (!scenario.silentStreamSetter) {
+                assert.equal(mgr.stream, null, `${scenario.name}: stream cleared`);
+            }
+            assert.equal(mgr.audioContext, null, `${scenario.name}: audioContext cleared`);
+            assert.equal(mgr.processor, null, `${scenario.name}: processor cleared`);
+            assert.equal(mgr.interval, null, `${scenario.name}: interval cleared`);
+            assert.equal(clearedIntervals, 0, `${scenario.name}: no leaked interval`);
+        };
+
+        // Read 1: initial disconnectMicrophone() ++, Read 2: const generation = this.generation.
+        // Read 3: after getUserMedia (or in getUserMedia catch).
+        // Read 4: after this.stream = stream (or in pre-module getAudioTracks catch).
+        // Read 5: after addModule (or in addModule catch).
+        // Read 6: in post-module getAudioTracks catch or inside wiring try block (after intervalMs).
+        // Read 7: in wiring catch block.
+        const scenarios = [
+            {
+                name: "getUserMedia catch throwing generation",
+                gumFail: true,
+                throwOnGenRead: 3,
+                expectedError: /gum boom/,
+            },
+            {
+                name: "post-getUserMedia throwing generation",
+                throwOnGenRead: 3,
+                expectedError: /generation boom @3/,
+            },
+            {
+                name: "post-stream-set throwing generation",
+                throwOnGenRead: 4,
+                expectedError: /generation boom @4/,
+            },
+            {
+                name: "post-stream-set throwing generation with silent stream setter",
+                silentStreamSetter: true,
+                throwOnGenRead: 4,
+                expectedError: /generation boom @4/,
+            },
+            {
+                name: "pre-module getAudioTracks catch throwing generation",
+                badAudioTracksBeforeModule: true,
+                throwOnGenRead: 5,
+                expectedError: /pre-module getAudioTracks boom/,
+            },
+            {
+                name: "addModule catch throwing generation",
+                addModuleFail: true,
+                throwOnGenRead: 5,
+                expectedError: /addModule boom/,
+            },
+            {
+                name: "post-addModule throwing generation",
+                throwOnGenRead: 5,
+                expectedError: /generation boom @5/,
+            },
+            {
+                name: "post-module getAudioTracks catch throwing generation",
+                badAudioTracksAfterModule: true,
+                throwOnGenRead: 6,
+                expectedError: /post-module getAudioTracks boom/,
+            },
+            {
+                name: "wiring block throwing generation",
+                throwOnGenRead: 6,
+                expectedError: /generation boom @6/,
+            },
+            {
+                name: "wiring catch throwing generation after processor created",
+                setIntervalFail: true,
+                throwOnGenRead: 7,
+                expectProcDisconnected: true,
+                expectedError: /setInterval boom/,
+            },
+        ];
+        for (const scenario of scenarios) {
+            await runScenario(scenario);
+        }
+    }
+});

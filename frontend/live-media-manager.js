@@ -1288,6 +1288,14 @@ class LiveAudioInputManager {
         // connect still in flight.
         this.disconnectMicrophone();
         const generation = this.generation;
+        /** @returns {{ ok: true, value: number } | { ok: false, error: unknown }} */
+        const readGeneration = () => {
+            try {
+                return { ok: true, value: this.generation };
+            } catch (error) {
+                return { ok: false, error };
+            }
+        };
         const AudioContextCtor = getAudioContextConstructor();
         if (!AudioContextCtor) {
             throw new Error("AudioContext is not supported in this browser");
@@ -1295,6 +1303,55 @@ class LiveAudioInputManager {
         const audioContext = new AudioContextCtor({
             sampleRate: MIC_SAMPLE_RATE,
         });
+        /** @type {MediaStream | null} */
+        let stream = null;
+        /** @type {AudioWorkletNode | null} */
+        let createdProcessor = null;
+        /**
+         * Cleans up this connect's resources on failure. Calls
+         * disconnectMicrophone() when this connect still owns the instance,
+         * and releases any remaining local resources disconnectMicrophone()
+         * could not see (e.g. throwing getters, silent setters, or override).
+         * @param {boolean} isCurrentGeneration
+         */
+        const cleanupOnFailure = (isCurrentGeneration) => {
+            const currentAudioContext = readTeardownField(() => this.audioContext);
+            const currentStream = stream ? readTeardownField(() => this.stream) : null;
+            const currentProcessor = createdProcessor ? readTeardownField(() => this.processor) : null;
+            const ownsAudioContext = currentAudioContext === audioContext;
+            const ownsStream = Boolean(stream && currentStream === stream);
+            const ownsProcessor = Boolean(createdProcessor && currentProcessor === createdProcessor);
+            let ownedByDisconnect = false;
+            if (isCurrentGeneration || ownsAudioContext || ownsStream || ownsProcessor) {
+                try {
+                    this.disconnectMicrophone();
+                    ownedByDisconnect = true;
+                } catch {
+                    ownedByDisconnect = false;
+                }
+            }
+            if (createdProcessor && !(ownedByDisconnect && ownsProcessor)) {
+                try {
+                    const port = createdProcessor.port;
+                    if (port) port.onmessage = null;
+                } catch (error) {
+                    console.error("Error clearing microphone processor message handler", error);
+                }
+                try {
+                    const disconnect = /** @type {unknown} */ (createdProcessor.disconnect);
+                    if (typeof disconnect === "function") {
+                        disconnect.call(createdProcessor);
+                    }
+                } catch (error) {
+                    console.error("Error disconnecting microphone processor", error);
+                }
+            }
+            const remainingContext = ownedByDisconnect && ownsAudioContext ? null : audioContext;
+            const remainingStream = ownedByDisconnect && ownsStream ? null : stream;
+            if (remainingContext || remainingStream) {
+                this._releaseConnectResources(remainingContext, remainingStream);
+            }
+        };
         // Held before getUserMedia() so disconnectMicrophone() while the
         // permission prompt is open closes it right away.
         try {
@@ -1311,7 +1368,6 @@ class LiveAudioInputManager {
             },
         };
 
-        let stream;
         try {
             const deviceId = this.deviceId;
             if (deviceId) {
@@ -1322,10 +1378,16 @@ class LiveAudioInputManager {
             this._releaseConnectResources(audioContext);
             // A refusal for a connect that was superseded while the prompt was
             // open isn't reported: the caller would turn off the newer mic.
-            if (generation !== this.generation) return;
+            const gen = readGeneration();
+            if (gen.ok && generation !== gen.value) return;
             throw error;
         }
-        if (generation !== this.generation) {
+        const genAfterMic = readGeneration();
+        if (!genAfterMic.ok) {
+            this._releaseConnectResources(audioContext, stream);
+            throw genAfterMic.error;
+        }
+        if (generation !== genAfterMic.value) {
             this._releaseConnectResources(audioContext, stream);
             return;
         }
@@ -1337,9 +1399,14 @@ class LiveAudioInputManager {
             this._releaseConnectResources(audioContext, stream);
             throw error;
         }
-        if (generation !== this.generation) return;
+        const genAfterStream = readGeneration();
+        if (!genAfterStream.ok) {
+            cleanupOnFailure(false);
+            throw genAfterStream.error;
+        }
+        if (generation !== genAfterStream.value) return;
         if (readAudioContextState(audioContext) === "closed") {
-            this.disconnectMicrophone();
+            cleanupOnFailure(true);
             throw new Error("Audio context closed during initialization");
         }
         // A track that ended before we attach won't fire "ended"; tear down
@@ -1351,11 +1418,12 @@ class LiveAudioInputManager {
                 (track) => readTrackReadyState(track) === "ended"
             );
         } catch (error) {
-            if (generation === this.generation) this.disconnectMicrophone();
+            const gen = readGeneration();
+            if (!gen.ok || generation === gen.value) cleanupOnFailure(gen.ok);
             throw error;
         }
         if (endedBeforeAttach) {
-            this.disconnectMicrophone();
+            cleanupOnFailure(true);
             invokeMediaCallback(this, "onMicrophoneEnded");
             return;
         }
@@ -1364,13 +1432,19 @@ class LiveAudioInputManager {
         } catch (error) {
             // Superseded: disconnectMicrophone() already released both, and
             // the fields may hold a newer connect's stream.
-            if (generation !== this.generation) return;
-            this.disconnectMicrophone();
+            const gen = readGeneration();
+            if (gen.ok && generation !== gen.value) return;
+            cleanupOnFailure(gen.ok);
             throw error;
         }
-        if (generation !== this.generation) return;
+        const genAfterModule = readGeneration();
+        if (!genAfterModule.ok) {
+            cleanupOnFailure(false);
+            throw genAfterModule.error;
+        }
+        if (generation !== genAfterModule.value) return;
         if (readAudioContextState(audioContext) === "closed") {
-            this.disconnectMicrophone();
+            cleanupOnFailure(true);
             throw new Error("Audio context closed during initialization");
         }
         // A track that ended while the worklet module loaded fired "ended"
@@ -1382,11 +1456,12 @@ class LiveAudioInputManager {
             audioTracks = readStreamTracks(stream, "getAudioTracks");
             endedDuringLoad = audioTracks.some((track) => readTrackReadyState(track) === "ended");
         } catch (error) {
-            if (generation === this.generation) this.disconnectMicrophone();
+            const gen = readGeneration();
+            if (!gen.ok || generation === gen.value) cleanupOnFailure(gen.ok);
             throw error;
         }
         if (endedDuringLoad) {
-            this.disconnectMicrophone();
+            cleanupOnFailure(true);
             invokeMediaCallback(this, "onMicrophoneEnded");
             return;
         }
@@ -1408,6 +1483,7 @@ class LiveAudioInputManager {
                 channelCount: 1,
                 channelCountMode: "explicit",
             });
+            createdProcessor = processor;
             this.processor = processor;
             // A worklet that throws is stopped by the browser and sends nothing
             // more, with the mic still on.
@@ -1489,7 +1565,8 @@ class LiveAudioInputManager {
                 throw error;
             }
         } catch (error) {
-            if (generation === this.generation) this.disconnectMicrophone();
+            const gen = readGeneration();
+            if (!gen.ok || generation === gen.value) cleanupOnFailure(gen.ok);
             throw error;
         }
     }
@@ -1629,6 +1706,14 @@ class LiveAudioInputManager {
     }
 }
 
+/**
+ * Tracks active MicLevelMeter.stop() calls independently of instance
+ * properties so a frozen instance or throwing `stopping` accessor still
+ * prevents re-entrant onLevel(0) recursion.
+ * @type {WeakSet<object>}
+ */
+const stoppingMicLevelMeters = new WeakSet();
+
 /** Reports a microphone stream's loudness (0-1) about 60 times a second. */
 class MicLevelMeter {
     /** @param {((level: number) => void)=} onLevel */
@@ -1661,18 +1746,7 @@ class MicLevelMeter {
             }
             const context = new AudioContextCtor();
             createdContext = context;
-            try {
-                this.context = context;
-            } catch (error) {
-                try {
-                    if (this.context === context) this.context = null;
-                } catch {
-                    // Best effort; close the local context below.
-                }
-                closeAudioContext(context);
-                createdContext = null;
-                throw error;
-            }
+            this.context = context;
             // Created after awaiting getUserMedia, i.e. possibly without a user
             // gesture, so it can start suspended (always in Safari).
             if (readAudioContextState(context) === "suspended") {
@@ -1748,7 +1822,13 @@ class MicLevelMeter {
             runTick();
         } catch (error) {
             let contextOwnedByStop = false;
-            if (this.generation === generation) {
+            let isCurrentGeneration = false;
+            try {
+                isCurrentGeneration = this.generation === generation;
+            } catch {
+                // Treat unreadable generation as non-current; still close local context below.
+            }
+            if (isCurrentGeneration) {
                 try {
                     contextOwnedByStop = Boolean(createdContext && this.context === createdContext);
                 } catch {
@@ -1774,32 +1854,37 @@ class MicLevelMeter {
     }
 
     stop() {
-        /** @type {unknown} */
-        let frame = null;
-        try {
-            frame = this.frame;
-        } catch {
-            // Best effort; continue teardown even if reading this.frame throws.
-        }
-        try {
+        const frame = readTeardownField(() => /** @type {unknown} */ (this.frame));
+        writeTeardownField(() => {
             this.frame = null;
-        } catch {
-            // Best effort; continue teardown even if clearing this.frame throws.
-        }
+        });
         cancelAnimationFrameQuietly(frame);
-        const context = this.context;
+        const context = readTeardownField(() => this.context);
         if (context) {
-            this.context = null;
+            writeTeardownField(() => {
+                this.context = null;
+            });
             closeAudioContext(context);
         }
-        if (this.stopping) return;
-        this.stopping = true;
+        if (stoppingMicLevelMeters.has(this) || readTeardownField(() => this.stopping)) return;
+        stoppingMicLevelMeters.add(this);
+        writeTeardownField(() => {
+            this.stopping = true;
+        });
         try {
-            this._emitLevel(0);
+            const emitLevel = /** @type {unknown} */ (this._emitLevel);
+            if (typeof emitLevel === "function") {
+                emitLevel.call(this, 0);
+            } else {
+                MicLevelMeter.prototype._emitLevel.call(this, 0);
+            }
         } catch (error) {
             console.error("Error in MicLevelMeter stop:", error);
         } finally {
-            this.stopping = false;
+            stoppingMicLevelMeters.delete(this);
+            writeTeardownField(() => {
+                this.stopping = false;
+            });
         }
     }
 }
@@ -2078,15 +2163,33 @@ class LiveScreenManager extends LiveFrameSource {
         try {
             stream = await navigator.mediaDevices.getDisplayMedia();
         } catch (error) {
-            if (generation !== this.generation) return false;
+            let superseded = false;
+            try {
+                superseded = generation !== this.generation;
+            } catch {
+                // Treat unreadable generation as still current so the error surfaces.
+            }
+            if (superseded) return false;
             throw error;
         }
-        if (generation !== this.generation) {
+        let currentGeneration;
+        try {
+            currentGeneration = this.generation;
+        } catch (error) {
+            stopStreamTracks(stream, "screen");
+            throw error;
+        }
+        if (generation !== currentGeneration) {
             // The session ended (or the camera took over) during the picker.
             stopStreamTracks(stream, "screen");
             return false;
         }
-        this._detach(); // A share already running is replaced.
+        try {
+            this._detach(); // A share already running is replaced.
+        } catch (error) {
+            stopStreamTracks(stream, "screen");
+            throw error;
+        }
         return this._attach(stream, sendFrames);
     }
 
@@ -3799,10 +3902,23 @@ class G3RtcWebRtcManager {
         } catch (error) {
             // Superseded while the prompt was open (see below); reporting the
             // refusal would make the caller turn off the newer mic.
-            if (generation !== this.micGeneration) return;
+            let superseded = false;
+            try {
+                superseded = generation !== this.micGeneration;
+            } catch {
+                // Treat unreadable generation as still current so the error surfaces.
+            }
+            if (superseded) return;
             throw error;
         }
-        if (generation !== this.micGeneration) {
+        let generationAfterMic;
+        try {
+            generationAfterMic = this.micGeneration;
+        } catch (error) {
+            stopStreamTracks(stream, "microphone");
+            throw error;
+        }
+        if (generation !== generationAfterMic) {
             // stopMicrophone() (mic off, Disconnect) or a newer start ran
             // while the permission prompt was open; don't send this one.
             stopStreamTracks(stream, "microphone");
@@ -3845,24 +3961,55 @@ class G3RtcWebRtcManager {
             stopStreamTracks(stream, "microphone");
             throw error;
         }
-        if (generation !== this.micGeneration || this.micStream !== stream) return;
-        if (audioTrack) {
-            const audioSender = this.audioSender;
-            if (audioSender) {
-                try {
-                    await this._replaceTrack(audioSender, audioTrack);
-                } catch (error) {
-                    try {
-                        if (this.micStream === stream) {
-                            this.micStream = null;
-                        }
-                    } catch {
-                        // Best effort; still stop stream tracks below.
-                    }
-                    stopStreamTracks(stream, "microphone");
-                    if (generation !== this.micGeneration) return;
-                    throw error;
+        let currentGeneration;
+        try {
+            currentGeneration = this.micGeneration;
+        } catch (error) {
+            try {
+                if (this.micStream === stream) {
+                    this.micStream = null;
                 }
+            } catch {
+                // Best effort; still stop stream tracks below.
+            }
+            stopStreamTracks(stream, "microphone");
+            throw error;
+        }
+        if (generation !== currentGeneration) return;
+        let currentMicStream;
+        try {
+            currentMicStream = this.micStream;
+        } catch (error) {
+            stopStreamTracks(stream, "microphone");
+            throw error;
+        }
+        if (currentMicStream !== stream) {
+            stopStreamTracks(stream, "microphone");
+            return;
+        }
+        if (audioTrack) {
+            try {
+                const audioSender = this.audioSender;
+                if (audioSender) {
+                    await this._replaceTrack(audioSender, audioTrack);
+                }
+            } catch (error) {
+                try {
+                    if (this.micStream === stream) {
+                        this.micStream = null;
+                    }
+                } catch {
+                    // Best effort; still stop stream tracks below.
+                }
+                stopStreamTracks(stream, "microphone");
+                let superseded = false;
+                try {
+                    superseded = generation !== this.micGeneration;
+                } catch {
+                    // Treat unreadable generation as still current so the error surfaces.
+                }
+                if (superseded) return;
+                throw error;
             }
         }
     }
