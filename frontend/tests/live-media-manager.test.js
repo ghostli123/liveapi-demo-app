@@ -22887,3 +22887,353 @@ test("LiveAudioOutputManager onprocessorerror isolates throwing, non-function, a
         assert.equal(errorCalls, 1);
     }
 });
+
+test("LiveAudioOutputManager.resume(), resumeContext(), playAudioChunk(), and _initializeAudioContext() isolate throwing accessors and helper overrides", async () => {
+    const unhandled = [];
+    const onUnhandled = (reason) => unhandled.push(reason);
+    process.on("unhandledRejection", onUnhandled);
+
+    const makeHarness = ({ holdAddModule = false, failAddModule = false } = {}) => {
+        const contexts = [];
+        const nodes = [];
+        const pendingLoads = [];
+        const errors = [];
+        const warnings = [];
+        let now = 1000;
+
+        class FakeAudioContext {
+            constructor() {
+                this.state = "suspended";
+                this.destination = { kind: "dest" };
+                this.closeCalls = 0;
+                this.resumeCalls = 0;
+                this.audioWorklet = {
+                    addModule: () => {
+                        if (failAddModule) return Promise.reject(new Error("addModule fail"));
+                        if (holdAddModule) {
+                            return new Promise((resolve, reject) => {
+                                pendingLoads.push({ resolve, reject });
+                            });
+                        }
+                        return Promise.resolve();
+                    },
+                };
+                contexts.push(this);
+            }
+            resume() {
+                this.resumeCalls++;
+                this.state = "running";
+                return Promise.resolve();
+            }
+            close() {
+                this.closeCalls++;
+                this.state = "closed";
+                return Promise.resolve();
+            }
+        }
+
+        class FakeWorkletNode {
+            constructor() {
+                this.port = { messages: [], postMessage: (msg) => this.port.messages.push(msg) };
+                this.disconnectCalls = 0;
+                nodes.push(this);
+            }
+            connect() {}
+            disconnect() {
+                this.disconnectCalls++;
+            }
+        }
+
+        const { LiveAudioOutputManager } = loadScript("live-media-manager.js", ["LiveAudioOutputManager"], {
+            window: { AudioContext: FakeAudioContext, atob },
+            AudioWorkletNode: FakeWorkletNode,
+            performance: { now: () => now },
+            console: {
+                log() {},
+                warn: (...args) => warnings.push(args.map(String).join(" ")),
+                error: (...args) => errors.push(args.map(String).join(" ")),
+            },
+        });
+        return { manager: new LiveAudioOutputManager(), contexts, nodes, pendingLoads, errors, warnings };
+    };
+
+    try {
+        // 1. Throwing, getter-throwing, and non-function _closeAudioContext overrides in _initializeAudioContext()
+        //    fall back to closeAudioContext(), close the orphan context, and do not throw out of resumeContext/playAudioChunk/initializeAudioContext.
+        for (const mode of ["throw", "getter", "nonFunction"]) {
+            for (const entry of ["resumeContext", "playAudioChunk", "initializeAudioContext"]) {
+                const h = makeHarness();
+                const orphan = {
+                    state: "running",
+                    closeCalls: 0,
+                    close() {
+                        this.closeCalls++;
+                        this.state = "closed";
+                        return Promise.resolve();
+                    },
+                };
+                h.manager.audioContext = orphan;
+                if (mode === "throw") {
+                    h.manager._closeAudioContext = () => {
+                        throw new Error("_closeAudioContext boom");
+                    };
+                } else if (mode === "getter") {
+                    Object.defineProperty(h.manager, "_closeAudioContext", {
+                        configurable: true,
+                        get() {
+                            throw new Error("_closeAudioContext getter boom");
+                        },
+                    });
+                } else {
+                    h.manager._closeAudioContext = null;
+                }
+
+                if (entry === "resumeContext") {
+                    assert.doesNotThrow(() => h.manager.resumeContext());
+                } else if (entry === "playAudioChunk") {
+                    assert.doesNotThrow(() => h.manager.playAudioChunk(btoa("AAAA")));
+                } else {
+                    await assert.doesNotReject(() => h.manager.initializeAudioContext());
+                }
+                await settle();
+                assert.equal(orphan.closeCalls, 1, `mode=${mode} entry=${entry}: orphan closed via fallback`);
+                assert.equal(h.contexts.length, 1, `mode=${mode} entry=${entry}: rebuilt new context`);
+            }
+        }
+
+        // 1b. When both this.audioContext = null and this._closeAudioContext throw, orphan is still closed,
+        //     initializeAudioContext preserves the original setter error, and resumeContext/playAudioChunk stay non-fatal.
+        {
+            const h = makeHarness();
+            const orphan = {
+                state: "running",
+                closeCalls: 0,
+                close() {
+                    this.closeCalls++;
+                    this.state = "closed";
+                    return Promise.resolve();
+                },
+            };
+            Object.defineProperty(h.manager, "audioContext", {
+                configurable: true,
+                get() {
+                    return orphan;
+                },
+                set() {
+                    throw new Error("orphan clear boom");
+                },
+            });
+            h.manager._closeAudioContext = () => {
+                throw new Error("_closeAudioContext boom");
+            };
+            assert.throws(() => h.manager.initializeAudioContext(), /orphan clear boom/);
+            assert.equal(orphan.closeCalls, 1);
+
+            orphan.state = "running";
+            assert.doesNotThrow(() => h.manager.resumeContext());
+            assert.equal(orphan.closeCalls, 2);
+
+            orphan.state = "running";
+            const playerErrors = [];
+            h.manager.onPlayerError = (msg) => playerErrors.push(msg);
+            assert.doesNotThrow(() => h.manager.playAudioChunk(btoa("AAAA")));
+            assert.equal(orphan.closeCalls, 3);
+            assert.equal(playerErrors.length, 1);
+        }
+
+        // 2. Throwing, getter-throwing, and non-function close() overrides in resume() and _initializeAudioContext()
+        //    fall back to prototype close() so closed/in-flight contexts still tear down and rebuild.
+        for (const mode of ["throw", "getter", "nonFunction"]) {
+            // 2a. Externally closed context via resume() and _initializeAudioContext().
+            for (const via of ["resume", "init"]) {
+                const h = makeHarness();
+                const closedCtx = { state: "closed", closeCalls: 0, close() { this.closeCalls++; } };
+                const oldNode = { onprocessorerror: () => {}, disconnectCalls: 0, disconnect() { this.disconnectCalls++; } };
+                h.manager.audioContext = closedCtx;
+                h.manager.workletNode = oldNode;
+                h.manager.ready = Promise.resolve(oldNode);
+                if (mode === "throw") {
+                    h.manager.close = () => {
+                        throw new Error("close override boom");
+                    };
+                } else if (mode === "getter") {
+                    Object.defineProperty(h.manager, "close", {
+                        configurable: true,
+                        get() {
+                            throw new Error("close getter boom");
+                        },
+                    });
+                } else {
+                    h.manager.close = "bad";
+                }
+
+                if (via === "resume") {
+                    assert.doesNotThrow(() => h.manager.resume());
+                } else {
+                    await assert.doesNotReject(() => h.manager.initializeAudioContext());
+                }
+                await settle();
+                assert.equal(oldNode.disconnectCalls, 1, `mode=${mode} via=${via}: old worklet disconnected`);
+                assert.equal(h.contexts.length, 1, `mode=${mode} via=${via}: rebuilt new context`);
+            }
+
+            // 2b. In-flight worklet load (ready && !workletNode) in resume().
+            const h2 = makeHarness({ holdAddModule: true });
+            h2.manager.resume();
+            const firstCtx = h2.contexts[0];
+            if (mode === "throw") {
+                h2.manager.close = () => {
+                    throw new Error("close override boom");
+                };
+            } else if (mode === "getter") {
+                Object.defineProperty(h2.manager, "close", {
+                    configurable: true,
+                    get() {
+                        throw new Error("close getter boom");
+                    },
+                });
+            } else {
+                h2.manager.close = null;
+            }
+            assert.doesNotThrow(() => h2.manager.resume());
+            assert.equal(firstCtx.closeCalls, 1, `mode=${mode}: in-flight context closed via fallback`);
+            assert.equal(h2.contexts.length, 2, `mode=${mode}: started replacement context`);
+        }
+
+        // 3. resume() and resumeContext() survive throwing accessors, frozen instances, bad thenables,
+        //    and throwing resumeContext/_resumeAudioContext/_initializeAudioContext overrides without leaking contexts.
+        {
+            const hFrozen = makeHarness();
+            Object.freeze(hFrozen.manager);
+            assert.doesNotThrow(() => hFrozen.manager.resume());
+            assert.doesNotThrow(() => hFrozen.manager.resumeContext());
+            assert.equal(hFrozen.contexts.length, 2);
+            assert.equal(hFrozen.contexts[0].closeCalls, 1);
+            assert.equal(hFrozen.contexts[1].closeCalls, 1);
+
+            const hGetters = makeHarness();
+            for (const prop of ["audioContext", "ready", "workletNode", "failed"]) {
+                Object.defineProperty(hGetters.manager, prop, {
+                    configurable: true,
+                    get() {
+                        throw new Error(`${prop} getter boom`);
+                    },
+                    set() {},
+                });
+            }
+            assert.doesNotThrow(() => hGetters.manager.resume());
+
+            const hSetters = makeHarness();
+            hSetters.manager.failed = Promise.resolve();
+            hSetters.manager.retryAt = 99999;
+            hSetters.manager.retryDelayMs = 5000;
+            hSetters.manager.crashDelayMs = 4000;
+            hSetters.manager.crashReported = true;
+            Object.defineProperty(hSetters.manager, "generation", {
+                configurable: true,
+                get() {
+                    return 1;
+                },
+                set() {
+                    throw new Error("generation setter boom");
+                },
+            });
+            assert.doesNotThrow(() => hSetters.manager.resume());
+            assert.equal(hSetters.manager.failed, null);
+            assert.equal(hSetters.manager.retryAt, 0);
+            assert.equal(hSetters.manager.retryDelayMs, 0);
+            assert.equal(hSetters.manager.crashDelayMs, 0);
+            assert.equal(hSetters.manager.crashReported, false);
+
+            // Throwing resumeContext and _resumeAudioContext overrides fall back to prototype methods.
+            const hOverrides = makeHarness();
+            hOverrides.manager.resumeContext = () => {
+                throw new Error("resumeContext override boom");
+            };
+            hOverrides.manager._resumeAudioContext = () => {
+                throw new Error("_resumeAudioContext override boom");
+            };
+            assert.doesNotThrow(() => hOverrides.manager.resume());
+            await settle();
+            assert.equal(hOverrides.contexts.length, 1);
+            assert.equal(hOverrides.contexts[0].resumeCalls, 1);
+
+            // Throwing _initializeAudioContext override and bad ready thenable in resumeContext().
+            const hBadInit = makeHarness();
+            hBadInit.manager._initializeAudioContext = () => {
+                throw new Error("_initializeAudioContext boom");
+            };
+            assert.doesNotThrow(() => hBadInit.manager.resumeContext());
+
+            hBadInit.manager._initializeAudioContext = () => ({
+                ready: {
+                    get catch() {
+                        throw new Error("catch getter boom");
+                    },
+                },
+                get audioContext() {
+                    throw new Error("init audioContext getter boom");
+                },
+            });
+            assert.doesNotThrow(() => hBadInit.manager.resumeContext());
+        }
+
+        // 4. playAudioChunk() stays non-fatal on frozen instances, throwing setters, throwing generation getter
+        //    (suppressing rejection on ready), throwing _resumeAudioContext, and throwing reportFailure overrides.
+        {
+            const hFrozen = makeHarness();
+            const playerErrors = [];
+            hFrozen.manager.onPlayerError = (msg) => playerErrors.push(msg);
+            Object.freeze(hFrozen.manager);
+            assert.doesNotThrow(() => hFrozen.manager.playAudioChunk(btoa("AAAA")));
+            assert.equal(hFrozen.contexts.length, 1);
+            assert.equal(hFrozen.contexts[0].closeCalls, 1);
+            assert.equal(playerErrors.length, 1);
+
+            // Throwing generation getter with rejecting ready promise: no throw, no unhandledRejection, reports failure.
+            const hGen = makeHarness({ failAddModule: true });
+            const genErrors = [];
+            hGen.manager.onPlayerError = (msg) => genErrors.push(msg);
+            const rejectedReady = Promise.reject(new Error("rejected ready"));
+            hGen.manager._initializeAudioContext = () => ({ ready: rejectedReady, audioContext: null });
+            Object.defineProperty(hGen.manager, "generation", {
+                configurable: true,
+                get() {
+                    throw new Error("generation getter boom");
+                },
+            });
+            hGen.manager.reportFailure = () => {
+                throw new Error("reportFailure override boom");
+            };
+            assert.doesNotThrow(() => hGen.manager.playAudioChunk(btoa("AAAA")));
+            await settle();
+            assert.equal(genErrors.length, 1);
+
+            // Throwing _resumeAudioContext override in playAudioChunk() falls back to prototype and resumes context.
+            const hResume = makeHarness();
+            hResume.manager._resumeAudioContext = () => {
+                throw new Error("_resumeAudioContext boom");
+            };
+            assert.doesNotThrow(() => hResume.manager.playAudioChunk(btoa("AAAA")));
+            await settle();
+            assert.equal(hResume.contexts.length, 1);
+            assert.equal(hResume.contexts[0].resumeCalls, 1);
+            assert.equal(hResume.nodes[0].port.messages.length, 1);
+
+            // Async ready rejection with throwing reportFailure override still notifies onPlayerError via fallback.
+            const hAsyncFail = makeHarness({ failAddModule: true });
+            const asyncErrors = [];
+            hAsyncFail.manager.onPlayerError = (msg) => asyncErrors.push(msg);
+            hAsyncFail.manager.reportFailure = () => {
+                throw new Error("reportFailure async boom");
+            };
+            assert.doesNotThrow(() => hAsyncFail.manager.playAudioChunk(btoa("AAAA")));
+            await settle();
+            assert.equal(asyncErrors.length, 1);
+        }
+
+        assert.deepEqual(unhandled, []);
+    } finally {
+        process.off("unhandledRejection", onUnhandled);
+    }
+});

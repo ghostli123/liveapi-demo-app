@@ -4202,11 +4202,13 @@ function connectBtnClick() {
         // Runs inside the click, so the browser's autoplay policy allows audio.
         // Safari also needs play() on the video element during the click, or it
         // refuses to start the avatar's sound when the stream arrives later.
-        const audioOutput = AppState.liveAudioOutputManager;
-        const resume = audioOutput?.resume;
-        if (typeof resume === "function") {
-            resume.call(audioOutput);
-        }
+        runCleanupStep("liveAudioOutputManager.resume", () => {
+            const audioOutput = AppState.liveAudioOutputManager;
+            const resume = audioOutput?.resume;
+            if (typeof resume === "function") {
+                resume.call(audioOutput);
+            }
+        });
         const avatarVideo = getAvatarVideoElement();
         if (avatarVideo) {
             // No source yet; this only unlocks autoplay.

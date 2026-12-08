@@ -418,6 +418,37 @@ function readBooleanOption(options, key, defaultValue) {
     }
 }
 
+/**
+ * Runs a LiveAudioOutputManager helper method in isolation, falling back to
+ * the prototype method if the property getter throws, is not a function, or
+ * throws during execution (without double-running when the prototype itself
+ * ran).
+ * @param {LiveAudioOutputManager} manager
+ * @param {"close" | "resumeContext" | "_resumeAudioContext" | "reportFailure"} methodName
+ * @param {...any} args
+ */
+function runAudioOutputMethod(manager, methodName, ...args) {
+    const fallback = /** @type {(...a: any[]) => any} */ (LiveAudioOutputManager.prototype[methodName]);
+    /** @type {unknown} */
+    let called = null;
+    try {
+        const method = /** @type {unknown} */ (manager[methodName]);
+        if (typeof method !== "function") {
+            throw new TypeError(`${methodName} is not a function`);
+        }
+        called = method;
+        /** @type {(...a: any[]) => any} */ (method).apply(manager, args);
+    } catch {
+        if (called !== fallback && typeof fallback === "function") {
+            try {
+                fallback.apply(manager, args);
+            } catch {
+                // Best effort; never let audio output cleanup or resume throw.
+            }
+        }
+    }
+}
+
 class LiveAudioOutputManager {
     constructor() {
         this.audioContext = null;
@@ -464,10 +495,32 @@ class LiveAudioOutputManager {
             return;
         }
         if (float32Data.length === 0) return;
-        const { ready, audioContext } = this._initializeAudioContext();
-        const generation = this.generation;
-        ready
-            .then(
+        let ready;
+        let audioContext;
+        let generation;
+        try {
+            const init = this._initializeAudioContext();
+            ready = init ? init.ready : null;
+            audioContext = init ? init.audioContext : null;
+            if (!ready || (typeof ready !== "object" && typeof ready !== "function")) {
+                throw new TypeError("Audio player initialization did not return a ready promise");
+            }
+            const thenFn = /** @type {{ then?: unknown }} */ (/** @type {unknown} */ (ready)).then;
+            if (typeof thenFn !== "function") {
+                throw new TypeError("Audio player ready value is not thenable");
+            }
+            try {
+                generation = this.generation;
+            } catch (error) {
+                try {
+                    thenFn.call(ready, undefined, () => {});
+                } catch {
+                    // Best effort; suppress unhandled rejection on ready.
+                }
+                throw error;
+            }
+            const chained = thenFn.call(
+                ready,
                 (workletNode) => {
                     if (this.generation !== generation || readAudioContextState(audioContext) === "closed") return;
                     workletNode.port.postMessage(float32Data, [float32Data.buffer]);
@@ -478,11 +531,21 @@ class LiveAudioOutputManager {
                 // get their audio from the peer connection.
                 () => {
                     if (this.generation !== generation) return;
-                    this.reportFailure();
+                    runAudioOutputMethod(this, "reportFailure");
                 }
-            )
-            .catch((error) => console.error("Error playing audio chunk:", error));
-        this._resumeAudioContext(audioContext);
+            );
+            if (chained && (typeof chained === "object" || typeof chained === "function")) {
+                const catchFn = /** @type {{ catch?: unknown }} */ (/** @type {unknown} */ (chained)).catch;
+                if (typeof catchFn === "function") {
+                    catchFn.call(chained, (error) => console.error("Error playing audio chunk:", error));
+                }
+            }
+        } catch (error) {
+            console.error("Error playing audio chunk:", error);
+            runAudioOutputMethod(this, "reportFailure");
+            return;
+        }
+        runAudioOutputMethod(this, "_resumeAudioContext", audioContext);
     }
 
     /** Drops audio that hasn't played yet, e.g. when the model is interrupted. */
@@ -628,28 +691,43 @@ class LiveAudioOutputManager {
         // A new Connect retries a player that failed to start right away, and
         // abandons an in-flight worklet load or externally closed context from
         // a prior connection so it starts cleanly.
-        let audioContext = this.audioContext;
+        let audioContext = readTeardownField(() => this.audioContext);
         /** @type {Promise<AudioWorkletNode> | null} */
         let ready = null;
         if (readAudioContextState(audioContext) === "closed") {
-            this.close(audioContext);
+            runAudioOutputMethod(this, "close", audioContext);
             audioContext = null;
         } else {
-            ready = this.ready || null;
-            if (ready && !this.workletNode) {
-                this.close(audioContext);
+            ready = readTeardownField(() => this.ready) || null;
+            const workletNode = ready ? readTeardownField(() => this.workletNode) : null;
+            if (ready && !workletNode) {
+                runAudioOutputMethod(this, "close", audioContext);
                 audioContext = null;
                 ready = null;
             } else {
-                if (this.failed) this.generation++;
-                this.failed = null;
-                this.retryAt = 0;
-                this.retryDelayMs = 0;
-                this.crashDelayMs = 0;
-                this.crashReported = false;
+                if (readTeardownField(() => this.failed)) {
+                    writeTeardownField(() => {
+                        this.generation++;
+                    });
+                }
+                writeTeardownField(() => {
+                    this.failed = null;
+                });
+                writeTeardownField(() => {
+                    this.retryAt = 0;
+                });
+                writeTeardownField(() => {
+                    this.retryDelayMs = 0;
+                });
+                writeTeardownField(() => {
+                    this.crashDelayMs = 0;
+                });
+                writeTeardownField(() => {
+                    this.crashReported = false;
+                });
             }
         }
-        this.resumeContext(audioContext, ready);
+        runAudioOutputMethod(this, "resumeContext", audioContext, ready);
     }
 
     /** @param {AudioContext | null} audioContext */
@@ -674,14 +752,41 @@ class LiveAudioOutputManager {
      */
     resumeContext(cachedAudioContext, cachedReady) {
         // Failures are logged where they happen; Connect goes on without sound.
-        const init =
-            arguments.length >= 2
-                ? this._initializeAudioContext(cachedAudioContext, cachedReady)
-                : arguments.length === 1
-                  ? this._initializeAudioContext(cachedAudioContext)
-                  : this._initializeAudioContext();
-        init.ready.catch(() => {});
-        this._resumeAudioContext(init.audioContext);
+        let init;
+        try {
+            init =
+                arguments.length >= 2
+                    ? this._initializeAudioContext(cachedAudioContext, cachedReady)
+                    : arguments.length === 1
+                      ? this._initializeAudioContext(cachedAudioContext)
+                      : this._initializeAudioContext();
+        } catch (error) {
+            console.error("Could not start the audio player:", error);
+            return;
+        }
+        try {
+            const ready = init ? init.ready : null;
+            if (ready && (typeof ready === "object" || typeof ready === "function")) {
+                const catchFn = /** @type {{ catch?: unknown }} */ (/** @type {unknown} */ (ready)).catch;
+                if (typeof catchFn === "function") {
+                    catchFn.call(ready, () => {});
+                } else {
+                    const thenFn = /** @type {{ then?: unknown }} */ (/** @type {unknown} */ (ready)).then;
+                    if (typeof thenFn === "function") {
+                        thenFn.call(ready, undefined, () => {});
+                    }
+                }
+            }
+        } catch {
+            // Best effort; ignore throwing thenables while resuming playback.
+        }
+        let audioContext = null;
+        try {
+            audioContext = init ? init.audioContext : null;
+        } catch {
+            // Best effort; skip resuming an unreadable audioContext.
+        }
+        runAudioOutputMethod(this, "_resumeAudioContext", audioContext);
     }
 
     /**
@@ -707,7 +812,7 @@ class LiveAudioOutputManager {
         /** @type {Promise<AudioWorkletNode> | null | undefined} */
         let existingReady = cachedReady;
         if (readAudioContextState(currentAudioContext) === "closed") {
-            this.close(currentAudioContext);
+            runAudioOutputMethod(this, "close", currentAudioContext);
             currentAudioContext = null;
             hasCachedReady = true;
             existingReady = null;
@@ -724,7 +829,11 @@ class LiveAudioOutputManager {
             try {
                 this.audioContext = null;
             } finally {
-                this._closeAudioContext(currentAudioContext);
+                try {
+                    this._closeAudioContext(currentAudioContext);
+                } catch {
+                    closeAudioContext(currentAudioContext, "Error closing audio output context:");
+                }
             }
         }
         const generation = this.generation;
@@ -980,11 +1089,7 @@ class LiveAudioOutputManager {
             this.retryAt = performance.now() + crashDelayMs;
         });
         const reason = "The audio player stopped, so some of the model's speech wasn't played.";
-        try {
-            this.reportFailure(reason);
-        } catch {
-            LiveAudioOutputManager.prototype.reportFailure.call(this, reason);
-        }
+        runAudioOutputMethod(this, "reportFailure", reason);
     }
 
     /**

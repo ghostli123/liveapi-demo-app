@@ -6935,18 +6935,16 @@ test("connectBtnClick handles non-string control values and recovers from setup 
     assert.deepEqual(plainJson(seen.transcripts), [[false, false]]);
     assert.deepEqual(plainJson(AppState.geminiLiveApi.responseModalities), ["VIDEO"]);
 
-    // 2. Throwing liveAudioOutputManager.resume() ends the session, re-enables Connect, and reports the error.
+    // 2. Throwing liveAudioOutputManager.resume() is isolated so Connect still proceeds without sound.
     element("location").value = "  US-CENTRAL1  ";
     AppState.liveAudioOutputManager.resume = () => {
         throw new Error("audio resume boom");
     };
     assert.doesNotThrow(() => context.connectBtnClick());
-    assert.equal(connectCalls.length, 1, "api.connect() must not run after resume() throws");
-    assert.equal(element("connecting").hidden, true);
-    assert.equal(element("disconnected").hidden, false);
-    assert.equal(element("connectBtn").disabled, false);
-    assert.equal(dialogs.at(-1), "Could not start the session: audio resume boom");
-    assert.equal(chat.at(-1), "Could not start the session: audio resume boom");
+    assert.equal(connectCalls.length, 2, "api.connect() still runs when audioOutput.resume() throws");
+    assert.equal(element("connecting").hidden, false);
+    assert.equal(element("connectBtn").disabled, true);
+    assert.equal(dialogs.length, 0);
 
     // 3. Throwing liveVideoOutputManager.initMediaSource() on WebSocket ends the session and reports the error.
     AppState.liveAudioOutputManager.resume = () => {};
@@ -6955,11 +6953,12 @@ test("connectBtnClick handles non-string control values and recovers from setup 
         throw new Error("mse init boom");
     };
     assert.doesNotThrow(() => context.connectBtnClick());
-    assert.equal(connectCalls.length, 1, "api.connect() must not run after initMediaSource() throws");
+    assert.equal(connectCalls.length, 2, "api.connect() must not run after initMediaSource() throws");
     assert.equal(element("connecting").hidden, true);
     assert.equal(element("disconnected").hidden, false);
     assert.equal(element("connectBtn").disabled, false);
     assert.equal(dialogs.at(-1), "Could not start the session: mse init boom");
+    assert.equal(chat.at(-1), "Could not start the session: mse init boom");
 
     // 4. Synchronous throw from api.connect() ends the session and reports the error.
     AppState.liveVideoOutputManager.initMediaSource = () => {};
@@ -6967,7 +6966,7 @@ test("connectBtnClick handles non-string control values and recovers from setup 
         throw new Error("sync connect boom");
     };
     assert.doesNotThrow(() => context.connectBtnClick());
-    assert.equal(connectCalls.length, 2);
+    assert.equal(connectCalls.length, 3);
     assert.equal(element("location").value, "us-central1");
     assert.equal(element("connecting").hidden, true);
     assert.equal(element("disconnected").hidden, false);
@@ -20866,5 +20865,147 @@ test("cameraBtnClick(), stopSendingVideoTrack(), and handleSessionResumptionReco
         await assert.doesNotReject(() => context.handleSessionResumptionReconnect());
         assert.equal(initCalls, 1);
         assert.deepEqual(resumed, ["h-frozen"]);
+    }
+});
+
+test("connectBtnClick() continues connecting when liveAudioOutputManager.resume() or accessors throw", async () => {
+    const unhandled = [];
+    const onUnhandled = (reason) => unhandled.push(reason);
+    process.on("unhandledRejection", onUnhandled);
+    try {
+        // 1. Real LiveAudioOutputManager with throwing audioContext setter and frozen instance still lets Connect run.
+        for (const mode of ["throwingSetter", "frozen"]) {
+            const contexts = [];
+            const errors = [];
+            let connectCalls = 0;
+            const { LiveAudioOutputManager } = loadScript("live-media-manager.js", ["LiveAudioOutputManager"], {
+                AudioContext: class {
+                    constructor() {
+                        this.state = "suspended";
+                        this.closeCalls = 0;
+                        this.audioWorklet = { addModule: async () => {} };
+                        contexts.push(this);
+                    }
+                    resume() {
+                        return Promise.resolve();
+                    }
+                    close() {
+                        this.closeCalls++;
+                        this.state = "closed";
+                        return Promise.resolve();
+                    }
+                },
+                console: { error: (...a) => errors.push(a.map(String).join(" ")), log() {}, warn() {} },
+            });
+            const { context, element } = loadApp({
+                clearInterval() {},
+                getAvatarVideoElement: () => null,
+                LiveAudioOutputManager,
+                console: { error: (...a) => errors.push(a.map(String).join(" ")), log() {}, warn() {} },
+                GeminiLiveAPI: class extends FakeGeminiLiveAPI {
+                    constructor(...args) {
+                        super(...args);
+                        return new Proxy(this, {
+                            get: (target, name) => {
+                                if (name === "connect") {
+                                    return () => {
+                                        connectCalls++;
+                                    };
+                                }
+                                return name in target ? target[name] : () => {};
+                            },
+                        });
+                    }
+                },
+            });
+            const dialogs = recordDialogs(context);
+            context.AppState.liveVideoOutputManager.initMediaSource = () => {};
+            context.AppState.liveVideoOutputManager.resetPlayer = () => {};
+            context.AppState.liveVideoOutputManager.getRecordings = () => [];
+            context.AppState.liveVideoOutputManager.clearRecordedChunks = () => {};
+
+            const audioOut = context.AppState.liveAudioOutputManager;
+            if (mode === "throwingSetter") {
+                Object.defineProperty(audioOut, "audioContext", {
+                    configurable: true,
+                    get() {
+                        return null;
+                    },
+                    set(v) {
+                        if (v !== null) throw new Error("audioContext setter boom");
+                    },
+                });
+            } else {
+                Object.freeze(audioOut);
+            }
+
+            assert.doesNotThrow(() => context.connectBtnClick());
+            await new Promise((resolve) => setImmediate(resolve));
+            assert.equal(connectCalls, 1, `mode=${mode}: api.connect() still runs`);
+            assert.equal(element("connecting").hidden, false, `mode=${mode}: UI stays connecting`);
+            assert.equal(dialogs.length, 0, `mode=${mode}: no fatal connect dialog`);
+            assert.equal(contexts.length, 1, `mode=${mode}: created context`);
+            assert.equal(contexts[0].closeCalls, 1, `mode=${mode}: created context closed cleanly`);
+            assert.ok(errors.some((e) => e.includes("Could not start the audio player:")), `mode=${mode}: error logged`);
+        }
+
+        // 2. Throwing AppState.liveAudioOutputManager getter and throwing audioOutput.resume getter do not abort Connect.
+        for (const mode of ["appStateGetter", "resumeGetter"]) {
+            const errors = [];
+            let connectCalls = 0;
+            const { context, element } = loadApp({
+                clearInterval() {},
+                getAvatarVideoElement: () => null,
+                console: { error: (...a) => errors.push(a.map(String).join(" ")), log() {}, warn() {} },
+                GeminiLiveAPI: class extends FakeGeminiLiveAPI {
+                    constructor(...args) {
+                        super(...args);
+                        return new Proxy(this, {
+                            get: (target, name) => {
+                                if (name === "connect") {
+                                    return () => {
+                                        connectCalls++;
+                                    };
+                                }
+                                return name in target ? target[name] : () => {};
+                            },
+                        });
+                    }
+                },
+            });
+            const dialogs = recordDialogs(context);
+            context.AppState.liveVideoOutputManager.initMediaSource = () => {};
+            context.AppState.liveVideoOutputManager.resetPlayer = () => {};
+            context.AppState.liveVideoOutputManager.getRecordings = () => [];
+            context.AppState.liveVideoOutputManager.clearRecordedChunks = () => {};
+
+            if (mode === "appStateGetter") {
+                Object.defineProperty(context.AppState, "liveAudioOutputManager", {
+                    configurable: true,
+                    get() {
+                        throw new Error("audioManager getter boom");
+                    },
+                });
+            } else {
+                Object.defineProperty(context.AppState.liveAudioOutputManager, "resume", {
+                    configurable: true,
+                    get() {
+                        throw new Error("resume getter boom");
+                    },
+                });
+            }
+
+            assert.doesNotThrow(() => context.connectBtnClick());
+            assert.equal(connectCalls, 1, `mode=${mode}: api.connect() still runs`);
+            assert.equal(element("connecting").hidden, false, `mode=${mode}: UI stays connecting`);
+            assert.equal(dialogs.length, 0, `mode=${mode}: no fatal connect dialog`);
+            assert.ok(
+                errors.some((e) => e.includes("Cleanup step failed (liveAudioOutputManager.resume):")),
+                `mode=${mode}: cleanup error logged`
+            );
+        }
+        assert.deepEqual(unhandled, []);
+    } finally {
+        process.off("unhandledRejection", onUnhandled);
     }
 });
