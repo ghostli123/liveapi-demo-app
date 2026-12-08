@@ -12239,3 +12239,580 @@ test("startIdleTimer() failures tear down and report in connect(), resume(), and
         assert.deepEqual(idleMessages, ["Disconnected after 5 seconds without activity."]);
     }
 });
+
+test("disconnect(), webSocket.onclose, abandonSession(), _teardownSession(), and prepare() guard throwing teardown accessors", async () => {
+    const makeHarness = () => {
+        const timers = [];
+        const intervals = [];
+        const posts = [];
+        const sockets = [];
+        let now = 10000;
+
+        class FakeWebSocket {
+            static CONNECTING = 0;
+            static OPEN = 1;
+            static CLOSING = 2;
+            static CLOSED = 3;
+            constructor(url) {
+                this.url = String(url);
+                this.readyState = FakeWebSocket.CONNECTING;
+                this.closedWith = [];
+                this.sent = [];
+                this.onopen = null;
+                this.onclose = null;
+                this.onerror = null;
+                this.onmessage = null;
+                sockets.push(this);
+            }
+            send(data) {
+                this.sent.push(data);
+            }
+            close(code) {
+                this.closedWith.push(code);
+                this.readyState = FakeWebSocket.CLOSED;
+            }
+        }
+
+        const ctx = loadScript("gemini-live-api.js", ["GeminiLiveAPI"], {
+            WebSocket: FakeWebSocket,
+            URL,
+            AbortController,
+            performance: { now: () => now },
+            setTimeout: (fn, ms) => {
+                const entry = { id: timers.length + 1, fn, ms, cleared: false };
+                timers.push(entry);
+                return entry.id;
+            },
+            clearTimeout: (id) => {
+                const entry = timers.find((t) => t.id === id);
+                if (entry) entry.cleared = true;
+            },
+            setInterval: (fn, ms) => {
+                const entry = { id: intervals.length + 1, fn, ms, cleared: false };
+                intervals.push(entry);
+                return entry.id;
+            },
+            clearInterval: (id) => {
+                const entry = intervals.find((i) => i.id === id);
+                if (entry) entry.cleared = true;
+            },
+            fetch: async (url, opts) => {
+                const body = JSON.parse(opts.body);
+                posts.push({ url, body });
+                return {
+                    ok: true,
+                    status: 200,
+                    headers: { get: () => "application/json" },
+                    json: async () => ({ project_id: "proj-1", idle_timeout_s: 0 }),
+                    text: async () => "{}",
+                };
+            },
+        });
+        return { GeminiLiveAPI: ctx.GeminiLiveAPI, FakeWebSocket, timers, intervals, posts, sockets };
+    };
+
+    // 1a. disconnect() on a frozen instance still aborts prepare, cancels resume close,
+    //     clears timers/intervals, closes WebRTC, abandons a CONNECTING session, and closes WebSocket.
+    {
+        const { GeminiLiveAPI: Api, timers, intervals, posts } = makeHarness();
+        const api = new Api("ws://x/ws", "/api/control", "/api/post_endpoint");
+        api.setTransportMode("webrtc");
+        api.sessionId = "s-frozen-disc";
+        const controller = new AbortController();
+        api.prepareController = controller;
+        let resumeCancelled = 0;
+        api.cancelResumeClose = () => {
+            resumeCancelled++;
+        };
+        const rtcCloses = [];
+        api.webRtcManager = { close: (opts) => rtcCloses.push(plain(opts)) };
+        api.idleTimeoutMs = 30000;
+        api.setupWebSocketToService();
+        api.startIdleTimer();
+        api.updateBandwidthUsage();
+        const ws = api.webSocket;
+        Object.freeze(api);
+
+        assert.doesNotThrow(() => api.disconnect());
+        await new Promise((resolve) => setImmediate(resolve));
+        assert.equal(controller.signal.aborted, true);
+        assert.equal(resumeCancelled, 1);
+        assert.ok(timers.every((t) => t.cleared));
+        assert.ok(intervals.every((i) => i.cleared));
+        assert.deepEqual(rtcCloses, [{ markClosed: true }]);
+        assert.deepEqual(ws.closedWith, [1000]);
+        assert.equal(
+            posts.filter((p) => p.body.command === "disconnect" && p.body.session_id === "s-frozen-disc").length,
+            1
+        );
+    }
+
+    // 1b. disconnect() survives throwing connectAttempt getter/setter and throwing cancelPrepare override.
+    for (const mode of ["attempt-get", "attempt-set", "cancelPrepare-throw"]) {
+        const { GeminiLiveAPI: Api, FakeWebSocket, timers } = makeHarness();
+        const api = new Api("ws://x/ws", "/api/control", "/api/post_endpoint");
+        const controller = new AbortController();
+        api.prepareController = controller;
+        const ws = new FakeWebSocket("ws://x/ws?session_id=s-disc");
+        ws.readyState = FakeWebSocket.OPEN;
+        api.webSocket = ws;
+        api.idleTimeoutMs = 30000;
+        api.startIdleTimer();
+
+        if (mode === "attempt-get") {
+            Object.defineProperty(api, "connectAttempt", {
+                configurable: true,
+                get() {
+                    throw new Error("attempt get boom");
+                },
+                set() {},
+            });
+        } else if (mode === "attempt-set") {
+            Object.defineProperty(api, "connectAttempt", {
+                configurable: true,
+                get() {
+                    return 1;
+                },
+                set() {
+                    throw new Error("attempt set boom");
+                },
+            });
+        } else {
+            api.cancelPrepare = () => {
+                throw new Error("cancelPrepare boom");
+            };
+        }
+
+        assert.doesNotThrow(() => api.disconnect(), mode);
+        if (mode !== "cancelPrepare-throw") {
+            assert.equal(controller.signal.aborted, true, mode);
+        }
+        assert.deepEqual(ws.closedWith, [1000], mode);
+        assert.equal(api.webSocket, null, mode);
+        assert.ok(timers.every((t) => t.cleared), mode);
+    }
+
+    // 2a. webSocket.onclose guards throwing webSocket/isSetupComplete/lastActivityAt setters and frozen instances.
+    for (const mode of ["ws-set", "setup-set", "setup-get", "activity-set", "frozen-unopened"]) {
+        const { GeminiLiveAPI: Api, timers, intervals, posts } = makeHarness();
+        const api = new Api("ws://x/ws", "/api/control", "/api/post_endpoint");
+        api.setTransportMode("webrtc");
+        api.sessionId = `s-onclose-${mode}`;
+        const rtcCloses = [];
+        const errors = [];
+        api.webRtcManager = {
+            initiateSession: async () => "v=0\r\n",
+            close: (opts) => rtcCloses.push(plain(opts)),
+        };
+        api.onErrorMessage = (msg) => errors.push(msg);
+        api.idleTimeoutMs = 30000;
+        api.setupWebSocketToService();
+        api.startIdleTimer();
+        api.updateBandwidthUsage();
+        const ws = api.webSocket;
+        if (mode !== "frozen-unopened") {
+            ws.readyState = 1;
+            await ws.onopen();
+            api.isSetupComplete = true;
+        }
+
+        if (mode === "ws-set") {
+            Object.defineProperty(api, "webSocket", {
+                configurable: true,
+                get() {
+                    return ws;
+                },
+                set() {
+                    throw new Error("ws setter boom");
+                },
+            });
+        } else if (mode === "setup-set") {
+            Object.defineProperty(api, "isSetupComplete", {
+                configurable: true,
+                get() {
+                    return true;
+                },
+                set() {
+                    throw new Error("isSetupComplete setter boom");
+                },
+            });
+        } else if (mode === "setup-get") {
+            Object.defineProperty(api, "isSetupComplete", {
+                configurable: true,
+                get() {
+                    throw new Error("isSetupComplete getter boom");
+                },
+                set() {},
+            });
+        } else if (mode === "activity-set") {
+            Object.defineProperty(api, "lastActivityAt", {
+                configurable: true,
+                get() {
+                    return 10000;
+                },
+                set() {
+                    throw new Error("lastActivityAt setter boom");
+                },
+            });
+        } else {
+            Object.freeze(api);
+        }
+
+        assert.doesNotThrow(() => ws.onclose({ code: 1006, reason: "" }), mode);
+        await new Promise((resolve) => setImmediate(resolve));
+        assert.ok(timers.every((t) => t.cleared), mode);
+        assert.ok(intervals.every((i) => i.cleared), mode);
+        assert.deepEqual(rtcCloses, [{ keepLocalMedia: false, markClosed: true }], mode);
+        assert.deepEqual(errors, ["Lost the connection to the server."], mode);
+        if (mode === "frozen-unopened") {
+            assert.equal(
+                posts.filter((p) => p.body.command === "disconnect" && p.body.session_id === api.sessionId).length,
+                1
+            );
+        }
+    }
+
+    // 2b. webSocket.onclose on code 1001 guards throwing canResume/takeAutoResume getters and overrides.
+    for (const mode of ["resumption-get", "handle-get", "canResume-throw", "takeAutoResume-throw"]) {
+        const { GeminiLiveAPI: Api, timers } = makeHarness();
+        const api = new Api("ws://x/ws", "/api/control", "/api/post_endpoint");
+        api.setTransportMode("webrtc");
+        api.setResumption(true, "h-1");
+        api.latestResumptionHandle = "h-1";
+        const rtcCloses = [];
+        const errors = [];
+        api.webRtcManager = {
+            initiateSession: async () => "v=0\r\n",
+            close: (opts) => rtcCloses.push(plain(opts)),
+        };
+        api.onErrorMessage = (msg) => errors.push(msg);
+        api.idleTimeoutMs = 30000;
+        api.setupWebSocketToService();
+        api.startIdleTimer();
+        const ws = api.webSocket;
+        ws.readyState = 1;
+        await ws.onopen();
+        api.isSetupComplete = true;
+
+        if (mode === "resumption-get") {
+            Object.defineProperty(api, "enableSessionResumption", {
+                configurable: true,
+                get() {
+                    throw new Error("resumption getter boom");
+                },
+            });
+        } else if (mode === "handle-get") {
+            Object.defineProperty(api, "latestResumptionHandle", {
+                configurable: true,
+                get() {
+                    throw new Error("handle getter boom");
+                },
+            });
+        } else if (mode === "canResume-throw") {
+            api.canResume = () => {
+                throw new Error("canResume boom");
+            };
+        } else {
+            api.takeAutoResume = () => {
+                throw new Error("takeAutoResume boom");
+            };
+        }
+
+        assert.doesNotThrow(() => ws.onclose({ code: 1001, reason: "restart" }), mode);
+        assert.ok(timers.every((t) => t.cleared), mode);
+        assert.equal(api.lastActivityAt, null, mode);
+        assert.deepEqual(rtcCloses, [{ keepLocalMedia: false, markClosed: true }], mode);
+        assert.deepEqual(errors, ["Connection closed (code 1001): restart"], mode);
+    }
+
+    // 2c. webSocket.onclose 1001 failed reconnect still cleans up and reports when webSocket setter,
+    //     lastActivityAt setter, or connectAttempt getter throws.
+    for (const mode of ["ws-set", "activity-set", "attempt-get"]) {
+        const { GeminiLiveAPI: Api, timers } = makeHarness();
+        const api = new Api("ws://x/ws", "/api/control", "/api/post_endpoint");
+        api.setTransportMode("webrtc");
+        api.setResumption(true, "h-1");
+        api.latestResumptionHandle = "h-1";
+        const rtcCloses = [];
+        const errors = [];
+        api.webRtcManager = {
+            initiateSession: async () => "v=0\r\n",
+            close: (opts) => rtcCloses.push(plain(opts)),
+        };
+        api.onErrorMessage = (msg) => errors.push(msg);
+        api.onReconnectNeeded = async () => {
+            throw new Error("reconnect boom");
+        };
+        api.idleTimeoutMs = 30000;
+        api.setupWebSocketToService();
+        api.startIdleTimer();
+        const ws = api.webSocket;
+        ws.readyState = 1;
+        await ws.onopen();
+        api.isSetupComplete = true;
+
+        if (mode === "ws-set") {
+            Object.defineProperty(api, "webSocket", {
+                configurable: true,
+                get() {
+                    return ws;
+                },
+                set() {
+                    throw new Error("ws setter boom");
+                },
+            });
+        } else if (mode === "activity-set") {
+            Object.defineProperty(api, "lastActivityAt", {
+                configurable: true,
+                get() {
+                    return 10000;
+                },
+                set() {
+                    throw new Error("activity setter boom");
+                },
+            });
+        } else {
+            Object.defineProperty(api, "connectAttempt", {
+                configurable: true,
+                get() {
+                    throw new Error("attempt getter boom");
+                },
+            });
+        }
+
+        assert.doesNotThrow(() => ws.onclose({ code: 1001, reason: "restart" }), mode);
+        await new Promise((resolve) => setImmediate(resolve));
+        assert.ok(timers.every((t) => t.cleared), mode);
+        assert.deepEqual(
+            rtcCloses,
+            [
+                { keepLocalMedia: true, markClosed: true },
+                { markClosed: true },
+            ],
+            mode
+        );
+        assert.deepEqual(errors, ["Could not resume the session: reconnect boom"], mode);
+    }
+
+    // 2d. Throwing webSocket getter in onclose/onopen/onmessage does not escape or reject unhandled.
+    {
+        const { GeminiLiveAPI: Api } = makeHarness();
+        const api = new Api("ws://x/ws", "/api/control", "/api/post_endpoint");
+        api.setupWebSocketToService();
+        const ws = api.webSocket;
+        Object.defineProperty(api, "webSocket", {
+            configurable: true,
+            get() {
+                throw new Error("ws getter boom");
+            },
+        });
+        assert.doesNotThrow(() => ws.onclose({ code: 1006, reason: "" }));
+        assert.doesNotThrow(() => ws.onmessage({ data: "{}" }));
+        await assert.doesNotReject(() => ws.onopen());
+    }
+
+    // 3a. abandonSession() guards throwing controlUrl/sendPostRequest getters, sync throws,
+    //     non-thenables, and Symbol sessionId; _teardownSession() still closes CONNECTING sockets.
+    for (const mode of ["controlUrl-get", "sendPost-get", "sendPost-throw", "sendPost-non-thenable", "symbol-id"]) {
+        const { GeminiLiveAPI: Api, FakeWebSocket } = makeHarness();
+        const api = new Api("ws://x/ws", "/api/control", "/api/post_endpoint");
+        api.sessionId = mode === "symbol-id" ? Symbol("sid") : "s-abandon";
+        const ws = new FakeWebSocket("ws://x/ws?session_id=s-abandon");
+        api.webSocket = ws;
+
+        if (mode === "controlUrl-get") {
+            Object.defineProperty(api, "controlUrl", {
+                configurable: true,
+                get() {
+                    throw new Error("controlUrl boom");
+                },
+            });
+        } else if (mode === "sendPost-get") {
+            Object.defineProperty(api, "sendPostRequest", {
+                configurable: true,
+                get() {
+                    throw new Error("sendPostRequest getter boom");
+                },
+            });
+        } else if (mode === "sendPost-throw") {
+            api.sendPostRequest = () => {
+                throw new Error("sendPostRequest sync boom");
+            };
+        } else if (mode === "sendPost-non-thenable") {
+            api.sendPostRequest = () => null;
+        } else {
+            api.sendPostRequest = async () => {
+                throw new Error("network fail");
+            };
+        }
+
+        assert.doesNotThrow(() => api._teardownSession(), mode);
+        await new Promise((resolve) => setImmediate(resolve));
+        assert.deepEqual(ws.closedWith, [1000], mode);
+        assert.equal(api.webSocket, null, mode);
+    }
+
+    // 3b. _teardownSession() guards throwing sessionId getter and throwing abandonSession override
+    //     on CONNECTING sockets, still calling webSocket.close(1000).
+    for (const mode of ["sessionId-get", "abandon-throw"]) {
+        const { GeminiLiveAPI: Api, FakeWebSocket } = makeHarness();
+        const api = new Api("ws://x/ws", "/api/control", "/api/post_endpoint");
+        const ws = new FakeWebSocket("ws://x/ws?session_id=s-conn");
+        api.webSocket = ws;
+        if (mode === "sessionId-get") {
+            Object.defineProperty(api, "sessionId", {
+                configurable: true,
+                get() {
+                    throw new Error("sessionId getter boom");
+                },
+            });
+        } else {
+            api.sessionId = "s-conn";
+            api.abandonSession = () => {
+                throw new Error("abandon override boom");
+            };
+        }
+
+        assert.doesNotThrow(() => api._teardownSession(), mode);
+        assert.deepEqual(ws.closedWith, [1000], mode);
+        assert.equal(api.webSocket, null, mode);
+    }
+
+    // 3c. openPreparedWebSocket() and webSocket.onclose survive throwing controlUrl / abandonSession.
+    for (const mode of ["controlUrl-get", "abandon-throw"]) {
+        const { GeminiLiveAPI: Api } = makeHarness();
+        const api = new Api("ws://x/ws", "/api/control", "/api/post_endpoint");
+        const errors = [];
+        api.onErrorMessage = (msg) => errors.push(msg);
+        api.setupWebSocketToService = () => {
+            throw new Error("open ws boom");
+        };
+        if (mode === "controlUrl-get") {
+            Object.defineProperty(api, "controlUrl", {
+                configurable: true,
+                get() {
+                    throw new Error("controlUrl boom");
+                },
+            });
+        } else {
+            api.abandonSession = () => {
+                throw new Error("abandon boom");
+            };
+        }
+        assert.throws(() => api.openPreparedWebSocket("s-open"), /open ws boom/, mode);
+        assert.deepEqual(errors, ["Could not open the WebSocket connection: open ws boom"], mode);
+    }
+
+    // 4a. prepare(): throwing connectAttempt getter in catch (before or after backend session creation)
+    //     still abandons any created session, tears down, reports the original error, and rethrows it.
+    for (const created of [false, true]) {
+        const { GeminiLiveAPI: Api, FakeWebSocket, posts } = makeHarness();
+        const api = new Api("ws://x/ws", "/api/control", "/api/post_endpoint");
+        api.sessionId = created ? "s-prep-created" : "s-prep-pre";
+        const ws = new FakeWebSocket("ws://x/ws?session_id=stale");
+        ws.readyState = FakeWebSocket.OPEN;
+        api.webSocket = ws;
+        const errors = [];
+        api.onErrorMessage = (msg) => errors.push(msg);
+
+        let throwAttempt = false;
+        Object.defineProperty(api, "connectAttempt", {
+            configurable: true,
+            get() {
+                if (throwAttempt) throw new Error("connectAttempt getter boom");
+                return 1;
+            },
+            set() {},
+        });
+
+        const origErr = new Error(created ? "fc setup boom" : "init backend boom");
+        if (created) {
+            api.setupFuncDeclarationToService = async () => {
+                throwAttempt = true;
+                throw origErr;
+            };
+        } else {
+            api.initBackendService = async () => {
+                throwAttempt = true;
+                throw origErr;
+            };
+        }
+
+        await assert.rejects(() => api.prepare(1), (err) => err === origErr);
+        await new Promise((resolve) => setImmediate(resolve));
+        assert.equal(api.prepareController, null);
+        assert.equal(api.webSocket, null);
+        assert.deepEqual(ws.closedWith, [1000]);
+        assert.deepEqual(errors, [origErr.message]);
+        const disconnects = posts.filter(
+            (p) => p.body.command === "disconnect" && p.body.session_id === api.sessionId
+        );
+        assert.equal(disconnects.length, created ? 1 : 0);
+    }
+
+    // 4b. prepare(): throwing connectAttempt getter after initBackendService or post-finally
+    //     clears prepareController, abandons the created backend session, and returns false.
+    for (const stage of ["post-init", "post-finally"]) {
+        const { GeminiLiveAPI: Api, posts } = makeHarness();
+        const api = new Api("ws://x/ws", "/api/control", "/api/post_endpoint");
+        api.sessionId = `s-prep-${stage}`;
+        const errors = [];
+        api.onErrorMessage = (msg) => errors.push(msg);
+
+        let throwAttempt = false;
+        Object.defineProperty(api, "connectAttempt", {
+            configurable: true,
+            get() {
+                if (throwAttempt) throw new Error("connectAttempt getter boom");
+                return 1;
+            },
+            set() {},
+        });
+
+        if (stage === "post-init") {
+            const origInit = api.initBackendService.bind(api);
+            api.initBackendService = async (...args) => {
+                const res = await origInit(...args);
+                throwAttempt = true;
+                return res;
+            };
+        } else {
+            api.setupFuncDeclarationToService = async () => {
+                throwAttempt = true;
+            };
+        }
+
+        const result = await api.prepare(1);
+        await new Promise((resolve) => setImmediate(resolve));
+        assert.equal(result, false, stage);
+        assert.equal(api.prepareController, null, stage);
+        assert.deepEqual(errors, [], stage);
+        assert.equal(
+            posts.filter((p) => p.body.command === "disconnect" && p.body.session_id === api.sessionId).length,
+            1,
+            stage
+        );
+    }
+
+    // 4c. prepare(): normal superseding via disconnect() still returns false without reporting an error.
+    {
+        const { GeminiLiveAPI: Api, posts } = makeHarness();
+        const api = new Api("ws://x/ws", "/api/control", "/api/post_endpoint");
+        api.sessionId = "s-prep-superseded";
+        const errors = [];
+        api.onErrorMessage = (msg) => errors.push(msg);
+        api.connectAttempt = 1;
+        api.setupFuncDeclarationToService = async () => {
+            api.disconnect();
+            throw new Error("cancelled fc");
+        };
+        const result = await api.prepare(1);
+        await new Promise((resolve) => setImmediate(resolve));
+        assert.equal(result, false);
+        assert.deepEqual(errors, []);
+        assert.equal(
+            posts.filter((p) => p.body.command === "disconnect" && p.body.session_id === "s-prep-superseded").length,
+            1
+        );
+    }
+});

@@ -1081,7 +1081,21 @@ class GeminiLiveAPI {
     async prepare(attempt = this.connectAttempt) {
         // An attempt that disconnect() abandoned must neither report errors
         // (which would end the next attempt's session) nor touch its state.
-        const isCurrent = () => attempt === this.connectAttempt;
+        const readConnectAttempt = () => {
+            try {
+                return { ok: true, value: this.connectAttempt };
+            } catch {
+                return { ok: false, value: undefined };
+            }
+        };
+        const isCurrent = () => {
+            const current = readConnectAttempt();
+            return current.ok && current.value === attempt;
+        };
+        const isSuperseded = () => {
+            const current = readConnectAttempt();
+            return current.ok && current.value !== attempt;
+        };
         const controller = new AbortController();
         const { signal } = controller;
         const sessionId = this.sessionId;
@@ -1103,7 +1117,11 @@ class GeminiLiveAPI {
             const control = await this.initBackendService(sessionId, isCurrent, signal);
             created = true;
             if (!isCurrent()) {
-                this.abandonSession(sessionId);
+                try {
+                    this.abandonSession(sessionId);
+                } catch {
+                    // Best effort when abandoning a superseded session.
+                }
                 return false;
             }
             const controlObj = isNonArrayObject(control) ? control : null;
@@ -1117,9 +1135,13 @@ class GeminiLiveAPI {
             await this.setupFuncDeclarationToService(sessionId, signal);
         } catch (error) {
             if (created) {
-                this.abandonSession(sessionId);
+                try {
+                    this.abandonSession(sessionId);
+                } catch {
+                    // Best effort; still tear down and report the original error.
+                }
             }
-            if (!isCurrent()) {
+            if (isSuperseded()) {
                 return false;
             }
             this._teardownSession({ abandonConnecting: false });
@@ -1135,7 +1157,11 @@ class GeminiLiveAPI {
             }
         }
         if (!isCurrent()) {
-            this.abandonSession(sessionId);
+            try {
+                this.abandonSession(sessionId);
+            } catch {
+                // Best effort when abandoning a superseded session.
+            }
             return false;
         }
         return true;
@@ -1148,12 +1174,28 @@ class GeminiLiveAPI {
      * @param {string} sessionId
      */
     abandonSession(sessionId) {
-        this.sendPostRequest(
-            this.controlUrl,
-            { command: "disconnect", session_id: sessionId },
-            { timeoutMs: CONTROL_TIMEOUT_MS }
-        )
-            .catch((error) => console.warn(`Could not release session ${sessionId}:`, error));
+        try {
+            const controlUrl = this.controlUrl;
+            const sendPostRequest = this.sendPostRequest;
+            if (typeof sendPostRequest !== "function") return;
+            const request = sendPostRequest.call(
+                this,
+                controlUrl,
+                { command: "disconnect", session_id: sessionId },
+                { timeoutMs: CONTROL_TIMEOUT_MS }
+            );
+            const then =
+                request && (typeof request === "object" || typeof request === "function")
+                    ? request.then
+                    : null;
+            if (typeof then === "function") {
+                then.call(request, undefined, (error) =>
+                    console.warn("Could not release session:", sessionId, error)
+                );
+            }
+        } catch (error) {
+            console.warn("Could not release session:", sessionId, error);
+        }
     }
 
     /** Aborts any in-flight prepare() POST or retry backoff. */
@@ -1288,7 +1330,14 @@ class GeminiLiveAPI {
                     // Best-effort check when readyState or WebSocket throws.
                 }
                 if (isConnecting) {
-                    this.abandonSession(this.sessionId);
+                    const sessionId = readErrorProp(this, "sessionId");
+                    if (sessionId !== undefined) {
+                        try {
+                            this.abandonSession(sessionId);
+                        } catch {
+                            // Best effort; still close the socket below.
+                        }
+                    }
                 }
             }
             try {
@@ -1333,7 +1382,11 @@ class GeminiLiveAPI {
         try {
             this.setupWebSocketToService();
         } catch (error) {
-            this.abandonSession(sessionId);
+            try {
+                this.abandonSession(sessionId);
+            } catch {
+                // Best effort; still tear down and report the original error.
+            }
             this._teardownSession({ abandonConnecting: false });
             this._reportError(`Could not open the WebSocket connection: ${formatErrorReason(error)}`);
             throw error;
@@ -1403,8 +1456,8 @@ class GeminiLiveAPI {
      * @returns {boolean}
      */
     canResume() {
-        if (!this.enableSessionResumption) return false;
-        const handle = this.latestResumptionHandle;
+        if (!readErrorProp(this, "enableSessionResumption")) return false;
+        const handle = readErrorProp(this, "latestResumptionHandle");
         return typeof handle === "string" && handle.trim().length > 0;
     }
 
@@ -1615,7 +1668,11 @@ class GeminiLiveAPI {
         if (!ready) return; // Cancelled by disconnect().
         if (attempt !== readErrorProp(this, "connectAttempt")) {
             // Cancelled while the old connection was still closing.
-            this.abandonSession(sessionId);
+            try {
+                this.abandonSession(sessionId);
+            } catch {
+                // Best effort when abandoning a superseded resume session.
+            }
             return;
         }
         this.openPreparedWebSocket(sessionId);
@@ -1688,7 +1745,11 @@ class GeminiLiveAPI {
             if (readErrorProp(error, "timeouts") > 0 || readErrorProp(error, "abortedInFlight")) {
                 // The server may still create the record for an attempt we
                 // gave up on, even if a later one failed another way.
-                this.abandonSession(sessionId);
+                try {
+                    this.abandonSession(sessionId);
+                } catch {
+                    // Best effort; still rethrow the init error.
+                }
             }
             throw new Error(`Could not start the session: ${formatErrorReason(error)}`, { cause: error });
         }
@@ -1764,8 +1825,16 @@ class GeminiLiveAPI {
      * the server, this doesn't report an error.
      */
     disconnect() {
-        this.connectAttempt++; // Abandons a connect() or resume() in progress.
-        this.cancelPrepare();
+        try {
+            this.connectAttempt++; // Abandons a connect() or resume() in progress.
+        } catch {
+            // Best effort on frozen/hostile instances; still cancel prepare and tear down.
+        }
+        try {
+            this.cancelPrepare();
+        } catch {
+            // Best effort; still tear down active session resources.
+        }
         this._teardownSession();
     }
 
@@ -2157,27 +2226,49 @@ class GeminiLiveAPI {
                 const code = readErrorProp(event, "code");
                 const reason = readErrorProp(event, "reason");
                 console.log("websocket closed: ", code, reason);
-                if (this.webSocket !== webSocket) {
+                if (readErrorProp(this, "webSocket") !== webSocket) {
                     return; // Superseded by disconnect() or resume().
                 }
-                const wasSetUp = this.isSetupComplete;
-                this.webSocket = null;
-                this.isSetupComplete = false;
+                const wasSetUp = Boolean(readErrorProp(this, "isSetupComplete"));
+                try {
+                    this.webSocket = null;
+                } catch {
+                    // Best effort on frozen/hostile instances; still tear down and report.
+                }
+                try {
+                    this.isSetupComplete = false;
+                } catch {
+                    // Best effort on frozen/hostile instances.
+                }
                 this.clearSetupTimer();
                 this.stopUpdateBandwidthUsage();
                 if (!opened) {
                     // The handshake failed (e.g. a proxy that drops upgrades), so
                     // the server may still hold the record waiting for it.
-                    this.abandonSession(sessionId);
+                    try {
+                        this.abandonSession(sessionId);
+                    } catch {
+                        // Best effort; still finish teardown and error reporting.
+                    }
                 }
                 // 1001 means the server is going away (e.g. the backend restarts
                 // for a deploy); resume the session on a new connection if this
                 // one worked and we aren't already resuming in a loop.
-                const resumable =
-                    code === 1001 && wasSetUp && this.canResume() && this.takeAutoResume();
+                let resumable = false;
+                if (code === 1001 && wasSetUp) {
+                    try {
+                        resumable = Boolean(this.canResume() && this.takeAutoResume());
+                    } catch {
+                        resumable = false;
+                    }
+                }
                 if (!resumable) {
                     this.clearIdleTimer();
-                    this.lastActivityAt = null;
+                    try {
+                        this.lastActivityAt = null;
+                    } catch {
+                        // Best effort on frozen/hostile instances.
+                    }
                 }
                 const isWebRtc = readErrorProp(this, "transportMode") === "webrtc";
                 this._closeWebRtcManager({
@@ -2195,11 +2286,20 @@ class GeminiLiveAPI {
                         },
                         (error) => {
                             console.error("Error resuming the session:", error);
-                            if (this.connectAttempt !== connectAttempt || this.webSocket !== null) {
+                            const currentAttempt = readErrorProp(this, "connectAttempt");
+                            const currentWs = readErrorProp(this, "webSocket");
+                            if (
+                                (currentAttempt !== undefined && currentAttempt !== connectAttempt) ||
+                                (currentWs != null && currentWs !== webSocket)
+                            ) {
                                 return;
                             }
                             this.clearIdleTimer();
-                            this.lastActivityAt = null;
+                            try {
+                                this.lastActivityAt = null;
+                            } catch {
+                                // Best effort on frozen/hostile instances.
+                            }
                             this._closeWebRtcManager({
                                 markClosed: isWebRtc,
                             });
@@ -2219,14 +2319,14 @@ class GeminiLiveAPI {
             };
 
             webSocket.onopen = async () => {
-                if (this.webSocket !== webSocket) return; // Superseded by disconnect() or resume().
+                if (readErrorProp(this, "webSocket") !== webSocket) return; // Superseded by disconnect() or resume().
                 opened = true;
                 console.log("websocket open");
                 try {
                     // onConnectionStarted() runs when the server confirms setup.
                     await this.sendInitialSetupMessages(webSocket);
                 } catch (err) {
-                    if (this.webSocket !== webSocket) return; // Cancelled meanwhile.
+                    if (readErrorProp(this, "webSocket") !== webSocket) return; // Cancelled meanwhile.
                     console.error("Failed during initial setup:", err);
                     this._teardownSession();
                     this._reportError(`Setup failed: ${formatErrorReason(err)}`);
@@ -2234,7 +2334,7 @@ class GeminiLiveAPI {
             };
 
             webSocket.onmessage = (event) => {
-                if (this.webSocket !== webSocket) return; // Superseded by disconnect() or resume().
+                if (readErrorProp(this, "webSocket") !== webSocket) return; // Superseded by disconnect() or resume().
                 this.onReceiveMessage(event);
             };
 
