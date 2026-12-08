@@ -21588,3 +21588,245 @@ test("G3RtcWebRtcManager onconnectionstatechange, waitForIceGathering checkState
         assert.equal(autoplayBlockedCount, 0, "stale/unreadable pc skips onAutoplayBlocked");
     }
 });
+
+test("MicLevelMeter onFrame and LiveFrameSource/G3RtcWebRtcManager onTrackEnded guard throwing accessors", async () => {
+    // 1. MicLevelMeter.start() onFrame: throwing this.context getter before or during tick stops meter,
+    //    closes the local AudioContext, and falls back to MicLevelMeter.prototype.stop if stop() throws.
+    {
+        const errors = [];
+        const contexts = [];
+        let rafQueue = [];
+        let nextFrameId = 100;
+
+        class FakeAudioContext {
+            constructor() {
+                this.state = "running";
+                this.closed = 0;
+                contexts.push(this);
+            }
+            createAnalyser() {
+                return {
+                    fftSize: 512,
+                    getFloatTimeDomainData(arr) {
+                        arr.fill(0.25);
+                    },
+                };
+            }
+            createMediaStreamSource() {
+                return { connect() {} };
+            }
+            close() {
+                this.closed++;
+                this.state = "closed";
+                return Promise.resolve();
+            }
+        }
+
+        const { MicLevelMeter } = loadScript("live-media-manager.js", ["MicLevelMeter"], {
+            window: { AudioContext: FakeAudioContext },
+            requestAnimationFrame: (cb) => {
+                const id = nextFrameId++;
+                rafQueue.push({ id, cb });
+                return id;
+            },
+            cancelAnimationFrame: (id) => {
+                rafQueue = rafQueue.filter((entry) => entry.id !== id);
+            },
+            console: {
+                log() {},
+                warn() {},
+                error: (...args) => errors.push(args.map(String).join(" ")),
+            },
+        });
+
+        // 1a. Throwing this.context getter on entry to onFrame stops meter and closes local context.
+        const levels1 = [];
+        const meter1 = new MicLevelMeter((level) => levels1.push(level));
+        meter1.start({});
+        const ctx1 = contexts[0];
+        const frame1 = rafQueue.shift();
+        Object.defineProperty(meter1, "context", {
+            configurable: true,
+            get() {
+                throw new Error("context getter boom on entry");
+            },
+            set() {},
+        });
+        assert.doesNotThrow(() => frame1.cb());
+        assert.equal(ctx1.closed, 1, "local AudioContext closed when this.context throws on entry");
+        assert.equal(meter1.frame, null, "frame cleared on entry throw");
+        assert.equal(levels1.at(-1), 0, "stop emitted level 0 on entry throw");
+        assert.equal(rafQueue.length, 0, "no new rAF scheduled");
+
+        // 1b. Throwing this.context getter during runTick (and in catch) + throwing stop() override
+        //     still closes the local context and falls back to prototype stop().
+        const levels2 = [];
+        let tickCount = 0;
+        let throwContext = false;
+        const meter2 = new MicLevelMeter((level) => {
+            levels2.push(level);
+            tickCount++;
+            if (tickCount === 3) {
+                throwContext = true;
+            }
+        });
+        meter2.start({});
+        const ctx2 = contexts[1];
+        const frame2 = rafQueue.shift();
+        Object.defineProperty(meter2, "context", {
+            configurable: true,
+            get() {
+                if (throwContext) throw new Error("context getter boom mid-tick");
+                return ctx2;
+            },
+            set() {},
+        });
+        meter2.stop = () => {
+            throw new Error("stop override boom");
+        };
+        assert.doesNotThrow(() => frame2.cb());
+        assert.equal(ctx2.closed, 1, "local AudioContext closed when this.context throws in runTick/catch");
+        assert.equal(meter2.frame, null, "frame cleared via prototype stop fallback");
+        assert.equal(levels2.at(-1), 0, "prototype stop emitted level 0");
+        assert.equal(rafQueue.length, 0, "no new rAF scheduled after catch");
+
+        // 1c. Throwing stop() override on a non-throwing tick error still runs prototype stop() and closes context.
+        const levels3 = [];
+        let calls3 = 0;
+        const meter3 = new MicLevelMeter((level) => {
+            levels3.push(level);
+            calls3++;
+            if (calls3 === 3) throw new Error("onLevel boom");
+        });
+        meter3.start({});
+        const ctx3 = contexts[2];
+        const frame3 = rafQueue.shift();
+        meter3.stop = () => {
+            throw new Error("stop override boom 3");
+        };
+        assert.doesNotThrow(() => frame3.cb());
+        assert.equal(ctx3.closed, 1, "AudioContext closed via prototype stop fallback");
+        assert.equal(meter3.context, null, "context cleared via prototype stop fallback");
+        assert.equal(meter3.frame, null, "frame cleared via prototype stop fallback");
+        assert.equal(levels3.at(-1), 0, "prototype stop emitted level 0");
+        assert.ok(errors.length >= 3);
+    }
+
+    // 2. LiveFrameSource._attach() onTrackEnded: throwing this.stream getter returns cleanly without
+    //    throwing out of the track "ended" listener; throwing _detach override falls back to prototype _detach.
+    {
+        const { LiveVideoManager } = loadScript("live-media-manager.js", ["LiveVideoManager"], {
+            setInterval: () => 42,
+            clearInterval: () => {},
+        });
+
+        const makeStreamWithEnded = () => {
+            const endedListeners = [];
+            let stopped = 0;
+            const track = {
+                readyState: "live",
+                addEventListener(type, fn) {
+                    if (type === "ended") endedListeners.push(fn);
+                },
+                stop() {
+                    stopped++;
+                    this.readyState = "ended";
+                },
+            };
+            const stream = {
+                getTracks: () => [track],
+                getVideoTracks: () => [track],
+            };
+            return {
+                stream,
+                track,
+                fireEnded() {
+                    for (const fn of [...endedListeners]) fn();
+                },
+                get stopped() {
+                    return stopped;
+                },
+            };
+        };
+
+        // 2a. Throwing this.stream getter inside onTrackEnded does not escape uncaught.
+        const previewA = { srcObject: null };
+        const mgrA = new LiveVideoManager(previewA, null);
+        let endedCallsA = 0;
+        mgrA.onEnded = () => {
+            endedCallsA++;
+        };
+        const mediaA = makeStreamWithEnded();
+        assert.equal(mgrA._attach(mediaA.stream, false), true);
+        Object.defineProperty(mgrA, "stream", {
+            configurable: true,
+            get() {
+                throw new Error("stream getter boom");
+            },
+        });
+        assert.doesNotThrow(() => mediaA.fireEnded());
+        assert.equal(endedCallsA, 0, "unreadable this.stream treated as stale and skips onEnded");
+
+        // 2b. Throwing _detach() override inside onTrackEnded falls back to LiveFrameSource.prototype._detach()
+        //     and still fires onEnded.
+        const previewB = { srcObject: null };
+        const mgrB = new LiveVideoManager(previewB, null);
+        const endedTracksB = [];
+        mgrB.onEnded = (track) => {
+            endedTracksB.push(track);
+        };
+        const mediaB = makeStreamWithEnded();
+        assert.equal(mgrB._attach(mediaB.stream, true), true);
+        mgrB._detach = () => {
+            throw new Error("_detach override boom");
+        };
+        assert.doesNotThrow(() => mediaB.fireEnded());
+        assert.equal(mgrB.stream, null, "prototype _detach cleared stream");
+        assert.equal(previewB.srcObject, null, "prototype _detach cleared preview srcObject");
+        assert.equal(mediaB.stopped, 1, "prototype _detach stopped video track");
+        assert.deepEqual(endedTracksB, [mediaB.track], "onEnded still fired after prototype _detach fallback");
+    }
+
+    // 3. G3RtcWebRtcManager.startMicrophone() onTrackEnded: throwing this.micStream getter returns cleanly
+    //    without throwing out of the audio track "ended" listener.
+    {
+        const endedListeners = [];
+        const audioTrack = {
+            readyState: "live",
+            addEventListener(type, fn) {
+                if (type === "ended") endedListeners.push(fn);
+            },
+            stop() {
+                this.readyState = "ended";
+            },
+        };
+        const micStream = {
+            getTracks: () => [audioTrack],
+            getAudioTracks: () => [audioTrack],
+        };
+        const { G3RtcWebRtcManager } = loadScript("live-media-manager.js", ["G3RtcWebRtcManager"], {
+            navigator: {
+                mediaDevices: {
+                    getUserMedia: async () => micStream,
+                },
+            },
+        });
+
+        const rtc = new G3RtcWebRtcManager(null);
+        let micEndedCalls = 0;
+        rtc.onMicrophoneEnded = () => {
+            micEndedCalls++;
+        };
+        await rtc.startMicrophone();
+        Object.defineProperty(rtc, "micStream", {
+            configurable: true,
+            get() {
+                throw new Error("micStream getter boom");
+            },
+        });
+        assert.doesNotThrow(() => {
+            for (const fn of [...endedListeners]) fn();
+        });
+        assert.equal(micEndedCalls, 0, "unreadable this.micStream treated as stale and skips onMicrophoneEnded");
+    }
+});

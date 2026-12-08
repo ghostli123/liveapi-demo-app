@@ -1800,22 +1800,40 @@ class MicLevelMeter {
                 }
             };
             const onFrame = () => {
-                if (this.context !== context) return;
+                let currentContext;
                 try {
-                    this.frame = null;
-                } catch {
-                    // Best effort; runTick() or stop() handles non-writable frame fields.
+                    currentContext = this.context;
+                } catch (error) {
+                    console.error("Error in MicLevelMeter tick:", error);
+                    try {
+                        this.stop();
+                    } catch {
+                        MicLevelMeter.prototype.stop.call(this);
+                    }
+                    closeAudioContext(context);
+                    return;
                 }
+                if (currentContext !== context) return;
+                writeTeardownField(() => {
+                    this.frame = null;
+                });
                 try {
                     runTick();
                 } catch (error) {
                     console.error("Error in MicLevelMeter tick:", error);
-                    if (this.context === context) {
+                    let stillCurrent;
+                    try {
+                        stillCurrent = this.context === context;
+                    } catch {
+                        stillCurrent = true;
+                    }
+                    if (stillCurrent) {
                         try {
                             this.stop();
                         } catch {
-                            // Keep AudioContext closed even if rollback onLevel(0) also throws.
+                            MicLevelMeter.prototype.stop.call(this);
                         }
+                        closeAudioContext(context);
                     }
                 }
             };
@@ -1963,8 +1981,12 @@ class LiveFrameSource {
                 this.startSendingFrames();
             }
             onTrackEnded(videoTracks, (track) => {
-                if (this.stream !== stream) return; // Already replaced or stopped.
-                this._detach();
+                if (readTeardownField(() => this.stream) !== stream) return; // Already replaced or stopped.
+                try {
+                    this._detach();
+                } catch {
+                    LiveFrameSource.prototype._detach.call(this);
+                }
                 invokeMediaCallback(this, "onEnded", track);
             });
         } catch (error) {
@@ -3959,7 +3981,7 @@ class G3RtcWebRtcManager {
         try {
             this.micStream = stream;
             onTrackEnded(audioTracks, () => {
-                if (this.micStream === stream) {
+                if (readTeardownField(() => this.micStream) === stream) {
                     invokeMediaCallback(this, "onMicrophoneEnded");
                 }
             });
