@@ -11337,3 +11337,276 @@ test("setupWebSocketToService(), prepare(), cancelPrepare(), and teardown guard 
         assert.deepEqual(sockets[0].closedWith, [1000]);
     }
 });
+
+test("startIdleTimer() and updateBandwidthUsage() clear scheduled timers when setters throw", () => {
+    const makeHarness = (overrides = {}) => {
+        let now = overrides.startNow ?? 10000;
+        const timers = [];
+        const clearedTimeouts = [];
+        const intervals = [];
+        const clearedIntervals = [];
+        const sockets = [];
+        const startTimerId = overrides.startTimerId ?? 0;
+        const startIntervalId = overrides.startIntervalId ?? 0;
+
+        class TrackingWebSocket {
+            constructor(url) {
+                this.url = url;
+                this.readyState = TrackingWebSocket.CONNECTING;
+                this.closedWith = [];
+                this.onopen = null;
+                this.onclose = null;
+                this.onerror = null;
+                this.onmessage = null;
+                this.send = () => {};
+                sockets.push(this);
+            }
+            close(code) {
+                this.closedWith.push(code);
+                this.readyState = TrackingWebSocket.CLOSED;
+            }
+        }
+        TrackingWebSocket.CONNECTING = 0;
+        TrackingWebSocket.OPEN = 1;
+        TrackingWebSocket.CLOSING = 2;
+        TrackingWebSocket.CLOSED = 3;
+
+        const ctx = loadScript("gemini-live-api.js", ["GeminiLiveAPI"], {
+            WebSocket: TrackingWebSocket,
+            document: { getElementById: () => null },
+            performance: { now: () => now },
+            setTimeout: (fn, ms) => {
+                const id = startTimerId + timers.length;
+                timers.push({ id, fn, ms, cleared: false });
+                return id;
+            },
+            clearTimeout: (id) => {
+                clearedTimeouts.push(id);
+                if (overrides.clearTimeoutThrows) throw new Error("clearTimeout boom");
+                const entry = timers.find((t) => t.id === id);
+                if (entry) entry.cleared = true;
+            },
+            setInterval: (fn, ms) => {
+                const id = startIntervalId + intervals.length;
+                intervals.push({ id, fn, ms, cleared: false });
+                return id;
+            },
+            clearInterval: (id) => {
+                clearedIntervals.push(id);
+                if (overrides.clearIntervalThrows) throw new Error("clearInterval boom");
+                const entry = intervals.find((i) => i.id === id);
+                if (entry) entry.cleared = true;
+            },
+        });
+        return {
+            GeminiLiveAPI: ctx.GeminiLiveAPI,
+            timers,
+            clearedTimeouts,
+            intervals,
+            clearedIntervals,
+            sockets,
+            advance(ms) {
+                now += ms;
+            },
+        };
+    };
+
+    // 1a. Initial startIdleTimer() arm with throwing idleTimer setter (including timer ID 0)
+    //     clears the scheduled timeout and rethrows the original setter error.
+    {
+        const { GeminiLiveAPI: Api, timers, clearedTimeouts } = makeHarness({ startTimerId: 0 });
+        const api = new Api("ws://x/ws", "/api/control", "/api/post_endpoint");
+        api.idleTimeoutMs = 5000;
+        const setterErr = new Error("idleTimer setter boom");
+        Object.defineProperty(api, "idleTimer", {
+            configurable: true,
+            get() {
+                return null;
+            },
+            set() {
+                throw setterErr;
+            },
+        });
+        assert.throws(() => api.startIdleTimer(), (err) => err === setterErr);
+        assert.equal(timers.length, 1);
+        assert.equal(timers[0].id, 0);
+        assert.equal(timers[0].cleared, true);
+        assert.deepEqual(clearedTimeouts, [0]);
+    }
+
+    // 1b. Frozen instance with keepActivity: true and throwing clearTimeout during rollback
+    //     still attempts clearTimeout and rethrows the original TypeError without masking.
+    {
+        const { GeminiLiveAPI: Api, timers, clearedTimeouts } = makeHarness({
+            startTimerId: 0,
+            clearTimeoutThrows: true,
+        });
+        const api = new Api("ws://x/ws", "/api/control", "/api/post_endpoint");
+        api.idleTimeoutMs = 5000;
+        api.lastActivityAt = 9000;
+        Object.freeze(api);
+        assert.throws(() => api.startIdleTimer({ keepActivity: true }), { name: "TypeError" });
+        assert.equal(timers.length, 1);
+        assert.equal(timers[0].id, 0);
+        assert.deepEqual(clearedTimeouts, [0]);
+    }
+
+    // 1c. check() re-arm with throwing idleTimer setter (including timer ID 0) and frozen instance
+    //     clears the re-armed timeout and rethrows the original setter error.
+    {
+        const { GeminiLiveAPI: Api, timers, clearedTimeouts, advance } = makeHarness({ startTimerId: -1 });
+        const api = new Api("ws://x/ws", "/api/control", "/api/post_endpoint");
+        api.idleTimeoutMs = 5000;
+        api.startIdleTimer();
+        assert.equal(timers.length, 1);
+        assert.equal(api.idleTimer, -1);
+
+        advance(1000);
+        const rearmErr = new Error("rearm setter boom");
+        Object.defineProperty(api, "idleTimer", {
+            configurable: true,
+            get() {
+                return -1;
+            },
+            set(value) {
+                if (value !== null) throw rearmErr;
+            },
+        });
+        assert.throws(() => timers[0].fn(), (err) => err === rearmErr);
+        assert.equal(timers.length, 2);
+        assert.equal(timers[1].id, 0);
+        assert.equal(timers[1].cleared, true);
+        assert.deepEqual(clearedTimeouts, [0]);
+    }
+
+    // 1d. Frozen instance when check() re-arms tolerates idleTimer=null throw, clears re-arm timer,
+    //     and rethrows TypeError without masking even if clearTimeout throws.
+    {
+        const { GeminiLiveAPI: Api, timers, clearedTimeouts, advance } = makeHarness({
+            startTimerId: 5,
+            clearTimeoutThrows: true,
+        });
+        const api = new Api("ws://x/ws", "/api/control", "/api/post_endpoint");
+        api.idleTimeoutMs = 5000;
+        api.startIdleTimer();
+        advance(1000);
+        Object.freeze(api);
+        assert.throws(() => timers[0].fn(), { name: "TypeError" });
+        assert.equal(timers.length, 2);
+        assert.deepEqual(clearedTimeouts, [6]);
+    }
+
+    // 1e. check() does not clobber a newer idleTimer on stale callback, and on expiry tolerates
+    //     a throwing idleTimer setter while still disconnecting and reporting idle timeout.
+    {
+        const { GeminiLiveAPI: Api, timers, advance } = makeHarness({ startTimerId: 1 });
+        const api = new Api("ws://x/ws", "/api/control", "/api/post_endpoint");
+        const idleMessages = [];
+        let disconnected = 0;
+        api.onIdleTimeout = (msg) => idleMessages.push(msg);
+        api.disconnect = () => {
+            disconnected++;
+        };
+        api.idleTimeoutMs = 5000;
+        api.startIdleTimer();
+        const firstCheck = timers[0].fn;
+
+        // Simulate a newer timer replacing idleTimer while timeout is turned off.
+        api.idleTimer = 999;
+        api.idleTimeoutMs = 0;
+        assert.doesNotThrow(() => firstCheck());
+        assert.equal(api.idleTimer, 999);
+        assert.equal(disconnected, 0);
+
+        // Now expire with a throwing idleTimer setter.
+        api.idleTimeoutMs = 5000;
+        advance(6000);
+        Object.defineProperty(api, "idleTimer", {
+            configurable: true,
+            get() {
+                return 1;
+            },
+            set() {
+                throw new Error("cannot clear idleTimer");
+            },
+        });
+        assert.doesNotThrow(() => firstCheck());
+        assert.equal(disconnected, 1);
+        assert.deepEqual(idleMessages, ["Disconnected after 5 seconds without activity."]);
+    }
+
+    // 2a. updateBandwidthUsage() with throwing intervalId setter (including timer ID 0)
+    //     clears the scheduled interval and rethrows the original setter error.
+    {
+        const { GeminiLiveAPI: Api, intervals, clearedIntervals } = makeHarness({ startIntervalId: 0 });
+        const api = new Api("ws://x/ws", "/api/control", "/api/post_endpoint");
+        const intervalErr = new Error("intervalId setter boom");
+        Object.defineProperty(api, "intervalId", {
+            configurable: true,
+            get() {
+                return null;
+            },
+            set() {
+                throw intervalErr;
+            },
+        });
+        assert.throws(() => api.updateBandwidthUsage(), (err) => err === intervalErr);
+        assert.equal(intervals.length, 1);
+        assert.equal(intervals[0].id, 0);
+        assert.equal(intervals[0].cleared, true);
+        assert.deepEqual(clearedIntervals, [0]);
+    }
+
+    // 2b. updateBandwidthUsage() on a frozen instance with throwing clearInterval during rollback
+    //     still attempts clearInterval and rethrows TypeError without masking.
+    {
+        const { GeminiLiveAPI: Api, intervals, clearedIntervals } = makeHarness({
+            startIntervalId: 0,
+            clearIntervalThrows: true,
+        });
+        const api = new Api("ws://x/ws", "/api/control", "/api/post_endpoint");
+        Object.freeze(api);
+        assert.throws(() => api.updateBandwidthUsage(), { name: "TypeError" });
+        assert.equal(intervals.length, 1);
+        assert.equal(intervals[0].id, 0);
+        assert.deepEqual(clearedIntervals, [0]);
+    }
+
+    // 2c. openPreparedWebSocket() in WebSocket mode when this.intervalId setter throws (ID 0)
+    //     clears interval 0, clears setupTimer, closes socket once, abandons session, and reports error.
+    {
+        const { GeminiLiveAPI: Api, timers, intervals, clearedIntervals, sockets } = makeHarness({
+            startTimerId: 10,
+            startIntervalId: 0,
+        });
+        const api = new Api("ws://x/ws", "/api/control", "/api/post_endpoint");
+        api.transportMode = "websocket";
+        const abandoned = [];
+        const errors = [];
+        api.abandonSession = (id) => abandoned.push(id);
+        api.onErrorMessage = (msg) => errors.push(msg);
+        const intervalErr = new Error("ws intervalId setter boom");
+        Object.defineProperty(api, "intervalId", {
+            configurable: true,
+            get() {
+                return null;
+            },
+            set() {
+                throw intervalErr;
+            },
+        });
+        assert.throws(() => api.openPreparedWebSocket("s-bw-0"), (err) => err === intervalErr);
+        assert.equal(intervals.length, 1);
+        assert.equal(intervals[0].id, 0);
+        assert.equal(intervals[0].cleared, true);
+        assert.deepEqual(clearedIntervals, [0]);
+        assert.equal(timers.length, 1);
+        assert.equal(timers[0].cleared, true);
+        assert.equal(api.setupTimer, null);
+        assert.equal(api.webSocket, null);
+        assert.equal(sockets.length, 1);
+        assert.deepEqual(sockets[0].closedWith, [1000]);
+        assert.deepEqual(abandoned, ["s-bw-0"]);
+        assert.deepEqual(errors, ["Could not open the WebSocket connection: ws intervalId setter boom"]);
+    }
+});

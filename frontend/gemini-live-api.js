@@ -1719,9 +1719,33 @@ class GeminiLiveAPI {
         if (!(idleTimeoutMs > 0) || !Number.isFinite(idleTimeoutMs)) return;
         // Browsers run a timeout longer than 2^31-1 ms (~24.8 days) at once,
         // so a longer --idle_timeout_s would make check() spin; it re-arms.
-        const wait = (ms) => setTimeout(check, Math.min(Math.max(0, ms), MAX_TIMEOUT_MS));
+        /** @type {ReturnType<typeof setTimeout> | null} */
+        let armedTimer = null;
+        /** @param {number} ms */
+        const arm = (ms) => {
+            const timer = setTimeout(check, Math.min(Math.max(0, ms), MAX_TIMEOUT_MS));
+            try {
+                this.idleTimer = timer;
+            } catch (error) {
+                if (timer !== null && timer !== undefined) {
+                    try {
+                        clearTimeout(timer);
+                    } catch {
+                        // Best effort; rethrow the original setter error.
+                    }
+                }
+                throw error;
+            }
+            armedTimer = timer;
+        };
         const check = () => {
-            this.idleTimer = null;
+            if (readErrorProp(this, "idleTimer") === armedTimer) {
+                try {
+                    this.idleTimer = null;
+                } catch {
+                    // Best effort on frozen/hostile instances.
+                }
+            }
             // A resume's prepare() may have turned the timeout off.
             const currentIdleTimeoutMs = this.idleTimeoutMs;
             if (!(currentIdleTimeoutMs > 0) || !Number.isFinite(currentIdleTimeoutMs)) return;
@@ -1733,7 +1757,7 @@ class GeminiLiveAPI {
                     : now;
             const left = last + currentIdleTimeoutMs - now;
             if (left > 0) {
-                this.idleTimer = wait(left);
+                arm(left);
                 return;
             }
             const message = `Disconnected after ${describeDuration(currentIdleTimeoutMs)} without activity.`;
@@ -1746,7 +1770,7 @@ class GeminiLiveAPI {
         const left = hasActivity
             ? /** @type {number} */ (lastActivityAt) + idleTimeoutMs - performance.now()
             : idleTimeoutMs;
-        this.idleTimer = wait(left);
+        arm(left);
     }
 
     /**
@@ -2180,7 +2204,7 @@ class GeminiLiveAPI {
 
         const intervalMs = parseBandwidthIntervalMs(readErrorProp(this, "intervalMs"));
         const timeSec = intervalMs / 1000;
-        this.intervalId = setInterval(() => {
+        const intervalId = setInterval(() => {
             const rawBytesOut = readErrorProp(this, "bytesOut");
             const rawBytesIn = readErrorProp(this, "bytesIn");
             const bytesOut =
@@ -2246,6 +2270,18 @@ class GeminiLiveAPI {
                 // Non-writable or throwing setter.
             }
         }, intervalMs);
+        try {
+            this.intervalId = intervalId;
+        } catch (error) {
+            if (intervalId !== null && intervalId !== undefined) {
+                try {
+                    clearInterval(intervalId);
+                } catch {
+                    // Best effort; rethrow the original setter error.
+                }
+            }
+            throw error;
+        }
     }
 
     /**
