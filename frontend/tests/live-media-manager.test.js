@@ -22344,3 +22344,422 @@ test("startWebcam, LiveAudioInputManager callbacks, and attachVideoStream catch 
         assert.equal(rtcSenderThrow.videoTrack, null, "videoTrack rolled back when videoSender throws");
     }
 });
+
+test("setInterval callbacks guard throwing accessors and overrides in LiveAudioInputManager.recordChunk() and LiveFrameSource.captureFrameB64()/newFrame()", async () => {
+    const unhandled = [];
+    const onUnhandled = (reason) => unhandled.push(reason);
+    process.on("unhandledRejection", onUnhandled);
+    try {
+        const fakeTrack = (kind = "audio") => ({
+            kind,
+            readyState: "live",
+            stop() {
+                this.readyState = "ended";
+            },
+            addEventListener() {},
+        });
+        const makeAudioEnv = (overrides = {}) => {
+            const errors = [];
+            let tick = null;
+            const track = fakeTrack("audio");
+            const stream = {
+                getTracks: () => [track],
+                getAudioTracks: () => [track],
+            };
+            const g = loadScript("live-media-manager.js", ["LiveAudioInputManager"], {
+                btoa,
+                setInterval: (fn) => {
+                    tick = fn;
+                    return 1;
+                },
+                clearInterval() {},
+                AudioContext: class {
+                    constructor() {
+                        this.state = "running";
+                        this.audioWorklet = { addModule: async () => {} };
+                    }
+                    createMediaStreamSource() {
+                        return { connect() {} };
+                    }
+                    close() {
+                        return Promise.resolve();
+                    }
+                },
+                AudioWorkletNode: class {
+                    constructor() {
+                        this.port = { onmessage: null };
+                    }
+                    connect() {}
+                    disconnect() {}
+                },
+                navigator: {
+                    mediaDevices: { getUserMedia: async () => stream },
+                },
+                console: {
+                    log() {},
+                    warn() {},
+                    error: (...args) => errors.push(args),
+                },
+                ...overrides,
+            });
+            return { ...g, errors, getTick: () => tick };
+        };
+
+        // 1a. LiveAudioInputManager.recordChunk(): throwing pcmData getter does not escape recordChunk() or setInterval tick.
+        {
+            const env = makeAudioEnv();
+            const mgr = new env.LiveAudioInputManager();
+            await mgr.connectMicrophone();
+            Object.defineProperty(mgr, "pcmData", {
+                configurable: true,
+                get() {
+                    throw new Error("pcmData getter boom");
+                },
+            });
+            assert.doesNotThrow(() => mgr.recordChunk());
+            assert.doesNotThrow(() => env.getTick()());
+            mgr.disconnectMicrophone();
+        }
+
+        // 1b. LiveAudioInputManager.recordChunk(): throwing pcmData setter and frozen instance tolerate
+        //     non-array/throwing-length pcmData, deliver valid samples without replaying, and survive frozen pcmData.
+        for (const mode of ["setter", "frozen"]) {
+            const env = makeAudioEnv();
+            const mgr = new env.LiveAudioInputManager();
+            const sent = [];
+            mgr.onNewAudioRecordingChunk = (chunk) => sent.push(chunk);
+            const samples = [100, -200];
+            if (mode === "setter") {
+                let stored = samples;
+                Object.defineProperty(mgr, "pcmData", {
+                    configurable: true,
+                    get() {
+                        return stored;
+                    },
+                    set() {
+                        throw new Error("pcmData setter boom");
+                    },
+                });
+                assert.doesNotThrow(() => mgr.recordChunk());
+                assert.equal(sent.length, 1);
+                assert.equal(samples.length, 0, "mutable pcmData drained in-place when setter throws");
+                assert.doesNotThrow(() => mgr.recordChunk());
+                assert.equal(sent.length, 1, "second tick does not replay drained samples");
+
+                // Non-array and throwing-length pcmData with throwing setter do not throw.
+                stored = null;
+                assert.doesNotThrow(() => mgr.recordChunk());
+                stored = new Proxy([], {
+                    get(target, prop) {
+                        if (prop === "length") throw new Error("length boom");
+                        return Reflect.get(target, prop);
+                    },
+                });
+                assert.doesNotThrow(() => mgr.recordChunk());
+
+                // Frozen pcmData array with throwing setter delivers without throwing.
+                stored = Object.freeze([300, -400]);
+                assert.doesNotThrow(() => mgr.recordChunk());
+                assert.equal(sent.length, 2);
+            } else {
+                mgr.pcmData = samples;
+                Object.freeze(mgr);
+                assert.doesNotThrow(() => mgr.recordChunk());
+                assert.equal(sent.length, 1);
+                assert.equal(samples.length, 0, "mutable pcmData drained in-place on frozen instance");
+                assert.doesNotThrow(() => mgr.recordChunk());
+                assert.equal(sent.length, 1, "second tick does not replay on frozen instance");
+
+                // Non-array pcmData on frozen instance does not throw.
+                const mgrNonArr = new env.LiveAudioInputManager();
+                mgrNonArr.pcmData = null;
+                Object.freeze(mgrNonArr);
+                assert.doesNotThrow(() => mgrNonArr.recordChunk());
+
+                // ArrayBuffer allocation failure on frozen instance drains mutable pcmData and does not throw.
+                const allocEnv = makeAudioEnv({
+                    ArrayBuffer: class {
+                        constructor() {
+                            throw new RangeError("alloc boom");
+                        }
+                    },
+                });
+                const allocMgr = new allocEnv.LiveAudioInputManager();
+                const allocSamples = [10, 20];
+                allocMgr.pcmData = allocSamples;
+                Object.freeze(allocMgr);
+                assert.doesNotThrow(() => allocMgr.recordChunk());
+                assert.equal(allocSamples.length, 0, "mutable pcmData drained on allocation failure");
+            }
+        }
+
+        // 1c. LiveAudioInputManager.recordChunk(): throwing/rejecting/non-function/one-shot newAudioRecording overrides.
+        {
+            const env = makeAudioEnv();
+            const mgr = new env.LiveAudioInputManager();
+            mgr.pcmData = [1, 2];
+            Object.defineProperty(mgr, "newAudioRecording", {
+                configurable: true,
+                get() {
+                    throw new Error("newAudioRecording getter boom");
+                },
+            });
+            assert.doesNotThrow(() => mgr.recordChunk());
+            assert.equal(mgr.pcmData.length, 0);
+
+            mgr.pcmData = [3, 4];
+            Object.defineProperty(mgr, "newAudioRecording", {
+                configurable: true,
+                writable: true,
+                value: () => {
+                    throw new Error("newAudioRecording sync boom");
+                },
+            });
+            assert.doesNotThrow(() => mgr.recordChunk());
+
+            mgr.pcmData = [5, 6];
+            mgr.newAudioRecording = () => Promise.reject(new Error("newAudioRecording async boom"));
+            assert.doesNotThrow(() => mgr.recordChunk());
+
+            mgr.pcmData = [7, 8];
+            mgr.newAudioRecording = null;
+            assert.doesNotThrow(() => mgr.recordChunk());
+
+            // One-shot getter read once with bound `this` and encoded base64 payload.
+            let reads = 0;
+            let receivedThis = null;
+            let receivedPayload = null;
+            mgr.pcmData = [100, -200];
+            Object.defineProperty(mgr, "newAudioRecording", {
+                configurable: true,
+                get() {
+                    reads++;
+                    if (reads > 1) throw new Error("unexpected second read");
+                    return function (b64) {
+                        receivedThis = this;
+                        receivedPayload = b64;
+                    };
+                },
+            });
+            assert.doesNotThrow(() => mgr.recordChunk());
+            assert.equal(reads, 1);
+            assert.equal(receivedThis, mgr);
+            assert.equal(typeof receivedPayload, "string");
+            assert.ok(receivedPayload.length > 0);
+        }
+
+        // 1d. LiveAudioInputManager.connectMicrophone() setInterval isolates throwing/rejecting/non-function
+        //     recordChunk overrides and btoa failures on timer ticks.
+        {
+            let btoaFail = false;
+            const env = makeAudioEnv({
+                btoa: (s) => {
+                    if (btoaFail) throw new Error("tick btoa boom");
+                    return btoa(s);
+                },
+            });
+            const mgr = new env.LiveAudioInputManager();
+            await mgr.connectMicrophone();
+            const tick = env.getTick();
+
+            // btoa throw is caught on timer tick (while direct recordChunk() still throws).
+            btoaFail = true;
+            mgr.pcmData = [11, 22];
+            assert.doesNotThrow(() => tick());
+            assert.equal(mgr.pcmData.length, 0);
+            btoaFail = false;
+
+            Object.defineProperty(mgr, "recordChunk", {
+                configurable: true,
+                get() {
+                    throw new Error("recordChunk getter boom");
+                },
+            });
+            assert.doesNotThrow(() => tick());
+
+            Object.defineProperty(mgr, "recordChunk", {
+                configurable: true,
+                writable: true,
+                value: () => {
+                    throw new Error("recordChunk sync boom");
+                },
+            });
+            assert.doesNotThrow(() => tick());
+
+            mgr.recordChunk = () => Promise.reject(new Error("recordChunk async boom"));
+            assert.doesNotThrow(() => tick());
+
+            mgr.recordChunk = null;
+            assert.doesNotThrow(() => tick());
+            mgr.disconnectMicrophone();
+        }
+
+        // 2a. LiveFrameSource.captureFrameB64(): throwing getters on previewVideoElement, previewCanvasElement,
+        //     ctx, and stream return "" without escaping captureFrameB64(), newFrame(), or setInterval ticks.
+        for (const field of ["previewVideoElement", "previewCanvasElement", "ctx", "stream"]) {
+            const errors = [];
+            let tick = null;
+            const track = fakeTrack("video");
+            const stream = {
+                getTracks: () => [track],
+                getVideoTracks: () => [track],
+            };
+            const { LiveVideoManager } = loadScript("live-media-manager.js", ["LiveVideoManager"], {
+                setInterval: (fn) => {
+                    tick = fn;
+                    return 1;
+                },
+                clearInterval() {},
+                navigator: {
+                    mediaDevices: { getUserMedia: async () => stream },
+                },
+                console: {
+                    log() {},
+                    warn() {},
+                    error: (...args) => errors.push(args),
+                },
+            });
+            const video = { videoWidth: 160, videoHeight: 120, srcObject: null };
+            const ctx = { drawImage() {} };
+            const canvas = {
+                width: 0,
+                height: 0,
+                getContext: () => ctx,
+                toDataURL: () => "data:image/jpeg;base64,QUJD",
+            };
+            const cam = new LiveVideoManager(video, canvas);
+            const frames = [];
+            cam.onNewFrame = (f) => frames.push(f);
+            await cam.startWebcam({ sendFrames: true });
+            Object.defineProperty(cam, field, {
+                configurable: true,
+                get() {
+                    throw new Error(`${field} getter boom`);
+                },
+            });
+            assert.equal(cam.captureFrameB64(), "", `captureFrameB64 returns "" when ${field} getter throws`);
+            assert.doesNotThrow(() => cam.newFrame());
+            assert.doesNotThrow(() => tick());
+            assert.equal(frames.length, 0);
+            assert.ok(errors.length >= 1, `logged capture error for throwing ${field}`);
+            cam.stopWebcam();
+        }
+
+        // 2b. LiveFrameSource.newFrame() and startSendingFrames() setInterval isolate throwing/rejecting/
+        //     non-function/non-string captureFrameB64 and newFrame overrides and preserve one-shot getters.
+        {
+            const errors = [];
+            let tick = null;
+            const track = fakeTrack("video");
+            const stream = {
+                getTracks: () => [track],
+                getVideoTracks: () => [track],
+            };
+            const { LiveVideoManager } = loadScript("live-media-manager.js", ["LiveVideoManager"], {
+                setInterval: (fn) => {
+                    tick = fn;
+                    return 1;
+                },
+                clearInterval() {},
+                navigator: {
+                    mediaDevices: { getUserMedia: async () => stream },
+                },
+                console: {
+                    log() {},
+                    warn() {},
+                    error: (...args) => errors.push(args),
+                },
+            });
+            const video = { videoWidth: 160, videoHeight: 120, srcObject: null };
+            const canvas = {
+                width: 0,
+                height: 0,
+                getContext: () => ({ drawImage() {} }),
+                toDataURL: () => "data:image/jpeg;base64,QUJD",
+            };
+            const cam = new LiveVideoManager(video, canvas);
+            const frames = [];
+            cam.onNewFrame = (f) => frames.push(f);
+            await cam.startWebcam({ sendFrames: true });
+
+            // Throwing captureFrameB64 getter, sync throw, rejecting async, non-function, non-string return.
+            Object.defineProperty(cam, "captureFrameB64", {
+                configurable: true,
+                get() {
+                    throw new Error("captureFrameB64 getter boom");
+                },
+            });
+            assert.doesNotThrow(() => cam.newFrame());
+            assert.doesNotThrow(() => tick());
+
+            Object.defineProperty(cam, "captureFrameB64", {
+                configurable: true,
+                writable: true,
+                value: () => {
+                    throw new Error("captureFrameB64 sync boom");
+                },
+            });
+            assert.doesNotThrow(() => cam.newFrame());
+
+            cam.captureFrameB64 = () => Promise.reject(new Error("captureFrameB64 async boom"));
+            assert.doesNotThrow(() => cam.newFrame());
+
+            cam.captureFrameB64 = null;
+            assert.doesNotThrow(() => cam.newFrame());
+
+            cam.captureFrameB64 = () => ({ notAString: true });
+            assert.doesNotThrow(() => cam.newFrame());
+            assert.equal(frames.length, 0);
+
+            // One-shot captureFrameB64 getter read once with bound `this`.
+            let captureReads = 0;
+            let captureThis = null;
+            Object.defineProperty(cam, "captureFrameB64", {
+                configurable: true,
+                get() {
+                    captureReads++;
+                    if (captureReads > 1) throw new Error("unexpected second captureFrameB64 read");
+                    return function () {
+                        captureThis = this;
+                        return "WFlZ";
+                    };
+                },
+            });
+            assert.doesNotThrow(() => cam.newFrame());
+            assert.equal(captureReads, 1);
+            assert.equal(captureThis, cam);
+            assert.deepEqual(frames, ["WFlZ"]);
+
+            // startSendingFrames() setInterval isolates throwing/rejecting/non-function newFrame overrides.
+            Object.defineProperty(cam, "newFrame", {
+                configurable: true,
+                get() {
+                    throw new Error("newFrame getter boom");
+                },
+            });
+            assert.doesNotThrow(() => tick());
+
+            Object.defineProperty(cam, "newFrame", {
+                configurable: true,
+                writable: true,
+                value: () => {
+                    throw new Error("newFrame sync boom");
+                },
+            });
+            assert.doesNotThrow(() => tick());
+
+            cam.newFrame = () => Promise.reject(new Error("newFrame async boom"));
+            assert.doesNotThrow(() => tick());
+
+            cam.newFrame = null;
+            assert.doesNotThrow(() => tick());
+
+            cam.stopWebcam();
+        }
+
+        await new Promise((r) => setImmediate(r));
+        assert.equal(unhandled.length, 0, `unexpected unhandled rejections: ${unhandled.map(String).join(", ")}`);
+    } finally {
+        process.off("unhandledRejection", onUnhandled);
+    }
+});

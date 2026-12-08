@@ -1549,10 +1549,9 @@ class LiveAudioInputManager {
                 }
             });
 
-            const interval = setInterval(
-                this.recordChunk.bind(this),
-                intervalMs
-            );
+            const interval = setInterval(() => {
+                invokeMediaCallback(this, "recordChunk");
+            }, intervalMs);
             try {
                 this.interval = interval;
             } catch (error) {
@@ -1576,23 +1575,36 @@ class LiveAudioInputManager {
     }
 
     recordChunk() {
-        const pcmData = this.pcmData;
-        if (!isArrayValue(pcmData)) {
-            this.pcmData = [];
+        const pcmData = readTeardownField(() => this.pcmData);
+        if (!pcmData || !isArrayValue(pcmData)) {
+            writeTeardownField(() => {
+                this.pcmData = [];
+            });
             return;
         }
         const length = readArrayLength(pcmData);
         if (length === null) {
-            this.pcmData = [];
+            writeTeardownField(() => {
+                this.pcmData = [];
+            });
             return;
         }
         if (length === 0) return;
-        this.pcmData = [];
+        let cleared = false;
+        writeTeardownField(() => {
+            this.pcmData = [];
+            cleared = true;
+        });
         /** @type {ArrayBuffer} */
         let buffer;
         try {
             buffer = new ArrayBuffer(length * 2);
         } catch (error) {
+            if (!cleared) {
+                writeTeardownField(() => {
+                    pcmData.length = 0;
+                });
+            }
             console.error("Error allocating microphone audio buffer:", error);
             return;
         }
@@ -1606,6 +1618,11 @@ class LiveAudioInputManager {
                 // Leave unreadable sample slot as silence (0).
             }
         }
+        if (!cleared) {
+            writeTeardownField(() => {
+                pcmData.length = 0;
+            });
+        }
 
         const uint8Array = new Uint8Array(buffer);
         let binaryString = "";
@@ -1616,7 +1633,7 @@ class LiveAudioInputManager {
         }
 
         const base64 = encodeBinaryStringToBase64(binaryString);
-        this.newAudioRecording(base64);
+        invokeMediaCallback(this, "newAudioRecording", base64);
     }
 
     /**
@@ -2021,7 +2038,9 @@ class LiveFrameSource {
         if (interval === null || interval === undefined) {
             const intervalMs = parseIntervalMs(this.intervalMs, VIDEO_INTERVAL_MS);
             this.intervalMs = intervalMs;
-            const nextInterval = setInterval(() => this.newFrame(), intervalMs);
+            const nextInterval = setInterval(() => {
+                invokeMediaCallback(this, "newFrame");
+            }, intervalMs);
             try {
                 this.interval = nextInterval;
             } catch (error) {
@@ -2062,13 +2081,13 @@ class LiveFrameSource {
 
     /** @returns {string} A base64 JPEG of the current frame, or "" if none. */
     captureFrameB64() {
-        const video = this.previewVideoElement;
-        const canvas = this.previewCanvasElement;
-        const ctx = this.ctx;
-        if (!this.stream || !ctx || !canvas || !video) {
-            return "";
-        }
         try {
+            const video = this.previewVideoElement;
+            const canvas = this.previewCanvasElement;
+            const ctx = this.ctx;
+            if (!this.stream || !ctx || !canvas || !video) {
+                return "";
+            }
             const videoWidth = video.videoWidth;
             const videoHeight = video.videoHeight;
             if (
@@ -2105,9 +2124,32 @@ class LiveFrameSource {
     }
 
     newFrame() {
-        const frameData = this.captureFrameB64();
-        if (frameData) {
-            invokeMediaCallback(this, "onNewFrame", frameData);
+        let frameData;
+        try {
+            const captureFrame = this.captureFrameB64;
+            if (typeof captureFrame !== "function") return;
+            frameData = captureFrame.call(this);
+        } catch (error) {
+            console.error("Error capturing video frame:", error);
+            return;
+        }
+        if (typeof frameData === "string") {
+            if (frameData) {
+                invokeMediaCallback(this, "onNewFrame", frameData);
+            }
+            return;
+        }
+        if (frameData && (typeof frameData === "object" || typeof frameData === "function")) {
+            try {
+                const then = /** @type {{then?: unknown}} */ (frameData).then;
+                if (typeof then === "function") {
+                    then.call(frameData, undefined, (error) => {
+                        console.error("Error capturing video frame:", error);
+                    });
+                }
+            } catch (error) {
+                console.error("Error capturing video frame:", error);
+            }
         }
     }
 }
