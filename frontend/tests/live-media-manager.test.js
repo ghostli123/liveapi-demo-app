@@ -17628,7 +17628,9 @@ test("LiveFrameSource._attach, LiveVideoOutputManager.initMediaSource, and G3Rtc
         const { LiveVideoManager } = loadScript("live-media-manager.js", ["LiveVideoManager"], {
             console: { log() {}, warn() {}, error() {} },
         });
-        const mgr = Object.freeze(new LiveVideoManager(null, null));
+        const mgr = new LiveVideoManager(null, null);
+        mgr.stream = makeStream(makeVideoTrack("live"));
+        Object.freeze(mgr);
         const endedTrack = makeVideoTrack("ended");
         const liveTrack = makeVideoTrack("live");
         assert.throws(() => mgr._attach(makeStream(endedTrack, liveTrack), false), { name: "TypeError" });
@@ -17983,5 +17985,627 @@ test("LiveFrameSource._attach, LiveVideoOutputManager.initMediaSource, and G3Rtc
         assert.equal(createdChannels[0].closed, 1);
         assert.equal(createdPcs.length, 1);
         assert.equal(createdPcs[0].closed, 1);
+    }
+});
+
+test("timer and animation-frame setters cancel scheduled handles and preserve cleanup on throw", async () => {
+    // 1. LiveAudioInputManager.connectMicrophone() & disconnectMicrophone(): throwing this.interval setter.
+    const makeAudioInputHarness = ({ firstId = 0, throwClear = false } = {}) => {
+        let nextId = firstId;
+        const scheduled = [];
+        const cleared = [];
+        const contexts = [];
+        const processors = [];
+        const tracks = [];
+
+        class FakeAudioContext {
+            constructor() {
+                this.state = "running";
+                this.closed = 0;
+                this.audioWorklet = {
+                    addModule: async () => {},
+                };
+                contexts.push(this);
+            }
+            createMediaStreamSource() {
+                return { connect() {} };
+            }
+            close() {
+                this.closed++;
+                this.state = "closed";
+                return Promise.resolve();
+            }
+        }
+
+        class FakeAudioWorkletNode {
+            constructor() {
+                this.port = { onmessage: null };
+                this.disconnected = 0;
+                processors.push(this);
+            }
+            disconnect() {
+                this.disconnected++;
+            }
+        }
+
+        const makeStream = () => {
+            const track = {
+                readyState: "live",
+                stopped: 0,
+                addEventListener() {},
+                stop() {
+                    this.stopped++;
+                    this.readyState = "ended";
+                },
+            };
+            tracks.push(track);
+            return {
+                getTracks: () => [track],
+                getAudioTracks: () => [track],
+            };
+        };
+
+        const { LiveAudioInputManager } = loadScript("live-media-manager.js", ["LiveAudioInputManager"], {
+            AudioContext: FakeAudioContext,
+            AudioWorkletNode: FakeAudioWorkletNode,
+            navigator: {
+                mediaDevices: {
+                    getUserMedia: async () => makeStream(),
+                },
+            },
+            setInterval: (fn) => {
+                const id = nextId++;
+                scheduled.push({ id, fn });
+                return id;
+            },
+            clearInterval: (id) => {
+                cleared.push(id);
+                if (throwClear) throw new Error("clearInterval boom");
+            },
+            console: { log() {}, warn() {}, error() {} },
+        });
+        return { LiveAudioInputManager, scheduled, cleared, contexts, processors, tracks };
+    };
+
+    {
+        // 1a. Non-null throwing this.interval setter (including timer ID 0) clears interval and tears down mic.
+        const h = makeAudioInputHarness({ firstId: 0 });
+        const mgr = new h.LiveAudioInputManager();
+        Object.defineProperty(mgr, "interval", {
+            configurable: true,
+            get() {
+                return null;
+            },
+            set(v) {
+                if (v !== null) throw new Error("interval setter boom");
+            },
+        });
+        await assert.rejects(() => mgr.connectMicrophone(), /interval setter boom/);
+        assert.deepEqual(h.scheduled.map((s) => s.id), [0]);
+        assert.deepEqual(h.cleared, [0]);
+        assert.equal(h.tracks[0].stopped, 1);
+        assert.equal(h.processors[0].disconnected, 1);
+        assert.equal(h.processors[0].port.onmessage, null);
+        assert.equal(h.contexts[0].closed, 1);
+        assert.equal(mgr.stream, null);
+        assert.equal(mgr.processor, null);
+        assert.equal(mgr.audioContext, null);
+    }
+
+    {
+        // 1b. All-writes throwing this.interval setter does not abort disconnectMicrophone() or mask the original error.
+        const h = makeAudioInputHarness({ firstId: 7 });
+        const mgr = new h.LiveAudioInputManager();
+        Object.defineProperty(mgr, "interval", {
+            configurable: true,
+            get() {
+                return null;
+            },
+            set() {
+                throw new Error("all-writes interval boom");
+            },
+        });
+        await assert.rejects(() => mgr.connectMicrophone(), /all-writes interval boom/);
+        assert.deepEqual(h.cleared, [7]);
+        assert.equal(h.tracks[0].stopped, 1);
+        assert.equal(h.processors[0].disconnected, 1);
+        assert.equal(h.contexts[0].closed, 1);
+        assert.equal(mgr.stream, null);
+        assert.equal(mgr.audioContext, null);
+    }
+
+    {
+        // 1c. Backing-store-before-throw clears stored interval and calls clearInterval() once.
+        const h = makeAudioInputHarness({ firstId: 11 });
+        const mgr = new h.LiveAudioInputManager();
+        let stored = null;
+        Object.defineProperty(mgr, "interval", {
+            configurable: true,
+            get() {
+                return stored;
+            },
+            set(v) {
+                stored = v;
+                if (v !== null) throw new Error("store-then-throw interval");
+            },
+        });
+        await assert.rejects(() => mgr.connectMicrophone(), /store-then-throw interval/);
+        assert.deepEqual(h.cleared, [11]);
+        assert.equal(stored, null);
+        assert.equal(h.tracks[0].stopped, 1);
+        assert.equal(h.contexts[0].closed, 1);
+    }
+
+    {
+        // 1d. Throwing clearInterval() during rollback does not mask the original setter error.
+        const h = makeAudioInputHarness({ firstId: 0, throwClear: true });
+        const mgr = new h.LiveAudioInputManager();
+        Object.defineProperty(mgr, "interval", {
+            configurable: true,
+            get() {
+                return null;
+            },
+            set() {
+                throw new Error("original interval error");
+            },
+        });
+        await assert.rejects(() => mgr.connectMicrophone(), /original interval error/);
+        assert.deepEqual(h.cleared, [0]);
+        assert.equal(h.tracks[0].stopped, 1);
+        assert.equal(h.contexts[0].closed, 1);
+    }
+
+    // 2. MicLevelMeter.start(), onFrame(), and stop(): throwing this.frame setter.
+    const makeMeterHarness = ({ firstId = 0, throwCancel = false } = {}) => {
+        let nextId = firstId;
+        const scheduled = [];
+        const cancelled = [];
+        const contexts = [];
+        const errors = [];
+
+        class FakeAudioContext {
+            constructor() {
+                this.state = "running";
+                this.closed = 0;
+                contexts.push(this);
+            }
+            createAnalyser() {
+                return {
+                    fftSize: 512,
+                    getFloatTimeDomainData(arr) {
+                        arr.fill(0.1);
+                    },
+                };
+            }
+            createMediaStreamSource() {
+                return { connect() {} };
+            }
+            close() {
+                this.closed++;
+                this.state = "closed";
+                return Promise.resolve();
+            }
+        }
+
+        const { MicLevelMeter } = loadScript("live-media-manager.js", ["MicLevelMeter"], {
+            AudioContext: FakeAudioContext,
+            Float32Array,
+            requestAnimationFrame: (fn) => {
+                const id = nextId++;
+                scheduled.push({ id, fn });
+                return id;
+            },
+            cancelAnimationFrame: (id) => {
+                cancelled.push(id);
+                if (throwCancel) throw new Error("cancelAnimationFrame boom");
+            },
+            console: { log() {}, warn() {}, error: (...args) => errors.push(args.join(" ")) },
+        });
+        return { MicLevelMeter, scheduled, cancelled, contexts, errors };
+    };
+
+    {
+        // 2a. Throwing this.frame setter on all writes during start() (including rAF ID 0) cancels frame, closes context, and emits 0.
+        const h = makeMeterHarness({ firstId: 0 });
+        const levels = [];
+        const meter = new h.MicLevelMeter((level) => levels.push(level));
+        Object.defineProperty(meter, "frame", {
+            configurable: true,
+            get() {
+                return null;
+            },
+            set() {
+                throw new Error("frame setter boom");
+            },
+        });
+        assert.throws(() => meter.start({}), /frame setter boom/);
+        assert.deepEqual(h.scheduled.map((s) => s.id), [0]);
+        assert.deepEqual(h.cancelled, [0]);
+        assert.equal(h.contexts[0].closed, 1);
+        assert.equal(meter.context, null);
+        assert.equal(levels.at(-1), 0);
+    }
+
+    {
+        // 2b. Throwing this.frame setter on a later onFrame tick cancels the newly scheduled frame and stops the meter cleanly.
+        const h = makeMeterHarness({ firstId: 3 });
+        const levels = [];
+        const meter = new h.MicLevelMeter((level) => levels.push(level));
+        let stored = null;
+        let failFrameWrites = false;
+        Object.defineProperty(meter, "frame", {
+            configurable: true,
+            get() {
+                return stored;
+            },
+            set(v) {
+                if (failFrameWrites) throw new Error("tick frame setter boom");
+                stored = v;
+            },
+        });
+        meter.start({});
+        assert.equal(h.scheduled.length, 1);
+        assert.equal(stored, 3);
+        failFrameWrites = true;
+        h.scheduled[0].fn();
+        assert.equal(h.scheduled.length, 2);
+        assert.deepEqual(h.cancelled, [4, 3]);
+        assert.equal(h.contexts[0].closed, 1);
+        assert.equal(meter.context, null);
+        assert.equal(levels.at(-1), 0);
+        assert.ok(h.errors.some((msg) => msg.includes("Error in MicLevelMeter tick:")));
+    }
+
+    {
+        // 2c. Backing-store-before-throw cancels frame once and clears backing store.
+        const h = makeMeterHarness({ firstId: 5 });
+        const meter = new h.MicLevelMeter(() => {});
+        let stored = null;
+        Object.defineProperty(meter, "frame", {
+            configurable: true,
+            get() {
+                return stored;
+            },
+            set(v) {
+                stored = v;
+                if (v !== null) throw new Error("store-then-throw frame");
+            },
+        });
+        assert.throws(() => meter.start({}), /store-then-throw frame/);
+        assert.deepEqual(h.cancelled, [5]);
+        assert.equal(stored, null);
+        assert.equal(h.contexts[0].closed, 1);
+    }
+
+    {
+        // 2d. Throwing cancelAnimationFrame() during rollback does not mask the original setter error.
+        const h = makeMeterHarness({ firstId: 0, throwCancel: true });
+        const meter = new h.MicLevelMeter(() => {});
+        Object.defineProperty(meter, "frame", {
+            configurable: true,
+            get() {
+                return null;
+            },
+            set() {
+                throw new Error("original frame error");
+            },
+        });
+        assert.throws(() => meter.start({}), /original frame error/);
+        assert.deepEqual(h.cancelled, [0]);
+        assert.equal(h.contexts[0].closed, 1);
+    }
+
+    // 3. LiveFrameSource.startSendingFrames(), _attach(), and _detach(): throwing this.interval setter.
+    const makeVideoHarness = ({ firstId = 0, throwClear = false } = {}) => {
+        let nextId = firstId;
+        const scheduled = [];
+        const cleared = [];
+        const { LiveVideoManager } = loadScript("live-media-manager.js", ["LiveVideoManager"], {
+            setInterval: (fn) => {
+                const id = nextId++;
+                scheduled.push({ id, fn });
+                return id;
+            },
+            clearInterval: (id) => {
+                cleared.push(id);
+                if (throwClear) throw new Error("clearInterval boom");
+            },
+            console: { log() {}, warn() {}, error() {} },
+        });
+        const makeStream = () => {
+            const track = {
+                readyState: "live",
+                stopped: 0,
+                addEventListener() {},
+                stop() {
+                    this.stopped++;
+                    this.readyState = "ended";
+                },
+            };
+            return {
+                track,
+                getTracks: () => [track],
+                getVideoTracks: () => [track],
+            };
+        };
+        return { LiveVideoManager, scheduled, cleared, makeStream };
+    };
+
+    {
+        // 3a. Direct startSendingFrames() clears interval (including ID 0), handles backing-store-before-throw, and isolates clearInterval throws.
+        const h1 = makeVideoHarness({ firstId: 0 });
+        const mgr1 = new h1.LiveVideoManager(null, null);
+        mgr1.stream = h1.makeStream();
+        Object.defineProperty(mgr1, "interval", {
+            configurable: true,
+            get() {
+                return null;
+            },
+            set() {
+                throw new Error("video interval setter boom");
+            },
+        });
+        assert.throws(() => mgr1.startSendingFrames(), /video interval setter boom/);
+        assert.deepEqual(h1.cleared, [0]);
+
+        const h2 = makeVideoHarness({ firstId: 9 });
+        const mgr2 = new h2.LiveVideoManager(null, null);
+        mgr2.stream = h2.makeStream();
+        let stored = null;
+        Object.defineProperty(mgr2, "interval", {
+            configurable: true,
+            get() {
+                return stored;
+            },
+            set(v) {
+                stored = v;
+                if (v !== null) throw new Error("video store-then-throw");
+            },
+        });
+        assert.throws(() => mgr2.startSendingFrames(), /video store-then-throw/);
+        assert.deepEqual(h2.cleared, [9]);
+        assert.equal(stored, null);
+
+        const h3 = makeVideoHarness({ firstId: 0, throwClear: true });
+        const mgr3 = new h3.LiveVideoManager(null, null);
+        mgr3.stream = h3.makeStream();
+        Object.defineProperty(mgr3, "interval", {
+            configurable: true,
+            get() {
+                return null;
+            },
+            set() {
+                throw new Error("original video interval error");
+            },
+        });
+        assert.throws(() => mgr3.startSendingFrames(), /original video interval error/);
+        assert.deepEqual(h3.cleared, [0]);
+    }
+
+    {
+        // 3b. _attach(stream, true) with all-writes throwing this.interval setter clears interval, detaches stream & preview, and stops tracks.
+        const h = makeVideoHarness({ firstId: 4 });
+        const preview = { srcObject: null };
+        const mgr = new h.LiveVideoManager(preview, null);
+        Object.defineProperty(mgr, "interval", {
+            configurable: true,
+            get() {
+                return null;
+            },
+            set() {
+                throw new Error("attach interval setter boom");
+            },
+        });
+        const stream = h.makeStream();
+        assert.throws(() => mgr._attach(stream, true), /attach interval setter boom/);
+        assert.deepEqual(h.cleared, [4]);
+        assert.equal(mgr.stream, null);
+        assert.equal(preview.srcObject, null);
+        assert.equal(stream.track.stopped, 1);
+    }
+
+    {
+        // 3c. _detach() on a frozen idle LiveFrameSource does not throw on non-writable this.interval.
+        const h = makeVideoHarness();
+        const mgr = Object.freeze(new h.LiveVideoManager(null, null));
+        assert.doesNotThrow(() => mgr._detach());
+    }
+
+    // 4 & 5. G3RtcWebRtcManager.startStatsPolling(), stopStatsPolling(), completeSession(), and clearConnectTimer().
+    const makeWebRtcTimerHarness = ({
+        firstIntervalId = 0,
+        firstTimeoutId = 0,
+        throwClearInterval = false,
+        throwClearTimeout = false,
+    } = {}) => {
+        let nextIntervalId = firstIntervalId;
+        let nextTimeoutId = firstTimeoutId;
+        const intervals = [];
+        const clearedIntervals = [];
+        const timeouts = [];
+        const clearedTimeouts = [];
+
+        const { G3RtcWebRtcManager } = loadScript("live-media-manager.js", ["G3RtcWebRtcManager"], {
+            performance: { now: () => 1000 },
+            setInterval: (fn, ms) => {
+                const id = nextIntervalId++;
+                intervals.push({ id, fn, ms });
+                return id;
+            },
+            clearInterval: (id) => {
+                clearedIntervals.push(id);
+                if (throwClearInterval) throw new Error("clearInterval boom");
+            },
+            setTimeout: (fn, ms) => {
+                const id = nextTimeoutId++;
+                timeouts.push({ id, fn, ms });
+                return id;
+            },
+            clearTimeout: (id) => {
+                clearedTimeouts.push(id);
+                if (throwClearTimeout) throw new Error("clearTimeout boom");
+            },
+            console: { log() {}, warn() {}, error() {} },
+        });
+        return { G3RtcWebRtcManager, intervals, clearedIntervals, timeouts, clearedTimeouts };
+    };
+
+    {
+        // 4a. Throwing this.statsInterval setter on all writes (including ID 0) clears interval and allows close() to finish teardown.
+        const h = makeWebRtcTimerHarness({ firstIntervalId: 0 });
+        const rtc = new h.G3RtcWebRtcManager(null);
+        const pc = { closed: 0, close() { this.closed++; } };
+        const dc = { closed: 0, close() { this.closed++; } };
+        rtc.pc = pc;
+        rtc.dataChannel = dc;
+        Object.defineProperty(rtc, "statsInterval", {
+            configurable: true,
+            get() {
+                return null;
+            },
+            set() {
+                throw new Error("statsInterval setter boom");
+            },
+        });
+        assert.throws(() => rtc.startStatsPolling(), /statsInterval setter boom/);
+        assert.deepEqual(h.clearedIntervals, [0]);
+        assert.doesNotThrow(() => rtc.close());
+        assert.equal(dc.closed, 1);
+        assert.equal(pc.closed, 1);
+    }
+
+    {
+        // 4b. Backing-store-before-throw clears stored statsInterval once, and throwing clearInterval does not mask setter error.
+        const h1 = makeWebRtcTimerHarness({ firstIntervalId: 6 });
+        const rtc1 = new h1.G3RtcWebRtcManager(null);
+        let stored = null;
+        Object.defineProperty(rtc1, "statsInterval", {
+            configurable: true,
+            get() {
+                return stored;
+            },
+            set(v) {
+                stored = v;
+                if (v !== null) throw new Error("stats store-then-throw");
+            },
+        });
+        assert.throws(() => rtc1.startStatsPolling(), /stats store-then-throw/);
+        assert.deepEqual(h1.clearedIntervals, [6]);
+        assert.equal(stored, null);
+
+        const h2 = makeWebRtcTimerHarness({ firstIntervalId: 0, throwClearInterval: true });
+        const rtc2 = new h2.G3RtcWebRtcManager(null);
+        Object.defineProperty(rtc2, "statsInterval", {
+            configurable: true,
+            get() {
+                return null;
+            },
+            set() {
+                throw new Error("original stats error");
+            },
+        });
+        assert.throws(() => rtc2.startStatsPolling(), /original stats error/);
+        assert.deepEqual(h2.clearedIntervals, [0]);
+    }
+
+    {
+        // 5a. completeSession() throwing this.connectTimer setter on all writes (including ID 0) clears timeout and lets close() tear down cleanly.
+        const h = makeWebRtcTimerHarness({ firstIntervalId: 10, firstTimeoutId: 0 });
+        const rtc = new h.G3RtcWebRtcManager(null);
+        const pc = {
+            connectionState: "connecting",
+            closed: 0,
+            setRemoteDescription: async () => {},
+            close() {
+                this.closed++;
+            },
+        };
+        const dc = { closed: 0, close() { this.closed++; } };
+        rtc.pc = pc;
+        rtc.dataChannel = dc;
+        Object.defineProperty(rtc, "connectTimer", {
+            configurable: true,
+            get() {
+                return null;
+            },
+            set() {
+                throw new Error("connectTimer setter boom");
+            },
+        });
+        await assert.rejects(() => rtc.completeSession("v=0\r\n"), /connectTimer setter boom/);
+        assert.deepEqual(h.clearedTimeouts, [0]);
+        assert.doesNotThrow(() => rtc.close());
+        assert.deepEqual(h.clearedIntervals, [10]);
+        assert.equal(dc.closed, 1);
+        assert.equal(pc.closed, 1);
+    }
+
+    {
+        // 5b. completeSession() backing-store-before-throw clears connectTimer once, and throwing clearTimeout does not mask setter error.
+        const h1 = makeWebRtcTimerHarness({ firstTimeoutId: 12 });
+        const rtc1 = new h1.G3RtcWebRtcManager(null);
+        rtc1.pc = { connectionState: "connecting", setRemoteDescription: async () => {} };
+        let stored = null;
+        Object.defineProperty(rtc1, "connectTimer", {
+            configurable: true,
+            get() {
+                return stored;
+            },
+            set(v) {
+                stored = v;
+                if (v !== null) throw new Error("connectTimer store-then-throw");
+            },
+        });
+        await assert.rejects(() => rtc1.completeSession("v=0\r\n"), /connectTimer store-then-throw/);
+        assert.deepEqual(h1.clearedTimeouts, [12]);
+        assert.equal(stored, null);
+
+        const h2 = makeWebRtcTimerHarness({ firstTimeoutId: 0, throwClearTimeout: true });
+        const rtc2 = new h2.G3RtcWebRtcManager(null);
+        rtc2.pc = { connectionState: "connecting", setRemoteDescription: async () => {} };
+        Object.defineProperty(rtc2, "connectTimer", {
+            configurable: true,
+            get() {
+                return null;
+            },
+            set() {
+                throw new Error("original connectTimer error");
+            },
+        });
+        await assert.rejects(() => rtc2.completeSession("v=0\r\n"), /original connectTimer error/);
+        assert.deepEqual(h2.clearedTimeouts, [0]);
+    }
+
+    {
+        // 5c. Fired connectTimer callback tolerates throwing this.connectTimer setter and does not clobber a newer timer.
+        const h = makeWebRtcTimerHarness({ firstTimeoutId: 20 });
+        const rtc = new h.G3RtcWebRtcManager(null);
+        let failed = 0;
+        rtc.onConnectionFailed = () => {
+            failed++;
+        };
+        rtc.pc = { connectionState: "connecting", setRemoteDescription: async () => {} };
+        await rtc.completeSession("v=0\r\n");
+        assert.equal(h.timeouts.length, 1);
+
+        // Stale timer firing after a newer connectTimer was installed preserves the newer ID.
+        rtc.connectTimer = 999;
+        h.timeouts[0].fn();
+        assert.equal(rtc.connectTimer, 999);
+        assert.equal(failed, 1);
+
+        // Throwing setter during callback reset still runs _failConnection().
+        rtc.hasConnected = false;
+        Object.defineProperty(rtc, "connectTimer", {
+            configurable: true,
+            get() {
+                return 20;
+            },
+            set() {
+                throw new Error("callback reset boom");
+            },
+        });
+        assert.doesNotThrow(() => h.timeouts[0].fn());
+        assert.equal(failed, 2);
     }
 });

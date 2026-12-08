@@ -202,6 +202,48 @@ function closeAudioContext(audioContext, errorMessage) {
 }
 
 /**
+ * Best-effort clearInterval that treats timer ID 0 as valid and ignores throws.
+ * @param {unknown} interval
+ */
+function clearIntervalQuietly(interval) {
+    if (interval !== null && interval !== undefined) {
+        try {
+            clearInterval(/** @type {ReturnType<typeof setInterval>} */ (interval));
+        } catch {
+            // Best effort; continue teardown even if clearInterval throws.
+        }
+    }
+}
+
+/**
+ * Best-effort clearTimeout that treats timer ID 0 as valid and ignores throws.
+ * @param {unknown} timer
+ */
+function clearTimeoutQuietly(timer) {
+    if (timer !== null && timer !== undefined) {
+        try {
+            clearTimeout(/** @type {ReturnType<typeof setTimeout>} */ (timer));
+        } catch {
+            // Best effort; continue teardown even if clearTimeout throws.
+        }
+    }
+}
+
+/**
+ * Best-effort cancelAnimationFrame that treats frame ID 0 as valid and ignores throws.
+ * @param {unknown} frame
+ */
+function cancelAnimationFrameQuietly(frame) {
+    if (frame !== null && frame !== undefined) {
+        try {
+            cancelAnimationFrame(/** @type {number} */ (frame));
+        } catch {
+            // Best effort; continue teardown even if cancelAnimationFrame throws.
+        }
+    }
+}
+
+/**
  * Returns `true` when `value` is an Array (returning `false` for revoked
  * Proxies instead of throwing from `Array.isArray()`).
  * @param {unknown} value
@@ -1150,10 +1192,21 @@ class LiveAudioInputManager {
                 }
             });
 
-            this.interval = setInterval(
+            const interval = setInterval(
                 this.recordChunk.bind(this),
                 intervalMs
             );
+            try {
+                this.interval = interval;
+            } catch (error) {
+                try {
+                    if (this.interval === interval) this.interval = null;
+                } catch {
+                    // Best effort; clear the local interval below.
+                }
+                clearIntervalQuietly(interval);
+                throw error;
+            }
         } catch (error) {
             if (generation === this.generation) this.disconnectMicrophone();
             throw error;
@@ -1248,15 +1301,19 @@ class LiveAudioInputManager {
         this.audioContext = null;
         this.pcmData = [];
 
-        const interval = this.interval;
-        this.interval = null;
-        if (interval !== null && interval !== undefined) {
-            try {
-                clearInterval(interval);
-            } catch {
-                // Best effort; continue teardown even if clearInterval throws.
-            }
+        /** @type {unknown} */
+        let interval = null;
+        try {
+            interval = this.interval;
+        } catch {
+            // Best effort; continue teardown even if reading this.interval throws.
         }
+        try {
+            this.interval = null;
+        } catch {
+            // Best effort; continue teardown even if clearing this.interval throws.
+        }
+        clearIntervalQuietly(interval);
 
         stopStreamTracks(stream, "microphone");
         if (processor) {
@@ -1362,13 +1419,28 @@ class MicLevelMeter {
                     if (readAudioContextState(context) === "closed") {
                         this.stop();
                     } else {
-                        this.frame = requestAnimationFrame(onFrame);
+                        const frame = requestAnimationFrame(onFrame);
+                        try {
+                            this.frame = frame;
+                        } catch (error) {
+                            try {
+                                if (this.frame === frame) this.frame = null;
+                            } catch {
+                                // Best effort; cancel the local frame below.
+                            }
+                            cancelAnimationFrameQuietly(frame);
+                            throw error;
+                        }
                     }
                 }
             };
             const onFrame = () => {
                 if (this.context !== context) return;
-                this.frame = null;
+                try {
+                    this.frame = null;
+                } catch {
+                    // Best effort; runTick() or stop() handles non-writable frame fields.
+                }
                 try {
                     runTick();
                 } catch (error) {
@@ -1411,15 +1483,19 @@ class MicLevelMeter {
     }
 
     stop() {
-        const frame = this.frame;
-        this.frame = null;
-        if (frame !== null) {
-            try {
-                cancelAnimationFrame(frame);
-            } catch {
-                // Best effort; continue teardown even if cancelAnimationFrame throws.
-            }
+        /** @type {unknown} */
+        let frame = null;
+        try {
+            frame = this.frame;
+        } catch {
+            // Best effort; continue teardown even if reading this.frame throws.
         }
+        try {
+            this.frame = null;
+        } catch {
+            // Best effort; continue teardown even if clearing this.frame throws.
+        }
+        cancelAnimationFrameQuietly(frame);
         const context = this.context;
         if (context) {
             this.context = null;
@@ -1547,20 +1623,35 @@ class LiveFrameSource {
         if (interval === null || interval === undefined) {
             const intervalMs = parseIntervalMs(this.intervalMs, VIDEO_INTERVAL_MS);
             this.intervalMs = intervalMs;
-            this.interval = setInterval(() => this.newFrame(), intervalMs);
+            const nextInterval = setInterval(() => this.newFrame(), intervalMs);
+            try {
+                this.interval = nextInterval;
+            } catch (error) {
+                try {
+                    if (this.interval === nextInterval) this.interval = null;
+                } catch {
+                    // Best effort; clear the local interval below.
+                }
+                clearIntervalQuietly(nextInterval);
+                throw error;
+            }
         }
     }
 
     _detach() {
-        const interval = this.interval;
-        this.interval = null;
-        if (interval !== null && interval !== undefined) {
-            try {
-                clearInterval(interval);
-            } catch {
-                // Best effort; continue teardown even if clearInterval throws.
-            }
+        /** @type {unknown} */
+        let interval = null;
+        try {
+            interval = this.interval;
+        } catch {
+            // Best effort; continue teardown even if reading this.interval throws.
         }
+        try {
+            this.interval = null;
+        } catch {
+            // Best effort; continue teardown even if clearing this.interval throws.
+        }
+        clearIntervalQuietly(interval);
         const stream = this.stream;
         if (!stream) return;
         this.stream = null;
@@ -3288,13 +3379,30 @@ class G3RtcWebRtcManager {
         // the connection already connected or ended during setRemoteDescription.
         this.clearConnectTimer();
         if (!this.hasConnected && connectionState !== "connected") {
-            this.connectTimer = setTimeout(() => {
-                this.connectTimer = null;
+            /** @type {ReturnType<typeof setTimeout> | null} */
+            let timer = null;
+            timer = setTimeout(() => {
+                try {
+                    if (this.connectTimer === timer) this.connectTimer = null;
+                } catch {
+                    // Best effort on frozen/hostile instances.
+                }
                 if (this.pc === pc && !this.hasConnected && readPeerConnectionState(pc) !== "connected") {
                     console.warn("[WebRTC] Not connected after", WEBRTC_CONNECT_TIMEOUT_MS, "ms");
                     this._failConnection();
                 }
             }, WEBRTC_CONNECT_TIMEOUT_MS);
+            try {
+                this.connectTimer = timer;
+            } catch (error) {
+                try {
+                    if (this.connectTimer === timer) this.connectTimer = null;
+                } catch {
+                    // Best effort; clear the local timeout below.
+                }
+                clearTimeoutQuietly(timer);
+                throw error;
+            }
         }
     }
 
@@ -3482,7 +3590,7 @@ class G3RtcWebRtcManager {
         this.lastBytesSent = 0;
         this.lastStatsTimeMs = performance.now();
 
-        this.statsInterval = setInterval(async () => {
+        const statsInterval = setInterval(async () => {
             const pc = this.pc;
             if (!pc) return;
             try {
@@ -3585,30 +3693,49 @@ class G3RtcWebRtcManager {
                 console.warn("[WebRTC] stats polling error:", err);
             }
         }, 2000);
+        try {
+            this.statsInterval = statsInterval;
+        } catch (error) {
+            try {
+                if (this.statsInterval === statsInterval) this.statsInterval = null;
+            } catch {
+                // Best effort; clear the local interval below.
+            }
+            clearIntervalQuietly(statsInterval);
+            throw error;
+        }
     }
 
     stopStatsPolling() {
-        const interval = this.statsInterval;
-        this.statsInterval = null;
-        if (interval !== null && interval !== undefined) {
-            try {
-                clearInterval(interval);
-            } catch {
-                // Best effort; continue teardown even if clearInterval throws.
-            }
+        /** @type {unknown} */
+        let interval = null;
+        try {
+            interval = this.statsInterval;
+        } catch {
+            // Best effort; continue teardown even if reading this.statsInterval throws.
         }
+        try {
+            this.statsInterval = null;
+        } catch {
+            // Best effort; continue teardown even if clearing this.statsInterval throws.
+        }
+        clearIntervalQuietly(interval);
     }
 
     clearConnectTimer() {
-        const timer = this.connectTimer;
-        this.connectTimer = null;
-        if (timer !== null && timer !== undefined) {
-            try {
-                clearTimeout(timer);
-            } catch {
-                // Best effort; continue teardown even if clearTimeout throws.
-            }
+        /** @type {unknown} */
+        let timer = null;
+        try {
+            timer = this.connectTimer;
+        } catch {
+            // Best effort; continue teardown even if reading this.connectTimer throws.
         }
+        try {
+            this.connectTimer = null;
+        } catch {
+            // Best effort; continue teardown even if clearing this.connectTimer throws.
+        }
+        clearTimeoutQuietly(timer);
     }
 
     /**
