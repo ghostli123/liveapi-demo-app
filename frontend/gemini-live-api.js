@@ -1341,6 +1341,36 @@ class GeminiLiveAPI {
     }
 
     /**
+     * Arms the idle timer for an already-opened session. If arming fails,
+     * abandons the backend session record, clears the connection state, and
+     * reports the error before rethrowing (matching openPreparedWebSocket()).
+     * @param {string} sessionId
+     * @param {{keepActivity?: boolean} | null} [options]
+     */
+    _startIdleTimerForSession(sessionId, options = undefined) {
+        try {
+            if (options === undefined) {
+                this.startIdleTimer();
+            } else {
+                this.startIdleTimer(options);
+            }
+        } catch (error) {
+            try {
+                this.abandonSession(sessionId);
+            } catch {
+                // Best effort; still tear down and report the idle-timer error.
+            }
+            try {
+                this._teardownSession({ abandonConnecting: false });
+            } catch {
+                // Best effort; still report the idle-timer error.
+            }
+            this._reportError(`Could not start the session idle timer: ${formatErrorReason(error)}`);
+            throw error;
+        }
+    }
+
+    /**
      * Initiates the overall connection process: prepares the session and establishes the WebSocket.
      */
     async connect() {
@@ -1361,7 +1391,7 @@ class GeminiLiveAPI {
             if (!(await this.prepare(attempt))) return; // Cancelled by disconnect().
             console.log("connect(): Preparation successful. Starting WebSocket connection...");
             this.openPreparedWebSocket(sessionId);
-            this.startIdleTimer();
+            this._startIdleTimerForSession(sessionId);
         } catch (error) {
             console.error("connect(): Connection sequence failed.", error);
         }
@@ -1591,7 +1621,7 @@ class GeminiLiveAPI {
         this.openPreparedWebSocket(sessionId);
         // The same conversation goes on, so its last activity still counts;
         // re-arm because the server's idle_timeout_s may have changed.
-        this.startIdleTimer({ keepActivity: true });
+        this._startIdleTimerForSession(sessionId, { keepActivity: true });
     }
 
     /**
@@ -1786,6 +1816,22 @@ class GeminiLiveAPI {
             }
             armedTimer = timer;
         };
+        const stopSession = () => {
+            try {
+                this.disconnect();
+            } catch {
+                try {
+                    this.cancelPrepare();
+                } catch {
+                    // Best effort on frozen/hostile instances.
+                }
+                try {
+                    this._teardownSession();
+                } catch {
+                    // Best effort on frozen/hostile instances.
+                }
+            }
+        };
         const check = () => {
             if (readErrorProp(this, "idleTimer") === armedTimer) {
                 try {
@@ -1794,25 +1840,34 @@ class GeminiLiveAPI {
                     // Best effort on frozen/hostile instances.
                 }
             }
-            // A resume's prepare() may have turned the timeout off.
-            const currentIdleTimeoutMs = this.idleTimeoutMs;
-            if (!(currentIdleTimeoutMs > 0) || !Number.isFinite(currentIdleTimeoutMs)) return;
-            const currentLastActivityAt = this.lastActivityAt;
-            const now = performance.now();
-            const last =
-                typeof currentLastActivityAt === "number" && Number.isFinite(currentLastActivityAt)
-                    ? currentLastActivityAt
-                    : now;
-            const left = last + currentIdleTimeoutMs - now;
-            if (left > 0) {
-                arm(left);
+            /** @type {number} */
+            let currentIdleTimeoutMs;
+            try {
+                // A resume's prepare() may have turned the timeout off.
+                currentIdleTimeoutMs = this.idleTimeoutMs;
+                if (!(currentIdleTimeoutMs > 0) || !Number.isFinite(currentIdleTimeoutMs)) return;
+                const currentLastActivityAt = this.lastActivityAt;
+                const now = performance.now();
+                const last =
+                    typeof currentLastActivityAt === "number" && Number.isFinite(currentLastActivityAt)
+                        ? currentLastActivityAt
+                        : now;
+                const left = last + currentIdleTimeoutMs - now;
+                if (left > 0) {
+                    arm(left);
+                    return;
+                }
+            } catch (error) {
+                console.error("Idle timer check failed:", error);
+                stopSession();
+                this._reportError(`Session idle timer failed: ${formatErrorReason(error)}`);
                 return;
             }
             const message = `Disconnected after ${describeDuration(currentIdleTimeoutMs)} without activity.`;
             // Tear down before notifying so standalone callers that don't call
             // disconnect() in onIdleTimeout still release the socket, timers,
             // WebRTC peer connection, and any in-flight resume().
-            this.disconnect();
+            stopSession();
             this._reportIdleTimeout(message);
         };
         const left = hasActivity

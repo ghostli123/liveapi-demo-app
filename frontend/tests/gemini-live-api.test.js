@@ -11451,11 +11451,17 @@ test("startIdleTimer() and updateBandwidthUsage() clear scheduled timers when se
         assert.deepEqual(clearedTimeouts, [0]);
     }
 
-    // 1c. check() re-arm with throwing idleTimer setter (including timer ID 0) and frozen instance
-    //     clears the re-armed timeout and rethrows the original setter error.
+    // 1c. check() re-arm with throwing idleTimer setter (including timer ID 0) clears the
+    //     re-armed timeout, disconnects the session, and reports the error without throwing uncaught.
     {
         const { GeminiLiveAPI: Api, timers, clearedTimeouts, advance } = makeHarness({ startTimerId: -1 });
         const api = new Api("ws://x/ws", "/api/control", "/api/post_endpoint");
+        const errors = [];
+        let disconnected = 0;
+        api.onErrorMessage = (msg) => errors.push(msg);
+        api.disconnect = () => {
+            disconnected++;
+        };
         api.idleTimeoutMs = 5000;
         api.startIdleTimer();
         assert.equal(timers.length, 1);
@@ -11472,28 +11478,41 @@ test("startIdleTimer() and updateBandwidthUsage() clear scheduled timers when se
                 if (value !== null) throw rearmErr;
             },
         });
-        assert.throws(() => timers[0].fn(), (err) => err === rearmErr);
+        assert.doesNotThrow(() => timers[0].fn());
         assert.equal(timers.length, 2);
         assert.equal(timers[1].id, 0);
         assert.equal(timers[1].cleared, true);
         assert.deepEqual(clearedTimeouts, [0]);
+        assert.equal(disconnected, 1);
+        assert.deepEqual(errors, ["Session idle timer failed: rearm setter boom"]);
     }
 
     // 1d. Frozen instance when check() re-arms tolerates idleTimer=null throw, clears re-arm timer,
-    //     and rethrows TypeError without masking even if clearTimeout throws.
+    //     tears down the session without throwing uncaught, and reports the setter TypeError (not clearTimeout).
     {
         const { GeminiLiveAPI: Api, timers, clearedTimeouts, advance } = makeHarness({
             startTimerId: 5,
             clearTimeoutThrows: true,
         });
         const api = new Api("ws://x/ws", "/api/control", "/api/post_endpoint");
+        const errors = [];
+        const wsClosed = [];
+        api.onErrorMessage = (msg) => errors.push(msg);
+        api.webSocket = { readyState: 1, close: (code) => wsClosed.push(code) };
+        const controller = new AbortController();
+        api.prepareController = controller;
         api.idleTimeoutMs = 5000;
         api.startIdleTimer();
         advance(1000);
         Object.freeze(api);
-        assert.throws(() => timers[0].fn(), { name: "TypeError" });
+        assert.doesNotThrow(() => timers[0].fn());
         assert.equal(timers.length, 2);
-        assert.deepEqual(clearedTimeouts, [6]);
+        assert.deepEqual(clearedTimeouts, [6, 5]);
+        assert.equal(controller.signal.aborted, true);
+        assert.deepEqual(wsClosed, [1000]);
+        assert.equal(errors.length, 1);
+        assert.match(errors[0], /^Session idle timer failed: /);
+        assert.doesNotMatch(errors[0], /clearTimeout boom/);
     }
 
     // 1e. check() does not clobber a newer idleTimer on stale callback, and on expiry tolerates
@@ -11892,5 +11911,331 @@ test("resume() cleans up oldWebSocket and guards cancelResumeClose and connectAt
         assert.equal(abandoned.length, 1);
         assert.equal(abandoned[0], api.sessionId);
         assert.equal(sockets.length, 1); // No new WebSocket opened.
+    }
+});
+
+test("startIdleTimer() failures tear down and report in connect(), resume(), and check()", async () => {
+    const makeHarness = (overrides = {}) => {
+        let now = overrides.startNow ?? 10000;
+        const timers = [];
+        const intervals = [];
+        const sockets = [];
+        const posts = [];
+
+        class TrackingWebSocket {
+            constructor(url) {
+                this.url = String(url);
+                this.readyState = TrackingWebSocket.CONNECTING;
+                this.closedWith = [];
+                this.onopen = null;
+                this.onclose = null;
+                this.onerror = null;
+                this.onmessage = null;
+                this.send = () => {};
+                sockets.push(this);
+            }
+            close(code) {
+                this.closedWith.push(code);
+                this.readyState = TrackingWebSocket.CLOSED;
+                if (overrides.syncClose && this.onclose) {
+                    this.onclose({ code, reason: "" });
+                }
+            }
+        }
+        TrackingWebSocket.CONNECTING = 0;
+        TrackingWebSocket.OPEN = 1;
+        TrackingWebSocket.CLOSING = 2;
+        TrackingWebSocket.CLOSED = 3;
+
+        const ctx = loadScript("gemini-live-api.js", ["GeminiLiveAPI"], {
+            WebSocket: TrackingWebSocket,
+            document: { getElementById: () => null },
+            performance: { now: () => now },
+            fetch: async (url, init) => {
+                const body = JSON.parse(init.body);
+                posts.push({ url, body });
+                return {
+                    ok: true,
+                    status: 200,
+                    headers: { get: () => "application/json" },
+                    json: async () => ({ project_id: "p-1", idle_timeout_s: 30 }),
+                };
+            },
+            setTimeout: (fn, ms) => {
+                const id = timers.length + 1;
+                timers.push({ id, fn, ms, cleared: false });
+                return id;
+            },
+            clearTimeout: (id) => {
+                const entry = timers.find((t) => t.id === id);
+                if (entry) entry.cleared = true;
+            },
+            setInterval: (fn, ms) => {
+                const id = intervals.length + 1;
+                intervals.push({ id, fn, ms, cleared: false });
+                return id;
+            },
+            clearInterval: (id) => {
+                const entry = intervals.find((i) => i.id === id);
+                if (entry) entry.cleared = true;
+            },
+        });
+        return {
+            GeminiLiveAPI: ctx.GeminiLiveAPI,
+            FakeWebSocket: TrackingWebSocket,
+            timers,
+            intervals,
+            sockets,
+            posts,
+            advance(ms) {
+                now += ms;
+            },
+        };
+    };
+
+    // 1a. connect() abandons the prepared session, tears down socket/timers/WebRTC, and reports
+    //     when startIdleTimer() throws on idleTimer setter, lastActivityAt setter, or idleTimeoutMs getter.
+    for (const mode of ["idleTimer-set", "lastActivityAt-set", "idleTimeoutMs-get"]) {
+        const { GeminiLiveAPI: Api, timers, intervals, sockets, posts } = makeHarness();
+        const api = new Api("ws://x/ws", "/api/control", "/api/post_endpoint");
+        api.transportMode = "websocket";
+        const errors = [];
+        const rtcCloses = [];
+        api.onErrorMessage = (msg) => errors.push(msg);
+        api.webRtcManager = { close: (opts) => rtcCloses.push(opts) };
+
+        const boom = new Error(`connect ${mode} boom`);
+        if (mode === "idleTimer-set") {
+            Object.defineProperty(api, "idleTimer", {
+                configurable: true,
+                get() {
+                    return null;
+                },
+                set(v) {
+                    if (v !== null) throw boom;
+                },
+            });
+        } else if (mode === "lastActivityAt-set") {
+            Object.defineProperty(api, "lastActivityAt", {
+                configurable: true,
+                get() {
+                    return null;
+                },
+                set(v) {
+                    if (v !== null) throw boom;
+                },
+            });
+        } else {
+            let storedTimeout = 0;
+            let armed = false;
+            Object.defineProperty(api, "idleTimeoutMs", {
+                configurable: true,
+                get() {
+                    if (armed) throw boom;
+                    return storedTimeout;
+                },
+                set(v) {
+                    storedTimeout = v;
+                    armed = true;
+                },
+            });
+        }
+
+        await api.connect();
+        // Let the fire-and-forget abandonSession() POST settle and clear its request timeout.
+        await new Promise((resolve) => setImmediate(resolve));
+        assert.equal(sockets.length, 1, mode);
+        assert.deepEqual(sockets[0].closedWith, [1000], mode);
+        assert.equal(api.webSocket, null, mode);
+        assert.equal(api.setupTimer, null, mode);
+        assert.equal(api.intervalId, null, mode);
+        assert.ok(timers.every((t) => t.cleared), mode);
+        assert.ok(intervals.every((i) => i.cleared), mode);
+        assert.ok(rtcCloses.length >= 2, mode); // Initial connect() teardown + rollback teardown.
+        const disconnects = posts.filter((p) => p.body.command === "disconnect");
+        assert.equal(disconnects.length, 1, mode);
+        assert.equal(disconnects[0].body.session_id, api.sessionId, mode);
+        assert.deepEqual(errors, [`Could not start the session idle timer: connect ${mode} boom`], mode);
+    }
+
+    // 1b. connect() still tears down and reports if abandonSession() throws during idle-timer rollback.
+    {
+        const { GeminiLiveAPI: Api, timers, intervals, sockets } = makeHarness();
+        const api = new Api("ws://x/ws", "/api/control", "/api/post_endpoint");
+        api.transportMode = "websocket";
+        const errors = [];
+        api.onErrorMessage = (msg) => errors.push(msg);
+        api.abandonSession = () => {
+            throw new Error("abandon boom");
+        };
+        Object.defineProperty(api, "idleTimer", {
+            configurable: true,
+            get() {
+                return null;
+            },
+            set(v) {
+                if (v !== null) throw new Error("idle boom");
+            },
+        });
+        await api.connect();
+        assert.equal(sockets.length, 1);
+        assert.deepEqual(sockets[0].closedWith, [1000]);
+        assert.equal(api.webSocket, null);
+        assert.ok(timers.every((t) => t.cleared));
+        assert.ok(intervals.every((i) => i.cleared));
+        assert.deepEqual(errors, ["Could not start the session idle timer: idle boom"]);
+    }
+
+    // 2. resume() abandons the new session, tears down socket/timers/WebRTC, reports via onErrorMessage,
+    //    and rejects with the original error when startIdleTimer({ keepActivity: true }) throws.
+    for (const mode of ["idleTimer-set", "lastActivityAt-get", "idleTimeoutMs-get"]) {
+        const { GeminiLiveAPI: Api, FakeWebSocket, timers, intervals, sockets, posts } = makeHarness({
+            syncClose: true,
+        });
+        const api = new Api("ws://x/ws", "/api/control", "/api/post_endpoint");
+        api.transportMode = "websocket";
+        const oldWs = new FakeWebSocket("ws://x/ws?session_id=old-1");
+        oldWs.readyState = FakeWebSocket.OPEN;
+        api.sessionId = "old-1";
+        api.webSocket = oldWs;
+        api.lastActivityAt = 10000;
+        const errors = [];
+        const rtcCloses = [];
+        api.onErrorMessage = (msg) => errors.push(msg);
+        api.webRtcManager = { close: (opts) => rtcCloses.push(opts) };
+
+        const boom = new Error(`resume ${mode} boom`);
+        if (mode === "idleTimer-set") {
+            Object.defineProperty(api, "idleTimer", {
+                configurable: true,
+                get() {
+                    return null;
+                },
+                set(v) {
+                    if (v !== null) throw boom;
+                },
+            });
+        } else if (mode === "lastActivityAt-get") {
+            Object.defineProperty(api, "lastActivityAt", {
+                configurable: true,
+                get() {
+                    throw boom;
+                },
+                set() {},
+            });
+        } else {
+            let storedTimeout = 0;
+            let armed = false;
+            Object.defineProperty(api, "idleTimeoutMs", {
+                configurable: true,
+                get() {
+                    if (armed) throw boom;
+                    return storedTimeout;
+                },
+                set(v) {
+                    storedTimeout = v;
+                    armed = true;
+                },
+            });
+        }
+
+        await assert.rejects(() => api.resume("h-1"), (err) => err === boom);
+        // Let the fire-and-forget abandonSession() POST settle and clear its request timeout.
+        await new Promise((resolve) => setImmediate(resolve));
+        assert.equal(sockets.length, 2, mode);
+        assert.deepEqual(sockets[1].closedWith, [1000], mode);
+        assert.equal(api.webSocket, null, mode);
+        assert.equal(api.setupTimer, null, mode);
+        assert.equal(api.intervalId, null, mode);
+        assert.ok(timers.every((t) => t.cleared), mode);
+        assert.ok(intervals.every((i) => i.cleared), mode);
+        assert.equal(rtcCloses.length, 2, mode); // Old PC close + rollback teardown close.
+        const disconnects = posts.filter((p) => p.body.command === "disconnect");
+        assert.equal(disconnects.length, 1, mode);
+        assert.equal(disconnects[0].body.session_id, api.sessionId, mode);
+        assert.deepEqual(errors, [`Could not start the session idle timer: resume ${mode} boom`], mode);
+    }
+
+    // 3a. check() catches throwing idleTimeoutMs and lastActivityAt getters without uncaught errors,
+    //     tears down the active session, and reports the error via onErrorMessage.
+    for (const prop of ["idleTimeoutMs", "lastActivityAt"]) {
+        const { GeminiLiveAPI: Api, FakeWebSocket, timers, advance } = makeHarness();
+        const api = new Api("ws://x/ws", "/api/control", "/api/post_endpoint");
+        const ws = new FakeWebSocket("ws://x/ws?session_id=s-check");
+        ws.readyState = FakeWebSocket.OPEN;
+        api.webSocket = ws;
+        const controller = new AbortController();
+        api.prepareController = controller;
+        const errors = [];
+        api.onErrorMessage = (msg) => errors.push(msg);
+        api.idleTimeoutMs = 5000;
+        api.startIdleTimer();
+        advance(1000);
+
+        Object.defineProperty(api, prop, {
+            configurable: true,
+            get() {
+                throw new Error(`${prop} getter boom`);
+            },
+            set() {},
+        });
+        assert.doesNotThrow(() => timers[0].fn());
+        assert.equal(controller.signal.aborted, true, prop);
+        assert.deepEqual(ws.closedWith, [1000], prop);
+        assert.equal(api.webSocket, null, prop);
+        assert.deepEqual(errors, [`Session idle timer failed: ${prop} getter boom`], prop);
+    }
+
+    // 3b. check() falls back to cancelPrepare() + _teardownSession() if disconnect() throws
+    //     (both on re-arm failure and on expiry with a frozen instance).
+    {
+        const { GeminiLiveAPI: Api, FakeWebSocket, timers, advance } = makeHarness();
+        const api = new Api("ws://x/ws", "/api/control", "/api/post_endpoint");
+        const ws = new FakeWebSocket("ws://x/ws?session_id=s-throw-disc");
+        ws.readyState = FakeWebSocket.OPEN;
+        api.webSocket = ws;
+        const controller = new AbortController();
+        api.prepareController = controller;
+        const errors = [];
+        api.onErrorMessage = (msg) => errors.push(msg);
+        api.disconnect = () => {
+            throw new Error("disconnect boom");
+        };
+        api.idleTimeoutMs = 5000;
+        api.startIdleTimer();
+        advance(1000);
+        Object.defineProperty(api, "idleTimer", {
+            configurable: true,
+            get() {
+                return 1;
+            },
+            set(v) {
+                if (v !== null) throw new Error("rearm boom");
+            },
+        });
+        assert.doesNotThrow(() => timers[0].fn());
+        assert.equal(controller.signal.aborted, true);
+        assert.deepEqual(ws.closedWith, [1000]);
+        assert.equal(api.webSocket, null);
+        assert.deepEqual(errors, ["Session idle timer failed: rearm boom"]);
+    }
+    {
+        const { GeminiLiveAPI: Api, FakeWebSocket, timers, advance } = makeHarness();
+        const api = new Api("ws://x/ws", "/api/control", "/api/post_endpoint");
+        const ws = new FakeWebSocket("ws://x/ws?session_id=s-frozen-exp");
+        ws.readyState = FakeWebSocket.OPEN;
+        api.webSocket = ws;
+        const controller = new AbortController();
+        api.prepareController = controller;
+        const idleMessages = [];
+        api.onIdleTimeout = (msg) => idleMessages.push(msg);
+        api.idleTimeoutMs = 5000;
+        api.startIdleTimer();
+        advance(6000);
+        Object.freeze(api);
+        assert.doesNotThrow(() => timers[0].fn());
+        assert.equal(controller.signal.aborted, true);
+        assert.deepEqual(ws.closedWith, [1000]);
+        assert.deepEqual(idleMessages, ["Disconnected after 5 seconds without activity."]);
     }
 });
