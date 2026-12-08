@@ -3463,20 +3463,34 @@ class G3RtcWebRtcManager {
                 const state = readPeerConnectionState(pc);
                 if (!state) return;
                 console.log("[WebRTC] connectionState:", state);
-                if (this.pc !== pc) return; // A newer session replaced this one.
+                if (readTeardownField(() => this.pc) !== pc) return; // A newer session replaced this one.
                 if (state === "failed") {
                     failed = true;
-                    this.clearConnectTimer();
-                    this._failConnection();
+                    try {
+                        this.clearConnectTimer();
+                    } catch {
+                        G3RtcWebRtcManager.prototype.clearConnectTimer.call(this);
+                    }
+                    try {
+                        this._failConnection();
+                    } catch (error) {
+                        console.warn("[WebRTC] connectionState failure handler error:", error);
+                    }
                     return;
                 }
                 G3RtcWebRtcManager.showState(state);
                 if (state === "connected") {
-                    this.hasConnected = true;
+                    writeTeardownField(() => {
+                        this.hasConnected = true;
+                    });
                     // The connect timeout only covers getting connected. A later
                     // drop shows as "disconnected", which can recover, and then
                     // "failed" if it doesn't.
-                    this.clearConnectTimer();
+                    try {
+                        this.clearConnectTimer();
+                    } catch {
+                        G3RtcWebRtcManager.prototype.clearConnectTimer.call(this);
+                    }
                 }
             };
 
@@ -3658,7 +3672,7 @@ class G3RtcWebRtcManager {
             /** @type {Set<() => void> | null} */
             let registeredSendersDropped = null;
             const checkState = () => {
-                if (this.pc !== pc) {
+                if (readTeardownField(() => this.pc) !== pc) {
                     finish();
                     return;
                 }
@@ -3809,7 +3823,7 @@ class G3RtcWebRtcManager {
                 // and a resume renegotiates, so unmuting here would undo a mute
                 // the user set from the player's controls.
                 playVideoElement(videoEl, (err) => {
-                    if (this.pc !== pc) return;
+                    if (readTeardownField(() => this.pc) !== pc) return;
                     console.warn("[WebRTC] Auto-play warning on video_player:", err);
                     if (mediaErrorName(err) === "NotAllowedError") {
                         invokeMediaCallback(this, "onAutoplayBlocked");

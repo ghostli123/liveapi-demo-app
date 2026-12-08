@@ -21392,3 +21392,199 @@ test("MicLevelMeter.stop, LiveScreenManager.startCapture, G3RtcWebRtcManager.sta
         }
     }
 });
+
+test("G3RtcWebRtcManager onconnectionstatechange, waitForIceGathering checkState, and completeSession playVideoElement callback guard throwing accessors", async () => {
+    const stateEl = { textContent: "" };
+    const clearedTimers = [];
+    const scheduledTimers = [];
+    let nextTimerId = 100;
+    const warnings = [];
+    const { G3RtcWebRtcManager } = loadScript("live-media-manager.js", ["G3RtcWebRtcManager"], {
+        randomId: () => "group-1",
+        document: {
+            getElementById: (id) => (id === "webrtc-state" ? stateEl : null),
+        },
+        MediaStream: class {
+            constructor() {
+                this.id = "remote-stream";
+                this.tracks = [];
+            }
+            addTrack(t) {
+                this.tracks.push(t);
+            }
+        },
+        RTCPeerConnection: class {
+            constructor() {
+                this.connectionState = "new";
+                this.iceGatheringState = "complete";
+                this.localDescription = { sdp: "v=0\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\na=mid:0\r\n" };
+                this.onconnectionstatechange = null;
+                this._listeners = new Map();
+            }
+            createDataChannel() {
+                return { close() {} };
+            }
+            addTransceiver(kind) {
+                return {
+                    mid: kind === "audio" ? "0" : "1",
+                    sender: { replaceTrack: async () => {} },
+                    receiver: { track: { kind, readyState: "live", stop() {} } },
+                };
+            }
+            async setLocalDescription() {}
+            async setRemoteDescription() {}
+            addEventListener(type, fn) {
+                if (!this._listeners.has(type)) this._listeners.set(type, new Set());
+                this._listeners.get(type).add(fn);
+            }
+            removeEventListener(type, fn) {
+                this._listeners.get(type)?.delete(fn);
+            }
+            emit(type) {
+                for (const fn of [...(this._listeners.get(type) || [])]) fn();
+            }
+            close() {
+                this.connectionState = "closed";
+            }
+        },
+        setTimeout: (fn, ms) => {
+            const id = nextTimerId++;
+            scheduledTimers.push({ id, fn, ms });
+            return id;
+        },
+        clearTimeout: (id) => {
+            clearedTimers.push(id);
+        },
+        setInterval: () => 500,
+        clearInterval: () => {},
+        console: {
+            log() {},
+            warn: (...args) => warnings.push(args.map(String).join(" ")),
+            error() {},
+        },
+    });
+
+    // 1. onconnectionstatechange: throwing this.hasConnected setter / frozen instance still clears connectTimer,
+    //    throwing this.pc getter returns cleanly, and throwing clearConnectTimer/_failConnection overrides are isolated.
+    {
+        const mgr = new G3RtcWebRtcManager(null);
+        await mgr.initiateSession();
+        const pc = mgr.pc;
+        mgr.connectTimer = 777;
+
+        // 1a. Frozen instance (hasConnected write throws in strict mode) on "connected":
+        //     still updates UI state and clears connectTimer without throwing.
+        Object.freeze(mgr);
+        pc.connectionState = "connected";
+        assert.doesNotThrow(() => pc.onconnectionstatechange());
+        assert.equal(stateEl.textContent, "connected");
+        assert.ok(clearedTimers.includes(777), "connectTimer cleared on frozen instance");
+    }
+    {
+        const mgr = new G3RtcWebRtcManager(null);
+        await mgr.initiateSession();
+        const pc = mgr.pc;
+        mgr.connectTimer = 778;
+        Object.defineProperty(mgr, "hasConnected", {
+            configurable: true,
+            get() {
+                return false;
+            },
+            set() {
+                throw new Error("hasConnected setter boom");
+            },
+        });
+        mgr.clearConnectTimer = () => {
+            throw new Error("clearConnectTimer override boom");
+        };
+        pc.connectionState = "connected";
+        assert.doesNotThrow(() => pc.onconnectionstatechange());
+        assert.equal(stateEl.textContent, "connected");
+        assert.ok(clearedTimers.includes(778), "prototype clearConnectTimer fallback ran on connected");
+        assert.equal(mgr.connectTimer, null);
+
+        // 1b. "failed" state with throwing clearConnectTimer and _failConnection overrides.
+        mgr.connectTimer = 779;
+        mgr._failConnection = () => {
+            throw new Error("_failConnection override boom");
+        };
+        pc.connectionState = "failed";
+        assert.doesNotThrow(() => pc.onconnectionstatechange());
+        assert.ok(clearedTimers.includes(779), "prototype clearConnectTimer fallback ran on failed");
+        assert.equal(mgr.connectTimer, null);
+
+        // 1c. Throwing this.pc getter inside onconnectionstatechange returns quietly.
+        Object.defineProperty(mgr, "pc", {
+            configurable: true,
+            get() {
+                throw new Error("pc getter boom");
+            },
+        });
+        pc.connectionState = "connected";
+        assert.doesNotThrow(() => pc.onconnectionstatechange());
+    }
+
+    // 2. waitForIceGathering() checkState: throwing this.pc getter finishes cleanly instead of
+    //    throwing out of icegatheringstatechange and hanging until timeout.
+    {
+        const mgr = new G3RtcWebRtcManager(null);
+        await mgr.initiateSession();
+        const pc = mgr.pc;
+        pc.iceGatheringState = "gathering";
+        const waitPromise = mgr.waitForIceGathering(3000);
+        const timerEntry = scheduledTimers[scheduledTimers.length - 1];
+        Object.defineProperty(mgr, "pc", {
+            configurable: true,
+            get() {
+                throw new Error("pc getter boom in checkState");
+            },
+        });
+        assert.doesNotThrow(() => pc.emit("icegatheringstatechange"));
+        await waitPromise;
+        assert.ok(clearedTimers.includes(timerEntry.id), "ICE gathering timer cleared when pc getter threw");
+        assert.equal(pc._listeners.get("icegatheringstatechange")?.size ?? 0, 0, "listener removed");
+    }
+
+    // 3. completeSession() playVideoElement error callback: throwing this.pc getter on async
+    //    video.play() rejection does not cause an unhandled rejection (and sync throw does not break).
+    {
+        let rejectPlay;
+        const videoEl = {
+            srcObject: null,
+            removeAttribute() {},
+            play() {
+                return new Promise((_, reject) => {
+                    rejectPlay = reject;
+                });
+            },
+        };
+        const mgr = new G3RtcWebRtcManager(videoEl);
+        let autoplayBlockedCount = 0;
+        mgr.onAutoplayBlocked = () => {
+            autoplayBlockedCount++;
+        };
+        await mgr.initiateSession();
+        await mgr.completeSession("v=0\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\n");
+        Object.defineProperty(mgr, "pc", {
+            configurable: true,
+            get() {
+                throw new Error("pc getter boom in play callback");
+            },
+        });
+
+        let unhandled = null;
+        const onUnhandled = (reason) => {
+            unhandled = reason;
+        };
+        process.on("unhandledRejection", onUnhandled);
+        try {
+            rejectPlay(Object.assign(new Error("blocked"), { name: "NotAllowedError" }));
+            await new Promise((r) => setImmediate(r));
+            await new Promise((r) => setImmediate(r));
+        } finally {
+            process.off("unhandledRejection", onUnhandled);
+        }
+        assert.equal(unhandled, null, "no unhandled rejection when this.pc getter throws in play error callback");
+        assert.equal(autoplayBlockedCount, 0, "stale/unreadable pc skips onAutoplayBlocked");
+    }
+});
