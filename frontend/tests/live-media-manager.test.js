@@ -19097,3 +19097,396 @@ test("LiveAudioOutputManager._initializeAudioContext guards throwing resource se
         process.off("unhandledRejection", onUnhandled);
     }
 });
+
+test("LiveAudioOutputManager.close and LiveAudioInputManager.disconnectMicrophone guard throwing accessors and frozen instances", () => {
+    const clearedIntervals = [];
+    const { LiveAudioOutputManager, LiveAudioInputManager } = loadScript(
+        "live-media-manager.js",
+        ["LiveAudioOutputManager", "LiveAudioInputManager"],
+        {
+            clearInterval: (id) => clearedIntervals.push(id),
+        }
+    );
+
+    const makeOutputFixture = () => {
+        const mgr = new LiveAudioOutputManager();
+        const messages = [];
+        let disconnected = 0;
+        let closeCalls = 0;
+        const workletNode = {
+            onprocessorerror: () => {},
+            port: {
+                postMessage(msg) {
+                    messages.push(msg);
+                },
+            },
+            disconnect() {
+                disconnected++;
+            },
+        };
+        const audioContext = {
+            state: "running",
+            close() {
+                closeCalls++;
+                this.state = "closed";
+                return Promise.resolve();
+            },
+        };
+        mgr.workletNode = workletNode;
+        mgr.audioContext = audioContext;
+        mgr.ready = Promise.resolve(workletNode);
+        mgr.failed = Promise.resolve(workletNode);
+        mgr.retryAt = 1234;
+        mgr.retryDelayMs = 2000;
+        mgr.crashDelayMs = 4000;
+        mgr.startedAt = 500;
+        mgr.crashReported = true;
+        return {
+            mgr,
+            workletNode,
+            audioContext,
+            messages,
+            get disconnected() {
+                return disconnected;
+            },
+            get closeCalls() {
+                return closeCalls;
+            },
+        };
+    };
+
+    // 1a. LiveAudioOutputManager.close(): throwing generation getter and setter.
+    for (const mode of ["get", "set"]) {
+        const f = makeOutputFixture();
+        Object.defineProperty(f.mgr, "generation", {
+            configurable: true,
+            get() {
+                if (mode === "get") throw new Error("generation getter boom");
+                return 0;
+            },
+            set() {
+                if (mode === "set") throw new Error("generation setter boom");
+            },
+        });
+        assert.doesNotThrow(() => f.mgr.close(), `output close generation ${mode}`);
+        assert.equal(f.workletNode.onprocessorerror, null);
+        assert.deepEqual(f.messages, ["clear"]);
+        assert.equal(f.disconnected, 1);
+        assert.equal(f.closeCalls, 1);
+        assert.equal(f.mgr.workletNode, null);
+        assert.equal(f.mgr.audioContext, null);
+        assert.equal(f.mgr.ready, null);
+        assert.equal(f.mgr.failed, null);
+        assert.equal(f.mgr.retryAt, 0);
+        assert.equal(f.mgr.retryDelayMs, 0);
+        assert.equal(f.mgr.crashDelayMs, 0);
+        assert.equal(f.mgr.startedAt, 0);
+        assert.equal(f.mgr.crashReported, false);
+    }
+
+    // 1b. LiveAudioOutputManager.close(): throwing workletNode / audioContext getters, plus cachedAudioContext.
+    {
+        const f1 = makeOutputFixture();
+        Object.defineProperty(f1.mgr, "workletNode", {
+            configurable: true,
+            get() {
+                throw new Error("workletNode getter boom");
+            },
+            set() {},
+        });
+        assert.doesNotThrow(() => f1.mgr.close());
+        assert.equal(f1.mgr.generation, 1);
+        assert.equal(f1.closeCalls, 1);
+        assert.equal(f1.mgr.audioContext, null);
+        assert.equal(f1.mgr.ready, null);
+
+        const f2 = makeOutputFixture();
+        Object.defineProperty(f2.mgr, "audioContext", {
+            configurable: true,
+            get() {
+                throw new Error("audioContext getter boom");
+            },
+            set() {},
+        });
+        assert.doesNotThrow(() => f2.mgr.close());
+        assert.equal(f2.mgr.generation, 1);
+        assert.equal(f2.workletNode.onprocessorerror, null);
+        assert.equal(f2.disconnected, 1);
+        assert.equal(f2.mgr.workletNode, null);
+        assert.equal(f2.mgr.ready, null);
+
+        const f3 = makeOutputFixture();
+        let audioContextReads = 0;
+        Object.defineProperty(f3.mgr, "audioContext", {
+            configurable: true,
+            get() {
+                audioContextReads++;
+                throw new Error("should not read audioContext when cached");
+            },
+            set() {},
+        });
+        assert.doesNotThrow(() => f3.mgr.close(f3.audioContext));
+        assert.equal(audioContextReads, 0);
+        assert.deepEqual(f3.messages, ["clear"]);
+        assert.equal(f3.disconnected, 1);
+        assert.equal(f3.closeCalls, 1);
+    }
+
+    // 1c. LiveAudioOutputManager.close(): throwing setter on each reset field still cleans up everything else.
+    const outputFields = [
+        ["workletNode", null],
+        ["audioContext", null],
+        ["ready", null],
+        ["failed", null],
+        ["retryAt", 0],
+        ["retryDelayMs", 0],
+        ["crashDelayMs", 0],
+        ["startedAt", 0],
+        ["crashReported", false],
+    ];
+    for (const [prop] of outputFields) {
+        const f = makeOutputFixture();
+        const initial = f.mgr[prop];
+        Object.defineProperty(f.mgr, prop, {
+            configurable: true,
+            get() {
+                return initial;
+            },
+            set() {
+                throw new Error(`${prop} setter boom`);
+            },
+        });
+        assert.doesNotThrow(() => f.mgr.close(), `output close ${prop} setter`);
+        assert.equal(f.mgr.generation, 1);
+        assert.equal(f.workletNode.onprocessorerror, null);
+        assert.deepEqual(f.messages, ["clear"]);
+        assert.equal(f.disconnected, 1);
+        assert.equal(f.closeCalls, 1);
+        for (const [other, expected] of outputFields) {
+            if (other !== prop) {
+                assert.equal(f.mgr[other], expected, `output close reset ${other} when ${prop} throws`);
+            }
+        }
+    }
+
+    // 1d. Frozen LiveAudioOutputManager still releases workletNode and audioContext.
+    {
+        const f = makeOutputFixture();
+        Object.freeze(f.mgr);
+        assert.doesNotThrow(() => f.mgr.close());
+        assert.equal(f.workletNode.onprocessorerror, null);
+        assert.deepEqual(f.messages, ["clear"]);
+        assert.equal(f.disconnected, 1);
+        assert.equal(f.closeCalls, 1);
+    }
+
+    // 1e. Throwing overridden _closeAudioContext falls back to closeAudioContext().
+    {
+        const f1 = makeOutputFixture();
+        f1.mgr._closeAudioContext = () => {
+            throw new Error("custom _closeAudioContext boom");
+        };
+        assert.doesNotThrow(() => f1.mgr.close());
+        assert.equal(f1.disconnected, 1);
+        assert.equal(f1.closeCalls, 1);
+
+        const f2 = makeOutputFixture();
+        Object.defineProperty(f2.mgr, "_closeAudioContext", {
+            configurable: true,
+            get() {
+                throw new Error("_closeAudioContext getter boom");
+            },
+        });
+        assert.doesNotThrow(() => f2.mgr.close());
+        assert.equal(f2.disconnected, 1);
+        assert.equal(f2.closeCalls, 1);
+    }
+
+    // 1f. One-shot workletNode.port and port.postMessage getters are each read once with port as receiver.
+    {
+        const f = makeOutputFixture();
+        let portReads = 0;
+        let postMessageReads = 0;
+        let postMessageThis = null;
+        const port = {};
+        Object.defineProperty(port, "postMessage", {
+            configurable: true,
+            get() {
+                postMessageReads++;
+                if (postMessageReads > 1) throw new Error("postMessage read twice");
+                return function postMessage(msg) {
+                    postMessageThis = this;
+                    f.messages.push(msg);
+                };
+            },
+        });
+        Object.defineProperty(f.workletNode, "port", {
+            configurable: true,
+            get() {
+                portReads++;
+                if (portReads > 1) throw new Error("port read twice");
+                return port;
+            },
+        });
+        assert.doesNotThrow(() => f.mgr.close());
+        assert.equal(portReads, 1);
+        assert.equal(postMessageReads, 1);
+        assert.equal(postMessageThis, port);
+        assert.deepEqual(f.messages, ["clear"]);
+        assert.equal(f.disconnected, 1);
+        assert.equal(f.closeCalls, 1);
+    }
+
+    const makeInputFixture = (intervalId = 0) => {
+        const mgr = new LiveAudioInputManager();
+        const track = fakeTrack();
+        let disconnected = 0;
+        let closeCalls = 0;
+        const stream = { getTracks: () => [track] };
+        const processor = {
+            port: { onmessage: () => {} },
+            disconnect() {
+                disconnected++;
+            },
+        };
+        const audioContext = {
+            state: "running",
+            close() {
+                closeCalls++;
+                this.state = "closed";
+                return Promise.resolve();
+            },
+        };
+        mgr.stream = stream;
+        mgr.processor = processor;
+        mgr.audioContext = audioContext;
+        mgr.pcmData = [1, 2, 3];
+        mgr.interval = intervalId;
+        return {
+            mgr,
+            track,
+            stream,
+            processor,
+            audioContext,
+            get disconnected() {
+                return disconnected;
+            },
+            get closeCalls() {
+                return closeCalls;
+            },
+        };
+    };
+
+    // 2a. LiveAudioInputManager.disconnectMicrophone(): throwing generation getter and setter.
+    for (const mode of ["get", "set"]) {
+        clearedIntervals.length = 0;
+        const f = makeInputFixture(0);
+        Object.defineProperty(f.mgr, "generation", {
+            configurable: true,
+            get() {
+                if (mode === "get") throw new Error("generation getter boom");
+                return 0;
+            },
+            set() {
+                if (mode === "set") throw new Error("generation setter boom");
+            },
+        });
+        assert.doesNotThrow(() => f.mgr.disconnectMicrophone(), `input disconnect generation ${mode}`);
+        assert.deepEqual(clearedIntervals, [0]);
+        assert.equal(f.track.readyState, "ended");
+        assert.equal(f.processor.port.onmessage, null);
+        assert.equal(f.disconnected, 1);
+        assert.equal(f.closeCalls, 1);
+        assert.equal(f.mgr.stream, null);
+        assert.equal(f.mgr.processor, null);
+        assert.equal(f.mgr.audioContext, null);
+        assert.equal(f.mgr.pcmData.length, 0);
+        assert.equal(f.mgr.interval, null);
+    }
+
+    // 2b. LiveAudioInputManager.disconnectMicrophone(): throwing getter on each resource field releases all others.
+    for (const prop of ["stream", "processor", "audioContext", "interval"]) {
+        clearedIntervals.length = 0;
+        const f = makeInputFixture(0);
+        Object.defineProperty(f.mgr, prop, {
+            configurable: true,
+            get() {
+                throw new Error(`${prop} getter boom`);
+            },
+            set() {},
+        });
+        assert.doesNotThrow(() => f.mgr.disconnectMicrophone(), `input disconnect ${prop} getter`);
+        assert.equal(f.mgr.generation, 1);
+        if (prop !== "interval") assert.deepEqual(clearedIntervals, [0]);
+        if (prop !== "stream") assert.equal(f.track.readyState, "ended");
+        if (prop !== "processor") {
+            assert.equal(f.processor.port.onmessage, null);
+            assert.equal(f.disconnected, 1);
+        }
+        if (prop !== "audioContext") assert.equal(f.closeCalls, 1);
+        assert.equal(f.mgr.pcmData.length, 0);
+    }
+
+    // 2c. LiveAudioInputManager.disconnectMicrophone(): throwing setter on each field still releases all resources.
+    for (const prop of ["stream", "processor", "audioContext", "pcmData", "interval"]) {
+        clearedIntervals.length = 0;
+        const f = makeInputFixture(0);
+        const initial = f.mgr[prop];
+        Object.defineProperty(f.mgr, prop, {
+            configurable: true,
+            get() {
+                return initial;
+            },
+            set() {
+                throw new Error(`${prop} setter boom`);
+            },
+        });
+        assert.doesNotThrow(() => f.mgr.disconnectMicrophone(), `input disconnect ${prop} setter`);
+        assert.equal(f.mgr.generation, 1);
+        assert.deepEqual(clearedIntervals, [0]);
+        assert.equal(f.track.readyState, "ended");
+        assert.equal(f.processor.port.onmessage, null);
+        assert.equal(f.disconnected, 1);
+        assert.equal(f.closeCalls, 1);
+        if (prop !== "stream") assert.equal(f.mgr.stream, null);
+        if (prop !== "processor") assert.equal(f.mgr.processor, null);
+        if (prop !== "audioContext") assert.equal(f.mgr.audioContext, null);
+        if (prop !== "pcmData") assert.equal(f.mgr.pcmData.length, 0);
+        if (prop !== "interval") assert.equal(f.mgr.interval, null);
+    }
+
+    // 2d. Frozen LiveAudioInputManager still clears interval (including ID 0), stops tracks, disconnects processor, and closes context.
+    {
+        clearedIntervals.length = 0;
+        const f = makeInputFixture(0);
+        Object.freeze(f.mgr);
+        assert.doesNotThrow(() => f.mgr.disconnectMicrophone());
+        assert.deepEqual(clearedIntervals, [0]);
+        assert.equal(f.track.readyState, "ended");
+        assert.equal(f.processor.port.onmessage, null);
+        assert.equal(f.disconnected, 1);
+        assert.equal(f.closeCalls, 1);
+    }
+
+    // 2e. Throwing overridden _closeAudioContext in disconnectMicrophone() and _releaseConnectResources() falls back cleanly.
+    {
+        clearedIntervals.length = 0;
+        const f1 = makeInputFixture(42);
+        f1.mgr._closeAudioContext = () => {
+            throw new Error("custom input _closeAudioContext boom");
+        };
+        assert.doesNotThrow(() => f1.mgr.disconnectMicrophone());
+        assert.deepEqual(clearedIntervals, [42]);
+        assert.equal(f1.track.readyState, "ended");
+        assert.equal(f1.disconnected, 1);
+        assert.equal(f1.closeCalls, 1);
+
+        const f2 = makeInputFixture(43);
+        f2.mgr._closeAudioContext = () => {
+            throw new Error("custom release _closeAudioContext boom");
+        };
+        assert.doesNotThrow(() => f2.mgr._releaseConnectResources(f2.audioContext, f2.stream));
+        assert.equal(f2.track.readyState, "ended");
+        assert.equal(f2.closeCalls, 1);
+    }
+});

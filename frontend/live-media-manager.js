@@ -267,6 +267,34 @@ function cancelAnimationFrameQuietly(frame) {
 }
 
 /**
+ * Best-effort property read during teardown so a throwing getter does not
+ * abort releasing other resources.
+ * @template T
+ * @param {() => T} read
+ * @returns {T | null}
+ */
+function readTeardownField(read) {
+    try {
+        return read();
+    } catch {
+        return null;
+    }
+}
+
+/**
+ * Best-effort state mutation during teardown so a throwing setter or frozen
+ * instance does not abort releasing resources.
+ * @param {() => void} write
+ */
+function writeTeardownField(write) {
+    try {
+        write();
+    } catch {
+        // Best effort; continue teardown even if mutating state throws.
+    }
+}
+
+/**
  * Returns `true` when `value` is an Array (returning `false` for revoked
  * Proxies instead of throwing from `Array.isArray()`).
  * @param {unknown} value
@@ -459,18 +487,39 @@ class LiveAudioOutputManager {
      * @param {AudioContext | null} [cachedAudioContext] - Already-read this.audioContext, if available.
      */
     close(cachedAudioContext) {
-        this.generation++;
-        const workletNode = this.workletNode;
-        const audioContext = arguments.length > 0 ? cachedAudioContext || null : this.audioContext;
-        this.workletNode = null;
-        this.audioContext = null;
-        this.ready = null;
-        this.failed = null;
-        this.retryAt = 0;
-        this.retryDelayMs = 0;
-        this.crashDelayMs = 0;
-        this.startedAt = 0;
-        this.crashReported = false;
+        writeTeardownField(() => {
+            this.generation++;
+        });
+        const workletNode = readTeardownField(() => this.workletNode);
+        const audioContext =
+            arguments.length > 0 ? cachedAudioContext || null : readTeardownField(() => this.audioContext);
+        writeTeardownField(() => {
+            this.workletNode = null;
+        });
+        writeTeardownField(() => {
+            this.audioContext = null;
+        });
+        writeTeardownField(() => {
+            this.ready = null;
+        });
+        writeTeardownField(() => {
+            this.failed = null;
+        });
+        writeTeardownField(() => {
+            this.retryAt = 0;
+        });
+        writeTeardownField(() => {
+            this.retryDelayMs = 0;
+        });
+        writeTeardownField(() => {
+            this.crashDelayMs = 0;
+        });
+        writeTeardownField(() => {
+            this.startedAt = 0;
+        });
+        writeTeardownField(() => {
+            this.crashReported = false;
+        });
         if (workletNode) {
             try {
                 workletNode.onprocessorerror = null;
@@ -479,7 +528,11 @@ class LiveAudioOutputManager {
             }
             if (audioContext && readAudioContextState(audioContext) !== "closed") {
                 try {
-                    workletNode.port.postMessage("clear");
+                    const port = workletNode.port;
+                    const postMessage = port ? /** @type {unknown} */ (port.postMessage) : null;
+                    if (typeof postMessage === "function") {
+                        postMessage.call(port, "clear");
+                    }
                 } catch {
                     // Best effort; the context is closing below.
                 }
@@ -493,7 +546,11 @@ class LiveAudioOutputManager {
                 console.error("Error disconnecting audio output node:", error);
             }
         }
-        this._closeAudioContext(audioContext);
+        try {
+            this._closeAudioContext(audioContext);
+        } catch {
+            closeAudioContext(audioContext, "Error closing audio output context:");
+        }
     }
 
     /** @param {AudioContext | null} audioContext */
@@ -1399,7 +1456,11 @@ class LiveAudioInputManager {
             } catch {
                 // Best effort; close the local audioContext below.
             }
-            this._closeAudioContext(audioContext);
+            try {
+                this._closeAudioContext(audioContext);
+            } catch {
+                closeAudioContext(audioContext, "Error closing microphone audio context");
+            }
         }
     }
 
@@ -1409,27 +1470,29 @@ class LiveAudioInputManager {
     }
 
     disconnectMicrophone() {
-        this.generation++;
-        const stream = this.stream;
-        const processor = this.processor;
-        const audioContext = this.audioContext;
-        this.stream = null;
-        this.processor = null;
-        this.audioContext = null;
-        this.pcmData = [];
+        writeTeardownField(() => {
+            this.generation++;
+        });
+        const stream = readTeardownField(() => this.stream);
+        const processor = readTeardownField(() => this.processor);
+        const audioContext = readTeardownField(() => this.audioContext);
+        writeTeardownField(() => {
+            this.stream = null;
+        });
+        writeTeardownField(() => {
+            this.processor = null;
+        });
+        writeTeardownField(() => {
+            this.audioContext = null;
+        });
+        writeTeardownField(() => {
+            this.pcmData = [];
+        });
 
-        /** @type {unknown} */
-        let interval = null;
-        try {
-            interval = this.interval;
-        } catch {
-            // Best effort; continue teardown even if reading this.interval throws.
-        }
-        try {
+        const interval = readTeardownField(() => /** @type {unknown} */ (this.interval));
+        writeTeardownField(() => {
             this.interval = null;
-        } catch {
-            // Best effort; continue teardown even if clearing this.interval throws.
-        }
+        });
         clearIntervalQuietly(interval);
 
         stopStreamTracks(stream, "microphone");
@@ -1451,7 +1514,11 @@ class LiveAudioInputManager {
                 console.error("Error disconnecting microphone processor", error);
             }
         }
-        this._closeAudioContext(audioContext);
+        try {
+            this._closeAudioContext(audioContext);
+        } catch {
+            closeAudioContext(audioContext, "Error closing microphone audio context");
+        }
     }
 }
 
