@@ -17514,3 +17514,474 @@ test("connectMicrophone, startMicrophone, and MicLevelMeter.start clean up local
         assert.equal(meter.context, null);
     }
 });
+
+test("LiveFrameSource._attach, LiveVideoOutputManager.initMediaSource, and G3RtcWebRtcManager.initiateSession clean up on throwing resource-field setters", async () => {
+    const makeVideoTrack = (readyState = "live") => {
+        const track = {
+            kind: "video",
+            readyState,
+            stopped: 0,
+            addEventListener() {},
+            stop() {
+                this.stopped++;
+                this.readyState = "ended";
+            },
+        };
+        return track;
+    };
+    const makeStream = (...tracks) => ({
+        getTracks: () => tracks,
+        getVideoTracks: () => tracks.filter((t) => t.kind === "video"),
+        getAudioTracks: () => tracks.filter((t) => t.kind === "audio"),
+    });
+
+    // 1. LiveFrameSource._attach(): throwing this.stream setter, frozen instance, rollback throws, and single stop.
+    {
+        // 1a. Throwing this.stream setter stops video tracks and rethrows original error.
+        const { LiveVideoManager } = loadScript("live-media-manager.js", ["LiveVideoManager"], {
+            console: { log() {}, warn() {}, error() {} },
+        });
+        const mgr = new LiveVideoManager(null, null);
+        Object.defineProperty(mgr, "stream", {
+            configurable: true,
+            get() {
+                return null;
+            },
+            set(v) {
+                if (v !== null) throw new Error("stream setter boom");
+            },
+        });
+        const track = makeVideoTrack();
+        assert.throws(() => mgr._attach(makeStream(track), false), /stream setter boom/);
+        assert.equal(track.stopped, 1);
+        assert.equal(track.readyState, "ended");
+    }
+
+    {
+        // 1b. Frozen LiveFrameSource stops video tracks and rethrows TypeError.
+        const { LiveVideoManager } = loadScript("live-media-manager.js", ["LiveVideoManager"], {
+            console: { log() {}, warn() {}, error() {} },
+        });
+        const mgr = Object.freeze(new LiveVideoManager(null, null));
+        const track = makeVideoTrack();
+        assert.throws(() => mgr._attach(makeStream(track), false), { name: "TypeError" });
+        assert.equal(track.stopped, 1);
+    }
+
+    {
+        // 1c. Store-then-throw this.stream setter with failing _detach() rollback still stops tracks once and keeps original error.
+        const { LiveVideoManager } = loadScript("live-media-manager.js", ["LiveVideoManager"], {
+            console: { log() {}, warn() {}, error() {} },
+        });
+        const mgr = new LiveVideoManager(null, null);
+        let stored = null;
+        Object.defineProperty(mgr, "stream", {
+            configurable: true,
+            get() {
+                return stored;
+            },
+            set(v) {
+                if (v !== null) {
+                    stored = v;
+                    throw new Error("store-then-throw stream");
+                }
+                throw new Error("rollback stream null boom");
+            },
+        });
+        const track = makeVideoTrack();
+        assert.throws(() => mgr._attach(makeStream(track), false), /store-then-throw stream/);
+        assert.equal(track.stopped, 1);
+    }
+
+    {
+        // 1d. Throwing this.stream getter in catch still stops tracks and keeps original preview error.
+        const { LiveVideoManager } = loadScript("live-media-manager.js", ["LiveVideoManager"], {
+            console: { log() {}, warn() {}, error() {} },
+        });
+        let failRead = false;
+        let stored = null;
+        const preview = {};
+        Object.defineProperty(preview, "srcObject", {
+            set() {
+                failRead = true;
+                throw new Error("srcObject boom");
+            },
+        });
+        const mgr = new LiveVideoManager(preview, null);
+        Object.defineProperty(mgr, "stream", {
+            configurable: true,
+            get() {
+                if (failRead) throw new Error("stream getter boom");
+                return stored;
+            },
+            set(v) {
+                stored = v;
+            },
+        });
+        const track = makeVideoTrack();
+        assert.throws(() => mgr._attach(makeStream(track), false), /srcObject boom/);
+        assert.equal(track.stopped, 1);
+    }
+
+    {
+        // 1e. Ended video track when _detach() throws still stops stream tracks and keeps original error.
+        const { LiveVideoManager } = loadScript("live-media-manager.js", ["LiveVideoManager"], {
+            console: { log() {}, warn() {}, error() {} },
+        });
+        const mgr = Object.freeze(new LiveVideoManager(null, null));
+        const endedTrack = makeVideoTrack("ended");
+        const liveTrack = makeVideoTrack("live");
+        assert.throws(() => mgr._attach(makeStream(endedTrack, liveTrack), false), { name: "TypeError" });
+        assert.equal(endedTrack.stopped, 1);
+        assert.equal(liveTrack.stopped, 1);
+    }
+
+    {
+        // 1f. Normal preview error detaches cleanly and stops video tracks exactly once.
+        const { LiveVideoManager } = loadScript("live-media-manager.js", ["LiveVideoManager"], {
+            console: { log() {}, warn() {}, error() {} },
+        });
+        const preview = {};
+        Object.defineProperty(preview, "srcObject", {
+            set() {
+                throw new Error("plain srcObject boom");
+            },
+        });
+        const mgr = new LiveVideoManager(preview, null);
+        const track = makeVideoTrack();
+        assert.throws(() => mgr._attach(makeStream(track), false), /plain srcObject boom/);
+        assert.equal(track.stopped, 1);
+        assert.equal(mgr.stream, null);
+    }
+
+    // 2. LiveVideoOutputManager.initMediaSource(): throwing mediaSource/objectUrl setters and frozen instance revoke blob URL.
+    const makeVideoOutputHarness = (onCreateObjectUrl) => {
+        const revoked = [];
+        let nextUrlId = 1;
+        const video = {
+            style: {},
+            src: "",
+            addEventListener() {},
+            removeAttribute() {},
+            play() {
+                return Promise.resolve();
+            },
+        };
+        class FakeMediaSource {
+            static isTypeSupported() {
+                return true;
+            }
+            addEventListener() {}
+        }
+        const ctx = loadScript("live-media-manager.js", ["LiveVideoOutputManager"], {
+            console: { log() {}, warn() {}, error() {} },
+            document: {
+                getElementById(id) {
+                    return id === "video_player" ? video : null;
+                },
+            },
+            MediaSource: FakeMediaSource,
+            URL: {
+                createObjectURL(ms) {
+                    const url = `blob:test-${nextUrlId++}`;
+                    if (onCreateObjectUrl) onCreateObjectUrl(url, ms);
+                    return url;
+                },
+                revokeObjectURL(url) {
+                    revoked.push(url);
+                },
+            },
+        });
+        return { LiveVideoOutputManager: ctx.LiveVideoOutputManager, revoked, video };
+    };
+
+    {
+        // 2a. Throwing this.mediaSource setter revokes newly created blob URL and rethrows original error.
+        const { LiveVideoOutputManager, revoked } = makeVideoOutputHarness();
+        const mgr = new LiveVideoOutputManager();
+        Object.defineProperty(mgr, "mediaSource", {
+            configurable: true,
+            get() {
+                return null;
+            },
+            set(v) {
+                if (v !== null) throw new Error("mediaSource setter boom");
+            },
+        });
+        assert.throws(() => mgr.initMediaSource(), /mediaSource setter boom/);
+        assert.deepStrictEqual(revoked, ["blob:test-1"]);
+        assert.equal(mgr.objectUrl, null);
+    }
+
+    {
+        // 2b. Throwing this.objectUrl setter resets this.mediaSource, revokes blob URL, and rethrows original error.
+        const { LiveVideoOutputManager, revoked } = makeVideoOutputHarness();
+        const mgr = new LiveVideoOutputManager();
+        Object.defineProperty(mgr, "objectUrl", {
+            configurable: true,
+            get() {
+                return null;
+            },
+            set(v) {
+                if (v !== null) throw new Error("objectUrl setter boom");
+            },
+        });
+        assert.throws(() => mgr.initMediaSource(), /objectUrl setter boom/);
+        assert.deepStrictEqual(revoked, ["blob:test-1"]);
+        assert.equal(mgr.mediaSource, null);
+    }
+
+    {
+        // 2c. Store-then-throw this.mediaSource setter with throwing rollback still revokes blob URL and keeps original error.
+        const { LiveVideoOutputManager, revoked } = makeVideoOutputHarness();
+        const mgr = new LiveVideoOutputManager();
+        let storedMs = null;
+        let seenNonNull = false;
+        Object.defineProperty(mgr, "mediaSource", {
+            configurable: true,
+            get() {
+                if (seenNonNull) throw new Error("mediaSource rollback getter boom");
+                return storedMs;
+            },
+            set(v) {
+                if (v !== null) {
+                    seenNonNull = true;
+                    storedMs = v;
+                    throw new Error("store-then-throw mediaSource");
+                }
+                storedMs = null;
+            },
+        });
+        assert.throws(() => mgr.initMediaSource(), /store-then-throw mediaSource/);
+        assert.deepStrictEqual(revoked, ["blob:test-1"]);
+    }
+
+    {
+        // 2d. Freezing LiveVideoOutputManager inside URL.createObjectURL() revokes blob URL and rethrows TypeError.
+        let mgr;
+        const { LiveVideoOutputManager, revoked } = makeVideoOutputHarness(() => {
+            Object.freeze(mgr);
+        });
+        mgr = new LiveVideoOutputManager();
+        assert.throws(() => mgr.initMediaSource(), { name: "TypeError" });
+        assert.deepStrictEqual(revoked, ["blob:test-1"]);
+    }
+
+    // 3. G3RtcWebRtcManager.initiateSession(): throwing pc/dataChannel setters, frozen instance, and close() failure fallback.
+    const makeRtcHarness = (hooks = {}) => {
+        const createdPcs = [];
+        const createdChannels = [];
+        class FakePeerConnection {
+            constructor() {
+                this.closed = 0;
+                this.iceGatheringState = "complete";
+                this.localDescription = { sdp: "v=0\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\na=mid:0" };
+                createdPcs.push(this);
+                if (hooks.onCreatePc) hooks.onCreatePc(this);
+            }
+            createDataChannel(label) {
+                const ch = {
+                    label,
+                    closed: 0,
+                    close() {
+                        this.closed++;
+                    },
+                };
+                createdChannels.push(ch);
+                return ch;
+            }
+            addTransceiver(kind) {
+                return {
+                    mid: kind === "audio" ? "0" : "1",
+                    sender: {
+                        replaceTrack: async () => {},
+                    },
+                    receiver: {
+                        track: { kind },
+                    },
+                };
+            }
+            async setLocalDescription() {
+                if (hooks.onSetLocalDescription) return await hooks.onSetLocalDescription(this);
+            }
+            close() {
+                this.closed++;
+            }
+        }
+        class FakeMediaStream {
+            constructor() {
+                this.id = "remote-stream";
+                this.tracks = [];
+            }
+            addTrack(track) {
+                this.tracks.push(track);
+            }
+        }
+        const ctx = loadScript("live-media-manager.js", ["G3RtcWebRtcManager"], {
+            console: { log() {}, warn() {}, error() {} },
+            RTCPeerConnection: FakePeerConnection,
+            MediaStream: FakeMediaStream,
+            randomId: () => "group-1",
+            setTimeout,
+            clearTimeout,
+            setInterval,
+            clearInterval,
+        });
+        return { G3RtcWebRtcManager: ctx.G3RtcWebRtcManager, createdPcs, createdChannels };
+    };
+
+    {
+        // 3a. Throwing this.pc setter closes newly created RTCPeerConnection once and rejects with original error.
+        const { G3RtcWebRtcManager, createdPcs } = makeRtcHarness();
+        const rtc = new G3RtcWebRtcManager(null);
+        Object.defineProperty(rtc, "pc", {
+            configurable: true,
+            get() {
+                return null;
+            },
+            set(v) {
+                if (v !== null) throw new Error("pc setter boom");
+            },
+        });
+        await assert.rejects(() => rtc.initiateSession(), /pc setter boom/);
+        assert.equal(createdPcs.length, 1);
+        assert.equal(createdPcs[0].closed, 1);
+    }
+
+    {
+        // 3b. Store-then-throw this.pc setter (with throwing null rollback) closes pc once and keeps original error.
+        const { G3RtcWebRtcManager, createdPcs } = makeRtcHarness();
+        const rtc = new G3RtcWebRtcManager(null);
+        let storedPc = null;
+        let seenNonNull = false;
+        Object.defineProperty(rtc, "pc", {
+            configurable: true,
+            get() {
+                return storedPc;
+            },
+            set(v) {
+                if (v !== null) {
+                    seenNonNull = true;
+                    storedPc = v;
+                    throw new Error("store-then-throw pc");
+                }
+                if (seenNonNull) throw new Error("pc rollback boom");
+                storedPc = null;
+            },
+        });
+        await assert.rejects(() => rtc.initiateSession(), /store-then-throw pc/);
+        assert.equal(createdPcs.length, 1);
+        assert.equal(createdPcs[0].closed, 1);
+    }
+
+    {
+        // 3c. Freezing G3RtcWebRtcManager inside RTCPeerConnection constructor closes pc once and rejects with TypeError.
+        let rtc;
+        const { G3RtcWebRtcManager, createdPcs } = makeRtcHarness({
+            onCreatePc() {
+                Object.freeze(rtc);
+            },
+        });
+        rtc = new G3RtcWebRtcManager(null);
+        await assert.rejects(() => rtc.initiateSession(), { name: "TypeError" });
+        assert.equal(createdPcs.length, 1);
+        assert.equal(createdPcs[0].closed, 1);
+    }
+
+    {
+        // 3d. Throwing this.dataChannel setter closes both createdDataChannel and pc once and preserves original error.
+        const { G3RtcWebRtcManager, createdPcs, createdChannels } = makeRtcHarness();
+        const rtc = new G3RtcWebRtcManager(null);
+        Object.defineProperty(rtc, "dataChannel", {
+            configurable: true,
+            get() {
+                return null;
+            },
+            set(v) {
+                if (v !== null) throw new Error("dataChannel setter boom");
+            },
+        });
+        await assert.rejects(() => rtc.initiateSession(), /dataChannel setter boom/);
+        assert.equal(createdChannels.length, 1);
+        assert.equal(createdChannels[0].closed, 1);
+        assert.equal(createdPcs.length, 1);
+        assert.equal(createdPcs[0].closed, 1);
+        assert.equal(rtc.pc, null);
+    }
+
+    {
+        // 3e. setLocalDescription failure where close() throws before closing pc still closes dataChannel and pc once.
+        let failCloseField = false;
+        const { G3RtcWebRtcManager, createdPcs, createdChannels } = makeRtcHarness({
+            onSetLocalDescription() {
+                failCloseField = true;
+                throw new Error("sld boom");
+            },
+        });
+        const rtc = new G3RtcWebRtcManager(null);
+        let hasConnected = false;
+        Object.defineProperty(rtc, "hasConnected", {
+            configurable: true,
+            get() {
+                return hasConnected;
+            },
+            set(v) {
+                if (failCloseField) throw new Error("hasConnected setter boom");
+                hasConnected = v;
+            },
+        });
+        await assert.rejects(() => rtc.initiateSession(), /sld boom/);
+        assert.equal(createdChannels.length, 1);
+        assert.equal(createdChannels[0].closed, 1);
+        assert.equal(createdPcs.length, 1);
+        assert.equal(createdPcs[0].closed, 1);
+        assert.equal(rtc.pc, null);
+        assert.equal(rtc.dataChannel, null);
+    }
+
+    {
+        // 3f. setLocalDescription failure where close() throws AFTER closing pc does NOT double-close pc or dataChannel.
+        let failAfterPcClose = false;
+        const { G3RtcWebRtcManager, createdPcs, createdChannels } = makeRtcHarness({
+            onSetLocalDescription() {
+                failAfterPcClose = true;
+                throw new Error("sld boom after close");
+            },
+        });
+        const rtc = new G3RtcWebRtcManager(null);
+        let audioSender = null;
+        Object.defineProperty(rtc, "audioSender", {
+            configurable: true,
+            get() {
+                return audioSender;
+            },
+            set(v) {
+                if (failAfterPcClose && v === null) throw new Error("audioSender null boom");
+                audioSender = v;
+            },
+        });
+        await assert.rejects(() => rtc.initiateSession(), /sld boom after close/);
+        assert.equal(createdChannels.length, 1);
+        assert.equal(createdChannels[0].closed, 1);
+        assert.equal(createdPcs.length, 1);
+        assert.equal(createdPcs[0].closed, 1);
+        assert.equal(rtc.pc, null);
+        assert.equal(rtc.dataChannel, null);
+    }
+
+    {
+        // 3g. Superseded initiateSession() (close() called mid-await) does not double-close pc or dataChannel.
+        let rtc;
+        const { G3RtcWebRtcManager, createdPcs, createdChannels } = makeRtcHarness({
+            onSetLocalDescription() {
+                rtc.close({ keepLocalMedia: true });
+            },
+        });
+        rtc = new G3RtcWebRtcManager(null);
+        await assert.rejects(() => rtc.initiateSession(), /WebRTC session was closed/);
+        assert.equal(createdChannels.length, 1);
+        assert.equal(createdChannels[0].closed, 1);
+        assert.equal(createdPcs.length, 1);
+        assert.equal(createdPcs[0].closed, 1);
+    }
+});

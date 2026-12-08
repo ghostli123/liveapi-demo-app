@@ -1491,13 +1491,18 @@ class LiveFrameSource {
             throw error;
         }
         if (endedTrack) {
-            this._detach();
+            try {
+                this._detach();
+            } catch (error) {
+                stopStreamTracks(stream, "video");
+                throw error;
+            }
             stopStreamTracks(stream, "video");
             invokeMediaCallback(this, "onEnded", endedTrack);
             return false;
         }
-        this.stream = stream;
         try {
+            this.stream = stream;
             const previewVideoElement = this.previewVideoElement;
             if (previewVideoElement) {
                 previewVideoElement.srcObject = stream;
@@ -1511,9 +1516,20 @@ class LiveFrameSource {
                 invokeMediaCallback(this, "onEnded", track);
             });
         } catch (error) {
-            if (this.stream === stream) {
-                this._detach();
-            } else {
+            let ownedByDetach;
+            try {
+                ownedByDetach = this.stream === stream;
+            } catch {
+                ownedByDetach = false;
+            }
+            if (ownedByDetach) {
+                try {
+                    this._detach();
+                } catch {
+                    ownedByDetach = false;
+                }
+            }
+            if (!ownedByDetach) {
                 stopStreamTracks(stream, "video");
             }
             throw error;
@@ -2027,9 +2043,9 @@ class LiveVideoOutputManager {
 
         const mediaSource = new MediaSourceClass();
         const objectUrl = URL.createObjectURL(mediaSource);
-        this.mediaSource = mediaSource;
-        this.objectUrl = objectUrl;
         try {
+            this.mediaSource = mediaSource;
+            this.objectUrl = objectUrl;
             mediaSource.addEventListener('sourceopen', () => {
                 if (
                     this.mediaSource !== mediaSource ||
@@ -2062,8 +2078,16 @@ class LiveVideoOutputManager {
             video.src = objectUrl;
             this.attachVideoListeners(video);
         } catch (e) {
-            if (this.mediaSource === mediaSource) this.mediaSource = null;
-            if (this.objectUrl === objectUrl) this.objectUrl = null;
+            try {
+                if (this.mediaSource === mediaSource) this.mediaSource = null;
+            } catch {
+                // Best effort; still clear objectUrl and revoke below.
+            }
+            try {
+                if (this.objectUrl === objectUrl) this.objectUrl = null;
+            } catch {
+                // Best effort; still revoke objectUrl below.
+            }
             revokeObjectUrl(objectUrl);
             throw e;
         }
@@ -2842,6 +2866,20 @@ class G3RtcWebRtcManager {
         return sdp.replace(/^a=candidate: /gm, "a=candidate:0 ");
     }
 
+    /**
+     * Best-effort close for an RTCPeerConnection or RTCDataChannel.
+     * @param {{ close?: unknown } | null | undefined} resource
+     */
+    static _closeQuietly(resource) {
+        if (!resource) return;
+        try {
+            const close = resource.close;
+            if (typeof close === "function") close.call(resource);
+        } catch {
+            // Closing is best effort; the resource is dropped either way.
+        }
+    }
+
     /** @param {{wantsVideo?: boolean} | null} [options] */
     async initiateSession(options = {}) {
         const wantsVideo = readBooleanOption(options, "wantsVideo", true);
@@ -2851,8 +2889,11 @@ class G3RtcWebRtcManager {
         const pc = new RTCPeerConnection({
             iceServers: [{ urls: "stun:stun.l.google.com:19302" }],
         });
-        this.pc = pc;
         let failed = false;
+        let pcAssigned = false;
+        /** @type {RTCDataChannel | null} */
+        let createdDataChannel = null;
+        let dataChannelAssigned = false;
         // close() (e.g. Disconnect) or a newer initiateSession() may run while
         // this awaits; stop then instead of touching the newer connection.
         const ensureOpen = () => {
@@ -2860,6 +2901,8 @@ class G3RtcWebRtcManager {
         };
 
         try {
+            this.pc = pc;
+            pcAssigned = true;
             // close() above showed "closed"; this connection is still being set up.
             G3RtcWebRtcManager.showState("negotiating");
             pc.onconnectionstatechange = () => {
@@ -2883,7 +2926,9 @@ class G3RtcWebRtcManager {
                 }
             };
 
-            this.dataChannel = pc.createDataChannel("g3rtc-media-stats");
+            createdDataChannel = pc.createDataChannel("g3rtc-media-stats");
+            this.dataChannel = createdDataChannel;
+            dataChannelAssigned = true;
 
             const transceiverToGroupId = new Map();
             const sendStreamGroupId = randomId();
@@ -2952,8 +2997,77 @@ class G3RtcWebRtcManager {
             const rawSdp = localDescription ? localDescription.sdp : "";
             return G3RtcWebRtcManager.applyG3rtcAttributesToSdp(rawSdp, midToGroupId);
         } catch (error) {
-            if (this.pc === pc) {
-                this.close({ keepLocalMedia: true, markClosed: !failed });
+            if (!pcAssigned) {
+                try {
+                    if (this.pc === pc) this.pc = null;
+                } catch {
+                    // Best effort; still close the local peer connection below.
+                }
+                G3RtcWebRtcManager._closeQuietly(pc);
+                throw error;
+            }
+            if (createdDataChannel && !dataChannelAssigned) {
+                try {
+                    if (this.dataChannel === createdDataChannel) this.dataChannel = null;
+                } catch {
+                    // Best effort; still close the local data channel below.
+                }
+                G3RtcWebRtcManager._closeQuietly(createdDataChannel);
+            }
+            let ownsPc;
+            let pcClosedByClose = false;
+            try {
+                ownsPc = this.pc === pc;
+            } catch {
+                ownsPc = true;
+            }
+            if (ownsPc) {
+                try {
+                    this.close({ keepLocalMedia: true, markClosed: !failed });
+                    pcClosedByClose = true;
+                } catch {
+                    pcClosedByClose = false;
+                }
+            }
+            if (ownsPc && !pcClosedByClose) {
+                if (createdDataChannel && dataChannelAssigned) {
+                    let stillOwnsDataChannel;
+                    let clearDataChannelField = false;
+                    try {
+                        clearDataChannelField = this.dataChannel === createdDataChannel;
+                        stillOwnsDataChannel = clearDataChannelField;
+                    } catch {
+                        stillOwnsDataChannel = true;
+                    }
+                    if (clearDataChannelField) {
+                        try {
+                            this.dataChannel = null;
+                        } catch {
+                            // Best effort; still close the local data channel below.
+                        }
+                    }
+                    if (stillOwnsDataChannel) {
+                        G3RtcWebRtcManager._closeQuietly(createdDataChannel);
+                    }
+                }
+                let stillOwnsPc;
+                let clearPcField = false;
+                try {
+                    clearPcField = this.pc === pc;
+                    stillOwnsPc = clearPcField;
+                } catch {
+                    stillOwnsPc = true;
+                }
+                if (clearPcField) {
+                    try {
+                        this.pc = null;
+                    } catch {
+                        // Best effort; still close the local peer connection below.
+                    }
+                }
+                if (stillOwnsPc) {
+                    G3RtcWebRtcManager._closeQuietly(pc);
+                }
             }
             throw error;
         }
