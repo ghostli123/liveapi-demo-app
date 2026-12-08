@@ -13150,3 +13150,390 @@ test("onReceiveMessage() guards isSetupComplete and fallback WebRTC teardown, an
         api2.disconnect();
     }
 });
+
+test("onReceiveMessage(), sendTextMessage(), and sendVoiceActivityMessage() guard bytesIn, latestResumptionHandle, and noteActivity() throws", () => {
+    const makeHarness = ({ now = () => 1000 } = {}) => {
+        const timers = [];
+        const intervals = [];
+        class LocalWebSocket {
+            static CONNECTING = 0;
+            static OPEN = 1;
+            static CLOSING = 2;
+            static CLOSED = 3;
+            constructor(url) {
+                this.url = String(url);
+                this.readyState = LocalWebSocket.OPEN;
+                this.sent = [];
+                this.closedWith = [];
+            }
+            send(data) {
+                this.sent.push(data);
+            }
+            close(code = 1000) {
+                this.closedWith.push(code);
+                this.readyState = LocalWebSocket.CLOSED;
+                if (typeof this.onclose === "function") {
+                    this.onclose({ code, reason: "" });
+                }
+            }
+        }
+        const ctx = loadScript("gemini-live-api.js", ["GeminiLiveAPI"], {
+            WebSocket: LocalWebSocket,
+            AbortController,
+            document: { getElementById: () => null },
+            performance: { now },
+            setTimeout: (fn, ms) => {
+                const entry = { fn, ms, cleared: false };
+                timers.push(entry);
+                return timers.length;
+            },
+            clearTimeout: (id) => {
+                if (timers[id - 1]) timers[id - 1].cleared = true;
+            },
+            setInterval: (fn, ms) => {
+                const entry = { fn, ms, cleared: false };
+                intervals.push(entry);
+                return intervals.length;
+            },
+            clearInterval: (id) => {
+                if (intervals[id - 1]) intervals[id - 1].cleared = true;
+            },
+        });
+        return { GeminiLiveAPI: ctx.GeminiLiveAPI, LocalWebSocket, timers, intervals };
+    };
+
+    const installThrowingBytesIn = (api, kind) => {
+        if (kind === "setter") {
+            Object.defineProperty(api, "bytesIn", {
+                configurable: true,
+                get() {
+                    return 0;
+                },
+                set() {
+                    throw new Error("bytesIn setter boom");
+                },
+            });
+        } else if (kind === "getter") {
+            Object.defineProperty(api, "bytesIn", {
+                configurable: true,
+                get() {
+                    throw new Error("bytesIn getter boom");
+                },
+                set() {},
+            });
+        } else if (kind === "calcMethod") {
+            api.calculateByteSize = () => {
+                throw new Error("calculateByteSize boom");
+            };
+        } else if (kind === "calcGetter") {
+            Object.defineProperty(api, "calculateByteSize", {
+                configurable: true,
+                get() {
+                    throw new Error("calculateByteSize getter boom");
+                },
+            });
+        } else {
+            Object.freeze(api);
+        }
+    };
+
+    // 1a. onReceiveMessage(): throwing bytesIn/calculateByteSize still processes SETUP COMPLETE,
+    //     tool calls, GO_AWAY, and binary frames; frozen instance reaches isSetupComplete guard
+    //     on SETUP COMPLETE and still delivers non-setup frames.
+    for (const kind of ["setter", "getter", "calcMethod", "calcGetter", "frozen"]) {
+        const { GeminiLiveAPI: Api, LocalWebSocket, timers } = makeHarness();
+        const api = new Api("ws://x/ws", "/api/control", "/api/post_endpoint");
+        api.transportMode = "websocket";
+        const ws = new LocalWebSocket(`ws://x/ws?session_id=s-bin-${kind}`);
+        api.webSocket = ws;
+        api.setupTimer = timers.push({ fn: () => {}, ms: 15000, cleared: false });
+        const responses = [];
+        const errors = [];
+        let started = 0;
+        api.onReceiveResponse = (msg) => responses.push(msg.type);
+        api.onErrorMessage = (msg) => errors.push(msg);
+        api.onConnectionStarted = () => started++;
+        installThrowingBytesIn(api, kind);
+
+        // Binary frame must be ignored quietly without throwing.
+        assert.doesNotThrow(() => api.onReceiveMessage({ data: new ArrayBuffer(8) }), `${kind}: binary`);
+
+        // Non-setup frame (tool call + GO_AWAY) must still be delivered to onReceiveResponse.
+        assert.doesNotThrow(
+            () =>
+                api.onReceiveMessage({
+                    data: JSON.stringify({
+                        toolCall: { functionCalls: [{ id: "fc-1", name: "lookup", args: {} }] },
+                        goAway: { timeLeft: "5s" },
+                    }),
+                }),
+            `${kind}: tool+goaway`
+        );
+        assert.deepEqual(responses, ["FUNCTION_CALL", "GO_AWAY"], `${kind}: non-setup delivered`);
+
+        // SETUP COMPLETE: mutable host completes setup; frozen instance hits isSetupComplete
+        // teardown/error path cleanly instead of escaping uncaught at bytesIn.
+        responses.length = 0;
+        assert.doesNotThrow(
+            () => api.onReceiveMessage({ data: JSON.stringify({ setupComplete: {} }) }),
+            `${kind}: setupComplete`
+        );
+        assert.equal(timers[0].cleared, true, `${kind}: setupTimer cleared`);
+        if (kind === "frozen") {
+            assert.equal(started, 0, `${kind}: not started`);
+            assert.deepEqual(ws.closedWith, [1000], `${kind}: socket closed`);
+            assert.equal(errors.length, 1, `${kind}: error reported`);
+            assert.match(errors[0], /Could not start the session:/, `${kind}: setup error`);
+        } else {
+            assert.equal(api.isSetupComplete, true, `${kind}: setup complete`);
+            assert.deepEqual(responses, ["SETUP COMPLETE"], `${kind}: setup delivered`);
+            assert.equal(started, 1, `${kind}: started`);
+            assert.deepEqual(errors, [], `${kind}: no errors`);
+        }
+    }
+
+    // 1b. onReceiveMessage(): throwing latestResumptionHandle setter or frozen instance still
+    //     delivers RESUMPTION and all trailing events in the frame.
+    for (const kind of ["setter", "frozen"]) {
+        const { GeminiLiveAPI: Api, LocalWebSocket } = makeHarness();
+        const api = new Api("ws://x/ws", "/api/control", "/api/post_endpoint");
+        api.webSocket = new LocalWebSocket(`ws://x/ws?session_id=s-res-${kind}`);
+        const responses = [];
+        api.onReceiveResponse = (msg) => responses.push({ type: msg.type, data: msg.data });
+        if (kind === "setter") {
+            Object.defineProperty(api, "latestResumptionHandle", {
+                configurable: true,
+                get() {
+                    return "";
+                },
+                set() {
+                    throw new Error("latestResumptionHandle setter boom");
+                },
+            });
+        } else {
+            Object.freeze(api);
+        }
+
+        assert.doesNotThrow(
+            () =>
+                api.onReceiveMessage({
+                    data: JSON.stringify({
+                        sessionResumptionUpdate: { newHandle: "h-new", resumable: true },
+                        serverContent: {
+                            modelTurn: { parts: [{ text: "hello" }] },
+                            turnComplete: true,
+                        },
+                        goAway: { timeLeft: "10s" },
+                    }),
+                }),
+            kind
+        );
+        assert.deepEqual(
+            responses.map((r) => r.type),
+            ["TEXT", "END_OF_TURN", "RESUMPTION", "GO_AWAY"],
+            kind
+        );
+        assert.equal(responses[0].data, "hello", kind);
+        assert.equal(responses[2].data, "h-new", kind);
+    }
+
+    // 1c. onReceiveMessage(): re-entrant latestResumptionHandle setter calling disconnect()
+    //     (throwing or not) stops delivering the RESUMPTION event and trailing events.
+    for (const shouldThrow of [false, true]) {
+        const { GeminiLiveAPI: Api, LocalWebSocket } = makeHarness();
+        const api = new Api("ws://x/ws", "/api/control", "/api/post_endpoint");
+        api.webSocket = new LocalWebSocket(`ws://x/ws?session_id=s-res-disc-${shouldThrow}`);
+        const responses = [];
+        api.onReceiveResponse = (msg) => responses.push(msg.type);
+        Object.defineProperty(api, "latestResumptionHandle", {
+            configurable: true,
+            get() {
+                return "";
+            },
+            set() {
+                api.disconnect();
+                if (shouldThrow) throw new Error("reentrant resumption boom");
+            },
+        });
+        assert.doesNotThrow(() =>
+            api.onReceiveMessage({
+                data: JSON.stringify({
+                    sessionResumptionUpdate: { newHandle: "h-disc", resumable: true },
+                    goAway: { timeLeft: "5s" },
+                }),
+            })
+        );
+        assert.deepEqual(responses, [], `shouldThrow=${shouldThrow}`);
+    }
+
+    // 1d. onReceiveMessage(): throwing lastActivityAt/noteActivity/performance.now or frozen
+    //     instance on activity events still delivers the event and all trailing events.
+    for (const kind of [
+        "lastActivityAtSetter",
+        "noteActivityMethod",
+        "noteActivityGetter",
+        "noteActivityNull",
+        "perfNow",
+        "frozen",
+    ]) {
+        const { GeminiLiveAPI: Api, LocalWebSocket } = makeHarness({
+            now: () => {
+                if (kind === "perfNow") throw new Error("perf.now boom");
+                return 2000;
+            },
+        });
+        const api = new Api("ws://x/ws", "/api/control", "/api/post_endpoint");
+        api.webSocket = new LocalWebSocket(`ws://x/ws?session_id=s-act-${kind}`);
+        const responses = [];
+        api.onReceiveResponse = (msg) => responses.push(msg.type);
+        if (kind === "lastActivityAtSetter") {
+            Object.defineProperty(api, "lastActivityAt", {
+                configurable: true,
+                get() {
+                    return null;
+                },
+                set() {
+                    throw new Error("lastActivityAt setter boom");
+                },
+            });
+        } else if (kind === "noteActivityMethod") {
+            api.noteActivity = () => {
+                throw new Error("noteActivity method boom");
+            };
+        } else if (kind === "noteActivityGetter") {
+            Object.defineProperty(api, "noteActivity", {
+                configurable: true,
+                get() {
+                    throw new Error("noteActivity getter boom");
+                },
+            });
+        } else if (kind === "noteActivityNull") {
+            api.noteActivity = null;
+        } else if (kind === "frozen") {
+            Object.freeze(api);
+        }
+
+        assert.doesNotThrow(
+            () =>
+                api.onReceiveMessage({
+                    data: JSON.stringify({
+                        serverContent: {
+                            modelTurn: { parts: [{ text: "hi" }] },
+                            outputTranscription: { text: "hi" },
+                            turnComplete: true,
+                        },
+                        voiceActivity: { type: "ACTIVITY_START" },
+                        goAway: { timeLeft: "3s" },
+                    }),
+                }),
+            kind
+        );
+        assert.deepEqual(
+            responses,
+            ["VOICE_ACTIVITY", "TEXT", "OUTPUT_TRANSCRIPTION", "END_OF_TURN", "GO_AWAY"],
+            kind
+        );
+    }
+
+    // 1e. onReceiveMessage(): re-entrant noteActivity() calling disconnect() (throwing or not)
+    //     stops delivering the current activity event and trailing events.
+    for (const shouldThrow of [false, true]) {
+        const { GeminiLiveAPI: Api, LocalWebSocket } = makeHarness();
+        const api = new Api("ws://x/ws", "/api/control", "/api/post_endpoint");
+        api.webSocket = new LocalWebSocket(`ws://x/ws?session_id=s-act-disc-${shouldThrow}`);
+        const responses = [];
+        api.onReceiveResponse = (msg) => responses.push(msg.type);
+        api.noteActivity = () => {
+            api.disconnect();
+            if (shouldThrow) throw new Error("reentrant noteActivity boom");
+        };
+        assert.doesNotThrow(() =>
+            api.onReceiveMessage({
+                data: JSON.stringify({
+                    serverContent: {
+                        modelTurn: { parts: [{ text: "drop me" }] },
+                        turnComplete: true,
+                    },
+                }),
+            })
+        );
+        assert.deepEqual(responses, [], `shouldThrow=${shouldThrow}`);
+    }
+
+    // 2. sendTextMessage() and sendVoiceActivityMessage(): throwing lastActivityAt/noteActivity/
+    //    performance.now or frozen instance still transmits once and returns true; failed send
+    //    still returns false without calling noteActivity().
+    for (const kind of [
+        "lastActivityAtSetter",
+        "noteActivityMethod",
+        "noteActivityGetter",
+        "noteActivityNull",
+        "perfNow",
+        "frozen",
+    ]) {
+        const { GeminiLiveAPI: Api } = makeHarness({
+            now: () => {
+                if (kind === "perfNow") throw new Error("perf.now boom");
+                return 3000;
+            },
+        });
+        const api = new Api("ws://x/ws", "/api/control", "/api/post_endpoint");
+        api.sessionId = `s-tx-${kind}`;
+        api.setupWebSocketToService();
+        const ws = api.webSocket;
+        api.isSetupComplete = true;
+
+        if (kind === "lastActivityAtSetter") {
+            Object.defineProperty(api, "lastActivityAt", {
+                configurable: true,
+                get() {
+                    return null;
+                },
+                set() {
+                    throw new Error("lastActivityAt setter boom");
+                },
+            });
+        } else if (kind === "noteActivityMethod") {
+            api.noteActivity = () => {
+                throw new Error("noteActivity method boom");
+            };
+        } else if (kind === "noteActivityGetter") {
+            Object.defineProperty(api, "noteActivity", {
+                configurable: true,
+                get() {
+                    throw new Error("noteActivity getter boom");
+                },
+            });
+        } else if (kind === "noteActivityNull") {
+            api.noteActivity = null;
+        } else if (kind === "frozen") {
+            Object.freeze(api);
+        }
+
+        const before = ws.sent.length;
+        assert.equal(api.sendTextMessage("hello"), true, `${kind}: sendTextMessage`);
+        assert.equal(ws.sent.length, before + 1, `${kind}: text sent`);
+        assert.equal(api.sendVoiceActivityMessage(true), true, `${kind}: activity start`);
+        assert.equal(ws.sent.length, before + 2, `${kind}: activity start sent`);
+        assert.equal(api.sendVoiceActivityMessage(false), true, `${kind}: activity end`);
+        assert.equal(ws.sent.length, before + 3, `${kind}: activity end sent`);
+        if (kind !== "frozen") {
+            api.disconnect();
+        }
+    }
+
+    // Failed sendMessage() still returns false without calling noteActivity().
+    {
+        const { GeminiLiveAPI: Api, LocalWebSocket } = makeHarness();
+        const api = new Api("ws://x/ws", "/api/control", "/api/post_endpoint");
+        const ws = new LocalWebSocket("ws://x/ws?session_id=s-closed");
+        ws.readyState = LocalWebSocket.CLOSED;
+        api.webSocket = ws;
+        api.isSetupComplete = true;
+        let noteCalls = 0;
+        api.noteActivity = () => noteCalls++;
+        assert.equal(api.sendTextMessage("nope"), false);
+        assert.equal(api.sendVoiceActivityMessage(true), false);
+        assert.equal(noteCalls, 0);
+    }
+});

@@ -1877,6 +1877,20 @@ class GeminiLiveAPI {
     }
 
     /**
+     * Best-effort wrapper around noteActivity() for incoming-event and
+     * post-transmit paths where a throwing lastActivityAt/noteActivity accessor
+     * or frozen instance must not drop delivered events or turn a sent frame
+     * into a failure.
+     */
+    _noteActivityQuietly() {
+        try {
+            this.noteActivity();
+        } catch {
+            // Best-effort idle-timer activity tracking.
+        }
+    }
+
+    /**
      * Ends the session (through onIdleTimeout) once noteActivity() hasn't
      * been called for idleTimeoutMs, so an abandoned tab doesn't hold a
      * server session and its upstream connection indefinitely.
@@ -2039,7 +2053,11 @@ class GeminiLiveAPI {
             console.warn("Received unreadable WebSocket message event, ignoring:", error);
             return;
         }
-        this.bytesIn += this.calculateByteSize(data);
+        try {
+            this.bytesIn += this.calculateByteSize(data);
+        } catch {
+            // Best-effort bandwidth accounting; still process the received frame.
+        }
 
         if (typeof data !== "string") {
             console.warn("Received binary message, ignoring: ", data);
@@ -2102,13 +2120,19 @@ class GeminiLiveAPI {
                     if (!ok || !isCurrent()) return; // The session has ended; drop the rest.
                 }
             } else if (message.type === "RESUMPTION") {
-                this.latestResumptionHandle = message.data;
+                try {
+                    this.latestResumptionHandle = message.data;
+                } catch {
+                    // Best-effort handle storage; still deliver the event to onReceiveResponse.
+                }
+                if (!isCurrent()) return;
             } else if (
                 ACTIVITY_EVENTS.has(message.type) ||
                 (TRANSCRIPTION_EVENTS.has(message.type) && Boolean(message.data)) ||
                 (message.type === "VOICE_ACTIVITY" && VOICE_ACTIVITY_EVENTS.has(message.data))
             ) {
-                this.noteActivity();
+                this._noteActivityQuietly();
+                if (!isCurrent()) return;
             }
             if (message.type === "SETUP COMPLETE" && message.answerSdp) {
                 const ok = runWithErrorHandler(
@@ -2914,7 +2938,7 @@ class GeminiLiveAPI {
             },
         };
         if (!this.sendMessage(textMessage)) return false;
-        this.noteActivity();
+        this._noteActivityQuietly();
         return true;
     }
 
@@ -2932,7 +2956,7 @@ class GeminiLiveAPI {
             realtime_input: start ? { activity_start: {} } : { activity_end: {} },
         };
         if (!this.sendMessage(activityMessage)) return false;
-        this.noteActivity();
+        this._noteActivityQuietly();
         return true;
     }
 
