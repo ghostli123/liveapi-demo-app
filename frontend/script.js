@@ -1739,7 +1739,7 @@ async function handleFcFileInputChange(event) {
                     hasUnnamed = true;
                     break;
                 }
-                const rawName = d.name;
+                const rawName = readProp(d, "name");
                 const trimmedName = typeof rawName === "string" ? rawName.trim() : "";
                 if (!trimmedName) {
                     hasUnnamed = true;
@@ -1940,7 +1940,7 @@ function handleReceiveResponse(messageResponse) {
     }
     switch (messageType) {
         case "SETUP COMPLETE": {
-            const api = AppState.geminiLiveApi;
+            const api = /** @type {GeminiLiveAPI | null | undefined} */ (readProp(AppState, "geminiLiveApi"));
             const transport = isWebRtcTransport(api) ? "WebRTC" : "WebSocket";
             // The server's session ID finds this session in server-side logs.
             const sessionId = readTrimmedString(messageResponse, "sessionId");
@@ -1958,7 +1958,7 @@ function handleReceiveResponse(messageResponse) {
         case "GENERATION_STARTED": {
             // Over WebRTC without output transcripts, this is the only sign
             // of the response the client sees (audio arrives over RTP).
-            const api = AppState.geminiLiveApi;
+            const api = /** @type {GeminiLiveAPI | null | undefined} */ (readProp(AppState, "geminiLiveApi"));
             if (isWebRtcTransport(api) && !readProp(api, "enableOutputTranscript")) {
                 markModelResponse("generation start");
             }
@@ -1974,7 +1974,9 @@ function handleReceiveResponse(messageResponse) {
             if (isWebRtcTransport()) {
                 break;
             }
-            const audioOutput = AppState.liveAudioOutputManager;
+            const audioOutput = /** @type {LiveAudioOutputManager | null | undefined} */ (
+                readProp(AppState, "liveAudioOutputManager")
+            );
             if (audioOutput) {
                 try {
                     const playAudioChunk = audioOutput.playAudioChunk;
@@ -1991,7 +1993,9 @@ function handleReceiveResponse(messageResponse) {
             if (isWebRtcTransport()) {
                 break;
             }
-            const videoOutput = AppState.liveVideoOutputManager;
+            const videoOutput = /** @type {LiveVideoOutputManager | null | undefined} */ (
+                readProp(AppState, "liveVideoOutputManager")
+            );
             if (videoOutput) {
                 try {
                     const playVideoChunk = videoOutput.playVideoChunk;
@@ -2048,7 +2052,7 @@ function handleReceiveResponse(messageResponse) {
         }
         case "GO_AWAY": {
             console.log("GoAway message received. Time left: ", readProp(messageResponse, "data"));
-            const api = AppState.geminiLiveApi;
+            const api = /** @type {GeminiLiveAPI | null | undefined} */ (readProp(AppState, "geminiLiveApi"));
             let action;
             try {
                 const goAwayAction = api ? api.goAwayAction : null;
@@ -2134,7 +2138,11 @@ function handleReceiveResponse(messageResponse) {
                 // A frame in flight when the mic stopped or a manual turn ended
                 // would clear the turn's end time and bring "hearing you" back
                 // with no ACTIVITY_END to clear it (e.g. over WebRTC).
-                if (isMicOn() && (!readProp(AppState.geminiLiveApi, "disableDetection") || AppState.userTurnActive)) {
+                if (
+                    isMicOn() &&
+                    (!readProp(readProp(AppState, "geminiLiveApi"), "disableDetection") ||
+                        readProp(AppState, "userTurnActive"))
+                ) {
                     markUserSpeechStart();
                     showHearingUser(true);
                 }
@@ -3160,7 +3168,7 @@ function endAudioStream(api) {
     const audioInput = /** @type {LiveAudioInputManager | null | undefined} */ (
         readProp(AppState, "liveAudioInputManager")
     );
-    if (!AppState.wsAudioStreamActive && !readProp(audioInput, "processor")) return;
+    if (!readProp(AppState, "wsAudioStreamActive") && !readProp(audioInput, "processor")) return;
     runCleanupStep("endAudioStream recordChunk", () => {
         const recordChunk = audioInput?.recordChunk;
         if (typeof recordChunk === "function") {
@@ -3173,7 +3181,9 @@ function endAudioStream(api) {
             sendAudioStreamEnd.call(currentApi);
         }
     });
-    AppState.wsAudioStreamActive = false;
+    runCleanupStep("endAudioStream clear wsAudioStreamActive", () => {
+        AppState.wsAudioStreamActive = false;
+    });
 }
 
 /** @param {GeminiLiveAPI | null | undefined} [api] */
@@ -3181,10 +3191,15 @@ function stopAudioInput(api) {
     const currentApi = /** @type {GeminiLiveAPI | null | undefined} */ (
         arguments.length > 0 ? api : readProp(AppState, "geminiLiveApi")
     );
-    AppState.micAttempt++;
-    cancelTurnStart(); // A "Start speaking" waiting on this mic no longer owns a turn.
+    runCleanupStep("increment micAttempt", () => {
+        AppState.micAttempt++;
+    });
+    // A "Start speaking" waiting on this mic no longer owns a turn.
+    runCleanupStep("cancelTurnStart", () => cancelTurnStart());
     runCleanupStep("endAudioStream", () => endAudioStream(currentApi));
-    AppState.wsAudioStreamActive = false;
+    runCleanupStep("clear wsAudioStreamActive", () => {
+        AppState.wsAudioStreamActive = false;
+    });
     runCleanupStep("micLevelMeter.stop", () => {
         const meter = AppState.micLevelMeter;
         const stop = meter?.stop;
@@ -3213,7 +3228,7 @@ function stopAudioInput(api) {
 
 function micBtnClick() {
     runCleanupStep("endUserTurn", () => endUserTurn()); // Turning the mic off mid-turn ends the turn.
-    stopAudioInput();
+    runCleanupStep("stopAudioInput", () => stopAudioInput());
     runCleanupStep("showMicState", () => showMicState(false));
 }
 
@@ -3242,13 +3257,19 @@ function microphoneEnded(message = MIC_ENDED_MESSAGE) {
 // With automatic activity detection disabled, the server only knows where a
 // spoken turn starts and ends from activity_start/activity_end messages.
 function setUserTurnActive(active) {
-    AppState.userTurnActive = active;
+    runCleanupStep("set userTurnActive", () => {
+        AppState.userTurnActive = active;
+    });
     AppUI.setText("turnBtn", active ? "Done speaking" : "Start speaking");
 }
 
 function cancelTurnStart() {
-    AppState.turnAttempt++;
-    AppState.turnStarting = false;
+    runCleanupStep("increment turnAttempt", () => {
+        AppState.turnAttempt++;
+    });
+    runCleanupStep("clear turnStarting", () => {
+        AppState.turnStarting = false;
+    });
 }
 
 async function turnBtnClick() {
@@ -3313,7 +3334,7 @@ async function turnBtnClick() {
 }
 
 function endUserTurn() {
-    if (!AppState.userTurnActive) return;
+    if (!readProp(AppState, "userTurnActive")) return;
     const api = /** @type {GeminiLiveAPI | null | undefined} */ (readProp(AppState, "geminiLiveApi"));
     // Over WebSocket, audio is sent every audioInterval ms; send what is
     // buffered first, or the end of the utterance arrives after activity_end.
@@ -3332,7 +3353,9 @@ function endUserTurn() {
         }
     });
     runCleanupStep("endUserTurn markUserTurnEnd", () => markUserTurnEnd("end of turn"));
-    AppState.userTurnActive = false;
+    runCleanupStep("endUserTurn clear userTurnActive", () => {
+        AppState.userTurnActive = false;
+    });
     runCleanupStep("endUserTurn setUserTurnActive", () => setUserTurnActive(false));
 }
 
@@ -3402,8 +3425,10 @@ async function startCameraCapture() {
         if (webRtcManager) {
             await webRtcManager.attachVideoStream(camera.stream);
             if (attempt !== AppState.videoAttempt) return;
+            sendFramesIfWebSocket(camera);
+        } else {
+            sendFramesIfWebSocket(camera, null);
         }
-        sendFramesIfWebSocket(camera);
         refreshDeviceListsSafely();
     } catch (err) {
         if (attempt !== AppState.videoAttempt) return;
@@ -3468,8 +3493,10 @@ async function startScreenCapture() {
         if (webRtcManager) {
             await webRtcManager.attachVideoStream(screen.stream);
             if (attempt !== AppState.videoAttempt) return;
+            sendFramesIfWebSocket(screen);
+        } else {
+            sendFramesIfWebSocket(screen, null);
         }
-        sendFramesIfWebSocket(screen);
     } catch (err) {
         if (attempt !== AppState.videoAttempt) return;
         AppState.videoOwner = null;
@@ -3495,8 +3522,13 @@ async function startScreenCapture() {
 // A start that began over WebRTC can finish after media fell back to the
 // WebSocket (e.g. a resume during the prompt). The fallback's
 // startSendingFrames() ran before this source had a stream, so start it here.
-function sendFramesIfWebSocket(source) {
-    if (webRtcManagerIfActive() || !source) return;
+/**
+ * @param {{ startSendingFrames?: () => void } | null | undefined} source
+ * @param {G3RtcWebRtcManager | null} [webRtcManager]
+ */
+function sendFramesIfWebSocket(source, webRtcManager) {
+    const activeWebRtc = arguments.length > 1 ? webRtcManager : webRtcManagerIfActive();
+    if (activeWebRtc || !source) return;
     const startSendingFrames = source.startSendingFrames;
     if (typeof startSendingFrames === "function") {
         startSendingFrames.call(source);
@@ -4029,8 +4061,12 @@ function resetSessionResources(api) {
     const hasApi = arguments.length > 0;
     runCleanupStep("abortPendingFunctionCalls", () => abortPendingFunctionCalls("disconnected"));
     runCleanupStep("stopAudioInput", () => (hasApi ? stopAudioInput(api) : stopAudioInput()));
-    AppState.videoAttempt++;
-    AppState.videoOwner = null;
+    runCleanupStep("increment videoAttempt", () => {
+        AppState.videoAttempt++;
+    });
+    runCleanupStep("clear videoOwner", () => {
+        AppState.videoOwner = null;
+    });
     runCleanupStep("liveVideoManager.stopWebcam", () => {
         const videoManager = AppState.liveVideoManager;
         const stopWebcam = videoManager?.stopWebcam;
@@ -4052,7 +4088,9 @@ function resetSessionResources(api) {
     runCleanupStep("reset connection-age", () => AppUI.setText("connection-age", "--"));
     runCleanupStep("hide turnBtnWrap", () => AppUI.setHidden("turnBtnWrap", true));
     // stopAudioInput() already cancelled any pending turn start.
-    AppState.userTurnActive = false;
+    runCleanupStep("clear userTurnActive", () => {
+        AppState.userTurnActive = false;
+    });
     runCleanupStep("setUserTurnActive", () => setUserTurnActive(false));
     runCleanupStep("closeTranscriptLine(input)", () => closeTranscriptLine("input"));
     runCleanupStep("closeTranscriptLine(output)", () => closeTranscriptLine("output"));
@@ -4068,7 +4106,7 @@ function endSession() {
             disconnect.call(api);
         }
     });
-    resetSessionResources(api);
+    runCleanupStep("resetSessionResources", () => resetSessionResources(api));
     runCleanupStep("liveAudioOutputManager.close", () => {
         const audioOutput = AppState.liveAudioOutputManager;
         const close = audioOutput?.close;

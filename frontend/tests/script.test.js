@@ -17497,7 +17497,7 @@ test("restoreSettings(), handleFcFileInputChange(), markUserTurnEnd(), and handl
         assert.equal(blankState.reads, 1);
         assert.match(element("dialogMessage").textContent, /non-empty name/);
 
-        // Throwing name getter is caught and shown in the modal.
+        // Throwing name getter is normalized as an unnamed declaration via readProp().
         const throwingDecl = {};
         Object.defineProperty(throwingDecl, "name", {
             configurable: true,
@@ -17513,7 +17513,7 @@ test("restoreSettings(), handleFcFileInputChange(), markUserTurnEnd(), and handl
                 files: [{ name: "boom.json", size: 16, text: async () => "[]" }],
             },
         });
-        assert.match(element("dialogMessage").textContent, /decl\.name boom/);
+        assert.match(element("dialogMessage").textContent, /non-empty name/);
     }
 
     // 3. markUserTurnEnd() reads LatencyState.source and LatencyState.responding once.
@@ -20359,5 +20359,301 @@ test("handleRecordClick() guards throwing AppState accessors during cleanup in c
         assert.equal(fakeStreamTrack.stopped, true);
         assert.equal(devices2.timers[0].cleared, true);
         assert.equal(app2.context.AppState.mediaRecorder, null);
+    }
+});
+
+test("startCameraCapture/startScreenCapture reuse null webRtcManager, teardown isolates AppState writes, and handleReceiveResponse/handleFcFileInputChange guard getters", async () => {
+    // 1. startCameraCapture() and startScreenCapture() pass null into sendFramesIfWebSocket()
+    //    when webRtcManagerIfActive() returns null after the prompt (no extra AppState.geminiLiveApi read).
+    {
+        const { context, element } = loadSession();
+        const wsApi = { transportMode: "websocket", webRtcManager: null };
+        const rtcApi = {
+            transportMode: "webrtc",
+            webRtcManager: { attachVideoStream: async () => {} },
+        };
+        let cameraFramesStarted = 0;
+        let cameraReads = 0;
+        context.AppState.liveVideoManager = {
+            deviceId: null,
+            intervalMs: 1000,
+            stream: { id: "cam-stream" },
+            stopWebcam() {},
+            async startWebcam() {
+                return true;
+            },
+            startSendingFrames() {
+                cameraFramesStarted++;
+            },
+        };
+        context.AppState.liveScreenManager = {
+            intervalMs: 1000,
+            stream: { id: "screen-stream" },
+            stopCapture() {},
+            async startCapture() {
+                return true;
+            },
+            startSendingFrames() {},
+        };
+        Object.defineProperty(context.AppState, "geminiLiveApi", {
+            configurable: true,
+            get() {
+                cameraReads++;
+                // Read 1 (before startWebcam): rtcApi -> sendFrames: false;
+                // Read 2 (after startWebcam): wsApi -> null webRtcManager;
+                // Read 3 (would happen if sendFramesIfWebSocket re-read): rtcApi -> skips frames.
+                return cameraReads === 2 ? wsApi : rtcApi;
+            },
+        });
+        element("cameraBtn").hidden = false;
+        element("cameraOffBtn").hidden = true;
+        await context.startCameraCapture();
+        assert.equal(cameraFramesStarted, 1);
+        assert.equal(cameraReads, 2);
+
+        // When attachVideoStream() DOES run (an intervening await), sendFramesIfWebSocket()
+        // still re-checks webRtcManagerIfActive() afterward in case fallback happened during attach.
+        let cameraAttachFramesStarted = 0;
+        let attachChecks = 0;
+        let fallbackDuringAttach = false;
+        context.AppState.liveVideoManager.startSendingFrames = () => {
+            cameraAttachFramesStarted++;
+        };
+        const rtcFallbackApi = {
+            transportMode: "webrtc",
+            webRtcManager: {
+                async attachVideoStream() {
+                    fallbackDuringAttach = true;
+                },
+            },
+        };
+        Object.defineProperty(context.AppState, "geminiLiveApi", {
+            configurable: true,
+            get() {
+                attachChecks++;
+                return fallbackDuringAttach ? wsApi : rtcFallbackApi;
+            },
+        });
+        await context.startCameraCapture();
+        assert.equal(cameraAttachFramesStarted, 1);
+        assert.equal(attachChecks, 3);
+
+        // Same single post-prompt check in startScreenCapture().
+        let screenFramesStarted = 0;
+        let screenReads = 0;
+        context.AppState.liveScreenManager.startSendingFrames = () => {
+            screenFramesStarted++;
+        };
+        Object.defineProperty(context.AppState, "geminiLiveApi", {
+            configurable: true,
+            get() {
+                screenReads++;
+                return screenReads === 2 ? wsApi : rtcApi;
+            },
+        });
+        await context.startScreenCapture();
+        assert.equal(screenFramesStarted, 1);
+        assert.equal(screenReads, 2);
+    }
+
+    // 2. resetSessionResources(), endSession(), stopAudioInput(), endAudioStream(),
+    //    cancelTurnStart(), and endUserTurn() isolate throwing AppState setters and frozen AppState.
+    {
+        const { context, element } = loadSession();
+        let webcamStopped = false;
+        let screenStopped = false;
+        let audioClosed = false;
+        let videoReset = false;
+        let disconnectedCalled = false;
+        context.AppState.geminiLiveApi.disconnect = () => {
+            disconnectedCalled = true;
+        };
+        context.AppState.liveVideoManager = {
+            stopWebcam() {
+                webcamStopped = true;
+            },
+        };
+        context.AppState.liveScreenManager = {
+            stopCapture() {
+                screenStopped = true;
+            },
+        };
+        context.AppState.liveAudioOutputManager = {
+            close() {
+                audioClosed = true;
+            },
+        };
+        context.AppState.liveVideoOutputManager = {
+            resetPlayer() {
+                videoReset = true;
+            },
+            getRecordings() {
+                return [];
+            },
+        };
+        element("disconnected").hidden = true;
+        element("connected").hidden = false;
+        for (const key of ["videoAttempt", "videoOwner", "userTurnActive"]) {
+            Object.defineProperty(context.AppState, key, {
+                configurable: true,
+                get() {
+                    return key === "videoAttempt" ? 1 : key === "userTurnActive";
+                },
+                set() {
+                    throw new Error(`${key} set boom`);
+                },
+            });
+        }
+        assert.doesNotThrow(() => context.endSession());
+        assert.equal(disconnectedCalled, true);
+        assert.equal(webcamStopped, true);
+        assert.equal(screenStopped, true);
+        assert.equal(audioClosed, true);
+        assert.equal(videoReset, true);
+        assert.equal(element("disconnected").hidden, false);
+        assert.equal(element("turnBtn").textContent, "Start speaking");
+
+        // stopAudioInput() with throwing micAttempt, turnAttempt, turnStarting, and wsAudioStreamActive
+        // setters still stops micLevelMeter, WebRTC mic, and liveAudioInputManager.
+        const app2 = loadSession();
+        let streamEnded = false;
+        let meterStopped = false;
+        let rtcMicStopped = false;
+        let wsMicDisconnected = false;
+        app2.context.AppState.geminiLiveApi.isSetupComplete = true;
+        app2.context.AppState.geminiLiveApi.disableDetection = false;
+        app2.context.AppState.geminiLiveApi.transportMode = "websocket";
+        app2.context.AppState.geminiLiveApi.sendAudioStreamEnd = () => {
+            streamEnded = true;
+        };
+        app2.context.AppState.geminiLiveApi.webRtcManager = {
+            stopMicrophone() {
+                rtcMicStopped = true;
+            },
+        };
+        app2.context.AppState.micLevelMeter = {
+            stop() {
+                meterStopped = true;
+            },
+        };
+        app2.context.AppState.liveAudioInputManager = {
+            processor: {},
+            recordChunk() {},
+            disconnectMicrophone() {
+                wsMicDisconnected = true;
+            },
+        };
+        app2.element("micBtn").hidden = false;
+        app2.element("micOffBtn").hidden = true;
+        for (const key of ["micAttempt", "turnAttempt", "turnStarting", "wsAudioStreamActive"]) {
+            Object.defineProperty(app2.context.AppState, key, {
+                configurable: true,
+                get() {
+                    return key === "wsAudioStreamActive" ? true : 0;
+                },
+                set() {
+                    throw new Error(`${key} set boom`);
+                },
+            });
+        }
+        assert.doesNotThrow(() => app2.context.stopAudioInput());
+        assert.equal(streamEnded, true);
+        assert.equal(meterStopped, true);
+        assert.equal(rtcMicStopped, true);
+        assert.equal(wsMicDisconnected, true);
+
+        // endUserTurn() with throwing userTurnActive setter still sends activity_end and updates turnBtn.
+        const app3 = loadSession();
+        let activityEndSent = false;
+        app3.context.AppState.geminiLiveApi.sendVoiceActivityMessage = (active) => {
+            if (active === false) activityEndSent = true;
+        };
+        Object.defineProperty(app3.context.AppState, "userTurnActive", {
+            configurable: true,
+            get() {
+                return true;
+            },
+            set() {
+                throw new Error("userTurnActive set boom");
+            },
+        });
+        assert.doesNotThrow(() => app3.context.endUserTurn());
+        assert.equal(activityEndSent, true);
+        assert.equal(app3.element("turnBtn").textContent, "Start speaking");
+
+        // Frozen AppState in endSession() still disconnects and stops media without throwing.
+        const app4 = loadSession();
+        let frozenWebcamStopped = false;
+        let frozenMicDisconnected = false;
+        app4.context.AppState.liveVideoManager = {
+            stopWebcam() {
+                frozenWebcamStopped = true;
+            },
+        };
+        app4.context.AppState.liveAudioInputManager = {
+            disconnectMicrophone() {
+                frozenMicDisconnected = true;
+            },
+        };
+        app4.context.AppState.liveScreenManager = { stopCapture() {} };
+        app4.context.AppState.liveAudioOutputManager = { close() {} };
+        app4.context.AppState.liveVideoOutputManager = {
+            resetPlayer() {},
+            getRecordings() {
+                return [];
+            },
+        };
+        Object.freeze(app4.context.AppState);
+        assert.doesNotThrow(() => app4.context.endSession());
+        assert.equal(frozenWebcamStopped, true);
+        assert.equal(frozenMicDisconnected, true);
+    }
+
+    // 3. handleReceiveResponse() guards throwing AppState.geminiLiveApi, userTurnActive,
+    //    liveAudioOutputManager, and liveVideoOutputManager getters across message types.
+    {
+        const { context, element } = loadSession({ setInterval: () => 1, clearInterval: () => {} });
+        element("micBtn").hidden = false;
+        element("micOffBtn").hidden = true;
+        Object.defineProperty(context.AppState, "geminiLiveApi", {
+            configurable: true,
+            get() {
+                throw new Error("geminiLiveApi getter boom");
+            },
+        });
+        Object.defineProperty(context.AppState, "userTurnActive", {
+            configurable: true,
+            get() {
+                throw new Error("userTurnActive getter boom");
+            },
+        });
+        Object.defineProperty(context.AppState, "liveAudioOutputManager", {
+            configurable: true,
+            get() {
+                throw new Error("audioOutput getter boom");
+            },
+        });
+        Object.defineProperty(context.AppState, "liveVideoOutputManager", {
+            configurable: true,
+            get() {
+                throw new Error("videoOutput getter boom");
+            },
+        });
+        assert.doesNotThrow(() =>
+            context.handleReceiveResponse({ type: "SETUP COMPLETE", sessionId: "srv-1" })
+        );
+        assert.equal(element("server-session-id").textContent, "srv-1");
+        assert.doesNotThrow(() => context.handleReceiveResponse({ type: "GENERATION_STARTED" }));
+        assert.doesNotThrow(() => context.handleReceiveResponse({ type: "AUDIO", data: "AAAA" }));
+        assert.doesNotThrow(() =>
+            context.handleReceiveResponse({ type: "VIDEO", data: "AAAA", mimeType: "image/jpeg" })
+        );
+        assert.doesNotThrow(() => context.handleReceiveResponse({ type: "GO_AWAY", data: "10s" }));
+        assert.doesNotThrow(() =>
+            context.handleReceiveResponse({ type: "VOICE_ACTIVITY", data: "ACTIVITY_START" })
+        );
+        assert.equal(element("hearingUser").hidden, false);
+        // Clean up the connection timer started by SETUP COMPLETE.
+        context.stopConnectionTimer();
     }
 });
