@@ -22077,3 +22077,270 @@ test("LiveVideoOutputManager sourceopen, updateend, playVideoElement, and play c
         assert.equal(h.videoEl.currentTime, 0, "throwing playbackFailed getter skips live-edge seek");
     }
 });
+
+test("startWebcam, LiveAudioInputManager callbacks, and attachVideoStream catch guard throwing accessors", async () => {
+    // 1a. LiveVideoManager.startWebcam(): throwing this.generation getter after getUserMedia()
+    //     stops the granted camera stream tracks and rejects with the getter error.
+    {
+        let resolveGum;
+        const gumPromise = new Promise((resolve) => {
+            resolveGum = resolve;
+        });
+        const videoTrack = fakeTrack();
+        const stream = { getTracks: () => [videoTrack], getVideoTracks: () => [videoTrack] };
+        const { LiveVideoManager } = loadScript("live-media-manager.js", ["LiveVideoManager"], {
+            navigator: {
+                mediaDevices: {
+                    getUserMedia: () => gumPromise,
+                },
+            },
+        });
+        const video = new LiveVideoManager(null, null);
+        const startPromise = video.startWebcam({ sendFrames: false });
+        Object.defineProperty(video, "generation", {
+            configurable: true,
+            get() {
+                throw new Error("webcam generation getter boom");
+            },
+        });
+        resolveGum(stream);
+        await assert.rejects(startPromise, /webcam generation getter boom/);
+        assert.equal(videoTrack.readyState, "ended", "granted camera track stopped on generation getter throw");
+        assert.equal(video.stream, null, "stream not attached");
+    }
+
+    // 1b. LiveVideoManager.startWebcam(): throwing this.generation getter when getUserMedia()
+    //     rejects preserves the original getUserMedia() error instead of masking it.
+    {
+        let rejectGum;
+        const gumPromise = new Promise((_, reject) => {
+            rejectGum = reject;
+        });
+        const { LiveVideoManager } = loadScript("live-media-manager.js", ["LiveVideoManager"], {
+            navigator: {
+                mediaDevices: {
+                    getUserMedia: () => gumPromise,
+                },
+            },
+        });
+        const video = new LiveVideoManager(null, null);
+        const startPromise = video.startWebcam({ sendFrames: false });
+        Object.defineProperty(video, "generation", {
+            configurable: true,
+            get() {
+                throw new Error("webcam catch generation getter boom");
+            },
+        });
+        rejectGum(new Error("camera permission denied"));
+        await assert.rejects(startPromise, /camera permission denied/);
+    }
+
+    // 2. LiveAudioInputManager.connectMicrophone(): throwing this.processor or this.stream
+    //    getters inside onprocessorerror, port.onmessage, and onTrackEnded do not throw uncaught.
+    {
+        const processors = [];
+        const intervals = [];
+        const audioTrack = fakeTrack();
+        const stream = { getTracks: () => [audioTrack], getAudioTracks: () => [audioTrack] };
+        class FakeAudioContext {
+            constructor() {
+                this.state = "running";
+                this.audioWorklet = { addModule: async () => {} };
+            }
+            createMediaStreamSource() {
+                return { connect() {} };
+            }
+            close() {
+                this.state = "closed";
+                return Promise.resolve();
+            }
+        }
+        class FakeAudioWorkletNode {
+            constructor() {
+                this.port = { onmessage: null, postMessage() {} };
+                this.onprocessorerror = null;
+                processors.push(this);
+            }
+            disconnect() {}
+        }
+        const { LiveAudioInputManager } = loadScript("live-media-manager.js", ["LiveAudioInputManager"], {
+            AudioContext: FakeAudioContext,
+            AudioWorkletNode: FakeAudioWorkletNode,
+            navigator: {
+                mediaDevices: {
+                    getUserMedia: async () => stream,
+                },
+            },
+            setInterval(fn) {
+                const id = intervals.length + 1;
+                intervals.push(fn);
+                return id;
+            },
+            clearInterval() {},
+        });
+
+        const mic = new LiveAudioInputManager();
+        let failedCalls = 0;
+        let endedCalls = 0;
+        let chunkCalls = 0;
+        mic.onMicrophoneFailed = () => {
+            failedCalls++;
+        };
+        mic.onMicrophoneEnded = () => {
+            endedCalls++;
+        };
+        mic.onNewAudioRecordingChunk = () => {
+            chunkCalls++;
+        };
+
+        await mic.connectMicrophone();
+        assert.equal(processors.length, 1);
+        const proc = processors[0];
+
+        Object.defineProperty(mic, "processor", {
+            configurable: true,
+            get() {
+                throw new Error("processor getter boom");
+            },
+        });
+        Object.defineProperty(mic, "stream", {
+            configurable: true,
+            get() {
+                throw new Error("stream getter boom");
+            },
+        });
+
+        assert.doesNotThrow(() => proc.onprocessorerror(new Error("worklet boom")));
+        assert.equal(failedCalls, 0, "unreadable this.processor skips onMicrophoneFailed");
+
+        assert.doesNotThrow(() => proc.port.onmessage({ data: new Int16Array([100, 200]) }));
+        assert.equal(mic.pcmData.length, 0, "unreadable this.processor skips buffering PCM");
+        assert.equal(chunkCalls, 0, "unreadable this.processor skips chunk callback");
+
+        assert.doesNotThrow(() => audioTrack.end());
+        assert.equal(endedCalls, 0, "unreadable this.stream skips onMicrophoneEnded");
+
+        mic.disconnectMicrophone();
+    }
+
+    // 3a. G3RtcWebRtcManager.attachVideoStream(): throwing this.videoGeneration getter in catch
+    //     rolls back this.videoTrack and preserves the original _replaceTrack() error.
+    {
+        const { G3RtcWebRtcManager } = loadScript("live-media-manager.js", ["G3RtcWebRtcManager"], {});
+        const rtc = new G3RtcWebRtcManager(null);
+        let rejectReplace;
+        rtc.videoSender = {
+            replaceTrack: () =>
+                new Promise((_, reject) => {
+                    rejectReplace = reject;
+                }),
+        };
+        const track = fakeTrack();
+        const stream = { getVideoTracks: () => [track] };
+        const attachPromise = rtc.attachVideoStream(stream);
+        assert.equal(rtc.videoTrack, track);
+        Object.defineProperty(rtc, "videoGeneration", {
+            configurable: true,
+            get() {
+                throw new Error("videoGeneration getter boom");
+            },
+        });
+        rejectReplace(new Error("replaceTrack failed"));
+        await assert.rejects(attachPromise, /replaceTrack failed/);
+        assert.equal(rtc.videoTrack, null, "failed track rolled back even when videoGeneration throws");
+    }
+
+    // 3b. G3RtcWebRtcManager.attachVideoStream(): throwing this.videoTrack getter, throwing
+    //     setter, or frozen instance in catch does not mask the original _replaceTrack() error.
+    for (const mode of ["getter", "setter", "frozen"]) {
+        const { G3RtcWebRtcManager } = loadScript("live-media-manager.js", ["G3RtcWebRtcManager"], {});
+        const rtc = new G3RtcWebRtcManager(null);
+        let rejectReplace;
+        rtc.videoSender = {
+            replaceTrack: () =>
+                new Promise((_, reject) => {
+                    rejectReplace = reject;
+                }),
+        };
+        const track = fakeTrack();
+        const stream = { getVideoTracks: () => [track] };
+        const attachPromise = rtc.attachVideoStream(stream);
+        if (mode === "getter") {
+            Object.defineProperty(rtc, "videoTrack", {
+                configurable: true,
+                get() {
+                    throw new Error("videoTrack getter boom");
+                },
+            });
+        } else if (mode === "setter") {
+            let stored = track;
+            Object.defineProperty(rtc, "videoTrack", {
+                configurable: true,
+                get() {
+                    return stored;
+                },
+                set() {
+                    throw new Error("videoTrack setter boom");
+                },
+            });
+        } else {
+            Object.freeze(rtc);
+        }
+        rejectReplace(new Error(`replaceTrack ${mode} boom`));
+        await assert.rejects(attachPromise, new RegExp(`replaceTrack ${mode} boom`));
+    }
+
+    // 3c. G3RtcWebRtcManager.attachVideoStream(): superseded catch reads videoGeneration once,
+    //     returns cleanly without touching videoTrack, and throwing videoSender rolls back videoTrack.
+    {
+        const { G3RtcWebRtcManager } = loadScript("live-media-manager.js", ["G3RtcWebRtcManager"], {});
+        const rtc = new G3RtcWebRtcManager(null);
+        let rejectReplace;
+        rtc.videoSender = {
+            replaceTrack: () =>
+                new Promise((_, reject) => {
+                    rejectReplace = reject;
+                }),
+        };
+        const track1 = fakeTrack();
+        const attachPromise = rtc.attachVideoStream({ getVideoTracks: () => [track1] });
+        let genReads = 0;
+        let videoTrackReads = 0;
+        const newerTrack = fakeTrack();
+        Object.defineProperty(rtc, "videoGeneration", {
+            configurable: true,
+            get() {
+                genReads++;
+                return 2; // Superseded
+            },
+        });
+        Object.defineProperty(rtc, "videoTrack", {
+            configurable: true,
+            get() {
+                videoTrackReads++;
+                return newerTrack;
+            },
+            set() {
+                throw new Error("must not overwrite newer videoTrack");
+            },
+        });
+        rejectReplace(new Error("stale replaceTrack failure"));
+        await assert.doesNotReject(attachPromise);
+        assert.equal(genReads, 1, "videoGeneration read once in catch");
+        assert.equal(videoTrackReads, 0, "videoTrack untouched when superseded");
+
+        const rtcSenderThrow = new G3RtcWebRtcManager(null);
+        Object.defineProperty(rtcSenderThrow, "videoSender", {
+            configurable: true,
+            get() {
+                throw new Error("videoSender getter boom");
+            },
+        });
+        const track2 = fakeTrack();
+        await assert.rejects(
+            rtcSenderThrow.attachVideoStream({ getVideoTracks: () => [track2] }),
+            /videoSender getter boom/
+        );
+        assert.equal(rtcSenderThrow.videoTrack, null, "videoTrack rolled back when videoSender throws");
+    }
+});

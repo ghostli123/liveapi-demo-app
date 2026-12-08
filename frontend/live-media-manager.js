@@ -1488,7 +1488,7 @@ class LiveAudioInputManager {
             // A worklet that throws is stopped by the browser and sends nothing
             // more, with the mic still on.
             processor.onprocessorerror = (event) => {
-                if (this.processor !== processor) return;
+                if (readTeardownField(() => this.processor) !== processor) return;
                 console.error("The microphone's audio processor stopped:", event);
                 invokeMediaCallback(this, "onMicrophoneFailed");
             };
@@ -1498,7 +1498,7 @@ class LiveAudioInputManager {
             // (Chrome: to once a second, once a minute after 5 minutes hidden), so
             // audio the timer hasn't sent within two intervals is sent from here.
             processor.port.onmessage = (event) => {
-                if (this.processor !== processor) return;
+                if (readTeardownField(() => this.processor) !== processor) return;
                 let samples;
                 let length;
                 let pcmData;
@@ -1544,7 +1544,7 @@ class LiveAudioInputManager {
             source.connect(processor);
 
             onTrackEnded(audioTracks, () => {
-                if (this.stream === stream) {
+                if (readTeardownField(() => this.stream) === stream) {
                     invokeMediaCallback(this, "onMicrophoneEnded");
                 }
             });
@@ -2142,10 +2142,23 @@ class LiveVideoManager extends LiveFrameSource {
             });
         } catch (error) {
             // Abandoned (e.g. by a device change); the caller would stop the newer camera.
-            if (generation !== this.generation) return false;
+            let superseded = false;
+            try {
+                superseded = generation !== this.generation;
+            } catch {
+                // Treat unreadable generation as still current so the error surfaces.
+            }
+            if (superseded) return false;
             throw error;
         }
-        if (generation !== this.generation) {
+        let currentGeneration;
+        try {
+            currentGeneration = this.generation;
+        } catch (error) {
+            stopStreamTracks(stream, "video");
+            throw error;
+        }
+        if (generation !== currentGeneration) {
             // stopWebcam() was called while waiting for the camera.
             stopStreamTracks(stream, "video");
             return false;
@@ -4154,17 +4167,27 @@ class G3RtcWebRtcManager {
         const generation = ++this.videoGeneration;
         // Remembered so a renegotiated session (resumption) keeps sending it.
         this.videoTrack = track;
-        const videoSender = this.videoSender;
-        if (videoSender) {
-            try {
+        try {
+            const videoSender = this.videoSender;
+            if (videoSender) {
                 await this._replaceTrack(videoSender, track);
-            } catch (error) {
-                if (this.videoTrack === track && generation === this.videoGeneration) {
+            }
+        } catch (error) {
+            let superseded = false;
+            try {
+                superseded = generation !== this.videoGeneration;
+            } catch {
+                // Treat unreadable generation as still current so the error surfaces.
+            }
+            if (superseded) return;
+            try {
+                if (this.videoTrack === track) {
                     this.videoTrack = null;
                 }
-                if (generation !== this.videoGeneration) return;
-                throw error;
+            } catch {
+                // Best effort; still surface the attach error below.
             }
+            throw error;
         }
     }
 
