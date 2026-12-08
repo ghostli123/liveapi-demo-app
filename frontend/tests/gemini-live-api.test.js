@@ -14190,3 +14190,265 @@ test("_teardownSessionQuietly() isolates throwing _teardownSession overrides acr
         assert.match(errors[0], /idle arm boom/);
     }
 });
+
+test("webSocket.onclose and SETUP COMPLETE isolate throwing teardown helper overrides with prototype fallbacks", async () => {
+    const unhandled = [];
+    const onUnhandled = (reason) => unhandled.push(reason);
+    process.on("unhandledRejection", onUnhandled);
+
+    const makeHarness = () => {
+        const sockets = [];
+        const clearedTimeouts = [];
+        const clearedIntervals = [];
+        let nextTimerId = 1;
+        let nextIntervalId = 1;
+        class LocalWebSocket {
+            constructor(url) {
+                this.url = url;
+                this.readyState = LocalWebSocket.OPEN;
+                this.closed = false;
+                sockets.push(this);
+            }
+            send() {}
+            close() {
+                this.closed = true;
+                this.readyState = LocalWebSocket.CLOSED;
+            }
+        }
+        LocalWebSocket.CONNECTING = 0;
+        LocalWebSocket.OPEN = 1;
+        LocalWebSocket.CLOSING = 2;
+        LocalWebSocket.CLOSED = 3;
+
+        const { GeminiLiveAPI: Api } = loadScript("gemini-live-api.js", ["GeminiLiveAPI"], {
+            WebSocket: LocalWebSocket,
+            setTimeout: () => nextTimerId++,
+            clearTimeout: (id) => clearedTimeouts.push(id),
+            setInterval: () => nextIntervalId++,
+            clearInterval: (id) => clearedIntervals.push(id),
+        });
+        return { Api, sockets, clearedTimeouts, clearedIntervals };
+    };
+
+    const installHostile = (target, prop, mode) => {
+        if (mode === "throw") {
+            target[prop] = () => {
+                throw new Error(`${prop} override boom`);
+            };
+        } else if (mode === "getter") {
+            Object.defineProperty(target, prop, {
+                configurable: true,
+                get() {
+                    throw new Error(`${prop} getter boom`);
+                },
+            });
+        } else {
+            target[prop] = null;
+        }
+    };
+
+    try {
+        // 1. onReceiveMessage() SETUP COMPLETE isolates throwing/getter/non-function clearSetupTimer overrides.
+        for (const mode of ["throw", "getter", "null"]) {
+            const { Api, sockets, clearedTimeouts } = makeHarness();
+            const api = new Api("ws://x/ws", "/api/control", "/api/post_endpoint");
+            api.transportMode = "websocket";
+            api.setupWebSocketToService();
+            const ws = sockets[0];
+            const setupTimerId = api.setupTimer;
+            assert.notEqual(setupTimerId, null);
+            let started = 0;
+            const responses = [];
+            api.onConnectionStarted = () => started++;
+            api.onReceiveResponse = (m) => responses.push(m.type);
+            installHostile(api, "clearSetupTimer", mode);
+
+            assert.doesNotThrow(() =>
+                ws.onmessage({ data: JSON.stringify({ setupComplete: {} }) })
+            );
+            assert.equal(api.setupTimer, null, `mode=${mode}: setupTimer cleared`);
+            assert.ok(clearedTimeouts.includes(setupTimerId), `mode=${mode}: clearTimeout called`);
+            assert.equal(api.isSetupComplete, true, `mode=${mode}: setup marked complete`);
+            assert.equal(started, 1, `mode=${mode}: onConnectionStarted ran`);
+            assert.deepEqual(responses, ["SETUP COMPLETE"], `mode=${mode}: onReceiveResponse ran`);
+        }
+
+        // 1b. Non-throwing clearSetupTimer override that disconnects stops SETUP COMPLETE before setting isSetupComplete.
+        {
+            const { Api, sockets } = makeHarness();
+            const api = new Api("ws://x/ws", "/api/control", "/api/post_endpoint");
+            api.transportMode = "websocket";
+            api.setupWebSocketToService();
+            const ws = sockets[0];
+            let started = 0;
+            api.onConnectionStarted = () => started++;
+            api.clearSetupTimer = function () {
+                this.disconnect();
+            };
+            assert.doesNotThrow(() =>
+                ws.onmessage({ data: JSON.stringify({ setupComplete: {} }) })
+            );
+            assert.equal(api.isSetupComplete, false);
+            assert.equal(started, 0);
+        }
+
+        // 2. webSocket.onclose (non-resumable) isolates each teardown helper across throw/getter/null modes.
+        const helpers = [
+            "clearSetupTimer",
+            "stopUpdateBandwidthUsage",
+            "clearIdleTimer",
+            "_closeWebRtcManager",
+        ];
+        for (const helper of helpers) {
+            for (const mode of ["throw", "getter", "null"]) {
+                const { Api, sockets, clearedTimeouts, clearedIntervals } = makeHarness();
+                const api = new Api("ws://x/ws", "/api/control", "/api/post_endpoint");
+                api.transportMode = "webrtc";
+                api.idleTimeoutMs = 60_000;
+                const rtcCloseCalls = [];
+                api.webRtcManager = {
+                    close(opts) {
+                        rtcCloseCalls.push(opts);
+                    },
+                };
+                api.setupWebSocketToService();
+                const ws = sockets[0];
+                api.updateBandwidthUsage();
+                const setupTimerId = api.setupTimer;
+                const intervalId = api.intervalId;
+                api.startIdleTimer();
+                const idleTimerId = api.idleTimer;
+                assert.notEqual(setupTimerId, null);
+                assert.notEqual(intervalId, null);
+                assert.notEqual(idleTimerId, null);
+
+                const errors = [];
+                api.onErrorMessage = (msg) => errors.push(msg);
+                installHostile(api, helper, mode);
+
+                assert.doesNotThrow(() => ws.onclose({ code: 1006, reason: "" }));
+                assert.equal(api.setupTimer, null, `${helper}/${mode}: setupTimer cleared`);
+                assert.equal(api.intervalId, null, `${helper}/${mode}: intervalId cleared`);
+                assert.equal(api.idleTimer, null, `${helper}/${mode}: idleTimer cleared`);
+                assert.equal(api.lastActivityAt, null, `${helper}/${mode}: lastActivityAt cleared`);
+                assert.ok(clearedTimeouts.includes(setupTimerId), `${helper}/${mode}: setup timer cleared`);
+                assert.ok(clearedIntervals.includes(intervalId), `${helper}/${mode}: bandwidth interval cleared`);
+                assert.ok(clearedTimeouts.includes(idleTimerId), `${helper}/${mode}: idle timer cleared`);
+                assert.deepEqual(
+                    JSON.parse(JSON.stringify(rtcCloseCalls)),
+                    [{ keepLocalMedia: false, markClosed: true }],
+                    `${helper}/${mode}: webRtcManager closed`
+                );
+                assert.equal(errors.length, 1, `${helper}/${mode}: onErrorMessage called`);
+            }
+        }
+
+        // 2b. All four teardown helpers throwing simultaneously in webSocket.onclose still finishes full cleanup.
+        {
+            const { Api, sockets, clearedTimeouts, clearedIntervals } = makeHarness();
+            const api = new Api("ws://x/ws", "/api/control", "/api/post_endpoint");
+            api.transportMode = "webrtc";
+            api.idleTimeoutMs = 60_000;
+            const rtcCloseCalls = [];
+            api.webRtcManager = { close: (opts) => rtcCloseCalls.push(opts) };
+            api.setupWebSocketToService();
+            const ws = sockets[0];
+            api.updateBandwidthUsage();
+            const setupTimerId = api.setupTimer;
+            const intervalId = api.intervalId;
+            api.startIdleTimer();
+            const idleTimerId = api.idleTimer;
+            const errors = [];
+            api.onErrorMessage = (msg) => errors.push(msg);
+            for (const helper of helpers) {
+                installHostile(api, helper, "throw");
+            }
+
+            assert.doesNotThrow(() => ws.onclose({ code: 1006, reason: "" }));
+            assert.ok(clearedTimeouts.includes(setupTimerId));
+            assert.ok(clearedIntervals.includes(intervalId));
+            assert.ok(clearedTimeouts.includes(idleTimerId));
+            assert.deepEqual(JSON.parse(JSON.stringify(rtcCloseCalls)), [
+                { keepLocalMedia: false, markClosed: true },
+            ]);
+            assert.equal(errors.length, 1);
+        }
+
+        // 2c. Unoverridden stopUpdateBandwidthUsage whose _setBandwidthText throws does not escape onclose or double-run.
+        {
+            const { Api, sockets, clearedIntervals } = makeHarness();
+            const api = new Api("ws://x/ws", "/api/control", "/api/post_endpoint");
+            api.transportMode = "websocket";
+            api.idleTimeoutMs = 60_000;
+            api.setupWebSocketToService();
+            const ws = sockets[0];
+            const intervalId = api.intervalId;
+            api.startIdleTimer();
+            let setBandwidthCalls = 0;
+            api._setBandwidthText = () => {
+                setBandwidthCalls++;
+                throw new Error("bandwidth text boom");
+            };
+            const errors = [];
+            api.onErrorMessage = (msg) => errors.push(msg);
+
+            assert.doesNotThrow(() => ws.onclose({ code: 1006, reason: "" }));
+            assert.equal(setBandwidthCalls, 1);
+            assert.ok(clearedIntervals.includes(intervalId));
+            assert.equal(api.idleTimer, null);
+            assert.equal(errors.length, 1);
+        }
+
+        // 3. webSocket.onclose resumable 1001 failure path isolates throwing clearIdleTimer and _closeWebRtcManager.
+        for (const helper of ["clearIdleTimer", "_closeWebRtcManager"]) {
+            for (const mode of ["throw", "getter", "null"]) {
+                for (const asyncReject of [false, true]) {
+                    const { Api, sockets, clearedTimeouts } = makeHarness();
+                    const api = new Api("ws://x/ws", "/api/control", "/api/post_endpoint");
+                    api.transportMode = "webrtc";
+                    api.idleTimeoutMs = 60_000;
+                    api.setResumption(true);
+                    api.latestResumptionHandle = "handle-1";
+                    const rtcCloseCalls = [];
+                    api.webRtcManager = { close: (opts) => rtcCloseCalls.push(opts) };
+                    api.setupWebSocketToService();
+                    const ws = sockets[0];
+                    api.isSetupComplete = true;
+                    api.startIdleTimer();
+                    const idleTimerId = api.idleTimer;
+                    api.onReconnectNeeded = () => {
+                        if (asyncReject) return Promise.reject(new Error("resume async boom"));
+                        throw new Error("resume sync boom");
+                    };
+                    const errors = [];
+                    api.onErrorMessage = (msg) => errors.push(msg);
+                    installHostile(api, helper, mode);
+
+                    assert.doesNotThrow(() => ws.onclose({ code: 1001, reason: "restarting" }));
+                    if (asyncReject) {
+                        await Promise.resolve();
+                        await Promise.resolve();
+                    }
+                    assert.equal(api.idleTimer, null, `${helper}/${mode}/${asyncReject}: idleTimer cleared`);
+                    assert.ok(clearedTimeouts.includes(idleTimerId), `${helper}/${mode}/${asyncReject}: idle timer cleared`);
+                    assert.equal(api.lastActivityAt, null, `${helper}/${mode}/${asyncReject}: lastActivityAt cleared`);
+                    assert.deepEqual(
+                        JSON.parse(JSON.stringify(rtcCloseCalls)),
+                        [
+                            { keepLocalMedia: true, markClosed: true },
+                            { markClosed: true },
+                        ],
+                        `${helper}/${mode}/${asyncReject}: webRtcManager closed with keepLocalMedia then full close`
+                    );
+                    assert.equal(errors.length, 1, `${helper}/${mode}/${asyncReject}: onErrorMessage called`);
+                    assert.match(errors[0], /^Could not resume the session: resume /);
+                }
+            }
+        }
+
+        await new Promise((r) => setImmediate(r));
+        assert.equal(unhandled.length, 0, `unexpected unhandled rejections: ${unhandled.map(String).join(", ")}`);
+    } finally {
+        process.off("unhandledRejection", onUnhandled);
+    }
+});

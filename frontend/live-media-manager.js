@@ -818,7 +818,27 @@ class LiveAudioOutputManager {
                 outputChannelCount: [1],
             });
             try {
-                workletNode.onprocessorerror = (event) => this.processorFailed(workletNode, event);
+                workletNode.onprocessorerror = (event) => {
+                    const fallback = LiveAudioOutputManager.prototype.processorFailed;
+                    /** @type {unknown} */
+                    let called = null;
+                    try {
+                        const handler = this.processorFailed;
+                        if (typeof handler !== "function") {
+                            throw new TypeError("processorFailed is not a function");
+                        }
+                        called = handler;
+                        handler.call(this, workletNode, event);
+                    } catch {
+                        if (called !== fallback && typeof fallback === "function") {
+                            try {
+                                fallback.call(this, workletNode, event);
+                            } catch {
+                                // Best effort; never let processor failure handling escape the callback.
+                            }
+                        }
+                    }
+                };
                 workletNode.connect(audioContext.destination);
                 this.workletNode = workletNode;
                 this.startedAt = performance.now();

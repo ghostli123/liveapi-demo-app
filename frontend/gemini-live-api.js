@@ -733,6 +733,36 @@ function recordWebRtcClose(instance) {
 }
 
 /**
+ * Invokes a teardown helper on `instance`, falling back to the prototype
+ * implementation if the property has a throwing getter, is not a function, or
+ * throws, so remaining teardown and error reporting still run.
+ * @param {GeminiLiveAPI} instance
+ * @param {"clearSetupTimer" | "stopUpdateBandwidthUsage" | "clearIdleTimer" | "_closeWebRtcManager"} methodName
+ * @param {unknown[]} args
+ */
+function runGeminiTeardownMethod(instance, methodName, ...args) {
+    const fallback = /** @type {any} */ (GeminiLiveAPI.prototype)[methodName];
+    /** @type {unknown} */
+    let called = null;
+    try {
+        const method = /** @type {any} */ (instance)[methodName];
+        if (typeof method !== "function") {
+            throw new TypeError(`${methodName} is not a function`);
+        }
+        called = method;
+        method.apply(instance, args);
+    } catch {
+        if (called !== fallback && typeof fallback === "function") {
+            try {
+                fallback.apply(instance, args);
+            } catch {
+                // Best effort; never let a teardown failure abort remaining cleanup.
+            }
+        }
+    }
+}
+
+/**
  * Main Client API class for interacting with Gemini Live Realtime connections.
  * Manages WebSocket connections, HTTP backend control requests, tool declarations,
  * and real-time bandwidth statistics.
@@ -2134,7 +2164,8 @@ class GeminiLiveAPI {
         for (const message of events) {
             if (!isCurrent()) return;
             if (message.type === "SETUP COMPLETE") {
-                this.clearSetupTimer();
+                runGeminiTeardownMethod(this, "clearSetupTimer");
+                if (!isCurrent()) return;
                 try {
                     this.isSetupComplete = true;
                 } catch (error) {
@@ -2361,8 +2392,8 @@ class GeminiLiveAPI {
                 } catch {
                     // Best effort on frozen/hostile instances.
                 }
-                this.clearSetupTimer();
-                this.stopUpdateBandwidthUsage();
+                runGeminiTeardownMethod(this, "clearSetupTimer");
+                runGeminiTeardownMethod(this, "stopUpdateBandwidthUsage");
                 if (!opened) {
                     // The handshake failed (e.g. a proxy that drops upgrades), so
                     // the server may still hold the record waiting for it.
@@ -2384,7 +2415,7 @@ class GeminiLiveAPI {
                     }
                 }
                 if (!resumable) {
-                    this.clearIdleTimer();
+                    runGeminiTeardownMethod(this, "clearIdleTimer");
                     try {
                         this.lastActivityAt = null;
                     } catch {
@@ -2392,7 +2423,7 @@ class GeminiLiveAPI {
                     }
                 }
                 const isWebRtc = readErrorProp(this, "transportMode") === "webrtc";
-                this._closeWebRtcManager({
+                runGeminiTeardownMethod(this, "_closeWebRtcManager", {
                     keepLocalMedia: resumable,
                     markClosed: isWebRtc,
                 });
@@ -2415,13 +2446,13 @@ class GeminiLiveAPI {
                             ) {
                                 return;
                             }
-                            this.clearIdleTimer();
+                            runGeminiTeardownMethod(this, "clearIdleTimer");
                             try {
                                 this.lastActivityAt = null;
                             } catch {
                                 // Best effort on frozen/hostile instances.
                             }
-                            this._closeWebRtcManager({
+                            runGeminiTeardownMethod(this, "_closeWebRtcManager", {
                                 markClosed: isWebRtc,
                             });
                             this._reportError(

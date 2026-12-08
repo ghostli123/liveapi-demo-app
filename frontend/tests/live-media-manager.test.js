@@ -22763,3 +22763,127 @@ test("setInterval callbacks guard throwing accessors and overrides in LiveAudioI
         process.off("unhandledRejection", onUnhandled);
     }
 });
+
+test("LiveAudioOutputManager onprocessorerror isolates throwing, non-function, and getter-throwing processorFailed overrides with prototype fallback", async () => {
+    const makeHarness = ({ consoleError = () => {} } = {}) => {
+        let createdCtx = null;
+        let createdNode = null;
+        const { LiveAudioOutputManager } = loadScript("live-media-manager.js", ["LiveAudioOutputManager"], {
+            AudioContext: class {
+                constructor() {
+                    this.state = "running";
+                    this.destination = {};
+                    this.closed = 0;
+                    this.audioWorklet = { addModule: async () => {} };
+                    createdCtx = this;
+                }
+                close() {
+                    this.closed++;
+                    this.state = "closed";
+                    return Promise.resolve();
+                }
+            },
+            AudioWorkletNode: class {
+                constructor() {
+                    this.port = { postMessage() {} };
+                    this.disconnected = false;
+                    createdNode = this;
+                }
+                connect() {}
+                disconnect() {
+                    this.disconnected = true;
+                }
+            },
+            console: {
+                log() {},
+                warn() {},
+                error: consoleError,
+            },
+        });
+        return {
+            LiveAudioOutputManager,
+            getCtx: () => createdCtx,
+            getNode: () => createdNode,
+        };
+    };
+
+    for (const mode of ["throw", "getter", "null"]) {
+        const { LiveAudioOutputManager, getCtx, getNode } = makeHarness();
+        const out = new LiveAudioOutputManager();
+        const playerErrors = [];
+        out.onPlayerError = (msg) => playerErrors.push(msg);
+        await out.initializeAudioContext();
+        const ctx = getCtx();
+        const node = getNode();
+
+        if (mode === "throw") {
+            out.processorFailed = () => {
+                throw new Error("processorFailed override boom");
+            };
+        } else if (mode === "getter") {
+            Object.defineProperty(out, "processorFailed", {
+                configurable: true,
+                get() {
+                    throw new Error("processorFailed getter boom");
+                },
+            });
+        } else {
+            out.processorFailed = null;
+        }
+
+        assert.doesNotThrow(() => node.onprocessorerror({ message: "worklet crash" }));
+        assert.equal(node.disconnected, true, `mode=${mode}: node disconnected`);
+        assert.equal(ctx.closed, 1, `mode=${mode}: AudioContext closed`);
+        assert.equal(out.audioContext, null, `mode=${mode}: audioContext cleared`);
+        assert.equal(out.workletNode, null, `mode=${mode}: workletNode cleared`);
+        assert.equal(out.ready, null, `mode=${mode}: ready cleared`);
+        assert.notEqual(out.failed, null, `mode=${mode}: failed backoff armed`);
+        assert.equal(playerErrors.length, 1, `mode=${mode}: onPlayerError notified`);
+    }
+
+    // One-shot non-throwing processorFailed override runs once with bound `this` and skips prototype fallback.
+    {
+        const { LiveAudioOutputManager, getCtx, getNode } = makeHarness();
+        const out = new LiveAudioOutputManager();
+        await out.initializeAudioContext();
+        const ctx = getCtx();
+        const node = getNode();
+        let reads = 0;
+        const calls = [];
+        Object.defineProperty(out, "processorFailed", {
+            configurable: true,
+            get() {
+                reads++;
+                if (reads > 1) throw new Error("unexpected second processorFailed read");
+                return function (w, ev) {
+                    calls.push({ self: this, w, ev });
+                };
+            },
+        });
+        const event = { message: "custom" };
+        assert.doesNotThrow(() => node.onprocessorerror(event));
+        assert.equal(reads, 1);
+        assert.equal(calls.length, 1);
+        assert.equal(calls[0].self, out);
+        assert.equal(calls[0].w, node);
+        assert.equal(calls[0].ev, event);
+        assert.equal(ctx.closed, 0);
+        assert.equal(out.workletNode, node);
+    }
+
+    // If prototype processorFailed itself throws (e.g. console.error throws), onprocessorerror does not escape or loop.
+    {
+        let errorCalls = 0;
+        const { LiveAudioOutputManager, getNode } = makeHarness({
+            consoleError: () => {
+                errorCalls++;
+                throw new Error("console.error boom");
+            },
+        });
+        const out = new LiveAudioOutputManager();
+        await out.initializeAudioContext();
+        const node = getNode();
+        assert.doesNotThrow(() => node.onprocessorerror({ message: "crash" }));
+        assert.equal(errorCalls, 1);
+    }
+});
