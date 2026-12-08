@@ -2584,24 +2584,43 @@ class LiveVideoOutputManager {
             this.mediaSource = mediaSource;
             this.objectUrl = objectUrl;
             mediaSource.addEventListener('sourceopen', () => {
-                if (
-                    this.mediaSource !== mediaSource ||
-                    this.sourceBuffer ||
-                    this.playbackFailed ||
-                    this.unplayableDetail
-                ) {
+                try {
+                    if (
+                        this.mediaSource !== mediaSource ||
+                        this.sourceBuffer ||
+                        this.playbackFailed ||
+                        this.unplayableDetail
+                    ) {
+                        return;
+                    }
+                } catch (e) {
+                    console.warn("sourceopen state check warning:", e);
                     return;
                 }
                 try {
                     const sourceBuffer = mediaSource.addSourceBuffer(codec);
                     sourceBuffer.addEventListener('updateend', () => {
-                        if (this.sourceBuffer === sourceBuffer) this.processQueue();
+                        if (readTeardownField(() => this.sourceBuffer) !== sourceBuffer) return;
+                        try {
+                            this.processQueue();
+                        } catch (e) {
+                            console.warn("updateend processQueue warning:", e);
+                        }
                     });
                     this.sourceBuffer = sourceBuffer;
                     this.initialized = true;
                     this.processQueue();
                 } catch (e) {
-                    this.markUnplayable(`Error adding source buffer: ${formatMediaError(e)}`);
+                    const detail = `Error adding source buffer: ${formatMediaError(e)}`;
+                    try {
+                        this.markUnplayable(detail);
+                    } catch (markErr) {
+                        try {
+                            LiveVideoOutputManager.prototype.markUnplayable.call(this, detail);
+                        } catch {
+                            console.error(detail, markErr);
+                        }
+                    }
                 }
             });
             mediaSource.addEventListener('error', e => console.error('MediaSource error', e));
@@ -2629,7 +2648,12 @@ class LiveVideoOutputManager {
             throw e;
         }
         playVideoElement(video, (err) => {
-            if (this.mediaSource !== mediaSource || this.playbackFailed) return;
+            try {
+                if (this.mediaSource !== mediaSource || this.playbackFailed) return;
+            } catch (readErr) {
+                console.warn("playVideoElement state check warning:", readErr);
+                return;
+            }
             if (mediaErrorName(err) === "NotAllowedError") {
                 invokeMediaCallback(this, "onAutoplayBlocked");
             }
@@ -2705,8 +2729,8 @@ class LiveVideoOutputManager {
         // After a pause (or blocked autoplay) the playhead is behind the
         // stream; jump to the live edge instead of playing stale video.
         addVideoListener('play', () => {
-            if (this.playbackFailed) return;
             try {
+                if (this.playbackFailed) return;
                 const sourceBuffer = this.sourceBuffer;
                 if (!sourceBuffer || video.srcObject) return;
                 const buffered = sourceBuffer.buffered;

@@ -21830,3 +21830,250 @@ test("MicLevelMeter onFrame and LiveFrameSource/G3RtcWebRtcManager onTrackEnded 
         assert.equal(micEndedCalls, 0, "unreadable this.micStream treated as stale and skips onMicrophoneEnded");
     }
 });
+
+test("LiveVideoOutputManager sourceopen, updateend, playVideoElement, and play callbacks guard throwing accessors", async () => {
+    const createHarness = ({ addSourceBufferError = null, playBehavior = "resolve" } = {}) => {
+        const msListeners = {};
+        const sbListeners = {};
+        const videoListeners = {};
+        const errors = [];
+        const warnings = [];
+        let addSourceBufferCalls = 0;
+        let rejectPlay = null;
+
+        const sourceBuffer = {
+            updating: false,
+            buffered: { length: 1, start: () => 0, end: () => 10 },
+            addEventListener(type, fn) {
+                (sbListeners[type] ||= []).push(fn);
+            },
+            appendBuffer() {},
+        };
+
+        class FakeMediaSource {
+            static isTypeSupported() {
+                return true;
+            }
+            constructor() {
+                this.readyState = "open";
+            }
+            addEventListener(type, fn) {
+                (msListeners[type] ||= []).push(fn);
+            }
+            addSourceBuffer() {
+                addSourceBufferCalls++;
+                if (addSourceBufferError) throw addSourceBufferError;
+                return sourceBuffer;
+            }
+        }
+
+        const videoEl = {
+            style: {},
+            src: "",
+            srcObject: null,
+            currentTime: 0,
+            addEventListener(type, fn) {
+                (videoListeners[type] ||= []).push(fn);
+            },
+            play() {
+                if (playBehavior === "syncThrow") {
+                    const err = new Error("blocked");
+                    err.name = "NotAllowedError";
+                    throw err;
+                }
+                if (playBehavior === "asyncReject") {
+                    return new Promise((_, reject) => {
+                        rejectPlay = reject;
+                    });
+                }
+                return Promise.resolve();
+            },
+        };
+
+        const { LiveVideoOutputManager } = loadScript("live-media-manager.js", ["LiveVideoOutputManager"], {
+            MediaSource: FakeMediaSource,
+            URL: {
+                createObjectURL: () => "blob:video-test",
+                revokeObjectURL: () => {},
+            },
+            document: {
+                getElementById: (id) => (id === "video_player" ? videoEl : null),
+            },
+            console: {
+                log() {},
+                warn: (...args) => warnings.push(args),
+                error: (...args) => errors.push(args),
+            },
+        });
+
+        const mgr = new LiveVideoOutputManager();
+        return {
+            mgr,
+            sourceBuffer,
+            videoEl,
+            warnings,
+            errors,
+            get addSourceBufferCalls() {
+                return addSourceBufferCalls;
+            },
+            fireSourceOpen() {
+                for (const fn of [...(msListeners.sourceopen || [])]) fn();
+            },
+            fireUpdateEnd() {
+                for (const fn of [...(sbListeners.updateend || [])]) fn();
+            },
+            fireVideoPlay() {
+                for (const fn of [...(videoListeners.play || [])]) fn();
+            },
+            rejectPlay(err) {
+                if (rejectPlay) rejectPlay(err);
+            },
+        };
+    };
+
+    // 1a. sourceopen: throwing mediaSource, sourceBuffer, playbackFailed, or unplayableDetail getters
+    //     return cleanly without throwing or calling addSourceBuffer()/markUnplayable().
+    for (const field of ["mediaSource", "sourceBuffer", "playbackFailed", "unplayableDetail"]) {
+        const h = createHarness();
+        let markCalls = 0;
+        h.mgr.markUnplayable = () => {
+            markCalls++;
+        };
+        h.mgr.initMediaSource();
+        Object.defineProperty(h.mgr, field, {
+            configurable: true,
+            get() {
+                throw new Error(`${field} getter boom`);
+            },
+        });
+        assert.doesNotThrow(() => h.fireSourceOpen(), `sourceopen tolerates throwing ${field} getter`);
+        assert.equal(h.addSourceBufferCalls, 0, `${field} throw skips addSourceBuffer`);
+        assert.equal(markCalls, 0, `${field} throw skips markUnplayable`);
+    }
+
+    // 1b. sourceopen catch: throwing markUnplayable override falls back to prototype markUnplayable,
+    //     and a frozen instance (throwing unplayableDetail setter) does not escape uncaught.
+    {
+        const hOverride = createHarness({ addSourceBufferError: new Error("addSB boom") });
+        const playbackErrors = [];
+        hOverride.mgr.onPlaybackError = (msg) => playbackErrors.push(msg);
+        hOverride.mgr.initMediaSource();
+        hOverride.mgr.chunkQueue.push(new ArrayBuffer(4));
+        hOverride.mgr.queuedBytes = 4;
+        hOverride.mgr.markUnplayable = () => {
+            throw new Error("markUnplayable override boom");
+        };
+        assert.doesNotThrow(() => hOverride.fireSourceOpen());
+        assert.ok(
+            typeof hOverride.mgr.unplayableDetail === "string" &&
+                hOverride.mgr.unplayableDetail.includes("addSB boom"),
+            "prototype markUnplayable recorded unplayableDetail"
+        );
+        assert.equal(hOverride.mgr.playbackFailed, true, "prototype markUnplayable triggered failPlayback");
+        assert.equal(playbackErrors.length, 1, "onPlaybackError fired once");
+
+        const hFrozen = createHarness({ addSourceBufferError: new Error("frozen addSB boom") });
+        hFrozen.mgr.initMediaSource();
+        Object.freeze(hFrozen.mgr);
+        assert.doesNotThrow(() => hFrozen.fireSourceOpen(), "frozen instance does not throw out of sourceopen");
+        assert.ok(
+            hFrozen.errors.some((args) => String(args[0]).includes("frozen addSB boom")),
+            "frozen sourceopen error was still logged"
+        );
+    }
+
+    // 2. updateend: throwing this.sourceBuffer getter, throwing processQueue override, and throwing
+    //    this.playbackFailed inside processQueue() do not escape uncaught.
+    {
+        const hSb = createHarness();
+        let processCalls = 0;
+        hSb.mgr.initMediaSource();
+        hSb.fireSourceOpen();
+        hSb.mgr.processQueue = () => {
+            processCalls++;
+        };
+        Object.defineProperty(hSb.mgr, "sourceBuffer", {
+            configurable: true,
+            get() {
+                throw new Error("sourceBuffer getter boom");
+            },
+        });
+        assert.doesNotThrow(() => hSb.fireUpdateEnd());
+        assert.equal(processCalls, 0, "unreadable sourceBuffer skips processQueue");
+
+        const hProcThrow = createHarness();
+        hProcThrow.mgr.initMediaSource();
+        hProcThrow.fireSourceOpen();
+        hProcThrow.mgr.processQueue = () => {
+            throw new Error("processQueue override boom");
+        };
+        assert.doesNotThrow(() => hProcThrow.fireUpdateEnd());
+        assert.ok(
+            hProcThrow.warnings.some((args) => String(args[0]).includes("updateend processQueue warning")),
+            "updateend warning logged for processQueue throw"
+        );
+
+        const hPfThrow = createHarness();
+        hPfThrow.mgr.initMediaSource();
+        hPfThrow.fireSourceOpen();
+        Object.defineProperty(hPfThrow.mgr, "playbackFailed", {
+            configurable: true,
+            get() {
+                throw new Error("playbackFailed getter boom");
+            },
+        });
+        assert.doesNotThrow(() => hPfThrow.fireUpdateEnd());
+        assert.ok(
+            hPfThrow.warnings.some((args) => String(args[0]).includes("updateend processQueue warning")),
+            "updateend warning logged for playbackFailed getter throw inside processQueue"
+        );
+    }
+
+    // 3. playVideoElement error callback: throwing mediaSource or playbackFailed getter on async
+    //    video.play() rejection does not cause an unhandled rejection or fire onAutoplayBlocked.
+    for (const field of ["mediaSource", "playbackFailed"]) {
+        const unhandled = [];
+        const onUnhandled = (reason) => unhandled.push(reason);
+        process.on("unhandledRejection", onUnhandled);
+        try {
+            const h = createHarness({ playBehavior: "asyncReject" });
+            let autoplayBlocked = 0;
+            h.mgr.onAutoplayBlocked = () => {
+                autoplayBlocked++;
+            };
+            h.mgr.initMediaSource();
+            Object.defineProperty(h.mgr, field, {
+                configurable: true,
+                get() {
+                    throw new Error(`play ${field} boom`);
+                },
+            });
+            const err = new Error("Autoplay blocked");
+            err.name = "NotAllowedError";
+            h.rejectPlay(err);
+            await new Promise((r) => setImmediate(r));
+            await new Promise((r) => setTimeout(r, 10));
+            assert.equal(unhandled.length, 0, `no unhandledRejection for throwing ${field} getter`);
+            assert.equal(autoplayBlocked, 0, `throwing ${field} getter does not invoke onAutoplayBlocked`);
+        } finally {
+            process.off("unhandledRejection", onUnhandled);
+        }
+    }
+
+    // 4. attachVideoListeners() "play" listener: throwing this.playbackFailed getter is caught
+    //    inside the listener and leaves video.currentTime untouched.
+    {
+        const h = createHarness();
+        h.mgr.attachVideoListeners(h.videoEl);
+        h.mgr.sourceBuffer = h.sourceBuffer;
+        h.videoEl.currentTime = 0;
+        Object.defineProperty(h.mgr, "playbackFailed", {
+            configurable: true,
+            get() {
+                throw new Error("play listener playbackFailed boom");
+            },
+        });
+        assert.doesNotThrow(() => h.fireVideoPlay());
+        assert.equal(h.videoEl.currentTime, 0, "throwing playbackFailed getter skips live-edge seek");
+    }
+});
