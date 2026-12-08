@@ -733,11 +733,12 @@ function recordWebRtcClose(instance) {
 }
 
 /**
- * Invokes a teardown helper on `instance`, falling back to the prototype
- * implementation if the property has a throwing getter, is not a function, or
- * throws, so remaining teardown and error reporting still run.
+ * Invokes a teardown or bandwidth helper on `instance`, falling back to the
+ * prototype implementation if the property has a throwing getter, is not a
+ * function, or throws, so remaining teardown, bandwidth updates, and error
+ * reporting still run.
  * @param {GeminiLiveAPI} instance
- * @param {"clearSetupTimer" | "stopUpdateBandwidthUsage" | "clearIdleTimer" | "_closeWebRtcManager"} methodName
+ * @param {"clearSetupTimer" | "stopUpdateBandwidthUsage" | "clearIdleTimer" | "_closeWebRtcManager" | "cancelPrepare" | "_setBandwidthText"} methodName
  * @param {unknown[]} args
  */
 function runGeminiTeardownMethod(instance, methodName, ...args) {
@@ -1345,16 +1346,16 @@ class GeminiLiveAPI {
             markClosedOpt === undefined
                 ? readErrorProp(this, "transportMode") === "webrtc"
                 : Boolean(markClosedOpt);
-        this.clearSetupTimer();
-        this.stopUpdateBandwidthUsage();
-        this.clearIdleTimer();
+        runGeminiTeardownMethod(this, "clearSetupTimer");
+        runGeminiTeardownMethod(this, "stopUpdateBandwidthUsage");
+        runGeminiTeardownMethod(this, "clearIdleTimer");
         try {
             this.lastActivityAt = null;
         } catch {
             // Best effort on frozen/hostile instances.
         }
         if (closeWebRtc) {
-            this._closeWebRtcManager({ markClosed });
+            runGeminiTeardownMethod(this, "_closeWebRtcManager", { markClosed });
         }
         const webSocket = readErrorProp(this, "webSocket");
         try {
@@ -1420,19 +1421,30 @@ class GeminiLiveAPI {
      * @returns {boolean} Whether teardown completed without throwing.
      */
     _teardownSessionQuietly(options = undefined) {
+        const fallback = GeminiLiveAPI.prototype._teardownSession;
+        /** @type {unknown} */
+        let called = null;
         try {
+            const method = this._teardownSession;
+            if (typeof method !== "function") {
+                throw new TypeError("_teardownSession is not a function");
+            }
+            called = method;
             if (options === undefined) {
-                this._teardownSession();
+                method.call(this);
             } else {
-                this._teardownSession(options);
+                method.call(this, options);
             }
             return true;
         } catch {
+            if (called === fallback || typeof fallback !== "function") {
+                return false;
+            }
             try {
                 if (options === undefined) {
-                    GeminiLiveAPI.prototype._teardownSession.call(this);
+                    fallback.call(this);
                 } else {
-                    GeminiLiveAPI.prototype._teardownSession.call(this, options);
+                    fallback.call(this, options);
                 }
                 return true;
             } catch {
@@ -1935,12 +1947,8 @@ class GeminiLiveAPI {
         } catch {
             // Best effort on frozen/hostile instances; still cancel prepare and tear down.
         }
-        try {
-            this.cancelPrepare();
-        } catch {
-            // Best effort; still tear down active session resources.
-        }
-        this._teardownSession();
+        runGeminiTeardownMethod(this, "cancelPrepare");
+        this._teardownSessionQuietly();
     }
 
     /**
@@ -2008,11 +2016,7 @@ class GeminiLiveAPI {
             try {
                 this.disconnect();
             } catch {
-                try {
-                    this.cancelPrepare();
-                } catch {
-                    // Best effort on frozen/hostile instances.
-                }
+                runGeminiTeardownMethod(this, "cancelPrepare");
                 this._teardownSessionQuietly();
             }
         };
@@ -2614,8 +2618,8 @@ class GeminiLiveAPI {
                 }
             }
 
-            this._setBandwidthText("upload-speed", uploadSpeed.toFixed(2));
-            this._setBandwidthText("download-speed", downloadSpeed.toFixed(2));
+            runGeminiTeardownMethod(this, "_setBandwidthText", "upload-speed", uploadSpeed.toFixed(2));
+            runGeminiTeardownMethod(this, "_setBandwidthText", "download-speed", downloadSpeed.toFixed(2));
 
             // Reset counters for the next interval
             try {
@@ -2674,7 +2678,7 @@ class GeminiLiveAPI {
             }
         }
         for (const id of ["upload-speed", "download-speed"]) {
-            this._setBandwidthText(id, "0.00");
+            runGeminiTeardownMethod(this, "_setBandwidthText", id, "0.00");
         }
     }
 

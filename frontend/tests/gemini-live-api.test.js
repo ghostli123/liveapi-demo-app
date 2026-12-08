@@ -14384,17 +14384,17 @@ test("webSocket.onclose and SETUP COMPLETE isolate throwing teardown helper over
             const ws = sockets[0];
             const intervalId = api.intervalId;
             api.startIdleTimer();
-            let setBandwidthCalls = 0;
-            api._setBandwidthText = () => {
-                setBandwidthCalls++;
+            const bandwidthIds = [];
+            api._setBandwidthText = (id) => {
+                bandwidthIds.push(id);
                 throw new Error("bandwidth text boom");
             };
             const errors = [];
             api.onErrorMessage = (msg) => errors.push(msg);
 
             assert.doesNotThrow(() => ws.onclose({ code: 1006, reason: "" }));
-            assert.equal(setBandwidthCalls, 1);
-            assert.ok(clearedIntervals.includes(intervalId));
+            assert.deepEqual(bandwidthIds, ["upload-speed", "download-speed"]);
+            assert.deepEqual(clearedIntervals, [intervalId]);
             assert.equal(api.idleTimer, null);
             assert.equal(errors.length, 1);
         }
@@ -14450,5 +14450,351 @@ test("webSocket.onclose and SETUP COMPLETE isolate throwing teardown helper over
         assert.equal(unhandled.length, 0, `unexpected unhandled rejections: ${unhandled.map(String).join(", ")}`);
     } finally {
         process.off("unhandledRejection", onUnhandled);
+    }
+});
+
+test("_teardownSession(), disconnect(), updateBandwidthUsage(), and stopUpdateBandwidthUsage() isolate throwing helper overrides with prototype fallbacks", () => {
+    const makeHarness = () => {
+        const sockets = [];
+        const timeouts = [];
+        const intervals = [];
+        const clearedTimeouts = [];
+        const clearedIntervals = [];
+        const domElements = {
+            "upload-speed": { textContent: "9.99" },
+            "download-speed": { textContent: "8.88" },
+        };
+        let nowMs = 1_000;
+        class LocalWebSocket {
+            constructor(url) {
+                this.url = url;
+                this.readyState = LocalWebSocket.CONNECTING;
+                this.closedWith = null;
+                sockets.push(this);
+            }
+            send() {}
+            close(code) {
+                this.closedWith = code;
+                this.readyState = LocalWebSocket.CLOSED;
+            }
+        }
+        LocalWebSocket.CONNECTING = 0;
+        LocalWebSocket.OPEN = 1;
+        LocalWebSocket.CLOSING = 2;
+        LocalWebSocket.CLOSED = 3;
+
+        const { GeminiLiveAPI: Api } = loadScript("gemini-live-api.js", ["GeminiLiveAPI"], {
+            WebSocket: LocalWebSocket,
+            AbortController,
+            performance: { now: () => nowMs },
+            document: {
+                getElementById: (id) => domElements[id] || null,
+            },
+            setTimeout: (fn, ms) => {
+                const entry = { id: timeouts.length + 1, fn, ms };
+                timeouts.push(entry);
+                return entry.id;
+            },
+            clearTimeout: (id) => clearedTimeouts.push(id),
+            setInterval: (fn, ms) => {
+                const entry = { id: intervals.length + 1, fn, ms };
+                intervals.push(entry);
+                return entry.id;
+            },
+            clearInterval: (id) => clearedIntervals.push(id),
+        });
+        return {
+            Api,
+            sockets,
+            timeouts,
+            intervals,
+            clearedTimeouts,
+            clearedIntervals,
+            domElements,
+            advance: (ms) => {
+                nowMs += ms;
+            },
+        };
+    };
+
+    const installHostile = (target, prop, mode) => {
+        if (mode === "throw") {
+            target[prop] = () => {
+                throw new Error(`${prop} override boom`);
+            };
+        } else if (mode === "getter") {
+            Object.defineProperty(target, prop, {
+                configurable: true,
+                get() {
+                    throw new Error(`${prop} getter boom`);
+                },
+            });
+        } else {
+            target[prop] = null;
+        }
+    };
+
+    const setupActiveApi = (harness) => {
+        const api = new harness.Api("ws://x/ws", "/api/control", "/api/post_endpoint");
+        api.transportMode = "webrtc";
+        api.sessionId = "s-teardown";
+        api.idleTimeoutMs = 60_000;
+        const rtcCloseCalls = [];
+        api.webRtcManager = { close: (opts) => rtcCloseCalls.push(opts) };
+        const abandoned = [];
+        api.abandonSession = (id) => abandoned.push(id);
+        api.setupWebSocketToService();
+        const ws = harness.sockets[0];
+        api.updateBandwidthUsage();
+        api.isSetupComplete = true;
+        api.bytesIn = 2048;
+        api.bytesOut = 1024;
+        api.history = [{ uploadKbps: 1, downloadKbps: 2, totalKbps: 3 }];
+        const setupTimerId = api.setupTimer;
+        const intervalId = api.intervalId;
+        api.startIdleTimer();
+        const idleTimerId = api.idleTimer;
+        assert.notEqual(setupTimerId, null);
+        assert.notEqual(intervalId, null);
+        assert.notEqual(idleTimerId, null);
+        return { api, ws, setupTimerId, intervalId, idleTimerId, rtcCloseCalls, abandoned };
+    };
+
+    // 1. _teardownSession() isolates each teardown helper across throw/getter/null modes and when all four throw.
+    const teardownHelpers = [
+        "clearSetupTimer",
+        "stopUpdateBandwidthUsage",
+        "clearIdleTimer",
+        "_closeWebRtcManager",
+    ];
+    for (const helper of teardownHelpers) {
+        for (const mode of ["throw", "getter", "null"]) {
+            const harness = makeHarness();
+            const { api, ws, setupTimerId, intervalId, idleTimerId, rtcCloseCalls, abandoned } =
+                setupActiveApi(harness);
+            installHostile(api, helper, mode);
+
+            assert.doesNotThrow(() => api._teardownSession(), `${helper}/${mode}`);
+            assert.equal(api.setupTimer, null, `${helper}/${mode}: setupTimer cleared`);
+            assert.equal(api.intervalId, null, `${helper}/${mode}: intervalId cleared`);
+            assert.equal(api.idleTimer, null, `${helper}/${mode}: idleTimer cleared`);
+            assert.equal(api.lastActivityAt, null, `${helper}/${mode}: lastActivityAt cleared`);
+            assert.equal(api.webSocket, null, `${helper}/${mode}: webSocket cleared`);
+            assert.equal(api.isSetupComplete, false, `${helper}/${mode}: isSetupComplete cleared`);
+            assert.equal(api.bytesIn, 0, `${helper}/${mode}: bytesIn reset`);
+            assert.equal(api.bytesOut, 0, `${helper}/${mode}: bytesOut reset`);
+            assert.deepEqual(JSON.parse(JSON.stringify(api.history)), [], `${helper}/${mode}: history reset`);
+            assert.equal(harness.domElements["upload-speed"].textContent, "0.00", `${helper}/${mode}: upload DOM reset`);
+            assert.equal(
+                harness.domElements["download-speed"].textContent,
+                "0.00",
+                `${helper}/${mode}: download DOM reset`
+            );
+            assert.ok(harness.clearedTimeouts.includes(setupTimerId), `${helper}/${mode}: setup timer cleared`);
+            assert.ok(harness.clearedIntervals.includes(intervalId), `${helper}/${mode}: bandwidth interval cleared`);
+            assert.ok(harness.clearedTimeouts.includes(idleTimerId), `${helper}/${mode}: idle timer cleared`);
+            assert.deepEqual(
+                JSON.parse(JSON.stringify(rtcCloseCalls)),
+                [{ markClosed: true }],
+                `${helper}/${mode}: webRtcManager closed`
+            );
+            assert.deepEqual(abandoned, ["s-teardown"], `${helper}/${mode}: CONNECTING session abandoned`);
+            assert.equal(ws.closedWith, 1000, `${helper}/${mode}: WebSocket closed`);
+        }
+    }
+    {
+        const harness = makeHarness();
+        const { api, ws, setupTimerId, intervalId, idleTimerId, rtcCloseCalls, abandoned } =
+            setupActiveApi(harness);
+        for (const helper of teardownHelpers) {
+            installHostile(api, helper, "throw");
+        }
+        assert.doesNotThrow(() => api._teardownSession());
+        assert.ok(harness.clearedTimeouts.includes(setupTimerId));
+        assert.ok(harness.clearedIntervals.includes(intervalId));
+        assert.ok(harness.clearedTimeouts.includes(idleTimerId));
+        assert.deepEqual(JSON.parse(JSON.stringify(rtcCloseCalls)), [{ markClosed: true }]);
+        assert.deepEqual(abandoned, ["s-teardown"]);
+        assert.equal(ws.closedWith, 1000);
+    }
+
+    // 1b. Non-throwing custom teardown overrides run once without invoking prototype fallbacks.
+    {
+        const harness = makeHarness();
+        const { api, setupTimerId, intervalId, idleTimerId, rtcCloseCalls } = setupActiveApi(harness);
+        const called = [];
+        api.clearSetupTimer = () => called.push("clearSetupTimer");
+        api.stopUpdateBandwidthUsage = () => called.push("stopUpdateBandwidthUsage");
+        api.clearIdleTimer = () => called.push("clearIdleTimer");
+        api._closeWebRtcManager = (opts) => called.push(["_closeWebRtcManager", opts.markClosed]);
+
+        assert.doesNotThrow(() => api._teardownSession());
+        assert.deepEqual(called, [
+            "clearSetupTimer",
+            "stopUpdateBandwidthUsage",
+            "clearIdleTimer",
+            ["_closeWebRtcManager", true],
+        ]);
+        assert.equal(api.setupTimer, setupTimerId);
+        assert.equal(api.intervalId, intervalId);
+        assert.equal(api.idleTimer, idleTimerId);
+        assert.deepEqual(rtcCloseCalls, []);
+    }
+
+    // 2. disconnect() falls back to prototype cancelPrepare() and _teardownSession() across throw/getter/null modes.
+    for (const helper of ["cancelPrepare", "_teardownSession"]) {
+        for (const mode of ["throw", "getter", "null"]) {
+            const harness = makeHarness();
+            const { api, ws, setupTimerId, intervalId, idleTimerId, rtcCloseCalls, abandoned } =
+                setupActiveApi(harness);
+            const controller = new AbortController();
+            let cancelResumeCloseCalls = 0;
+            api.prepareController = controller;
+            api.cancelResumeClose = () => {
+                cancelResumeCloseCalls++;
+            };
+            installHostile(api, helper, mode);
+
+            assert.doesNotThrow(() => api.disconnect(), `${helper}/${mode}`);
+            assert.equal(controller.signal.aborted, true, `${helper}/${mode}: prepareController aborted`);
+            assert.equal(api.prepareController, null, `${helper}/${mode}: prepareController cleared`);
+            assert.equal(cancelResumeCloseCalls, 1, `${helper}/${mode}: cancelResumeClose called`);
+            assert.equal(api.cancelResumeClose, null, `${helper}/${mode}: cancelResumeClose cleared`);
+            assert.ok(harness.clearedTimeouts.includes(setupTimerId), `${helper}/${mode}: setup timer cleared`);
+            assert.ok(harness.clearedIntervals.includes(intervalId), `${helper}/${mode}: bandwidth interval cleared`);
+            assert.ok(harness.clearedTimeouts.includes(idleTimerId), `${helper}/${mode}: idle timer cleared`);
+            assert.deepEqual(
+                JSON.parse(JSON.stringify(rtcCloseCalls)),
+                [{ markClosed: true }],
+                `${helper}/${mode}: webRtcManager closed`
+            );
+            assert.deepEqual(abandoned, ["s-teardown"], `${helper}/${mode}: CONNECTING session abandoned`);
+            assert.equal(ws.closedWith, 1000, `${helper}/${mode}: WebSocket closed`);
+        }
+    }
+    // 2b. disconnect() with both cancelPrepare and _teardownSession throwing still cleans up everything.
+    {
+        const harness = makeHarness();
+        const { api, ws, setupTimerId, intervalId, idleTimerId, rtcCloseCalls } = setupActiveApi(harness);
+        const controller = new AbortController();
+        let cancelResumeCloseCalls = 0;
+        api.prepareController = controller;
+        api.cancelResumeClose = () => {
+            cancelResumeCloseCalls++;
+        };
+        installHostile(api, "cancelPrepare", "throw");
+        installHostile(api, "_teardownSession", "throw");
+
+        assert.doesNotThrow(() => api.disconnect());
+        assert.equal(controller.signal.aborted, true);
+        assert.equal(cancelResumeCloseCalls, 1);
+        assert.ok(harness.clearedTimeouts.includes(setupTimerId));
+        assert.ok(harness.clearedIntervals.includes(intervalId));
+        assert.ok(harness.clearedTimeouts.includes(idleTimerId));
+        assert.deepEqual(JSON.parse(JSON.stringify(rtcCloseCalls)), [{ markClosed: true }]);
+        assert.equal(ws.closedWith, 1000);
+    }
+    // 2c. startIdleTimer() stopSession() falls back to prototype cancelPrepare() when disconnect() and cancelPrepare() both throw.
+    {
+        const harness = makeHarness();
+        const { api, ws } = setupActiveApi(harness);
+        const controller = new AbortController();
+        let cancelResumeCloseCalls = 0;
+        api.prepareController = controller;
+        api.cancelResumeClose = () => {
+            cancelResumeCloseCalls++;
+        };
+        const idleMessages = [];
+        api.onIdleTimeout = (msg) => idleMessages.push(msg);
+        installHostile(api, "disconnect", "throw");
+        installHostile(api, "cancelPrepare", "throw");
+        installHostile(api, "_teardownSession", "throw");
+
+        const idleTimerEntry = harness.timeouts[api.idleTimer - 1];
+        harness.advance(65_000);
+        assert.doesNotThrow(() => idleTimerEntry.fn());
+        assert.equal(controller.signal.aborted, true);
+        assert.equal(cancelResumeCloseCalls, 1);
+        assert.equal(ws.closedWith, 1000);
+        assert.equal(idleMessages.length, 1);
+    }
+
+    // 3. updateBandwidthUsage() setInterval callback isolates throwing/getter/null _setBandwidthText overrides,
+    //    falls back to prototype DOM updates, and still resets bytesIn/bytesOut.
+    for (const mode of ["throw", "getter", "null"]) {
+        const harness = makeHarness();
+        const api = new harness.Api("ws://x/ws", "/api/control", "/api/post_endpoint");
+        api.intervalMs = 1000;
+        api.updateBandwidthUsage();
+        const tick = harness.intervals[0].fn;
+        api.bytesOut = 2048;
+        api.bytesIn = 4096;
+        installHostile(api, "_setBandwidthText", mode);
+
+        assert.doesNotThrow(() => tick(), mode);
+        assert.equal(harness.domElements["upload-speed"].textContent, "2.00", `${mode}: upload DOM updated`);
+        assert.equal(harness.domElements["download-speed"].textContent, "4.00", `${mode}: download DOM updated`);
+        assert.equal(api.bytesOut, 0, `${mode}: bytesOut reset`);
+        assert.equal(api.bytesIn, 0, `${mode}: bytesIn reset`);
+        assert.equal(api.history.length, 1, `${mode}: history recorded`);
+    }
+    // 3b. Non-throwing _setBandwidthText override in updateBandwidthUsage() runs without invoking prototype.
+    {
+        const harness = makeHarness();
+        const api = new harness.Api("ws://x/ws", "/api/control", "/api/post_endpoint");
+        api.intervalMs = 1000;
+        api.updateBandwidthUsage();
+        const tick = harness.intervals[0].fn;
+        api.bytesOut = 1024;
+        api.bytesIn = 3072;
+        const calls = [];
+        api._setBandwidthText = (id, text) => calls.push([id, text]);
+
+        assert.doesNotThrow(() => tick());
+        assert.deepEqual(calls, [
+            ["upload-speed", "1.00"],
+            ["download-speed", "3.00"],
+        ]);
+        assert.equal(harness.domElements["upload-speed"].textContent, "9.99");
+        assert.equal(harness.domElements["download-speed"].textContent, "8.88");
+        assert.equal(api.bytesOut, 0);
+        assert.equal(api.bytesIn, 0);
+    }
+
+    // 4. stopUpdateBandwidthUsage() isolates throwing/getter/null _setBandwidthText overrides and resets DOM via prototype.
+    for (const mode of ["throw", "getter", "null"]) {
+        const harness = makeHarness();
+        const api = new harness.Api("ws://x/ws", "/api/control", "/api/post_endpoint");
+        api.updateBandwidthUsage();
+        const intervalId = api.intervalId;
+        api.bytesIn = 512;
+        api.bytesOut = 1024;
+        api.history = [{ uploadKbps: 1, downloadKbps: 0.5, totalKbps: 1.5 }];
+        installHostile(api, "_setBandwidthText", mode);
+
+        assert.doesNotThrow(() => api.stopUpdateBandwidthUsage(), mode);
+        assert.equal(api.intervalId, null, `${mode}: intervalId cleared`);
+        assert.deepEqual(harness.clearedIntervals, [intervalId], `${mode}: clearInterval called once`);
+        assert.equal(api.bytesIn, 0, `${mode}: bytesIn reset`);
+        assert.equal(api.bytesOut, 0, `${mode}: bytesOut reset`);
+        assert.deepEqual(JSON.parse(JSON.stringify(api.history)), [], `${mode}: history reset`);
+        assert.equal(harness.domElements["upload-speed"].textContent, "0.00", `${mode}: upload DOM reset`);
+        assert.equal(harness.domElements["download-speed"].textContent, "0.00", `${mode}: download DOM reset`);
+    }
+    // 4b. Non-throwing _setBandwidthText override in stopUpdateBandwidthUsage() runs without invoking prototype.
+    {
+        const harness = makeHarness();
+        const api = new harness.Api("ws://x/ws", "/api/control", "/api/post_endpoint");
+        api.updateBandwidthUsage();
+        const calls = [];
+        api._setBandwidthText = (id, text) => calls.push([id, text]);
+
+        assert.doesNotThrow(() => api.stopUpdateBandwidthUsage());
+        assert.deepEqual(calls, [
+            ["upload-speed", "0.00"],
+            ["download-speed", "0.00"],
+        ]);
+        assert.equal(harness.domElements["upload-speed"].textContent, "9.99");
+        assert.equal(harness.domElements["download-speed"].textContent, "8.88");
     }
 });
