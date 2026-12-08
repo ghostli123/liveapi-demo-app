@@ -13830,3 +13830,363 @@ test("connect() setup setters, openPreparedWebSocket() teardown, and onReceiveMe
         }
     }
 });
+
+test("_teardownSessionQuietly() isolates throwing _teardownSession overrides across error paths", async () => {
+    const makeHarness = () => {
+        const timers = [];
+        const sockets = [];
+        class LocalWebSocket {
+            static CONNECTING = 0;
+            static OPEN = 1;
+            static CLOSED = 3;
+            constructor(url) {
+                this.url = String(url);
+                this.readyState = LocalWebSocket.OPEN;
+                this.sent = [];
+                this.closed = false;
+                this.closeCode = null;
+                sockets.push(this);
+            }
+            send(data) {
+                this.sent.push(data);
+            }
+            close(code) {
+                this.closed = true;
+                this.closeCode = code;
+                this.readyState = LocalWebSocket.CLOSED;
+            }
+        }
+        const ctx = loadScript("gemini-live-api.js", ["GeminiLiveAPI"], {
+            WebSocket: LocalWebSocket,
+            setTimeout: (fn, ms) => {
+                const entry = { fn, ms, cleared: false };
+                timers.push(entry);
+                return timers.length;
+            },
+            clearTimeout: (id) => {
+                if (timers[id - 1]) timers[id - 1].cleared = true;
+            },
+            setInterval: (fn, ms) => {
+                const entry = { fn, ms, cleared: false };
+                timers.push(entry);
+                return timers.length;
+            },
+            clearInterval: (id) => {
+                if (timers[id - 1]) timers[id - 1].cleared = true;
+            },
+        });
+        return { GeminiLiveAPI: ctx.GeminiLiveAPI, LocalWebSocket, timers, sockets };
+    };
+
+    const installHostileTeardown = (api, mode) => {
+        if (mode === "throw") {
+            api._teardownSession = () => {
+                throw new Error("teardown override boom");
+            };
+        } else if (mode === "getter") {
+            Object.defineProperty(api, "_teardownSession", {
+                configurable: true,
+                get() {
+                    throw new Error("teardown getter boom");
+                },
+            });
+        } else if (mode === "nonfn") {
+            api._teardownSession = null;
+        } else if (mode === "double-throw") {
+            api._teardownSession = () => {
+                throw new Error("teardown override boom");
+            };
+            api.clearSetupTimer = () => {
+                throw new Error("prototype clearSetupTimer boom");
+            };
+        }
+    };
+
+    // 1. prepare() catch: throwing _teardownSession does not mask original error or skip _reportError(),
+    //    and prototype fallback still tears down WebRTC/timers.
+    for (const mode of ["throw", "getter", "nonfn", "double-throw"]) {
+        const { GeminiLiveAPI: Api } = makeHarness();
+        const api = new Api("ws://x/ws", "/api/control", "/api/post_endpoint");
+        api.transportMode = "webrtc";
+        api.sessionId = "s-prep";
+        let rtcClosed = 0;
+        api.webRtcManager = {
+            close() {
+                rtcClosed++;
+            },
+        };
+        const origErr = new Error("control init failed");
+        api.initBackendService = async () => {
+            throw origErr;
+        };
+        installHostileTeardown(api, mode);
+        const errors = [];
+        api.onErrorMessage = (msg) => errors.push(msg);
+
+        await assert.rejects(() => api.prepare(), (err) => err === origErr, mode);
+        assert.equal(errors.length, 1, `${mode}: _reportError called once`);
+        assert.match(errors[0], /control init failed/, mode);
+        assert.doesNotMatch(errors[0], /teardown|clearSetupTimer/, mode);
+        if (mode !== "double-throw") {
+            assert.equal(rtcClosed, 1, `${mode}: prototype teardown closed WebRTC`);
+        }
+    }
+
+    // 2. setupTimer callback: throwing _teardownSession does not throw uncaught out of setTimeout,
+    //    prototype fallback closes socket/WebRTC, and timeout error is still reported.
+    for (const mode of ["throw", "nonfn", "double-throw"]) {
+        const { GeminiLiveAPI: Api, timers, sockets } = makeHarness();
+        const api = new Api("ws://x/ws", "/api/control", "/api/post_endpoint");
+        api.transportMode = "webrtc";
+        api.sessionId = "s-timeout";
+        let rtcClosed = 0;
+        api.webRtcManager = {
+            close() {
+                rtcClosed++;
+            },
+        };
+        const errors = [];
+        api.onErrorMessage = (msg) => errors.push(msg);
+        api.setupWebSocketToService();
+        const ws = sockets.at(-1);
+        const setupTimerEntry = timers[api.setupTimer - 1];
+        assert.ok(setupTimerEntry && setupTimerEntry.ms === 30000, `${mode}: setup timer armed`);
+        installHostileTeardown(api, mode);
+
+        assert.doesNotThrow(() => setupTimerEntry.fn(), mode);
+        assert.equal(errors.length, 1, `${mode}: timeout reported`);
+        assert.match(errors[0], /Timed out waiting for the server to set up the session/, mode);
+        if (mode !== "double-throw") {
+            assert.equal(ws.closed, true, `${mode}: prototype teardown closed WebSocket`);
+            assert.equal(rtcClosed, 1, `${mode}: prototype teardown closed WebRTC`);
+        }
+    }
+
+    // 3. webSocket.onopen catch: throwing _teardownSession does not reject unhandled,
+    //    prototype fallback closes socket/WebRTC, and setup failure is still reported.
+    for (const mode of ["throw", "getter", "double-throw"]) {
+        const { GeminiLiveAPI: Api, sockets } = makeHarness();
+        const api = new Api("ws://x/ws", "/api/control", "/api/post_endpoint");
+        api.transportMode = "webrtc";
+        api.sessionId = "s-onopen";
+        let rtcClosed = 0;
+        api.webRtcManager = {
+            close() {
+                rtcClosed++;
+            },
+        };
+        api.sendInitialSetupMessages = async () => {
+            throw new Error("initial setup failed");
+        };
+        const errors = [];
+        api.onErrorMessage = (msg) => errors.push(msg);
+        api.setupWebSocketToService();
+        const ws = sockets.at(-1);
+        installHostileTeardown(api, mode);
+
+        await assert.doesNotReject(() => ws.onopen(), mode);
+        assert.equal(errors.length, 1, `${mode}: setup failure reported`);
+        assert.match(errors[0], /^Setup failed: initial setup failed$/, mode);
+        if (mode !== "double-throw") {
+            assert.equal(ws.closed, true, `${mode}: prototype teardown closed WebSocket`);
+            assert.equal(rtcClosed, 1, `${mode}: prototype teardown closed WebRTC`);
+        }
+    }
+
+    // 4a. onReceiveMessage() SETUP COMPLETE: throwing isSetupComplete setter + throwing _teardownSession.
+    {
+        const { GeminiLiveAPI: Api, LocalWebSocket } = makeHarness();
+        const api = new Api("ws://x/ws", "/api/control", "/api/post_endpoint");
+        const ws = new LocalWebSocket("ws://x/ws?session_id=s-setup-set");
+        api.webSocket = ws;
+        let rtcClosed = 0;
+        api.webRtcManager = { close() { rtcClosed++; } };
+        Object.defineProperty(api, "isSetupComplete", {
+            configurable: true,
+            get() {
+                return false;
+            },
+            set() {
+                throw new Error("isSetupComplete setter boom");
+            },
+        });
+        installHostileTeardown(api, "throw");
+        const errors = [];
+        const responses = [];
+        api.onErrorMessage = (msg) => errors.push(msg);
+        api.onReceiveResponse = (msg) => responses.push(msg.type);
+
+        assert.doesNotThrow(() =>
+            api.onReceiveMessage({
+                data: JSON.stringify({
+                    setupComplete: {},
+                    serverContent: { modelTurn: { parts: [{ text: "after" }] } },
+                }),
+            })
+        );
+        assert.equal(ws.closed, true);
+        assert.equal(rtcClosed, 1);
+        assert.deepEqual(responses, []);
+        assert.equal(errors.length, 1);
+        assert.match(errors[0], /^Could not start the session: isSetupComplete setter boom$/);
+    }
+
+    // 4b. onReceiveMessage() SETUP COMPLETE: failing fallBackToWebSocketMedia() (sync throw + async reject,
+    //     both before and after closing WebRTC) + throwing _teardownSession.
+    for (const variant of ["sync-unclosed", "sync-closed", "async-reject"]) {
+        const { GeminiLiveAPI: Api, LocalWebSocket } = makeHarness();
+        const api = new Api("ws://x/ws", "/api/control", "/api/post_endpoint");
+        api.transportMode = "webrtc";
+        const ws = new LocalWebSocket(`ws://x/ws?session_id=s-fb-${variant}`);
+        api.webSocket = ws;
+        let rtcClosed = 0;
+        api.webRtcManager = { close() { rtcClosed++; } };
+        api.fallBackToWebSocketMedia = () => {
+            if (variant === "sync-closed") {
+                api._closeWebRtcManager();
+                throw new Error("fallback after close boom");
+            }
+            if (variant === "async-reject") {
+                return Promise.reject(new Error("fallback async boom"));
+            }
+            throw new Error("fallback sync boom");
+        };
+        installHostileTeardown(api, "throw");
+        const errors = [];
+        const responses = [];
+        api.onErrorMessage = (msg) => errors.push(msg);
+        api.onReceiveResponse = (msg) => responses.push(msg.type);
+
+        assert.doesNotThrow(
+            () =>
+                api.onReceiveMessage({
+                    data: JSON.stringify({
+                        setupComplete: {},
+                        serverContent: { modelTurn: { parts: [{ text: "after" }] } },
+                    }),
+                }),
+            variant
+        );
+        if (variant === "async-reject") {
+            await Promise.resolve();
+            await Promise.resolve();
+        }
+        assert.equal(ws.closed, true, `${variant}: WebSocket closed via prototype fallback`);
+        assert.equal(rtcClosed, 1, `${variant}: WebRTC closed exactly once`);
+        assert.equal(errors.length, 1, `${variant}: fallback error reported`);
+        assert.match(errors[0], /^Could not switch media to the WebSocket: fallback/, variant);
+        if (variant !== "async-reject") {
+            assert.deepEqual(responses, [], `${variant}: trailing events dropped`);
+        }
+    }
+
+    // 4c. onReceiveMessage() SETUP COMPLETE: failing webRtcManager.completeSession() (sync + async)
+    //     + throwing _teardownSession.
+    for (const asyncReject of [false, true]) {
+        const { GeminiLiveAPI: Api, LocalWebSocket } = makeHarness();
+        const api = new Api("ws://x/ws", "/api/control", "/api/post_endpoint");
+        api.transportMode = "webrtc";
+        const ws = new LocalWebSocket(`ws://x/ws?session_id=s-rtc-${asyncReject}`);
+        api.webSocket = ws;
+        let rtcClosed = 0;
+        api.webRtcManager = {
+            completeSession() {
+                if (asyncReject) return Promise.reject(new Error("sdp async boom"));
+                throw new Error("sdp sync boom");
+            },
+            close() {
+                rtcClosed++;
+            },
+        };
+        installHostileTeardown(api, "throw");
+        const errors = [];
+        const responses = [];
+        api.onErrorMessage = (msg) => errors.push(msg);
+        api.onReceiveResponse = (msg) => responses.push(msg.type);
+
+        assert.doesNotThrow(() =>
+            api.onReceiveMessage({
+                data: JSON.stringify({
+                    setupComplete: { rtcSetupComplete: { answerSdp: "v=0\r\n" } },
+                    serverContent: { modelTurn: { parts: [{ text: "after" }] } },
+                }),
+            })
+        );
+        if (asyncReject) {
+            await Promise.resolve();
+            await Promise.resolve();
+        }
+        assert.equal(ws.closed, true);
+        assert.equal(rtcClosed, 1);
+        assert.equal(errors.length, 1);
+        assert.match(errors[0], /^WebRTC answer negotiation failed: sdp/);
+        if (!asyncReject) {
+            assert.deepEqual(responses, []);
+        }
+    }
+
+    // 4d. onReceiveMessage() SETUP COMPLETE: failing onConnectionStarted() (sync + async)
+    //     + throwing _teardownSession.
+    for (const asyncReject of [false, true]) {
+        const { GeminiLiveAPI: Api, LocalWebSocket } = makeHarness();
+        const api = new Api("ws://x/ws", "/api/control", "/api/post_endpoint");
+        api.transportMode = "websocket";
+        const ws = new LocalWebSocket(`ws://x/ws?session_id=s-started-${asyncReject}`);
+        api.webSocket = ws;
+        api.onConnectionStarted = () => {
+            if (asyncReject) return Promise.reject(new Error("started async boom"));
+            throw new Error("started sync boom");
+        };
+        installHostileTeardown(api, "throw");
+        const errors = [];
+        const responses = [];
+        api.onErrorMessage = (msg) => errors.push(msg);
+        api.onReceiveResponse = (msg) => responses.push(msg.type);
+
+        assert.doesNotThrow(() =>
+            api.onReceiveMessage({
+                data: JSON.stringify({
+                    setupComplete: {},
+                    serverContent: { modelTurn: { parts: [{ text: "after" }] } },
+                }),
+            })
+        );
+        if (asyncReject) {
+            await Promise.resolve();
+            await Promise.resolve();
+        }
+        assert.equal(ws.closed, true);
+        assert.equal(errors.length, 1);
+        assert.match(errors[0], /^Could not start the session: started/);
+        if (!asyncReject) {
+            assert.deepEqual(responses, ["SETUP COMPLETE"]);
+        }
+    }
+
+    // 5. openPreparedWebSocket() and _startIdleTimerForSession(): prototype teardown runs when
+    //    _teardownSession override throws, without masking the original error.
+    {
+        const { GeminiLiveAPI: Api, LocalWebSocket } = makeHarness();
+        const api = new Api("ws://x/ws", "/api/control", "/api/post_endpoint");
+        const ws = new LocalWebSocket("ws://x/ws?session_id=s-idle-open");
+        api.webSocket = ws;
+        let rtcClosed = 0;
+        api.webRtcManager = { close() { rtcClosed++; } };
+        const abandoned = [];
+        api.abandonSession = (id) => abandoned.push(id);
+        const idleErr = new Error("idle arm boom");
+        api.startIdleTimer = () => {
+            throw idleErr;
+        };
+        installHostileTeardown(api, "throw");
+        const errors = [];
+        api.onErrorMessage = (msg) => errors.push(msg);
+
+        assert.throws(() => api._startIdleTimerForSession("s-idle-open"), (err) => err === idleErr);
+        assert.deepEqual(abandoned, ["s-idle-open"]);
+        assert.equal(ws.closed, true);
+        assert.equal(rtcClosed, 1);
+        assert.equal(errors.length, 1);
+        assert.match(errors[0], /idle arm boom/);
+    }
+});

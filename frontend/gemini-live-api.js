@@ -1173,7 +1173,7 @@ class GeminiLiveAPI {
             if (isSuperseded()) {
                 return false;
             }
-            this._teardownSession({ abandonConnecting: false });
+            this._teardownSessionQuietly({ abandonConnecting: false });
             this._reportError(formatErrorReason(error));
             throw error;
         } finally {
@@ -1382,6 +1382,36 @@ class GeminiLiveAPI {
     }
 
     /**
+     * Best-effort session teardown for error paths so a throwing
+     * `_teardownSession` override or getter cannot mask the original error,
+     * escape out of timer/socket callbacks, or skip `_reportError()`. Falls
+     * back to `GeminiLiveAPI.prototype._teardownSession` on throw.
+     * @param {{abandonConnecting?: boolean, closeWebRtc?: boolean, markClosed?: boolean} | null} [options]
+     * @returns {boolean} Whether teardown completed without throwing.
+     */
+    _teardownSessionQuietly(options = undefined) {
+        try {
+            if (options === undefined) {
+                this._teardownSession();
+            } else {
+                this._teardownSession(options);
+            }
+            return true;
+        } catch {
+            try {
+                if (options === undefined) {
+                    GeminiLiveAPI.prototype._teardownSession.call(this);
+                } else {
+                    GeminiLiveAPI.prototype._teardownSession.call(this, options);
+                }
+                return true;
+            } catch {
+                return false;
+            }
+        }
+    }
+
+    /**
      * Reports an error message through `this.onErrorMessage` without letting a
      * throwing getter, non-function override, synchronous throw, or rejected
      * promise escape.
@@ -1417,11 +1447,7 @@ class GeminiLiveAPI {
             } catch {
                 // Best effort; still tear down and report the original error.
             }
-            try {
-                this._teardownSession({ abandonConnecting: false });
-            } catch {
-                // Best effort; still report the original error.
-            }
+            this._teardownSessionQuietly({ abandonConnecting: false });
             this._reportError(`Could not open the WebSocket connection: ${formatErrorReason(error)}`);
             throw error;
         }
@@ -1447,11 +1473,7 @@ class GeminiLiveAPI {
             } catch {
                 // Best effort; still tear down and report the idle-timer error.
             }
-            try {
-                this._teardownSession({ abandonConnecting: false });
-            } catch {
-                // Best effort; still report the idle-timer error.
-            }
+            this._teardownSessionQuietly({ abandonConnecting: false });
             this._reportError(`Could not start the session idle timer: ${formatErrorReason(error)}`);
             throw error;
         }
@@ -1481,9 +1503,7 @@ class GeminiLiveAPI {
             this.autoResumeTimes = [];
         } catch (error) {
             console.error("connect(): Connection sequence failed.", error);
-            try {
-                this._teardownSession({ abandonConnecting: !toreDownPrevious });
-            } catch {
+            if (!this._teardownSessionQuietly({ abandonConnecting: !toreDownPrevious })) {
                 try {
                     this._closeWebRtcManager({
                         markClosed: readErrorProp(this, "transportMode") === "webrtc",
@@ -1963,11 +1983,7 @@ class GeminiLiveAPI {
                 } catch {
                     // Best effort on frozen/hostile instances.
                 }
-                try {
-                    this._teardownSession();
-                } catch {
-                    // Best effort on frozen/hostile instances.
-                }
+                this._teardownSessionQuietly();
             }
         };
         const check = () => {
@@ -2124,7 +2140,7 @@ class GeminiLiveAPI {
                 } catch (error) {
                     console.error("Error recording setup completion:", error);
                     if (isCurrent()) {
-                        this._teardownSession();
+                        this._teardownSessionQuietly();
                         this._reportError(
                             `Could not start the session: ${formatErrorReason(error)}`
                         );
@@ -2151,7 +2167,7 @@ class GeminiLiveAPI {
                             if (!isCurrent()) return;
                             // Skip closing again if fallBackToWebSocketMedia() already closed WebRTC.
                             const closedWebRtc = getWebRtcCloseCount(this) !== closeCountBefore;
-                            this._teardownSession({ closeWebRtc: !closedWebRtc });
+                            this._teardownSessionQuietly({ closeWebRtc: !closedWebRtc });
                             this._reportError(
                                 `Could not switch media to the WebSocket: ${formatErrorReason(error)}`
                             );
@@ -2191,7 +2207,7 @@ class GeminiLiveAPI {
                             "[WebRTC] Failed to complete session with answerSdp:",
                             err
                         );
-                        this._teardownSession();
+                        this._teardownSessionQuietly();
                         this._reportError(
                             `WebRTC answer negotiation failed: ${formatErrorReason(err)}`
                         );
@@ -2226,7 +2242,7 @@ class GeminiLiveAPI {
                     (error) => {
                         console.error("Error starting the connection:", error);
                         if (!isCurrent()) return;
-                        this._teardownSession();
+                        this._teardownSessionQuietly();
                         this._reportError(
                             `Could not start the session: ${formatErrorReason(error)}`
                         );
@@ -2321,7 +2337,7 @@ class GeminiLiveAPI {
                     readErrorProp(this, "webSocket") === webSocket &&
                     !readErrorProp(this, "isSetupComplete")
                 ) {
-                    this._teardownSession();
+                    this._teardownSessionQuietly();
                     this._reportError("Timed out waiting for the server to set up the session.");
                 }
             }, SETUP_TIMEOUT_MS);
@@ -2433,7 +2449,7 @@ class GeminiLiveAPI {
                 } catch (err) {
                     if (readErrorProp(this, "webSocket") !== webSocket) return; // Cancelled meanwhile.
                     console.error("Failed during initial setup:", err);
-                    this._teardownSession();
+                    this._teardownSessionQuietly();
                     this._reportError(`Setup failed: ${formatErrorReason(err)}`);
                 }
             };
