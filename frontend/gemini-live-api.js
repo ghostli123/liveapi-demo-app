@@ -1428,27 +1428,15 @@ class GeminiLiveAPI {
      * @returns {Promise<void>} Rejects if the new session could not be prepared or opened.
      */
     async resume(handle) {
-        const oldSessionId = this.sessionId;
-        const oldWebSocket = this.webSocket;
-        this.webSocket = null;
-        this.isSetupComplete = false;
-        this.clearSetupTimer();
-        this.stopUpdateBandwidthUsage();
-        // Drop the old peer connection now (while keeping local mic/camera
-        // for renegotiation) so its stats polling and ICE failure can't
-        // overwrite metrics or abort the resume while prepare() runs.
-        this._closeWebRtcManager({
-            keepLocalMedia: true,
-            markClosed: readErrorProp(this, "transportMode") === "webrtc",
-        });
-        this.setResumption(true, handle);
-        // A new session ID keeps the backend from mixing up the two connections.
-        const sessionId = randomId();
-        this.sessionId = sessionId;
-        this.cancelPrepare();
-        const attempt = ++this.connectAttempt;
-        let oldConnecting = false;
-        if (oldWebSocket) {
+        const oldSessionId = readErrorProp(this, "sessionId");
+        const oldWebSocket = readErrorProp(this, "webSocket");
+        let closedWebRtc = false;
+        let cancelledPrepare = false;
+        let abandonedOldSession = false;
+        const abandonOldIfConnecting = () => {
+            if (!oldWebSocket || abandonedOldSession) return;
+            abandonedOldSession = true;
+            let oldConnecting = false;
             try {
                 const wsCtor = WebSocket;
                 if (wsCtor) {
@@ -1457,12 +1445,60 @@ class GeminiLiveAPI {
             } catch {
                 // Best-effort check when readyState or WebSocket throws.
             }
+            if (oldConnecting) {
+                // Like _teardownSession(): a handshake that never finished may not
+                // have reached the backend, so release its pending record now.
+                try {
+                    this.abandonSession(oldSessionId);
+                } catch {
+                    // Best effort; still detach and close oldWebSocket.
+                }
+            }
+        };
+        // A new session ID keeps the backend from mixing up the two connections.
+        const sessionId = randomId();
+        /** @type {number} */
+        let attempt;
+        try {
+            this.webSocket = null;
+            this.isSetupComplete = false;
+            this.clearSetupTimer();
+            this.stopUpdateBandwidthUsage();
+            // Drop the old peer connection now (while keeping local mic/camera
+            // for renegotiation) so its stats polling and ICE failure can't
+            // overwrite metrics or abort the resume while prepare() runs.
+            closedWebRtc = true;
+            this._closeWebRtcManager({
+                keepLocalMedia: true,
+                markClosed: readErrorProp(this, "transportMode") === "webrtc",
+            });
+            this.setResumption(true, handle);
+            this.sessionId = sessionId;
+            cancelledPrepare = true;
+            this.cancelPrepare();
+            attempt = ++this.connectAttempt;
+        } catch (error) {
+            try {
+                this.isSetupComplete = false;
+            } catch {
+                // Best effort on frozen/hostile instances.
+            }
+            this.clearSetupTimer();
+            this.stopUpdateBandwidthUsage();
+            if (!closedWebRtc) {
+                this._closeWebRtcManager({
+                    keepLocalMedia: true,
+                    markClosed: readErrorProp(this, "transportMode") === "webrtc",
+                });
+            }
+            if (!cancelledPrepare) {
+                this.cancelPrepare();
+            }
+            abandonOldIfConnecting();
+            GeminiLiveAPI._closeWebSocketQuietly(oldWebSocket);
+            throw error;
         }
-        if (oldConnecting) {
-            // Like _teardownSession(): a handshake that never finished may not
-            // have reached the backend, so release its pending record now.
-            this.abandonSession(oldSessionId);
-        }
+        abandonOldIfConnecting();
         let finishClose = () => {};
         let closeSettled = !oldWebSocket;
         const closed = oldWebSocket
@@ -1470,8 +1506,12 @@ class GeminiLiveAPI {
                 finishClose = resolve;
                 const done = () => {
                     closeSettled = true;
-                    if (this.cancelResumeClose === finishClose) {
-                        this.cancelResumeClose = null;
+                    if (readErrorProp(this, "cancelResumeClose") === finishClose) {
+                        try {
+                            this.cancelResumeClose = null;
+                        } catch {
+                            // Best effort; still resolve `closed` below.
+                        }
                     }
                     resolve();
                 };
@@ -1520,7 +1560,11 @@ class GeminiLiveAPI {
             }))
             : Promise.resolve();
         if (!closeSettled) {
-            this.cancelResumeClose = finishClose;
+            try {
+                this.cancelResumeClose = finishClose;
+            } catch {
+                // Best effort; resume still awaits close and prepare.
+            }
         }
         // Close the old connection while the backend prepares the new session.
         // If disconnect() or a new connect/resume runs while the old socket is
@@ -1530,12 +1574,16 @@ class GeminiLiveAPI {
         try {
             [, ready] = await Promise.all([closed, this.prepare(attempt)]);
         } finally {
-            if (this.cancelResumeClose === finishClose) {
-                this.cancelResumeClose = null;
+            if (readErrorProp(this, "cancelResumeClose") === finishClose) {
+                try {
+                    this.cancelResumeClose = null;
+                } catch {
+                    // Best effort; never mask prepare() results or errors.
+                }
             }
         }
         if (!ready) return; // Cancelled by disconnect().
-        if (attempt !== this.connectAttempt) {
+        if (attempt !== readErrorProp(this, "connectAttempt")) {
             // Cancelled while the old connection was still closing.
             this.abandonSession(sessionId);
             return;

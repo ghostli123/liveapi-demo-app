@@ -11610,3 +11610,287 @@ test("startIdleTimer() and updateBandwidthUsage() clear scheduled timers when se
         assert.deepEqual(errors, ["Could not open the WebSocket connection: ws intervalId setter boom"]);
     }
 });
+
+test("resume() cleans up oldWebSocket and guards cancelResumeClose and connectAttempt accessors", async () => {
+    const makeHarness = ({ syncClose = false } = {}) => {
+        const timers = [];
+        const intervals = [];
+        const sockets = [];
+        let nextTimerId = 1;
+        let nextIntervalId = 1;
+        class FakeWebSocket {
+            static CONNECTING = 0;
+            static OPEN = 1;
+            static CLOSING = 2;
+            static CLOSED = 3;
+            constructor(url) {
+                this.url = String(url);
+                this.readyState = FakeWebSocket.OPEN;
+                this.onopen = null;
+                this.onclose = null;
+                this.onerror = null;
+                this.onmessage = null;
+                this.closedWith = [];
+                sockets.push(this);
+            }
+            send() {}
+            close(code) {
+                this.closedWith.push(code);
+                if (syncClose) {
+                    this.readyState = FakeWebSocket.CLOSED;
+                    this.onclose?.({ code });
+                }
+            }
+        }
+        const ctx = loadScript("gemini-live-api.js", ["GeminiLiveAPI"], {
+            WebSocket: FakeWebSocket,
+            setTimeout: (fn, ms) => {
+                const entry = { id: nextTimerId++, fn, ms, cleared: false };
+                timers.push(entry);
+                return entry.id;
+            },
+            clearTimeout: (id) => {
+                const entry = timers.find((t) => t.id === id);
+                if (entry) entry.cleared = true;
+            },
+            setInterval: (fn, ms) => {
+                const entry = { id: nextIntervalId++, fn, ms, cleared: false };
+                intervals.push(entry);
+                return entry.id;
+            },
+            clearInterval: (id) => {
+                const entry = intervals.find((t) => t.id === id);
+                if (entry) entry.cleared = true;
+            },
+            performance: { now: () => 1000 },
+        });
+        return { GeminiLiveAPI: ctx.GeminiLiveAPI, FakeWebSocket, timers, intervals, sockets };
+    };
+
+    // 1a. Early setter throw (sessionId setter throws after webSocket=null) still detaches & closes
+    //     oldWebSocket once, abandons oldSessionId when CONNECTING, and cancels prepare without double-closing WebRTC.
+    for (const [label, readyState, expectAbandon] of [
+        ["OPEN", 1, false],
+        ["CONNECTING", 0, true],
+    ]) {
+        const { GeminiLiveAPI: Api, FakeWebSocket } = makeHarness();
+        const api = new Api("ws://x/ws", "/api/control", "/api/post_endpoint");
+        api.sessionId = "old-sess-1";
+        api.transportMode = "webrtc";
+        const oldWs = new FakeWebSocket("ws://x/ws?session_id=old-sess-1");
+        oldWs.readyState = readyState;
+        oldWs.onopen = () => {};
+        oldWs.onmessage = () => {};
+        oldWs.onclose = () => {};
+        oldWs.onerror = () => {};
+        api.webSocket = oldWs;
+        const rtcCloses = [];
+        api.webRtcManager = { close: (opts) => rtcCloses.push(opts) };
+        const prevController = new AbortController();
+        api.prepareController = prevController;
+        const abandoned = [];
+        let prepareCalls = 0;
+        api.abandonSession = (id) => abandoned.push(id);
+        api.prepare = async () => {
+            prepareCalls++;
+            return true;
+        };
+        const setterErr = new Error(`sessionId boom (${label})`);
+        Object.defineProperty(api, "sessionId", {
+            configurable: true,
+            get() {
+                return "old-sess-1";
+            },
+            set() {
+                throw setterErr;
+            },
+        });
+        await assert.rejects(() => api.resume("h-1"), (err) => err === setterErr);
+        assert.equal(oldWs.onopen, null);
+        assert.equal(oldWs.onmessage, null);
+        assert.equal(oldWs.onclose, null);
+        assert.equal(oldWs.onerror, null);
+        assert.deepEqual(oldWs.closedWith, [1000]);
+        assert.deepEqual(abandoned, expectAbandon ? ["old-sess-1"] : []);
+        assert.equal(rtcCloses.length, 1);
+        assert.equal(prevController.signal.aborted, true);
+        assert.equal(prepareCalls, 0);
+    }
+
+    // 1b. Frozen instance in resume() still clears setupTimer, bandwidth interval, WebRTC, prepareController,
+    //     abandons CONNECTING oldSessionId, and detaches/closes oldWebSocket once.
+    {
+        const { GeminiLiveAPI: Api, FakeWebSocket, timers, intervals } = makeHarness();
+        const api = new Api("ws://x/ws", "/api/control", "/api/post_endpoint");
+        api.sessionId = "frozen-old";
+        api.transportMode = "websocket";
+        const oldWs = new FakeWebSocket("ws://x/ws?session_id=frozen-old");
+        oldWs.readyState = FakeWebSocket.CONNECTING;
+        oldWs.onopen = () => {};
+        oldWs.onmessage = () => {};
+        oldWs.onclose = () => {};
+        oldWs.onerror = () => {};
+        api.webSocket = oldWs;
+        api.setupTimer = 1;
+        timers.push({ id: 1, cleared: false });
+        api.intervalId = 1;
+        intervals.push({ id: 1, cleared: false });
+        const rtcCloses = [];
+        api.webRtcManager = { close: (opts) => rtcCloses.push(opts) };
+        const prevController = new AbortController();
+        api.prepareController = prevController;
+        const abandoned = [];
+        let prepareCalls = 0;
+        api.abandonSession = (id) => abandoned.push(id);
+        api.prepare = async () => {
+            prepareCalls++;
+            return true;
+        };
+        Object.freeze(api);
+        await assert.rejects(() => api.resume("h-frozen"), { name: "TypeError" });
+        assert.equal(timers[0].cleared, true);
+        assert.equal(intervals[0].cleared, true);
+        assert.equal(rtcCloses.length, 1);
+        assert.equal(prevController.signal.aborted, true);
+        assert.deepEqual(abandoned, ["frozen-old"]);
+        assert.equal(oldWs.onopen, null);
+        assert.equal(oldWs.onmessage, null);
+        assert.equal(oldWs.onclose, null);
+        assert.equal(oldWs.onerror, null);
+        assert.deepEqual(oldWs.closedWith, [1000]);
+        assert.equal(prepareCalls, 0);
+    }
+
+    // 2a. Throwing cancelResumeClose getter/setter inside done() (async onclose and sync close)
+    //     still resolves `closed` and completes resume() without hanging or rejecting.
+    for (const mode of ["throwing-get", "throwing-clear-set", "sync-throwing-get"]) {
+        const { GeminiLiveAPI: Api, FakeWebSocket, sockets } = makeHarness({
+            syncClose: mode === "sync-throwing-get",
+        });
+        const api = new Api("ws://x/ws", "/api/control", "/api/post_endpoint");
+        const oldWs = new FakeWebSocket("ws://x/ws?session_id=old-done");
+        api.webSocket = oldWs;
+        let storedCancel = null;
+        let throwOnGet = mode === "sync-throwing-get";
+        let throwOnClear = false;
+        Object.defineProperty(api, "cancelResumeClose", {
+            configurable: true,
+            get() {
+                if (throwOnGet) throw new Error("cancelResumeClose get boom");
+                return storedCancel;
+            },
+            set(value) {
+                if (throwOnClear && value === null) throw new Error("cancelResumeClose clear boom");
+                storedCancel = value;
+            },
+        });
+        api.prepare = async () => {
+            if (mode === "throwing-get") throwOnGet = true;
+            if (mode === "throwing-clear-set") throwOnClear = true;
+            if (mode !== "sync-throwing-get") {
+                oldWs.readyState = FakeWebSocket.CLOSED;
+                oldWs.onclose?.({ code: 1000 });
+            }
+            return true;
+        };
+        await api.resume("h-done");
+        assert.deepEqual(oldWs.closedWith, [1000]);
+        assert.equal(sockets.length, 2);
+        assert.equal(api.webSocket, sockets[1]);
+    }
+
+    // 2b. Throwing cancelResumeClose setter on initial registration (including mutate-then-throw)
+    //     does not abort resume() or double-close oldWebSocket, and clears storedCancel when done.
+    for (const mutateBeforeThrow of [false, true]) {
+        const { GeminiLiveAPI: Api, FakeWebSocket, sockets } = makeHarness();
+        const api = new Api("ws://x/ws", "/api/control", "/api/post_endpoint");
+        const oldWs = new FakeWebSocket("ws://x/ws?session_id=old-reg");
+        api.webSocket = oldWs;
+        let storedCancel = null;
+        const setterErr = new Error("cancelResumeClose register boom");
+        Object.defineProperty(api, "cancelResumeClose", {
+            configurable: true,
+            get() {
+                return storedCancel;
+            },
+            set(value) {
+                if (value !== null) {
+                    if (mutateBeforeThrow) storedCancel = value;
+                    throw setterErr;
+                }
+                storedCancel = null;
+            },
+        });
+        api.prepare = async () => {
+            oldWs.readyState = FakeWebSocket.CLOSED;
+            oldWs.onclose?.({ code: 1000 });
+            return true;
+        };
+        await api.resume("h-reg");
+        assert.deepEqual(oldWs.closedWith, [1000]);
+        assert.equal(oldWs.onopen, null);
+        assert.equal(oldWs.onmessage, null);
+        assert.equal(storedCancel, null);
+        assert.equal(sockets.length, 2);
+        assert.equal(api.webSocket, sockets[1]);
+    }
+
+    // 2c. Throwing cancelResumeClose getter/setter in finally never masks prepare() rejections.
+    for (const mode of ["get", "set"]) {
+        const { GeminiLiveAPI: Api, FakeWebSocket } = makeHarness();
+        const api = new Api("ws://x/ws", "/api/control", "/api/post_endpoint");
+        const oldWs = new FakeWebSocket("ws://x/ws?session_id=old-fin");
+        api.webSocket = oldWs;
+        let storedCancel = null;
+        let armed = false;
+        Object.defineProperty(api, "cancelResumeClose", {
+            configurable: true,
+            get() {
+                if (armed && mode === "get") throw new Error("finally get boom");
+                return storedCancel;
+            },
+            set(value) {
+                if (armed && mode === "set" && value === null) throw new Error("finally set boom");
+                storedCancel = value;
+            },
+        });
+        const prepErr = new Error("prepare failed");
+        api.prepare = async () => {
+            armed = true;
+            throw prepErr;
+        };
+        await assert.rejects(() => api.resume("h-fin"), (err) => err === prepErr);
+        assert.deepEqual(oldWs.closedWith, [1000]);
+    }
+
+    // 3. Throwing connectAttempt getter after prepare() succeeds abandons the newly prepared session
+    //    instead of leaking the backend record.
+    {
+        const { GeminiLiveAPI: Api, FakeWebSocket, sockets } = makeHarness({ syncClose: true });
+        const api = new Api("ws://x/ws", "/api/control", "/api/post_endpoint");
+        const oldWs = new FakeWebSocket("ws://x/ws?session_id=old-ca");
+        api.webSocket = oldWs;
+        const abandoned = [];
+        api.abandonSession = (id) => abandoned.push(id);
+        let attemptVal = 0;
+        let failAttemptGet = false;
+        Object.defineProperty(api, "connectAttempt", {
+            configurable: true,
+            get() {
+                if (failAttemptGet) throw new Error("connectAttempt get boom");
+                return attemptVal;
+            },
+            set(v) {
+                attemptVal = v;
+            },
+        });
+        api.prepare = async () => {
+            failAttemptGet = true;
+            return true;
+        };
+        await api.resume("h-ca");
+        assert.equal(abandoned.length, 1);
+        assert.equal(abandoned[0], api.sessionId);
+        assert.equal(sockets.length, 1); // No new WebSocket opened.
+    }
+});
