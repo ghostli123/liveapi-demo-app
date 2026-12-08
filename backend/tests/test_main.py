@@ -1223,6 +1223,180 @@ class ServerTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(chat.messages[0]), 4)
         self.assertEqual(len(chat.messages[1]), 2)
 
+    async def test_fr_repeated_and_concurrent_fc_definition_resets_sent_under_lock(
+        self,
+    ):
+        class GatedChat:
+            def __init__(self):
+                self.messages = []
+                self.started = asyncio.Event()
+                self.release = asyncio.Event()
+                self.block_next = False
+
+            async def send_message(self, parts):
+                self.messages.append([p.text for p in parts])
+                if self.block_next:
+                    self.block_next = False
+                    self.started.set()
+                    await self.release.wait()
+                return mock.Mock(text='{"ok": true}')
+
+        chat = GatedChat()
+        with mock.patch.object(
+            main, "initialize_gemini_chat_session", return_value=chat
+        ):
+            await self.connect_session("s8-update")
+
+        async def post(body):
+            resp = await self.client.post(
+                "/api/post_endpoint", json={"session_id": "s8-update", **body}
+            )
+            return resp.status, await resp.json()
+
+        # 1. Sequential update after fr_generate resets fc_definitions_sent so
+        # the updated definitions are sent on the next fr_generate (once).
+        status, _ = await post(
+            {"objective": "fc_definition", "functionDefinition": [{"name": "fn_v1"}]}
+        )
+        self.assertEqual(status, 200)
+        status, _ = await post(
+            {"objective": "fr_generate", "functionName": "fn_v1", "functionArgs": {}}
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(len(chat.messages[0]), 4)
+        self.assertIn('"name": "fn_v1"', chat.messages[0][1])
+
+        status, _ = await post(
+            {"objective": "fc_definition", "functionDefinition": [{"name": "fn_v2"}]}
+        )
+        self.assertEqual(status, 200)
+        record = await main.SESSION_MANAGER.search_item("s8-update")
+        assert record is not None
+        self.assertFalse(record.fc_definitions_sent)
+        self.assertIn('"name": "fn_v2"', record.fc_definitions)
+
+        status, _ = await post(
+            {"objective": "fr_generate", "functionName": "fn_v2", "functionArgs": {}}
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(len(chat.messages[1]), 4)
+        self.assertIn('"name": "fn_v2"', chat.messages[1][1])
+        self.assertTrue(record.fc_definitions_sent)
+
+        status, _ = await post(
+            {"objective": "fr_generate", "functionName": "fn_v2", "functionArgs": {}}
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(len(chat.messages[2]), 2)
+
+        # 2. Concurrent fc_definition arriving while an fr_generate is mid-flight
+        # waits on fr_lock so fr_generate's fc_definitions_sent = True cannot
+        # clobber the newer definitions.
+        status, _ = await post(
+            {"objective": "fc_definition", "functionDefinition": [{"name": "fn_v3"}]}
+        )
+        self.assertEqual(status, 200)
+        chat.block_next = True
+        gen_task = asyncio.create_task(
+            post(
+                {
+                    "objective": "fr_generate",
+                    "functionName": "fn_v3",
+                    "functionArgs": {},
+                }
+            )
+        )
+        await asyncio.wait_for(chat.started.wait(), timeout=2.0)
+
+        def_task = asyncio.create_task(
+            post(
+                {
+                    "objective": "fc_definition",
+                    "functionDefinition": [{"name": "fn_v4"}],
+                }
+            )
+        )
+        await asyncio.sleep(0.05)
+        self.assertFalse(def_task.done())
+        self.assertIn('"name": "fn_v3"', record.fc_definitions)
+
+        chat.release.set()
+        (gen_status, _), (def_status, _) = await asyncio.gather(gen_task, def_task)
+        self.assertEqual((gen_status, def_status), (200, 200))
+        self.assertIn('"name": "fn_v4"', record.fc_definitions)
+        self.assertFalse(record.fc_definitions_sent)
+
+        status, _ = await post(
+            {"objective": "fr_generate", "functionName": "fn_v4", "functionArgs": {}}
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(len(chat.messages[4]), 4)
+        self.assertIn('"name": "fn_v4"', chat.messages[4][1])
+
+        # 3. An fc_definition waiting on fr_lock when the session is removed
+        # returns 404 without mutating the removed record.
+        chat.started.clear()
+        chat.release.clear()
+        chat.block_next = True
+        gen_task2 = asyncio.create_task(
+            post(
+                {
+                    "objective": "fr_generate",
+                    "functionName": "fn_v4",
+                    "functionArgs": {},
+                }
+            )
+        )
+        await asyncio.wait_for(chat.started.wait(), timeout=2.0)
+        def_task2 = asyncio.create_task(
+            post(
+                {
+                    "objective": "fc_definition",
+                    "functionDefinition": [{"name": "fn_removed"}],
+                }
+            )
+        )
+        await asyncio.sleep(0.05)
+        await main.SESSION_MANAGER.delete_item("s8-update", record)
+        chat.release.set()
+        (gen_status2, _), (def_status2, _) = await asyncio.gather(gen_task2, def_task2)
+        self.assertEqual((gen_status2, def_status2), (200, 404))
+        self.assertNotIn("fn_removed", record.fc_definitions)
+
+        # 4. An fc_definition waiting behind a hung fr_generate times out with 504
+        # instead of hanging forever.
+        hung = GatedChat()
+        hung.block_next = True
+        with mock.patch.object(
+            main, "initialize_gemini_chat_session", return_value=hung
+        ):
+            await self.connect_session("s8-timeout")
+        hung_gen = asyncio.create_task(
+            self.client.post(
+                "/api/post_endpoint",
+                json={
+                    "session_id": "s8-timeout",
+                    "objective": "fr_generate",
+                    "functionName": "f",
+                    "functionArgs": {},
+                },
+            )
+        )
+        await asyncio.wait_for(hung.started.wait(), timeout=2.0)
+        with mock.patch.object(main, "FR_SIMULATOR_TIMEOUT_S", 0.2):
+            resp = await self.client.post(
+                "/api/post_endpoint",
+                json={
+                    "session_id": "s8-timeout",
+                    "objective": "fc_definition",
+                    "functionDefinition": [{"name": "fn_slow"}],
+                },
+            )
+        self.assertEqual(resp.status, 504)
+        hung.release.set()
+        hung_resp = await hung_gen
+        self.assertEqual(hung_resp.status, 200)
+
     async def test_fr_concurrent_calls_take_turns_on_the_chat(self):
         # Two toolCall messages can have simulator requests in flight at once.
         # The chat snapshots its history when a send starts, so overlapping
@@ -3218,6 +3392,184 @@ class ServerTest(unittest.IsolatedAsyncioTestCase):
         finally:
             writer.close()
             await writer.wait_closed()
+
+    async def _raw_bytes_exchange(self, raw_request: bytes) -> tuple[int, bytes]:
+        """Sends raw HTTP bytes and returns (status_code, response_bytes)."""
+        reader, writer = await asyncio.open_connection(
+            self.client.host, self.client.port
+        )
+        try:
+            writer.write(raw_request)
+            await writer.drain()
+            response = await asyncio.wait_for(reader.read(), timeout=2.0)
+            status_line = response.split(b"\r\n", 1)[0]
+            return int(status_line.split()[1]), response
+        finally:
+            writer.close()
+            await writer.wait_closed()
+
+    async def test_rejects_missing_or_duplicate_host_header_including_http10(self):
+        # HTTP/1.0 allows omitting Host, which caused aiohttp's request.host
+        # to fall back to the portless local socket IP ("127.0.0.1") and let
+        # Origin: http://127.0.0.1 (port 80) pass _is_same_origin() on any port.
+        body = b'{"command":"disconnect","session_id":"s-http10"}'
+        port = self.client.port
+        assert port is not None
+
+        for name, raw in (
+            (
+                "http10_post_no_host_matching_socket_ip_origin",
+                (
+                    b"POST /api/control HTTP/1.0\r\n"
+                    b"Origin: http://127.0.0.1\r\n"
+                    b"Content-Type: application/json\r\n"
+                    + f"Content-Length: {len(body)}\r\n\r\n".encode()
+                    + body
+                ),
+            ),
+            (
+                "http10_post_no_host_no_origin",
+                (
+                    b"POST /api/control HTTP/1.0\r\n"
+                    b"Content-Type: application/json\r\n"
+                    + f"Content-Length: {len(body)}\r\n\r\n".encode()
+                    + body
+                ),
+            ),
+            (
+                "http10_post_no_host_evil_origin",
+                (
+                    b"POST /api/control HTTP/1.0\r\n"
+                    b"Origin: https://evil.example\r\n"
+                    b"Content-Type: application/json\r\n"
+                    + f"Content-Length: {len(body)}\r\n\r\n".encode()
+                    + body
+                ),
+            ),
+            (
+                "http10_ws_no_host_with_origin",
+                (
+                    b"GET /ws?session_id=s-http10 HTTP/1.0\r\n"
+                    b"Origin: http://127.0.0.1\r\n\r\n"
+                ),
+            ),
+            (
+                "http10_ws_no_host_no_origin",
+                b"GET /ws?session_id=s-http10 HTTP/1.0\r\n\r\n",
+            ),
+            (
+                "http11_absolute_uri_mismatched_host",
+                (
+                    f"POST http://evil.example/api/control HTTP/1.1\r\n"
+                    f"Host: 127.0.0.1:{port}\r\n"
+                    f"Content-Type: application/json\r\n"
+                    f"Content-Length: {len(body)}\r\n"
+                    f"Connection: close\r\n\r\n"
+                ).encode()
+                + body,
+            ),
+            (
+                "http11_absolute_uri_mismatched_port",
+                (
+                    f"POST http://127.0.0.1:9999/api/control HTTP/1.1\r\n"
+                    f"Host: 127.0.0.1:{port}\r\n"
+                    f"Content-Type: application/json\r\n"
+                    f"Content-Length: {len(body)}\r\n"
+                    f"Connection: close\r\n\r\n"
+                ).encode()
+                + body,
+            ),
+            (
+                "http11_absolute_uri_evil_host_header",
+                (
+                    f"POST http://127.0.0.1:{port}/api/control HTTP/1.1\r\n"
+                    f"Host: evil.example\r\n"
+                    f"Content-Type: application/json\r\n"
+                    f"Content-Length: {len(body)}\r\n"
+                    f"Connection: close\r\n\r\n"
+                ).encode()
+                + body,
+            ),
+        ):
+            with self.subTest(case=name):
+                status, response = await self._raw_bytes_exchange(raw)
+                self.assertEqual(status, 400, response)
+                self.assertIn(b"Invalid Host header", response)
+
+        # Valid absolute-form HTTP/1.1 with matching Host (including IPv6) works.
+        for label, target, host_hdr in (
+            ("ipv4", f"http://127.0.0.1:{port}/api/control", f"127.0.0.1:{port}"),
+            ("ipv6", f"http://[::1]:{port}/api/control", f"[::1]:{port}"),
+        ):
+            with self.subTest(absolute_ok=label):
+                status, response = await self._raw_bytes_exchange(
+                    (
+                        f"POST {target} HTTP/1.1\r\n"
+                        f"Host: {host_hdr}\r\n"
+                        f"Content-Type: application/json\r\n"
+                        f"Content-Length: {len(body)}\r\n"
+                        f"Connection: close\r\n\r\n"
+                    ).encode()
+                    + body
+                )
+                self.assertEqual(status, 200, response)
+
+        # Duplicate Host headers on HTTP/1.0 are also rejected with 400.
+        status, response = await self._raw_bytes_exchange(
+            (
+                f"POST /api/control HTTP/1.0\r\n"
+                f"Host: 127.0.0.1:{port}\r\n"
+                f"Host: evil.example\r\n"
+                f"Content-Type: application/json\r\n"
+                f"Content-Length: {len(body)}\r\n\r\n"
+            ).encode()
+            + body
+        )
+        self.assertEqual(status, 400, response)
+
+        # Valid HTTP/1.0 with an explicit Host and matching Origin still works.
+        status, response = await self._raw_bytes_exchange(
+            (
+                f"POST /api/control HTTP/1.0\r\n"
+                f"Host: 127.0.0.1:{port}\r\n"
+                f"Origin: http://127.0.0.1:{port}\r\n"
+                f"Content-Type: application/json\r\n"
+                f"Content-Length: {len(body)}\r\n\r\n"
+            ).encode()
+            + body
+        )
+        self.assertEqual(status, 200, response)
+
+        # Unguarded GET routes (e.g. /healthz) still accept HTTP/1.0 without Host.
+        status, response = await self._raw_bytes_exchange(
+            b"GET /healthz HTTP/1.0\r\n\r\n"
+        )
+        self.assertEqual(status, 200, response)
+
+        # Direct middleware check: reject_cross_origin enforces a single Host
+        # header itself even without aiohttp's HTTP parser.
+        called = False
+
+        async def ok_handler(_req):
+            nonlocal called
+            called = True
+            return web.Response(text="ok")
+
+        for label, headers in (
+            ("missing_host", {"Origin": "http://127.0.0.1"}),
+            (
+                "duplicate_host",
+                [("Host", f"127.0.0.1:{port}"), ("Host", "evil.example")],
+            ),
+        ):
+            with self.subTest(middleware_case=label):
+                req = test_utils.make_mocked_request(
+                    "POST", "/api/control", headers=headers
+                )
+                resp = await main.reject_cross_origin(req, ok_handler)
+                self.assertEqual(resp.status, 400)
+                self.assertEqual(resp.text, "Invalid Host header")
+                self.assertFalse(called)
 
     async def test_rejects_dns_rebinding_and_foreign_ip_origins(self):
         body = {

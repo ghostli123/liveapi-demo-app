@@ -619,7 +619,8 @@ async def handle_fr_post_request(request: web.Request):
       fc_definition: stores the session's function declarations. No model
         call, so connecting doesn't wait on the simulator.
       fr_generate: asks the model for a plausible response to one call. The
-        first request also gives the model the stored declarations.
+        first request after each fc_definition also gives the model the stored
+        declarations.
     """
     request_body = await _read_json_object(request)
     if request_body is None:
@@ -636,7 +637,26 @@ async def handle_fr_post_request(request: web.Request):
     query = json.dumps(request_body)
     logging.debug("Received %r query for Gemini: %s", query_object, query)
     if query_object == "fc_definition":
-        chat_session.fc_definitions = query
+        try:
+            async with asyncio.timeout(FR_SIMULATOR_TIMEOUT_S):
+                async with chat_session.fr_lock:
+                    if (
+                        await SESSION_MANAGER.search_item(session_id)
+                        is not chat_session
+                    ):
+                        return _json_error("Unknown session", 404)
+                    chat_session.fc_definitions = query
+                    chat_session.fc_definitions_sent = False
+        except TimeoutError:
+            logging.warning(
+                "Timed out waiting to store function definitions within %s s (session %s)",
+                FR_SIMULATOR_TIMEOUT_S,
+                session_id,
+            )
+            return _json_error(
+                f"Function response simulator didn't answer within {FR_SIMULATOR_TIMEOUT_S} s",
+                504,
+            )
         return web.json_response({"response": "Function definitions stored."})
     if query_object != "fr_generate":
         return _json_error(f"Unknown query objective type {query_object!r}", 400)
@@ -1315,10 +1335,34 @@ async def reject_cross_origin(request: web.Request, handler):
     Host.
     """
     if request.method != "GET" or request.path == "/ws":
+        # Read the Host header directly instead of relying on request.host alone:
+        # on HTTP/1.0 without Host, aiohttp falls back to the portless local
+        # socket IP, which would let Origin: http://127.0.0.1 match on any port.
+        # Also reject absolute-form request targets whose host disagrees with
+        # the Host header.
+        hosts = request.headers.getall("Host", ())
+        if len(hosts) != 1:
+            return web.Response(text="Invalid Host header", status=400)
         try:
-            host, host_port = _parse_host_header(request.host)
+            host, host_port = _parse_host_header(hosts[0])
         except ValueError:  # e.g. userinfo/path tricks, bad port, unclosed IPv6
             return web.Response(text="Invalid Host header", status=400)
+        if request.host != hosts[0]:
+            if not isinstance(request.host, str):
+                return web.Response(text="Invalid Host header", status=400)
+            req_host_raw = (
+                f"[{request.host}]"
+                if request.host.count(":") >= 2 and not request.host.startswith("[")
+                else request.host
+            )
+            try:
+                req_host, req_port = _parse_host_header(req_host_raw)
+            except ValueError:
+                return web.Response(text="Invalid Host header", status=400)
+            if req_port is None:
+                req_port = request.url.explicit_port
+            if req_host != host or (req_port is not None and req_port != host_port):
+                return web.Response(text="Invalid Host header", status=400)
         if not await _is_allowed_host(host):
             # %r: the path (percent-decoded) and headers come from the client,
             # and a newline or terminal escape in them could forge log lines.
