@@ -1417,7 +1417,11 @@ class GeminiLiveAPI {
             } catch {
                 // Best effort; still tear down and report the original error.
             }
-            this._teardownSession({ abandonConnecting: false });
+            try {
+                this._teardownSession({ abandonConnecting: false });
+            } catch {
+                // Best effort; still report the original error.
+            }
             this._reportError(`Could not open the WebSocket connection: ${formatErrorReason(error)}`);
             throw error;
         }
@@ -1457,19 +1461,40 @@ class GeminiLiveAPI {
      * Initiates the overall connection process: prepares the session and establishes the WebSocket.
      */
     async connect() {
-        // Tear down any previous session first so direct callers that invoke
-        // connect() without disconnect() cannot orphan a socket or timers.
-        // Keep the "negotiating" WebRTC state set for this new attempt;
-        // disconnect() or a connection failure will mark it "closed".
-        this.cancelPrepare();
-        this._teardownSession({ markClosed: false });
-        // A fresh ID per connection, so cleanup of the previous connection on
-        // the backend can't remove this one.
-        const sessionId = randomId();
-        this.sessionId = sessionId;
-        this.latestResumptionHandle = "";
-        const attempt = ++this.connectAttempt;
-        this.autoResumeTimes = [];
+        let sessionId;
+        let attempt;
+        let toreDownPrevious = false;
+        try {
+            // Tear down any previous session first so direct callers that invoke
+            // connect() without disconnect() cannot orphan a socket or timers.
+            // Keep the "negotiating" WebRTC state set for this new attempt;
+            // disconnect() or a connection failure will mark it "closed".
+            this.cancelPrepare();
+            this._teardownSession({ markClosed: false });
+            toreDownPrevious = true;
+            // A fresh ID per connection, so cleanup of the previous connection on
+            // the backend can't remove this one.
+            sessionId = randomId();
+            this.sessionId = sessionId;
+            this.latestResumptionHandle = "";
+            attempt = ++this.connectAttempt;
+            this.autoResumeTimes = [];
+        } catch (error) {
+            console.error("connect(): Connection sequence failed.", error);
+            try {
+                this._teardownSession({ abandonConnecting: !toreDownPrevious });
+            } catch {
+                try {
+                    this._closeWebRtcManager({
+                        markClosed: readErrorProp(this, "transportMode") === "webrtc",
+                    });
+                } catch {
+                    // Best effort; still report the connection error below.
+                }
+            }
+            this._reportError(`Could not start the connection: ${formatErrorReason(error)}`);
+            return;
+        }
         try {
             if (!(await this.prepare(attempt))) return; // Cancelled by disconnect().
             console.log("connect(): Preparation successful. Starting WebSocket connection...");
@@ -2071,10 +2096,25 @@ class GeminiLiveAPI {
             console.error("Failed to parse incoming WebSocket message as JSON:", error);
             return;
         }
-        const webSocket = this.webSocket;
-        const connectAttempt = this.connectAttempt;
-        const isCurrent = () =>
-            this.webSocket === webSocket && this.connectAttempt === connectAttempt;
+        /** @param {"webSocket" | "connectAttempt"} key */
+        const readCurrentProp = (key) => {
+            try {
+                return { ok: true, value: this[key] };
+            } catch {
+                return { ok: false, value: undefined };
+            }
+        };
+        const initialWebSocket = readCurrentProp("webSocket");
+        const initialConnectAttempt = readCurrentProp("connectAttempt");
+        if (!initialWebSocket.ok || !initialConnectAttempt.ok) return;
+        const webSocket = initialWebSocket.value;
+        const connectAttempt = initialConnectAttempt.value;
+        const isCurrent = () => {
+            const currentWebSocket = readCurrentProp("webSocket");
+            if (!currentWebSocket.ok || currentWebSocket.value !== webSocket) return false;
+            const currentAttempt = readCurrentProp("connectAttempt");
+            return currentAttempt.ok && currentAttempt.value === connectAttempt;
+        };
         for (const message of events) {
             if (!isCurrent()) return;
             if (message.type === "SETUP COMPLETE") {

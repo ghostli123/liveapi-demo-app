@@ -13537,3 +13537,296 @@ test("onReceiveMessage(), sendTextMessage(), and sendVoiceActivityMessage() guar
         assert.equal(noteCalls, 0);
     }
 });
+
+test("connect() setup setters, openPreparedWebSocket() teardown, and onReceiveMessage() isCurrent() guard throwing accessors", async () => {
+    const makeHarness = () => {
+        const timers = [];
+        class LocalWebSocket {
+            static CONNECTING = 0;
+            static OPEN = 1;
+            static CLOSED = 3;
+            constructor(url) {
+                this.url = String(url);
+                this.readyState = LocalWebSocket.OPEN;
+                this.closed = false;
+                this.sent = [];
+            }
+            send(data) {
+                this.sent.push(data);
+            }
+            close() {
+                this.closed = true;
+                this.readyState = LocalWebSocket.CLOSED;
+            }
+        }
+        const ctx = loadScript("gemini-live-api.js", ["GeminiLiveAPI"], {
+            WebSocket: LocalWebSocket,
+            setTimeout: (fn, ms) => {
+                const entry = { fn, ms, cleared: false };
+                timers.push(entry);
+                return timers.length;
+            },
+            clearTimeout: (id) => {
+                if (timers[id - 1]) timers[id - 1].cleared = true;
+            },
+        });
+        return { GeminiLiveAPI: ctx.GeminiLiveAPI, LocalWebSocket, timers };
+    };
+
+    // 1a. connect(): throwing setup setters, frozen instance, or throwing cancelPrepare()/
+    //     _teardownSession() do not reject unhandled, mark WebRTC closed, and report via
+    //     onErrorMessage without invoking prepare().
+    for (const kind of [
+        "sessionId",
+        "latestResumptionHandle",
+        "connectAttempt",
+        "autoResumeTimes",
+        "frozen",
+        "cancelPrepare",
+        "teardown",
+    ]) {
+        const { GeminiLiveAPI: Api, LocalWebSocket, timers } = makeHarness();
+        const api = new Api("ws://x/ws", "/api/control", "/api/post_endpoint");
+        api.transportMode = "webrtc";
+        const prevWs = new LocalWebSocket("ws://x/ws?session_id=prev-s");
+        prevWs.readyState = LocalWebSocket.CONNECTING;
+        api.webSocket = prevWs;
+        api.sessionId = "prev-s";
+        const timerId = timers.push({ fn: () => {}, ms: 15000, cleared: false });
+        api.setupTimer = timerId;
+        const abandoned = [];
+        api.abandonSession = (id) => abandoned.push(id);
+        const closeOpts = [];
+        api.webRtcManager = {
+            close(opts) {
+                closeOpts.push(opts);
+            },
+        };
+        let prepareCalls = 0;
+        api.prepare = async () => {
+            prepareCalls++;
+            return true;
+        };
+        const errors = [];
+        api.onErrorMessage = (msg) => errors.push(msg);
+
+        if (kind === "frozen") {
+            Object.freeze(api);
+        } else if (kind === "cancelPrepare") {
+            api.cancelPrepare = () => {
+                throw new Error("cancelPrepare boom");
+            };
+        } else if (kind === "teardown") {
+            api._teardownSession = () => {
+                throw new Error("teardown boom");
+            };
+        } else if (kind === "connectAttempt") {
+            Object.defineProperty(api, "connectAttempt", {
+                configurable: true,
+                get() {
+                    return 1;
+                },
+                set() {
+                    throw new Error("connectAttempt setter boom");
+                },
+            });
+        } else {
+            Object.defineProperty(api, kind, {
+                configurable: true,
+                get() {
+                    return kind === "sessionId" ? "prev-s" : "";
+                },
+                set() {
+                    throw new Error(`${kind} setter boom`);
+                },
+            });
+        }
+
+        await assert.doesNotReject(() => api.connect(), kind);
+        assert.equal(prepareCalls, 0, `${kind}: prepare skipped`);
+        assert.equal(errors.length, 1, `${kind}: error reported`);
+        assert.match(errors[0], /^Could not start the connection:/, kind);
+        if (kind !== "frozen") {
+            assert.match(errors[0], /boom/, kind);
+        }
+        assert.ok(
+            closeOpts.some((opts) => opts && opts.markClosed === true),
+            `${kind}: WebRTC marked closed`
+        );
+        if (kind !== "teardown") {
+            assert.equal(prevWs.closed, true, `${kind}: previous socket closed`);
+            assert.equal(timers[timerId - 1].cleared, true, `${kind}: setup timer cleared`);
+            assert.deepEqual(abandoned, ["prev-s"], `${kind}: previous connecting session abandoned once`);
+        }
+    }
+
+    // 1b. openPreparedWebSocket(): a throwing _teardownSession() override in catch does not
+    //     mask the original setupWebSocketToService() error or skip onErrorMessage.
+    {
+        const { GeminiLiveAPI: Api } = makeHarness();
+        const api = new Api("ws://x/ws", "/api/control", "/api/post_endpoint");
+        const abandoned = [];
+        api.abandonSession = (id) => abandoned.push(id);
+        const origErr = new Error("ws open failed");
+        api.setupWebSocketToService = () => {
+            throw origErr;
+        };
+        api._teardownSession = () => {
+            throw new Error("teardown failed");
+        };
+        const errors = [];
+        api.onErrorMessage = (msg) => errors.push(msg);
+
+        assert.throws(() => api.openPreparedWebSocket("s-open"), (err) => err === origErr);
+        assert.deepEqual(abandoned, ["s-open"]);
+        assert.equal(errors.length, 1);
+        assert.match(errors[0], /ws open failed/);
+        assert.doesNotMatch(errors[0], /teardown failed/);
+    }
+
+    // 1c. onReceiveMessage(): throwing webSocket or connectAttempt getter (initially or
+    //     mid-frame after the first event) is caught and treated as non-current instead of
+    //     escaping uncaught out of the WebSocket message handler.
+    for (const prop of ["webSocket", "connectAttempt"]) {
+        // Throws on initial read.
+        {
+            const { GeminiLiveAPI: Api } = makeHarness();
+            const api = new Api("ws://x/ws", "/api/control", "/api/post_endpoint");
+            const responses = [];
+            api.onReceiveResponse = (msg) => responses.push(msg.type);
+            Object.defineProperty(api, prop, {
+                configurable: true,
+                get() {
+                    throw new Error(`${prop} initial boom`);
+                },
+            });
+            assert.doesNotThrow(
+                () =>
+                    api.onReceiveMessage({
+                        data: JSON.stringify({
+                            serverContent: { modelTurn: { parts: [{ text: "hello" }] } },
+                        }),
+                    }),
+                `${prop} initial`
+            );
+            assert.deepEqual(responses, [], `${prop} initial: no events delivered`);
+        }
+
+        // Throws on mid-frame read inside isCurrent() (after delivering the first event).
+        {
+            const { GeminiLiveAPI: Api, LocalWebSocket } = makeHarness();
+            const api = new Api("ws://x/ws", "/api/control", "/api/post_endpoint");
+            const ws = new LocalWebSocket(`ws://x/ws?session_id=s-mid-${prop}`);
+            api.webSocket = ws;
+            let reads = 0;
+            const responses = [];
+            api.onReceiveResponse = (msg) => responses.push(msg.type);
+            Object.defineProperty(api, prop, {
+                configurable: true,
+                get() {
+                    reads++;
+                    // Read 1: initial capture; Read 2: loop entry for event 1;
+                    // Read 3+: throw mid-frame (e.g. after event 1 / before event 2).
+                    if (reads >= 3) {
+                        throw new Error(`${prop} mid-frame boom`);
+                    }
+                    return prop === "webSocket" ? ws : 0;
+                },
+            });
+            assert.doesNotThrow(
+                () =>
+                    api.onReceiveMessage({
+                        data: JSON.stringify({
+                            serverContent: {
+                                modelTurn: { parts: [{ text: "first" }] },
+                                turnComplete: true,
+                            },
+                            goAway: { timeLeft: "5s" },
+                        }),
+                    }),
+                `${prop} mid-frame`
+            );
+            // TEXT checks isCurrent() before noteActivity (read 2), then after noteActivity
+            // (read 3 -> throws -> stops before delivering TEXT and trailing events).
+            assert.deepEqual(responses, [], `${prop} mid-frame: stops cleanly on throw`);
+            assert.ok(reads >= 3, `${prop} mid-frame: getter threw during isCurrent()`);
+        }
+
+        // Throws specifically on the second event after the first event is delivered.
+        {
+            const { GeminiLiveAPI: Api, LocalWebSocket } = makeHarness();
+            const api = new Api("ws://x/ws", "/api/control", "/api/post_endpoint");
+            const ws = new LocalWebSocket(`ws://x/ws?session_id=s-second-${prop}`);
+            api.webSocket = ws;
+            let fail = false;
+            const responses = [];
+            api.onReceiveResponse = (msg) => {
+                responses.push(msg.type);
+                fail = true;
+            };
+            Object.defineProperty(api, prop, {
+                configurable: true,
+                get() {
+                    if (fail) {
+                        throw new Error(`${prop} post-first boom`);
+                    }
+                    return prop === "webSocket" ? ws : 0;
+                },
+            });
+            assert.doesNotThrow(
+                () =>
+                    api.onReceiveMessage({
+                        data: JSON.stringify({
+                            serverContent: {
+                                modelTurn: { parts: [{ text: "first" }] },
+                                turnComplete: true,
+                            },
+                            goAway: { timeLeft: "5s" },
+                        }),
+                    }),
+                `${prop} post-first`
+            );
+            assert.deepEqual(responses, ["TEXT"], `${prop} post-first: trailing events dropped`);
+        }
+
+        // Throws when initial value is undefined (e.g. uninitialized webSocket) — must not
+        // mis-match a subsequent throw as `undefined === undefined`.
+        {
+            const { GeminiLiveAPI: Api } = makeHarness();
+            const api = new Api("ws://x/ws", "/api/control", "/api/post_endpoint");
+            let fail = false;
+            const responses = [];
+            api.onReceiveResponse = (msg) => {
+                responses.push(msg.type);
+                fail = true;
+            };
+            Object.defineProperty(api, prop, {
+                configurable: true,
+                get() {
+                    if (fail) {
+                        throw new Error(`${prop} undefined-match boom`);
+                    }
+                    return undefined;
+                },
+            });
+            assert.doesNotThrow(
+                () =>
+                    api.onReceiveMessage({
+                        data: JSON.stringify({
+                            serverContent: {
+                                modelTurn: { parts: [{ text: "first" }] },
+                                turnComplete: true,
+                            },
+                            goAway: { timeLeft: "5s" },
+                        }),
+                    }),
+                `${prop} undefined-match`
+            );
+            assert.deepEqual(
+                responses,
+                ["TEXT"],
+                `${prop} undefined-match: throw treated as non-current even when initial was undefined`
+            );
+        }
+    }
+});
