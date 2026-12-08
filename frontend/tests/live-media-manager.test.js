@@ -17630,10 +17630,12 @@ test("LiveFrameSource._attach, LiveVideoOutputManager.initMediaSource, and G3Rtc
         });
         const mgr = new LiveVideoManager(null, null);
         mgr.stream = makeStream(makeVideoTrack("live"));
-        Object.freeze(mgr);
+        mgr._detach = () => {
+            throw new Error("detach boom");
+        };
         const endedTrack = makeVideoTrack("ended");
         const liveTrack = makeVideoTrack("live");
-        assert.throws(() => mgr._attach(makeStream(endedTrack, liveTrack), false), { name: "TypeError" });
+        assert.throws(() => mgr._attach(makeStream(endedTrack, liveTrack), false), /detach boom/);
         assert.equal(endedTrack.stopped, 1);
         assert.equal(liveTrack.stopped, 1);
     }
@@ -19735,5 +19737,482 @@ test("G3RtcWebRtcManager.startStatsPolling(), completeSession() connectTimer, _f
             throw new Error("addEventListener still propagates");
         };
         assert.throws(() => onTrackEnded([badTrack], () => {}), /addEventListener still propagates/);
+    }
+});
+
+test("G3RtcWebRtcManager close/stopMicrophone/detachVideoStream and LiveVideoManager/LiveScreenManager/LiveFrameSource teardown isolate throwing accessors and frozen instances", () => {
+    const makeDom = () => {
+        const videoPlayer = { srcObject: { id: "fallback-video" } };
+        const elements = {
+            video_player: videoPlayer,
+            "webrtc-fps": { textContent: "30.0" },
+            "webrtc-packet-loss": { textContent: "5" },
+            "webrtc-state": { textContent: "connected" },
+        };
+        return {
+            videoPlayer,
+            elements,
+            document: {
+                getElementById(id) {
+                    return Object.prototype.hasOwnProperty.call(elements, id) ? elements[id] : null;
+                },
+            },
+        };
+    };
+
+    const makeTrack = () => {
+        const track = {
+            readyState: "live",
+            stopped: 0,
+            stop() {
+                track.stopped++;
+                track.readyState = "ended";
+            },
+        };
+        return track;
+    };
+
+    const makeStream = (...tracks) => ({
+        getTracks() {
+            return tracks;
+        },
+        getVideoTracks() {
+            return tracks;
+        },
+        getAudioTracks() {
+            return tracks;
+        },
+    });
+
+    // 1. G3RtcWebRtcManager.close() finishes teardown on frozen instance, throwing accessors, and throwing helper overrides.
+    {
+        const { elements, document } = makeDom();
+        const clearedIntervals = [];
+        const clearedTimeouts = [];
+        const { G3RtcWebRtcManager } = loadScript("live-media-manager.js", ["G3RtcWebRtcManager"], {
+            document,
+            clearInterval(id) {
+                clearedIntervals.push(id);
+            },
+            clearTimeout(id) {
+                clearedTimeouts.push(id);
+            },
+            console: { log() {}, warn() {}, error() {} },
+        });
+        const videoEl = { srcObject: { id: "remote-stream" } };
+        const rtc = new G3RtcWebRtcManager(videoEl);
+        const micTrack = makeTrack();
+        let audioCleared = 0;
+        let videoCleared = 0;
+        let dcClosed = 0;
+        let pcClosed = 0;
+        let waiterCalled = 0;
+        rtc.statsInterval = 0;
+        rtc.connectTimer = 0;
+        rtc.hasConnected = true;
+        rtc.micStream = makeStream(micTrack);
+        rtc.audioSender = {
+            replaceTrack: async (t) => {
+                if (t === null) audioCleared++;
+            },
+        };
+        rtc.videoSender = {
+            replaceTrack: async (t) => {
+                if (t === null) videoCleared++;
+            },
+        };
+        rtc.dataChannel = {
+            close() {
+                dcClosed++;
+            },
+        };
+        rtc.pc = {
+            close() {
+                pcClosed++;
+            },
+        };
+        rtc.remoteStream = { id: "remote-stream" };
+        rtc.onSendersDropped.add(() => {
+            waiterCalled++;
+        });
+        Object.freeze(rtc);
+
+        assert.doesNotThrow(() => rtc.close());
+        assert.deepEqual(clearedIntervals, [0]);
+        assert.deepEqual(clearedTimeouts, [0]);
+        assert.equal(micTrack.stopped, 1);
+        assert.equal(audioCleared, 1);
+        assert.equal(videoCleared, 1);
+        assert.equal(dcClosed, 1);
+        assert.equal(pcClosed, 1);
+        assert.equal(waiterCalled, 1);
+        assert.equal(rtc.onSendersDropped.size, 0);
+        assert.equal(videoEl.srcObject, null);
+        assert.equal(elements["webrtc-fps"].textContent, "--");
+        assert.equal(elements["webrtc-packet-loss"].textContent, "0");
+        assert.equal(elements["webrtc-state"].textContent, "closed");
+    }
+
+    // 1b. G3RtcWebRtcManager.close() isolates throwing getters/setters on every field and throwing method overrides.
+    {
+        const { videoPlayer, elements, document } = makeDom();
+        const clearedIntervals = [];
+        const clearedTimeouts = [];
+        const { G3RtcWebRtcManager } = loadScript("live-media-manager.js", ["G3RtcWebRtcManager"], {
+            document,
+            clearInterval(id) {
+                clearedIntervals.push(id);
+            },
+            clearTimeout(id) {
+                clearedTimeouts.push(id);
+            },
+            console: { log() {}, warn() {}, error() {} },
+        });
+        const rtc = new G3RtcWebRtcManager(null);
+        const micTrack = makeTrack();
+        let audioCleared = 0;
+        let videoCleared = 0;
+        let dcClosed = 0;
+        let pcClosed = 0;
+        let waiterCalled = 0;
+        const dc = {
+            close() {
+                dcClosed++;
+            },
+        };
+        const pc = {
+            close() {
+                pcClosed++;
+            },
+        };
+        rtc.statsInterval = 11;
+        rtc.connectTimer = 22;
+        rtc.micStream = makeStream(micTrack);
+        rtc.audioSender = {
+            replaceTrack: async (t) => {
+                if (t === null) audioCleared++;
+            },
+        };
+        rtc.videoSender = {
+            replaceTrack: async (t) => {
+                if (t === null) videoCleared++;
+            },
+        };
+        rtc.onSendersDropped.add(() => {
+            waiterCalled++;
+        });
+        rtc.stopStatsPolling = () => {
+            throw new Error("stopStatsPolling boom");
+        };
+        rtc.clearConnectTimer = () => {
+            throw new Error("clearConnectTimer boom");
+        };
+        rtc.stopMicrophone = () => {
+            throw new Error("stopMicrophone boom");
+        };
+        rtc.detachVideoStream = () => {
+            throw new Error("detachVideoStream boom");
+        };
+        for (const [prop, value] of [
+            ["hasConnected", true],
+            ["dataChannel", dc],
+            ["pc", pc],
+            ["audioSender", rtc.audioSender],
+            ["videoSender", rtc.videoSender],
+            ["remoteStream", { id: "r" }],
+        ]) {
+            Object.defineProperty(rtc, prop, {
+                configurable: true,
+                get() {
+                    return value;
+                },
+                set() {
+                    throw new Error(`${prop} setter boom`);
+                },
+            });
+        }
+        Object.defineProperty(rtc, "videoPlayerElement", {
+            configurable: true,
+            get() {
+                throw new Error("videoPlayerElement getter boom");
+            },
+        });
+        Object.defineProperty(rtc, "inConnectionFailed", {
+            configurable: true,
+            get() {
+                throw new Error("inConnectionFailed getter boom");
+            },
+        });
+
+        assert.doesNotThrow(() => rtc.close());
+        assert.deepEqual(clearedIntervals, [11]);
+        assert.deepEqual(clearedTimeouts, [22]);
+        assert.equal(micTrack.stopped, 1);
+        assert.equal(audioCleared, 1);
+        assert.equal(videoCleared, 1);
+        assert.equal(dcClosed, 1);
+        assert.equal(pcClosed, 1);
+        assert.equal(waiterCalled, 1);
+        assert.equal(videoPlayer.srcObject, null);
+        assert.equal(elements["webrtc-fps"].textContent, "--");
+        assert.equal(elements["webrtc-packet-loss"].textContent, "0");
+        assert.equal(elements["webrtc-state"].textContent, "closed");
+    }
+
+    // 1c. Throwing dataChannel/pc getters still close the surviving sibling and clear DOM/metrics.
+    {
+        const { elements, document } = makeDom();
+        const { G3RtcWebRtcManager } = loadScript("live-media-manager.js", ["G3RtcWebRtcManager"], {
+            document,
+            clearInterval() {},
+            clearTimeout() {},
+            console: { log() {}, warn() {}, error() {} },
+        });
+        const rtc = new G3RtcWebRtcManager(null);
+        let pcClosed = 0;
+        rtc.pc = {
+            close() {
+                pcClosed++;
+            },
+        };
+        Object.defineProperty(rtc, "dataChannel", {
+            configurable: true,
+            get() {
+                throw new Error("dataChannel getter boom");
+            },
+            set() {
+                throw new Error("dataChannel setter boom");
+            },
+        });
+        assert.doesNotThrow(() => rtc.close());
+        assert.equal(pcClosed, 1);
+        assert.equal(rtc.pc, null);
+        assert.equal(elements["webrtc-state"].textContent, "closed");
+    }
+
+    // 1d. Frozen instance calling close() synchronously inside _failConnection() preserves "failed" state,
+    //     and a subsequent close() after _failConnection() finishes still marks "closed".
+    {
+        const { elements, document } = makeDom();
+        const { G3RtcWebRtcManager } = loadScript("live-media-manager.js", ["G3RtcWebRtcManager"], {
+            document,
+            clearInterval() {},
+            clearTimeout() {},
+            console: { log() {}, warn() {}, error() {} },
+        });
+        const rtc = new G3RtcWebRtcManager(null);
+        let pcClosed = 0;
+        rtc.pc = {
+            close() {
+                pcClosed++;
+            },
+        };
+        rtc.onConnectionFailed = () => {
+            rtc.close();
+        };
+        Object.freeze(rtc);
+
+        assert.doesNotThrow(() => rtc._failConnection());
+        assert.equal(pcClosed, 1);
+        assert.equal(elements["webrtc-state"].textContent, "failed");
+
+        assert.doesNotThrow(() => rtc.close());
+        assert.equal(elements["webrtc-state"].textContent, "closed");
+    }
+
+    // 2. G3RtcWebRtcManager.stopMicrophone() and detachVideoStream() isolate throwing accessors and _clearSenderTrack overrides.
+    {
+        const { G3RtcWebRtcManager } = loadScript("live-media-manager.js", ["G3RtcWebRtcManager"], {
+            console: { log() {}, warn() {}, error() {} },
+        });
+        const rtc = new G3RtcWebRtcManager(null);
+        const micTrack = makeTrack();
+        let audioCleared = 0;
+        let videoCleared = 0;
+        const stream = makeStream(micTrack);
+        const audioSender = {
+            replaceTrack: async (t) => {
+                if (t === null) audioCleared++;
+            },
+        };
+        const videoSender = {
+            replaceTrack: async (t) => {
+                if (t === null) videoCleared++;
+            },
+        };
+        Object.defineProperty(rtc, "micGeneration", {
+            configurable: true,
+            get() {
+                throw new Error("micGeneration getter boom");
+            },
+            set() {
+                throw new Error("micGeneration setter boom");
+            },
+        });
+        Object.defineProperty(rtc, "micStream", {
+            configurable: true,
+            get() {
+                return stream;
+            },
+            set() {
+                throw new Error("micStream setter boom");
+            },
+        });
+        Object.defineProperty(rtc, "audioSender", {
+            configurable: true,
+            get() {
+                return audioSender;
+            },
+        });
+        Object.defineProperty(rtc, "videoGeneration", {
+            configurable: true,
+            get() {
+                throw new Error("videoGeneration getter boom");
+            },
+            set() {
+                throw new Error("videoGeneration setter boom");
+            },
+        });
+        Object.defineProperty(rtc, "videoTrack", {
+            configurable: true,
+            get() {
+                return {};
+            },
+            set() {
+                throw new Error("videoTrack setter boom");
+            },
+        });
+        Object.defineProperty(rtc, "videoSender", {
+            configurable: true,
+            get() {
+                return videoSender;
+            },
+        });
+        rtc._clearSenderTrack = () => {
+            throw new Error("_clearSenderTrack override boom");
+        };
+
+        assert.doesNotThrow(() => rtc.stopMicrophone());
+        assert.equal(micTrack.stopped, 1);
+        assert.equal(audioCleared, 1);
+
+        assert.doesNotThrow(() => rtc.detachVideoStream());
+        assert.equal(videoCleared, 1);
+
+        // Throwing micStream/audioSender/videoSender getters do not throw.
+        const rtcBadGetters = new G3RtcWebRtcManager(null);
+        for (const prop of ["micStream", "audioSender", "videoSender"]) {
+            Object.defineProperty(rtcBadGetters, prop, {
+                configurable: true,
+                get() {
+                    throw new Error(`${prop} getter boom`);
+                },
+            });
+        }
+        assert.doesNotThrow(() => rtcBadGetters.stopMicrophone());
+        assert.doesNotThrow(() => rtcBadGetters.detachVideoStream());
+    }
+
+    // 3. LiveVideoManager.stopWebcam(), LiveScreenManager.stopCapture(), and LiveFrameSource._detach()
+    //    isolate frozen instances, throwing generation/stream/previewVideoElement accessors, and throwing _detach overrides.
+    {
+        const clearedIntervals = [];
+        const { LiveVideoManager, LiveScreenManager } = loadScript(
+            "live-media-manager.js",
+            ["LiveVideoManager", "LiveScreenManager"],
+            {
+                clearInterval(id) {
+                    clearedIntervals.push(id);
+                },
+                console: { log() {}, warn() {}, error() {} },
+            }
+        );
+
+        // 3a. Frozen LiveVideoManager & LiveScreenManager clear interval (including ID 0), preview srcObject, and stop tracks.
+        const camTrack = makeTrack();
+        const camStream = makeStream(camTrack);
+        const camPreview = { srcObject: camStream };
+        const cam = new LiveVideoManager(camPreview, null);
+        cam.interval = 0;
+        cam.stream = camStream;
+        Object.freeze(cam);
+
+        assert.doesNotThrow(() => cam.stopWebcam());
+        assert.deepEqual(clearedIntervals, [0]);
+        assert.equal(camPreview.srcObject, null);
+        assert.equal(camTrack.stopped, 1);
+
+        const scrTrack = makeTrack();
+        const scrStream = makeStream(scrTrack);
+        const scrPreview = { srcObject: scrStream };
+        const scr = new LiveScreenManager(scrPreview, null);
+        scr.interval = 7;
+        scr.stream = scrStream;
+        Object.freeze(scr);
+
+        assert.doesNotThrow(() => scr.stopCapture());
+        assert.deepEqual(clearedIntervals, [0, 7]);
+        assert.equal(scrPreview.srcObject, null);
+        assert.equal(scrTrack.stopped, 1);
+
+        // 3b. Throwing generation/stream/previewVideoElement accessors and throwing _detach override still stop tracks.
+        const camTrack2 = makeTrack();
+        const camStream2 = makeStream(camTrack2);
+        const cam2 = new LiveVideoManager(null, null);
+        Object.defineProperty(cam2, "generation", {
+            configurable: true,
+            get() {
+                throw new Error("generation getter boom");
+            },
+            set() {
+                throw new Error("generation setter boom");
+            },
+        });
+        Object.defineProperty(cam2, "stream", {
+            configurable: true,
+            get() {
+                return camStream2;
+            },
+            set() {
+                throw new Error("stream setter boom");
+            },
+        });
+        Object.defineProperty(cam2, "previewVideoElement", {
+            configurable: true,
+            get() {
+                throw new Error("previewVideoElement getter boom");
+            },
+        });
+        cam2._detach = () => {
+            throw new Error("cam _detach override boom");
+        };
+        assert.doesNotThrow(() => cam2.stopWebcam());
+        assert.equal(camTrack2.stopped, 1);
+
+        const scrTrack2 = makeTrack();
+        const scrStream2 = makeStream(scrTrack2);
+        const scr2 = new LiveScreenManager(null, null);
+        scr2.stream = scrStream2;
+        scr2._detach = () => {
+            throw new Error("scr _detach override boom");
+        };
+        assert.doesNotThrow(() => scr2.stopCapture());
+        assert.equal(scrTrack2.stopped, 1);
+        assert.equal(scr2.stream, null);
+
+        // 3c. Throwing stream getter in _detach() still clears interval and returns cleanly.
+        const cam3 = new LiveVideoManager(null, null);
+        cam3.interval = 9;
+        Object.defineProperty(cam3, "stream", {
+            configurable: true,
+            get() {
+                throw new Error("stream getter boom");
+            },
+            set() {
+                throw new Error("stream setter boom");
+            },
+        });
+        assert.doesNotThrow(() => cam3._detach());
+        assert.deepEqual(clearedIntervals, [0, 7, 9]);
     }
 });

@@ -1827,23 +1827,17 @@ class LiveFrameSource {
     }
 
     _detach() {
-        /** @type {unknown} */
-        let interval = null;
-        try {
-            interval = this.interval;
-        } catch {
-            // Best effort; continue teardown even if reading this.interval throws.
-        }
-        try {
+        const interval = readTeardownField(() => /** @type {unknown} */ (this.interval));
+        writeTeardownField(() => {
             this.interval = null;
-        } catch {
-            // Best effort; continue teardown even if clearing this.interval throws.
-        }
+        });
         clearIntervalQuietly(interval);
-        const stream = this.stream;
+        const stream = readTeardownField(() => this.stream);
+        writeTeardownField(() => {
+            this.stream = null;
+        });
         if (!stream) return;
-        this.stream = null;
-        const previewVideoElement = this.previewVideoElement;
+        const previewVideoElement = readTeardownField(() => this.previewVideoElement);
         if (previewVideoElement) {
             try {
                 if (previewVideoElement.srcObject === stream) {
@@ -1950,8 +1944,14 @@ class LiveVideoManager extends LiveFrameSource {
     }
 
     stopWebcam() {
-        this.generation++;
-        this._detach();
+        writeTeardownField(() => {
+            this.generation++;
+        });
+        try {
+            this._detach();
+        } catch {
+            LiveFrameSource.prototype._detach.call(this);
+        }
     }
 }
 
@@ -1988,8 +1988,14 @@ class LiveScreenManager extends LiveFrameSource {
     }
 
     stopCapture() {
-        this.generation++; // Abandons a startCapture() still in the picker.
-        this._detach();
+        writeTeardownField(() => {
+            this.generation++; // Abandons a startCapture() still in the picker.
+        });
+        try {
+            this._detach();
+        } catch {
+            LiveFrameSource.prototype._detach.call(this);
+        }
     }
 }
 
@@ -3066,6 +3072,13 @@ const WEBRTC_CONNECT_TIMEOUT_MS = 15000;
 const WEBRTC_ICE_GATHERING_TIMEOUT_MS = 3000;
 // Longest delay setTimeout supports without overflowing a signed 32-bit int.
 const WEBRTC_MAX_TIMEOUT_MS = 2 ** 31 - 1;
+/**
+ * Tracks active `_failConnection()` calls per manager even when the instance is
+ * frozen or `this.inConnectionFailed` throws, so synchronous `close()` inside
+ * `onConnectionFailed` preserves the `"failed"` metrics state.
+ * @type {WeakMap<object, number>}
+ */
+const connectionFailureDepths = new WeakMap();
 
 class G3RtcWebRtcManager {
     constructor(videoPlayerElement) {
@@ -3752,11 +3765,20 @@ class G3RtcWebRtcManager {
     }
 
     stopMicrophone() {
-        this.micGeneration++; // Abandons a startMicrophone() still in flight.
-        const micStream = this.micStream;
-        this.micStream = null;
+        writeTeardownField(() => {
+            this.micGeneration++; // Abandons a startMicrophone() still in flight.
+        });
+        const micStream = readTeardownField(() => this.micStream);
+        writeTeardownField(() => {
+            this.micStream = null;
+        });
         stopStreamTracks(micStream, "microphone");
-        this._clearSenderTrack(this.audioSender);
+        const audioSender = readTeardownField(() => this.audioSender);
+        try {
+            this._clearSenderTrack(audioSender);
+        } catch {
+            G3RtcWebRtcManager.prototype._clearSenderTrack.call(this, audioSender);
+        }
     }
 
     async attachVideoStream(stream) {
@@ -3781,9 +3803,18 @@ class G3RtcWebRtcManager {
     }
 
     detachVideoStream() {
-        this.videoGeneration++;
-        this.videoTrack = null;
-        this._clearSenderTrack(this.videoSender);
+        writeTeardownField(() => {
+            this.videoGeneration++;
+        });
+        writeTeardownField(() => {
+            this.videoTrack = null;
+        });
+        const videoSender = readTeardownField(() => this.videoSender);
+        try {
+            this._clearSenderTrack(videoSender);
+        } catch {
+            G3RtcWebRtcManager.prototype._clearSenderTrack.call(this, videoSender);
+        }
     }
 
     startStatsPolling() {
@@ -3946,14 +3977,21 @@ class G3RtcWebRtcManager {
      */
     _failConnection() {
         G3RtcWebRtcManager.showState("failed");
+        const previousDepth = connectionFailureDepths.get(this) || 0;
+        connectionFailureDepths.set(this, previousDepth + 1);
         writeTeardownField(() => {
             this.inConnectionFailed = true;
         });
         try {
             invokeMediaCallback(this, "onConnectionFailed");
         } finally {
+            if (previousDepth === 0) {
+                connectionFailureDepths.delete(this);
+            } else {
+                connectionFailureDepths.set(this, previousDepth);
+            }
             writeTeardownField(() => {
-                this.inConnectionFailed = false;
+                this.inConnectionFailed = previousDepth > 0;
             });
         }
     }
@@ -3969,35 +4007,47 @@ class G3RtcWebRtcManager {
     close(options = {}) {
         const keepLocalMedia = readBooleanOption(options, "keepLocalMedia", false);
         const markClosed = readBooleanOption(options, "markClosed", true);
-        this.stopStatsPolling();
-        this.clearConnectTimer();
-        this.hasConnected = false;
+        try {
+            this.stopStatsPolling();
+        } catch {
+            G3RtcWebRtcManager.prototype.stopStatsPolling.call(this);
+        }
+        try {
+            this.clearConnectTimer();
+        } catch {
+            G3RtcWebRtcManager.prototype.clearConnectTimer.call(this);
+        }
+        writeTeardownField(() => {
+            this.hasConnected = false;
+        });
         if (!keepLocalMedia) {
-            this.stopMicrophone();
-            this.detachVideoStream();
+            try {
+                this.stopMicrophone();
+            } catch {
+                G3RtcWebRtcManager.prototype.stopMicrophone.call(this);
+            }
+            try {
+                this.detachVideoStream();
+            } catch {
+                G3RtcWebRtcManager.prototype.detachVideoStream.call(this);
+            }
         }
-        const dataChannel = this.dataChannel;
-        if (dataChannel) {
+        const dataChannel = readTeardownField(() => this.dataChannel);
+        writeTeardownField(() => {
             this.dataChannel = null;
-            try {
-                const close = dataChannel.close;
-                if (typeof close === "function") close.call(dataChannel);
-            } catch {
-                // Closing is best effort; the channel is dropped either way.
-            }
-        }
-        const pc = this.pc;
-        if (pc) {
+        });
+        G3RtcWebRtcManager._closeQuietly(dataChannel);
+        const pc = readTeardownField(() => this.pc);
+        writeTeardownField(() => {
             this.pc = null;
-            try {
-                const close = pc.close;
-                if (typeof close === "function") close.call(pc);
-            } catch {
-                // Closing is best effort; the connection is dropped either way.
-            }
-        }
-        this.audioSender = null;
-        this.videoSender = null;
+        });
+        G3RtcWebRtcManager._closeQuietly(pc);
+        writeTeardownField(() => {
+            this.audioSender = null;
+        });
+        writeTeardownField(() => {
+            this.videoSender = null;
+        });
         /** @type {unknown} */
         let onSendersDropped = null;
         try {
@@ -4047,7 +4097,9 @@ class G3RtcWebRtcManager {
                 console.warn("[WebRTC] Error clearing onSendersDropped:", error);
             }
         }
-        this.remoteStream = null;
+        writeTeardownField(() => {
+            this.remoteStream = null;
+        });
         for (const markDropped of droppedCallbacks) {
             try {
                 if (typeof markDropped === "function") markDropped();
@@ -4057,7 +4109,7 @@ class G3RtcWebRtcManager {
         }
         try {
             const videoEl =
-                this.videoPlayerElement ||
+                readTeardownField(() => this.videoPlayerElement) ||
                 /** @type {HTMLVideoElement | null} */ (
                     G3RtcWebRtcManager._getElementById("video_player")
                 );
@@ -4071,7 +4123,10 @@ class G3RtcWebRtcManager {
         // both transports; these two are WebRTC's alone.
         G3RtcWebRtcManager._setElementText("webrtc-fps", "--");
         G3RtcWebRtcManager._setElementText("webrtc-packet-loss", "0");
-        if (markClosed && !this.inConnectionFailed) G3RtcWebRtcManager.showState("closed");
+        const inConnectionFailed =
+            (connectionFailureDepths.get(this) || 0) > 0 ||
+            Boolean(readTeardownField(() => this.inConnectionFailed));
+        if (markClosed && !inConnectionFailed) G3RtcWebRtcManager.showState("closed");
     }
 
     /**
