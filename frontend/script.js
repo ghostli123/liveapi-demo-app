@@ -1409,7 +1409,7 @@ function getOfflineAudioContextConstructor() {
  * @returns {Promise<{base64: string, durationS: number}>}
  */
 async function toVoiceSample(audioData, options) {
-    const clip = Boolean(options && typeof options === "object" && options.clip);
+    const clip = Boolean(isNonArrayObject(options) && readProp(options, "clip"));
     const OfflineAudioContextCtor = getOfflineAudioContextConstructor();
     if (!OfflineAudioContextCtor) {
         throw new Error("OfflineAudioContext is not supported in this browser.");
@@ -2634,7 +2634,7 @@ async function handleFunctionCallRequest(functionCalls) {
                 }
             }
             if (!stillSameSocket) break;
-            if (calls[i].cancelled || calls[i].controller.signal.aborted) continue; // Cancelled before it started.
+            if (calls[i].cancelled || readProp(readProp(calls[i].controller, "signal"), "aborted")) continue; // Cancelled before it started.
             const response = await simulateFunctionResponse(funcCall, sessionId, webSocket, calls[i]);
             if (!response) continue;
             if (schedulingVal) response.scheduling = schedulingVal;
@@ -2830,6 +2830,53 @@ function newErrorMessage(message) {
 }
 
 /**
+ * Returns `ChatState.transcriptLines` when it is a non-array object, or
+ * replaces corrupted values with a fresh `{ input: null, output: null }`.
+ * @returns {{input: HTMLElement | null, output: HTMLElement | null}}
+ */
+function ensureTranscriptLines() {
+    const existing = readProp(ChatState, "transcriptLines");
+    if (isNonArrayObject(existing)) {
+        return /** @type {{input: HTMLElement | null, output: HTMLElement | null}} */ (existing);
+    }
+    const fresh = { input: null, output: null };
+    try {
+        ChatState.transcriptLines = fresh;
+    } catch {
+        // Ignore unwritable ChatState.transcriptLines.
+    }
+    return fresh;
+}
+
+/**
+ * Updates one transcript stream slot, replacing `ChatState.transcriptLines`
+ * with a fresh object if the current object is frozen, revoked, or rejects writes.
+ * @param {{input: HTMLElement | null, output: HTMLElement | null}} lines
+ * @param {"input"|"output"} stream
+ * @param {HTMLElement | null} line
+ */
+function setTranscriptLine(lines, stream, line) {
+    "use strict";
+    try {
+        lines[stream] = line;
+        return;
+    } catch {
+        // Fall back to replacing frozen/read-only/revoked transcriptLines below.
+    }
+    const otherStream = stream === "input" ? "output" : "input";
+    const otherLine = /** @type {HTMLElement | null} */ (readProp(lines, otherStream, null));
+    /** @type {{input: HTMLElement | null, output: HTMLElement | null}} */
+    const fresh = { input: null, output: null };
+    fresh[otherStream] = otherLine;
+    fresh[stream] = line;
+    try {
+        ChatState.transcriptLines = fresh;
+    } catch (error) {
+        console.error("Failed to update transcript line state:", error);
+    }
+}
+
+/**
  * Streams transcript text into one chat line per utterance.
  * @param {"input"|"output"} stream
  * @param {string} text
@@ -2847,7 +2894,8 @@ function appendTranscript(stream, text, options = {}) {
             console.error("Failed to read transcript options:", error);
         }
     }
-    let line = ChatState.transcriptLines[stream];
+    const lines = ensureTranscriptLines();
+    let line = /** @type {HTMLElement | null} */ (readProp(lines, stream, null));
     let connected = false;
     if (line) {
         try {
@@ -2858,7 +2906,7 @@ function appendTranscript(stream, text, options = {}) {
     }
     if (!line || !connected) {
         line = addMessageToChat(TRANSCRIPT_LABELS[stream], stream === "input" ? "user" : "model");
-        ChatState.transcriptLines[stream] = line;
+        setTranscriptLine(lines, stream, line);
     }
     if (!line) return;
     const atBottom = isScrolledToBottom(textChat);
@@ -2882,7 +2930,7 @@ function appendTranscript(stream, text, options = {}) {
 /** Ends the current utterance, so the next transcript text starts a new line. */
 function closeTranscriptLine(stream) {
     if (stream !== "input" && stream !== "output") return;
-    ChatState.transcriptLines[stream] = null;
+    setTranscriptLine(ensureTranscriptLines(), stream, null);
 }
 
 /**
@@ -3993,8 +4041,8 @@ function resetSessionResources() {
     // stopAudioInput() already cancelled any pending turn start.
     AppState.userTurnActive = false;
     runCleanupStep("setUserTurnActive", () => setUserTurnActive(false));
-    closeTranscriptLine("input");
-    closeTranscriptLine("output");
+    runCleanupStep("closeTranscriptLine(input)", () => closeTranscriptLine("input"));
+    runCleanupStep("closeTranscriptLine(output)", () => closeTranscriptLine("output"));
 }
 
 /** Tears down media and UI state when a session ends, for whatever reason. */

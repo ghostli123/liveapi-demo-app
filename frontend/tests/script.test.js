@@ -19094,3 +19094,420 @@ test("getResponseModalityRadios() and handleFcFileInputChange() guard hostile ar
         }
     }
 });
+
+test("ChatState.transcriptLines, toVoiceSample() options, and handleFunctionCallRequest() controller.signal are guarded", async () => {
+    // 1. ChatState.transcriptLines: corrupted, frozen, unwritable, and one-shot states in
+    //    appendTranscript(), closeTranscriptLine(), and endSession() / resetSessionResources().
+    {
+        // 1a. Null, primitive, array, revoked Proxy, and throwing getter recover in appendTranscript() & closeTranscriptLine().
+        const { context, element } = loadApp();
+        const textChat = element("text-chat");
+        const chatLines = [];
+        textChat.appendChild = (node) => {
+            node.isConnected = true;
+            chatLines.push(node);
+            return node;
+        };
+        const revokedLines = Proxy.revocable({ input: null, output: null }, {});
+        revokedLines.revoke();
+
+        for (const [label, badState] of [
+            ["null", null],
+            ["primitive", "corrupted"],
+            ["array", []],
+            ["revokedProxy", revokedLines.proxy],
+        ]) {
+            context.ChatState.transcriptLines = badState;
+            assert.doesNotThrow(() => context.appendTranscript("input", `hello-${label}`), label);
+            assert.equal(typeof context.ChatState.transcriptLines, "object");
+            assert.notEqual(context.ChatState.transcriptLines, null);
+            assert.equal(Array.isArray(context.ChatState.transcriptLines), false);
+            assert.ok(context.ChatState.transcriptLines.input, `${label} stored input line`);
+            assert.equal(context.ChatState.transcriptLines.output, null, `${label} initialized output slot`);
+            assert.equal(
+                chatLines[chatLines.length - 1].textContent,
+                `You: hello-${label}`,
+                `${label} rendered transcript`
+            );
+
+            context.ChatState.transcriptLines = badState;
+            assert.doesNotThrow(() => context.closeTranscriptLine("output"), `${label} close`);
+            assert.deepEqual(JSON.parse(JSON.stringify(context.ChatState.transcriptLines)), {
+                input: null,
+                output: null,
+            });
+        }
+
+        // 1b. Frozen ChatState.transcriptLines and throwing property setter fall back to a fresh object preserving the other stream.
+        const keepOut = { isConnected: true, textContent: "Gemini: hi" };
+        context.ChatState.transcriptLines = Object.freeze({
+            input: { isConnected: true, textContent: "You: old" },
+            output: keepOut,
+        });
+        assert.doesNotThrow(() => context.closeTranscriptLine("input"));
+        assert.equal(context.ChatState.transcriptLines.input, null);
+        assert.equal(context.ChatState.transcriptLines.output, keepOut);
+
+        const keepIn = { isConnected: true, textContent: "You: stay" };
+        const throwingSlotLines = { output: null };
+        Object.defineProperty(throwingSlotLines, "input", {
+            configurable: true,
+            enumerable: true,
+            get() {
+                return keepIn;
+            },
+            set() {
+                throw new Error("input slot boom");
+            },
+        });
+        context.ChatState.transcriptLines = throwingSlotLines;
+        assert.doesNotThrow(() => context.closeTranscriptLine("input"));
+        assert.equal(context.ChatState.transcriptLines.input, null);
+        assert.equal(context.ChatState.transcriptLines.output, null);
+
+        context.ChatState.transcriptLines = Object.freeze({ input: keepIn, output: null });
+        assert.doesNotThrow(() => context.appendTranscript("output", "reply"));
+        assert.equal(context.ChatState.transcriptLines.input, keepIn);
+        assert.ok(context.ChatState.transcriptLines.output);
+        assert.equal(context.ChatState.transcriptLines.output.textContent, "Gemini: reply");
+
+        // 1c. Throwing ChatState.transcriptLines getter + unwritable setter still renders chat line and doesn't throw.
+        const { context: badCtx, element: badEl } = loadApp();
+        const badLines = [];
+        badEl("text-chat").appendChild = (node) => {
+            node.isConnected = true;
+            badLines.push(node);
+            return node;
+        };
+        Object.defineProperty(badCtx.ChatState, "transcriptLines", {
+            configurable: true,
+            get() {
+                throw new Error("transcriptLines get boom");
+            },
+            set() {
+                throw new Error("transcriptLines set boom");
+            },
+        });
+        assert.doesNotThrow(() => badCtx.appendTranscript("output", "works"));
+        assert.equal(badLines.length, 1);
+        assert.equal(badLines[0].textContent, "Gemini: works");
+        assert.doesNotThrow(() => badCtx.closeTranscriptLine("input"));
+        assert.doesNotThrow(() => badCtx.closeTranscriptLine("output"));
+
+        // 1d. One-shot ChatState.transcriptLines getter is read once in appendTranscript() and closeTranscriptLine().
+        const { context: onceCtx } = loadApp();
+        const backing = { input: null, output: null };
+        let linesReads = 0;
+        Object.defineProperty(onceCtx.ChatState, "transcriptLines", {
+            configurable: true,
+            get() {
+                linesReads++;
+                return linesReads === 1 ? backing : null;
+            },
+            set(v) {
+                Object.defineProperty(onceCtx.ChatState, "transcriptLines", {
+                    configurable: true,
+                    writable: true,
+                    value: v,
+                });
+            },
+        });
+        onceCtx.appendTranscript("input", "one");
+        assert.equal(linesReads, 1);
+        assert.ok(backing.input);
+
+        linesReads = 0;
+        onceCtx.closeTranscriptLine("input");
+        assert.equal(linesReads, 1);
+        assert.equal(backing.input, null);
+
+        // 1e. endSession() completes audio close, resumption handle posting, disconnected status, and video reset
+        //     even when ChatState.transcriptLines is null, a revoked Proxy, or a throwing getter/setter.
+        for (const [label, corrupt] of [
+            ["null", (ctx) => { ctx.ChatState.transcriptLines = null; }],
+            [
+                "revokedProxy",
+                (ctx) => {
+                    const r = Proxy.revocable({ input: null, output: null }, {});
+                    r.revoke();
+                    ctx.ChatState.transcriptLines = r.proxy;
+                },
+            ],
+            [
+                "throwingAccessor",
+                (ctx) => {
+                    Object.defineProperty(ctx.ChatState, "transcriptLines", {
+                        configurable: true,
+                        get() {
+                            throw new Error("lines get boom");
+                        },
+                        set() {
+                            throw new Error("lines set boom");
+                        },
+                    });
+                },
+            ],
+        ]) {
+            const { context: sCtx, element: sEl } = loadApp();
+            const sLines = [];
+            sEl("text-chat").appendChild = (node) => {
+                node.isConnected = true;
+                sLines.push(node);
+                return node;
+            };
+            let audioClosed = 0;
+            let videoReset = 0;
+            sCtx.AppState.liveAudioOutputManager = {
+                close() {
+                    audioClosed++;
+                },
+            };
+            sCtx.AppState.liveVideoOutputManager = {
+                resetPlayer() {
+                    videoReset++;
+                },
+                getRecordings: () => [],
+            };
+            sCtx.AppState.geminiLiveApi.latestResumptionHandle = `handle-${label}`;
+            sEl("disconnected").hidden = true;
+            corrupt(sCtx);
+
+            assert.doesNotThrow(() => sCtx.endSession(), `endSession ${label}`);
+            assert.equal(audioClosed, 1, `audio closed (${label})`);
+            assert.equal(videoReset, 1, `video reset (${label})`);
+            assert.equal(sEl("disconnected").hidden, false, `disconnected shown (${label})`);
+            assert.equal(sCtx.AppState.geminiLiveApi.latestResumptionHandle, "", `handle cleared (${label})`);
+            assert.ok(
+                sLines.some((c) => c.textContent.includes(`handle-${label}`)),
+                `handle posted (${label})`
+            );
+        }
+    }
+
+    // 2. toVoiceSample(): throwing options.clip getter, revoked Proxy options, non-object/array options,
+    //    and one-shot options.clip getter.
+    {
+        let nextDuration = 10;
+        const validRendered = {
+            numberOfChannels: 1,
+            length: 2,
+            sampleRate: 24000,
+            getChannelData: () => Float32Array.from([0.1, -0.1]),
+        };
+        class FakeOfflineAudioContext {
+            constructor() {
+                this.destination = {};
+            }
+            decodeAudioData() {
+                return Promise.resolve({ duration: nextDuration });
+            }
+            createBufferSource() {
+                return { buffer: null, connect() {}, start() {} };
+            }
+            startRendering() {
+                return Promise.resolve(validRendered);
+            }
+        }
+        class FakeFileReader {
+            readAsDataURL() {
+                this.result = "data:audio/wav;base64,UklGRg==";
+                queueMicrotask(() => this.onload && this.onload());
+            }
+        }
+        const { context } = loadApp({
+            OfflineAudioContext: FakeOfflineAudioContext,
+            FileReader: FakeFileReader,
+        });
+
+        // 2a. Throwing options.clip getter defaults clip = false.
+        const throwingOpts = {
+            get clip() {
+                throw new Error("clip getter boom");
+            },
+        };
+        nextDuration = 10;
+        const okThrowing = await context.toVoiceSample(new ArrayBuffer(8), throwingOpts);
+        assert.equal(okThrowing.durationS, 10);
+        nextDuration = 400;
+        await assert.rejects(
+            () => context.toVoiceSample(new ArrayBuffer(8), throwingOpts),
+            /samples are limited to 5 min\./
+        );
+
+        // 2b. Revoked Proxy options defaults clip = false.
+        const revokedOpts = Proxy.revocable({ clip: true }, {});
+        revokedOpts.revoke();
+        nextDuration = 10;
+        const okRevoked = await context.toVoiceSample(new ArrayBuffer(8), revokedOpts.proxy);
+        assert.equal(okRevoked.durationS, 10);
+        nextDuration = 400;
+        await assert.rejects(
+            () => context.toVoiceSample(new ArrayBuffer(8), revokedOpts.proxy),
+            /samples are limited to 5 min\./
+        );
+
+        // 2c. Array or primitive options default clip = false; one-shot object getter reads clip once.
+        const arrayOpts = Object.assign([], { clip: true });
+        nextDuration = 400;
+        await assert.rejects(
+            () => context.toVoiceSample(new ArrayBuffer(8), arrayOpts),
+            /samples are limited to 5 min\./
+        );
+        await assert.rejects(
+            () => context.toVoiceSample(new ArrayBuffer(8), "yes"),
+            /samples are limited to 5 min\./
+        );
+
+        let clipReads = 0;
+        const oneShotOpts = {
+            get clip() {
+                clipReads++;
+                return clipReads === 1;
+            },
+        };
+        const clipped = await context.toVoiceSample(new ArrayBuffer(8), oneShotOpts);
+        assert.equal(clipReads, 1);
+        assert.equal(clipped.durationS, 300);
+    }
+
+    // 3. handleFunctionCallRequest(): throwing controller.signal / signal.aborted getters,
+    //    null/revoked signal, and normal pre-aborted signal.
+    {
+        const runBatch = async (controllerModes, callsToRun) => {
+            let idx = 0;
+            class CustomAbortController {
+                constructor() {
+                    const mode = controllerModes[idx++] || "normal";
+                    this._aborted = mode === "aborted";
+                    if (mode === "throwingSignal") {
+                        Object.defineProperty(this, "signal", {
+                            configurable: true,
+                            get() {
+                                throw new Error("signal getter boom");
+                            },
+                        });
+                    } else if (mode === "nullSignal") {
+                        this.signal = null;
+                    } else if (mode === "revokedSignal") {
+                        const r = Proxy.revocable({ aborted: false }, {});
+                        r.revoke();
+                        this.signal = r.proxy;
+                    } else if (mode === "throwingAborted") {
+                        const self = this;
+                        this.signal = {
+                            get aborted() {
+                                throw new Error("aborted getter boom");
+                            },
+                            get reason() {
+                                return self._reason;
+                            },
+                        };
+                    } else {
+                        const self = this;
+                        this.signal = {
+                            get aborted() {
+                                return self._aborted;
+                            },
+                            get reason() {
+                                return self._reason;
+                            },
+                        };
+                    }
+                }
+                abort(reason) {
+                    this._aborted = true;
+                    this._reason = reason;
+                }
+            }
+
+            const timers = [];
+            const sent = [];
+            const posted = [];
+            const app = loadApp({
+                AbortController: CustomAbortController,
+                clearInterval() {},
+                setTimeout: (cb, ms) => timers.push({ cb, ms, cleared: false }) - 1,
+                clearTimeout: (id) => {
+                    if (timers[id]) timers[id].cleared = true;
+                },
+            });
+            const api = app.context.AppState.geminiLiveApi;
+            api.webSocket = {};
+            api.sessionId = "s-guard";
+            api.frUrl = "/api/post_endpoint";
+            api.sendMessage = (msg) => {
+                sent.push(msg);
+                return true;
+            };
+            api.sendPostRequest = async (_url, body) => {
+                posted.push(body.functionName);
+                return { ok: body.functionName };
+            };
+
+            await assert.doesNotReject(() => app.context.handleFunctionCallRequest(callsToRun));
+            return { sent, posted, timers };
+        };
+
+        // 3a. Throwing signal.aborted getter does not reject and completes all calls in the batch.
+        const rAborted = await runBatch(
+            ["throwingAborted", "normal"],
+            [
+                { id: "c1", name: "first", args: {} },
+                { id: "c2", name: "second", args: {} },
+            ]
+        );
+        assert.deepEqual(rAborted.posted, ["first", "second"]);
+        assert.equal(rAborted.sent.length, 1);
+        assert.deepEqual(
+            JSON.parse(JSON.stringify(rAborted.sent[0].toolResponse.functionResponses)),
+            [
+                { id: "c1", name: "first", response: { result: { ok: "first" } } },
+                { id: "c2", name: "second", response: { result: { ok: "second" } } },
+            ]
+        );
+
+        // 3b. Throwing controller.signal getter on call 1 fails that call cleanly without skipping call 2.
+        const rSignal = await runBatch(
+            ["throwingSignal", "normal"],
+            [
+                { id: "c1", name: "bad_sig", args: {} },
+                { id: "c2", name: "good_sig", args: {} },
+            ]
+        );
+        assert.deepEqual(rSignal.posted, ["good_sig"]);
+        assert.equal(rSignal.sent.length, 1);
+        const resps = JSON.parse(JSON.stringify(rSignal.sent[0].toolResponse.functionResponses));
+        assert.equal(resps.length, 2);
+        assert.equal(resps[0].id, "c1");
+        assert.match(resps[0].response.error, /signal getter boom/);
+        assert.deepEqual(resps[1], { id: "c2", name: "good_sig", response: { result: { ok: "good_sig" } } });
+        assert.equal(rSignal.timers.every((t) => t.cleared), true);
+
+        // 3c. Null and revoked Proxy signal do not reject and still run the batch.
+        const rNullRevoked = await runBatch(
+            ["nullSignal", "revokedSignal"],
+            [
+                { id: "c1", name: "null_sig", args: {} },
+                { id: "c2", name: "revoked_sig", args: {} },
+            ]
+        );
+        assert.deepEqual(rNullRevoked.posted, ["null_sig", "revoked_sig"]);
+        assert.equal(rNullRevoked.sent.length, 1);
+        assert.equal(rNullRevoked.sent[0].toolResponse.functionResponses.length, 2);
+
+        // 3d. Pre-aborted signal still skips the aborted call without calling sendPostRequest.
+        const rPreAborted = await runBatch(
+            ["aborted", "normal"],
+            [
+                { id: "c1", name: "skip_me", args: {} },
+                { id: "c2", name: "run_me", args: {} },
+            ]
+        );
+        assert.deepEqual(rPreAborted.posted, ["run_me"]);
+        assert.equal(rPreAborted.sent.length, 1);
+        assert.deepEqual(
+            JSON.parse(JSON.stringify(rPreAborted.sent[0].toolResponse.functionResponses)),
+            [{ id: "c2", name: "run_me", response: { result: { ok: "run_me" } } }]
+        );
+    }
+});
