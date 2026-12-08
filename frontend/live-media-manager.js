@@ -202,6 +202,29 @@ function closeAudioContext(audioContext, errorMessage) {
 }
 
 /**
+ * Best-effort teardown of an AudioWorkletNode's error handler and audio graph
+ * connection. Tolerates throwing setters, missing/throwing `disconnect()`, and
+ * one-shot `disconnect` getters.
+ * @param {AudioWorkletNode | null | undefined} workletNode
+ */
+function releaseAudioWorkletNode(workletNode) {
+    if (!workletNode) return;
+    try {
+        workletNode.onprocessorerror = null;
+    } catch (error) {
+        console.error("Error clearing audio output error handler:", error);
+    }
+    try {
+        const disconnect = /** @type {unknown} */ (workletNode.disconnect);
+        if (typeof disconnect === "function") {
+            disconnect.call(workletNode);
+        }
+    } catch (error) {
+        console.error("Error disconnecting audio output node:", error);
+    }
+}
+
+/**
  * Best-effort clearInterval that treats timer ID 0 as valid and ignores throws.
  * @param {unknown} interval
  */
@@ -579,8 +602,11 @@ class LiveAudioOutputManager {
             return { ready: existingFailed, audioContext: null };
         }
         if (currentAudioContext) {
-            this.audioContext = null;
-            this._closeAudioContext(currentAudioContext);
+            try {
+                this.audioContext = null;
+            } finally {
+                this._closeAudioContext(currentAudioContext);
+            }
         }
         const generation = this.generation;
         let audioContext;
@@ -597,9 +623,23 @@ class LiveAudioOutputManager {
             console.error("Could not create the audio player:", error);
             const failed = Promise.reject(error);
             failed.catch(() => {});
-            this.backOff(failed);
+            try {
+                this.backOff(failed);
+            } catch {
+                // Best effort; callers still get the rejection instead of a throw.
+            }
             return { ready: failed, audioContext: null };
         }
+        let contextClosed = false;
+        const closeOnce = () => {
+            if (contextClosed) return;
+            contextClosed = true;
+            try {
+                this._closeAudioContext(audioContext);
+            } catch {
+                closeAudioContext(audioContext, "Error closing audio output context:");
+            }
+        };
         // Browsers leave out audioWorklet on insecure pages (plain http from
         // another machine); reject like a failed load rather than throw.
         let loaded;
@@ -616,21 +656,39 @@ class LiveAudioOutputManager {
             }
         } catch (error) {
             console.error("Could not load the audio player:", error);
-            this._closeAudioContext(audioContext);
+            closeOnce();
             const failed = Promise.reject(error);
             failed.catch(() => {});
-            this.backOff(failed);
+            try {
+                this.backOff(failed);
+            } catch {
+                // Best effort; callers still get the rejection instead of a throw.
+            }
             return { ready: failed, audioContext: null };
         }
+        let aborted = false;
         const ready = loaded.then(() => {
-            if (this.generation !== generation) {
-                this._closeAudioContext(audioContext);
+            if (aborted || this.generation !== generation) {
+                closeOnce();
                 throw new Error("Audio player initialization superseded");
             }
             if (readAudioContextState(audioContext) === "closed") {
-                this.generation++;
-                this.audioContext = null;
-                this.ready = null;
+                aborted = true;
+                try {
+                    this.generation++;
+                } catch {
+                    // Best effort; aborted suppresses error reporting and backoff below.
+                }
+                try {
+                    this.audioContext = null;
+                } catch {
+                    // Best effort; continue cleanup.
+                }
+                try {
+                    this.ready = null;
+                } catch {
+                    // Best effort; continue cleanup.
+                }
                 throw new Error("Audio context closed during initialization");
             }
             const AudioWorkletNodeCtor = getAudioWorkletNodeConstructor();
@@ -640,30 +698,89 @@ class LiveAudioOutputManager {
             const workletNode = new AudioWorkletNodeCtor(audioContext, "pcm-processor", {
                 outputChannelCount: [1],
             });
-            workletNode.onprocessorerror = (event) => this.processorFailed(workletNode, event);
-            workletNode.connect(audioContext.destination);
-            this.workletNode = workletNode;
-            this.startedAt = performance.now();
-            this.failed = null;
-            this.retryDelayMs = 0;
+            try {
+                workletNode.onprocessorerror = (event) => this.processorFailed(workletNode, event);
+                workletNode.connect(audioContext.destination);
+                this.workletNode = workletNode;
+                this.startedAt = performance.now();
+                this.failed = null;
+                this.retryDelayMs = 0;
+            } catch (error) {
+                try {
+                    if (this.workletNode === workletNode) this.workletNode = null;
+                } catch {
+                    // Best effort; disconnect the local workletNode below.
+                }
+                releaseAudioWorkletNode(workletNode);
+                throw error;
+            }
             return workletNode;
         });
         ready.catch((error) => {
-            if (this.generation !== generation) {
-                this._closeAudioContext(audioContext);
-                return;
+            try {
+                if (aborted) return;
+                let currentGeneration;
+                try {
+                    currentGeneration = this.generation;
+                } catch {
+                    try {
+                        if (this.audioContext === audioContext) this.audioContext = null;
+                    } catch {
+                        // Best effort; close the local audioContext in finally.
+                    }
+                    try {
+                        if (this.ready === ready) this.ready = null;
+                    } catch {
+                        // Best effort; close the local audioContext in finally.
+                    }
+                    return;
+                }
+                if (currentGeneration !== generation) return;
+                try {
+                    console.error("Could not load the audio player:", error);
+                } catch {
+                    // Best effort; continue cleanup below.
+                }
+                // Chrome and Firefox remember a failed module fetch per
+                // context and reject a retry without fetching, so the next
+                // attempt needs a new context.
+                try {
+                    this.audioContext = null;
+                } catch {
+                    // Best effort; continue cleanup below.
+                }
+                try {
+                    this.ready = null;
+                } catch {
+                    // Best effort; continue cleanup below.
+                }
+                try {
+                    this.backOff(ready);
+                } catch {
+                    // Best effort; never leave an unhandled rejection or leak audioContext.
+                }
+            } finally {
+                closeOnce();
             }
-            console.error("Could not load the audio player:", error);
-            // Chrome and Firefox remember a failed module fetch per
-            // context and reject a retry without fetching, so the next
-            // attempt needs a new context.
-            this.audioContext = null;
-            this.ready = null;
-            this.backOff(ready);
-            this._closeAudioContext(audioContext);
         });
-        this.audioContext = audioContext;
-        this.ready = ready;
+        try {
+            this.audioContext = audioContext;
+            this.ready = ready;
+        } catch (error) {
+            aborted = true;
+            try {
+                if (this.audioContext === audioContext) this.audioContext = null;
+            } catch {
+                // Best effort; close the local audioContext below.
+            }
+            try {
+                if (this.ready === ready) this.ready = null;
+            } catch {
+                // Best effort; aborted prevents ready.then from publishing state.
+            }
+            closeOnce();
+            throw error;
+        }
         return { ready, audioContext };
     }
 

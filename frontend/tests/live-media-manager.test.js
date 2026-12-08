@@ -18609,3 +18609,491 @@ test("timer and animation-frame setters cancel scheduled handles and preserve cl
         assert.equal(failed, 2);
     }
 });
+
+test("LiveAudioOutputManager._initializeAudioContext guards throwing resource setters and failure cleanup", async () => {
+    const unhandled = [];
+    const onUnhandled = (reason) => unhandled.push(reason);
+    process.on("unhandledRejection", onUnhandled);
+
+    const makeHarness = ({
+        holdAddModule = true,
+        noWorklet = false,
+        refuseContexts = false,
+        syncThrowAddModule = false,
+        throwConnect = false,
+        throwDisconnect = false,
+        throwClearHandler = false,
+        keepStateOnClose = false,
+    } = {}) => {
+        const contexts = [];
+        const nodes = [];
+        const pendingLoads = [];
+        const errors = [];
+        let now = 1000;
+
+        class FakeAudioContext {
+            constructor() {
+                if (refuseContexts) throw new Error("AudioContext refused");
+                this.state = "suspended";
+                this.destination = { kind: "dest" };
+                this.closeCalls = 0;
+                this.audioWorklet = noWorklet
+                    ? undefined
+                    : {
+                          addModule: () => {
+                              if (syncThrowAddModule) throw new Error("sync addModule boom");
+                              if (holdAddModule) {
+                                  return new Promise((resolve, reject) => {
+                                      pendingLoads.push({ resolve, reject });
+                                  });
+                              }
+                              return Promise.resolve();
+                          },
+                      };
+                contexts.push(this);
+            }
+            resume() {
+                this.state = "running";
+                return Promise.resolve();
+            }
+            close() {
+                this.closeCalls++;
+                if (!keepStateOnClose) this.state = "closed";
+                return Promise.resolve();
+            }
+        }
+
+        class FakeWorkletNode {
+            constructor(ctx) {
+                this.context = ctx;
+                this.connected = false;
+                this.disconnectCalls = 0;
+                this._handler = null;
+                this.port = { postMessage() {} };
+                Object.defineProperty(this, "onprocessorerror", {
+                    configurable: true,
+                    get() {
+                        return this._handler;
+                    },
+                    set(v) {
+                        if (v === null && throwClearHandler) {
+                            throw new Error("clear onprocessorerror boom");
+                        }
+                        this._handler = v;
+                    },
+                });
+                nodes.push(this);
+            }
+            connect() {
+                if (throwConnect) throw new Error("connect boom");
+                this.connected = true;
+            }
+            disconnect() {
+                this.disconnectCalls++;
+                if (throwDisconnect) throw new Error("disconnect boom");
+            }
+        }
+
+        const { LiveAudioOutputManager } = loadScript("live-media-manager.js", ["LiveAudioOutputManager"], {
+            window: { AudioContext: FakeAudioContext, atob },
+            AudioWorkletNode: FakeWorkletNode,
+            performance: { now: () => now },
+            console: {
+                log() {},
+                warn() {},
+                error: (...args) => errors.push(args),
+            },
+        });
+        return {
+            manager: new LiveAudioOutputManager(),
+            contexts,
+            nodes,
+            pendingLoads,
+            errors,
+            advance: (ms) => {
+                now += ms;
+            },
+        };
+    };
+
+    try {
+        // 1a. Frozen instance closes AudioContext once and prevents loaded.then from creating/connecting a node
+        //     whether addModule resolves, rejects, or audioWorklet is absent.
+        for (const mode of ["resolve", "reject", "noWorklet"]) {
+            const h = makeHarness({ holdAddModule: mode !== "noWorklet", noWorklet: mode === "noWorklet", keepStateOnClose: true });
+            Object.freeze(h.manager);
+            assert.throws(() => h.manager.initializeAudioContext(), { name: "TypeError" });
+            assert.equal(h.contexts.length, 1);
+            assert.equal(h.contexts[0].closeCalls, 1);
+            if (mode === "resolve") h.pendingLoads[0].resolve();
+            if (mode === "reject") h.pendingLoads[0].reject(new Error("503"));
+            await settle();
+            await settle();
+            assert.equal(h.nodes.length, 0);
+            assert.equal(h.contexts[0].closeCalls, 1);
+            assert.equal(h.errors.length, 0);
+        }
+
+        // 1b. Store-then-throw this.audioContext setter rolls back stored context and closes once;
+        //     throwing rollback getter does not mask the original setter error.
+        {
+            const h1 = makeHarness({ keepStateOnClose: true });
+            let storedCtx = null;
+            Object.defineProperty(h1.manager, "audioContext", {
+                configurable: true,
+                get() {
+                    return storedCtx;
+                },
+                set(v) {
+                    storedCtx = v;
+                    if (v !== null) throw new Error("audioContext store-then-throw");
+                },
+            });
+            assert.throws(() => h1.manager.initializeAudioContext(), /audioContext store-then-throw/);
+            assert.equal(storedCtx, null);
+            assert.equal(h1.contexts[0].closeCalls, 1);
+            h1.pendingLoads[0].resolve();
+            await settle();
+            assert.equal(h1.nodes.length, 0);
+            assert.equal(h1.contexts[0].closeCalls, 1);
+
+            const h2 = makeHarness({ keepStateOnClose: true });
+            let readCount = 0;
+            Object.defineProperty(h2.manager, "audioContext", {
+                configurable: true,
+                get() {
+                    readCount++;
+                    if (readCount > 1) throw new Error("rollback getter boom");
+                    return null;
+                },
+                set() {
+                    throw new Error("original audioContext boom");
+                },
+            });
+            assert.throws(() => h2.manager.initializeAudioContext(), /original audioContext boom/);
+            assert.equal(h2.contexts[0].closeCalls, 1);
+            h2.pendingLoads[0].resolve();
+            await settle();
+            assert.equal(h2.nodes.length, 0);
+            assert.equal(h2.contexts[0].closeCalls, 1);
+        }
+
+        // 1c. Throwing this.ready setter (plain & store-then-throw) rolls back this.audioContext and this.ready,
+        //     closes AudioContext once, suppresses node creation, and leaves manager reusable.
+        {
+            const h = makeHarness({ keepStateOnClose: true });
+            let storedReady = null;
+            let failReadySet = true;
+            Object.defineProperty(h.manager, "ready", {
+                configurable: true,
+                get() {
+                    return storedReady;
+                },
+                set(v) {
+                    storedReady = v;
+                    if (failReadySet && v !== null) throw new Error("ready setter boom");
+                },
+            });
+            assert.throws(() => h.manager.initializeAudioContext(), /ready setter boom/);
+            assert.equal(h.manager.audioContext, null);
+            assert.equal(storedReady, null);
+            assert.equal(h.contexts[0].closeCalls, 1);
+            h.pendingLoads[0].resolve();
+            await settle();
+            assert.equal(h.nodes.length, 0);
+            assert.equal(h.contexts[0].closeCalls, 1);
+
+            // Recovery once setter succeeds:
+            failReadySet = false;
+            const ready = h.manager.initializeAudioContext();
+            h.pendingLoads[1].resolve();
+            const node = await ready;
+            assert.equal(node, h.nodes[0]);
+            assert.equal(h.manager.audioContext, h.contexts[1]);
+        }
+
+        // 1d. Orphan currentAudioContext is still closed if clearing this.audioContext = null throws.
+        {
+            const h = makeHarness();
+            const orphan = {
+                state: "running",
+                closeCalls: 0,
+                close() {
+                    this.closeCalls++;
+                    this.state = "closed";
+                    return Promise.resolve();
+                },
+            };
+            Object.defineProperty(h.manager, "audioContext", {
+                configurable: true,
+                get() {
+                    return orphan;
+                },
+                set() {
+                    throw new Error("orphan clear boom");
+                },
+            });
+            assert.throws(() => h.manager.initializeAudioContext(), /orphan clear boom/);
+            assert.equal(orphan.closeCalls, 1);
+        }
+
+        // 1e. Frozen instance when AudioContext ctor or sync addModule throws still returns a rejected promise
+        //     and closes any created context without throwing synchronously.
+        {
+            const h1 = makeHarness({ refuseContexts: true });
+            Object.freeze(h1.manager);
+            const p1 = h1.manager.initializeAudioContext();
+            await assert.rejects(() => p1, /AudioContext refused/);
+
+            const h2 = makeHarness({ syncThrowAddModule: true });
+            Object.freeze(h2.manager);
+            const p2 = h2.manager.initializeAudioContext();
+            await assert.rejects(() => p2, /sync addModule boom/);
+            assert.equal(h2.contexts[0].closeCalls, 1);
+        }
+
+        // 2a. workletNode.connect() throw clears onprocessorerror, calls disconnect(), closes AudioContext, and backs off.
+        {
+            const h = makeHarness({ throwConnect: true });
+            const ready = h.manager.initializeAudioContext();
+            h.pendingLoads[0].resolve();
+            await assert.rejects(() => ready, /connect boom/);
+            await settle();
+            assert.equal(h.nodes.length, 1);
+            assert.equal(h.nodes[0].onprocessorerror, null);
+            assert.equal(h.nodes[0].disconnectCalls, 1);
+            assert.equal(h.contexts[0].closeCalls, 1);
+            assert.equal(h.manager.audioContext, null);
+            assert.equal(h.manager.ready, null);
+            assert.equal(h.manager.workletNode, null);
+            assert.equal(h.manager.failed, ready);
+        }
+
+        // 2b. Throwing this.workletNode setter (plain, store-then-throw, and with throwing disconnect/onprocessorerror)
+        //     rolls back workletNode, releases node, closes AudioContext once, and preserves original error.
+        {
+            const h1 = makeHarness({ keepStateOnClose: true });
+            let storedNode = null;
+            Object.defineProperty(h1.manager, "workletNode", {
+                configurable: true,
+                get() {
+                    return storedNode;
+                },
+                set(v) {
+                    storedNode = v;
+                    if (v !== null) throw new Error("workletNode store-then-throw");
+                },
+            });
+            const p1 = h1.manager.initializeAudioContext();
+            h1.pendingLoads[0].resolve();
+            await assert.rejects(() => p1, /workletNode store-then-throw/);
+            await settle();
+            assert.equal(storedNode, null);
+            assert.equal(h1.nodes[0].connected, true);
+            assert.equal(h1.nodes[0].onprocessorerror, null);
+            assert.equal(h1.nodes[0].disconnectCalls, 1);
+            assert.equal(h1.contexts[0].closeCalls, 1);
+            assert.equal(h1.manager.audioContext, null);
+            assert.equal(h1.manager.ready, null);
+
+            const h2 = makeHarness({ throwClearHandler: true, throwDisconnect: true });
+            Object.defineProperty(h2.manager, "workletNode", {
+                configurable: true,
+                get() {
+                    return null;
+                },
+                set() {
+                    throw new Error("original workletNode boom");
+                },
+            });
+            const p2 = h2.manager.initializeAudioContext();
+            h2.pendingLoads[0].resolve();
+            await assert.rejects(() => p2, /original workletNode boom/);
+            await settle();
+            assert.equal(h2.nodes[0].disconnectCalls, 1);
+            assert.equal(h2.contexts[0].closeCalls, 1);
+        }
+
+        // 2c. Throwing subsequent state setters (startedAt, failed, retryDelayMs) and mid-load Object.freeze
+        //     roll back this.workletNode, clear onprocessorerror, disconnect node, and close AudioContext cleanly.
+        for (const prop of ["startedAt", "failed", "retryDelayMs"]) {
+            const h = makeHarness({ keepStateOnClose: true });
+            Object.defineProperty(h.manager, prop, {
+                configurable: true,
+                get() {
+                    return prop === "failed" ? null : 0;
+                },
+                set() {
+                    throw new Error(`${prop} setter boom`);
+                },
+            });
+            const ready = h.manager.initializeAudioContext();
+            h.pendingLoads[0].resolve();
+            await assert.rejects(() => ready, new RegExp(`${prop} setter boom`));
+            await settle();
+            assert.equal(h.manager.workletNode, null);
+            assert.equal(h.nodes[0].onprocessorerror, null);
+            assert.equal(h.nodes[0].disconnectCalls, 1);
+            assert.equal(h.contexts[0].closeCalls, 1);
+            assert.equal(h.manager.audioContext, null);
+            assert.equal(h.manager.ready, null);
+        }
+        {
+            const h = makeHarness({ keepStateOnClose: true });
+            const ready = h.manager.initializeAudioContext();
+            Object.freeze(h.manager);
+            h.pendingLoads[0].resolve();
+            await assert.rejects(() => ready, { name: "TypeError" });
+            await settle();
+            assert.equal(h.nodes[0].onprocessorerror, null);
+            assert.equal(h.nodes[0].disconnectCalls, 1);
+            assert.equal(h.contexts[0].closeCalls, 1);
+        }
+
+        // 2d. Externally closed context mid-load on throwing generation setter still clears audioContext/ready
+        //     and suppresses error logs and backoff.
+        {
+            const h = makeHarness();
+            const ready = h.manager.initializeAudioContext();
+            Object.defineProperty(h.manager, "generation", {
+                configurable: true,
+                get() {
+                    return 0;
+                },
+                set() {
+                    throw new Error("generation setter boom");
+                },
+            });
+            h.contexts[0].state = "closed";
+            h.pendingLoads[0].resolve();
+            await assert.rejects(() => ready, /Audio context closed during initialization/);
+            await settle();
+            assert.equal(h.manager.audioContext, null);
+            assert.equal(h.manager.ready, null);
+            assert.equal(h.manager.failed, null);
+            assert.equal(h.nodes.length, 0);
+            assert.equal(h.errors.length, 0);
+        }
+
+        // 3a/3b/3c. ready.catch() isolates throwing audioContext, ready, and backOff setters and still closes context.
+        {
+            const h1 = makeHarness({ keepStateOnClose: true });
+            const ready1 = h1.manager.initializeAudioContext();
+            const ctx1 = h1.contexts[0];
+            Object.defineProperty(h1.manager, "audioContext", {
+                configurable: true,
+                get() {
+                    return ctx1;
+                },
+                set() {
+                    throw new Error("catch audioContext boom");
+                },
+            });
+            h1.pendingLoads[0].reject(new Error("load failed 1"));
+            await assert.rejects(() => ready1, /load failed 1/);
+            await settle();
+            assert.equal(h1.manager.ready, null);
+            assert.equal(h1.manager.failed, ready1);
+            assert.equal(ctx1.closeCalls, 1);
+
+            const h2 = makeHarness({ keepStateOnClose: true });
+            const ready2 = h2.manager.initializeAudioContext();
+            Object.defineProperty(h2.manager, "ready", {
+                configurable: true,
+                get() {
+                    return ready2;
+                },
+                set() {
+                    throw new Error("catch ready boom");
+                },
+            });
+            h2.pendingLoads[0].reject(new Error("load failed 2"));
+            await assert.rejects(() => ready2, /load failed 2/);
+            await settle();
+            assert.equal(h2.manager.audioContext, null);
+            assert.equal(h2.manager.failed, ready2);
+            assert.equal(h2.contexts[0].closeCalls, 1);
+
+            const h3 = makeHarness({ keepStateOnClose: true });
+            const ready3 = h3.manager.initializeAudioContext();
+            Object.freeze(h3.manager);
+            h3.pendingLoads[0].reject(new Error("load failed 3"));
+            await assert.rejects(() => ready3, /load failed 3/);
+            await settle();
+            assert.equal(h3.contexts[0].closeCalls, 1);
+        }
+
+        // 3d. Throwing this.generation getter in ready.catch clears matching audioContext/ready without clobbering
+        //     a newer session, closes AudioContext once, and leaves zero unhandled rejections.
+        {
+            const h1 = makeHarness({ keepStateOnClose: true });
+            const ready1 = h1.manager.initializeAudioContext();
+            Object.defineProperty(h1.manager, "generation", {
+                configurable: true,
+                get() {
+                    throw new Error("generation getter boom");
+                },
+            });
+            h1.pendingLoads[0].reject(new Error("load failed gen"));
+            await assert.rejects(() => ready1, /load failed gen/);
+            await settle();
+            assert.equal(h1.manager.audioContext, null);
+            assert.equal(h1.manager.ready, null);
+            assert.equal(h1.contexts[0].closeCalls, 1);
+
+            const h2 = makeHarness({ keepStateOnClose: true });
+            const ready2 = h2.manager.initializeAudioContext();
+            const newerCtx = { state: "running", close() {} };
+            const newerReady = Promise.resolve();
+            h2.manager.audioContext = newerCtx;
+            h2.manager.ready = newerReady;
+            Object.defineProperty(h2.manager, "generation", {
+                configurable: true,
+                get() {
+                    throw new Error("generation getter boom 2");
+                },
+            });
+            h2.pendingLoads[0].reject(new Error("load failed gen 2"));
+            await assert.rejects(() => ready2, /load failed gen 2/);
+            await settle();
+            assert.equal(h2.manager.audioContext, newerCtx);
+            assert.equal(h2.manager.ready, newerReady);
+            assert.equal(h2.contexts[0].closeCalls, 1);
+        }
+
+        // 3e. Throwing overridden _closeAudioContext still falls back to closeAudioContext without masking errors
+        //     or leaving unhandled rejections.
+        {
+            const h1 = makeHarness({ keepStateOnClose: true });
+            h1.manager._closeAudioContext = () => {
+                throw new Error("custom close boom");
+            };
+            Object.defineProperty(h1.manager, "audioContext", {
+                configurable: true,
+                get() {
+                    return null;
+                },
+                set() {
+                    throw new Error("outer audioContext boom");
+                },
+            });
+            assert.throws(() => h1.manager.initializeAudioContext(), /outer audioContext boom/);
+            assert.equal(h1.contexts[0].closeCalls, 1);
+
+            const h2 = makeHarness({ keepStateOnClose: true });
+            const ready2 = h2.manager.initializeAudioContext();
+            h2.manager._closeAudioContext = () => {
+                throw new Error("custom close boom 2");
+            };
+            h2.pendingLoads[0].reject(new Error("load failed custom close"));
+            await assert.rejects(() => ready2, /load failed custom close/);
+            await settle();
+            assert.equal(h2.contexts[0].closeCalls, 1);
+        }
+
+        await settle();
+        assert.deepEqual(unhandled, []);
+    } finally {
+        process.off("unhandledRejection", onUnhandled);
+    }
+});
