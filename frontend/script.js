@@ -2341,7 +2341,7 @@ function showUsage(usage) {
 }
 
 async function handleSessionResumptionReconnect() {
-    const api = AppState.geminiLiveApi;
+    const api = /** @type {GeminiLiveAPI | null | undefined} */ (readProp(AppState, "geminiLiveApi"));
     if (!api) return;
 
     let resumeFn;
@@ -2357,11 +2357,15 @@ async function handleSessionResumptionReconnect() {
         closeTranscriptLine("output");
         setUserTurnActive(false); // The new session never saw activity_start.
         cancelTurnStart(); // A "Start speaking" waiting on the mic belongs to the old connection.
-        AppState.wsAudioStreamActive = false; // The new connection has no audio stream yet.
+        runCleanupStep("clear wsAudioStreamActive", () => {
+            AppState.wsAudioStreamActive = false; // The new connection has no audio stream yet.
+        });
         showHearingUser(false); // Nor the speech: its ACTIVITY_END won't come.
         resetLatencyTurn();
         if (api.transportMode !== "webrtc") {
-            const videoOutput = AppState.liveVideoOutputManager;
+            const videoOutput = /** @type {LiveVideoOutputManager | null | undefined} */ (
+                readProp(AppState, "liveVideoOutputManager")
+            );
             const initMediaSource = videoOutput?.initMediaSource;
             if (typeof initMediaSource === "function") {
                 // The new connection streams a new MP4, which needs a fresh MediaSource.
@@ -3545,9 +3549,13 @@ function stopSendingVideoTrack(track, source) {
     // Only invalidate the current videoAttempt if this source actually claimed
     // ownership: an already-ended screen pick before startScreenCapture()
     // claims videoAttempt must not cancel a camera start in flight.
-    if (!source || AppState.videoOwner === source) {
-        AppState.videoAttempt++;
-        AppState.videoOwner = null;
+    if (!source || readProp(AppState, "videoOwner") === source) {
+        runCleanupStep("increment videoAttempt", () => {
+            AppState.videoAttempt++;
+        });
+        runCleanupStep("clear videoOwner", () => {
+            AppState.videoOwner = null;
+        });
     }
     runCleanupStep("webRtcManager.detachVideoStream", () => {
         const webRtcManager = AppState.geminiLiveApi?.webRtcManager;
@@ -3562,8 +3570,12 @@ function stopSendingVideoTrack(track, source) {
 }
 
 function cameraBtnClick() {
-    AppState.videoAttempt++;
-    AppState.videoOwner = null;
+    runCleanupStep("increment videoAttempt", () => {
+        AppState.videoAttempt++;
+    });
+    runCleanupStep("clear videoOwner", () => {
+        AppState.videoOwner = null;
+    });
     runCleanupStep("webRtcManager.detachVideoStream", () => {
         const webRtcManager = webRtcManagerIfActive();
         const detachVideoStream = webRtcManager?.detachVideoStream;

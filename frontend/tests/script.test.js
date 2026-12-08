@@ -20657,3 +20657,214 @@ test("startCameraCapture/startScreenCapture reuse null webRtcManager, teardown i
         context.stopConnectionTimer();
     }
 });
+
+test("cameraBtnClick(), stopSendingVideoTrack(), and handleSessionResumptionReconnect() isolate throwing AppState accessors and frozen AppState", async () => {
+    // 1. cameraBtnClick(): throwing videoAttempt setter still clears videoOwner, detaches WebRTC, stops webcam, and hides camera UI.
+    {
+        let detached = 0;
+        let stoppedWebcam = 0;
+        const { context, element } = loadSession();
+        context.AppState.geminiLiveApi.transportMode = "webrtc";
+        context.AppState.geminiLiveApi.webRtcManager = {
+            detachVideoStream() {
+                detached++;
+            },
+        };
+        context.AppState.liveVideoManager = {
+            stopWebcam() {
+                stoppedWebcam++;
+            },
+        };
+        context.AppState.videoOwner = "camera";
+        Object.defineProperty(context.AppState, "videoAttempt", {
+            configurable: true,
+            get() {
+                return 1;
+            },
+            set() {
+                throw new Error("videoAttempt set boom");
+            },
+        });
+        element("cameraBtn").hidden = false;
+        element("cameraOffBtn").hidden = true;
+
+        assert.doesNotThrow(() => context.cameraBtnClick());
+        assert.equal(context.AppState.videoOwner, null);
+        assert.equal(detached, 1);
+        assert.equal(stoppedWebcam, 1);
+        assert.equal(element("cameraBtn").hidden, true);
+        assert.equal(element("cameraOffBtn").hidden, false);
+    }
+
+    // 2. cameraBtnClick(): frozen AppState still detaches WebRTC, stops webcam, and flips camera UI off.
+    {
+        let detached = 0;
+        let stoppedWebcam = 0;
+        const { context, element } = loadSession();
+        context.AppState.geminiLiveApi.transportMode = "webrtc";
+        context.AppState.geminiLiveApi.webRtcManager = {
+            detachVideoStream() {
+                detached++;
+            },
+        };
+        context.AppState.liveVideoManager = {
+            stopWebcam() {
+                stoppedWebcam++;
+            },
+        };
+        context.AppState.videoOwner = "camera";
+        element("cameraBtn").hidden = false;
+        element("cameraOffBtn").hidden = true;
+        Object.freeze(context.AppState);
+
+        assert.doesNotThrow(() => context.cameraBtnClick());
+        assert.equal(detached, 1);
+        assert.equal(stoppedWebcam, 1);
+        assert.equal(element("cameraBtn").hidden, true);
+        assert.equal(element("cameraOffBtn").hidden, false);
+    }
+
+    // 3. stopSendingVideoTrack(): throwing videoOwner getter still detaches WebRTC track without bumping videoAttempt.
+    {
+        let detached = 0;
+        const track = { kind: "video", readyState: "ended" };
+        const { context } = loadSession();
+        context.AppState.geminiLiveApi.webRtcManager = {
+            videoTrack: track,
+            detachVideoStream() {
+                detached++;
+            },
+        };
+        const beforeAttempt = context.AppState.videoAttempt;
+        Object.defineProperty(context.AppState, "videoOwner", {
+            configurable: true,
+            get() {
+                throw new Error("videoOwner get boom");
+            },
+        });
+
+        assert.doesNotThrow(() => context.stopSendingVideoTrack(track, "camera"));
+        assert.equal(context.AppState.videoAttempt, beforeAttempt);
+        assert.equal(detached, 1);
+    }
+
+    // 4. stopSendingVideoTrack(): throwing videoAttempt setter still clears videoOwner and detaches WebRTC track.
+    {
+        let detached = 0;
+        const track = { kind: "video", readyState: "ended" };
+        const { context } = loadSession();
+        context.AppState.geminiLiveApi.webRtcManager = {
+            videoTrack: track,
+            detachVideoStream() {
+                detached++;
+            },
+        };
+        context.AppState.videoOwner = "screen";
+        Object.defineProperty(context.AppState, "videoAttempt", {
+            configurable: true,
+            get() {
+                return 2;
+            },
+            set() {
+                throw new Error("videoAttempt set boom");
+            },
+        });
+
+        assert.doesNotThrow(() => context.stopSendingVideoTrack(track, "screen"));
+        assert.equal(context.AppState.videoOwner, null);
+        assert.equal(detached, 1);
+    }
+
+    // 5. stopSendingVideoTrack(): frozen AppState still detaches WebRTC track with or without a source argument.
+    {
+        let detached = 0;
+        const track = { kind: "video", readyState: "ended" };
+        const { context } = loadSession();
+        context.AppState.geminiLiveApi.webRtcManager = {
+            videoTrack: track,
+            detachVideoStream() {
+                detached++;
+            },
+        };
+        context.AppState.videoOwner = "camera";
+        Object.freeze(context.AppState);
+
+        assert.doesNotThrow(() => context.stopSendingVideoTrack(track, "camera"));
+        assert.doesNotThrow(() => context.stopSendingVideoTrack(track));
+        assert.equal(detached, 2);
+    }
+
+    // 6. handleSessionResumptionReconnect(): throwing AppState.geminiLiveApi getter resolves quietly without rejecting.
+    {
+        const { context } = loadSession();
+        Object.defineProperty(context.AppState, "geminiLiveApi", {
+            configurable: true,
+            get() {
+                throw new Error("geminiLiveApi get boom");
+            },
+        });
+        await assert.doesNotReject(() => context.handleSessionResumptionReconnect());
+    }
+
+    // 7. handleSessionResumptionReconnect(): throwing wsAudioStreamActive setter and liveVideoOutputManager getter
+    //    do not abort api.resume().
+    {
+        const resumed = [];
+        const { context } = loadSession();
+        context.AppState.geminiLiveApi = {
+            transportMode: "websocket",
+            latestResumptionHandle: "h-res-1",
+            async resume(handle) {
+                resumed.push(handle);
+            },
+            onErrorMessage() {
+                throw new Error("should not call onErrorMessage");
+            },
+        };
+        Object.defineProperty(context.AppState, "wsAudioStreamActive", {
+            configurable: true,
+            get() {
+                return true;
+            },
+            set() {
+                throw new Error("wsAudioStreamActive set boom");
+            },
+        });
+        Object.defineProperty(context.AppState, "liveVideoOutputManager", {
+            configurable: true,
+            get() {
+                throw new Error("liveVideoOutputManager get boom");
+            },
+        });
+
+        await assert.doesNotReject(() => context.handleSessionResumptionReconnect());
+        assert.deepEqual(resumed, ["h-res-1"]);
+    }
+
+    // 8. handleSessionResumptionReconnect(): frozen AppState still re-initializes MediaSource and calls api.resume().
+    {
+        let initCalls = 0;
+        const resumed = [];
+        const { context } = loadSession();
+        context.AppState.geminiLiveApi = {
+            transportMode: "websocket",
+            latestResumptionHandle: "h-frozen",
+            async resume(handle) {
+                resumed.push(handle);
+            },
+            onErrorMessage() {
+                throw new Error("should not call onErrorMessage");
+            },
+        };
+        context.AppState.liveVideoOutputManager = {
+            initMediaSource() {
+                initCalls++;
+            },
+        };
+        Object.freeze(context.AppState);
+
+        await assert.doesNotReject(() => context.handleSessionResumptionReconnect());
+        assert.equal(initCalls, 1);
+        assert.deepEqual(resumed, ["h-frozen"]);
+    }
+});
