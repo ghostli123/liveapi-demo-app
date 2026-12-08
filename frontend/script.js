@@ -4373,10 +4373,12 @@ function recorderMimeType(recorder) {
  * @param {MediaRecorder | null | undefined} recorder
  */
 function cleanupActiveRecording(recorder) {
-    const cleanup = AppState.cleanupRecording;
-    AppState.cleanupRecording = null;
+    const cleanup = /** @type {(() => void) | null | undefined} */ (readProp(AppState, "cleanupRecording"));
+    runCleanupStep("clear cleanupRecording", () => {
+        AppState.cleanupRecording = null;
+    });
     let cleaned = false;
-    if (cleanup) {
+    if (typeof cleanup === "function") {
         try {
             cleanup();
             cleaned = true;
@@ -4384,25 +4386,41 @@ function cleanupActiveRecording(recorder) {
             console.error("Failed to clean up voice recording:", error);
         }
     }
-    if (!recorder || AppState.mediaRecorder === recorder) {
-        AppState.mediaRecorder = null;
+    if (!cleaned) {
+        runCleanupStep("stop voice recording stream", () =>
+            stopStreamTracks(recorderStream(recorder), "voice recording")
+        );
     }
-    AppState.cancelRecording = null;
-    if (!cleaned) stopStreamTracks(recorderStream(recorder), "voice recording");
+    runCleanupStep("clear mediaRecorder", () => {
+        if (!recorder || AppState.mediaRecorder === recorder) {
+            AppState.mediaRecorder = null;
+        }
+    });
+    runCleanupStep("clear cancelRecording", () => {
+        AppState.cancelRecording = null;
+    });
 }
 
 /** Abandons any voice recording in progress or still waiting for the microphone. */
 function abandonActiveRecording() {
-    AppState.recordingAttempt++;
-    AppState.isRecording = false;
-    const cancel = AppState.cancelRecording;
-    AppState.cancelRecording = null;
-    if (cancel) {
+    runCleanupStep("bump recordingAttempt", () => {
+        AppState.recordingAttempt++;
+    });
+    runCleanupStep("clear isRecording", () => {
+        AppState.isRecording = false;
+    });
+    const cancel = /** @type {(() => void) | null | undefined} */ (readProp(AppState, "cancelRecording"));
+    runCleanupStep("clear cancelRecording", () => {
+        AppState.cancelRecording = null;
+    });
+    if (typeof cancel === "function") {
         try {
             cancel();
         } catch (error) {
             console.error("Failed to cancel voice recording:", error);
-            cleanupActiveRecording(AppState.mediaRecorder);
+            cleanupActiveRecording(
+                /** @type {MediaRecorder | null | undefined} */ (readProp(AppState, "mediaRecorder"))
+            );
         }
     }
 }
@@ -4539,6 +4557,17 @@ async function handleRecordClick() {
         let cleanupTake = null;
         let cancelled = false;
         let recorderStarted = false;
+        const clearLimitTimer = () => {
+            const activeLimitTimer = limitTimer;
+            limitTimer = null;
+            if (activeLimitTimer !== null && activeLimitTimer !== undefined) {
+                try {
+                    clearTimeout(activeLimitTimer);
+                } catch {
+                    // Best effort; continue clearing recording state and stopping tracks.
+                }
+            }
+        };
         // A second click while the first waits for the microphone supersedes it.
         const attempt = ++AppState.recordingAttempt;
         try {
@@ -4560,7 +4589,7 @@ async function handleRecordClick() {
             // Stop at the sample limit rather than refuse the whole recording
             // once the user stops it.
             limitTimer = setTimeout(() => {
-                if (attempt !== AppState.recordingAttempt || !AppState.isRecording) return;
+                if (attempt !== readProp(AppState, "recordingAttempt") || !readProp(AppState, "isRecording")) return;
                 reachedLimit = true;
                 stopRecording();
             }, MAX_VOICE_SAMPLE_S * 1000);
@@ -4569,19 +4598,19 @@ async function handleRecordClick() {
             cleanupTake = () => {
                 if (cleanedUp) return;
                 cleanedUp = true;
-                stopStreamTracks(recorderStream(activeRecorder) || stream, "voice recording");
-                const activeLimitTimer = limitTimer;
-                limitTimer = null;
-                if (activeLimitTimer !== null && activeLimitTimer !== undefined) {
-                    try {
-                        clearTimeout(activeLimitTimer);
-                    } catch {
-                        // Best effort; continue clearing recording state.
-                    }
-                }
-                if (AppState.cancelRecording === cancel) AppState.cancelRecording = null;
-                if (AppState.cleanupRecording === cleanupTake) AppState.cleanupRecording = null;
-                if (AppState.mediaRecorder === activeRecorder) AppState.mediaRecorder = null;
+                runCleanupStep("stop voice recording stream", () =>
+                    stopStreamTracks(recorderStream(activeRecorder) || stream, "voice recording")
+                );
+                clearLimitTimer();
+                runCleanupStep("clear cancelRecording", () => {
+                    if (cancel && AppState.cancelRecording === cancel) AppState.cancelRecording = null;
+                });
+                runCleanupStep("clear cleanupRecording", () => {
+                    if (AppState.cleanupRecording === cleanupTake) AppState.cleanupRecording = null;
+                });
+                runCleanupStep("clear mediaRecorder", () => {
+                    if (AppState.mediaRecorder === activeRecorder) AppState.mediaRecorder = null;
+                });
             };
             AppState.cleanupRecording = cleanupTake;
             cancel = () => {
@@ -4616,7 +4645,7 @@ async function handleRecordClick() {
                 // Closing the dialog while the take is stopping or processing
                 // abandons it, and the dialog may since hold a newer recording,
                 // which the closeModal()/resetRecordButton() below would stop or overwrite.
-                const abandoned = () => attempt !== AppState.recordingAttempt;
+                const abandoned = () => attempt !== readProp(AppState, "recordingAttempt");
                 if (cancelled || abandoned()) {
                     chunks.length = 0;
                     return;
@@ -4624,7 +4653,7 @@ async function handleRecordClick() {
                 // Stop and the sample limit end the take through stopRecording();
                 // otherwise the microphone's track ended (unplugged, or access
                 // turned off) and the recorder stopped by itself.
-                const micEnded = AppState.isRecording;
+                const micEnded = Boolean(readProp(AppState, "isRecording"));
                 if (micEnded) showRecordingProcessing();
                 const takenChunks = chunks.splice(0);
                 try {
@@ -4678,27 +4707,30 @@ async function handleRecordClick() {
         } catch (error) {
             console.error("Could not start the reference voice recording:", error);
             cancelled = true;
-            if (attempt === AppState.recordingAttempt) AppState.isRecording = false;
             if (recorderStarted && cancel) {
-                cancel();
+                runCleanupStep("cancel voice recording", cancel);
             }
             if (cleanupTake) {
                 cleanupTake();
             } else {
-                const activeLimitTimer = limitTimer;
-                limitTimer = null;
-                if (activeLimitTimer !== null && activeLimitTimer !== undefined) {
-                    try {
-                        clearTimeout(activeLimitTimer);
-                    } catch {
-                        // Best effort; continue clearing recording state and stopping tracks.
-                    }
-                }
-                if (cancel && AppState.cancelRecording === cancel) AppState.cancelRecording = null;
-                if (recorder && AppState.mediaRecorder === recorder) AppState.mediaRecorder = null;
-                stopStreamTracks(stream, "voice recording");
+                runCleanupStep("stop voice recording stream", () =>
+                    stopStreamTracks(recorderStream(recorder) || stream, "voice recording")
+                );
+                clearLimitTimer();
+                runCleanupStep("clear cancelRecording", () => {
+                    if (cancel && AppState.cancelRecording === cancel) AppState.cancelRecording = null;
+                });
+                runCleanupStep("clear mediaRecorder", () => {
+                    if (recorder && AppState.mediaRecorder === recorder) AppState.mediaRecorder = null;
+                });
             }
-            if (attempt !== AppState.recordingAttempt) return;
+            const currentAttempt = readProp(AppState, "recordingAttempt");
+            if (attempt === currentAttempt) {
+                runCleanupStep("clear isRecording", () => {
+                    AppState.isRecording = false;
+                });
+            }
+            if (attempt !== currentAttempt) return;
             if (recorderStarted) resetRecordButton();
             AppUI.showModal(
                 errorName(error) === "NotAllowedError"
@@ -4711,14 +4743,18 @@ async function handleRecordClick() {
 
 /** Stops the voice recording in progress; its onstop handler processes it. */
 function stopRecording() {
-    const recorder = AppState.mediaRecorder;
+    const recorder = /** @type {MediaRecorder | null | undefined} */ (readProp(AppState, "mediaRecorder"));
     if (recorder) {
         try {
             recorder.stop();
         } catch (error) {
             console.error("Could not stop the reference voice recording:", error);
-            AppState.recordingAttempt++;
-            AppState.isRecording = false;
+            runCleanupStep("bump recordingAttempt", () => {
+                AppState.recordingAttempt++;
+            });
+            runCleanupStep("clear isRecording", () => {
+                AppState.isRecording = false;
+            });
             cleanupActiveRecording(recorder);
             resetRecordButton();
             AppUI.showModal(`Could not stop recording: ${errorReason(error)}`);
@@ -4730,7 +4766,9 @@ function stopRecording() {
 
 /** The take is over; its onstop handler is processing it. */
 function showRecordingProcessing() {
-    AppState.isRecording = false;
+    runCleanupStep("clear isRecording", () => {
+        AppState.isRecording = false;
+    });
     runCleanupStep("disable recordButton", () => AppUI.setDisabled("recordButton", true));
     runCleanupStep("set processing recordStatus", () => AppUI.setText("recordStatus", "Processing recorded sample..."));
     runCleanupStep("show processingSpinner", () => AppUI.setHidden("processingSpinner", false));
