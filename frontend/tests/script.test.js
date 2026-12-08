@@ -19511,3 +19511,313 @@ test("ChatState.transcriptLines, toVoiceSample() options, and handleFunctionCall
         );
     }
 });
+
+test("startAudioInput, turnBtnClick, endUserTurn, endSession, stopAudioInput, endAudioStream, and connectBtnClick guard single API reads, customAvatar, disableDetection, and processor", async () => {
+    // 1. startAudioInput() reads AppState.geminiLiveApi once before await in WebSocket mic-switch mode.
+    {
+        const { context, element } = loadApp();
+        element("micBtn").hidden = false;
+        element("micOffBtn").hidden = true;
+        const realApi = context.AppState.geminiLiveApi;
+        realApi.transportMode = "websocket";
+        realApi.isSetupComplete = true;
+
+        let wsActiveBeforeAwait = false;
+        context.AppState.liveAudioInputManager = {
+            processor: { port: {} },
+            stream: null,
+            deviceId: null,
+            recordChunk() {
+                wsActiveBeforeAwait = context.AppState.wsAudioStreamActive;
+            },
+            async updateAudioInterval() {},
+        };
+
+        let apiReads = 0;
+        Object.defineProperty(context.AppState, "geminiLiveApi", {
+            configurable: true,
+            get() {
+                apiReads++;
+                return apiReads === 1 ? realApi : undefined;
+            },
+        });
+
+        const started = await context.startAudioInput();
+        assert.equal(started, true);
+        assert.equal(wsActiveBeforeAwait, true);
+        // 1 read before await, 1 read after await.
+        assert.equal(apiReads, 2);
+    }
+
+    // 2. turnBtnClick() with mic on and endUserTurn() read AppState.geminiLiveApi once across non-await checks.
+    {
+        const { context, element } = loadApp();
+        element("micBtn").hidden = false;
+        element("micOffBtn").hidden = true;
+        const realApi = context.AppState.geminiLiveApi;
+        realApi.transportMode = "websocket";
+        realApi.isSetupComplete = true;
+        const activityCalls = [];
+        realApi.sendVoiceActivityMessage = (active) => {
+            activityCalls.push(active);
+            return true;
+        };
+        let flushed = 0;
+        context.AppState.liveAudioInputManager = {
+            recordChunk() {
+                flushed++;
+            },
+        };
+
+        let turnReads = 0;
+        Object.defineProperty(context.AppState, "geminiLiveApi", {
+            configurable: true,
+            get() {
+                turnReads++;
+                return turnReads === 1 ? realApi : undefined;
+            },
+        });
+        await context.turnBtnClick();
+        assert.equal(turnReads, 1);
+        assert.equal(flushed, 1);
+        assert.deepEqual(activityCalls, [true]);
+        assert.equal(context.AppState.userTurnActive, true);
+
+        let endReads = 0;
+        Object.defineProperty(context.AppState, "geminiLiveApi", {
+            configurable: true,
+            get() {
+                endReads++;
+                return endReads === 1 ? realApi : undefined;
+            },
+        });
+        context.endUserTurn();
+        assert.equal(endReads, 1);
+        assert.equal(flushed, 2);
+        assert.deepEqual(activityCalls, [true, false]);
+        assert.equal(context.AppState.userTurnActive, false);
+    }
+
+    // 3. endSession() and stopAudioInput() read AppState.geminiLiveApi once across disconnect, audio teardown, and handle posting.
+    {
+        const { context, element } = loadApp();
+        element("micBtn").hidden = false;
+        element("micOffBtn").hidden = true;
+        const chatLines = [];
+        element("text-chat").appendChild = (node) => {
+            node.isConnected = true;
+            chatLines.push(node);
+            return node;
+        };
+        let disconnected = 0;
+        let audioEnded = 0;
+        let rtcMicStopped = 0;
+        const realApi = context.AppState.geminiLiveApi;
+        realApi.transportMode = "websocket";
+        realApi.isSetupComplete = true;
+        realApi.disableDetection = false;
+        realApi.latestResumptionHandle = "resume-once-504";
+        realApi.disconnect = () => {
+            disconnected++;
+        };
+        realApi.sendAudioStreamEnd = () => {
+            audioEnded++;
+        };
+        realApi.webRtcManager = {
+            stopMicrophone() {
+                rtcMicStopped++;
+            },
+        };
+        context.AppState.wsAudioStreamActive = true;
+
+        let sessionReads = 0;
+        Object.defineProperty(context.AppState, "geminiLiveApi", {
+            configurable: true,
+            get() {
+                sessionReads++;
+                return sessionReads === 1 ? realApi : undefined;
+            },
+        });
+
+        context.endSession();
+        assert.equal(sessionReads, 1);
+        assert.equal(disconnected, 1);
+        assert.equal(audioEnded, 1);
+        assert.equal(rtcMicStopped, 1);
+        assert.equal(realApi.latestResumptionHandle, "");
+        assert.ok(chatLines.some((n) => n.textContent.includes("resume-once-504")));
+
+        // Direct stopAudioInput() also reads AppState.geminiLiveApi once.
+        element("micBtn").hidden = false;
+        element("micOffBtn").hidden = true;
+        context.AppState.wsAudioStreamActive = true;
+        let stopReads = 0;
+        Object.defineProperty(context.AppState, "geminiLiveApi", {
+            configurable: true,
+            get() {
+                stopReads++;
+                return stopReads === 1 ? realApi : undefined;
+            },
+        });
+        context.stopAudioInput();
+        assert.equal(stopReads, 1);
+        assert.equal(audioEnded, 2);
+        assert.equal(rtcMicStopped, 2);
+    }
+
+    // 4. endAudioStream() guards throwing audioInput.processor, AppState.geminiLiveApi, and liveAudioInputManager getters.
+    {
+        const { context, element } = loadApp();
+        element("micBtn").hidden = false;
+        element("micOffBtn").hidden = true;
+        context.AppState.wsAudioStreamActive = false;
+        context.AppState.geminiLiveApi.transportMode = "websocket";
+        context.AppState.geminiLiveApi.isSetupComplete = true;
+        context.AppState.geminiLiveApi.disableDetection = false;
+        let ended = 0;
+        context.AppState.geminiLiveApi.sendAudioStreamEnd = () => {
+            ended++;
+        };
+        Object.defineProperty(context.AppState.liveAudioInputManager, "processor", {
+            configurable: true,
+            get() {
+                throw new Error("processor boom");
+            },
+        });
+        assert.doesNotThrow(() => context.endAudioStream());
+        assert.equal(ended, 0);
+
+        Object.defineProperty(context.AppState, "liveAudioInputManager", {
+            configurable: true,
+            get() {
+                throw new Error("audioInput getter boom");
+            },
+        });
+        assert.doesNotThrow(() => context.endAudioStream());
+
+        Object.defineProperty(context.AppState, "geminiLiveApi", {
+            configurable: true,
+            get() {
+                throw new Error("api getter boom");
+            },
+        });
+        assert.doesNotThrow(() => context.endAudioStream());
+    }
+
+    // 5. connectBtnClick() guards AppState.customAvatar (revoked Proxy, throwing getter, array, throwing fields)
+    //    and api.onConnectionStarted() guards throwing api.disableDetection.
+    {
+        const avatarCases = [
+            [
+                "revokedProxy",
+                () => {
+                    const r = Proxy.revocable({ image: "YWJj", mimeType: "image/png" }, {});
+                    r.revoke();
+                    return { value: r.proxy };
+                },
+            ],
+            [
+                "array",
+                () => ({ value: Object.assign([], { image: "YWJj", mimeType: "image/png" }) }),
+            ],
+            [
+                "throwingAvatarGetter",
+                () => ({
+                    define(state) {
+                        Object.defineProperty(state, "customAvatar", {
+                            configurable: true,
+                            get() {
+                                throw new Error("customAvatar boom");
+                            },
+                        });
+                    },
+                }),
+            ],
+            [
+                "throwingFieldGetters",
+                () => ({
+                    value: {
+                        get image() {
+                            throw new Error("image boom");
+                        },
+                        get mimeType() {
+                            throw new Error("mimeType boom");
+                        },
+                    },
+                }),
+            ],
+            [
+                "nonStringFields",
+                () => ({ value: { image: 123, mimeType: null } }),
+            ],
+        ];
+
+        const makeConnectApp = () => {
+            const avatarCalls = [];
+            let connects = 0;
+            const app = loadApp({
+                getAvatarVideoElement: () => null,
+                GeminiLiveAPI: class extends FakeGeminiLiveAPI {
+                    constructor(...args) {
+                        super(...args);
+                        return new Proxy(this, {
+                            get: (target, name) => (name in target ? target[name] : () => {}),
+                        });
+                    }
+                    setCustomizedAvatar(image, mimeType) {
+                        avatarCalls.push({ image, mimeType });
+                    }
+                    connect() {
+                        connects++;
+                    }
+                },
+            });
+            app.context.AppState.liveAudioOutputManager.resume = () => {};
+            app.element("transportMode").value = "websocket";
+            return { app, avatarCalls, getConnects: () => connects };
+        };
+
+        for (const [label, setup] of avatarCases) {
+            const { app, avatarCalls, getConnects } = makeConnectApp();
+            let showedDialog = false;
+            app.element("dialog").show = () => {
+                showedDialog = true;
+            };
+            const cfg = setup();
+            if (cfg.define) {
+                cfg.define(app.context.AppState);
+            } else {
+                app.context.AppState.customAvatar = cfg.value;
+            }
+            assert.doesNotThrow(() => app.context.connectBtnClick(), label);
+            assert.equal(showedDialog, false, `${label} should not show error dialog`);
+            assert.equal(getConnects(), 1, `${label} connects`);
+            assert.deepEqual(
+                plainJson(avatarCalls),
+                [{ image: "", mimeType: "image/png" }],
+                `${label} falls back to stock avatar`
+            );
+        }
+
+        // Valid custom avatar is still forwarded unchanged.
+        const { app: okApp, avatarCalls: validCalls, getConnects: okConnects } = makeConnectApp();
+        okApp.context.AppState.customAvatar = { image: "YWJj", mimeType: "image/jpeg" };
+        okApp.context.connectBtnClick();
+        assert.equal(okConnects(), 1);
+        assert.deepEqual(plainJson(validCalls), [{ image: "YWJj", mimeType: "image/jpeg" }]);
+
+        // Throwing api.disableDetection in onConnectionStarted hides turnBtnWrap and still sets connected status.
+        const okApi = okApp.context.AppState.geminiLiveApi;
+        okApp.element("connected").hidden = true;
+        okApp.element("turnBtnWrap").hidden = false;
+        Object.defineProperty(okApi, "disableDetection", {
+            configurable: true,
+            get() {
+                throw new Error("disableDetection boom");
+            },
+        });
+        assert.doesNotThrow(() => okApi.onConnectionStarted());
+        assert.equal(okApp.element("turnBtnWrap").hidden, true);
+        assert.equal(okApp.element("connected").hidden, false);
+    }
+});

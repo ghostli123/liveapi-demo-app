@@ -3046,7 +3046,8 @@ async function startAudioInput() {
     }
     const deviceId = AppUI.getValue("audioSource") || null;
     try {
-        const webRtcManager = webRtcManagerIfActive();
+        const initialApi = /** @type {GeminiLiveAPI | null | undefined} */ (readProp(AppState, "geminiLiveApi"));
+        const webRtcManager = webRtcManagerIfActive(initialApi);
         /** @type {LiveAudioInputManager | null} */
         let audioInput = null;
         if (webRtcManager) {
@@ -3064,10 +3065,7 @@ async function startAudioInput() {
             }
             // Switching mics: keep the open WebSocket stream marked active
             // across disconnectMicrophone() and send what the old mic captured.
-            if (
-                readProp(currentAudioInput, "processor") &&
-                readProp(readProp(AppState, "geminiLiveApi"), "isSetupComplete")
-            ) {
+            if (readProp(currentAudioInput, "processor") && readProp(initialApi, "isSetupComplete")) {
                 AppState.wsAudioStreamActive = true;
             }
             runCleanupStep("startAudioInput recordChunk", () => {
@@ -3145,19 +3143,24 @@ function runCleanupStep(label, step) {
 // waiting and the last words get no answer. audio_stream_end tells it the audio
 // stopped; the buffered audio goes first. Over WebRTC the server sees the
 // track stop, and with detection off endUserTurn()'s activity_end does this.
-function endAudioStream() {
-    const api = AppState.geminiLiveApi;
+/** @param {GeminiLiveAPI | null | undefined} [api] */
+function endAudioStream(api) {
+    const currentApi = /** @type {GeminiLiveAPI | null | undefined} */ (
+        arguments.length > 0 ? api : readProp(AppState, "geminiLiveApi")
+    );
     if (
-        !api ||
-        !readProp(api, "isSetupComplete") ||
-        readProp(api, "disableDetection") ||
-        isWebRtcTransport(api) ||
+        !currentApi ||
+        !readProp(currentApi, "isSetupComplete") ||
+        readProp(currentApi, "disableDetection") ||
+        isWebRtcTransport(currentApi) ||
         !isMicOn()
     ) {
         return;
     }
-    const audioInput = AppState.liveAudioInputManager;
-    if (!AppState.wsAudioStreamActive && !audioInput?.processor) return;
+    const audioInput = /** @type {LiveAudioInputManager | null | undefined} */ (
+        readProp(AppState, "liveAudioInputManager")
+    );
+    if (!AppState.wsAudioStreamActive && !readProp(audioInput, "processor")) return;
     runCleanupStep("endAudioStream recordChunk", () => {
         const recordChunk = audioInput?.recordChunk;
         if (typeof recordChunk === "function") {
@@ -3165,18 +3168,22 @@ function endAudioStream() {
         }
     });
     runCleanupStep("endAudioStream sendAudioStreamEnd", () => {
-        const sendAudioStreamEnd = api.sendAudioStreamEnd;
+        const sendAudioStreamEnd = currentApi.sendAudioStreamEnd;
         if (typeof sendAudioStreamEnd === "function") {
-            sendAudioStreamEnd.call(api);
+            sendAudioStreamEnd.call(currentApi);
         }
     });
     AppState.wsAudioStreamActive = false;
 }
 
-function stopAudioInput() {
+/** @param {GeminiLiveAPI | null | undefined} [api] */
+function stopAudioInput(api) {
+    const currentApi = /** @type {GeminiLiveAPI | null | undefined} */ (
+        arguments.length > 0 ? api : readProp(AppState, "geminiLiveApi")
+    );
     AppState.micAttempt++;
     cancelTurnStart(); // A "Start speaking" waiting on this mic no longer owns a turn.
-    runCleanupStep("endAudioStream", () => endAudioStream());
+    runCleanupStep("endAudioStream", () => endAudioStream(currentApi));
     AppState.wsAudioStreamActive = false;
     runCleanupStep("micLevelMeter.stop", () => {
         const meter = AppState.micLevelMeter;
@@ -3189,7 +3196,7 @@ function stopAudioInput() {
     // Over WebRTC a stopped track sends nothing, so ACTIVITY_END may never come.
     runCleanupStep("hide hearing", () => showHearingUser(false));
     runCleanupStep("webRtcManager.stopMicrophone", () => {
-        const webRtcManager = AppState.geminiLiveApi?.webRtcManager;
+        const webRtcManager = currentApi?.webRtcManager;
         const stopMicrophone = webRtcManager?.stopMicrophone;
         if (typeof stopMicrophone === "function") {
             stopMicrophone.call(webRtcManager);
@@ -3250,7 +3257,7 @@ async function turnBtnClick() {
         return;
     }
     if (AppState.turnStarting) return; // Already waiting for the microphone.
-    const initialApi = readProp(AppState, "geminiLiveApi");
+    const initialApi = /** @type {GeminiLiveAPI | null | undefined} */ (readProp(AppState, "geminiLiveApi"));
     if (!initialApi || !readProp(initialApi, "isSetupComplete")) {
         AppUI.showModal(notReadyMessage("speaking"));
         return;
@@ -3258,17 +3265,21 @@ async function turnBtnClick() {
     const attempt = ++AppState.turnAttempt;
     AppState.turnStarting = true;
     try {
+        /** @type {GeminiLiveAPI | null | undefined} */
+        let api = initialApi;
         if (!isMicOn()) {
             showMicState(true);
             const started = await startAudioInput();
             // The session ended, resumed, or the mic was stopped/switched during
             // the permission prompt; this click no longer owns the turn.
             if (attempt !== AppState.turnAttempt || !started) return;
+            // The session may have started resuming during the permission prompt.
+            api = /** @type {GeminiLiveAPI | null | undefined} */ (readProp(AppState, "geminiLiveApi"));
         }
         // Over WebSocket, audio is sent every audioInterval ms; send what the mic
         // captured before the click first, or it arrives inside the turn.
         runCleanupStep("turnBtnClick recordChunk", () => {
-            if (isWebRtcTransport()) return;
+            if (isWebRtcTransport(api)) return;
             const audioInput = AppState.liveAudioInputManager;
             const recordChunk = audioInput?.recordChunk;
             if (audioInput && typeof recordChunk === "function") {
@@ -3276,8 +3287,6 @@ async function turnBtnClick() {
             }
         });
         if (attempt !== AppState.turnAttempt) return;
-        // The session may have started resuming during the permission prompt.
-        const api = AppState.geminiLiveApi;
         let sent = false;
         if (api) {
             try {
@@ -3305,10 +3314,11 @@ async function turnBtnClick() {
 
 function endUserTurn() {
     if (!AppState.userTurnActive) return;
+    const api = /** @type {GeminiLiveAPI | null | undefined} */ (readProp(AppState, "geminiLiveApi"));
     // Over WebSocket, audio is sent every audioInterval ms; send what is
     // buffered first, or the end of the utterance arrives after activity_end.
     runCleanupStep("endUserTurn recordChunk", () => {
-        if (isWebRtcTransport()) return;
+        if (isWebRtcTransport(api)) return;
         const audioInput = AppState.liveAudioInputManager;
         const recordChunk = audioInput?.recordChunk;
         if (audioInput && typeof recordChunk === "function") {
@@ -3316,7 +3326,6 @@ function endUserTurn() {
         }
     });
     runCleanupStep("endUserTurn sendVoiceActivityMessage", () => {
-        const api = AppState.geminiLiveApi;
         const sendVoiceActivityMessage = api?.sendVoiceActivityMessage;
         if (api && typeof sendVoiceActivityMessage === "function") {
             sendVoiceActivityMessage.call(api, false);
@@ -4012,10 +4021,14 @@ function setMediaButtonsEnabled(enabled) {
     }
 }
 
-/** Tears down media, timers, and pending function calls between sessions. */
-function resetSessionResources() {
+/**
+ * Tears down media, timers, and pending function calls between sessions.
+ * @param {GeminiLiveAPI | null | undefined} [api]
+ */
+function resetSessionResources(api) {
+    const hasApi = arguments.length > 0;
     runCleanupStep("abortPendingFunctionCalls", () => abortPendingFunctionCalls("disconnected"));
-    runCleanupStep("stopAudioInput", () => stopAudioInput());
+    runCleanupStep("stopAudioInput", () => (hasApi ? stopAudioInput(api) : stopAudioInput()));
     AppState.videoAttempt++;
     AppState.videoOwner = null;
     runCleanupStep("liveVideoManager.stopWebcam", () => {
@@ -4048,14 +4061,14 @@ function resetSessionResources() {
 /** Tears down media and UI state when a session ends, for whatever reason. */
 function endSession() {
     endSessionCount++;
+    const api = /** @type {GeminiLiveAPI | null | undefined} */ (readProp(AppState, "geminiLiveApi"));
     runCleanupStep("geminiLiveApi.disconnect", () => {
-        const api = AppState.geminiLiveApi;
         const disconnect = api?.disconnect;
         if (typeof disconnect === "function") {
             disconnect.call(api);
         }
     });
-    resetSessionResources();
+    resetSessionResources(api);
     runCleanupStep("liveAudioOutputManager.close", () => {
         const audioOutput = AppState.liveAudioOutputManager;
         const close = audioOutput?.close;
@@ -4068,7 +4081,6 @@ function endSession() {
     // handle the server sent this session counts: after a Connect that failed
     // or was cancelled, the field still holds what the user pasted.
     runCleanupStep("post resumption handle", () => {
-        const api = AppState.geminiLiveApi;
         if (!api) return;
         const rawHandle = api.latestResumptionHandle;
         const handle = typeof rawHandle === "string" ? rawHandle : "";
@@ -4234,11 +4246,13 @@ function connectBtnClick() {
             AppUI.getValue("endSensitivity")
         );
         api.setCustomVoice(AppState.customVoiceBase64);
-        const rawCustomAvatar = AppState.customAvatar;
-        const customAvatar = rawCustomAvatar && typeof rawCustomAvatar === "object" ? rawCustomAvatar : null;
+        const rawCustomAvatar = readProp(AppState, "customAvatar");
+        const customAvatar = isNonArrayObject(rawCustomAvatar) ? rawCustomAvatar : null;
+        const avatarImage = customAvatar ? readProp(customAvatar, "image", "") : "";
+        const avatarMimeType = customAvatar ? readProp(customAvatar, "mimeType", "image/png") : "image/png";
         api.setCustomizedAvatar(
-            customAvatar ? customAvatar.image : "",
-            customAvatar ? customAvatar.mimeType : "image/png"
+            typeof avatarImage === "string" ? avatarImage : "",
+            typeof avatarMimeType === "string" ? avatarMimeType : "image/png"
         );
         api.setFunctionCall(AppState.functionCallDefinition);
         api.toolBehavior = AppUI.getValue("toolBehavior", "BLOCKING");
@@ -4268,7 +4282,7 @@ function connectBtnClick() {
 
         api.onConnectionStarted = () => {
             setMediaButtonsEnabled(true);
-            AppUI.setHidden("turnBtnWrap", !api.disableDetection);
+            AppUI.setHidden("turnBtnWrap", !readProp(api, "disableDetection"));
             setAppStatus("connected");
         };
         const connectResult = /** @type {unknown} */ (connect.call(api));
