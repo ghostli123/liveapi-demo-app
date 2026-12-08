@@ -1024,27 +1024,31 @@ function onTrackEnded(tracks, listener) {
     if (isArrayValue(list)) {
         const length = readArrayLength(list);
         if (length === null) return;
-        entries = [];
-        for (let i = 0; i < length; i++) {
-            entries.push(list[i]);
-        }
+        entries = copyArrayItems(list, length);
     } else {
-        let getIterator;
+        let iterator;
+        let next;
         try {
-            getIterator = /** @type {any} */ (list)[Symbol.iterator];
+            const getIterator = /** @type {any} */ (list)[Symbol.iterator];
+            if (typeof getIterator !== "function") return;
+            iterator = getIterator.call(list);
+            if (!iterator || typeof iterator !== "object") return;
+            next = iterator.next;
+            if (typeof next !== "function") return;
         } catch {
             return;
         }
-        if (typeof getIterator !== "function") return;
-        const iterator = getIterator.call(list);
-        if (!iterator || typeof iterator !== "object") return;
-        const next = iterator.next;
-        if (typeof next !== "function") return;
         entries = [];
         while (true) {
-            const step = next.call(iterator);
-            if (!step || typeof step !== "object" || step.done) break;
-            entries.push(step.value);
+            let value;
+            try {
+                const step = next.call(iterator);
+                if (!step || typeof step !== "object" || step.done) break;
+                value = step.value;
+            } catch {
+                break;
+            }
+            entries.push(value);
         }
     }
     for (let i = 0; i < entries.length; i++) {
@@ -3571,9 +3575,23 @@ class G3RtcWebRtcManager {
                 } catch {
                     // Best effort on frozen/hostile instances.
                 }
-                if (this.pc === pc && !this.hasConnected && readPeerConnectionState(pc) !== "connected") {
+                let shouldFail;
+                try {
+                    shouldFail =
+                        this.pc === pc &&
+                        !this.hasConnected &&
+                        readPeerConnectionState(pc) !== "connected";
+                } catch (err) {
+                    console.warn("[WebRTC] connect timeout check error:", err);
+                    return;
+                }
+                if (shouldFail) {
                     console.warn("[WebRTC] Not connected after", WEBRTC_CONNECT_TIMEOUT_MS, "ms");
-                    this._failConnection();
+                    try {
+                        this._failConnection();
+                    } catch (err) {
+                        console.warn("[WebRTC] connect timeout failure handler error:", err);
+                    }
                 }
             }, WEBRTC_CONNECT_TIMEOUT_MS);
             try {
@@ -3775,9 +3793,9 @@ class G3RtcWebRtcManager {
         this.lastStatsTimeMs = performance.now();
 
         const statsInterval = setInterval(async () => {
-            const pc = this.pc;
-            if (!pc) return;
             try {
+                const pc = this.pc;
+                if (!pc) return;
                 const stats = await pc.getStats();
                 // Chrome still delivers stats after close(); a newer session
                 // reset the counters, and a closed one shows nothing.
@@ -3928,11 +3946,15 @@ class G3RtcWebRtcManager {
      */
     _failConnection() {
         G3RtcWebRtcManager.showState("failed");
-        this.inConnectionFailed = true;
+        writeTeardownField(() => {
+            this.inConnectionFailed = true;
+        });
         try {
             invokeMediaCallback(this, "onConnectionFailed");
         } finally {
-            this.inConnectionFailed = false;
+            writeTeardownField(() => {
+                this.inConnectionFailed = false;
+            });
         }
     }
 

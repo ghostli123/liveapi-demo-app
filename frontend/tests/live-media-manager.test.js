@@ -19490,3 +19490,250 @@ test("LiveAudioOutputManager.close and LiveAudioInputManager.disconnectMicrophon
         assert.equal(f2.closeCalls, 1);
     }
 });
+
+test("G3RtcWebRtcManager.startStatsPolling(), completeSession() connectTimer, _failConnection(), and onTrackEnded() isolate throwing accessors and iterators", async () => {
+    const warnings = [];
+    const elements = new Map();
+    for (const id of ["webrtc-state", "download-speed", "upload-speed", "webrtc-fps", "webrtc-packet-loss"]) {
+        elements.set(id, { textContent: "" });
+    }
+    let statsFn = null;
+    let timerFn = null;
+    const { G3RtcWebRtcManager, onTrackEnded } = loadScript(
+        "live-media-manager.js",
+        ["G3RtcWebRtcManager", "onTrackEnded"],
+        {
+            setInterval: (fn) => {
+                statsFn = fn;
+                return 1;
+            },
+            clearInterval() {},
+            setTimeout: (fn) => {
+                timerFn = fn;
+                return 2;
+            },
+            clearTimeout() {},
+            document: {
+                getElementById: (id) => elements.get(id) || null,
+            },
+            console: {
+                log() {},
+                warn(...args) {
+                    warnings.push(args.map((a) => (a && a.message) || String(a)).join(" "));
+                },
+                error() {},
+            },
+        }
+    );
+
+    // 1. startStatsPolling() catches throwing this.pc getter inside async setInterval and recovers on later ticks.
+    {
+        warnings.length = 0;
+        const rtc = new G3RtcWebRtcManager(null);
+        let throwPc = true;
+        const validPc = {
+            getStats: async () =>
+                new Map([
+                    ["in", { type: "inbound-rtp", kind: "video", bytesReceived: 2048, packetsLost: 1, framesPerSecond: 24 }],
+                    ["out", { type: "outbound-rtp", bytesSent: 1024 }],
+                ]),
+        };
+        Object.defineProperty(rtc, "pc", {
+            configurable: true,
+            get() {
+                if (throwPc) throw new Error("pc getter boom");
+                return validPc;
+            },
+        });
+        rtc.startStatsPolling();
+        assert.equal(typeof statsFn, "function");
+        await assert.doesNotReject(() => statsFn());
+        assert.ok(warnings.some((w) => w.includes("pc getter boom")));
+
+        throwPc = false;
+        await assert.doesNotReject(() => statsFn());
+        assert.equal(elements.get("webrtc-fps").textContent, "24.0");
+        assert.equal(elements.get("webrtc-packet-loss").textContent, "1");
+    }
+
+    // 2a. completeSession() connectTimer catches throwing this.pc and this.hasConnected getters without failing connection.
+    for (const prop of ["pc", "hasConnected"]) {
+        warnings.length = 0;
+        timerFn = null;
+        let failedCalls = 0;
+        const rtc = new G3RtcWebRtcManager(null);
+        rtc.onConnectionFailed = () => {
+            failedCalls++;
+        };
+        rtc.pc = {
+            connectionState: "connecting",
+            setRemoteDescription: async () => {},
+        };
+        await rtc.completeSession("v=0\r\n");
+        assert.equal(typeof timerFn, "function");
+        Object.defineProperty(rtc, prop, {
+            configurable: true,
+            get() {
+                throw new Error(`${prop} timer getter boom`);
+            },
+        });
+        assert.doesNotThrow(() => timerFn(), `connectTimer throwing ${prop} getter`);
+        assert.equal(failedCalls, 0);
+        assert.ok(warnings.some((w) => w.includes(`${prop} timer getter boom`)));
+    }
+
+    // 2b. completeSession() connectTimer catches throwing overridden _failConnection().
+    {
+        warnings.length = 0;
+        timerFn = null;
+        const rtc = new G3RtcWebRtcManager(null);
+        rtc.pc = {
+            connectionState: "connecting",
+            setRemoteDescription: async () => {},
+        };
+        await rtc.completeSession("v=0\r\n");
+        rtc._failConnection = () => {
+            throw new Error("custom _failConnection boom");
+        };
+        assert.doesNotThrow(() => timerFn());
+        assert.ok(warnings.some((w) => w.includes("custom _failConnection boom")));
+    }
+
+    // 2c. Frozen instance and throwing inConnectionFailed setter still report failed state and onConnectionFailed.
+    for (const mode of ["frozen", "throwing-setter"]) {
+        timerFn = null;
+        elements.get("webrtc-state").textContent = "connecting";
+        let failedCalls = 0;
+        const rtc = new G3RtcWebRtcManager(null);
+        rtc.onConnectionFailed = () => {
+            failedCalls++;
+        };
+        rtc.pc = {
+            connectionState: "connecting",
+            setRemoteDescription: async () => {},
+        };
+        await rtc.completeSession("v=0\r\n");
+        if (mode === "frozen") {
+            Object.freeze(rtc);
+        } else {
+            Object.defineProperty(rtc, "inConnectionFailed", {
+                configurable: true,
+                get() {
+                    return false;
+                },
+                set() {
+                    throw new Error("inConnectionFailed setter boom");
+                },
+            });
+        }
+        assert.doesNotThrow(() => timerFn(), `connectTimer ${mode}`);
+        assert.equal(elements.get("webrtc-state").textContent, "failed");
+        assert.equal(failedCalls, 1);
+    }
+
+    // 3a. onTrackEnded() isolates throwing array slot getters and throwing `in` trap while wiring valid siblings.
+    {
+        const sibling1 = fakeTrack();
+        let ended1 = 0;
+        const throwingSlotArr = new Proxy([fakeTrack(), sibling1], {
+            get(target, prop, recv) {
+                if (prop === "0") throw new Error("slot 0 getter boom");
+                return Reflect.get(target, prop, recv);
+            },
+        });
+        assert.doesNotThrow(() => onTrackEnded(throwingSlotArr, () => ended1++));
+        sibling1.end();
+        assert.equal(ended1, 1);
+
+        const sibling2 = fakeTrack();
+        let ended2 = 0;
+        const throwingHasArr = new Proxy([fakeTrack(), sibling2], {
+            has(target, prop) {
+                if (prop === "0") throw new Error("has 0 trap boom");
+                return Reflect.has(target, prop);
+            },
+        });
+        assert.doesNotThrow(() => onTrackEnded(throwingHasArr, () => ended2++));
+        sibling2.end();
+        assert.equal(ended2, 1);
+    }
+
+    // 3b. onTrackEnded() isolates throwing iterable creation, next getter, next() call, and step.done / step.value getters.
+    {
+        const throwingIterCall = {
+            [Symbol.iterator]() {
+                throw new Error("iterator call boom");
+            },
+        };
+        assert.doesNotThrow(() => onTrackEnded(throwingIterCall, () => {}));
+
+        const throwingNextGetter = {
+            [Symbol.iterator]() {
+                return {
+                    get next() {
+                        throw new Error("next getter boom");
+                    },
+                };
+            },
+        };
+        assert.doesNotThrow(() => onTrackEnded(throwingNextGetter, () => {}));
+
+        const beforeNextThrow = fakeTrack();
+        let endedBeforeNext = 0;
+        let stepCount = 0;
+        const throwingNextCall = {
+            [Symbol.iterator]() {
+                return {
+                    next() {
+                        stepCount++;
+                        if (stepCount === 1) return { done: false, value: beforeNextThrow };
+                        throw new Error("iterator next boom");
+                    },
+                };
+            },
+        };
+        assert.doesNotThrow(() => onTrackEnded(throwingNextCall, () => endedBeforeNext++));
+        beforeNextThrow.end();
+        assert.equal(endedBeforeNext, 1);
+
+        const throwingDoneStep = {
+            [Symbol.iterator]() {
+                return {
+                    next() {
+                        return {
+                            get done() {
+                                throw new Error("step.done boom");
+                            },
+                        };
+                    },
+                };
+            },
+        };
+        assert.doesNotThrow(() => onTrackEnded(throwingDoneStep, () => {}));
+
+        const throwingValueStep = {
+            [Symbol.iterator]() {
+                return {
+                    next() {
+                        return {
+                            done: false,
+                            get value() {
+                                throw new Error("step.value boom");
+                            },
+                        };
+                    },
+                };
+            },
+        };
+        assert.doesNotThrow(() => onTrackEnded(throwingValueStep, () => {}));
+    }
+
+    // 3c. onTrackEnded() still propagates track.addEventListener throws as expected by callers.
+    {
+        const badTrack = fakeTrack();
+        badTrack.addEventListener = () => {
+            throw new Error("addEventListener still propagates");
+        };
+        assert.throws(() => onTrackEnded([badTrack], () => {}), /addEventListener still propagates/);
+    }
+});
