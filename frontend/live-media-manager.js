@@ -202,6 +202,23 @@ function closeAudioContext(audioContext, errorMessage) {
 }
 
 /**
+ * Best-effort disconnect of an AudioWorkletNode from the audio graph.
+ * Tolerates missing/throwing `disconnect()` and one-shot `disconnect` getters.
+ * @param {AudioWorkletNode | null | undefined} workletNode
+ */
+function disconnectAudioWorkletNode(workletNode) {
+    if (!workletNode) return;
+    try {
+        const disconnect = /** @type {unknown} */ (workletNode.disconnect);
+        if (typeof disconnect === "function") {
+            disconnect.call(workletNode);
+        }
+    } catch (error) {
+        console.error("Error disconnecting audio output node:", error);
+    }
+}
+
+/**
  * Best-effort teardown of an AudioWorkletNode's error handler and audio graph
  * connection. Tolerates throwing setters, missing/throwing `disconnect()`, and
  * one-shot `disconnect` getters.
@@ -214,14 +231,7 @@ function releaseAudioWorkletNode(workletNode) {
     } catch (error) {
         console.error("Error clearing audio output error handler:", error);
     }
-    try {
-        const disconnect = /** @type {unknown} */ (workletNode.disconnect);
-        if (typeof disconnect === "function") {
-            disconnect.call(workletNode);
-        }
-    } catch (error) {
-        console.error("Error disconnecting audio output node:", error);
-    }
+    disconnectAudioWorkletNode(workletNode);
 }
 
 /**
@@ -292,6 +302,20 @@ function writeTeardownField(write) {
     } catch {
         // Best effort; continue teardown even if mutating state throws.
     }
+}
+
+/**
+ * Doubles a prior backoff delay in milliseconds, resetting non-positive or
+ * non-finite values to 1000 ms and capping at 30000 ms.
+ * @param {unknown} previousDelayMs
+ * @returns {number}
+ */
+function nextBackoffDelayMs(previousDelayMs) {
+    const prev =
+        typeof previousDelayMs === "number" && Number.isFinite(previousDelayMs) && previousDelayMs > 0
+            ? previousDelayMs
+            : 0;
+    return Math.min(30000, prev * 2 || 1000);
 }
 
 /**
@@ -465,17 +489,55 @@ class LiveAudioOutputManager {
     clear() {
         // Through the same promise as playAudioChunk(), so chunks queued
         // before this call are posted (and dropped) before the clear.
-        const ready = this.ready;
-        if (!ready) return;
-        const audioContext = this.audioContext;
-        if (readAudioContextState(audioContext) !== "closed") {
-            const generation = this.generation;
-            ready
-                .then((workletNode) => {
-                    if (this.generation !== generation || readAudioContextState(audioContext) === "closed") return;
-                    workletNode.port.postMessage("clear");
-                })
-                .catch(() => {}); // The worklet failed to load; nothing to clear.
+        const ready = readTeardownField(() => this.ready);
+        if (!ready || (typeof ready !== "object" && typeof ready !== "function")) return;
+        let then;
+        try {
+            then = /** @type {{ then?: unknown }} */ (/** @type {unknown} */ (ready)).then;
+        } catch {
+            return;
+        }
+        if (typeof then !== "function") return;
+        const audioContext = readTeardownField(() => this.audioContext);
+        if (readAudioContextState(audioContext) === "closed") return;
+        let generation;
+        try {
+            generation = this.generation;
+        } catch {
+            return;
+        }
+        try {
+            const result = then.call(
+                ready,
+                (workletNode) => {
+                    let currentGeneration;
+                    try {
+                        currentGeneration = this.generation;
+                    } catch {
+                        return;
+                    }
+                    if (currentGeneration !== generation || readAudioContextState(audioContext) === "closed") return;
+                    if (!workletNode) return;
+                    try {
+                        const port = workletNode.port;
+                        const postMessage = port ? /** @type {unknown} */ (port.postMessage) : null;
+                        if (typeof postMessage === "function") {
+                            postMessage.call(port, "clear");
+                        }
+                    } catch {
+                        // Best effort; the worklet port may be unavailable or closed.
+                    }
+                },
+                () => {} // The worklet failed to load; nothing to clear.
+            );
+            if (result && (typeof result === "object" || typeof result === "function")) {
+                const catchFn = /** @type {{ catch?: unknown }} */ (result).catch;
+                if (typeof catchFn === "function") {
+                    catchFn.call(result, () => {});
+                }
+            }
+        } catch {
+            // Best effort; ignore throwing thenables during clear.
         }
     }
 
@@ -853,23 +915,56 @@ class LiveAudioOutputManager {
      * @param {Event} event
      */
     processorFailed(workletNode, event) {
-        if (this.workletNode !== workletNode) return; // Already replaced.
+        let currentWorkletNode;
+        try {
+            currentWorkletNode = this.workletNode;
+        } catch {
+            return;
+        }
+        if (currentWorkletNode !== workletNode) return; // Already replaced.
         console.error("The audio player stopped:", event);
-        this.generation++;
-        const audioContext = this.audioContext;
-        this.audioContext = null;
-        this.ready = null;
-        this.workletNode = null;
-        this._closeAudioContext(audioContext);
+        writeTeardownField(() => {
+            this.generation++;
+        });
+        const audioContext = readTeardownField(() => this.audioContext);
+        writeTeardownField(() => {
+            this.audioContext = null;
+        });
+        writeTeardownField(() => {
+            this.ready = null;
+        });
+        writeTeardownField(() => {
+            this.workletNode = null;
+        });
+        disconnectAudioWorkletNode(workletNode);
+        try {
+            this._closeAudioContext(audioContext);
+        } catch {
+            closeAudioContext(audioContext, "Error closing audio output context:");
+        }
+        const startedAt = readTeardownField(() => this.startedAt);
+        const elapsedMs =
+            typeof startedAt === "number" && Number.isFinite(startedAt) ? performance.now() - startedAt : NaN;
         const previousDelayMs =
-            performance.now() - this.startedAt >= PLAYER_CRASH_RESET_MS ? 0 : this.crashDelayMs;
-        const crashDelayMs = Math.min(30000, previousDelayMs * 2 || 1000);
-        this.crashDelayMs = crashDelayMs;
+            elapsedMs >= PLAYER_CRASH_RESET_MS ? 0 : readTeardownField(() => this.crashDelayMs);
+        const crashDelayMs = nextBackoffDelayMs(previousDelayMs);
+        writeTeardownField(() => {
+            this.crashDelayMs = crashDelayMs;
+        });
         const failed = Promise.reject(new Error("The audio player stopped"));
         failed.catch(() => {});
-        this.failed = failed;
-        this.retryAt = performance.now() + crashDelayMs;
-        this.reportFailure("The audio player stopped, so some of the model's speech wasn't played.");
+        writeTeardownField(() => {
+            this.failed = failed;
+        });
+        writeTeardownField(() => {
+            this.retryAt = performance.now() + crashDelayMs;
+        });
+        const reason = "The audio player stopped, so some of the model's speech wasn't played.";
+        try {
+            this.reportFailure(reason);
+        } catch {
+            LiveAudioOutputManager.prototype.reportFailure.call(this, reason);
+        }
     }
 
     /**
@@ -878,8 +973,10 @@ class LiveAudioOutputManager {
      * speech is being dropped while its transcript goes on.
      */
     reportFailure(reason = "The audio player couldn't start, so the model's speech isn't playing.") {
-        if (this.crashReported) return;
-        this.crashReported = true;
+        if (readTeardownField(() => this.crashReported)) return;
+        writeTeardownField(() => {
+            this.crashReported = true;
+        });
         invokeMediaCallback(
             this,
             "onPlayerError",
@@ -889,10 +986,16 @@ class LiveAudioOutputManager {
 
     /** @param {Promise<AudioWorkletNode>} failed */
     backOff(failed) {
-        const retryDelayMs = Math.min(30000, this.retryDelayMs * 2 || 1000);
-        this.retryDelayMs = retryDelayMs;
-        this.retryAt = performance.now() + retryDelayMs;
-        this.failed = failed;
+        const retryDelayMs = nextBackoffDelayMs(readTeardownField(() => this.retryDelayMs));
+        writeTeardownField(() => {
+            this.retryDelayMs = retryDelayMs;
+        });
+        writeTeardownField(() => {
+            this.retryAt = performance.now() + retryDelayMs;
+        });
+        writeTeardownField(() => {
+            this.failed = failed;
+        });
     }
 
     static base64ToArrayBuffer(base64) {
@@ -2289,18 +2392,42 @@ class LiveVideoOutputManager {
     initMediaSource() {
         // Chunks of the previous stream can't be appended to the new one, and
         // can't share a file with it either.
-        this.finishRecording();
-        this.chunkQueue = [];
-        this.queuedBytes = 0;
-        this.mediaSource = null;
-        this.sourceBuffer = null;
-        this.initialized = false;
-        this.playbackFailed = false;
-        this.unplayableDetail = null;
-        const previousObjectUrl = this.objectUrl;
-        this.objectUrl = null;
+        try {
+            this.finishRecording();
+        } catch (e) {
+            console.error("Error finishing avatar video recording:", e);
+        }
+        writeTeardownField(() => {
+            this.chunkQueue = [];
+        });
+        writeTeardownField(() => {
+            this.queuedBytes = 0;
+        });
+        writeTeardownField(() => {
+            this.mediaSource = null;
+        });
+        writeTeardownField(() => {
+            this.sourceBuffer = null;
+        });
+        writeTeardownField(() => {
+            this.initialized = false;
+        });
+        writeTeardownField(() => {
+            this.playbackFailed = false;
+        });
+        writeTeardownField(() => {
+            this.unplayableDetail = null;
+        });
+        const previousObjectUrl = readTeardownField(() => this.objectUrl);
+        writeTeardownField(() => {
+            this.objectUrl = null;
+        });
         revokeObjectUrl(previousObjectUrl);
-        this.hideAvatarFrame();
+        try {
+            this.hideAvatarFrame();
+        } catch {
+            LiveVideoOutputManager.prototype.hideAvatarFrame.call(this);
+        }
 
         const video = getAvatarVideoElement();
         if (!video) {
@@ -2967,28 +3094,56 @@ class LiveVideoOutputManager {
     }
 
     clearRecordedChunks() {
-        this.recordedChunks = [];
-        this.finishedRecordings = [];
-        this.recordedBytes = 0;
-        this.recordingLimitReached = false;
+        writeTeardownField(() => {
+            this.recordedChunks = [];
+        });
+        writeTeardownField(() => {
+            this.finishedRecordings = [];
+        });
+        writeTeardownField(() => {
+            this.recordedBytes = 0;
+        });
+        writeTeardownField(() => {
+            this.recordingLimitReached = false;
+        });
     }
 
     resetPlayer() {
-        const mediaSource = this.mediaSource;
-        const sourceBuffer = this.sourceBuffer;
-        const objectUrl = this.objectUrl;
+        const mediaSource = readTeardownField(() => this.mediaSource);
+        const sourceBuffer = readTeardownField(() => this.sourceBuffer);
+        const objectUrl = readTeardownField(() => this.objectUrl);
         // Clear player state before calling into MediaSource / DOM / URL APIs
         // so synchronous event handlers or throws cannot leave stale MSE state
         // or re-enter processQueue().
-        this.sourceBuffer = null;
-        this.mediaSource = null;
-        this.objectUrl = null;
-        this.initialized = false;
-        this.playbackFailed = false;
-        this.unplayableDetail = null;
-        this.chunkQueue = [];
-        this.queuedBytes = 0;
-        this.clearRecordedChunks();
+        writeTeardownField(() => {
+            this.sourceBuffer = null;
+        });
+        writeTeardownField(() => {
+            this.mediaSource = null;
+        });
+        writeTeardownField(() => {
+            this.objectUrl = null;
+        });
+        writeTeardownField(() => {
+            this.initialized = false;
+        });
+        writeTeardownField(() => {
+            this.playbackFailed = false;
+        });
+        writeTeardownField(() => {
+            this.unplayableDetail = null;
+        });
+        writeTeardownField(() => {
+            this.chunkQueue = [];
+        });
+        writeTeardownField(() => {
+            this.queuedBytes = 0;
+        });
+        try {
+            this.clearRecordedChunks();
+        } catch {
+            LiveVideoOutputManager.prototype.clearRecordedChunks.call(this);
+        }
 
         if (mediaSource) {
             try {
@@ -3003,7 +3158,11 @@ class LiveVideoOutputManager {
                 console.warn("resetPlayer endOfStream warning:", e);
             }
         }
-        this.hideAvatarFrame();
+        try {
+            this.hideAvatarFrame();
+        } catch {
+            LiveVideoOutputManager.prototype.hideAvatarFrame.call(this);
+        }
         const video = getAvatarVideoElement();
         if (video) {
             try {

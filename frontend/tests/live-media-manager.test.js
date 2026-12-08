@@ -20216,3 +20216,611 @@ test("G3RtcWebRtcManager close/stopMicrophone/detachVideoStream and LiveVideoMan
         assert.deepEqual(clearedIntervals, [0, 7, 9]);
     }
 });
+
+test("LiveVideoOutputManager resetPlayer/initMediaSource and LiveAudioOutputManager processorFailed/clear/backOff guard throwing accessors, thenables, and negative backoff", async () => {
+    const settle = () => new Promise((r) => setTimeout(r, 0));
+
+    // 1. LiveVideoOutputManager.resetPlayer() & clearRecordedChunks()
+    {
+        const makeVideoEnv = (objectUrl) => {
+            const revoked = [];
+            let paused = 0;
+            let loaded = 0;
+            const removedVideoAttrs = [];
+            const removedImgAttrs = [];
+            const img = {
+                style: { display: "block" },
+                removeAttribute(name) {
+                    removedImgAttrs.push(name);
+                },
+            };
+            const video = {
+                style: { display: "none" },
+                src: objectUrl,
+                getAttribute(name) {
+                    return name === "src" ? this.src : null;
+                },
+                pause() {
+                    paused++;
+                },
+                removeAttribute(name) {
+                    removedVideoAttrs.push(name);
+                    if (name === "src") this.src = "";
+                },
+                load() {
+                    loaded++;
+                },
+            };
+            const bitrateEl = { textContent: "1200 kbps" };
+            const ctx = loadScript("live-media-manager.js", ["LiveVideoOutputManager"], {
+                URL: {
+                    revokeObjectURL(url) {
+                        revoked.push(url);
+                    },
+                },
+                document: {
+                    getElementById(id) {
+                        if (id === "video_player") return video;
+                        if (id === "avatar_frame_img") return img;
+                        if (id === "recommended-video-bitrate") return bitrateEl;
+                        return null;
+                    },
+                },
+                console: { log() {}, warn() {}, error() {} },
+            });
+            return {
+                LiveVideoOutputManager: ctx.LiveVideoOutputManager,
+                revoked,
+                img,
+                video,
+                bitrateEl,
+                removedVideoAttrs,
+                removedImgAttrs,
+                stats: () => ({ paused, loaded }),
+            };
+        };
+
+        // 1a. Frozen LiveVideoOutputManager completes full resetPlayer() teardown without throwing.
+        const env1 = makeVideoEnv("blob:frozen-reset");
+        const vo1 = new env1.LiveVideoOutputManager();
+        let aborted = 0;
+        let ended = 0;
+        vo1.sourceBuffer = {
+            updating: true,
+            abort() {
+                aborted++;
+            },
+        };
+        vo1.mediaSource = {
+            readyState: "open",
+            endOfStream() {
+                ended++;
+            },
+        };
+        vo1.objectUrl = "blob:frozen-reset";
+        vo1.recordedChunks = [new Uint8Array([1, 2])];
+        Object.freeze(vo1);
+
+        assert.doesNotThrow(() => vo1.resetPlayer());
+        assert.equal(aborted, 1);
+        assert.equal(ended, 1);
+        assert.equal(env1.img.style.display, "none");
+        assert.deepEqual(env1.removedImgAttrs, ["src"]);
+        assert.equal(env1.video.style.display, "block");
+        assert.deepEqual(env1.stats(), { paused: 1, loaded: 1 });
+        assert.deepEqual(env1.removedVideoAttrs, ["src"]);
+        assert.deepEqual(env1.revoked, ["blob:frozen-reset"]);
+        assert.equal(env1.bitrateEl.textContent, "--");
+
+        // 1b. Throwing field setters and throwing clearRecordedChunks/hideAvatarFrame overrides still complete teardown.
+        const env2 = makeVideoEnv("blob:accessor-reset");
+        const vo2 = new env2.LiveVideoOutputManager();
+        let ended2 = 0;
+        const ms2 = {
+            readyState: "open",
+            endOfStream() {
+                ended2++;
+            },
+        };
+        vo2.mediaSource = ms2;
+        vo2.objectUrl = "blob:accessor-reset";
+        vo2.initialized = true;
+        vo2.playbackFailed = true;
+        vo2.unplayableDetail = "bad";
+        vo2.chunkQueue = [new ArrayBuffer(4)];
+        vo2.queuedBytes = 4;
+        vo2.recordedChunks = [new Uint8Array([3])];
+        vo2.finishedRecordings = [new Blob()];
+        vo2.recordedBytes = 10;
+        vo2.recordingLimitReached = true;
+        Object.defineProperty(vo2, "sourceBuffer", {
+            configurable: true,
+            get() {
+                throw new Error("sourceBuffer getter boom");
+            },
+            set() {
+                throw new Error("sourceBuffer setter boom");
+            },
+        });
+        Object.defineProperty(vo2, "initialized", {
+            configurable: true,
+            get() {
+                return true;
+            },
+            set() {
+                throw new Error("initialized setter boom");
+            },
+        });
+        Object.defineProperty(vo2, "recordedChunks", {
+            configurable: true,
+            get() {
+                return [];
+            },
+            set() {
+                throw new Error("recordedChunks setter boom");
+            },
+        });
+        vo2.clearRecordedChunks = () => {
+            throw new Error("clearRecordedChunks override boom");
+        };
+        vo2.hideAvatarFrame = () => {
+            throw new Error("hideAvatarFrame override boom");
+        };
+
+        assert.doesNotThrow(() => vo2.resetPlayer());
+        assert.equal(ended2, 1);
+        assert.equal(vo2.mediaSource, null);
+        assert.equal(vo2.objectUrl, null);
+        assert.equal(vo2.playbackFailed, false);
+        assert.equal(vo2.unplayableDetail, null);
+        assert.equal(vo2.chunkQueue.length, 0);
+        assert.equal(vo2.queuedBytes, 0);
+        assert.equal(vo2.finishedRecordings.length, 0);
+        assert.equal(vo2.recordedBytes, 0);
+        assert.equal(vo2.recordingLimitReached, false);
+        assert.equal(env2.img.style.display, "none");
+        assert.deepEqual(env2.removedImgAttrs, ["src"]);
+        assert.deepEqual(env2.stats(), { paused: 1, loaded: 1 });
+        assert.deepEqual(env2.revoked, ["blob:accessor-reset"]);
+        assert.equal(env2.bitrateEl.textContent, "--");
+
+        // 1c. Direct clearRecordedChunks() on frozen instance and throwing setter still clears remaining fields.
+        const vo3 = new env1.LiveVideoOutputManager();
+        vo3.recordedBytes = 123;
+        vo3.recordingLimitReached = true;
+        Object.freeze(vo3);
+        assert.doesNotThrow(() => vo3.clearRecordedChunks());
+
+        const vo4 = new env1.LiveVideoOutputManager();
+        vo4.finishedRecordings = [new Blob()];
+        vo4.recordedBytes = 99;
+        vo4.recordingLimitReached = true;
+        Object.defineProperty(vo4, "recordedChunks", {
+            configurable: true,
+            get() {
+                return [];
+            },
+            set() {
+                throw new Error("recordedChunks boom");
+            },
+        });
+        assert.doesNotThrow(() => vo4.clearRecordedChunks());
+        assert.equal(vo4.finishedRecordings.length, 0);
+        assert.equal(vo4.recordedBytes, 0);
+        assert.equal(vo4.recordingLimitReached, false);
+    }
+
+    // 2. LiveVideoOutputManager.initMediaSource()
+    {
+        const makeInitEnv = ({ hasVideo = true } = {}) => {
+            const revoked = [];
+            let nextId = 1;
+            const removedImgAttrs = [];
+            const img = {
+                style: { display: "block" },
+                removeAttribute(name) {
+                    removedImgAttrs.push(name);
+                },
+            };
+            const video = {
+                style: { display: "none" },
+                src: "",
+                addEventListener() {},
+                removeAttribute() {},
+                play() {
+                    return Promise.resolve();
+                },
+            };
+            class FakeMediaSource {
+                static isTypeSupported() {
+                    return true;
+                }
+                addEventListener() {}
+            }
+            const ctx = loadScript("live-media-manager.js", ["LiveVideoOutputManager"], {
+                MediaSource: FakeMediaSource,
+                URL: {
+                    createObjectURL() {
+                        return `blob:new-${nextId++}`;
+                    },
+                    revokeObjectURL(url) {
+                        revoked.push(url);
+                    },
+                },
+                document: {
+                    getElementById(id) {
+                        if (id === "video_player") return hasVideo ? video : null;
+                        if (id === "avatar_frame_img") return img;
+                        return null;
+                    },
+                },
+                console: { log() {}, warn() {}, error() {} },
+            });
+            return { LiveVideoOutputManager: ctx.LiveVideoOutputManager, revoked, img, video, removedImgAttrs };
+        };
+
+        // 2a. Frozen instance revokes prior objectUrl and hides avatar frame before failing new setup.
+        const env1 = makeInitEnv({ hasVideo: false });
+        const vo1 = new env1.LiveVideoOutputManager();
+        vo1.objectUrl = "blob:prior-frozen";
+        vo1.recordedChunks = [new Uint8Array([1])];
+        Object.freeze(vo1);
+        assert.throws(() => vo1.initMediaSource(), { name: "TypeError" });
+        assert.deepEqual(env1.revoked, ["blob:prior-frozen"]);
+        assert.equal(env1.img.style.display, "none");
+        assert.deepEqual(env1.removedImgAttrs, ["src"]);
+
+        // 2b. Throwing finishRecording/hideAvatarFrame overrides and reset-field setters still revoke prior URL,
+        //     hide avatar frame, and start the new stream cleanly.
+        const env2 = makeInitEnv({ hasVideo: true });
+        const vo2 = new env2.LiveVideoOutputManager();
+        vo2.objectUrl = "blob:prior-overrides";
+        vo2.finishRecording = () => {
+            throw new Error("finishRecording boom");
+        };
+        vo2.hideAvatarFrame = () => {
+            throw new Error("hideAvatarFrame boom");
+        };
+        Object.defineProperty(vo2, "chunkQueue", {
+            configurable: true,
+            get() {
+                return [];
+            },
+            set() {
+                throw new Error("chunkQueue setter boom");
+            },
+        });
+        Object.defineProperty(vo2, "playbackFailed", {
+            configurable: true,
+            get() {
+                return false;
+            },
+            set() {
+                throw new Error("playbackFailed setter boom");
+            },
+        });
+        assert.doesNotThrow(() => vo2.initMediaSource());
+        assert.deepEqual(env2.revoked, ["blob:prior-overrides"]);
+        assert.equal(env2.img.style.display, "none");
+        assert.deepEqual(env2.removedImgAttrs, ["src"]);
+        assert.equal(vo2.objectUrl, "blob:new-1");
+        assert.equal(env2.video.src, "blob:new-1");
+
+        // 2c. Throwing previous objectUrl getter does not abort hiding avatar frame or starting the new stream.
+        const env3 = makeInitEnv({ hasVideo: true });
+        const vo3 = new env3.LiveVideoOutputManager();
+        let storedUrl = null;
+        let urlReads = 0;
+        Object.defineProperty(vo3, "objectUrl", {
+            configurable: true,
+            get() {
+                urlReads++;
+                if (urlReads === 1) throw new Error("objectUrl getter boom");
+                return storedUrl;
+            },
+            set(v) {
+                storedUrl = v;
+            },
+        });
+        assert.doesNotThrow(() => vo3.initMediaSource());
+        assert.equal(env3.img.style.display, "none");
+        assert.equal(storedUrl, "blob:new-1");
+        assert.equal(env3.video.src, "blob:new-1");
+    }
+
+    // 3. LiveAudioOutputManager.processorFailed() & reportFailure()
+    {
+        const fake = { now: 10000 };
+        const { LiveAudioOutputManager } = loadScript("live-media-manager.js", ["LiveAudioOutputManager"], {
+            performance: { now: () => fake.now },
+            console: { log() {}, warn() {}, error() {} },
+        });
+
+        // 3a. Frozen instance disconnects workletNode, closes AudioContext, preserves onprocessorerror,
+        //     and invokes onPlayerError (while frozen crashReported=true suppresses duplicate report).
+        const reports1 = [];
+        let ctx1Closed = 0;
+        let node1Disconnected = 0;
+        const onErr1 = () => {};
+        const node1 = {
+            onprocessorerror: onErr1,
+            disconnect() {
+                node1Disconnected++;
+            },
+        };
+        const out1 = new LiveAudioOutputManager();
+        out1.workletNode = node1;
+        out1.audioContext = {
+            state: "running",
+            close() {
+                ctx1Closed++;
+                return Promise.resolve();
+            },
+        };
+        out1.onPlayerError = (msg) => reports1.push(msg);
+        Object.freeze(out1);
+
+        assert.doesNotThrow(() => out1.processorFailed(node1, { type: "processorerror" }));
+        assert.equal(node1Disconnected, 1);
+        assert.equal(node1.onprocessorerror, onErr1);
+        assert.equal(ctx1Closed, 1);
+        assert.equal(reports1.length, 1);
+        assert.match(reports1[0], /audio player stopped/);
+
+        const reportsAlready = [];
+        const outAlready = new LiveAudioOutputManager();
+        outAlready.crashReported = true;
+        outAlready.onPlayerError = (msg) => reportsAlready.push(msg);
+        Object.freeze(outAlready);
+        assert.doesNotThrow(() => outAlready.reportFailure("Already reported."));
+        assert.equal(reportsAlready.length, 0);
+
+        // 3b. Throwing field accessors and _closeAudioContext/reportFailure overrides still disconnect node,
+        //     close AudioContext via fallback, update writable fields, and invoke onPlayerError.
+        const reports2 = [];
+        let ctx2Closed = 0;
+        let node2Disconnected = 0;
+        const node2 = {
+            disconnect() {
+                node2Disconnected++;
+                throw new Error("disconnect boom");
+            },
+        };
+        const ctx2 = {
+            state: "running",
+            close() {
+                ctx2Closed++;
+                return Promise.resolve();
+            },
+        };
+        const out2 = new LiveAudioOutputManager();
+        out2.audioContext = ctx2;
+        out2.onPlayerError = (msg) => reports2.push(msg);
+        Object.defineProperty(out2, "workletNode", {
+            configurable: true,
+            get() {
+                return node2;
+            },
+            set() {
+                throw new Error("workletNode setter boom");
+            },
+        });
+        Object.defineProperty(out2, "generation", {
+            configurable: true,
+            get() {
+                throw new Error("generation getter boom");
+            },
+            set() {
+                throw new Error("generation setter boom");
+            },
+        });
+        Object.defineProperty(out2, "startedAt", {
+            configurable: true,
+            get() {
+                throw new Error("startedAt getter boom");
+            },
+        });
+        Object.defineProperty(out2, "crashDelayMs", {
+            configurable: true,
+            get() {
+                throw new Error("crashDelayMs getter boom");
+            },
+            set() {
+                throw new Error("crashDelayMs setter boom");
+            },
+        });
+        Object.defineProperty(out2, "crashReported", {
+            configurable: true,
+            get() {
+                return false;
+            },
+            set() {
+                throw new Error("crashReported setter boom");
+            },
+        });
+        out2._closeAudioContext = () => {
+            throw new Error("_closeAudioContext override boom");
+        };
+        out2.reportFailure = () => {
+            throw new Error("reportFailure override boom");
+        };
+
+        assert.doesNotThrow(() => out2.processorFailed(node2, { type: "processorerror" }));
+        assert.equal(node2Disconnected, 1);
+        assert.equal(ctx2Closed, 1);
+        assert.equal(out2.audioContext, null);
+        assert.equal(out2.ready, null);
+        assert.equal(out2.retryAt, 11000);
+        assert.equal(reports2.length, 1);
+
+        // 3c. Throwing workletNode getter returns cleanly even when workletNode argument is null.
+        const out3 = new LiveAudioOutputManager();
+        Object.defineProperty(out3, "workletNode", {
+            configurable: true,
+            get() {
+                throw new Error("workletNode getter boom");
+            },
+        });
+        assert.doesNotThrow(() => out3.processorFailed(null, { type: "processorerror" }));
+        assert.equal(out3.generation, 0);
+
+        // 3d. Non-positive and non-finite crashDelayMs clamp to 1000 ms (never negative or in the past).
+        for (const badDelay of [-500, -1, 0, NaN, -Infinity, Infinity, "bad"]) {
+            const outBad = new LiveAudioOutputManager();
+            const n = {};
+            outBad.workletNode = n;
+            outBad.startedAt = fake.now;
+            outBad.crashDelayMs = badDelay;
+            assert.doesNotThrow(() => outBad.processorFailed(n, { type: "processorerror" }));
+            assert.equal(outBad.crashDelayMs, 1000, `crashDelayMs clamped for ${String(badDelay)}`);
+            assert.equal(outBad.retryAt, fake.now + 1000, `retryAt in future for ${String(badDelay)}`);
+        }
+    }
+
+    // 4. LiveAudioOutputManager.clear() & backOff()
+    {
+        const fake = { now: 20000 };
+        const { LiveAudioOutputManager } = loadScript("live-media-manager.js", ["LiveAudioOutputManager"], {
+            performance: { now: () => fake.now },
+            console: { log() {}, warn() {}, error() {} },
+        });
+
+        // 4a. Non-thenable ready, throwing ready.then getter, throwing then(), and undefined-returning thenable.
+        for (const badReady of [
+            { notAThenable: true },
+            42,
+            "not-a-promise",
+            {
+                get then() {
+                    throw new Error("then getter boom");
+                },
+            },
+            {
+                then() {
+                    throw new Error("then call boom");
+                },
+            },
+        ]) {
+            const out = new LiveAudioOutputManager();
+            out.ready = badReady;
+            assert.doesNotThrow(() => out.clear());
+        }
+
+        // One-shot then getter reads .then once and custom thenable returning undefined still posts "clear".
+        const posted = [];
+        let thenReads = 0;
+        const outOneShot = new LiveAudioOutputManager();
+        outOneShot.audioContext = { state: "running" };
+        outOneShot.ready = {
+            get then() {
+                thenReads++;
+                if (thenReads > 1) throw new Error("second then read boom");
+                return (onFulfilled) => {
+                    onFulfilled({
+                        port: {
+                            postMessage(msg) {
+                                posted.push(msg);
+                            },
+                        },
+                    });
+                    return undefined;
+                };
+            },
+        };
+        assert.doesNotThrow(() => outOneShot.clear());
+        assert.equal(thenReads, 1);
+        assert.deepEqual(posted, ["clear"]);
+
+        // 4b. Throwing ready, audioContext, and generation getters (sync and async) plus bad workletNode/port.
+        const outThrowReady = new LiveAudioOutputManager();
+        Object.defineProperty(outThrowReady, "ready", {
+            configurable: true,
+            get() {
+                throw new Error("ready getter boom");
+            },
+        });
+        assert.doesNotThrow(() => outThrowReady.clear());
+
+        const outThrowGenSync = new LiveAudioOutputManager();
+        outThrowGenSync.ready = Promise.resolve({ port: { postMessage() {} } });
+        Object.defineProperty(outThrowGenSync, "generation", {
+            configurable: true,
+            get() {
+                throw new Error("sync generation getter boom");
+            },
+        });
+        assert.doesNotThrow(() => outThrowGenSync.clear());
+
+        const outThrowGenAsync = new LiveAudioOutputManager();
+        let genReads = 0;
+        Object.defineProperty(outThrowGenAsync, "generation", {
+            configurable: true,
+            get() {
+                genReads++;
+                if (genReads > 1) throw new Error("async generation getter boom");
+                return 0;
+            },
+        });
+        let asyncPosted = 0;
+        outThrowGenAsync.ready = Promise.resolve({
+            port: {
+                postMessage() {
+                    asyncPosted++;
+                },
+            },
+        });
+        assert.doesNotThrow(() => outThrowGenAsync.clear());
+        await settle();
+        assert.equal(asyncPosted, 0);
+
+        const outBadNode = new LiveAudioOutputManager();
+        outBadNode.ready = Promise.resolve(null);
+        assert.doesNotThrow(() => outBadNode.clear());
+        await settle();
+
+        const outThrowPort = new LiveAudioOutputManager();
+        outThrowPort.ready = Promise.resolve({
+            port: {
+                postMessage() {
+                    throw new Error("postMessage boom");
+                },
+            },
+        });
+        assert.doesNotThrow(() => outThrowPort.clear());
+        await settle();
+
+        // 4c. backOff() clamps non-positive/non-finite delays to 1000 ms and tolerates frozen/throwing accessors.
+        for (const badDelay of [-500, -1, 0, NaN, -Infinity, Infinity, "bad"]) {
+            const outBad = new LiveAudioOutputManager();
+            outBad.retryDelayMs = badDelay;
+            const failed = Promise.reject(new Error("init boom"));
+            failed.catch(() => {});
+            assert.doesNotThrow(() => outBad.backOff(failed));
+            assert.equal(outBad.retryDelayMs, 1000, `retryDelayMs clamped for ${String(badDelay)}`);
+            assert.equal(outBad.retryAt, fake.now + 1000, `retryAt in future for ${String(badDelay)}`);
+            assert.equal(outBad.failed, failed);
+        }
+
+        const outFrozen = new LiveAudioOutputManager();
+        Object.freeze(outFrozen);
+        const failedFrozen = Promise.reject(new Error("frozen boom"));
+        failedFrozen.catch(() => {});
+        assert.doesNotThrow(() => outFrozen.backOff(failedFrozen));
+
+        const outThrowDelay = new LiveAudioOutputManager();
+        Object.defineProperty(outThrowDelay, "retryDelayMs", {
+            configurable: true,
+            get() {
+                throw new Error("retryDelayMs getter boom");
+            },
+            set() {
+                throw new Error("retryDelayMs setter boom");
+            },
+        });
+        const failedThrow = Promise.reject(new Error("throw boom"));
+        failedThrow.catch(() => {});
+        assert.doesNotThrow(() => outThrowDelay.backOff(failedThrow));
+        assert.equal(outThrowDelay.retryAt, fake.now + 1000);
+        assert.equal(outThrowDelay.failed, failedThrow);
+    }
+});
