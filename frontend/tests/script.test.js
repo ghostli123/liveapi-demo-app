@@ -4528,35 +4528,40 @@ test("handleReceiveResponse catches unexpected rejections from handleFunctionCal
         );
 
         // If an unexpected setup error throws mid-batch, already-registered calls are still cleaned up.
-        const BaseAbortController = context.AbortController;
-        let created = 0;
-        context.AbortController = class FailingAbortController extends BaseAbortController {
-            constructor() {
-                if (++created === 2) throw new Error("controller boom");
-                super();
-            }
+        const origPendingSet = context.pendingFunctionCalls.set.bind(context.pendingFunctionCalls);
+        let registered = 0;
+        context.pendingFunctionCalls.set = (key, value) => {
+            if (++registered === 2) throw new Error("tracking boom");
+            return origPendingSet(key, value);
         };
-        context.handleReceiveResponse({
-            type: "FUNCTION_CALL",
-            data: [
-                { id: "c2", name: "first", args: {} },
-                { id: "c3", name: "second", args: {} },
-            ],
-        });
-        await settle();
+        try {
+            context.handleReceiveResponse({
+                type: "FUNCTION_CALL",
+                data: [
+                    { id: "c2", name: "first", args: {} },
+                    { id: "c3", name: "second", args: {} },
+                ],
+            });
+            await settle();
+        } finally {
+            context.pendingFunctionCalls.set = origPendingSet;
+        }
         assert.equal(posts.length, 1, "failed setup must not start simulator requests");
-        assert.equal(controllers.length, 2);
+        assert.equal(controllers.length, 3);
+        assert.equal(context.activeFunctionCalls.size, 0);
+        assert.equal(context.pendingFunctionCalls.size, 0);
         assert.ok(
             errors.some(
                 (line) =>
-                    line.includes("Failed to handle function call request:") && line.includes("controller boom")
+                    line.includes("Failed to handle function call request:") && line.includes("tracking boom")
             ),
-            `expected logged controller boom error, got ${JSON.stringify(errors)}`
+            `expected logged tracking boom error, got ${JSON.stringify(errors)}`
         );
-        // Neither cancellation nor endSession should touch c2's controller if it was cleaned up.
-        context.handleReceiveResponse({ type: "FUNCTION_CALL_CANCELLATION", data: ["c2"] });
+        // Neither cancellation nor endSession should touch c2's or c3's controllers if they were cleaned up.
+        context.handleReceiveResponse({ type: "FUNCTION_CALL_CANCELLATION", data: ["c2", "c3"] });
         context.endSession();
         assert.equal(controllers[1].signal.aborted, false);
+        assert.equal(controllers[2].signal.aborted, false);
     } finally {
         process.off("unhandledRejection", onUnhandled);
     }
@@ -24197,6 +24202,223 @@ test("handleSessionResumptionReconnect() ends the session and reports errors whe
 
             assert.deepEqual(dialogs, [], "no stale error dialog after user disconnected");
             assert.equal(app.element("disconnected").hidden, false);
+        }
+    } finally {
+        process.off("unhandledRejection", onUnhandled);
+    }
+    assert.deepEqual(unhandled, []);
+});
+
+test("handleFunctionCallRequest() guards missing or throwing AbortController so BLOCKING tool batches still return toolResponse", async () => {
+    const unhandled = [];
+    const onUnhandled = (reason) => unhandled.push(reason);
+    process.on("unhandledRejection", onUnhandled);
+    try {
+        // 1. Throwing AbortController on call 2 of a BLOCKING batch runs call 1, records { error }
+        //    for call 2, posts chat error, cleans maps, and delivers toolResponse for both calls.
+        {
+            const { context, api, posts, chat } = loadFunctionCalls();
+            const BaseAbortController = context.AbortController;
+            let created = 0;
+            context.AbortController = class SecondFailsAbortController extends BaseAbortController {
+                constructor() {
+                    if (++created === 2) throw new Error("controller boom");
+                    super();
+                }
+            };
+
+            const batch = context.handleFunctionCallRequest([
+                { id: "c1", name: "first_fn", args: { x: 1 } },
+                { id: "c2", name: "second_fn", args: { y: 2 } },
+            ]);
+            assert.equal(posts.length, 1, "call 1 must still start simulating");
+            assert.equal(context.activeFunctionCalls.size, 1, "only call 1's non-null controller is tracked");
+            assert.equal(context.pendingFunctionCalls.size, 2, "both calls are tracked for cancellation");
+            posts[0].resolve({ ok: 1 });
+            await assert.doesNotReject(() => batch);
+
+            assert.equal(posts.length, 1, "failed AbortController call must not issue sendPostRequest");
+            assert.equal(context.activeFunctionCalls.size, 0);
+            assert.equal(context.pendingFunctionCalls.size, 0);
+            assert.deepEqual(JSON.parse(JSON.stringify(api.sent)), [
+                {
+                    toolResponse: {
+                        functionResponses: [
+                            { id: "c1", name: "first_fn", response: { result: { ok: 1 } } },
+                            { id: "c2", name: "second_fn", response: { error: "controller boom" } },
+                        ],
+                    },
+                },
+            ]);
+            assert.ok(
+                chat.some((line) => line.includes("Function second_fn failed: controller boom")),
+                `expected error in chat, got ${JSON.stringify(chat)}`
+            );
+        }
+
+        // 2. Missing, non-constructor, throwing-getter, and hostile-throw AbortController still
+        //    deliver error toolResponses (with NON_BLOCKING scheduling) without rejecting.
+        for (const mode of ["missing", "non-constructor", "throwing-getter", "hostile-throw"]) {
+            const { context, api, posts, chat } = loadFunctionCalls();
+            api.toolBehavior = "NON_BLOCKING";
+            api.fcScheduling = "INTERRUPT";
+            if (mode === "missing") {
+                delete context.globalThis.AbortController;
+            } else if (mode === "non-constructor") {
+                context.globalThis.AbortController = null;
+            } else if (mode === "throwing-getter") {
+                Object.defineProperty(context.globalThis, "AbortController", {
+                    configurable: true,
+                    get() {
+                        throw new Error("AbortController getter boom");
+                    },
+                });
+            } else {
+                context.globalThis.AbortController = class HostileAbortController {
+                    constructor() {
+                        throw {
+                            get message() {
+                                throw new Error("msg getter boom");
+                            },
+                        };
+                    }
+                };
+            }
+
+            await assert.doesNotReject(
+                () =>
+                    context.handleFunctionCallRequest([
+                        { id: `m1-${mode}`, name: "fn_one", args: {} },
+                        { name: "fn_two", args: {} },
+                    ]),
+                mode
+            );
+
+            assert.equal(posts.length, 0, `${mode}: no simulator POST issued`);
+            assert.equal(context.activeFunctionCalls.size, 0, `${mode}: activeFunctionCalls empty`);
+            assert.equal(context.pendingFunctionCalls.size, 0, `${mode}: pendingFunctionCalls empty`);
+            assert.equal(api.sent.length, 1, `${mode}: toolResponse sent`);
+            const sentResponses = JSON.parse(JSON.stringify(api.sent[0].toolResponse.functionResponses));
+            assert.equal(sentResponses.length, 2, `${mode}: both calls answered`);
+            assert.equal(sentResponses[0].id, `m1-${mode}`);
+            assert.equal(sentResponses[0].name, "fn_one");
+            assert.equal(typeof sentResponses[0].response.error, "string");
+            assert.ok(sentResponses[0].response.error.length > 0);
+            assert.equal(sentResponses[0].response.scheduling, "INTERRUPT");
+            assert.equal(sentResponses[1].name, "fn_two");
+            assert.equal(sentResponses[1].response.scheduling, "INTERRUPT");
+            if (mode === "throwing-getter") {
+                assert.equal(sentResponses[0].response.error, "AbortController getter boom");
+            }
+            assert.ok(chat.some((line) => line.includes("Function fn_one failed:")), mode);
+            assert.ok(chat.some((line) => line.includes("Function fn_two failed:")), mode);
+        }
+
+        // 3. toolCallCancellation suppresses a controller-failed call both before its turn (c2)
+        //    and after it recorded an error while a later call runs (c1), without spurious errors.
+        {
+            const { context, api, posts, chat, errors } = loadFunctionCalls();
+            const BaseAbortController = context.AbortController;
+            let created = 0;
+            context.AbortController = class CancelTargetAbortController extends BaseAbortController {
+                constructor() {
+                    if (++created === 2) throw new Error("c2 controller boom");
+                    super();
+                }
+            };
+
+            const batch = context.handleFunctionCallRequest([
+                { id: "c1", name: "first_fn", args: {} },
+                { id: "c2", name: "second_fn", args: {} },
+            ]);
+            assert.equal(posts.length, 1);
+            assert.doesNotThrow(() => context.cancelFunctionCalls(["c2"]));
+            assert.equal(
+                errors.some((e) => e.includes('Failed to cancel function call "c2"')),
+                false,
+                `cancelling controller:null entry must not log cancel error, got ${JSON.stringify(errors)}`
+            );
+            posts[0].resolve({ ok: 1 });
+            await assert.doesNotReject(() => batch);
+
+            assert.deepEqual(JSON.parse(JSON.stringify(api.sent)), [
+                {
+                    toolResponse: {
+                        functionResponses: [{ id: "c1", name: "first_fn", response: { result: { ok: 1 } } }],
+                    },
+                },
+            ]);
+            assert.equal(
+                chat.some((line) => line.includes("Function second_fn failed:")),
+                false,
+                "cancelled call 2 must not post failure to chat"
+            );
+        }
+
+        {
+            const { context, api, posts } = loadFunctionCalls();
+            const BaseAbortController = context.AbortController;
+            let created = 0;
+            context.AbortController = class FirstFailsAbortController extends BaseAbortController {
+                constructor() {
+                    if (++created === 1) throw new Error("c1 controller boom");
+                    super();
+                }
+            };
+
+            const batch = context.handleFunctionCallRequest([
+                { id: "c1", name: "first_fn", args: {} },
+                { id: "c2", name: "second_fn", args: {} },
+            ]);
+            await settle();
+            assert.equal(posts.length, 1, "call 2 starts even when call 1's AbortController failed");
+            context.cancelFunctionCalls(["c1"]);
+            posts[0].resolve({ ok: 2 });
+            await assert.doesNotReject(() => batch);
+
+            assert.deepEqual(JSON.parse(JSON.stringify(api.sent)), [
+                {
+                    toolResponse: {
+                        functionResponses: [{ id: "c2", name: "second_fn", response: { result: { ok: 2 } } }],
+                    },
+                },
+            ]);
+        }
+
+        // 4. Direct abortPendingFunctionCalls() (even without changing webSocket) and endSession()
+        //    both skip a subsequent controller-failed call cleanly without posting chat errors.
+        for (const teardown of ["abort-only", "end-session"]) {
+            const { context, api, posts, chat } = loadFunctionCalls({ abortRejects: false });
+            const BaseAbortController = context.AbortController;
+            let created = 0;
+            context.AbortController = class SecondFailsTeardownController extends BaseAbortController {
+                constructor() {
+                    if (++created === 2) throw new Error("c2 controller boom");
+                    super();
+                }
+            };
+
+            const batch = context.handleFunctionCallRequest([
+                { id: "t1", name: "first_fn", args: {} },
+                { id: "t2", name: "second_fn", args: {} },
+            ]);
+            assert.equal(posts.length, 1);
+            if (teardown === "abort-only") {
+                context.abortPendingFunctionCalls("disconnected");
+            } else {
+                context.endSession();
+            }
+            posts[0].reject(new Error("aborted"));
+            await assert.doesNotReject(() => batch);
+
+            assert.deepEqual(api.sent, [], `${teardown}: no toolResponse sent`);
+            assert.equal(
+                chat.some((line) => line.includes("Function second_fn failed:")),
+                false,
+                `${teardown}: aborted call 2 must not post error to chat`
+            );
+            assert.equal(context.activeFunctionCalls.size, 0);
+            assert.equal(context.pendingFunctionCalls.size, 0);
         }
     } finally {
         process.off("unhandledRejection", onUnhandled);

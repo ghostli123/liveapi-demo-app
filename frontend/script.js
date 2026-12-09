@@ -2559,7 +2559,7 @@ const FUNCTION_RESPONSE_TIMEOUT_MS = 30000;
 // all of them. Cancellation is tracked on the entry because
 // AbortController.abort() is a no-op once a call has already been aborted by
 // its timeout.
-/** @typedef {{controller: AbortController, cancelled: boolean}} PendingFunctionCall */
+/** @typedef {{controller: AbortController | null, cancelled: boolean, hasControllerError?: boolean, controllerError?: unknown}} PendingFunctionCall */
 /** @type {Map<string, Set<PendingFunctionCall>>} */
 const pendingFunctionCalls = new Map();
 /** @type {Set<AbortController>} */
@@ -2568,10 +2568,12 @@ const activeFunctionCalls = new Set();
 // rather than being replaced by a resume, even if the user reconnects quickly
 // or a call had already timed out before Disconnect.
 let endSessionCount = 0;
+let abortFunctionCallsCount = 0;
 let connectAttempt = 0;
 
 /** Aborts every in-flight function-simulator request for the current session. */
 function abortPendingFunctionCalls(reason) {
+    abortFunctionCallsCount++;
     const controllers = [...activeFunctionCalls];
     activeFunctionCalls.clear();
     pendingFunctionCalls.clear();
@@ -2608,8 +2610,10 @@ function cancelFunctionCalls(ids) {
         if (!pending) continue;
         for (const call of [...pending]) {
             call.cancelled = true;
+            const controller = /** @type {AbortController | null | undefined} */ (readProp(call, "controller"));
+            if (!controller) continue;
             try {
-                call.controller.abort("cancelled");
+                controller.abort("cancelled");
             } catch (error) {
                 console.error(`Failed to cancel function call "${id}":`, error);
             }
@@ -2743,6 +2747,8 @@ async function handleFunctionCallRequest(functionCalls) {
         return;
     }
     const endCount = endSessionCount;
+    const abortCount = abortFunctionCallsCount;
+    /** @type {PendingFunctionCall[]} */
     const calls = [];
 
     // Scheduling only applies to NON_BLOCKING functions.
@@ -2763,9 +2769,23 @@ async function handleFunctionCallRequest(functionCalls) {
             runCleanupStep("report function call in chat", () =>
                 newSystemMessage(`Function call: ${funcCall.name}(${argsText})`)
             );
-            const call = { controller: new AbortController(), cancelled: false };
+            /** @type {AbortController | null} */
+            let controller = null;
+            let hasControllerError = false;
+            /** @type {unknown} */
+            let controllerError = undefined;
+            try {
+                controller = new AbortController();
+            } catch (error) {
+                hasControllerError = true;
+                controllerError = error;
+            }
+            /** @type {PendingFunctionCall} */
+            const call = { controller, cancelled: false, hasControllerError, controllerError };
             calls.push(call);
-            activeFunctionCalls.add(call.controller);
+            if (controller) {
+                activeFunctionCalls.add(controller);
+            }
             if (typeof funcCall.id === "string" && funcCall.id.length > 0) {
                 let pending = pendingFunctionCalls.get(funcCall.id);
                 if (!pending) {
@@ -2785,8 +2805,25 @@ async function handleFunctionCallRequest(functionCalls) {
                 }
             }
             if (!stillSameSocket) break;
-            if (calls[i].cancelled || readProp(readProp(calls[i].controller, "signal"), "aborted")) continue; // Cancelled before it started.
-            const response = await simulateFunctionResponse(funcCall, sessionId, webSocket, calls[i]);
+            if (
+                abortFunctionCallsCount !== abortCount ||
+                calls[i].cancelled ||
+                readProp(readProp(calls[i].controller, "signal"), "aborted")
+            ) {
+                continue; // Cancelled before it started.
+            }
+            /** @type {{result?: unknown, error?: string, scheduling?: unknown} | null} */
+            let response;
+            if (calls[i].hasControllerError) {
+                const message = errorReason(calls[i].controllerError);
+                console.error(`Simulating ${funcCall.name} failed:`, calls[i].controllerError);
+                runCleanupStep("report function error in chat", () =>
+                    newErrorMessage(`Function ${funcCall.name} failed: ${message}`)
+                );
+                response = { error: message };
+            } else {
+                response = await simulateFunctionResponse(funcCall, sessionId, webSocket, calls[i]);
+            }
             if (!response) continue;
             if (schedulingVal) response.scheduling = schedulingVal;
             const id = typeof funcCall.id === "string" ? funcCall.id : undefined;
@@ -2795,7 +2832,9 @@ async function handleFunctionCallRequest(functionCalls) {
     } finally {
         for (const [i, call] of calls.entries()) {
             const funcCall = validCalls[i];
-            activeFunctionCalls.delete(call.controller);
+            if (call.controller) {
+                activeFunctionCalls.delete(call.controller);
+            }
             if (typeof funcCall.id === "string" && funcCall.id.length > 0) {
                 const pending = pendingFunctionCalls.get(funcCall.id);
                 if (pending) {
