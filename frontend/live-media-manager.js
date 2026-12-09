@@ -4817,122 +4817,129 @@ class G3RtcWebRtcManager {
         const startTimeMs = readMediaPerformanceNow();
         this.lastStatsTimeMs = Number.isFinite(startTimeMs) ? startTimeMs : 0;
 
-        const statsInterval = setInterval(async () => {
-            try {
-                const pc = this.pc;
-                if (!pc) return;
-                const stats = await pc.getStats();
-                // Chrome still delivers stats after close(); a newer session
-                // reset the counters, and a closed one shows nothing.
-                if (this.pc !== pc) return;
-                let bytesReceived = 0;
-                let hasBytesReceived = false;
-                let bytesSent = 0;
-                let hasBytesSent = false;
-                let packetsLost = 0;
-                let framesPerSecond = /** @type {number | null} */ (null);
+        /** @type {ReturnType<typeof setInterval>} */
+        let statsInterval;
+        try {
+            statsInterval = setInterval(async () => {
+                try {
+                    const pc = this.pc;
+                    if (!pc) return;
+                    const stats = await pc.getStats();
+                    // Chrome still delivers stats after close(); a newer session
+                    // reset the counters, and a closed one shows nothing.
+                    if (this.pc !== pc) return;
+                    let bytesReceived = 0;
+                    let hasBytesReceived = false;
+                    let bytesSent = 0;
+                    let hasBytesSent = false;
+                    let packetsLost = 0;
+                    let framesPerSecond = /** @type {number | null} */ (null);
 
-                const forEach = stats ? stats.forEach : null;
-                if (typeof forEach === "function") {
-                    forEach.call(stats, (report) => {
-                        try {
-                            if (!report || typeof report !== "object") return;
-                            const type = report.type;
-                            if (type === "inbound-rtp") {
-                                const received = report.bytesReceived;
-                                if (
-                                    typeof received === "number" &&
-                                    Number.isFinite(received) &&
-                                    received >= 0
-                                ) {
-                                    bytesReceived += received;
-                                    hasBytesReceived = true;
-                                }
-                                const lost = report.packetsLost;
-                                if (typeof lost === "number" && Number.isFinite(lost)) {
-                                    packetsLost += lost;
-                                }
-                                if (report.kind === "video") {
-                                    const fps = report.framesPerSecond;
+                    const forEach = stats ? stats.forEach : null;
+                    if (typeof forEach === "function") {
+                        forEach.call(stats, (report) => {
+                            try {
+                                if (!report || typeof report !== "object") return;
+                                const type = report.type;
+                                if (type === "inbound-rtp") {
+                                    const received = report.bytesReceived;
                                     if (
-                                        typeof fps === "number" &&
-                                        Number.isFinite(fps) &&
-                                        fps >= 0
+                                        typeof received === "number" &&
+                                        Number.isFinite(received) &&
+                                        received >= 0
                                     ) {
-                                        framesPerSecond = fps;
+                                        bytesReceived += received;
+                                        hasBytesReceived = true;
+                                    }
+                                    const lost = report.packetsLost;
+                                    if (typeof lost === "number" && Number.isFinite(lost)) {
+                                        packetsLost += lost;
+                                    }
+                                    if (report.kind === "video") {
+                                        const fps = report.framesPerSecond;
+                                        if (
+                                            typeof fps === "number" &&
+                                            Number.isFinite(fps) &&
+                                            fps >= 0
+                                        ) {
+                                            framesPerSecond = fps;
+                                        }
+                                    }
+                                } else if (type === "outbound-rtp") {
+                                    const sent = report.bytesSent;
+                                    if (
+                                        typeof sent === "number" &&
+                                        Number.isFinite(sent) &&
+                                        sent >= 0
+                                    ) {
+                                        bytesSent += sent;
+                                        hasBytesSent = true;
                                     }
                                 }
-                            } else if (type === "outbound-rtp") {
-                                const sent = report.bytesSent;
-                                if (
-                                    typeof sent === "number" &&
-                                    Number.isFinite(sent) &&
-                                    sent >= 0
-                                ) {
-                                    bytesSent += sent;
-                                    hasBytesSent = true;
-                                }
+                            } catch (reportErr) {
+                                console.warn("[WebRTC] stats report error:", reportErr);
                             }
-                        } catch (reportErr) {
-                            console.warn("[WebRTC] stats report error:", reportErr);
+                        });
+                    }
+
+                    const nowMs = readMediaPerformanceNow();
+                    const lastStatsTimeMs = this.lastStatsTimeMs;
+                    const hasFiniteClock =
+                        Number.isFinite(nowMs) &&
+                        typeof lastStatsTimeMs === "number" &&
+                        Number.isFinite(lastStatsTimeMs);
+                    const rawElapsedSec = hasFiniteClock ? (nowMs - lastStatsTimeMs) / 1000 : NaN;
+                    const elapsedSec =
+                        Number.isFinite(rawElapsedSec) && rawElapsedSec > 0.001
+                            ? rawElapsedSec
+                            : 0.001;
+
+                    let downKbps = 0;
+                    if (hasBytesReceived && Number.isFinite(bytesReceived)) {
+                        if (hasFiniteClock) {
+                            const candidate =
+                                Math.max(0, bytesReceived - this.lastBytesReceived) /
+                                1024 /
+                                elapsedSec;
+                            if (Number.isFinite(candidate)) downKbps = candidate;
+                            this.lastBytesReceived = bytesReceived;
+                        } else if (Number.isFinite(nowMs)) {
+                            this.lastBytesReceived = bytesReceived;
                         }
-                    });
-                }
-
-                const nowMs = readMediaPerformanceNow();
-                const lastStatsTimeMs = this.lastStatsTimeMs;
-                const hasFiniteClock =
-                    Number.isFinite(nowMs) &&
-                    typeof lastStatsTimeMs === "number" &&
-                    Number.isFinite(lastStatsTimeMs);
-                const rawElapsedSec = hasFiniteClock ? (nowMs - lastStatsTimeMs) / 1000 : NaN;
-                const elapsedSec =
-                    Number.isFinite(rawElapsedSec) && rawElapsedSec > 0.001
-                        ? rawElapsedSec
-                        : 0.001;
-
-                let downKbps = 0;
-                if (hasBytesReceived && Number.isFinite(bytesReceived)) {
-                    if (hasFiniteClock) {
-                        const candidate =
-                            Math.max(0, bytesReceived - this.lastBytesReceived) /
-                            1024 /
-                            elapsedSec;
-                        if (Number.isFinite(candidate)) downKbps = candidate;
-                        this.lastBytesReceived = bytesReceived;
-                    } else if (Number.isFinite(nowMs)) {
-                        this.lastBytesReceived = bytesReceived;
                     }
-                }
 
-                let upKbps = 0;
-                if (hasBytesSent && Number.isFinite(bytesSent)) {
-                    if (hasFiniteClock) {
-                        const candidate =
-                            Math.max(0, bytesSent - this.lastBytesSent) /
-                            1024 /
-                            elapsedSec;
-                        if (Number.isFinite(candidate)) upKbps = candidate;
-                        this.lastBytesSent = bytesSent;
-                    } else if (Number.isFinite(nowMs)) {
-                        this.lastBytesSent = bytesSent;
+                    let upKbps = 0;
+                    if (hasBytesSent && Number.isFinite(bytesSent)) {
+                        if (hasFiniteClock) {
+                            const candidate =
+                                Math.max(0, bytesSent - this.lastBytesSent) /
+                                1024 /
+                                elapsedSec;
+                            if (Number.isFinite(candidate)) upKbps = candidate;
+                            this.lastBytesSent = bytesSent;
+                        } else if (Number.isFinite(nowMs)) {
+                            this.lastBytesSent = bytesSent;
+                        }
                     }
+
+                    if (!Number.isFinite(packetsLost)) packetsLost = 0;
+                    if (Number.isFinite(nowMs)) this.lastStatsTimeMs = nowMs;
+
+                    G3RtcWebRtcManager._setElementText("download-speed", downKbps.toFixed(2));
+                    G3RtcWebRtcManager._setElementText("upload-speed", upKbps.toFixed(2));
+                    G3RtcWebRtcManager._setElementText(
+                        "webrtc-fps",
+                        framesPerSecond !== null ? framesPerSecond.toFixed(1) : "--"
+                    );
+                    G3RtcWebRtcManager._setElementText("webrtc-packet-loss", String(packetsLost));
+                } catch (err) {
+                    console.warn("[WebRTC] stats polling error:", err);
                 }
-
-                if (!Number.isFinite(packetsLost)) packetsLost = 0;
-                if (Number.isFinite(nowMs)) this.lastStatsTimeMs = nowMs;
-
-                G3RtcWebRtcManager._setElementText("download-speed", downKbps.toFixed(2));
-                G3RtcWebRtcManager._setElementText("upload-speed", upKbps.toFixed(2));
-                G3RtcWebRtcManager._setElementText(
-                    "webrtc-fps",
-                    framesPerSecond !== null ? framesPerSecond.toFixed(1) : "--"
-                );
-                G3RtcWebRtcManager._setElementText("webrtc-packet-loss", String(packetsLost));
-            } catch (err) {
-                console.warn("[WebRTC] stats polling error:", err);
-            }
-        }, 2000);
+            }, 2000);
+        } catch (error) {
+            console.warn("[WebRTC] Could not start stats polling:", error);
+            return;
+        }
         try {
             this.statsInterval = statsInterval;
         } catch (error) {

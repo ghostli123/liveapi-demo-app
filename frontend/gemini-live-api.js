@@ -2611,72 +2611,79 @@ class GeminiLiveAPI {
 
         const intervalMs = parseBandwidthIntervalMs(readErrorProp(this, "intervalMs"));
         const timeSec = intervalMs / 1000;
-        const intervalId = setInterval(() => {
-            const rawBytesOut = readErrorProp(this, "bytesOut");
-            const rawBytesIn = readErrorProp(this, "bytesIn");
-            const bytesOut =
-                typeof rawBytesOut === "number" && Number.isFinite(rawBytesOut) && rawBytesOut >= 0
-                    ? rawBytesOut
-                    : 0;
-            const bytesIn =
-                typeof rawBytesIn === "number" && Number.isFinite(rawBytesIn) && rawBytesIn >= 0
-                    ? rawBytesIn
-                    : 0;
+        /** @type {ReturnType<typeof setInterval>} */
+        let intervalId;
+        try {
+            intervalId = setInterval(() => {
+                const rawBytesOut = readErrorProp(this, "bytesOut");
+                const rawBytesIn = readErrorProp(this, "bytesIn");
+                const bytesOut =
+                    typeof rawBytesOut === "number" && Number.isFinite(rawBytesOut) && rawBytesOut >= 0
+                        ? rawBytesOut
+                        : 0;
+                const bytesIn =
+                    typeof rawBytesIn === "number" && Number.isFinite(rawBytesIn) && rawBytesIn >= 0
+                        ? rawBytesIn
+                        : 0;
 
-            // Convert to Kilobytes per second (KB/s)
-            const uploadSpeed = (bytesOut / 1024) / timeSec;
-            const downloadSpeed = (bytesIn / 1024) / timeSec;
+                // Convert to Kilobytes per second (KB/s)
+                const uploadSpeed = (bytesOut / 1024) / timeSec;
+                const downloadSpeed = (bytesIn / 1024) / timeSec;
 
-            const stats = {
-                uploadKbps: uploadSpeed,
-                downloadKbps: downloadSpeed,
-                totalKbps: uploadSpeed + downloadSpeed,
-            };
+                const stats = {
+                    uploadKbps: uploadSpeed,
+                    downloadKbps: downloadSpeed,
+                    totalKbps: uploadSpeed + downloadSpeed,
+                };
 
-            const rawHistory = readErrorProp(this, "history");
-            const historyIsArray = isSafeArray(rawHistory);
-            let historyUpdated = false;
-            let pushed = false;
-            if (historyIsArray) {
+                const rawHistory = readErrorProp(this, "history");
+                const historyIsArray = isSafeArray(rawHistory);
+                let historyUpdated = false;
+                let pushed = false;
+                if (historyIsArray) {
+                    try {
+                        rawHistory.push(stats);
+                        pushed = true;
+                        if (rawHistory.length > 60) rawHistory.shift(); // Keep last minute of history
+                        historyUpdated = true;
+                    } catch {
+                        // Frozen array or Proxy with throwing push/shift/length; replace below.
+                    }
+                }
+                if (!historyUpdated) {
+                    const nextHistory = historyIsArray ? safeArrayItems(rawHistory) : [];
+                    if (!pushed || nextHistory[nextHistory.length - 1] !== stats) {
+                        nextHistory.push(stats);
+                    }
+                    if (nextHistory.length > 60) {
+                        nextHistory.splice(0, nextHistory.length - 60);
+                    }
+                    try {
+                        this.history = nextHistory;
+                    } catch {
+                        // Non-writable or throwing history setter; continue updating DOM and resetting counters.
+                    }
+                }
+
+                runGeminiTeardownMethod(this, "_setBandwidthText", "upload-speed", uploadSpeed.toFixed(2));
+                runGeminiTeardownMethod(this, "_setBandwidthText", "download-speed", downloadSpeed.toFixed(2));
+
+                // Reset counters for the next interval
                 try {
-                    rawHistory.push(stats);
-                    pushed = true;
-                    if (rawHistory.length > 60) rawHistory.shift(); // Keep last minute of history
-                    historyUpdated = true;
+                    this.bytesIn = 0;
                 } catch {
-                    // Frozen array or Proxy with throwing push/shift/length; replace below.
-                }
-            }
-            if (!historyUpdated) {
-                const nextHistory = historyIsArray ? safeArrayItems(rawHistory) : [];
-                if (!pushed || nextHistory[nextHistory.length - 1] !== stats) {
-                    nextHistory.push(stats);
-                }
-                if (nextHistory.length > 60) {
-                    nextHistory.splice(0, nextHistory.length - 60);
+                    // Non-writable or throwing setter; continue resetting bytesOut.
                 }
                 try {
-                    this.history = nextHistory;
+                    this.bytesOut = 0;
                 } catch {
-                    // Non-writable or throwing history setter; continue updating DOM and resetting counters.
+                    // Non-writable or throwing setter.
                 }
-            }
-
-            runGeminiTeardownMethod(this, "_setBandwidthText", "upload-speed", uploadSpeed.toFixed(2));
-            runGeminiTeardownMethod(this, "_setBandwidthText", "download-speed", downloadSpeed.toFixed(2));
-
-            // Reset counters for the next interval
-            try {
-                this.bytesIn = 0;
-            } catch {
-                // Non-writable or throwing setter; continue resetting bytesOut.
-            }
-            try {
-                this.bytesOut = 0;
-            } catch {
-                // Non-writable or throwing setter.
-            }
-        }, intervalMs);
+            }, intervalMs);
+        } catch (error) {
+            console.warn("Could not start bandwidth usage updates:", error);
+            return;
+        }
         try {
             this.intervalId = intervalId;
         } catch (error) {

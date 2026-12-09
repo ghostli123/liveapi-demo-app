@@ -26451,3 +26451,209 @@ test("LiveAudioOutputManager and G3RtcWebRtcManager.startStatsPolling() guard th
         assert.deepEqual(warnings, []);
     }
 });
+
+test("G3RtcWebRtcManager.startStatsPolling() isolates throwing, missing, and non-function setInterval() without aborting completeSession() or skipping connectTimer", async () => {
+    const failureModes = [
+        {
+            label: "throwing setInterval",
+            install: (g) => {
+                g.setInterval = () => {
+                    throw new Error("setInterval boom");
+                };
+            },
+        },
+        {
+            label: "missing setInterval",
+            install: (g) => {
+                delete g.setInterval;
+            },
+        },
+        {
+            label: "non-function setInterval",
+            install: (g) => {
+                g.setInterval = null;
+            },
+        },
+        {
+            label: "throwing setInterval getter",
+            install: (g) => {
+                Object.defineProperty(g, "setInterval", {
+                    configurable: true,
+                    get() {
+                        throw new Error("setInterval getter boom");
+                    },
+                });
+            },
+        },
+    ];
+
+    // 1. startStatsPolling() and completeSession() across throwing/missing/non-function/getter-throwing
+    //    setInterval clear any prior statsInterval, warn, keep the session alive, and still arm connectTimer.
+    for (const { label, install } of failureModes) {
+        const warnings = [];
+        const clearedIntervals = [];
+        const timeouts = [];
+        let nextTimeoutId = 20;
+        const ctx = loadScript("live-media-manager.js", ["G3RtcWebRtcManager", "globalThis"], {
+            performance: { now: () => 1000 },
+            clearInterval: (id) => clearedIntervals.push(id),
+            setTimeout: (fn, ms) => {
+                const entry = { id: nextTimeoutId++, fn, ms, cleared: false };
+                timeouts.push(entry);
+                return entry.id;
+            },
+            clearTimeout: (id) => {
+                const entry = timeouts.find((t) => t.id === id);
+                if (entry) entry.cleared = true;
+            },
+            console: {
+                log() {},
+                warn(...args) {
+                    warnings.push(args.map(String).join(" "));
+                },
+                error() {},
+            },
+        });
+        install(ctx.globalThis);
+
+        const rtc = new ctx.G3RtcWebRtcManager(null);
+        rtc.statsInterval = 7;
+        let pcClosed = 0;
+        let failedCalls = 0;
+        rtc.onConnectionFailed = () => {
+            failedCalls++;
+        };
+        rtc.pc = {
+            connectionState: "connecting",
+            setRemoteDescription: async () => {},
+            close() {
+                pcClosed++;
+            },
+        };
+
+        await assert.doesNotReject(() => rtc.completeSession("v=0\r\n"), label);
+        assert.deepEqual(clearedIntervals, [7], `${label}: prior statsInterval cleared`);
+        assert.equal(rtc.statsInterval, null, `${label}: statsInterval stays null`);
+        assert.equal(pcClosed, 0, `${label}: pc stays open`);
+        assert.equal(timeouts.length, 1, `${label}: connectTimer still armed`);
+        assert.equal(rtc.connectTimer, timeouts[0].id, `${label}: connectTimer stored`);
+        assert.ok(
+            warnings.some((w) => w.includes("[WebRTC] Could not start stats polling:")),
+            `${label}: logs warning`
+        );
+
+        // Armed connectTimer still fires _failConnection() if ICE never connects.
+        timeouts[0].fn();
+        assert.equal(failedCalls, 1, `${label}: armed connectTimer still guards stalled connects`);
+        assert.equal(rtc.connectTimer, null, `${label}: connectTimer cleared on fire`);
+    }
+
+    // 2. One-shot globalThis.setInterval getter is read once and stores timer ID 0.
+    {
+        let reads = 0;
+        const scheduled = [];
+        const ctx = loadScript("live-media-manager.js", ["G3RtcWebRtcManager", "globalThis"], {
+            performance: { now: () => 1000 },
+            clearInterval: () => {},
+            console: { log() {}, warn() {}, error() {} },
+        });
+        Object.defineProperty(ctx.globalThis, "setInterval", {
+            configurable: true,
+            get() {
+                reads++;
+                if (reads > 1) throw new Error("setInterval read twice");
+                return (fn, ms) => {
+                    scheduled.push({ fn, ms });
+                    return 0;
+                };
+            },
+        });
+        const rtc = new ctx.G3RtcWebRtcManager(null);
+        assert.doesNotThrow(() => rtc.startStatsPolling());
+        assert.equal(reads, 1);
+        assert.equal(scheduled.length, 1);
+        assert.equal(rtc.statsInterval, 0);
+    }
+
+    // 3. End-to-end GeminiLiveAPI SETUP COMPLETE with rtcSetupComplete.answerSdp keeps a healthy
+    //    WebRTC session alive and fires onConnectionStarted even when setInterval() throws.
+    {
+        const warnings = [];
+        const timeouts = [];
+        let nextTimeoutId = 1;
+        const { G3RtcWebRtcManager } = loadScript("live-media-manager.js", ["G3RtcWebRtcManager"], {
+            performance: { now: () => 1000 },
+            setInterval() {
+                throw new Error("setInterval boom");
+            },
+            clearInterval() {},
+            setTimeout: (fn, ms) => {
+                const entry = { id: nextTimeoutId++, fn, ms };
+                timeouts.push(entry);
+                return entry.id;
+            },
+            clearTimeout() {},
+            console: {
+                log() {},
+                warn(...args) {
+                    warnings.push(args.map(String).join(" "));
+                },
+                error() {},
+            },
+        });
+        const { GeminiLiveAPI } = loadScript("gemini-live-api.js", ["GeminiLiveAPI"], {
+            G3RtcWebRtcManager,
+            WebSocket: class {
+                static OPEN = 1;
+                static CONNECTING = 0;
+                static CLOSED = 3;
+                constructor() {
+                    this.readyState = 1;
+                }
+                send() {}
+                close() {}
+            },
+            setTimeout: () => 1,
+            clearTimeout() {},
+            setInterval: () => 1,
+            clearInterval() {},
+        });
+        const api = new GeminiLiveAPI("ws://x/ws", "/api/control", "/api/post_endpoint");
+        api.transportMode = "webrtc";
+        const ws = { readyState: 1, close() {}, send() {} };
+        api.webSocket = ws;
+        let pcClosed = 0;
+        api.webRtcManager.pc = {
+            connectionState: "connecting",
+            setRemoteDescription: async () => {},
+            close() {
+                pcClosed++;
+            },
+        };
+        const errors = [];
+        let started = 0;
+        api.onErrorMessage = (msg) => errors.push(msg);
+        api.onConnectionStarted = () => {
+            started++;
+        };
+
+        api.onReceiveMessage({
+            data: JSON.stringify({
+                setupComplete: {
+                    sessionId: "s-rtc-telemetry",
+                    rtcSetupComplete: { answerSdp: "v=0\r\n" },
+                },
+            }),
+        });
+        await new Promise((r) => setImmediate(r));
+        await new Promise((r) => setImmediate(r));
+
+        assert.equal(pcClosed, 0);
+        assert.equal(api.webSocket, ws);
+        assert.equal(started, 1);
+        assert.deepEqual(errors, []);
+        assert.equal(timeouts.length, 1);
+        assert.equal(api.webRtcManager.connectTimer, timeouts[0].id);
+        assert.ok(warnings.some((w) => w.includes("[WebRTC] Could not start stats polling:")));
+    }
+});

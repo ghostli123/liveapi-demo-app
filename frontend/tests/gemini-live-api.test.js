@@ -16351,3 +16351,140 @@ test("sendPostRequest() cleans up abort listeners on forwardAbort() throws and p
         );
     }
 });
+
+test("updateBandwidthUsage() isolates throwing, missing, and non-function setInterval() without aborting WebSocket sessions", () => {
+    const failureModes = [
+        {
+            label: "throwing setInterval",
+            install: (g) => {
+                g.setInterval = () => {
+                    throw new Error("setInterval boom");
+                };
+            },
+        },
+        {
+            label: "missing setInterval",
+            install: (g) => {
+                delete g.setInterval;
+            },
+        },
+        {
+            label: "non-function setInterval",
+            install: (g) => {
+                g.setInterval = null;
+            },
+        },
+        {
+            label: "throwing setInterval getter",
+            install: (g) => {
+                Object.defineProperty(g, "setInterval", {
+                    configurable: true,
+                    get() {
+                        throw new Error("setInterval getter boom");
+                    },
+                });
+            },
+        },
+    ];
+
+    // 1. Throwing/missing/non-function/getter-throwing setInterval warns and returns without
+    //    closing the freshly opened WebSocket, clearing setupTimer, or reporting a session error.
+    for (const { label, install } of failureModes) {
+        const sockets = [];
+        const timers = [];
+        const warnings = [];
+        let nextTimerId = 10;
+        class FakeWebSocket {
+            static CONNECTING = 0;
+            static OPEN = 1;
+            static CLOSING = 2;
+            static CLOSED = 3;
+            constructor(url) {
+                this.url = url;
+                this.readyState = FakeWebSocket.CONNECTING;
+                this.closedWith = [];
+                sockets.push(this);
+            }
+            send() {}
+            close(code) {
+                this.closedWith.push(code);
+                this.readyState = FakeWebSocket.CLOSED;
+            }
+        }
+        const ctx = loadScript("gemini-live-api.js", ["GeminiLiveAPI", "globalThis"], {
+            WebSocket: FakeWebSocket,
+            setTimeout: (fn, ms) => {
+                const entry = { id: nextTimerId++, fn, ms, cleared: false };
+                timers.push(entry);
+                return entry.id;
+            },
+            clearTimeout: (id) => {
+                const entry = timers.find((t) => t.id === id);
+                if (entry) entry.cleared = true;
+            },
+            clearInterval: () => {},
+            console: {
+                log() {},
+                warn(...args) {
+                    warnings.push(args.map(String).join(" "));
+                },
+                error() {},
+            },
+        });
+        install(ctx.globalThis);
+
+        const api = new ctx.GeminiLiveAPI("ws://x/ws", "/api/control", "/api/post_endpoint");
+        api.transportMode = "websocket";
+        const abandoned = [];
+        const errors = [];
+        api.abandonSession = (id) => abandoned.push(id);
+        api.onErrorMessage = (msg) => errors.push(msg);
+
+        assert.doesNotThrow(() => api.openPreparedWebSocket("s-ws-telemetry"), label);
+        assert.equal(sockets.length, 1, label);
+        assert.deepEqual(sockets[0].closedWith, [], `${label}: WebSocket stays open`);
+        assert.equal(api.webSocket, sockets[0], `${label}: webSocket remains attached`);
+        assert.equal(timers.length, 1, `${label}: setupTimer armed`);
+        assert.equal(timers[0].cleared, false, `${label}: setupTimer stays armed`);
+        assert.equal(api.setupTimer, timers[0].id, `${label}: setupTimer preserved`);
+        assert.equal(api.intervalId, null, `${label}: intervalId remains null`);
+        assert.deepEqual(abandoned, [], `${label}: session not abandoned`);
+        assert.deepEqual(errors, [], `${label}: no error reported`);
+        assert.ok(
+            warnings.some((w) => w.includes("Could not start bandwidth usage updates:")),
+            `${label}: logs warning`
+        );
+
+        // Direct updateBandwidthUsage() call also warns cleanly without throwing.
+        const beforeWarnCount = warnings.length;
+        assert.doesNotThrow(() => api.updateBandwidthUsage(), `${label}: direct call`);
+        assert.equal(api.intervalId, null, `${label}: intervalId stays null`);
+        assert.equal(warnings.length, beforeWarnCount + 1, `${label}: direct call warns`);
+    }
+
+    // 2. One-shot globalThis.setInterval getter is read once and stores timer ID 0.
+    {
+        let reads = 0;
+        const scheduled = [];
+        const ctx = loadScript("gemini-live-api.js", ["GeminiLiveAPI", "globalThis"], {
+            clearInterval: () => {},
+            console: { log() {}, warn() {}, error() {} },
+        });
+        Object.defineProperty(ctx.globalThis, "setInterval", {
+            configurable: true,
+            get() {
+                reads++;
+                if (reads > 1) throw new Error("setInterval read twice");
+                return (fn, ms) => {
+                    scheduled.push({ fn, ms });
+                    return 0;
+                };
+            },
+        });
+        const api = new ctx.GeminiLiveAPI("ws://x/ws", "/api/control", "/api/post_endpoint");
+        assert.doesNotThrow(() => api.updateBandwidthUsage());
+        assert.equal(reads, 1);
+        assert.equal(scheduled.length, 1);
+        assert.equal(api.intervalId, 0);
+    }
+});
