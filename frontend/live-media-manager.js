@@ -2126,6 +2126,46 @@ const MAX_FRAME_DIMENSION = 1024;
 const FRAME_JPEG_QUALITY = 0.8;
 
 /**
+ * Attaches a newly granted stream via `source._attach(stream, sendFrames)` and
+ * stops `stream` if an instance `_attach` getter/override throws or is not a
+ * function (detaching `source` first if the override already stored `stream`).
+ * @param {LiveFrameSource} source
+ * @param {MediaStream} stream
+ * @param {boolean} sendFrames
+ * @param {string} label
+ * @returns {boolean}
+ */
+function runFrameSourceAttach(source, stream, sendFrames, label) {
+    const fallback = LiveFrameSource.prototype._attach;
+    /** @type {unknown} */
+    let called = null;
+    try {
+        const method = /** @type {any} */ (source)._attach;
+        if (typeof method !== "function") {
+            throw new TypeError("_attach is not a function");
+        }
+        called = method;
+        return method.call(source, stream, sendFrames);
+    } catch (error) {
+        if (called !== fallback) {
+            let stillAttached = false;
+            try {
+                stillAttached = source.stream === stream;
+            } catch {
+                // Treat unreadable stream as unowned so tracks are stopped below.
+            }
+            if (stillAttached) {
+                stillAttached = runFrameSourceDetach(source);
+            }
+            if (!stillAttached) {
+                stopStreamTracks(stream, label);
+            }
+        }
+        throw error;
+    }
+}
+
+/**
  * Detaches a frame source, falling back to `LiveFrameSource.prototype._detach`
  * if an instance `_detach` getter/override throws or is not a function, without
  * running the prototype implementation twice.
@@ -2419,7 +2459,7 @@ class LiveVideoManager extends LiveFrameSource {
             stopStreamTracks(stream, "video");
             return false;
         }
-        return this._attach(stream, sendFrames);
+        return runFrameSourceAttach(this, stream, sendFrames, "video");
     }
 
     stopWebcam() {
@@ -2471,13 +2511,30 @@ class LiveScreenManager extends LiveFrameSource {
             stopStreamTracks(stream, "screen");
             return false;
         }
+        // A share already running is replaced; fall back to prototype._detach
+        // if an override throws, without leaking the newly picked stream.
+        const fallbackDetach = LiveFrameSource.prototype._detach;
+        /** @type {unknown} */
+        let calledDetach = null;
         try {
-            this._detach(); // A share already running is replaced.
+            const detach = /** @type {any} */ (this)._detach;
+            if (typeof detach !== "function") {
+                throw new TypeError("_detach is not a function");
+            }
+            calledDetach = detach;
+            detach.call(this);
         } catch (error) {
+            if (calledDetach !== fallbackDetach && typeof fallbackDetach === "function") {
+                try {
+                    fallbackDetach.call(this);
+                } catch {
+                    // Best effort; still stop the newly picked stream below.
+                }
+            }
             stopStreamTracks(stream, "screen");
             throw error;
         }
-        return this._attach(stream, sendFrames);
+        return runFrameSourceAttach(this, stream, sendFrames, "screen");
     }
 
     stopCapture() {

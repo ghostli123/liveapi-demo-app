@@ -25519,3 +25519,221 @@ test("G3RtcWebRtcManager.attachVideoStream() guards direct videoGeneration bumps
         assert.deepEqual(replaced, [sameTrack, sameTrack]);
     }
 });
+
+test("LiveVideoManager.startWebcam() and LiveScreenManager.startCapture() stop streams and clean up on _attach() / _detach() override failures", async () => {
+    const makeVideoTrack = (readyState = "live") => ({
+        kind: "video",
+        readyState,
+        stopped: 0,
+        addEventListener() {},
+        stop() {
+            this.stopped++;
+            this.readyState = "ended";
+        },
+    });
+    const makeStream = (...tracks) => ({
+        getTracks: () => tracks,
+        getVideoTracks: () => tracks.filter((t) => t.kind === "video"),
+    });
+    const applyOverride = (obj, prop, mode) => {
+        if (mode === "throw") {
+            obj[prop] = () => {
+                throw new Error(`${prop} override boom`);
+            };
+        } else if (mode === "getter-throw") {
+            Object.defineProperty(obj, prop, {
+                configurable: true,
+                get() {
+                    throw new Error(`${prop} getter boom`);
+                },
+            });
+        } else if (mode === "non-fn") {
+            obj[prop] = "not-a-function";
+        }
+    };
+
+    // 1. LiveVideoManager.startWebcam(): throwing, getter-throwing, and non-function _attach
+    //    overrides stop the newly granted camera stream tracks and rethrow the error.
+    for (const mode of ["throw", "getter-throw", "non-fn"]) {
+        const track = makeVideoTrack();
+        const { LiveVideoManager } = loadScript("live-media-manager.js", ["LiveVideoManager"], {
+            navigator: {
+                mediaDevices: {
+                    getUserMedia: async () => makeStream(track),
+                },
+            },
+            console: { log() {}, warn() {}, error() {} },
+        });
+        const cam = new LiveVideoManager({ srcObject: null }, null);
+        applyOverride(cam, "_attach", mode);
+        await assert.rejects(
+            () => cam.startWebcam({ sendFrames: true }),
+            mode === "non-fn" ? { name: "TypeError" } : /_attach/,
+        );
+        assert.equal(track.readyState, "ended", mode);
+        assert.equal(track.stopped, 1, mode);
+        assert.equal(cam.stream, null, mode);
+    }
+
+    // 2. LiveVideoManager.startWebcam(): _attach override that stores stream/srcObject/interval
+    //    before throwing still detaches via prototype fallback and stops tracks once.
+    {
+        const activeIntervals = new Set();
+        const track = makeVideoTrack();
+        const { LiveVideoManager } = loadScript("live-media-manager.js", ["LiveVideoManager"], {
+            setInterval: () => {
+                activeIntervals.add(1);
+                return 1;
+            },
+            clearInterval: (id) => {
+                activeIntervals.delete(id);
+            },
+            navigator: {
+                mediaDevices: {
+                    getUserMedia: async () => makeStream(track),
+                },
+            },
+            console: { log() {}, warn() {}, error() {} },
+        });
+        const preview = { srcObject: null };
+        const cam = new LiveVideoManager(preview, null);
+        cam._attach = function (stream) {
+            this.stream = stream;
+            preview.srcObject = stream;
+            this.interval = 1;
+            activeIntervals.add(1);
+            throw new Error("partial attach boom");
+        };
+        cam._detach = () => {
+            throw new Error("detach override boom");
+        };
+        await assert.rejects(() => cam.startWebcam({ sendFrames: true }), /partial attach boom/);
+        assert.equal(track.readyState, "ended");
+        assert.equal(track.stopped, 1);
+        assert.equal(cam.stream, null);
+        assert.equal(cam.interval, null);
+        assert.equal(preview.srcObject, null);
+        assert.equal(activeIntervals.size, 0);
+    }
+
+    // 3. LiveVideoManager.startWebcam(): throwing prototype _attach() is not double-stopped.
+    {
+        const track = makeVideoTrack();
+        const preview = {};
+        Object.defineProperty(preview, "srcObject", {
+            set() {
+                throw new Error("proto attach srcObject boom");
+            },
+        });
+        const { LiveVideoManager } = loadScript("live-media-manager.js", ["LiveVideoManager"], {
+            navigator: {
+                mediaDevices: {
+                    getUserMedia: async () => makeStream(track),
+                },
+            },
+            console: { log() {}, warn() {}, error() {} },
+        });
+        const cam = new LiveVideoManager(preview, null);
+        await assert.rejects(() => cam.startWebcam({ sendFrames: false }), /proto attach srcObject boom/);
+        assert.equal(track.readyState, "ended");
+        assert.equal(track.stopped, 1);
+        assert.equal(cam.stream, null);
+    }
+
+    // 4. LiveScreenManager.startCapture(): throwing, getter-throwing, and non-function _attach
+    //    overrides stop the newly picked screen stream tracks after detaching the prior share.
+    for (const mode of ["throw", "getter-throw", "non-fn"]) {
+        const priorTrack = makeVideoTrack();
+        const newTrack = makeVideoTrack();
+        const { LiveScreenManager } = loadScript("live-media-manager.js", ["LiveScreenManager"], {
+            navigator: {
+                mediaDevices: {
+                    getDisplayMedia: async () => makeStream(newTrack),
+                },
+            },
+            console: { log() {}, warn() {}, error() {} },
+        });
+        const preview = { srcObject: null };
+        const scr = new LiveScreenManager(preview, null);
+        const priorStream = makeStream(priorTrack);
+        scr.stream = priorStream;
+        preview.srcObject = priorStream;
+        applyOverride(scr, "_attach", mode);
+        await assert.rejects(
+            () => scr.startCapture({ sendFrames: true }),
+            mode === "non-fn" ? { name: "TypeError" } : /_attach/,
+        );
+        assert.equal(priorTrack.readyState, "ended", mode);
+        assert.equal(priorTrack.stopped, 1, mode);
+        assert.equal(newTrack.readyState, "ended", mode);
+        assert.equal(newTrack.stopped, 1, mode);
+        assert.equal(scr.stream, null, mode);
+        assert.equal(preview.srcObject, null, mode);
+    }
+
+    // 5. LiveScreenManager.startCapture(): throwing, getter-throwing, and non-function _detach
+    //    overrides fall back to prototype _detach() so the prior share is stopped and cleared,
+    //    the newly picked stream is stopped, and the original error rejects.
+    for (const mode of ["throw", "getter-throw", "non-fn"]) {
+        const activeIntervals = new Set();
+        const priorTrack = makeVideoTrack();
+        const newTrack = makeVideoTrack();
+        const { LiveScreenManager } = loadScript("live-media-manager.js", ["LiveScreenManager"], {
+            setInterval: () => {
+                activeIntervals.add(1);
+                return 1;
+            },
+            clearInterval: (id) => {
+                activeIntervals.delete(id);
+            },
+            navigator: {
+                mediaDevices: {
+                    getDisplayMedia: async () => makeStream(newTrack),
+                },
+            },
+            console: { log() {}, warn() {}, error() {} },
+        });
+        const preview = { srcObject: null };
+        const scr = new LiveScreenManager(preview, null);
+        assert.equal(scr._attach(makeStream(priorTrack), true), true);
+        assert.equal(activeIntervals.size, 1);
+        applyOverride(scr, "_detach", mode);
+        await assert.rejects(
+            () => scr.startCapture({ sendFrames: true }),
+            mode === "non-fn" ? { name: "TypeError" } : /_detach/,
+        );
+        assert.equal(priorTrack.readyState, "ended", mode);
+        assert.equal(priorTrack.stopped, 1, mode);
+        assert.equal(newTrack.readyState, "ended", mode);
+        assert.equal(newTrack.stopped, 1, mode);
+        assert.equal(scr.stream, null, mode);
+        assert.equal(scr.interval, null, mode);
+        assert.equal(preview.srcObject, null, mode);
+        assert.equal(activeIntervals.size, 0, mode);
+    }
+
+    // 6. LiveScreenManager.startCapture(): throwing prototype _detach() is not double-invoked
+    //    and still stops the newly picked stream before rethrowing.
+    {
+        let protoDetachCalls = 0;
+        const newTrack = makeVideoTrack();
+        const { LiveScreenManager } = loadScript("live-media-manager.js", ["LiveScreenManager"], {
+            navigator: {
+                mediaDevices: {
+                    getDisplayMedia: async () => makeStream(newTrack),
+                },
+            },
+            console: { log() {}, warn() {}, error() {} },
+        });
+        const scr = new LiveScreenManager(null, null);
+        const protoOwner = Object.getPrototypeOf(Object.getPrototypeOf(scr));
+        protoOwner._detach = function () {
+            protoDetachCalls++;
+            throw new Error("proto screen detach boom");
+        };
+        await assert.rejects(() => scr.startCapture({ sendFrames: false }), /proto screen detach boom/);
+        assert.equal(protoDetachCalls, 1);
+        assert.equal(newTrack.readyState, "ended");
+        assert.equal(newTrack.stopped, 1);
+    }
+});
