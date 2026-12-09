@@ -754,9 +754,9 @@ function recordWebRtcClose(instance) {
  * Invokes the prototype fallback of a teardown or bandwidth helper directly,
  * without re-invoking an instance override that already threw.
  * @param {GeminiLiveAPI} instance
- * @param {"clearSetupTimer" | "stopUpdateBandwidthUsage" | "clearIdleTimer" | "_closeWebRtcManager" | "cancelPrepare" | "_setBandwidthText" | "_teardownSession" | "disconnect" | "abandonSession" | "_reportError"} methodName
+ * @param {"clearSetupTimer" | "stopUpdateBandwidthUsage" | "clearIdleTimer" | "_closeWebRtcManager" | "cancelPrepare" | "_setBandwidthText" | "_teardownSession" | "_teardownSessionQuietly" | "disconnect" | "abandonSession" | "_reportError" | "_reportIdleTimeout"} methodName
  * @param {unknown[]} args
- * @returns {boolean} Whether the prototype fallback ran without throwing.
+ * @returns {boolean} Whether the prototype fallback ran without throwing and did not return false.
  */
 function runGeminiTeardownFallback(instance, methodName, ...args) {
     const fallback = /** @type {any} */ (GeminiLiveAPI.prototype)[methodName];
@@ -764,8 +764,7 @@ function runGeminiTeardownFallback(instance, methodName, ...args) {
         return false;
     }
     try {
-        fallback.apply(instance, args);
-        return true;
+        return fallback.apply(instance, args) !== false;
     } catch {
         // Best effort; never let a teardown failure abort remaining cleanup.
         return false;
@@ -778,9 +777,9 @@ function runGeminiTeardownFallback(instance, methodName, ...args) {
  * function, or throws, so remaining teardown, bandwidth updates, and error
  * reporting still run.
  * @param {GeminiLiveAPI} instance
- * @param {"clearSetupTimer" | "stopUpdateBandwidthUsage" | "clearIdleTimer" | "_closeWebRtcManager" | "cancelPrepare" | "_setBandwidthText" | "_teardownSession" | "disconnect" | "abandonSession" | "_reportError"} methodName
+ * @param {"clearSetupTimer" | "stopUpdateBandwidthUsage" | "clearIdleTimer" | "_closeWebRtcManager" | "cancelPrepare" | "_setBandwidthText" | "_teardownSession" | "_teardownSessionQuietly" | "disconnect" | "abandonSession" | "_reportError" | "_reportIdleTimeout"} methodName
  * @param {unknown[]} args
- * @returns {boolean} Whether the helper or its prototype fallback ran without throwing.
+ * @returns {boolean} Whether the helper or its prototype fallback ran without throwing and did not return false.
  */
 function runGeminiTeardownMethod(instance, methodName, ...args) {
     const fallback = /** @type {any} */ (GeminiLiveAPI.prototype)[methodName];
@@ -792,8 +791,7 @@ function runGeminiTeardownMethod(instance, methodName, ...args) {
             throw new TypeError(`${methodName} is not a function`);
         }
         called = method;
-        method.apply(instance, args);
-        return true;
+        return method.apply(instance, args) !== false;
     } catch {
         if (called !== fallback) {
             return runGeminiTeardownFallback(instance, methodName, ...args);
@@ -894,7 +892,9 @@ class GeminiLiveAPI {
         if (webRtcManager) {
             webRtcManager.onConnectionFailed = () => {
                 runGeminiTeardownMethod(this, "disconnect");
-                this._reportError(
+                runGeminiTeardownMethod(
+                    this,
+                    "_reportError",
                     "The WebRTC connection failed. UDP may be blocked on this network; " +
                     "try the WebSocket transport."
                 );
@@ -922,7 +922,9 @@ class GeminiLiveAPI {
         this.idleTimer = null;
         // Called when a session times out for lack of activity; the handler
         // ends the session, as for onErrorMessage.
-        this.onIdleTimeout = (message) => this._reportError(message);
+        this.onIdleTimeout = (message) => {
+            runGeminiTeardownMethod(this, "_reportError", message);
+        };
         // Called when the server restarts and the session can be resumed.
         this.onReconnectNeeded = () => {};
         // Called after falling back from WebRTC to WebSocket media.
@@ -1249,8 +1251,8 @@ class GeminiLiveAPI {
             if (isSuperseded()) {
                 return false;
             }
-            this._teardownSessionQuietly({ abandonConnecting: false });
-            this._reportError(formatErrorReason(error));
+            runGeminiTeardownMethod(this, "_teardownSessionQuietly", { abandonConnecting: false });
+            runGeminiTeardownMethod(this, "_reportError", formatErrorReason(error));
             throw error;
         } finally {
             if (controller !== null && readErrorProp(this, "prepareController") === controller) {
@@ -1522,8 +1524,12 @@ class GeminiLiveAPI {
             this.setupWebSocketToService();
         } catch (error) {
             runGeminiTeardownMethod(this, "abandonSession", sessionId);
-            this._teardownSessionQuietly({ abandonConnecting: false });
-            this._reportError(`Could not open the WebSocket connection: ${formatErrorReason(error)}`);
+            runGeminiTeardownMethod(this, "_teardownSessionQuietly", { abandonConnecting: false });
+            runGeminiTeardownMethod(
+                this,
+                "_reportError",
+                `Could not open the WebSocket connection: ${formatErrorReason(error)}`
+            );
             throw error;
         }
     }
@@ -1544,8 +1550,12 @@ class GeminiLiveAPI {
             }
         } catch (error) {
             runGeminiTeardownMethod(this, "abandonSession", sessionId);
-            this._teardownSessionQuietly({ abandonConnecting: false });
-            this._reportError(`Could not start the session idle timer: ${formatErrorReason(error)}`);
+            runGeminiTeardownMethod(this, "_teardownSessionQuietly", { abandonConnecting: false });
+            runGeminiTeardownMethod(
+                this,
+                "_reportError",
+                `Could not start the session idle timer: ${formatErrorReason(error)}`
+            );
             throw error;
         }
     }
@@ -1582,13 +1592,19 @@ class GeminiLiveAPI {
             const torndown =
                 cancelledPrepare && !toreDownPrevious
                     ? runGeminiTeardownFallback(this, "_teardownSession", { abandonConnecting: true })
-                    : this._teardownSessionQuietly({ abandonConnecting: !toreDownPrevious });
+                    : runGeminiTeardownMethod(this, "_teardownSessionQuietly", {
+                          abandonConnecting: !toreDownPrevious,
+                      });
             if (!torndown) {
                 runGeminiTeardownMethod(this, "_closeWebRtcManager", {
                     markClosed: readErrorProp(this, "transportMode") === "webrtc",
                 });
             }
-            this._reportError(`Could not start the connection: ${formatErrorReason(error)}`);
+            runGeminiTeardownMethod(
+                this,
+                "_reportError",
+                `Could not start the connection: ${formatErrorReason(error)}`
+            );
             return;
         }
         try {
@@ -2009,7 +2025,7 @@ class GeminiLiveAPI {
             // Best effort on frozen/hostile instances; still cancel prepare and tear down.
         }
         runGeminiTeardownMethod(this, "cancelPrepare");
-        this._teardownSessionQuietly();
+        runGeminiTeardownMethod(this, "_teardownSessionQuietly");
     }
 
     /**
@@ -2109,7 +2125,11 @@ class GeminiLiveAPI {
             } catch (error) {
                 console.error("Idle timer check failed:", error);
                 stopSession();
-                this._reportError(`Session idle timer failed: ${formatErrorReason(error)}`);
+                runGeminiTeardownMethod(
+                    this,
+                    "_reportError",
+                    `Session idle timer failed: ${formatErrorReason(error)}`
+                );
                 return;
             }
             const message = `Disconnected after ${describeDuration(currentIdleTimeoutMs)} without activity.`;
@@ -2117,7 +2137,7 @@ class GeminiLiveAPI {
             // disconnect() in onIdleTimeout still release the socket, timers,
             // WebRTC peer connection, and any in-flight resume().
             stopSession();
-            this._reportIdleTimeout(message);
+            runGeminiTeardownMethod(this, "_reportIdleTimeout", message);
         };
         const now = hasActivity ? readApiPerformanceNow() : NaN;
         const left =
@@ -2238,8 +2258,10 @@ class GeminiLiveAPI {
                 } catch (error) {
                     console.error("Error recording setup completion:", error);
                     if (isCurrent()) {
-                        this._teardownSessionQuietly();
-                        this._reportError(
+                        runGeminiTeardownMethod(this, "_teardownSessionQuietly");
+                        runGeminiTeardownMethod(
+                            this,
+                            "_reportError",
                             `Could not start the session: ${formatErrorReason(error)}`
                         );
                     }
@@ -2265,8 +2287,12 @@ class GeminiLiveAPI {
                             if (!isCurrent()) return;
                             // Skip closing again if fallBackToWebSocketMedia() already closed WebRTC.
                             const closedWebRtc = getWebRtcCloseCount(this) !== closeCountBefore;
-                            this._teardownSessionQuietly({ closeWebRtc: !closedWebRtc });
-                            this._reportError(
+                            runGeminiTeardownMethod(this, "_teardownSessionQuietly", {
+                                closeWebRtc: !closedWebRtc,
+                            });
+                            runGeminiTeardownMethod(
+                                this,
+                                "_reportError",
                                 `Could not switch media to the WebSocket: ${formatErrorReason(error)}`
                             );
                         }
@@ -2305,8 +2331,10 @@ class GeminiLiveAPI {
                             "[WebRTC] Failed to complete session with answerSdp:",
                             err
                         );
-                        this._teardownSessionQuietly();
-                        this._reportError(
+                        runGeminiTeardownMethod(this, "_teardownSessionQuietly");
+                        runGeminiTeardownMethod(
+                            this,
+                            "_reportError",
                             `WebRTC answer negotiation failed: ${formatErrorReason(err)}`
                         );
                     }
@@ -2340,8 +2368,10 @@ class GeminiLiveAPI {
                     (error) => {
                         console.error("Error starting the connection:", error);
                         if (!isCurrent()) return;
-                        this._teardownSessionQuietly();
-                        this._reportError(
+                        runGeminiTeardownMethod(this, "_teardownSessionQuietly");
+                        runGeminiTeardownMethod(
+                            this,
+                            "_reportError",
                             `Could not start the session: ${formatErrorReason(error)}`
                         );
                     }
@@ -2442,8 +2472,12 @@ class GeminiLiveAPI {
                     readErrorProp(this, "webSocket") === webSocket &&
                     !readErrorProp(this, "isSetupComplete")
                 ) {
-                    this._teardownSessionQuietly();
-                    this._reportError("Timed out waiting for the server to set up the session.");
+                    runGeminiTeardownMethod(this, "_teardownSessionQuietly");
+                    runGeminiTeardownMethod(
+                        this,
+                        "_reportError",
+                        "Timed out waiting for the server to set up the session."
+                    );
                 }
             }, SETUP_TIMEOUT_MS);
             this.setupTimer = setupTimer;
@@ -2525,14 +2559,20 @@ class GeminiLiveAPI {
                             runGeminiTeardownMethod(this, "_closeWebRtcManager", {
                                 markClosed: isWebRtc,
                             });
-                            this._reportError(
+                            runGeminiTeardownMethod(
+                                this,
+                                "_reportError",
                                 `Could not resume the session: ${formatErrorReason(error)}`
                             );
                         }
                     );
                     return;
                 }
-                this._reportError(GeminiLiveAPI.describeClose({ code, reason }));
+                runGeminiTeardownMethod(
+                    this,
+                    "_reportError",
+                    GeminiLiveAPI.describeClose({ code, reason })
+                );
             };
 
             // An error is always followed by a close event, which reports it.
@@ -2550,8 +2590,8 @@ class GeminiLiveAPI {
                 } catch (err) {
                     if (readErrorProp(this, "webSocket") !== webSocket) return; // Cancelled meanwhile.
                     console.error("Failed during initial setup:", err);
-                    this._teardownSessionQuietly();
-                    this._reportError(`Setup failed: ${formatErrorReason(err)}`);
+                    runGeminiTeardownMethod(this, "_teardownSessionQuietly");
+                    runGeminiTeardownMethod(this, "_reportError", `Setup failed: ${formatErrorReason(err)}`);
                 }
             };
 

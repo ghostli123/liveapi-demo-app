@@ -17128,3 +17128,460 @@ test("setupWebSocketToService() isolates optional updateBandwidthUsage() failure
         assert.deepEqual(sockets[0].closedWith, []);
     }
 });
+
+test("error and teardown paths isolate hostile _teardownSessionQuietly, _reportError, and _reportIdleTimeout overrides via prototype fallbacks", async () => {
+    const makeHarness = () => {
+        const sockets = [];
+        const timeouts = [];
+        const clearedTimeouts = [];
+        let nextTimeoutId = 1;
+        let nowMs = 1000;
+        let lastRtcManager = null;
+
+        class LocalWebSocket {
+            static CONNECTING = 0;
+            static OPEN = 1;
+            static CLOSED = 3;
+            constructor(url) {
+                this.url = String(url);
+                this.readyState = LocalWebSocket.OPEN;
+                this.closedWith = [];
+                this.onopen = null;
+                this.onclose = null;
+                this.onerror = null;
+                this.onmessage = null;
+                sockets.push(this);
+            }
+            send() {}
+            close(code) {
+                this.closedWith.push(code);
+                this.readyState = LocalWebSocket.CLOSED;
+            }
+        }
+
+        class FakeWebRtcManager {
+            constructor() {
+                this.closeCalls = [];
+                this.onConnectionFailed = null;
+                lastRtcManager = this;
+            }
+            close(opts) {
+                this.closeCalls.push(opts);
+            }
+            completeSession() {
+                throw new Error("completeSession sync boom");
+            }
+        }
+
+        const { GeminiLiveAPI: Api } = loadScript("gemini-live-api.js", ["GeminiLiveAPI"], {
+            WebSocket: LocalWebSocket,
+            G3RtcWebRtcManager: FakeWebRtcManager,
+            performance: {
+                now: () => nowMs,
+            },
+            setTimeout(fn, ms) {
+                const id = nextTimeoutId++;
+                timeouts.push({ id, fn, ms, cleared: false });
+                return id;
+            },
+            clearTimeout(id) {
+                clearedTimeouts.push(id);
+                const entry = timeouts.find((t) => t.id === id);
+                if (entry) entry.cleared = true;
+            },
+            setInterval() {
+                return 999;
+            },
+            clearInterval() {},
+        });
+        return {
+            Api,
+            LocalWebSocket,
+            sockets,
+            timeouts,
+            clearedTimeouts,
+            getLastRtcManager: () => lastRtcManager,
+            advance: (ms) => {
+                nowMs += ms;
+            },
+        };
+    };
+
+    const installHostile = (api, methodName, mode) => {
+        if (mode === "throw") {
+            api[methodName] = () => {
+                throw new Error(`${methodName} override boom`);
+            };
+        } else if (mode === "getter") {
+            Object.defineProperty(api, methodName, {
+                configurable: true,
+                get() {
+                    throw new Error(`${methodName} getter boom`);
+                },
+            });
+        } else if (mode === "nonfn") {
+            api[methodName] = "not-a-function";
+        }
+    };
+
+    const modes = ["throw", "getter", "nonfn"];
+
+    // 1. prepare() catch: hostile _teardownSessionQuietly & _reportError preserve original error,
+    //    close WebRTC, and notify onErrorMessage via prototype fallback.
+    for (const mode of modes) {
+        const h = makeHarness();
+        const api = new h.Api("ws://x/ws", "/api/control", "/api/post_endpoint");
+        const rtc = h.getLastRtcManager();
+        const errors = [];
+        api.onErrorMessage = (msg) => errors.push(msg);
+        const origErr = new Error(`prepare boom (${mode})`);
+        api.initBackendService = async () => {
+            throw origErr;
+        };
+        installHostile(api, "_teardownSessionQuietly", mode);
+        installHostile(api, "_reportError", mode);
+
+        await assert.rejects(() => api.prepare(), (err) => err === origErr, mode);
+        assert.equal(rtc.closeCalls.length, 1, `${mode}: WebRTC closed via prototype teardown`);
+        assert.deepEqual(errors, [`prepare boom (${mode})`], `${mode}: onErrorMessage ran`);
+    }
+
+    // 2. openPreparedWebSocket() & _startIdleTimerForSession() catches: hostile helpers still
+    //    abandon the session, tear down, report, and rethrow the original error.
+    for (const mode of modes) {
+        const h1 = makeHarness();
+        const api1 = new h1.Api("ws://x/ws", "/api/control", "/api/post_endpoint");
+        const rtc1 = h1.getLastRtcManager();
+        const abandoned1 = [];
+        const errors1 = [];
+        api1.abandonSession = (id) => abandoned1.push(id);
+        api1.onErrorMessage = (msg) => errors1.push(msg);
+        const openErr = new Error(`ws open boom (${mode})`);
+        api1.setupWebSocketToService = () => {
+            throw openErr;
+        };
+        installHostile(api1, "_teardownSessionQuietly", mode);
+        installHostile(api1, "_reportError", mode);
+
+        assert.throws(() => api1.openPreparedWebSocket("s-open"), (err) => err === openErr, mode);
+        assert.deepEqual(abandoned1, ["s-open"], `${mode}: openPreparedWebSocket abandoned`);
+        assert.equal(rtc1.closeCalls.length, 1, `${mode}: openPreparedWebSocket closed WebRTC`);
+        assert.deepEqual(errors1, [`Could not open the WebSocket connection: ws open boom (${mode})`], mode);
+
+        const h2 = makeHarness();
+        const api2 = new h2.Api("ws://x/ws", "/api/control", "/api/post_endpoint");
+        const rtc2 = h2.getLastRtcManager();
+        const abandoned2 = [];
+        const errors2 = [];
+        api2.abandonSession = (id) => abandoned2.push(id);
+        api2.onErrorMessage = (msg) => errors2.push(msg);
+        const idleErr = new Error(`idle start boom (${mode})`);
+        api2.startIdleTimer = () => {
+            throw idleErr;
+        };
+        installHostile(api2, "_teardownSessionQuietly", mode);
+        installHostile(api2, "_reportError", mode);
+
+        assert.throws(() => api2._startIdleTimerForSession("s-idle"), (err) => err === idleErr, mode);
+        assert.deepEqual(abandoned2, ["s-idle"], `${mode}: _startIdleTimerForSession abandoned`);
+        assert.equal(rtc2.closeCalls.length, 1, `${mode}: _startIdleTimerForSession closed WebRTC`);
+        assert.deepEqual(errors2, [`Could not start the session idle timer: idle start boom (${mode})`], mode);
+    }
+
+    // 3. connect() catch: hostile _teardownSessionQuietly & _reportError still tear down and report;
+    //    if prototype _teardownSession also fails (returning false from fallback), connect() still
+    //    runs the explicit _closeWebRtcManager fallback.
+    for (const mode of modes) {
+        const h = makeHarness();
+        const api = new h.Api("ws://x/ws", "/api/control", "/api/post_endpoint");
+        const rtc = h.getLastRtcManager();
+        const errors = [];
+        api.onErrorMessage = (msg) => errors.push(msg);
+        Object.defineProperty(api, "sessionId", {
+            configurable: true,
+            get() {
+                return "s-conn";
+            },
+            set() {
+                throw new Error(`sessionId boom (${mode})`);
+            },
+        });
+        installHostile(api, "_teardownSessionQuietly", mode);
+        installHostile(api, "_reportError", mode);
+
+        await assert.doesNotReject(() => api.connect(), mode);
+        assert.ok(
+            rtc.closeCalls.some((opts) => opts && opts.markClosed === true),
+            `${mode}: WebRTC closed with markClosed: true`
+        );
+        assert.deepEqual(errors, [`Could not start the connection: sessionId boom (${mode})`], mode);
+    }
+    {
+        const h = makeHarness();
+        const api = new h.Api("ws://x/ws", "/api/control", "/api/post_endpoint");
+        const rtc = h.getLastRtcManager();
+        const errors = [];
+        api.onErrorMessage = (msg) => errors.push(msg);
+        // After _teardownSession({ markClosed: false }) runs once in try, make prototype
+        // _teardownSession fail so prototype _teardownSessionQuietly returns false.
+        let teardownCalls = 0;
+        const origProtoTeardown = h.Api.prototype._teardownSession;
+        h.Api.prototype._teardownSession = function (opts) {
+            teardownCalls++;
+            if (teardownCalls > 1) {
+                throw new Error("proto teardown boom");
+            }
+            return origProtoTeardown.call(this, opts);
+        };
+        api._teardownSessionQuietly = () => {
+            throw new Error("quietly boom");
+        };
+        Object.defineProperty(api, "sessionId", {
+            configurable: true,
+            get() {
+                return "s-conn-false";
+            },
+            set() {
+                throw new Error("sessionId false-fallback boom");
+            },
+        });
+
+        await assert.doesNotReject(() => api.connect());
+        assert.ok(
+            rtc.closeCalls.some((opts) => opts && opts.markClosed === true),
+            "false return from prototype _teardownSessionQuietly triggers _closeWebRtcManager"
+        );
+        assert.deepEqual(errors, ["Could not start the connection: sessionId false-fallback boom"]);
+    }
+
+    // 4. disconnect() and constructor webRtcManager.onConnectionFailed: hostile helpers fall back
+    //    without throwing and close the active WebSocket / report the WebRTC failure.
+    for (const mode of modes) {
+        const h = makeHarness();
+        const api = new h.Api("ws://x/ws", "/api/control", "/api/post_endpoint");
+        const rtc = h.getLastRtcManager();
+        const ws = new h.LocalWebSocket("ws://x/ws");
+        api.webSocket = ws;
+        installHostile(api, "_teardownSessionQuietly", mode);
+
+        assert.doesNotThrow(() => api.disconnect(), mode);
+        assert.equal(api.webSocket, null, `${mode}: disconnect cleared webSocket`);
+        assert.deepEqual(ws.closedWith, [1000], `${mode}: disconnect closed webSocket`);
+        assert.equal(rtc.closeCalls.length, 1, `${mode}: disconnect closed WebRTC`);
+
+        const errors = [];
+        api.onErrorMessage = (msg) => errors.push(msg);
+        installHostile(api, "_reportError", mode);
+        assert.doesNotThrow(() => rtc.onConnectionFailed(), mode);
+        assert.equal(errors.length, 1, `${mode}: onConnectionFailed reported error`);
+        assert.match(errors[0], /WebRTC connection failed/, mode);
+    }
+
+    // 5. startIdleTimer() check(): idle error (_reportError), idle timeout (_reportIdleTimeout),
+    //    and default onIdleTimeout -> _reportError all fall back cleanly without uncaught throws.
+    for (const mode of modes) {
+        // 5a. Idle check error path
+        const h1 = makeHarness();
+        const api1 = new h1.Api("ws://x/ws", "/api/control", "/api/post_endpoint");
+        const ws1 = new h1.LocalWebSocket("ws://x/ws");
+        api1.webSocket = ws1;
+        api1.idleTimeoutMs = 5000;
+        api1.startIdleTimer();
+        const errors1 = [];
+        api1.onErrorMessage = (msg) => errors1.push(msg);
+        Object.defineProperty(api1, "lastActivityAt", {
+            configurable: true,
+            get() {
+                throw new Error(`lastActivityAt boom (${mode})`);
+            },
+            set() {},
+        });
+        installHostile(api1, "_reportError", mode);
+
+        assert.doesNotThrow(() => h1.timeouts[0].fn(), mode);
+        assert.deepEqual(ws1.closedWith, [1000], `${mode}: idle check error closed ws`);
+        assert.deepEqual(errors1, [`Session idle timer failed: lastActivityAt boom (${mode})`], mode);
+
+        // 5b. Idle timeout path with custom onIdleTimeout and hostile _reportIdleTimeout
+        const h2 = makeHarness();
+        const api2 = new h2.Api("ws://x/ws", "/api/control", "/api/post_endpoint");
+        const ws2 = new h2.LocalWebSocket("ws://x/ws");
+        api2.webSocket = ws2;
+        api2.idleTimeoutMs = 5000;
+        api2.startIdleTimer();
+        const idleMsgs = [];
+        api2.onIdleTimeout = (msg) => idleMsgs.push(msg);
+        installHostile(api2, "_reportIdleTimeout", mode);
+        h2.advance(6000);
+
+        assert.doesNotThrow(() => h2.timeouts[0].fn(), mode);
+        assert.deepEqual(ws2.closedWith, [1000], `${mode}: idle timeout closed ws`);
+        assert.equal(idleMsgs.length, 1, `${mode}: onIdleTimeout notified`);
+        assert.match(idleMsgs[0], /without activity/, mode);
+
+        // 5c. Default onIdleTimeout with hostile _reportError still notifies onErrorMessage
+        const h3 = makeHarness();
+        const api3 = new h3.Api("ws://x/ws", "/api/control", "/api/post_endpoint");
+        api3.idleTimeoutMs = 5000;
+        api3.startIdleTimer();
+        const errors3 = [];
+        api3.onErrorMessage = (msg) => errors3.push(msg);
+        installHostile(api3, "_reportError", mode);
+        h3.advance(6000);
+
+        assert.doesNotThrow(() => h3.timeouts[0].fn(), mode);
+        assert.equal(errors3.length, 1, `${mode}: default onIdleTimeout reached onErrorMessage`);
+        assert.match(errors3[0], /without activity/, mode);
+    }
+
+    // 6. setupWebSocketToService() setupTimer, webSocket.onopen catch, and webSocket.onclose
+    //    (both normal error close and 1001 onReconnectNeeded error) isolate hostile helpers.
+    for (const mode of modes) {
+        // 6a. setupTimer timeout
+        const h1 = makeHarness();
+        const api1 = new h1.Api("ws://x/ws", "/api/control", "/api/post_endpoint");
+        api1.transportMode = "websocket";
+        const errors1 = [];
+        api1.onErrorMessage = (msg) => errors1.push(msg);
+        api1.setupWebSocketToService();
+        const ws1 = h1.sockets[0];
+        installHostile(api1, "_teardownSessionQuietly", mode);
+        installHostile(api1, "_reportError", mode);
+
+        assert.doesNotThrow(() => h1.timeouts[0].fn(), mode);
+        assert.equal(api1.webSocket, null, `${mode}: setupTimer cleared webSocket`);
+        assert.deepEqual(ws1.closedWith, [1000], `${mode}: setupTimer closed ws`);
+        assert.deepEqual(errors1, ["Timed out waiting for the server to set up the session."], mode);
+
+        // 6b. webSocket.onopen sendInitialSetupMessages() failure
+        const h2 = makeHarness();
+        const api2 = new h2.Api("ws://x/ws", "/api/control", "/api/post_endpoint");
+        api2.transportMode = "websocket";
+        const errors2 = [];
+        api2.onErrorMessage = (msg) => errors2.push(msg);
+        api2.sendInitialSetupMessages = async () => {
+            throw new Error(`setup send boom (${mode})`);
+        };
+        api2.setupWebSocketToService();
+        const ws2 = h2.sockets[0];
+        installHostile(api2, "_teardownSessionQuietly", mode);
+        installHostile(api2, "_reportError", mode);
+
+        await assert.doesNotReject(() => ws2.onopen(), mode);
+        assert.equal(api2.webSocket, null, `${mode}: onopen error cleared webSocket`);
+        assert.deepEqual(ws2.closedWith, [1000], `${mode}: onopen error closed ws`);
+        assert.deepEqual(errors2, [`Setup failed: setup send boom (${mode})`], mode);
+
+        // 6c. webSocket.onclose non-resumable close
+        const h3 = makeHarness();
+        const api3 = new h3.Api("ws://x/ws", "/api/control", "/api/post_endpoint");
+        api3.transportMode = "websocket";
+        const errors3 = [];
+        api3.onErrorMessage = (msg) => errors3.push(msg);
+        api3.setupWebSocketToService();
+        const ws3 = h3.sockets[0];
+        installHostile(api3, "_reportError", mode);
+
+        assert.doesNotThrow(() => ws3.onclose({ code: 1011, reason: "server boom" }), mode);
+        assert.deepEqual(errors3, ["Connection closed (code 1011): server boom"], mode);
+
+        // 6d. webSocket.onclose resumable 1001 with throwing onReconnectNeeded
+        const h4 = makeHarness();
+        const api4 = new h4.Api("ws://x/ws", "/api/control", "/api/post_endpoint");
+        api4.transportMode = "websocket";
+        api4.enableSessionResumption = true;
+        api4.latestResumptionHandle = "h-1001";
+        const errors4 = [];
+        api4.onErrorMessage = (msg) => errors4.push(msg);
+        api4.onReconnectNeeded = () => {
+            throw new Error(`reconnect boom (${mode})`);
+        };
+        api4.setupWebSocketToService();
+        const ws4 = h4.sockets[0];
+        api4.isSetupComplete = true;
+        installHostile(api4, "_reportError", mode);
+
+        assert.doesNotThrow(() => ws4.onclose({ code: 1001, reason: "Going away" }), mode);
+        assert.deepEqual(errors4, [`Could not resume the session: reconnect boom (${mode})`], mode);
+    }
+
+    // 7. onReceiveMessage() error paths (isSetupComplete setter, fallBackToWebSocketMedia,
+    //    completeSession, and onConnectionStarted) isolate hostile _teardownSessionQuietly & _reportError.
+    for (const scenario of ["isSetupComplete", "fallback", "completeSession", "onConnectionStarted"]) {
+        for (const mode of modes) {
+            const h = makeHarness();
+            const api = new h.Api("ws://x/ws", "/api/control", "/api/post_endpoint");
+            api.transportMode = scenario === "fallback" || scenario === "completeSession" ? "webrtc" : "websocket";
+            const errors = [];
+            api.onErrorMessage = (msg) => errors.push(msg);
+            api.setupWebSocketToService();
+            const ws = h.sockets[0];
+
+            let payload = { setupComplete: {} };
+            let expectedError = /Could not start the session:/;
+            if (scenario === "isSetupComplete") {
+                Object.defineProperty(api, "isSetupComplete", {
+                    configurable: true,
+                    get() {
+                        return false;
+                    },
+                    set() {
+                        throw new Error(`setupComplete setter boom (${mode})`);
+                    },
+                });
+                expectedError = new RegExp(`Could not start the session: setupComplete setter boom \\(${mode}\\)`);
+            } else if (scenario === "fallback") {
+                api.fallBackToWebSocketMedia = () => {
+                    throw new Error(`fallback boom (${mode})`);
+                };
+                expectedError = new RegExp(`Could not switch media to the WebSocket: fallback boom \\(${mode}\\)`);
+            } else if (scenario === "completeSession") {
+                payload = { setupComplete: { rtcSetupComplete: { answerSdp: "v=0\r\n" } } };
+                expectedError = /WebRTC answer negotiation failed: completeSession sync boom/;
+            } else if (scenario === "onConnectionStarted") {
+                api.onConnectionStarted = () => {
+                    throw new Error(`started boom (${mode})`);
+                };
+                expectedError = new RegExp(`Could not start the session: started boom \\(${mode}\\)`);
+            }
+
+            installHostile(api, "_teardownSessionQuietly", mode);
+            installHostile(api, "_reportError", mode);
+
+            assert.doesNotThrow(() => ws.onmessage({ data: JSON.stringify(payload) }), `${scenario}/${mode}`);
+            assert.equal(api.webSocket, null, `${scenario}/${mode}: cleared webSocket`);
+            assert.deepEqual(ws.closedWith, [1000], `${scenario}/${mode}: closed webSocket`);
+            assert.equal(errors.length, 1, `${scenario}/${mode}: reported error once`);
+            assert.match(errors[0], expectedError, `${scenario}/${mode}: matched expected error`);
+        }
+    }
+
+    // 8. Working overrides of _teardownSessionQuietly, _reportError, and _reportIdleTimeout are still honored.
+    {
+        const h = makeHarness();
+        const api = new h.Api("ws://x/ws", "/api/control", "/api/post_endpoint");
+        const calls = [];
+        api._teardownSessionQuietly = function (opts) {
+            calls.push(["teardown", opts]);
+            return h.Api.prototype._teardownSessionQuietly.call(this, opts);
+        };
+        api._reportError = (msg) => calls.push(["error", msg]);
+        api._reportIdleTimeout = (msg) => calls.push(["idle", msg]);
+
+        api.disconnect();
+        api.idleTimeoutMs = 5000;
+        api.startIdleTimer();
+        h.advance(6000);
+        h.timeouts[0].fn();
+        api.setupWebSocketToService();
+        h.sockets[0].onclose({ code: 1011, reason: "custom" });
+
+        assert.ok(calls.some(([kind]) => kind === "teardown"), "custom _teardownSessionQuietly ran");
+        assert.ok(calls.some(([kind]) => kind === "idle"), "custom _reportIdleTimeout ran");
+        assert.deepEqual(
+            calls.filter(([kind]) => kind === "error"),
+            [["error", "Connection closed (code 1011): custom"]],
+            "custom _reportError ran"
+        );
+    }
+});
