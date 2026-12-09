@@ -11592,7 +11592,7 @@ test("startIdleTimer() and updateBandwidthUsage() clear scheduled timers when se
     }
 
     // 2c. openPreparedWebSocket() in WebSocket mode when this.intervalId setter throws (ID 0)
-    //     clears interval 0, clears setupTimer, closes socket once, abandons session, and reports error.
+    //     rolls back interval 0 inside updateBandwidthUsage() without aborting the WebSocket session.
     {
         const { GeminiLiveAPI: Api, timers, intervals, clearedIntervals, sockets } = makeHarness({
             startTimerId: 10,
@@ -11614,19 +11614,19 @@ test("startIdleTimer() and updateBandwidthUsage() clear scheduled timers when se
                 throw intervalErr;
             },
         });
-        assert.throws(() => api.openPreparedWebSocket("s-bw-0"), (err) => err === intervalErr);
+        assert.doesNotThrow(() => api.openPreparedWebSocket("s-bw-0"));
         assert.equal(intervals.length, 1);
         assert.equal(intervals[0].id, 0);
         assert.equal(intervals[0].cleared, true);
         assert.deepEqual(clearedIntervals, [0]);
         assert.equal(timers.length, 1);
-        assert.equal(timers[0].cleared, true);
-        assert.equal(api.setupTimer, null);
-        assert.equal(api.webSocket, null);
+        assert.equal(timers[0].cleared, false);
+        assert.equal(api.setupTimer, 10);
+        assert.equal(api.webSocket, sockets[0]);
         assert.equal(sockets.length, 1);
-        assert.deepEqual(sockets[0].closedWith, [1000]);
-        assert.deepEqual(abandoned, ["s-bw-0"]);
-        assert.deepEqual(errors, ["Could not open the WebSocket connection: ws intervalId setter boom"]);
+        assert.deepEqual(sockets[0].closedWith, []);
+        assert.deepEqual(abandoned, []);
+        assert.deepEqual(errors, []);
     }
 });
 
@@ -16951,5 +16951,180 @@ test("prepare() guards pre-try throws (AbortController, signal, sessionId, defau
         assert.equal(await api.prepare(4), false, kind);
         assert.deepEqual(errors, [], `${kind}: no error reported for superseded attempt`);
         assert.equal(rtcClosed, 0, `${kind}: active WebRTC not closed for superseded attempt`);
+    }
+});
+
+test("setupWebSocketToService() isolates optional updateBandwidthUsage() failures without aborting WebSocket sessions", async () => {
+    const makeHarness = ({ startIntervalId = 100 } = {}) => {
+        const sockets = [];
+        const warnings = [];
+        const intervals = [];
+        const clearedIntervals = [];
+        const timeouts = [];
+        const clearedTimeouts = [];
+        let nextIntervalId = startIntervalId;
+        let nextTimeoutId = 1;
+        class FakeWebSocket {
+            constructor(url) {
+                this.url = String(url);
+                this.readyState = FakeWebSocket.CONNECTING;
+                this.sent = [];
+                this.closedWith = [];
+                sockets.push(this);
+            }
+            send(data) {
+                this.sent.push(data);
+            }
+            close(code) {
+                this.closedWith.push(code);
+                this.readyState = FakeWebSocket.CLOSED;
+            }
+        }
+        FakeWebSocket.CONNECTING = 0;
+        FakeWebSocket.OPEN = 1;
+        FakeWebSocket.CLOSING = 2;
+        FakeWebSocket.CLOSED = 3;
+
+        const { GeminiLiveAPI: Api } = loadScript("gemini-live-api.js", ["GeminiLiveAPI"], {
+            WebSocket: FakeWebSocket,
+            setTimeout(fn, ms) {
+                const id = nextTimeoutId++;
+                timeouts.push({ id, fn, ms });
+                return id;
+            },
+            clearTimeout(id) {
+                clearedTimeouts.push(id);
+            },
+            setInterval(fn, ms) {
+                const id = nextIntervalId++;
+                intervals.push({ id, fn, ms });
+                return id;
+            },
+            clearInterval(id) {
+                clearedIntervals.push(id);
+            },
+            console: {
+                log() {},
+                warn(...args) {
+                    warnings.push(args.map(String).join(" "));
+                },
+                error() {},
+            },
+        });
+        return { Api, sockets, warnings, intervals, clearedIntervals, timeouts, clearedTimeouts };
+    };
+
+    // 1. Throwing override, throwing getter, non-function override, and throwing intervalId setter
+    //    (including timer ID 0 rollback) do not close the WebSocket or abort setupWebSocketToService().
+    for (const mode of ["throw", "getter-throw", "non-function-null", "non-function-number", "intervalId-setter-throw"]) {
+        const { Api, sockets, warnings, intervals, clearedIntervals, timeouts, clearedTimeouts } = makeHarness({
+            startIntervalId: mode === "intervalId-setter-throw" ? 0 : 10,
+        });
+        const api = new Api("ws://x/ws", "/api/control", "/api/post_endpoint");
+        api.transportMode = "websocket";
+        api.sessionId = `sess-${mode}`;
+
+        if (mode === "throw") {
+            api.updateBandwidthUsage = () => {
+                throw new Error("telemetry boom");
+            };
+        } else if (mode === "getter-throw") {
+            Object.defineProperty(api, "updateBandwidthUsage", {
+                configurable: true,
+                get() {
+                    throw new Error("telemetry getter boom");
+                },
+            });
+        } else if (mode === "non-function-null") {
+            api.updateBandwidthUsage = null;
+        } else if (mode === "non-function-number") {
+            api.updateBandwidthUsage = 42;
+        } else if (mode === "intervalId-setter-throw") {
+            Object.defineProperty(api, "intervalId", {
+                configurable: true,
+                get() {
+                    return null;
+                },
+                set() {
+                    throw new Error("intervalId setter boom");
+                },
+            });
+        }
+
+        assert.doesNotThrow(() => api.setupWebSocketToService(), mode);
+        assert.equal(sockets.length, 1, `${mode}: one WebSocket created`);
+        assert.equal(api.webSocket, sockets[0], `${mode}: api.webSocket remains assigned`);
+        assert.deepEqual(sockets[0].closedWith, [], `${mode}: WebSocket not closed`);
+        assert.equal(timeouts.length, 1, `${mode}: setupTimer armed`);
+        assert.deepEqual(clearedTimeouts, [], `${mode}: setupTimer not cleared`);
+
+        if (mode === "intervalId-setter-throw") {
+            assert.equal(intervals.length, 1, `${mode}: setInterval attempted`);
+            assert.deepEqual(clearedIntervals, [0], `${mode}: rolled back interval ID 0`);
+            assert.throws(() => api.updateBandwidthUsage(), /intervalId setter boom/, `${mode}: direct call still throws`);
+        }
+        if (mode.startsWith("non-function")) {
+            assert.equal(warnings.length, 0, `${mode}: no warning for non-function override`);
+        } else {
+            assert.ok(
+                warnings.some((w) => w.includes("Could not start bandwidth usage updates:")),
+                `${mode}: logged warning`
+            );
+        }
+    }
+
+    // 2. One-shot updateBandwidthUsage getter is read once and invoked with receiver `this === api`.
+    {
+        const { Api, sockets } = makeHarness();
+        const api = new Api("ws://x/ws", "/api/control", "/api/post_endpoint");
+        api.transportMode = "websocket";
+        api.sessionId = "sess-oneshot";
+        let reads = 0;
+        let calledWith = null;
+        Object.defineProperty(api, "updateBandwidthUsage", {
+            configurable: true,
+            get() {
+                reads++;
+                if (reads > 1) throw new Error("double read");
+                return function () {
+                    calledWith = this;
+                };
+            },
+        });
+
+        assert.doesNotThrow(() => api.setupWebSocketToService());
+        assert.equal(reads, 1);
+        assert.equal(calledWith, api);
+        assert.equal(api.webSocket, sockets[0]);
+    }
+
+    // 3. End-to-end openPreparedWebSocket() completes setup and fires onConnectionStarted when
+    //    updateBandwidthUsage fails.
+    {
+        const { Api, sockets } = makeHarness();
+        const api = new Api("ws://x/ws", "/api/control", "/api/post_endpoint");
+        api.transportMode = "websocket";
+        api.sessionId = "sess-e2e";
+        api.updateBandwidthUsage = () => {
+            throw new Error("e2e telemetry boom");
+        };
+        const errors = [];
+        let started = 0;
+        api.onErrorMessage = (msg) => errors.push(msg);
+        api.onConnectionStarted = () => {
+            started++;
+        };
+        api.sendInitialSetupMessages = async () => {};
+
+        assert.doesNotThrow(() => api.openPreparedWebSocket("sess-e2e"));
+        assert.equal(sockets.length, 1);
+        sockets[0].readyState = 1;
+        await sockets[0].onopen();
+        sockets[0].onmessage({ data: JSON.stringify({ setupComplete: {} }) });
+
+        assert.equal(started, 1);
+        assert.deepEqual(errors, []);
+        assert.equal(api.isSetupComplete, true);
+        assert.deepEqual(sockets[0].closedWith, []);
     }
 });

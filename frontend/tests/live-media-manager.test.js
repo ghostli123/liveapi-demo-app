@@ -27163,3 +27163,236 @@ test("LiveAudioOutputManager._initializeAudioContext() falls back to prototype b
         process.off("unhandledRejection", onUnhandled);
     }
 });
+
+test("G3RtcWebRtcManager.completeSession() isolates optional startStatsPolling() failures without skipping connectTimer", async () => {
+    const makeHarness = ({ startIntervalId = 100 } = {}) => {
+        const warnings = [];
+        const intervals = [];
+        const clearedIntervals = [];
+        const timeouts = [];
+        const clearedTimeouts = [];
+        let nextIntervalId = startIntervalId;
+        let nextTimeoutId = 1;
+
+        const { G3RtcWebRtcManager } = loadScript("live-media-manager.js", ["G3RtcWebRtcManager"], {
+            performance: { now: () => 1000 },
+            setInterval(fn, ms) {
+                const id = nextIntervalId++;
+                intervals.push({ id, fn, ms });
+                return id;
+            },
+            clearInterval(id) {
+                clearedIntervals.push(id);
+            },
+            setTimeout(fn, ms) {
+                const id = nextTimeoutId++;
+                const entry = { id, fn, ms };
+                timeouts.push(entry);
+                return id;
+            },
+            clearTimeout(id) {
+                clearedTimeouts.push(id);
+            },
+            console: {
+                log() {},
+                warn(...args) {
+                    warnings.push(args.map(String).join(" "));
+                },
+                error() {},
+            },
+        });
+        return { G3RtcWebRtcManager, warnings, intervals, clearedIntervals, timeouts, clearedTimeouts };
+    };
+
+    // 1. Throwing override, throwing getter, non-function override, and throwing statsInterval setter
+    //    (including timer ID 0 rollback) do not reject completeSession() and still arm connectTimer.
+    for (const mode of ["throw", "getter-throw", "non-function-null", "non-function-number", "statsInterval-setter-throw"]) {
+        const { G3RtcWebRtcManager, warnings, intervals, clearedIntervals, timeouts } = makeHarness({
+            startIntervalId: mode === "statsInterval-setter-throw" ? 0 : 10,
+        });
+        const rtc = new G3RtcWebRtcManager(null);
+        let pcClosed = 0;
+        rtc.pc = {
+            connectionState: "connecting",
+            setRemoteDescription: async () => {},
+            close() {
+                pcClosed++;
+            },
+        };
+        let failedCalls = 0;
+        rtc.onConnectionFailed = () => {
+            failedCalls++;
+        };
+
+        if (mode === "throw") {
+            rtc.startStatsPolling = () => {
+                throw new Error("stats boom");
+            };
+        } else if (mode === "getter-throw") {
+            Object.defineProperty(rtc, "startStatsPolling", {
+                configurable: true,
+                get() {
+                    throw new Error("stats getter boom");
+                },
+            });
+        } else if (mode === "non-function-null") {
+            rtc.startStatsPolling = null;
+        } else if (mode === "non-function-number") {
+            rtc.startStatsPolling = 42;
+        } else if (mode === "statsInterval-setter-throw") {
+            Object.defineProperty(rtc, "statsInterval", {
+                configurable: true,
+                get() {
+                    return null;
+                },
+                set() {
+                    throw new Error("statsInterval setter boom");
+                },
+            });
+        }
+
+        await assert.doesNotReject(() => rtc.completeSession("v=0\r\n"), mode);
+        assert.equal(timeouts.length, 1, `${mode}: connectTimer armed`);
+        assert.equal(rtc.connectTimer, timeouts[0].id, `${mode}: connectTimer stored`);
+        assert.equal(pcClosed, 0, `${mode}: pc stays open`);
+
+        if (mode === "statsInterval-setter-throw") {
+            assert.equal(intervals.length, 1, `${mode}: setInterval attempted`);
+            assert.deepEqual(clearedIntervals, [0], `${mode}: rolled back interval ID 0`);
+            assert.throws(
+                () => rtc.startStatsPolling(),
+                /statsInterval setter boom/,
+                `${mode}: direct call still throws`
+            );
+        }
+        if (mode.startsWith("non-function")) {
+            assert.equal(warnings.length, 0, `${mode}: no warning for non-function override`);
+        } else {
+            assert.ok(
+                warnings.some((w) => w.includes("[WebRTC] Could not start stats polling:")),
+                `${mode}: logged warning`
+            );
+        }
+
+        // Firing the armed connectTimer clears connectTimer and triggers onConnectionFailed.
+        timeouts[0].fn();
+        assert.equal(failedCalls, 1, `${mode}: connectTimer fires onConnectionFailed`);
+        assert.equal(rtc.connectTimer, null, `${mode}: connectTimer cleared on fire`);
+    }
+
+    // 2. One-shot startStatsPolling getter is read once and invoked with receiver `this === rtc`.
+    {
+        const { G3RtcWebRtcManager, timeouts } = makeHarness();
+        const rtc = new G3RtcWebRtcManager(null);
+        rtc.pc = {
+            connectionState: "connecting",
+            setRemoteDescription: async () => {},
+            close() {},
+        };
+        let reads = 0;
+        let calledWith = null;
+        Object.defineProperty(rtc, "startStatsPolling", {
+            configurable: true,
+            get() {
+                reads++;
+                if (reads > 1) throw new Error("double read");
+                return function () {
+                    calledWith = this;
+                };
+            },
+        });
+        await assert.doesNotReject(() => rtc.completeSession("v=0\r\n"));
+        assert.equal(reads, 1);
+        assert.equal(calledWith, rtc);
+        assert.equal(timeouts.length, 1);
+    }
+
+    // 3. Re-entrant startStatsPolling override that closes the session prevents arming a stale connectTimer.
+    {
+        const { G3RtcWebRtcManager, timeouts } = makeHarness();
+        const rtc = new G3RtcWebRtcManager(null);
+        rtc.pc = {
+            connectionState: "connecting",
+            setRemoteDescription: async () => {},
+            close() {},
+        };
+        rtc.startStatsPolling = () => {
+            rtc.close();
+            throw new Error("closed inside stats override");
+        };
+        await assert.doesNotReject(() => rtc.completeSession("v=0\r\n"));
+        assert.equal(timeouts.length, 0, "no connectTimer armed after re-entrant close()");
+        assert.equal(rtc.connectTimer, null);
+    }
+
+    // 4. End-to-end GeminiLiveAPI SETUP COMPLETE with rtcSetupComplete.answerSdp keeps a WebRTC
+    //    session alive and arms connectTimer when startStatsPolling throws or statsInterval setter throws.
+    for (const mode of ["override-throw", "setter-throw"]) {
+        const { G3RtcWebRtcManager, timeouts } = makeHarness({ startIntervalId: 0 });
+        const { GeminiLiveAPI } = loadScript("gemini-live-api.js", ["GeminiLiveAPI"], {
+            G3RtcWebRtcManager,
+            WebSocket: class {
+                static OPEN = 1;
+                static CONNECTING = 0;
+                static CLOSED = 3;
+                constructor() {
+                    this.readyState = 1;
+                }
+                send() {}
+                close() {}
+            },
+            setTimeout: () => 1,
+            clearTimeout() {},
+            setInterval: () => 1,
+            clearInterval() {},
+        });
+        const api = new GeminiLiveAPI("ws://x/ws", "/api/control", "/api/post_endpoint");
+        api.transportMode = "webrtc";
+        api.webSocket = { readyState: 1, close() {}, send() {} };
+        let pcClosed = 0;
+        api.webRtcManager.pc = {
+            connectionState: "connecting",
+            setRemoteDescription: async () => {},
+            close() {
+                pcClosed++;
+            },
+        };
+        if (mode === "override-throw") {
+            api.webRtcManager.startStatsPolling = () => {
+                throw new Error("e2e stats boom");
+            };
+        } else {
+            Object.defineProperty(api.webRtcManager, "statsInterval", {
+                configurable: true,
+                get() {
+                    return null;
+                },
+                set() {
+                    throw new Error("e2e statsInterval boom");
+                },
+            });
+        }
+        const errors = [];
+        let started = 0;
+        api.onErrorMessage = (msg) => errors.push(msg);
+        api.onConnectionStarted = () => {
+            started++;
+        };
+
+        api.onReceiveMessage({
+            data: JSON.stringify({
+                setupComplete: {
+                    sessionId: "s-rtc-stats-iso",
+                    rtcSetupComplete: { answerSdp: "v=0\r\n" },
+                },
+            }),
+        });
+        await new Promise((r) => setImmediate(r));
+        await new Promise((r) => setImmediate(r));
+
+        assert.equal(started, 1, `${mode}: onConnectionStarted fired`);
+        assert.deepEqual(errors, [], `${mode}: no error reported`);
+        assert.equal(pcClosed, 0, `${mode}: pc not closed`);
+        assert.equal(timeouts.length, 1, `${mode}: connectTimer armed`);
+    }
+});

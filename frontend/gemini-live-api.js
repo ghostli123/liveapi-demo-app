@@ -2575,7 +2575,14 @@ class GeminiLiveAPI {
 
             // Start periodic bandwidth updates for WebSocket mode
             if (readErrorProp(this, "transportMode") !== "webrtc") {
-                this.updateBandwidthUsage();
+                try {
+                    const updateBandwidthUsage = this.updateBandwidthUsage;
+                    if (typeof updateBandwidthUsage === "function") {
+                        updateBandwidthUsage.call(this);
+                    }
+                } catch (error) {
+                    console.warn("Could not start bandwidth usage updates:", error);
+                }
             }
         } catch (error) {
             if (setupTimer !== null && setupTimer !== undefined) {

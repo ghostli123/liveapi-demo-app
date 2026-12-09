@@ -4471,9 +4471,17 @@ class G3RtcWebRtcManager {
         // once connected (see onconnectionstatechange above), and skipped if
         // the connection already connected or ended during setRemoteDescription.
         runWebRtcTeardownMethod(this, "clearConnectTimer");
-        this.startStatsPolling();
+        try {
+            const startStatsPolling = this.startStatsPolling;
+            if (typeof startStatsPolling === "function") {
+                startStatsPolling.call(this);
+            }
+        } catch (error) {
+            console.warn("[WebRTC] Could not start stats polling:", error);
+        }
 
         try {
+            if (this.pc !== pc) return;
             if (connectionState !== "connected" && !this.hasConnected) {
                 /** @type {ReturnType<typeof setTimeout> | null} */
                 let timer = null;
