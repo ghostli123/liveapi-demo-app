@@ -27396,3 +27396,335 @@ test("G3RtcWebRtcManager.completeSession() isolates optional startStatsPolling()
         assert.equal(timeouts.length, 1, `${mode}: connectTimer armed`);
     }
 });
+
+test("LiveVideoOutputManager.initMediaSource() clears matching video.src and unreadable state fields when setup throws", () => {
+    const makeHarness = ({
+        initialVideoSrc = "",
+        omitGetAttribute = false,
+        throwGetAttribute = false,
+        throwPause = false,
+        throwRemoveAttribute = false,
+        throwLoad = false,
+        throwAddEventListener = false,
+        srcSetterMode = "normal", // "normal" | "throw-no-store" | "store-then-throw"
+        oneShotVideoMethods = false,
+    } = {}) => {
+        const events = [];
+        const revoked = [];
+        const warnings = [];
+        let nextId = 1;
+        let currentSrc = initialVideoSrc;
+        let playCalls = 0;
+        let pauseCalls = 0;
+        let removeCalls = 0;
+        let loadCalls = 0;
+        const attrsRemoved = [];
+
+        const video = {
+            style: { display: "none" },
+            addEventListener() {},
+            play() {
+                playCalls++;
+                return Promise.resolve();
+            },
+        };
+        Object.defineProperty(video, "src", {
+            configurable: true,
+            get() {
+                return currentSrc;
+            },
+            set(v) {
+                if (srcSetterMode === "throw-no-store") {
+                    throw new Error("src setter no-store boom");
+                }
+                currentSrc = v;
+                events.push(`set-src:${v}`);
+                if (srcSetterMode === "store-then-throw") {
+                    throw new Error("src setter store-then-throw boom");
+                }
+            },
+        });
+
+        const defineMethod = (name, impl) => {
+            if (!oneShotVideoMethods) {
+                video[name] = impl;
+                return;
+            }
+            let reads = 0;
+            Object.defineProperty(video, name, {
+                configurable: true,
+                get() {
+                    reads++;
+                    if (reads > 1) throw new Error(`${name} double read`);
+                    return impl;
+                },
+            });
+        };
+
+        if (!omitGetAttribute) {
+            defineMethod("getAttribute", function (attr) {
+                assert.equal(this, video, "getAttribute receiver");
+                if (throwGetAttribute) throw new Error("getAttribute boom");
+                return attr === "src" ? currentSrc : null;
+            });
+        }
+        defineMethod("pause", function () {
+            assert.equal(this, video, "pause receiver");
+            pauseCalls++;
+            events.push("pause");
+            if (throwPause) throw new Error("pause boom");
+        });
+        defineMethod("removeAttribute", function (attr) {
+            assert.equal(this, video, "removeAttribute receiver");
+            removeCalls++;
+            attrsRemoved.push(attr);
+            events.push(`removeAttribute:${attr}`);
+            if (throwRemoveAttribute) throw new Error("removeAttribute boom");
+            if (attr === "src") currentSrc = "";
+        });
+        defineMethod("load", function () {
+            assert.equal(this, video, "load receiver");
+            loadCalls++;
+            events.push("load");
+            if (throwLoad) throw new Error("load boom");
+        });
+
+        class FakeMediaSource {
+            static isTypeSupported() {
+                return true;
+            }
+            addEventListener(type) {
+                if (throwAddEventListener && type === "error") {
+                    throw new Error("ms addEventListener boom");
+                }
+            }
+        }
+
+        const ctx = loadScript("live-media-manager.js", ["LiveVideoOutputManager"], {
+            console: {
+                log() {},
+                warn: (...args) => warnings.push(args),
+                error() {},
+            },
+            document: {
+                getElementById: (id) => (id === "video_player" ? video : null),
+            },
+            MediaSource: FakeMediaSource,
+            URL: {
+                createObjectURL: () => `blob:mse-${nextId++}`,
+                revokeObjectURL: (url) => {
+                    revoked.push(url);
+                    events.push(`revoke:${url}`);
+                },
+            },
+        });
+
+        return {
+            LiveVideoOutputManager: ctx.LiveVideoOutputManager,
+            video,
+            events,
+            revoked,
+            warnings,
+            attrsRemoved,
+            stats: () => ({
+                videoSrc: currentSrc,
+                playCalls,
+                pauseCalls,
+                removeCalls,
+                loadCalls,
+            }),
+        };
+    };
+
+    // 1. Throws inside/around attachVideoListeners() after video.src = objectUrl clear video.src
+    //    and call pause()/removeAttribute("src")/load() before revoking the blob URL.
+    for (const mode of [
+        "override-throw",
+        "getter-throw",
+        "non-function",
+        "attached-getter-throw",
+        "attached-setter-throw",
+    ]) {
+        const { LiveVideoOutputManager, events, revoked, attrsRemoved, stats } = makeHarness({
+            oneShotVideoMethods: mode === "override-throw",
+        });
+        const mgr = new LiveVideoOutputManager();
+        if (mode === "override-throw") {
+            mgr.attachVideoListeners = () => {
+                throw new Error("attachVideoListeners boom");
+            };
+        } else if (mode === "getter-throw") {
+            Object.defineProperty(mgr, "attachVideoListeners", {
+                configurable: true,
+                get() {
+                    throw new Error("attachVideoListeners getter boom");
+                },
+            });
+        } else if (mode === "non-function") {
+            mgr.attachVideoListeners = "not-a-fn";
+        } else if (mode === "attached-getter-throw") {
+            Object.defineProperty(mgr, "videoListenersAttached", {
+                configurable: true,
+                get() {
+                    throw new Error("videoListenersAttached getter boom");
+                },
+            });
+        } else {
+            Object.defineProperty(mgr, "videoListenersAttached", {
+                configurable: true,
+                get() {
+                    return false;
+                },
+                set() {
+                    throw new Error("videoListenersAttached setter boom");
+                },
+            });
+        }
+
+        assert.throws(() => mgr.initMediaSource());
+        assert.equal(mgr.mediaSource, null, `${mode}: mediaSource cleared`);
+        assert.equal(mgr.objectUrl, null, `${mode}: objectUrl cleared`);
+        assert.deepEqual(revoked, ["blob:mse-1"], `${mode}: blob URL revoked`);
+        assert.deepEqual(attrsRemoved, ["src"], `${mode}: src attribute removed`);
+        assert.deepEqual(stats(), {
+            videoSrc: "",
+            playCalls: 0,
+            pauseCalls: 1,
+            removeCalls: 1,
+            loadCalls: 1,
+        });
+        assert.deepEqual(
+            events,
+            ["set-src:blob:mse-1", "pause", "removeAttribute:src", "load", "revoke:blob:mse-1"],
+            `${mode}: detach runs before revoke`,
+        );
+    }
+
+    // 2. Fallback when video has no getAttribute, when getAttribute throws after src assignment,
+    //    or when pause()/removeAttribute()/load() throw individually.
+    for (const opts of [
+        { omitGetAttribute: true },
+        { throwGetAttribute: true },
+        { throwPause: true },
+        { throwRemoveAttribute: true },
+        { throwLoad: true },
+    ]) {
+        const { LiveVideoOutputManager, revoked, attrsRemoved, stats } = makeHarness(opts);
+        const mgr = new LiveVideoOutputManager();
+        mgr.attachVideoListeners = () => {
+            throw new Error("attach fail");
+        };
+        assert.throws(() => mgr.initMediaSource(), /attach fail/);
+        assert.equal(mgr.mediaSource, null);
+        assert.equal(mgr.objectUrl, null);
+        assert.deepEqual(revoked, ["blob:mse-1"]);
+        assert.deepEqual(attrsRemoved, ["src"]);
+        assert.equal(stats().pauseCalls, 1);
+        assert.equal(stats().removeCalls, 1);
+        assert.equal(stats().loadCalls, 1);
+        if (!opts.throwRemoveAttribute) {
+            assert.equal(stats().videoSrc, "");
+        }
+    }
+
+    // 3. Throwing before video.src assignment or non-storing video.src setter leaves unrelated video.src
+    //    alone; store-then-throw video.src setter cleans up video.src.
+    {
+        const before = makeHarness({
+            initialVideoSrc: "blob:existing",
+            throwAddEventListener: true,
+        });
+        const mgrBefore = new before.LiveVideoOutputManager();
+        assert.throws(() => mgrBefore.initMediaSource(), /ms addEventListener boom/);
+        assert.equal(before.stats().videoSrc, "blob:existing");
+        assert.equal(before.stats().pauseCalls, 0);
+        assert.equal(before.stats().removeCalls, 0);
+        assert.equal(before.stats().loadCalls, 0);
+        assert.deepEqual(before.revoked, ["blob:mse-1"]);
+
+        const noStore = makeHarness({
+            initialVideoSrc: "blob:existing",
+            srcSetterMode: "throw-no-store",
+        });
+        const mgrNoStore = new noStore.LiveVideoOutputManager();
+        assert.throws(() => mgrNoStore.initMediaSource(), /src setter no-store boom/);
+        assert.equal(noStore.stats().videoSrc, "blob:existing");
+        assert.equal(noStore.stats().pauseCalls, 0);
+        assert.equal(noStore.stats().removeCalls, 0);
+        assert.equal(noStore.stats().loadCalls, 0);
+        assert.deepEqual(noStore.revoked, ["blob:mse-1"]);
+
+        const storeThrow = makeHarness({ srcSetterMode: "store-then-throw" });
+        const mgrStoreThrow = new storeThrow.LiveVideoOutputManager();
+        assert.throws(() => mgrStoreThrow.initMediaSource(), /src setter store-then-throw boom/);
+        assert.equal(storeThrow.stats().videoSrc, "");
+        assert.equal(storeThrow.stats().pauseCalls, 1);
+        assert.equal(storeThrow.stats().removeCalls, 1);
+        assert.equal(storeThrow.stats().loadCalls, 1);
+        assert.deepEqual(storeThrow.revoked, ["blob:mse-1"]);
+    }
+
+    // 4. Re-entrant attachVideoListeners() that replaces the stream and then throws preserves the new stream.
+    {
+        const { LiveVideoOutputManager, revoked, stats } = makeHarness();
+        const mgr = new LiveVideoOutputManager();
+        let replaced = false;
+        mgr.attachVideoListeners = () => {
+            if (!replaced) {
+                replaced = true;
+                mgr.attachVideoListeners = () => {};
+                mgr.initMediaSource();
+                throw new Error("stale attach boom");
+            }
+        };
+        assert.throws(() => mgr.initMediaSource(), /stale attach boom/);
+        assert.equal(mgr.objectUrl, "blob:mse-2");
+        assert.notEqual(mgr.mediaSource, null);
+        assert.equal(stats().videoSrc, "blob:mse-2");
+        assert.equal(stats().pauseCalls, 0);
+        assert.equal(stats().removeCalls, 0);
+        assert.equal(stats().loadCalls, 0);
+        assert.equal(stats().playCalls, 1);
+        assert.ok(revoked.every((u) => u === "blob:mse-1"), "replacement blob URL not revoked");
+    }
+
+    // 5. Throwing mediaSource and objectUrl getters in catch still clear both backing fields via writeTeardownField.
+    {
+        const { LiveVideoOutputManager, revoked, stats } = makeHarness();
+        const mgr = new LiveVideoOutputManager();
+        let storedMs = null;
+        let storedUrl = null;
+        let failReads = false;
+        Object.defineProperty(mgr, "mediaSource", {
+            configurable: true,
+            get() {
+                if (failReads) throw new Error("mediaSource getter boom");
+                return storedMs;
+            },
+            set(v) {
+                storedMs = v;
+            },
+        });
+        Object.defineProperty(mgr, "objectUrl", {
+            configurable: true,
+            get() {
+                if (failReads) throw new Error("objectUrl getter boom");
+                return storedUrl;
+            },
+            set(v) {
+                storedUrl = v;
+            },
+        });
+        mgr.attachVideoListeners = () => {
+            failReads = true;
+            throw new Error("attach boom with unreadable fields");
+        };
+        assert.throws(() => mgr.initMediaSource(), /attach boom with unreadable fields/);
+        assert.equal(storedMs, null, "mediaSource backing field cleared despite throwing getter");
+        assert.equal(storedUrl, null, "objectUrl backing field cleared despite throwing getter");
+        assert.equal(stats().videoSrc, "");
+        assert.equal(stats().removeCalls, 1);
+        assert.equal(stats().loadCalls, 1);
+        assert.deepEqual(revoked, ["blob:mse-1"]);
+    }
+});

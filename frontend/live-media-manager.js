@@ -2848,6 +2848,48 @@ function revokeObjectUrl(url) {
 }
 
 /**
+ * Stops playback and removes the `src` attribute when `video` still points at
+ * `objectUrl`, suppressing DOM errors so player reset and setup rollback finish.
+ * @param {HTMLVideoElement | null} video
+ * @param {string | null | undefined} objectUrl
+ * @param {boolean} clearOnReadError
+ * @param {string} logPrefix
+ */
+function clearMatchingVideoSrc(video, objectUrl, clearOnReadError, logPrefix) {
+    if (!video || !objectUrl) return;
+    let hasMatchingSrc = clearOnReadError;
+    try {
+        const getAttribute = video.getAttribute;
+        hasMatchingSrc =
+            typeof getAttribute === "function"
+                ? getAttribute.call(video, "src") === objectUrl
+                : video.src === objectUrl;
+    } catch (e) {
+        console.warn(`${logPrefix} video src check warning:`, e);
+    }
+    if (!hasMatchingSrc) return;
+    try {
+        const pause = video.pause;
+        if (typeof pause === "function") pause.call(video);
+    } catch (e) {
+        console.warn(`${logPrefix} video pause warning:`, e);
+    }
+    try {
+        // Not `src = ""`, which makes Firefox try to load the page as media.
+        const removeAttribute = video.removeAttribute;
+        if (typeof removeAttribute === "function") removeAttribute.call(video, "src");
+    } catch (e) {
+        console.warn(`${logPrefix} video removeAttribute warning:`, e);
+    }
+    try {
+        const load = video.load;
+        if (typeof load === "function") load.call(video);
+    } catch (e) {
+        console.warn(`${logPrefix} video load warning:`, e);
+    }
+}
+
+/**
  * Resolves the available MediaSource constructor (`ManagedMediaSource` first
  * for Safari/iOS, then `MediaSource`) from `window` or `globalThis`.
  * @returns {typeof MediaSource | null}
@@ -3055,8 +3097,14 @@ class LiveVideoOutputManager {
 
         const mediaSource = new MediaSourceClass();
         const objectUrl = URL.createObjectURL(mediaSource);
+        let mediaSourceAttempted = false;
+        let objectUrlAttempted = false;
+        let videoSrcAttempted = false;
+        let videoSrcAssigned = false;
         try {
+            mediaSourceAttempted = true;
             this.mediaSource = mediaSource;
+            objectUrlAttempted = true;
             this.objectUrl = objectUrl;
             mediaSource.addEventListener('sourceopen', () => {
                 try {
@@ -3098,18 +3146,39 @@ class LiveVideoOutputManager {
             } catch (e) {
                 console.warn("initMediaSource video style warning:", e);
             }
+            videoSrcAttempted = true;
             video.src = objectUrl;
+            videoSrcAssigned = true;
             this.attachVideoListeners(video);
         } catch (e) {
-            try {
-                if (this.mediaSource === mediaSource) this.mediaSource = null;
-            } catch {
-                // Best effort; still clear objectUrl and revoke below.
+            if (mediaSourceAttempted) {
+                let clearMediaSource = true;
+                try {
+                    clearMediaSource = this.mediaSource === mediaSource;
+                } catch {
+                    // Best effort: getter threw after assignment, so clear below.
+                }
+                if (clearMediaSource) {
+                    writeTeardownField(() => {
+                        this.mediaSource = null;
+                    });
+                }
             }
-            try {
-                if (this.objectUrl === objectUrl) this.objectUrl = null;
-            } catch {
-                // Best effort; still revoke objectUrl below.
+            if (objectUrlAttempted) {
+                let clearObjectUrl = true;
+                try {
+                    clearObjectUrl = this.objectUrl === objectUrl;
+                } catch {
+                    // Best effort: getter threw after assignment, so clear below.
+                }
+                if (clearObjectUrl) {
+                    writeTeardownField(() => {
+                        this.objectUrl = null;
+                    });
+                }
+            }
+            if (videoSrcAttempted) {
+                clearMatchingVideoSrc(video, objectUrl, videoSrcAssigned, "initMediaSource");
             }
             revokeObjectUrl(objectUrl);
             throw e;
@@ -3845,39 +3914,7 @@ class LiveVideoOutputManager {
             // Ending the stream doesn't stop playback: without this, the
             // buffered tail keeps playing, sound included, after Disconnect.
             // A WebRTC stream is on srcObject, which the WebRTC manager clears.
-            let hasMatchingSrc = false;
-            if (objectUrl) {
-                try {
-                    const getAttribute = video.getAttribute;
-                    hasMatchingSrc =
-                        typeof getAttribute === "function"
-                            ? getAttribute.call(video, "src") === objectUrl
-                            : video.src === objectUrl;
-                } catch (e) {
-                    console.warn("resetPlayer video src check warning:", e);
-                }
-            }
-            if (hasMatchingSrc) {
-                try {
-                    const pause = video.pause;
-                    if (typeof pause === "function") pause.call(video);
-                } catch (e) {
-                    console.warn("resetPlayer video pause warning:", e);
-                }
-                try {
-                    // Not `src = ""`, which makes Firefox try to load the page as media.
-                    const removeAttribute = video.removeAttribute;
-                    if (typeof removeAttribute === "function") removeAttribute.call(video, "src");
-                } catch (e) {
-                    console.warn("resetPlayer video removeAttribute warning:", e);
-                }
-                try {
-                    const load = video.load;
-                    if (typeof load === "function") load.call(video);
-                } catch (e) {
-                    console.warn("resetPlayer video load warning:", e);
-                }
-            }
+            clearMatchingVideoSrc(video, objectUrl, false, "resetPlayer");
         }
         revokeObjectUrl(objectUrl);
         // Derived from the ended stream's stalls; the next one starts fresh.
