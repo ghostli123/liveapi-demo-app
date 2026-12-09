@@ -2141,15 +2141,27 @@ class MicLevelMeter {
         writeTeardownField(() => {
             this.stopping = true;
         });
+        const fallbackEmitLevel = MicLevelMeter.prototype._emitLevel;
+        /** @type {unknown} */
+        let calledEmitLevel = null;
         try {
             const emitLevel = /** @type {unknown} */ (this._emitLevel);
             if (typeof emitLevel === "function") {
+                calledEmitLevel = emitLevel;
                 emitLevel.call(this, 0);
-            } else {
-                MicLevelMeter.prototype._emitLevel.call(this, 0);
+            } else if (typeof fallbackEmitLevel === "function") {
+                calledEmitLevel = fallbackEmitLevel;
+                fallbackEmitLevel.call(this, 0);
             }
         } catch (error) {
             console.error("Error in MicLevelMeter stop:", error);
+            if (calledEmitLevel !== fallbackEmitLevel && typeof fallbackEmitLevel === "function") {
+                try {
+                    fallbackEmitLevel.call(this, 0);
+                } catch (fallbackError) {
+                    console.error("Error in MicLevelMeter stop:", fallbackError);
+                }
+            }
         } finally {
             stoppingMicLevelMeters.delete(this);
             writeTeardownField(() => {
@@ -4495,7 +4507,15 @@ class G3RtcWebRtcManager {
         } catch (error) {
             console.warn("[WebRTC] Error looking up video_player:", error);
         }
-        const remoteStream = videoEl ? this.remoteStream : null;
+        /** @type {MediaStream | null} */
+        let remoteStream = null;
+        if (videoEl) {
+            try {
+                remoteStream = this.remoteStream;
+            } catch (error) {
+                console.warn("[WebRTC] Error reading remoteStream:", error);
+            }
+        }
         if (videoEl && remoteStream) {
             try {
                 // Not `src = ""`, which makes Firefox try to load the page as media.

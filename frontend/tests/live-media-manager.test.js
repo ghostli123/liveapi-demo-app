@@ -28260,3 +28260,216 @@ test("LiveVideoOutputManager sourceopen clears partial MSE state on failure and 
         }
     }
 });
+
+test("MicLevelMeter.stop() falls back to prototype _emitLevel(0) and completeSession() isolates remoteStream reads", async () => {
+    // 1. MicLevelMeter.stop(): throwing _emitLevel override or getter falls back to prototype._emitLevel(0)
+    //    without double-running the prototype when the prototype itself throws.
+    {
+        const errors = [];
+        const { MicLevelMeter } = loadScript("live-media-manager.js", ["MicLevelMeter"], {
+            console: {
+                log() {},
+                warn() {},
+                error(...args) {
+                    errors.push(args.map(String).join(" "));
+                },
+            },
+        });
+
+        // 1a. Throwing instance override falls back to prototype._emitLevel(0).
+        const overrideLevels = [];
+        let overrideCalls = 0;
+        const meterOverride = new MicLevelMeter((level) => overrideLevels.push(level));
+        meterOverride._emitLevel = function () {
+            overrideCalls++;
+            throw new Error("override _emitLevel boom");
+        };
+        assert.doesNotThrow(() => meterOverride.stop());
+        assert.equal(overrideCalls, 1);
+        assert.deepStrictEqual(overrideLevels, [0]);
+        assert.equal(meterOverride.stopping, false);
+        assert.ok(errors.some((e) => e.includes("override _emitLevel boom")));
+
+        // 1b. Throwing _emitLevel getter falls back to prototype._emitLevel(0).
+        const getterLevels = [];
+        const meterGetter = new MicLevelMeter((level) => getterLevels.push(level));
+        Object.defineProperty(meterGetter, "_emitLevel", {
+            configurable: true,
+            get() {
+                throw new Error("_emitLevel getter boom");
+            },
+        });
+        assert.doesNotThrow(() => meterGetter.stop());
+        assert.deepStrictEqual(getterLevels, [0]);
+        assert.equal(meterGetter.stopping, false);
+        assert.ok(errors.some((e) => e.includes("_emitLevel getter boom")));
+
+        // 1c. Throwing prototype _emitLevel (via throwing onLevel) is NOT double-invoked.
+        let protoOnLevelCalls = 0;
+        const meterProtoThrow = new MicLevelMeter(() => {
+            protoOnLevelCalls++;
+            throw new Error("onLevel boom");
+        });
+        const errorsBeforeProto = errors.length;
+        assert.doesNotThrow(() => meterProtoThrow.stop());
+        assert.equal(protoOnLevelCalls, 1, "prototype _emitLevel must not run twice when it throws");
+        assert.equal(errors.length - errorsBeforeProto, 1);
+        assert.equal(meterProtoThrow.stopping, false);
+
+        // 1d. Both override and fallback throwing are caught cleanly and stopping resets.
+        let bothFallbackCalls = 0;
+        const meterBothThrow = new MicLevelMeter(() => {
+            bothFallbackCalls++;
+            throw new Error("fallback onLevel boom");
+        });
+        meterBothThrow._emitLevel = () => {
+            throw new Error("first override boom");
+        };
+        assert.doesNotThrow(() => meterBothThrow.stop());
+        assert.equal(bothFallbackCalls, 1);
+        assert.equal(meterBothThrow.stopping, false);
+        // Subsequent stop() still runs (stoppingMicLevelMeters cleaned up in finally).
+        const recoveredLevels = [];
+        meterBothThrow.onLevel = (level) => recoveredLevels.push(level);
+        assert.doesNotThrow(() => meterBothThrow.stop());
+        assert.deepStrictEqual(recoveredLevels, [0]);
+
+        // 1e. Working custom _emitLevel override is preserved with a single property read.
+        const customLevels = [];
+        const baseLevels = [];
+        const meterCustom = new MicLevelMeter((level) => baseLevels.push(level));
+        let emitReads = 0;
+        Object.defineProperty(meterCustom, "_emitLevel", {
+            configurable: true,
+            get() {
+                emitReads++;
+                return function (level) {
+                    assert.equal(this, meterCustom);
+                    customLevels.push(level);
+                };
+            },
+        });
+        assert.doesNotThrow(() => meterCustom.stop());
+        assert.equal(emitReads, 1);
+        assert.deepStrictEqual(customLevels, [0]);
+        assert.deepStrictEqual(baseLevels, []);
+
+        // 1f. Re-entrant stop() inside a throwing _emitLevel override does not recurse and still resets to 0 once.
+        const reentrantLevels = [];
+        let reentrantOverrideCalls = 0;
+        const meterReentrant = new MicLevelMeter((level) => reentrantLevels.push(level));
+        meterReentrant._emitLevel = function () {
+            reentrantOverrideCalls++;
+            this.stop();
+            throw new Error("reentrant override boom");
+        };
+        assert.doesNotThrow(() => meterReentrant.stop());
+        assert.equal(reentrantOverrideCalls, 1);
+        assert.deepStrictEqual(reentrantLevels, [0]);
+        assert.equal(meterReentrant.stopping, false);
+    }
+
+    // 2. G3RtcWebRtcManager.completeSession(): throwing this.remoteStream getter warns and skips
+    //    video attachment without rejecting completeSession() or skipping startStatsPolling()/connectTimer.
+    {
+        const warnings = [];
+        let nextTimerId = 1;
+        const timeouts = new Map();
+        const intervals = new Map();
+        const { G3RtcWebRtcManager } = loadScript("live-media-manager.js", ["G3RtcWebRtcManager"], {
+            setTimeout(fn) {
+                const id = nextTimerId++;
+                timeouts.set(id, fn);
+                return id;
+            },
+            clearTimeout(id) {
+                timeouts.delete(id);
+            },
+            setInterval(fn) {
+                const id = nextTimerId++;
+                intervals.set(id, fn);
+                return id;
+            },
+            clearInterval(id) {
+                intervals.delete(id);
+            },
+            console: {
+                log() {},
+                warn(...args) {
+                    warnings.push(args.map(String).join(" "));
+                },
+                error() {},
+            },
+        });
+
+        let removedSrc = 0;
+        let played = 0;
+        const videoEl = {
+            srcObject: "existing-stream",
+            removeAttribute() {
+                removedSrc++;
+            },
+            play() {
+                played++;
+                return Promise.resolve();
+            },
+        };
+
+        // 2a. Connecting state: completeSession resolves, starts stats polling, and arms connectTimer.
+        const rtcConnecting = new G3RtcWebRtcManager(null);
+        let failedCount = 0;
+        rtcConnecting.onConnectionFailed = () => {
+            failedCount++;
+            rtcConnecting.close();
+        };
+        rtcConnecting.videoPlayerElement = videoEl;
+        rtcConnecting.pc = {
+            connectionState: "connecting",
+            setRemoteDescription: async () => {},
+            getStats: async () => new Map(),
+            close() {},
+        };
+        Object.defineProperty(rtcConnecting, "remoteStream", {
+            configurable: true,
+            get() {
+                throw new Error("remoteStream getter boom");
+            },
+        });
+
+        await assert.doesNotReject(() => rtcConnecting.completeSession("v=0\r\n"));
+        assert.equal(removedSrc, 0, "videoEl.removeAttribute skipped when remoteStream read fails");
+        assert.equal(videoEl.srcObject, "existing-stream", "videoEl.srcObject untouched");
+        assert.equal(played, 0, "videoEl.play skipped");
+        assert.ok(rtcConnecting.statsInterval !== null, "startStatsPolling still armed");
+        assert.ok(rtcConnecting.connectTimer !== null, "connectTimer still armed");
+        assert.ok(warnings.some((w) => w.includes("[WebRTC] Error reading remoteStream:")));
+
+        // Firing connectTimer still triggers _failConnection cleanly.
+        const connectTimerFn = timeouts.get(rtcConnecting.connectTimer);
+        assert.equal(typeof connectTimerFn, "function");
+        connectTimerFn();
+        assert.equal(failedCount, 1);
+        assert.equal(rtcConnecting.statsInterval, null);
+        assert.equal(rtcConnecting.connectTimer, null);
+
+        // 2b. Connected state: completeSession resolves, starts stats polling, and does not arm connectTimer.
+        const rtcConnected = new G3RtcWebRtcManager(null);
+        rtcConnected.videoPlayerElement = videoEl;
+        rtcConnected.pc = {
+            connectionState: "connected",
+            setRemoteDescription: async () => {},
+            getStats: async () => new Map(),
+            close() {},
+        };
+        Object.defineProperty(rtcConnected, "remoteStream", {
+            configurable: true,
+            get() {
+                throw new Error("remoteStream connected boom");
+            },
+        });
+        await assert.doesNotReject(() => rtcConnected.completeSession("v=0\r\n"));
+        assert.ok(rtcConnected.statsInterval !== null, "startStatsPolling armed when connected");
+        assert.equal(rtcConnected.connectTimer, null, "connectTimer not armed when already connected");
+        rtcConnected.close();
+    }
+});
