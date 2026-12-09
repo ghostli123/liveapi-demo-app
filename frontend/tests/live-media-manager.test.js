@@ -24455,3 +24455,542 @@ test("LiveFrameSource._attach() falls back to prototype _detach() on endedTrack 
         assert.deepEqual(endedCalls, [endedTrack]);
     }
 });
+
+test("connectMicrophone, initiateSession, and LiveFrameSource._attach fall back to prototype teardown on broken overrides", async () => {
+    const makeTrack = (kind = "audio", extra = {}) => ({
+        kind,
+        readyState: "live",
+        stopped: 0,
+        addEventListener() {},
+        stop() {
+            this.stopped++;
+            this.readyState = "ended";
+        },
+        ...extra,
+    });
+    const makeStream = (...tracks) => ({
+        getTracks: () => tracks,
+        getAudioTracks: () => tracks.filter((t) => t.kind === "audio"),
+        getVideoTracks: () => tracks.filter((t) => t.kind === "video"),
+    });
+    const applyOverride = (obj, prop, mode) => {
+        if (mode === "throw") {
+            obj[prop] = () => {
+                throw new Error(`${prop} override boom`);
+            };
+        } else if (mode === "getter-throw") {
+            Object.defineProperty(obj, prop, {
+                configurable: true,
+                get() {
+                    throw new Error(`${prop} getter boom`);
+                },
+            });
+        } else {
+            obj[prop] = null;
+        }
+    };
+
+    // 1. LiveAudioInputManager.connectMicrophone(): broken _releaseConnectResources & disconnectMicrophone overrides
+    //    still close AudioContext, stop mic stream, and preserve the original error / superseded return.
+    for (const mode of ["throw", "getter-throw", "non-fn"]) {
+        // 1a. Throwing this.audioContext setter closes audioContext once via prototype fallback.
+        {
+            const closedContexts = [];
+            const { LiveAudioInputManager } = loadScript("live-media-manager.js", ["LiveAudioInputManager"], {
+                AudioContext: class {
+                    constructor() {
+                        this.state = "running";
+                        this.closed = 0;
+                    }
+                    close() {
+                        this.closed++;
+                        this.state = "closed";
+                        closedContexts.push(this);
+                        return Promise.resolve();
+                    }
+                },
+                navigator: { mediaDevices: { getUserMedia: async () => makeStream() } },
+                console: { log() {}, warn() {}, error() {} },
+            });
+            const mgr = new LiveAudioInputManager();
+            Object.defineProperty(mgr, "audioContext", {
+                configurable: true,
+                get() {
+                    return null;
+                },
+                set(v) {
+                    if (v !== null) throw new Error("audioContext setter boom");
+                },
+            });
+            applyOverride(mgr, "_releaseConnectResources", mode);
+            await assert.rejects(() => mgr.connectMicrophone(), /audioContext setter boom/, mode);
+            assert.equal(closedContexts.length, 1, mode);
+            assert.equal(closedContexts[0].closed, 1, mode);
+        }
+
+        // 1b. Superseded getUserMedia rejection resolves quietly and closes audioContext once.
+        {
+            const closedContexts = [];
+            let rejectPrompt;
+            const { LiveAudioInputManager } = loadScript("live-media-manager.js", ["LiveAudioInputManager"], {
+                AudioContext: class {
+                    constructor() {
+                        this.state = "running";
+                        this.closed = 0;
+                    }
+                    close() {
+                        this.closed++;
+                        this.state = "closed";
+                        closedContexts.push(this);
+                        return Promise.resolve();
+                    }
+                },
+                navigator: {
+                    mediaDevices: {
+                        getUserMedia: () =>
+                            new Promise((_, reject) => {
+                                rejectPrompt = reject;
+                            }),
+                    },
+                },
+                console: { log() {}, warn() {}, error() {} },
+            });
+            const mgr = new LiveAudioInputManager();
+            applyOverride(mgr, "_releaseConnectResources", mode);
+            const p = mgr.connectMicrophone();
+            mgr.generation++;
+            rejectPrompt(new Error("permission denied"));
+            await p;
+            assert.equal(closedContexts.length, 1, mode);
+            assert.equal(closedContexts[0].closed, 1, mode);
+        }
+
+        // 1c. Superseded getUserMedia grant resolves quietly, closes audioContext, and stops mic stream.
+        {
+            const closedContexts = [];
+            const track = makeTrack("audio");
+            let resolvePrompt;
+            const { LiveAudioInputManager } = loadScript("live-media-manager.js", ["LiveAudioInputManager"], {
+                AudioContext: class {
+                    constructor() {
+                        this.state = "running";
+                        this.closed = 0;
+                    }
+                    close() {
+                        this.closed++;
+                        this.state = "closed";
+                        closedContexts.push(this);
+                        return Promise.resolve();
+                    }
+                },
+                navigator: {
+                    mediaDevices: {
+                        getUserMedia: () =>
+                            new Promise((resolve) => {
+                                resolvePrompt = resolve;
+                            }),
+                    },
+                },
+                console: { log() {}, warn() {}, error() {} },
+            });
+            const mgr = new LiveAudioInputManager();
+            applyOverride(mgr, "_releaseConnectResources", mode);
+            const p = mgr.connectMicrophone();
+            mgr.generation++;
+            resolvePrompt(makeStream(track));
+            await p;
+            assert.equal(closedContexts.length, 1, mode);
+            assert.equal(closedContexts[0].closed, 1, mode);
+            assert.equal(track.stopped, 1, mode);
+            assert.equal(track.readyState, "ended", mode);
+        }
+
+        // 1d. Throwing this.generation getter after getUserMedia and throwing this.stream setter release resources.
+        {
+            const closedContexts = [];
+            const track = makeTrack("audio");
+            let genReads = 0;
+            const { LiveAudioInputManager } = loadScript("live-media-manager.js", ["LiveAudioInputManager"], {
+                AudioContext: class {
+                    constructor() {
+                        this.state = "running";
+                        this.closed = 0;
+                    }
+                    close() {
+                        this.closed++;
+                        this.state = "closed";
+                        closedContexts.push(this);
+                        return Promise.resolve();
+                    }
+                },
+                navigator: {
+                    mediaDevices: {
+                        getUserMedia: async () => makeStream(track),
+                    },
+                },
+                console: { log() {}, warn() {}, error() {} },
+            });
+            const mgr = new LiveAudioInputManager();
+            Object.defineProperty(mgr, "generation", {
+                configurable: true,
+                get() {
+                    genReads++;
+                    if (genReads >= 3) throw new Error("gen after mic boom");
+                    return 0;
+                },
+                set() {},
+            });
+            applyOverride(mgr, "_releaseConnectResources", mode);
+            await assert.rejects(() => mgr.connectMicrophone(), /gen after mic boom/, mode);
+            assert.equal(closedContexts.length, 1, mode);
+            assert.equal(track.stopped, 1, mode);
+        }
+
+        {
+            const closedContexts = [];
+            const track = makeTrack("audio");
+            const { LiveAudioInputManager } = loadScript("live-media-manager.js", ["LiveAudioInputManager"], {
+                AudioContext: class {
+                    constructor() {
+                        this.state = "running";
+                        this.closed = 0;
+                    }
+                    close() {
+                        this.closed++;
+                        this.state = "closed";
+                        closedContexts.push(this);
+                        return Promise.resolve();
+                    }
+                },
+                navigator: {
+                    mediaDevices: {
+                        getUserMedia: async () => makeStream(track),
+                    },
+                },
+                console: { log() {}, warn() {}, error() {} },
+            });
+            const mgr = new LiveAudioInputManager();
+            Object.defineProperty(mgr, "stream", {
+                configurable: true,
+                get() {
+                    return null;
+                },
+                set(v) {
+                    if (v !== null) throw new Error("stream setter boom");
+                },
+            });
+            applyOverride(mgr, "_releaseConnectResources", mode);
+            await assert.rejects(() => mgr.connectMicrophone(), /stream setter boom/, mode);
+            assert.equal(closedContexts.length, 1, mode);
+            assert.equal(track.stopped, 1, mode);
+        }
+
+        // 1e. cleanupOnFailure() with broken disconnectMicrophone and _releaseConnectResources overrides
+        //     still closes audioContext, stops mic stream, clears state, and preserves addModule error.
+        {
+            const closedContexts = [];
+            const track = makeTrack("audio");
+            const { LiveAudioInputManager } = loadScript("live-media-manager.js", ["LiveAudioInputManager"], {
+                AudioContext: class {
+                    constructor() {
+                        this.state = "running";
+                        this.closed = 0;
+                        this.audioWorklet = {
+                            addModule: async () => {
+                                applyOverride(mgr, "disconnectMicrophone", mode);
+                                applyOverride(mgr, "_releaseConnectResources", mode);
+                                throw new Error("addModule failed");
+                            },
+                        };
+                    }
+                    close() {
+                        this.closed++;
+                        this.state = "closed";
+                        closedContexts.push(this);
+                        return Promise.resolve();
+                    }
+                },
+                navigator: {
+                    mediaDevices: {
+                        getUserMedia: async () => makeStream(track),
+                    },
+                },
+                console: { log() {}, warn() {}, error() {} },
+            });
+            const mgr = new LiveAudioInputManager();
+            await assert.rejects(() => mgr.connectMicrophone(), /addModule failed/, mode);
+            assert.equal(closedContexts.length, 1, mode);
+            assert.equal(closedContexts[0].closed, 1, mode);
+            assert.equal(track.stopped, 1, mode);
+            assert.equal(mgr.stream, null, mode);
+            assert.equal(mgr.audioContext, null, mode);
+        }
+
+        // 1f. cleanupOnFailure() with silent stream setter and broken _releaseConnectResources override
+        //     falls back to prototype _releaseConnectResources and stops the local stream.
+        {
+            const closedContexts = [];
+            const track = makeTrack("audio");
+            const { LiveAudioInputManager } = loadScript("live-media-manager.js", ["LiveAudioInputManager"], {
+                AudioContext: class {
+                    constructor() {
+                        this.state = "running";
+                        this.closed = 0;
+                        this.audioWorklet = {
+                            addModule: async () => {
+                                throw new Error("addModule failed with silent stream");
+                            },
+                        };
+                    }
+                    close() {
+                        this.closed++;
+                        this.state = "closed";
+                        closedContexts.push(this);
+                        return Promise.resolve();
+                    }
+                },
+                navigator: {
+                    mediaDevices: {
+                        getUserMedia: async () => makeStream(track),
+                    },
+                },
+                console: { log() {}, warn() {}, error() {} },
+            });
+            const mgr = new LiveAudioInputManager();
+            Object.defineProperty(mgr, "stream", {
+                configurable: true,
+                get() {
+                    return null;
+                },
+                set() {},
+            });
+            applyOverride(mgr, "_releaseConnectResources", mode);
+            await assert.rejects(() => mgr.connectMicrophone(), /addModule failed with silent stream/, mode);
+            assert.equal(closedContexts.length, 1, mode);
+            assert.equal(closedContexts[0].closed, 1, mode);
+            assert.equal(track.stopped, 1, mode);
+        }
+    }
+
+    // 1g. Prototype _releaseConnectResources itself throwing is not double-invoked.
+    {
+        let protoCalls = 0;
+        const { LiveAudioInputManager } = loadScript("live-media-manager.js", ["LiveAudioInputManager"], {
+            AudioContext: class {
+                constructor() {
+                    this.state = "running";
+                }
+                close() {
+                    return Promise.resolve();
+                }
+            },
+            navigator: {
+                mediaDevices: {
+                    getUserMedia: async () => {
+                        throw new Error("gum failed");
+                    },
+                },
+            },
+            console: { log() {}, warn() {}, error() {} },
+        });
+        LiveAudioInputManager.prototype._releaseConnectResources = function () {
+            protoCalls++;
+            throw new Error("proto release boom");
+        };
+        const mgr = new LiveAudioInputManager();
+        await assert.rejects(() => mgr.connectMicrophone(), /gum failed/);
+        assert.equal(protoCalls, 1);
+    }
+
+    // 2. G3RtcWebRtcManager.initiateSession() catch: broken close overrides fall back to prototype.close,
+    //    clearing senders, remoteStream, onSendersDropped waiters, videoEl.srcObject, metrics, and #webrtc-state.
+    for (const mode of ["throw", "getter-throw", "non-fn"]) {
+        const domText = new Map();
+        const createdPcs = [];
+        const createdChannels = [];
+        const videoEl = { srcObject: { id: "stale-remote" } };
+        let rtc;
+        const { G3RtcWebRtcManager } = loadScript("live-media-manager.js", ["G3RtcWebRtcManager"], {
+            randomId: () => "group-1",
+            RTCPeerConnection: class {
+                constructor() {
+                    this.closed = 0;
+                    createdPcs.push(this);
+                }
+                createDataChannel() {
+                    const dc = {
+                        closed: 0,
+                        close() {
+                            this.closed++;
+                        },
+                    };
+                    createdChannels.push(dc);
+                    return dc;
+                }
+                addTransceiver(kind) {
+                    return { sender: { kind, replaceTrack: async () => {} }, receiver: { track: { kind } } };
+                }
+                async setLocalDescription() {
+                    applyOverride(rtc, "close", mode);
+                    throw new Error("setLocalDescription boom");
+                }
+                close() {
+                    this.closed++;
+                }
+            },
+            MediaStream: class {
+                constructor() {
+                    this.id = "remote-1";
+                }
+                addTrack() {}
+            },
+            document: {
+                getElementById: (id) => ({
+                    set textContent(v) {
+                        domText.set(id, v);
+                    },
+                }),
+            },
+            clearInterval() {},
+            clearTimeout() {},
+            console: { log() {}, warn() {}, error() {} },
+        });
+        rtc = new G3RtcWebRtcManager(videoEl);
+        let waiterFired = 0;
+        rtc.onSendersDropped.add(() => {
+            waiterFired++;
+        });
+        await assert.rejects(() => rtc.initiateSession({ wantsVideo: true }), /setLocalDescription boom/, mode);
+        assert.equal(createdPcs.length, 1, mode);
+        assert.equal(createdPcs[0].closed, 1, mode);
+        assert.equal(createdChannels.length, 1, mode);
+        assert.equal(createdChannels[0].closed, 1, mode);
+        assert.equal(rtc.pc, null, mode);
+        assert.equal(rtc.dataChannel, null, mode);
+        assert.equal(rtc.audioSender, null, mode);
+        assert.equal(rtc.videoSender, null, mode);
+        assert.equal(rtc.remoteStream, null, mode);
+        assert.equal(waiterFired, 1, mode);
+        assert.equal(videoEl.srcObject, null, mode);
+        assert.equal(domText.get("webrtc-fps"), "--", mode);
+        assert.equal(domText.get("webrtc-packet-loss"), "0", mode);
+        assert.equal(domText.get("webrtc-state"), "closed", mode);
+    }
+
+    // 2b. Prototype close() itself throwing is not double-invoked and local pc/dataChannel still close once.
+    {
+        const createdPcs = [];
+        const createdChannels = [];
+        let protoCloseCalls = 0;
+        const { G3RtcWebRtcManager } = loadScript("live-media-manager.js", ["G3RtcWebRtcManager"], {
+            randomId: () => "group-1",
+            RTCPeerConnection: class {
+                constructor() {
+                    this.closed = 0;
+                    createdPcs.push(this);
+                }
+                createDataChannel() {
+                    const dc = {
+                        closed: 0,
+                        close() {
+                            this.closed++;
+                        },
+                    };
+                    createdChannels.push(dc);
+                    return dc;
+                }
+                addTransceiver(kind) {
+                    return { sender: { kind, replaceTrack: async () => {} }, receiver: { track: { kind } } };
+                }
+                async setLocalDescription() {
+                    throw new Error("sld boom proto close");
+                }
+                close() {
+                    this.closed++;
+                }
+            },
+            MediaStream: class {
+                constructor() {
+                    this.id = "remote-1";
+                }
+                addTrack() {}
+            },
+            document: { getElementById: () => null },
+            console: { log() {}, warn() {}, error() {} },
+        });
+        const origProtoClose = G3RtcWebRtcManager.prototype.close;
+        let firstCall = true;
+        G3RtcWebRtcManager.prototype.close = function (...args) {
+            if (firstCall) {
+                firstCall = false;
+                return origProtoClose.apply(this, args);
+            }
+            protoCloseCalls++;
+            throw new Error("proto close boom");
+        };
+        const rtc = new G3RtcWebRtcManager(null);
+        await assert.rejects(() => rtc.initiateSession({ wantsVideo: true }), /sld boom proto close/);
+        assert.equal(protoCloseCalls, 1);
+        assert.equal(createdPcs[0].closed, 1);
+        assert.equal(createdChannels[0].closed, 1);
+        assert.equal(rtc.pc, null);
+        assert.equal(rtc.dataChannel, null);
+    }
+
+    // 3. LiveFrameSource._attach() catch: broken _detach overrides fall back to prototype._detach,
+    //    clearing setInterval, stream, previewVideoElement.srcObject, and stopping tracks once.
+    for (const mode of ["throw", "getter-throw", "non-fn"]) {
+        const activeIntervals = new Set();
+        let nextId = 1;
+        const { LiveVideoManager } = loadScript("live-media-manager.js", ["LiveVideoManager"], {
+            setInterval: () => {
+                const id = nextId++;
+                activeIntervals.add(id);
+                return id;
+            },
+            clearInterval: (id) => {
+                activeIntervals.delete(id);
+            },
+            console: { log() {}, warn() {}, error() {} },
+        });
+        const preview = { srcObject: null };
+        const cam = new LiveVideoManager(preview, null);
+        applyOverride(cam, "_detach", mode);
+        const track = makeTrack("video", {
+            addEventListener() {
+                throw new Error("addEventListener boom");
+            },
+        });
+        const stream = makeStream(track);
+        assert.throws(() => cam._attach(stream, true), /addEventListener boom/, mode);
+        assert.equal(activeIntervals.size, 0, mode);
+        assert.equal(cam.interval, null, mode);
+        assert.equal(cam.stream, null, mode);
+        assert.equal(preview.srcObject, null, mode);
+        assert.equal(track.stopped, 1, mode);
+    }
+
+    // 3b. Prototype _detach() itself throwing is not double-invoked and video tracks still stop once.
+    {
+        let protoDetachCalls = 0;
+        const { LiveVideoManager } = loadScript("live-media-manager.js", ["LiveVideoManager"], {
+            setInterval: () => 7,
+            clearInterval() {},
+            console: { log() {}, warn() {}, error() {} },
+        });
+        const cam = new LiveVideoManager({ srcObject: null }, null);
+        const protoOwner = Object.getPrototypeOf(Object.getPrototypeOf(cam));
+        protoOwner._detach = function () {
+            protoDetachCalls++;
+            throw new Error("proto detach boom");
+        };
+        const track = makeTrack("video", {
+            addEventListener() {
+                throw new Error("addEventListener proto boom");
+            },
+        });
+        assert.throws(() => cam._attach(makeStream(track), true), /addEventListener proto boom/);
+        assert.equal(protoDetachCalls, 1);
+        assert.equal(track.stopped, 1);
+    }
+});

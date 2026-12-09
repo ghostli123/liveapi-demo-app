@@ -1378,6 +1378,41 @@ function parseIntervalMs(value, { min, max, fallback }) {
     return Math.min(max, Math.max(min, Math.round(ms)));
 }
 
+/**
+ * Runs a LiveAudioInputManager teardown helper in isolation, falling back to
+ * the prototype method if the property getter throws, is not a function, or
+ * throws during execution (without double-running when the prototype itself
+ * ran).
+ * @param {LiveAudioInputManager} manager
+ * @param {"_releaseConnectResources" | "disconnectMicrophone"} methodName
+ * @param {...any} args
+ * @returns {boolean}
+ */
+function runAudioInputMethod(manager, methodName, ...args) {
+    const fallback = /** @type {(...a: any[]) => any} */ (LiveAudioInputManager.prototype[methodName]);
+    /** @type {unknown} */
+    let called = null;
+    try {
+        const method = /** @type {unknown} */ (manager[methodName]);
+        if (typeof method !== "function") {
+            throw new TypeError(`${methodName} is not a function`);
+        }
+        called = method;
+        /** @type {(...a: any[]) => any} */ (method).apply(manager, args);
+        return true;
+    } catch {
+        if (called !== fallback && typeof fallback === "function") {
+            try {
+                fallback.apply(manager, args);
+                return true;
+            } catch {
+                // Best effort; never let audio input cleanup throw.
+            }
+        }
+        return false;
+    }
+}
+
 class LiveAudioInputManager {
     constructor() {
         this.audioContext = null;
@@ -1467,15 +1502,7 @@ class LiveAudioInputManager {
             const ownedStream =
                 stream && readTeardownField(() => this.stream) === stream ? stream : null;
             if (ownedContext || ownedStream) {
-                try {
-                    this._releaseConnectResources(ownedContext, ownedStream);
-                } catch {
-                    LiveAudioInputManager.prototype._releaseConnectResources.call(
-                        this,
-                        ownedContext,
-                        ownedStream
-                    );
-                }
+                runAudioInputMethod(this, "_releaseConnectResources", ownedContext, ownedStream);
             }
         };
         /**
@@ -1494,12 +1521,7 @@ class LiveAudioInputManager {
             const ownsProcessor = Boolean(createdProcessor && currentProcessor === createdProcessor);
             let ownedByDisconnect = false;
             if (isCurrentGeneration || ownsAudioContext || ownsStream || ownsProcessor) {
-                try {
-                    this.disconnectMicrophone();
-                    ownedByDisconnect = true;
-                } catch {
-                    ownedByDisconnect = false;
-                }
+                ownedByDisconnect = runAudioInputMethod(this, "disconnectMicrophone");
             }
             if (createdProcessor && !(ownedByDisconnect && ownsProcessor)) {
                 disconnectLocalProcessor();
@@ -1507,7 +1529,7 @@ class LiveAudioInputManager {
             const remainingContext = ownedByDisconnect && ownsAudioContext ? null : audioContext;
             const remainingStream = ownedByDisconnect && ownsStream ? null : stream;
             if (remainingContext || remainingStream) {
-                this._releaseConnectResources(remainingContext, remainingStream);
+                runAudioInputMethod(this, "_releaseConnectResources", remainingContext, remainingStream);
             }
         };
         // Held before getUserMedia() so disconnectMicrophone() while the
@@ -1515,7 +1537,7 @@ class LiveAudioInputManager {
         try {
             this.audioContext = audioContext;
         } catch (error) {
-            this._releaseConnectResources(audioContext);
+            runAudioInputMethod(this, "_releaseConnectResources", audioContext);
             throw error;
         }
 
@@ -1533,7 +1555,7 @@ class LiveAudioInputManager {
             }
             stream = await navigator.mediaDevices.getUserMedia(constraints);
         } catch (error) {
-            this._releaseConnectResources(audioContext);
+            runAudioInputMethod(this, "_releaseConnectResources", audioContext);
             // A refusal for a connect that was superseded while the prompt was
             // open isn't reported: the caller would turn off the newer mic.
             const gen = readGeneration();
@@ -1542,11 +1564,11 @@ class LiveAudioInputManager {
         }
         const genAfterMic = readGeneration();
         if (!genAfterMic.ok) {
-            this._releaseConnectResources(audioContext, stream);
+            runAudioInputMethod(this, "_releaseConnectResources", audioContext, stream);
             throw genAfterMic.error;
         }
         if (generation !== genAfterMic.value) {
-            this._releaseConnectResources(audioContext, stream);
+            runAudioInputMethod(this, "_releaseConnectResources", audioContext, stream);
             return;
         }
         // Held before the worklet module loads, so a disconnectMicrophone()
@@ -1554,7 +1576,7 @@ class LiveAudioInputManager {
         try {
             this.stream = stream;
         } catch (error) {
-            this._releaseConnectResources(audioContext, stream);
+            runAudioInputMethod(this, "_releaseConnectResources", audioContext, stream);
             throw error;
         }
         const genAfterStream = readGeneration();
@@ -2108,6 +2130,7 @@ const FRAME_JPEG_QUALITY = 0.8;
  * if an instance `_detach` getter/override throws or is not a function, without
  * running the prototype implementation twice.
  * @param {LiveFrameSource} source
+ * @returns {boolean}
  */
 function runFrameSourceDetach(source) {
     const fallback = LiveFrameSource.prototype._detach;
@@ -2120,14 +2143,17 @@ function runFrameSourceDetach(source) {
         }
         called = method;
         method.call(source);
+        return true;
     } catch {
-        if (called !== fallback) {
+        if (called !== fallback && typeof fallback === "function") {
             try {
                 fallback.call(source);
+                return true;
             } catch {
                 // Best effort; never let a teardown failure abort remaining cleanup.
             }
         }
+        return false;
     }
 }
 
@@ -2206,11 +2232,7 @@ class LiveFrameSource {
                 ownedByDetach = false;
             }
             if (ownedByDetach) {
-                try {
-                    this._detach();
-                } catch {
-                    ownedByDetach = false;
-                }
+                ownedByDetach = runFrameSourceDetach(this);
             }
             if (!ownedByDetach) {
                 stopStreamTracks(stream, "video");
@@ -3717,8 +3739,9 @@ const connectionFailureDepths = new WeakMap();
  * function, or throws during execution (without double-running when the
  * prototype itself ran).
  * @param {G3RtcWebRtcManager} manager
- * @param {"stopStatsPolling" | "clearConnectTimer" | "_failConnection" | "stopMicrophone" | "detachVideoStream" | "_clearSenderTrack"} methodName
+ * @param {"close" | "stopStatsPolling" | "clearConnectTimer" | "_failConnection" | "stopMicrophone" | "detachVideoStream" | "_clearSenderTrack"} methodName
  * @param {{ args?: any[], warnLabel?: string }} [options]
+ * @returns {boolean}
  */
 function runWebRtcTeardownMethod(manager, methodName, options = {}) {
     const { args = [], warnLabel } = options;
@@ -3732,6 +3755,7 @@ function runWebRtcTeardownMethod(manager, methodName, options = {}) {
         }
         called = method;
         /** @type {(...a: any[]) => any} */ (method).apply(manager, args);
+        return true;
     } catch (error) {
         if (warnLabel) {
             console.warn(warnLabel, error);
@@ -3739,12 +3763,14 @@ function runWebRtcTeardownMethod(manager, methodName, options = {}) {
         if (called !== fallback && typeof fallback === "function") {
             try {
                 fallback.apply(manager, args);
+                return true;
             } catch (fallbackError) {
                 if (warnLabel) {
                     console.warn(warnLabel, fallbackError);
                 }
             }
         }
+        return false;
     }
 }
 
@@ -3980,9 +4006,11 @@ class G3RtcWebRtcManager {
                 G3RtcWebRtcManager._closeQuietly(createdDataChannel);
             }
             let ownsPc;
+            let closeWillSeePc = false;
             let pcClosedByClose = false;
             try {
                 ownsPc = this.pc === pc;
+                closeWillSeePc = ownsPc;
             } catch {
                 ownsPc = true;
             }
@@ -3995,14 +4023,16 @@ class G3RtcWebRtcManager {
                         closeWillSeeDataChannel = false;
                     }
                 }
-                try {
-                    this.close({ keepLocalMedia: true, markClosed: !failed });
-                    pcClosedByClose = true;
-                } catch {
-                    pcClosedByClose = false;
-                }
-                if (pcClosedByClose && createdDataChannel && dataChannelAssigned && !closeWillSeeDataChannel) {
-                    G3RtcWebRtcManager._closeQuietly(createdDataChannel);
+                pcClosedByClose = runWebRtcTeardownMethod(this, "close", {
+                    args: [{ keepLocalMedia: true, markClosed: !failed }],
+                });
+                if (pcClosedByClose) {
+                    if (createdDataChannel && dataChannelAssigned && !closeWillSeeDataChannel) {
+                        G3RtcWebRtcManager._closeQuietly(createdDataChannel);
+                    }
+                    if (!closeWillSeePc) {
+                        G3RtcWebRtcManager._closeQuietly(pc);
+                    }
                 }
             }
             if (ownsPc && !pcClosedByClose) {
