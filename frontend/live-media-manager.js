@@ -1439,14 +1439,13 @@ class LiveAudioInputManager {
     // Update the audio interval in milliseconds (based on user input)
     async updateAudioInterval(interval) {
         this.intervalMs = parseIntervalMs(interval, AUDIO_INTERVAL_MS);
-        this.disconnectMicrophone();
         await this.connectMicrophone();
     }
 
     async connectMicrophone() {
         // Release any active mic/interval and bump generation to abandon a
         // connect still in flight.
-        this.disconnectMicrophone();
+        runAudioInputMethod(this, "disconnectMicrophone");
         const generation = this.generation;
         /** @returns {{ ok: true, value: number } | { ok: false, error: unknown }} */
         const readGeneration = () => {
@@ -1926,6 +1925,38 @@ class LiveAudioInputManager {
  */
 const stoppingMicLevelMeters = new WeakSet();
 
+/**
+ * Runs MicLevelMeter.stop() in isolation, falling back to the prototype method
+ * if the property getter throws, is not a function, or throws during execution
+ * (without double-running when the prototype itself ran).
+ * @param {MicLevelMeter} meter
+ * @returns {boolean}
+ */
+function runMicLevelMeterStop(meter) {
+    const fallback = MicLevelMeter.prototype.stop;
+    /** @type {unknown} */
+    let called = null;
+    try {
+        const method = /** @type {unknown} */ (meter.stop);
+        if (typeof method !== "function") {
+            throw new TypeError("stop is not a function");
+        }
+        called = method;
+        method.call(meter);
+        return true;
+    } catch {
+        if (called !== fallback && typeof fallback === "function") {
+            try {
+                fallback.call(meter);
+                return true;
+            } catch {
+                // Best effort; never let meter cleanup throw.
+            }
+        }
+        return false;
+    }
+}
+
 /** Reports a microphone stream's loudness (0-1) about 60 times a second. */
 class MicLevelMeter {
     /** @param {((level: number) => void)=} onLevel */
@@ -1947,7 +1978,7 @@ class MicLevelMeter {
     /** Throws if the browser refuses the audio context or the stream; nothing is left running then. */
     start(stream) {
         const generation = ++this.generation;
-        this.stop();
+        runMicLevelMeterStop(this);
         if (!stream || this.generation !== generation) return;
         /** @type {AudioContext | null} */
         let createdContext = null;
@@ -1982,7 +2013,7 @@ class MicLevelMeter {
             const runTick = () => {
                 if (this.context !== context) return;
                 if (readAudioContextState(context) === "closed") {
-                    this.stop();
+                    runMicLevelMeterStop(this);
                     return;
                 }
                 analyser.getFloatTimeDomainData(samples);
@@ -1994,7 +2025,7 @@ class MicLevelMeter {
                 this._emitLevel(Math.min(1, Math.max(0, (dbfs + 60) / 60)));
                 if (this.context === context) {
                     if (readAudioContextState(context) === "closed") {
-                        this.stop();
+                        runMicLevelMeterStop(this);
                     } else {
                         const frame = requestAnimationFrame(onFrame);
                         try {
@@ -2017,11 +2048,7 @@ class MicLevelMeter {
                     currentContext = this.context;
                 } catch (error) {
                     console.error("Error in MicLevelMeter tick:", error);
-                    try {
-                        this.stop();
-                    } catch {
-                        MicLevelMeter.prototype.stop.call(this);
-                    }
+                    runMicLevelMeterStop(this);
                     closeAudioContext(context);
                     return;
                 }
@@ -2040,11 +2067,7 @@ class MicLevelMeter {
                         stillCurrent = true;
                     }
                     if (stillCurrent) {
-                        try {
-                            this.stop();
-                        } catch {
-                            MicLevelMeter.prototype.stop.call(this);
-                        }
+                        runMicLevelMeterStop(this);
                         closeAudioContext(context);
                     }
                 }
@@ -2064,11 +2087,8 @@ class MicLevelMeter {
                 } catch {
                     contextOwnedByStop = false;
                 }
-                try {
-                    this.stop();
-                } catch {
+                if (!runMicLevelMeterStop(this)) {
                     contextOwnedByStop = false;
-                    // Keep the original start() error if stop() or onLevel(0) also throws.
                 }
             }
             if (createdContext && !contextOwnedByStop) {
@@ -3930,7 +3950,7 @@ class G3RtcWebRtcManager {
     async initiateSession(options = {}) {
         const wantsVideo = readBooleanOption(options, "wantsVideo", true);
         // Session resumption renegotiates; keep sending the same mic and camera.
-        this.close({ keepLocalMedia: true });
+        runWebRtcTeardownMethod(this, "close", { args: [{ keepLocalMedia: true }] });
 
         const pc = new RTCPeerConnection({
             iceServers: [{ urls: "stun:stun.l.google.com:19302" }],
@@ -4400,7 +4420,7 @@ class G3RtcWebRtcManager {
 
     /** @param {string | null} [deviceId] - The microphone to use; null for the default. */
     async startMicrophone(deviceId = null) {
-        this.stopMicrophone();
+        runWebRtcTeardownMethod(this, "stopMicrophone");
         const generation = this.micGeneration;
         const audioConstraints = {
             channelCount: 1,

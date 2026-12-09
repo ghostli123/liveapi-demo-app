@@ -25737,3 +25737,319 @@ test("LiveVideoManager.startWebcam() and LiveScreenManager.startCapture() stop s
         assert.equal(newTrack.stopped, 1);
     }
 });
+
+test("entry and cleanup teardown overrides fall back to prototype without leaking prior resources", async () => {
+    const applyOverride = (target, name, mode) => {
+        if (mode === "throw") {
+            target[name] = () => {
+                throw new Error(`${name} override boom`);
+            };
+        } else if (mode === "getter-throw") {
+            Object.defineProperty(target, name, {
+                configurable: true,
+                get() {
+                    throw new Error(`${name} getter boom`);
+                },
+            });
+        } else {
+            target[name] = "not-a-function";
+        }
+    };
+
+    // 1. LiveAudioInputManager.updateAudioInterval() calls disconnectMicrophone() once
+    //    (via connectMicrophone()) and releases prior stream/context/processor/interval
+    //    even when disconnectMicrophone is throwing, getter-throwing, or non-function.
+    {
+        const { manager, requests } = audioInputWithPendingMic();
+        let disconnectCalls = 0;
+        const origDisconnect = manager.disconnectMicrophone.bind(manager);
+        manager.disconnectMicrophone = () => {
+            disconnectCalls++;
+            origDisconnect();
+        };
+        const updating = manager.updateAudioInterval("200");
+        assert.equal(disconnectCalls, 1);
+        requests[0].grant();
+        await updating;
+        assert.equal(manager.intervalMs, 200);
+        assert.equal(disconnectCalls, 1);
+        manager.disconnectMicrophone();
+    }
+
+    for (const mode of ["throw", "getter-throw", "non-fn"]) {
+        for (const entry of ["connectMicrophone", "updateAudioInterval"]) {
+            const { manager, requests, intervals, contexts } = audioInputWithPendingMic();
+            const first = manager.connectMicrophone();
+            requests[0].grant();
+            await first;
+            const priorTrack = requests[0].track;
+            const priorContext = contexts[0];
+            const priorProcessor = manager.processor;
+            assert.equal(intervals.size, 1);
+            assert.equal(priorContext.closeCalls, 0);
+
+            applyOverride(manager, "disconnectMicrophone", mode);
+            const second = entry === "updateAudioInterval" ? manager.updateAudioInterval("250") : manager.connectMicrophone();
+            assert.equal(priorTrack.readyState, "ended", `${entry}/${mode}`);
+            assert.equal(priorContext.closeCalls, 1, `${entry}/${mode}`);
+            assert.equal(priorProcessor.disconnected, true, `${entry}/${mode}`);
+            assert.equal(intervals.size, 0, `${entry}/${mode}`);
+
+            requests[1].grant();
+            await second;
+            assert.equal(intervals.size, 1, `${entry}/${mode}`);
+            assert.equal(manager.stream, requests[1].stream, `${entry}/${mode}`);
+            assert.equal(contexts.length, 2, `${entry}/${mode}`);
+            assert.equal(contexts[1].closeCalls, 0, `${entry}/${mode}`);
+            delete manager.disconnectMicrophone;
+            manager.disconnectMicrophone();
+            assert.equal(contexts[1].closeCalls, 1, `${entry}/${mode}`);
+            assert.equal(intervals.size, 0, `${entry}/${mode}`);
+        }
+    }
+
+    // 2. G3RtcWebRtcManager.initiateSession(): throwing, getter-throwing, and non-function
+    //    close overrides fall back to prototype close({ keepLocalMedia: true }), closing the
+    //    prior pc, statsInterval, and connectTimer while preserving local media.
+    for (const mode of ["throw", "getter-throw", "non-fn"]) {
+        const pcs = [];
+        const activeTimers = new Set();
+        const activeIntervals = new Set();
+        let nextTimerId = 1;
+        class FakePeerConnection {
+            constructor() {
+                this.connectionState = "new";
+                this.iceGatheringState = "complete";
+                this.localDescription = { sdp: "v=0\r\na=mid:0\r\n" };
+                this.closed = 0;
+                pcs.push(this);
+            }
+            createDataChannel() {
+                return { close() {} };
+            }
+            addTransceiver(kind) {
+                return {
+                    mid: kind === "audio" ? "0" : "1",
+                    sender: {
+                        async replaceTrack() {},
+                    },
+                    receiver: {
+                        track: { kind, readyState: "live", stop() {} },
+                    },
+                };
+            }
+            async setLocalDescription() {}
+            addEventListener() {}
+            removeEventListener() {}
+            close() {
+                this.closed++;
+                this.connectionState = "closed";
+            }
+        }
+        const { G3RtcWebRtcManager } = loadScript("live-media-manager.js", ["G3RtcWebRtcManager"], {
+            RTCPeerConnection: FakePeerConnection,
+            MediaStream: class FakeMediaStream {
+                constructor() {
+                    this.id = "remote-1";
+                }
+                addTrack() {}
+            },
+            randomId: () => "group-1",
+            setTimeout: () => {
+                const id = nextTimerId++;
+                activeTimers.add(id);
+                return id;
+            },
+            clearTimeout: (id) => activeTimers.delete(id),
+            setInterval: () => {
+                const id = nextTimerId++;
+                activeIntervals.add(id);
+                return id;
+            },
+            clearInterval: (id) => activeIntervals.delete(id),
+            console: { log() {}, warn() {}, error() {} },
+        });
+        const rtc = new G3RtcWebRtcManager(null);
+        await rtc.initiateSession({ wantsVideo: false });
+        const priorPc = pcs[0];
+        const fakeMicTrack = {
+            kind: "audio",
+            readyState: "live",
+            stopped: 0,
+            stop() {
+                this.stopped++;
+                this.readyState = "ended";
+            },
+        };
+        const fakeMicStream = {
+            getTracks: () => [fakeMicTrack],
+            getAudioTracks: () => [fakeMicTrack],
+        };
+        rtc.micStream = fakeMicStream;
+        // Simulate active timer/interval handles inside VM tracking sets.
+        const vmTimer = 9001;
+        const vmInterval = 9002;
+        activeTimers.add(vmTimer);
+        activeIntervals.add(vmInterval);
+        rtc.connectTimer = vmTimer;
+        rtc.statsInterval = vmInterval;
+
+        applyOverride(rtc, "close", mode);
+        const sdp = await rtc.initiateSession({ wantsVideo: false });
+        assert.ok(sdp.includes("v=0"), mode);
+        assert.equal(priorPc.closed, 1, mode);
+        assert.equal(pcs.length, 2, mode);
+        assert.equal(rtc.pc, pcs[1], mode);
+        assert.equal(activeTimers.size, 0, mode);
+        assert.equal(activeIntervals.size, 0, mode);
+        // keepLocalMedia: true was preserved by the prototype fallback.
+        assert.equal(rtc.micStream, fakeMicStream, mode);
+        assert.equal(fakeMicTrack.stopped, 0, mode);
+        delete rtc.close;
+        rtc.close();
+        assert.equal(pcs[1].closed, 1, mode);
+        assert.equal(fakeMicTrack.stopped, 1, mode);
+    }
+
+    // 3. G3RtcWebRtcManager.startMicrophone(): throwing, getter-throwing, and non-function
+    //    stopMicrophone overrides fall back to prototype stopMicrophone(), stopping the prior
+    //    micStream, bumping micGeneration, and replacing audioSender's track cleanly.
+    for (const mode of ["throw", "getter-throw", "non-fn"]) {
+        const { manager, requests, sent } = webRtcManagerWithPendingMic();
+        const first = manager.startMicrophone("mic-1");
+        requests[0].grant();
+        await first;
+        const priorTrack = requests[0].track;
+        const genBefore = manager.micGeneration;
+
+        applyOverride(manager, "stopMicrophone", mode);
+        const second = manager.startMicrophone("mic-2");
+        assert.equal(priorTrack.readyState, "ended", mode);
+        assert.equal(manager.micGeneration, genBefore + 1, mode);
+        assert.equal(manager.micStream, null, mode);
+        assert.equal(sent.at(-1), null, mode);
+
+        requests[1].grant();
+        await second;
+        assert.equal(manager.micStream, requests[1].stream, mode);
+        assert.equal(sent.at(-1), requests[1].track, mode);
+        delete manager.stopMicrophone;
+        manager.stopMicrophone();
+        assert.equal(requests[1].track.readyState, "ended", mode);
+    }
+
+    // 4. MicLevelMeter.start(): throwing, getter-throwing, and non-function stop overrides
+    //    fall back to prototype stop() at entry, on closed context, and in catch rollback
+    //    without double-running prototype stop() or leaking prior contexts/frames.
+    for (const mode of ["throw", "getter-throw", "non-fn"]) {
+        const contexts = [];
+        let queued = [];
+        let nextId = 1;
+        let failCreateSource = false;
+        class FakeAudioContext {
+            constructor() {
+                this.state = "running";
+                this.closed = 0;
+                contexts.push(this);
+            }
+            createAnalyser() {
+                return {
+                    fftSize: 512,
+                    getFloatTimeDomainData(arr) {
+                        arr.fill(0.5);
+                    },
+                };
+            }
+            createMediaStreamSource() {
+                if (failCreateSource) throw new Error("source failed");
+                return { connect() {} };
+            }
+            close() {
+                this.closed++;
+                this.state = "closed";
+                return Promise.resolve();
+            }
+        }
+        const { MicLevelMeter } = loadScript("live-media-manager.js", ["MicLevelMeter"], {
+            window: { AudioContext: FakeAudioContext },
+            requestAnimationFrame: (fn) => {
+                const id = nextId++;
+                queued.push({ id, fn });
+                return id;
+            },
+            cancelAnimationFrame: (id) => {
+                queued = queued.filter((entry) => entry.id !== id);
+            },
+            console: { log() {}, warn() {}, error() {} },
+        });
+        const levels = [];
+        const meter = new MicLevelMeter((level) => levels.push(level));
+        meter.start({});
+        assert.equal(contexts.length, 1, mode);
+        assert.equal(queued.length, 1, mode);
+        const firstCtx = contexts[0];
+
+        // Entry teardown fallback closes prior context and cancels prior frame.
+        applyOverride(meter, "stop", mode);
+        meter.start({});
+        assert.equal(firstCtx.closed, 1, mode);
+        assert.equal(contexts.length, 2, mode);
+        assert.equal(contexts[1].closed, 0, mode);
+        assert.equal(queued.length, 1, mode);
+
+        // Externally closed context inside tick falls back to prototype stop() without throwing.
+        contexts[1].state = "closed";
+        assert.doesNotThrow(() => queued.shift().fn(), mode);
+        assert.equal(meter.context, null, mode);
+        assert.equal(meter.frame, null, mode);
+        assert.equal(queued.length, 0, mode);
+        assert.equal(levels.at(-1), 0, mode);
+
+        // Catch rollback fallback closes newly created context and rethrows original error.
+        failCreateSource = true;
+        assert.throws(() => meter.start({}), /source failed/);
+        assert.equal(contexts.length, 3, mode);
+        assert.equal(contexts[2].closed, 1, mode);
+        assert.equal(meter.context, null, mode);
+        assert.equal(meter.frame, null, mode);
+        assert.equal(queued.length, 0, mode);
+    }
+
+    // 5. Prototype stop() throwing on MicLevelMeter is not double-invoked and catch still closes context.
+    {
+        const contexts = [];
+        let protoStopCalls = 0;
+        class FakeAudioContext {
+            constructor() {
+                this.state = "running";
+                this.closed = 0;
+                contexts.push(this);
+            }
+            createAnalyser() {
+                throw new Error("analyser boom");
+            }
+            close() {
+                this.closed++;
+                this.state = "closed";
+                return Promise.resolve();
+            }
+        }
+        const { MicLevelMeter } = loadScript("live-media-manager.js", ["MicLevelMeter"], {
+            window: { AudioContext: FakeAudioContext },
+            requestAnimationFrame: () => 1,
+            cancelAnimationFrame: () => {},
+            console: { log() {}, warn() {}, error() {} },
+        });
+        MicLevelMeter.prototype.stop = function () {
+            protoStopCalls++;
+            throw new Error("proto stop boom");
+        };
+        const meter = new MicLevelMeter(() => {});
+        assert.throws(() => meter.start({}), /analyser boom/);
+        // Called once at entry, once in catch — never double-invoked on either call.
+        assert.equal(protoStopCalls, 2);
+        assert.equal(contexts.length, 1);
+        assert.equal(contexts[0].closed, 1);
+        assert.equal(meter.context, null);
+    }
+});
