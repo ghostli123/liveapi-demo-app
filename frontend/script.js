@@ -2614,15 +2614,17 @@ async function simulateFunctionResponse(funcCall, sessionId, webSocket, call) {
     if (!api || !funcCall || !call) return null;
     const controller = /** @type {AbortController | null | undefined} */ (readProp(call, "controller"));
     if (!controller) return null;
-    const timer = setTimeout(() => {
-        try {
-            controller.abort("timeout");
-        } catch (error) {
-            console.error(`Failed to abort timed-out function call "${readProp(funcCall, "name")}":`, error);
-        }
-    }, FUNCTION_RESPONSE_TIMEOUT_MS);
+    /** @type {number | null} */
+    let timer = null;
     let signal;
     try {
+        timer = setTimeout(() => {
+            try {
+                controller.abort("timeout");
+            } catch (error) {
+                console.error(`Failed to abort timed-out function call "${readProp(funcCall, "name")}":`, error);
+            }
+        }, FUNCTION_RESPONSE_TIMEOUT_MS);
         const sendPostRequest = api.sendPostRequest;
         if (typeof sendPostRequest !== "function") {
             throw new Error("Function simulator client is unavailable");

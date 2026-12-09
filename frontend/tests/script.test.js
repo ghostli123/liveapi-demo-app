@@ -23431,3 +23431,163 @@ test("startConnectionTimer() isolates throwing performance.now() and setInterval
         assert.ok(errors.some((line) => line.includes("Failed to start connection timer")));
     }
 });
+
+test("simulateFunctionResponse() guards throwing/missing setTimeout so handleFunctionCallRequest() preserves the batch", async () => {
+    const unhandled = [];
+    const onUnhandled = (reason) => unhandled.push(reason);
+    process.on("unhandledRejection", onUnhandled);
+    try {
+        // 1. Throwing setTimeout on call 2 of a batch preserves call 1's result, reports call 2's
+        //    { error } to unblock BLOCKING tools, skips clearTimeout for call 2, and cleans maps.
+        {
+            const cleared = [];
+            let timeoutCalls = 0;
+            const { context, api, posts, chat } = loadFunctionCalls();
+            context.globalThis.setTimeout = () => {
+                timeoutCalls++;
+                if (timeoutCalls >= 2) {
+                    throw new Error("setTimeout boom");
+                }
+                return timeoutCalls;
+            };
+            context.globalThis.clearTimeout = (id) => {
+                cleared.push(id);
+            };
+
+            const batch = context.handleFunctionCallRequest([
+                { id: "c1", name: "first_fn", args: { x: 1 } },
+                { id: "c2", name: "second_fn", args: { y: 2 } },
+            ]);
+            assert.equal(posts.length, 1);
+            posts[0].resolve({ ok: 1 });
+            await assert.doesNotReject(() => batch);
+
+            assert.equal(posts.length, 1, "throwing setTimeout must not issue sendPostRequest for call 2");
+            assert.deepEqual(cleared, [1], "only call 1's scheduled timer should be cleared");
+            assert.equal(context.pendingFunctionCalls.size, 0);
+            assert.equal(context.activeFunctionCalls.size, 0);
+            assert.deepEqual(JSON.parse(JSON.stringify(api.sent)), [
+                {
+                    toolResponse: {
+                        functionResponses: [
+                            { id: "c1", name: "first_fn", response: { result: { ok: 1 } } },
+                            { id: "c2", name: "second_fn", response: { error: "setTimeout boom" } },
+                        ],
+                    },
+                },
+            ]);
+            assert.ok(
+                chat.some((line) => line.includes("Function second_fn failed: setTimeout boom")),
+                `expected error in chat, got ${JSON.stringify(chat)}`
+            );
+        }
+
+        // 2. One-shot setTimeout throw on call 1 still lets call 2 run and preserves NON_BLOCKING scheduling.
+        {
+            const cleared = [];
+            let timeoutCalls = 0;
+            const { context, api, posts } = loadFunctionCalls();
+            api.toolBehavior = "NON_BLOCKING";
+            api.fcScheduling = "INTERRUPT";
+            context.globalThis.setTimeout = () => {
+                timeoutCalls++;
+                if (timeoutCalls === 1) {
+                    throw new Error("first timer boom");
+                }
+                return 0; // Falsy timer ID 0 must still be cleared.
+            };
+            context.globalThis.clearTimeout = (id) => {
+                cleared.push(id);
+            };
+
+            const batch = context.handleFunctionCallRequest([
+                { id: "n1", name: "first_nb", args: {} },
+                { id: "n2", name: "second_nb", args: {} },
+            ]);
+            await settle();
+            assert.equal(posts.length, 1);
+            posts[0].resolve({ ok: 2 });
+            await assert.doesNotReject(() => batch);
+
+            assert.deepEqual(cleared, [0]);
+            assert.deepEqual(JSON.parse(JSON.stringify(api.sent)), [
+                {
+                    toolResponse: {
+                        functionResponses: [
+                            {
+                                id: "n1",
+                                name: "first_nb",
+                                response: { error: "first timer boom", scheduling: "INTERRUPT" },
+                            },
+                            {
+                                id: "n2",
+                                name: "second_nb",
+                                response: { result: { ok: 2 }, scheduling: "INTERRUPT" },
+                            },
+                        ],
+                    },
+                },
+            ]);
+        }
+
+        // 3. Direct simulateFunctionResponse(): missing, non-function, and throwing-getter setTimeout
+        //    all return { error } without rejecting or calling clearTimeout.
+        for (const mode of ["missing", "non-function", "throwing-getter"]) {
+            const cleared = [];
+            const { context, api, chat } = loadFunctionCalls();
+            context.globalThis.clearTimeout = (id) => cleared.push(id);
+            if (mode === "missing") {
+                delete context.globalThis.setTimeout;
+            } else if (mode === "non-function") {
+                context.globalThis.setTimeout = null;
+            } else {
+                Object.defineProperty(context.globalThis, "setTimeout", {
+                    configurable: true,
+                    get() {
+                        throw new Error("setTimeout getter boom");
+                    },
+                });
+            }
+
+            const res = await context.simulateFunctionResponse(
+                { id: `d-${mode}`, name: "direct_fn", args: {} },
+                api.sessionId,
+                api.webSocket,
+                { controller: new context.AbortController(), cancelled: false }
+            );
+            assert.equal(typeof res?.error, "string", `${mode} should return { error }`);
+            assert.ok(res.error.length > 0, `${mode} error should be non-empty`);
+            if (mode === "throwing-getter") {
+                assert.equal(res.error, "setTimeout getter boom");
+            }
+            assert.deepEqual(cleared, [], `${mode} should not call clearTimeout`);
+            assert.ok(chat.some((line) => line.includes("Function direct_fn failed:")));
+        }
+
+        // 4. Already-cancelled or disconnected call returns null without posting a chat error when setTimeout throws.
+        for (const cancelMode of ["cancelled-flag", "disconnected-reason"]) {
+            const cleared = [];
+            const { context, api, chat } = loadFunctionCalls();
+            context.globalThis.setTimeout = () => {
+                throw new Error("late timer boom");
+            };
+            context.globalThis.clearTimeout = (id) => cleared.push(id);
+            const controller = new context.AbortController();
+            if (cancelMode === "disconnected-reason") {
+                controller.abort("disconnected");
+            }
+            const res = await context.simulateFunctionResponse(
+                { id: `x-${cancelMode}`, name: "cancelled_fn", args: {} },
+                api.sessionId,
+                api.webSocket,
+                { controller, cancelled: cancelMode === "cancelled-flag" }
+            );
+            assert.equal(res, null, `${cancelMode} must return null`);
+            assert.deepEqual(cleared, []);
+            assert.deepEqual(chat, []);
+        }
+    } finally {
+        process.off("unhandledRejection", onUnhandled);
+    }
+    assert.deepEqual(unhandled, []);
+});
