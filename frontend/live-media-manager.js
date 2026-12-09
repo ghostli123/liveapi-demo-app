@@ -2104,6 +2104,34 @@ const MAX_FRAME_DIMENSION = 1024;
 const FRAME_JPEG_QUALITY = 0.8;
 
 /**
+ * Detaches a frame source, falling back to `LiveFrameSource.prototype._detach`
+ * if an instance `_detach` getter/override throws or is not a function, without
+ * running the prototype implementation twice.
+ * @param {LiveFrameSource} source
+ */
+function runFrameSourceDetach(source) {
+    const fallback = LiveFrameSource.prototype._detach;
+    /** @type {unknown} */
+    let called = null;
+    try {
+        const method = /** @type {any} */ (source)._detach;
+        if (typeof method !== "function") {
+            throw new TypeError("_detach is not a function");
+        }
+        called = method;
+        method.call(source);
+    } catch {
+        if (called !== fallback) {
+            try {
+                fallback.call(source);
+            } catch {
+                // Best effort; never let a teardown failure abort remaining cleanup.
+            }
+        }
+    }
+}
+
+/**
  * Base class for a local video source (camera or screen) that previews into a
  * <video> element and, in WebSocket mode, sends periodic JPEG frames.
  */
@@ -2151,12 +2179,7 @@ class LiveFrameSource {
             throw error;
         }
         if (endedTrack) {
-            try {
-                this._detach();
-            } catch (error) {
-                stopStreamTracks(stream, "video");
-                throw error;
-            }
+            runFrameSourceDetach(this);
             stopStreamTracks(stream, "video");
             invokeMediaCallback(this, "onEnded", endedTrack);
             return false;
@@ -2172,11 +2195,7 @@ class LiveFrameSource {
             }
             onTrackEnded(videoTracks, (track) => {
                 if (readTeardownField(() => this.stream) !== stream) return; // Already replaced or stopped.
-                try {
-                    this._detach();
-                } catch {
-                    LiveFrameSource.prototype._detach.call(this);
-                }
+                runFrameSourceDetach(this);
                 invokeMediaCallback(this, "onEnded", track);
             });
         } catch (error) {
@@ -2385,11 +2404,7 @@ class LiveVideoManager extends LiveFrameSource {
         writeTeardownField(() => {
             this.generation++;
         });
-        try {
-            this._detach();
-        } catch {
-            LiveFrameSource.prototype._detach.call(this);
-        }
+        runFrameSourceDetach(this);
     }
 }
 
@@ -2447,11 +2462,7 @@ class LiveScreenManager extends LiveFrameSource {
         writeTeardownField(() => {
             this.generation++; // Abandons a startCapture() still in the picker.
         });
-        try {
-            this._detach();
-        } catch {
-            LiveFrameSource.prototype._detach.call(this);
-        }
+        runFrameSourceDetach(this);
     }
 }
 

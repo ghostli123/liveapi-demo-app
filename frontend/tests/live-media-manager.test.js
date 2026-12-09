@@ -17624,20 +17624,27 @@ test("LiveFrameSource._attach, LiveVideoOutputManager.initMediaSource, and G3Rtc
     }
 
     {
-        // 1e. Ended video track when _detach() throws still stops stream tracks and keeps original error.
+        // 1e. Ended video track when _detach() override throws falls back to prototype _detach(),
+        //     stops both prior and new stream tracks, fires onEnded, and returns false.
         const { LiveVideoManager } = loadScript("live-media-manager.js", ["LiveVideoManager"], {
             console: { log() {}, warn() {}, error() {} },
         });
         const mgr = new LiveVideoManager(null, null);
-        mgr.stream = makeStream(makeVideoTrack("live"));
+        const priorTrack = makeVideoTrack("live");
+        mgr.stream = makeStream(priorTrack);
         mgr._detach = () => {
             throw new Error("detach boom");
         };
+        const endedCalls = [];
+        mgr.onEnded = (track) => endedCalls.push(track);
         const endedTrack = makeVideoTrack("ended");
         const liveTrack = makeVideoTrack("live");
-        assert.throws(() => mgr._attach(makeStream(endedTrack, liveTrack), false), /detach boom/);
+        assert.equal(mgr._attach(makeStream(endedTrack, liveTrack), false), false);
+        assert.equal(mgr.stream, null);
+        assert.equal(priorTrack.stopped, 1);
         assert.equal(endedTrack.stopped, 1);
         assert.equal(liveTrack.stopped, 1);
+        assert.deepEqual(endedCalls, [endedTrack]);
     }
 
     {
@@ -24324,5 +24331,127 @@ test("initiateSession closes unowned pc/dataChannel on failure and connectMicrop
         assert.equal(env.tracks[0].stopped, 1);
         assert.equal(mgr.audioContext, null);
         assert.equal(mgr.stream, null);
+    }
+});
+
+test("LiveFrameSource._attach() falls back to prototype _detach() on endedTrack when _detach override fails", async () => {
+    const makeVideoTrack = (readyState = "live") => ({
+        kind: "video",
+        readyState,
+        stopped: 0,
+        addEventListener() {},
+        stop() {
+            this.stopped++;
+            this.readyState = "ended";
+        },
+    });
+    const makeStream = (...tracks) => ({
+        getTracks: () => tracks,
+        getVideoTracks: () => tracks.filter((t) => t.kind === "video"),
+        getAudioTracks: () => tracks.filter((t) => t.kind === "audio"),
+    });
+
+    // 1. Direct _attach(endedStream) with throwing override, throwing getter, or non-function _detach
+    //    detaches prior stream/interval/preview via prototype, stops new tracks, fires onEnded, and returns false.
+    for (const mode of ["throw", "getter-throw", "non-function"]) {
+        const clearedIntervals = [];
+        const { LiveVideoManager } = loadScript("live-media-manager.js", ["LiveVideoManager"], {
+            console: { log() {}, warn() {}, error() {} },
+            setInterval: () => 42,
+            clearInterval: (id) => clearedIntervals.push(id),
+        });
+        const preview = { srcObject: null };
+        const mgr = new LiveVideoManager(preview, null);
+        const priorTrack = makeVideoTrack("live");
+        const priorStream = makeStream(priorTrack);
+        assert.equal(mgr._attach(priorStream, true), true, mode);
+        assert.equal(mgr.stream, priorStream, mode);
+        assert.equal(preview.srcObject, priorStream, mode);
+        assert.equal(mgr.interval, 42, mode);
+
+        if (mode === "throw") {
+            mgr._detach = () => {
+                throw new Error("_detach override boom");
+            };
+        } else if (mode === "getter-throw") {
+            Object.defineProperty(mgr, "_detach", {
+                configurable: true,
+                get() {
+                    throw new Error("_detach getter boom");
+                },
+            });
+        } else {
+            mgr._detach = null;
+        }
+
+        const endedTrack = makeVideoTrack("ended");
+        const liveSibling = makeVideoTrack("live");
+        const endedCalls = [];
+        mgr.onEnded = (track) => endedCalls.push(track);
+
+        assert.equal(mgr._attach(makeStream(endedTrack, liveSibling), true), false, mode);
+        assert.equal(mgr.stream, null, mode);
+        assert.equal(mgr.interval, null, mode);
+        assert.equal(preview.srcObject, null, mode);
+        assert.deepEqual(clearedIntervals, [42], mode);
+        assert.equal(priorTrack.stopped, 1, mode);
+        assert.equal(endedTrack.stopped, 1, mode);
+        assert.equal(liveSibling.stopped, 1, mode);
+        assert.deepEqual(endedCalls, [endedTrack], mode);
+    }
+
+    // 2. startWebcam() receiving an already-ended track resolves to false and invokes onEnded
+    //    even when _detach is overridden to throw.
+    {
+        const endedTrack = makeVideoTrack("ended");
+        const liveSibling = makeVideoTrack("live");
+        const { LiveVideoManager } = loadScript("live-media-manager.js", ["LiveVideoManager"], {
+            console: { log() {}, warn() {}, error() {} },
+            navigator: {
+                mediaDevices: {
+                    getUserMedia: async () => makeStream(endedTrack, liveSibling),
+                },
+            },
+        });
+        const mgr = new LiveVideoManager(null, null);
+        mgr._detach = () => {
+            throw new Error("webcam _detach override boom");
+        };
+        const endedCalls = [];
+        mgr.onEnded = (track) => endedCalls.push(track);
+
+        assert.equal(await mgr.startWebcam({ sendFrames: true }), false);
+        assert.equal(mgr.stream, null);
+        assert.equal(endedTrack.stopped, 1);
+        assert.equal(liveSibling.stopped, 1);
+        assert.deepEqual(endedCalls, [endedTrack]);
+    }
+
+    // 3. One-shot _detach getter returning a custom function runs once without invoking prototype fallback.
+    {
+        const { LiveVideoManager } = loadScript("live-media-manager.js", ["LiveVideoManager"], {
+            console: { log() {}, warn() {}, error() {} },
+        });
+        const mgr = new LiveVideoManager(null, null);
+        let reads = 0;
+        let customCalls = 0;
+        Object.defineProperty(mgr, "_detach", {
+            configurable: true,
+            get() {
+                reads++;
+                if (reads > 1) throw new Error("double read");
+                return () => {
+                    customCalls++;
+                };
+            },
+        });
+        const endedTrack = makeVideoTrack("ended");
+        const endedCalls = [];
+        mgr.onEnded = (track) => endedCalls.push(track);
+        assert.equal(mgr._attach(makeStream(endedTrack), false), false);
+        assert.equal(reads, 1);
+        assert.equal(customCalls, 1);
+        assert.equal(endedTrack.stopped, 1);
+        assert.deepEqual(endedCalls, [endedTrack]);
     }
 });

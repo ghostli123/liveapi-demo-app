@@ -2315,7 +2315,14 @@ class GeminiLiveAPI {
             throw error;
         }
         runGeminiTeardownMethod(this, "_closeWebRtcManager");
-        this.updateBandwidthUsage();
+        try {
+            const updateBandwidthUsage = this.updateBandwidthUsage;
+            if (typeof updateBandwidthUsage === "function") {
+                updateBandwidthUsage.call(this);
+            }
+        } catch (error) {
+            console.warn("Could not start bandwidth usage updates:", error);
+        }
         const onTransportFallback = this.onTransportFallback;
         if (typeof onTransportFallback === "function") {
             return onTransportFallback.call(this);

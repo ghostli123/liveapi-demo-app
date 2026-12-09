@@ -15627,3 +15627,196 @@ test("startIdleTimer(), setupWebSocketToService(), onConnectionFailed, and sessi
         assert.deepEqual(disconnectIds(harness.posts), []);
     }
 });
+
+test("fallBackToWebSocketMedia() isolates updateBandwidthUsage() failures without aborting fallback or SETUP COMPLETE", () => {
+    const makeHarness = ({ startIntervalId = 0 } = {}) => {
+        let nextIntervalId = startIntervalId;
+        const intervals = [];
+        const clearedIntervals = [];
+        const warnings = [];
+        const { GeminiLiveAPI: Api } = loadScript("gemini-live-api.js", ["GeminiLiveAPI"], {
+            console: {
+                log() {},
+                warn(...args) {
+                    warnings.push(args.map(String).join(" "));
+                },
+                error() {},
+            },
+            setInterval(fn, ms) {
+                const entry = { id: nextIntervalId++, fn, ms, cleared: false };
+                intervals.push(entry);
+                return entry.id;
+            },
+            clearInterval(id) {
+                clearedIntervals.push(id);
+                const entry = intervals.find((e) => e.id === id);
+                if (entry) entry.cleared = true;
+            },
+        });
+        return { Api, intervals, clearedIntervals, warnings };
+    };
+
+    // 1. Direct fallBackToWebSocketMedia() with throwing intervalId setter (including timer ID 0)
+    //    clears the leaked interval, warns, invokes onTransportFallback, and returns its value.
+    {
+        const { Api, intervals, clearedIntervals, warnings } = makeHarness({ startIntervalId: 0 });
+        const api = new Api("ws://x/ws", "/api/control", "/api/post_endpoint");
+        api.transportMode = "webrtc";
+        let rtcClosed = 0;
+        api.webRtcManager = {
+            close() {
+                rtcClosed++;
+            },
+        };
+        let fallbackCalls = 0;
+        api.onTransportFallback = () => {
+            fallbackCalls++;
+            return "fallback-ok";
+        };
+        Object.defineProperty(api, "intervalId", {
+            configurable: true,
+            get() {
+                return null;
+            },
+            set() {
+                throw new Error("intervalId setter boom");
+            },
+        });
+        assert.equal(api.fallBackToWebSocketMedia(), "fallback-ok");
+        assert.equal(api.transportMode, "websocket");
+        assert.equal(rtcClosed, 1);
+        assert.equal(fallbackCalls, 1);
+        assert.equal(intervals.length, 1);
+        assert.equal(intervals[0].cleared, true);
+        assert.deepEqual(clearedIntervals, [0]);
+        assert.ok(warnings.some((w) => w.includes("Could not start bandwidth usage updates:")));
+    }
+
+    // 2. Instance frozen during webRtcManager.close() still completes fallback without leaking interval.
+    {
+        const { Api, intervals, clearedIntervals, warnings } = makeHarness({ startIntervalId: 0 });
+        const api = new Api("ws://x/ws", "/api/control", "/api/post_endpoint");
+        api.transportMode = "webrtc";
+        let fallbackCalls = 0;
+        api.onTransportFallback = () => {
+            fallbackCalls++;
+        };
+        api.webRtcManager = {
+            close() {
+                Object.freeze(api);
+            },
+        };
+        assert.doesNotThrow(() => api.fallBackToWebSocketMedia());
+        assert.equal(api.transportMode, "websocket");
+        assert.equal(fallbackCalls, 1);
+        assert.equal(intervals.length, 1);
+        assert.equal(intervals[0].cleared, true);
+        assert.deepEqual(clearedIntervals, [0]);
+        assert.ok(warnings.some((w) => w.includes("Could not start bandwidth usage updates:")));
+    }
+
+    // 3. Throwing updateBandwidthUsage override, throwing getter, non-function override, and one-shot getter.
+    for (const mode of ["throw", "getter-throw", "non-function"]) {
+        const { Api, warnings } = makeHarness();
+        const api = new Api("ws://x/ws", "/api/control", "/api/post_endpoint");
+        api.transportMode = "webrtc";
+        let fallbackCalls = 0;
+        api.onTransportFallback = () => {
+            fallbackCalls++;
+            return mode;
+        };
+        if (mode === "throw") {
+            api.updateBandwidthUsage = () => {
+                throw new Error("override boom");
+            };
+        } else if (mode === "getter-throw") {
+            Object.defineProperty(api, "updateBandwidthUsage", {
+                configurable: true,
+                get() {
+                    throw new Error("getter boom");
+                },
+            });
+        } else {
+            api.updateBandwidthUsage = null;
+        }
+        assert.equal(api.fallBackToWebSocketMedia(), mode, mode);
+        assert.equal(api.transportMode, "websocket", mode);
+        assert.equal(fallbackCalls, 1, mode);
+        if (mode !== "non-function") {
+            assert.ok(warnings.some((w) => w.includes("Could not start bandwidth usage updates:")), mode);
+        }
+    }
+
+    // 4. One-shot updateBandwidthUsage getter is read once and invoked normally.
+    {
+        const { Api } = makeHarness();
+        const api = new Api("ws://x/ws", "/api/control", "/api/post_endpoint");
+        api.transportMode = "webrtc";
+        let reads = 0;
+        let called = 0;
+        Object.defineProperty(api, "updateBandwidthUsage", {
+            configurable: true,
+            get() {
+                reads++;
+                if (reads > 1) throw new Error("double read");
+                return () => {
+                    called++;
+                };
+            },
+        });
+        assert.doesNotThrow(() => api.fallBackToWebSocketMedia());
+        assert.equal(reads, 1);
+        assert.equal(called, 1);
+    }
+
+    // 5. End-to-end onReceiveMessage() SETUP COMPLETE without answerSdp stays connected
+    //    when updateBandwidthUsage fails (no session teardown or error report).
+    {
+        const { Api, intervals, clearedIntervals } = makeHarness({ startIntervalId: 0 });
+        const api = new Api("ws://x/ws", "/api/control", "/api/post_endpoint");
+        api.transportMode = "webrtc";
+        const ws = {
+            readyState: 1,
+            closed: 0,
+            close() {
+                this.closed++;
+                this.readyState = 3;
+            },
+        };
+        api.webSocket = ws;
+        let rtcClosed = 0;
+        api.webRtcManager = {
+            close() {
+                rtcClosed++;
+            },
+        };
+        const events = [];
+        const errors = [];
+        api.onTransportFallback = () => events.push("fallback");
+        api.onReceiveResponse = (msg) => events.push(`response:${msg.type}`);
+        api.onConnectionStarted = () => events.push("started");
+        api.onErrorMessage = (msg) => errors.push(msg);
+        Object.defineProperty(api, "intervalId", {
+            configurable: true,
+            get() {
+                return null;
+            },
+            set() {
+                throw new Error("setupComplete intervalId boom");
+            },
+        });
+
+        api.onReceiveMessage({ data: JSON.stringify({ setupComplete: {} }) });
+
+        assert.equal(api.transportMode, "websocket");
+        assert.equal(api.isSetupComplete, true);
+        assert.equal(api.webSocket, ws);
+        assert.equal(ws.closed, 0);
+        assert.equal(rtcClosed, 1);
+        assert.deepEqual(events, ["fallback", "response:SETUP COMPLETE", "started"]);
+        assert.deepEqual(errors, []);
+        assert.equal(intervals.length, 1);
+        assert.equal(intervals[0].cleared, true);
+        assert.deepEqual(clearedIntervals, [0]);
+    }
+});
