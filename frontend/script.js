@@ -4787,7 +4787,7 @@ async function handleRecordClick() {
         // The take is saved under the name it started with, so Stop works
         // even if the name box has since been cleared.
         const startTime = readProp(AppState, "recordingStartTime");
-        const duration = typeof startTime === "number" ? (performance.now() - startTime) / 1000 : NaN;
+        const duration = typeof startTime === "number" ? (readPerformanceNow() - startTime) / 1000 : NaN;
         if (!Number.isFinite(duration) || duration < 10) {
             AppUI.showModal(
                 "A recording of at least 10 seconds is required to ensure reference voice quality."
@@ -4852,7 +4852,13 @@ async function handleRecordClick() {
             // Stop at the sample limit rather than refuse the whole recording
             // once the user stops it.
             limitTimer = setTimeout(() => {
-                if (attempt !== readProp(AppState, "recordingAttempt") || !readProp(AppState, "isRecording")) return;
+                if (
+                    cancelled ||
+                    isAttemptSuperseded("recordingAttempt", attempt) ||
+                    !readProp(AppState, "isRecording")
+                ) {
+                    return;
+                }
                 reachedLimit = true;
                 stopRecording();
             }, MAX_VOICE_SAMPLE_S * 1000);
@@ -4908,7 +4914,7 @@ async function handleRecordClick() {
                 // Closing the dialog while the take is stopping or processing
                 // abandons it, and the dialog may since hold a newer recording,
                 // which the closeModal()/resetRecordButton() below would stop or overwrite.
-                const abandoned = () => attempt !== readProp(AppState, "recordingAttempt");
+                const abandoned = () => isAttemptSuperseded("recordingAttempt", attempt);
                 if (cancelled || abandoned()) {
                     chunks.length = 0;
                     return;
@@ -4959,7 +4965,7 @@ async function handleRecordClick() {
 
             recorder.start();
             recorderStarted = true;
-            AppState.recordingStartTime = performance.now();
+            AppState.recordingStartTime = readPerformanceNow();
             AppState.isRecording = true;
 
             AppUI.setButtonWithIcon("recordButton", "stop", "Stop Recording");

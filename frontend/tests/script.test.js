@@ -23591,3 +23591,248 @@ test("simulateFunctionResponse() guards throwing/missing setTimeout so handleFun
     }
     assert.deepEqual(unhandled, []);
 });
+
+test("handleRecordClick() uses isAttemptSuperseded() in limitTimer/onstop and readPerformanceNow() for recording timestamps", async () => {
+    const unhandled = [];
+    const onUnhandled = (reason) => unhandled.push(reason);
+    process.on("unhandledRejection", onUnhandled);
+    try {
+        // 1. limitTimer and recorder.onstop treat a throwing AppState.recordingAttempt getter as current,
+        //    so the 5-minute cap still stops the take and onstop still saves the branded voice.
+        {
+            const devices = fakeRecordingDevices({ deferStop: true });
+            const { context, element } = loadApp({
+                ...devices.globals,
+                Blob,
+                FileReader: FakeFileReader,
+                OfflineAudioContext: fakeOfflineAudioContext(12),
+            });
+            context.openModal();
+            element("newVoiceName").value = "LimitAndSaveThrowVoice";
+
+            const click = context.handleRecordClick();
+            devices.prompts[0].grant();
+            await click;
+
+            devices.recorders[0].ondataavailable({
+                data: new Blob([new Uint8Array([1, 2, 3, 4])], { type: "audio/webm" }),
+            });
+            Object.defineProperty(context.AppState, "recordingAttempt", {
+                configurable: true,
+                get() {
+                    throw new Error("recordingAttempt get boom");
+                },
+                set() {},
+            });
+
+            // 5-minute limitTimer fires: must still call stopRecording() and mark reachedLimit.
+            assert.doesNotThrow(() => devices.timers[0].callback());
+            assert.equal(devices.recorders[0].state, "inactive");
+            assert.equal(context.AppState.isRecording, false);
+
+            // recorder.onstop finishes: must still decode, save, close modal, and report limit message.
+            await assert.doesNotReject(() => devices.recorders[0].finishStop());
+            assert.equal(context.BrandedVoices.size, 1);
+            assert.ok(context.AppState.customVoiceBase64.length > 0);
+            assert.match(element("dialogMessage").textContent, /limit\./i);
+            assert.match(
+                element("dialogMessage").textContent,
+                /New branded voice "LimitAndSaveThrowVoice" has been created and selected\./
+            );
+        }
+
+        // 2. recorder.onstop decode error with a throwing AppState.recordingAttempt getter still resets UI
+        //    and surfaces the error modal instead of silently abandoning the take.
+        {
+            const devices = fakeRecordingDevices({ deferStop: true });
+            const { context, element } = loadApp({
+                ...devices.globals,
+                Blob,
+                FileReader: FakeFileReader,
+                OfflineAudioContext: class {
+                    async decodeAudioData() {
+                        throw new Error("corrupt audio");
+                    }
+                },
+            });
+            context.openModal();
+            element("newVoiceName").value = "DecodeErrThrowAttempt";
+
+            const click = context.handleRecordClick();
+            devices.prompts[0].grant();
+            await click;
+
+            devices.recorders[0].ondataavailable({
+                data: new Blob([new Uint8Array([9, 8, 7])], { type: "audio/webm" }),
+            });
+            context.AppState.isRecording = false;
+            element("recordButton").disabled = true;
+            element("processingSpinner").hidden = false;
+            Object.defineProperty(context.AppState, "recordingAttempt", {
+                configurable: true,
+                get() {
+                    throw new Error("recordingAttempt catch boom");
+                },
+                set() {},
+            });
+
+            await assert.doesNotReject(() => devices.recorders[0].finishStop());
+            assert.equal(element("recordButton").disabled, false);
+            assert.equal(element("processingSpinner").hidden, true);
+            assert.equal(element("dialogMessage").textContent, "Could not process the recording: corrupt audio");
+        }
+
+        // 3. Cancelled take suppresses limitTimer even when recordingAttempt getter and isRecording setter throw.
+        {
+            const devices = fakeRecordingDevices({ deferStop: true });
+            const { context, element } = loadApp({
+                ...devices.globals,
+                Blob,
+            });
+            context.openModal();
+            element("newVoiceName").value = "CancelledLimitVoice";
+
+            const click = context.handleRecordClick();
+            devices.prompts[0].grant();
+            await click;
+
+            let stopCalls = 0;
+            devices.recorders[0].stop = () => {
+                stopCalls++;
+            };
+            Object.defineProperty(context.AppState, "recordingAttempt", {
+                configurable: true,
+                get() {
+                    throw new Error("recordingAttempt cancelled boom");
+                },
+                set() {
+                    throw new Error("recordingAttempt set boom");
+                },
+            });
+            Object.defineProperty(context.AppState, "isRecording", {
+                configurable: true,
+                get() {
+                    return true;
+                },
+                set() {
+                    throw new Error("isRecording set boom");
+                },
+            });
+
+            context.closeModal();
+            assert.equal(stopCalls, 1);
+            // Even if the timer callback still ran after cancel(), cancelled guard prevents a second stopRecording().
+            assert.doesNotThrow(() => devices.timers[0].callback());
+            assert.equal(stopCalls, 1);
+        }
+
+        // 4. handleRecordClick() Stop path guards throwing, missing, non-function, and one-shot performance.now().
+        for (const mode of ["throwing-now", "throwing-perf", "missing-perf", "non-function-now"]) {
+            let stopCalls = 0;
+            const { context, element } = loadApp();
+            context.AppState.isRecording = true;
+            context.AppState.recordingStartTime = 1000;
+            context.AppState.mediaRecorder = {
+                state: "recording",
+                stop() {
+                    stopCalls++;
+                },
+            };
+            if (mode === "throwing-now") {
+                context.globalThis.performance = {
+                    now() {
+                        throw new Error("performance.now boom");
+                    },
+                };
+            } else if (mode === "throwing-perf") {
+                Object.defineProperty(context.globalThis, "performance", {
+                    configurable: true,
+                    get() {
+                        throw new Error("performance getter boom");
+                    },
+                });
+            } else if (mode === "missing-perf") {
+                delete context.globalThis.performance;
+            } else {
+                context.globalThis.performance = { now: null };
+            }
+
+            await assert.doesNotReject(() => context.handleRecordClick(), `${mode} Stop must not reject`);
+            assert.equal(stopCalls, 0, `${mode} Stop must refuse unknown duration`);
+            assert.match(element("dialogMessage").textContent, /at least 10 seconds/i);
+        }
+
+        // 4b. Stop path uses single bound lookups for performance and performance.now.
+        {
+            let perfReads = 0;
+            let nowReads = 0;
+            let stopCalls = 0;
+            const { context, element } = loadApp();
+            context.AppState.isRecording = true;
+            context.AppState.recordingStartTime = 1000;
+            context.AppState.mediaRecorder = {
+                state: "recording",
+                stop() {
+                    stopCalls++;
+                },
+            };
+            const perfObj = {};
+            Object.defineProperty(perfObj, "now", {
+                configurable: true,
+                get() {
+                    nowReads++;
+                    if (nowReads > 1) throw new Error("now read twice");
+                    return function () {
+                        assert.equal(this, perfObj);
+                        return 12_500;
+                    };
+                },
+            });
+            Object.defineProperty(context.globalThis, "performance", {
+                configurable: true,
+                get() {
+                    perfReads++;
+                    if (perfReads > 1) throw new Error("performance read twice");
+                    return perfObj;
+                },
+            });
+
+            element("dialogMessage").textContent = "";
+            await assert.doesNotReject(() => context.handleRecordClick());
+            assert.equal(perfReads, 1);
+            assert.equal(nowReads, 1);
+            assert.equal(stopCalls, 1);
+            assert.equal(element("dialogMessage").textContent, "");
+        }
+
+        // 5. handleRecordClick() Start path uses readPerformanceNow() (single bound lookup; throwing/missing
+        //    clock stores NaN without aborting an already-started MediaRecorder, and Stop still refuses cleanly).
+        {
+            const devices = fakeRecordingDevices();
+            const { context, element } = loadApp({
+                ...devices.globals,
+                performance: {
+                    now() {
+                        throw new Error("start performance.now boom");
+                    },
+                },
+            });
+            context.openModal();
+            element("newVoiceName").value = "StartClockThrowVoice";
+
+            const click = context.handleRecordClick();
+            devices.prompts[0].grant();
+            await assert.doesNotReject(() => click);
+            assert.equal(context.AppState.isRecording, true);
+            assert.equal(Number.isNaN(context.AppState.recordingStartTime), true);
+            assert.equal(devices.recorders[0].state, "recording");
+
+            await assert.doesNotReject(() => context.handleRecordClick());
+            assert.equal(context.AppState.isRecording, true);
+            assert.match(element("dialogMessage").textContent, /at least 10 seconds/i);
+        }
+    } finally {
+        process.off("unhandledRejection", onUnhandled);
+    }
+    assert.deepEqual(unhandled, []);
+});
