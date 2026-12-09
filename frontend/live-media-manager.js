@@ -2630,6 +2630,45 @@ function getMediaSourceClass() {
     return null;
 }
 
+/**
+ * Runs a LiveVideoOutputManager failure or teardown helper in isolation,
+ * falling back to the prototype method if the property getter throws, is not a
+ * function, or throws during execution (without double-running when the
+ * prototype itself ran).
+ * @param {LiveVideoOutputManager} manager
+ * @param {"failPlayback" | "markUnplayable" | "finishRecording" | "_finishRecording" | "clearRecordedChunks" | "hideAvatarFrame"} methodName
+ * @param {{ args?: any[], errorLabel?: string }} [options]
+ * @returns {any}
+ */
+function runVideoOutputMethod(manager, methodName, options = {}) {
+    const { args = [], errorLabel } = options;
+    const fallback = /** @type {(...a: any[]) => any} */ (LiveVideoOutputManager.prototype[methodName]);
+    /** @type {unknown} */
+    let called = null;
+    try {
+        const method = /** @type {unknown} */ (manager[methodName]);
+        if (typeof method !== "function") {
+            throw new TypeError(`${methodName} is not a function`);
+        }
+        called = method;
+        return /** @type {(...a: any[]) => any} */ (method).apply(manager, args);
+    } catch (error) {
+        if (errorLabel) {
+            console.error(errorLabel, error);
+        }
+        if (called !== fallback && typeof fallback === "function") {
+            try {
+                return fallback.apply(manager, args);
+            } catch (fallbackError) {
+                if (errorLabel) {
+                    console.error(errorLabel, fallbackError);
+                }
+            }
+        }
+        return undefined;
+    }
+}
+
 /** Plays the avatar's fragmented-MP4 stream (WebSocket mode) through MSE. */
 class LiveVideoOutputManager {
     constructor() {
@@ -2697,11 +2736,9 @@ class LiveVideoOutputManager {
     initMediaSource() {
         // Chunks of the previous stream can't be appended to the new one, and
         // can't share a file with it either.
-        try {
-            this.finishRecording();
-        } catch (e) {
-            console.error("Error finishing avatar video recording:", e);
-        }
+        runVideoOutputMethod(this, "finishRecording", {
+            errorLabel: "Error finishing avatar video recording:",
+        });
         writeTeardownField(() => {
             this.chunkQueue = [];
         });
@@ -2728,15 +2765,13 @@ class LiveVideoOutputManager {
             this.objectUrl = null;
         });
         revokeObjectUrl(previousObjectUrl);
-        try {
-            this.hideAvatarFrame();
-        } catch {
-            LiveVideoOutputManager.prototype.hideAvatarFrame.call(this);
-        }
+        runVideoOutputMethod(this, "hideAvatarFrame");
 
         const video = getAvatarVideoElement();
         if (!video) {
-            this.failPlayback("video_player element not found for LiveVideoOutputManager", null);
+            runVideoOutputMethod(this, "failPlayback", {
+                args: ["video_player element not found for LiveVideoOutputManager", null],
+            });
             return;
         }
 
@@ -2754,7 +2789,9 @@ class LiveVideoOutputManager {
             }
         }
         if (!MediaSourceClass || !codecSupported) {
-            this.markUnplayable(`Media Source Extensions can't play ${codec}`);
+            runVideoOutputMethod(this, "markUnplayable", {
+                args: [`Media Source Extensions can't play ${codec}`],
+            });
             return;
         }
 
@@ -2792,15 +2829,7 @@ class LiveVideoOutputManager {
                     this.processQueue();
                 } catch (e) {
                     const detail = `Error adding source buffer: ${formatMediaError(e)}`;
-                    try {
-                        this.markUnplayable(detail);
-                    } catch (markErr) {
-                        try {
-                            LiveVideoOutputManager.prototype.markUnplayable.call(this, detail);
-                        } catch {
-                            console.error(detail, markErr);
-                        }
-                    }
+                    runVideoOutputMethod(this, "markUnplayable", { args: [detail] });
                 }
             });
             mediaSource.addEventListener('error', e => console.error('MediaSource error', e));
@@ -3046,7 +3075,7 @@ class LiveVideoOutputManager {
         if (this.playbackFailed) return;
         const unplayableDetail = this.unplayableDetail;
         if (unplayableDetail) {
-            this.failPlayback(unplayableDetail, VIDEO_UNSUPPORTED_MESSAGE);
+            runVideoOutputMethod(this, "failPlayback", { args: [unplayableDetail, VIDEO_UNSUPPORTED_MESSAGE] });
             return;
         }
         const maxQueuedBytes = parseByteLimit(this.maxQueuedBytes, MAX_QUEUED_VIDEO_BYTES);
@@ -3057,7 +3086,7 @@ class LiveVideoOutputManager {
                 ? `Video buffer queue exceeded ${maxQueuedBytes} bytes`
                 : `MediaSource did not open before queued video exceeded ${maxQueuedBytes} bytes`;
             const userMessage = initialized ? VIDEO_STOPPED_MESSAGE : VIDEO_UNSUPPORTED_MESSAGE;
-            this.failPlayback(detail, userMessage);
+            runVideoOutputMethod(this, "failPlayback", { args: [detail, userMessage] });
             return;
         }
         let chunkQueue = this.chunkQueue;
@@ -3084,15 +3113,34 @@ class LiveVideoOutputManager {
      * @param {string} detail - Logged to the console when reported.
      */
     markUnplayable(detail) {
-        this.unplayableDetail = detail;
-        const chunkQueue = this.chunkQueue;
+        let wroteDetail = false;
+        try {
+            this.unplayableDetail = detail;
+            wroteDetail = true;
+        } catch {
+            // Best effort; still drain invalid queue or report waiting chunks below.
+        }
+        const chunkQueue = readTeardownField(() => this.chunkQueue);
         const queueLen = isArrayValue(chunkQueue) ? readArrayLength(chunkQueue) : null;
         if (queueLen === null) {
-            this.chunkQueue = [];
-            this.queuedBytes = 0;
+            writeTeardownField(() => {
+                this.chunkQueue = [];
+            });
+            writeTeardownField(() => {
+                this.queuedBytes = 0;
+            });
+            if (!wroteDetail) {
+                console.error(detail);
+            }
             return;
         }
-        if (queueLen > 0) this.failPlayback(detail, VIDEO_UNSUPPORTED_MESSAGE);
+        if (queueLen > 0) {
+            runVideoOutputMethod(this, "failPlayback", { args: [detail, VIDEO_UNSUPPORTED_MESSAGE] });
+            return;
+        }
+        if (!wroteDetail) {
+            console.error(detail);
+        }
     }
 
     /**
@@ -3102,10 +3150,23 @@ class LiveVideoOutputManager {
      * @param {?string} userMessage - Passed to onPlaybackError, if set.
      */
     failPlayback(detail, userMessage) {
-        this.chunkQueue = [];
-        this.queuedBytes = 0;
-        if (this.playbackFailed) return;
-        this.playbackFailed = true;
+        try {
+            this.chunkQueue = [];
+        } catch {
+            const existingQueue = readTeardownField(() => this.chunkQueue);
+            if (existingQueue && isArrayValue(existingQueue)) {
+                writeTeardownField(() => {
+                    existingQueue.length = 0;
+                });
+            }
+        }
+        writeTeardownField(() => {
+            this.queuedBytes = 0;
+        });
+        if (readTeardownField(() => this.playbackFailed)) return;
+        writeTeardownField(() => {
+            this.playbackFailed = true;
+        });
         console.error(detail);
         if (userMessage) {
             invokeMediaCallback(this, "onPlaybackError", userMessage);
@@ -3172,7 +3233,9 @@ class LiveVideoOutputManager {
             // (e.g. a decode error ends it); resetPlayer() clears it first.
             const readyState = mediaSource.readyState;
             if (readyState !== "open") {
-                this.failPlayback(`MediaSource is ${readyState}`, VIDEO_STOPPED_MESSAGE);
+                runVideoOutputMethod(this, "failPlayback", {
+                    args: [`MediaSource is ${readyState}`, VIDEO_STOPPED_MESSAGE],
+                });
                 return;
             }
             // Trim in batches of VIDEO_BACK_BUFFER_S rather than on every append.
@@ -3180,8 +3243,12 @@ class LiveVideoOutputManager {
             const queue = chunkQueue || this.chunkQueue;
             const queueLen = isArrayValue(queue) ? readArrayLength(queue) : null;
             if (queueLen === null) {
-                this.chunkQueue = [];
-                this.queuedBytes = 0;
+                writeTeardownField(() => {
+                    this.chunkQueue = [];
+                });
+                writeTeardownField(() => {
+                    this.queuedBytes = 0;
+                });
                 return;
             }
             if (queueLen > 0) this.appendNextChunk(sourceBuffer, queue, queuedBytes);
@@ -3189,7 +3256,9 @@ class LiveVideoOutputManager {
             // Besides a full buffer, the SourceBuffer only throws when it can't
             // take data any more (removed from its MediaSource, or the video
             // element has an error), so later chunks would fail the same way.
-            this.failPlayback(`Error appending video: ${formatMediaError(e)}`, VIDEO_STOPPED_MESSAGE);
+            runVideoOutputMethod(this, "failPlayback", {
+                args: [`Error appending video: ${formatMediaError(e)}`, VIDEO_STOPPED_MESSAGE],
+            });
         }
     }
 
@@ -3338,7 +3407,7 @@ class LiveVideoOutputManager {
             this.recordingLimitReached = true;
             // Ends the file like Disconnect does, between two chunks; this
             // stream's later chunks are all left out.
-            this.finishRecording();
+            runVideoOutputMethod(this, "finishRecording");
             const megabytes = Math.round(maxRecordedBytes / (1024 * 1024));
             invokeMediaCallback(
                 this,
@@ -3369,34 +3438,54 @@ class LiveVideoOutputManager {
      * @returns {Blob[] | null}
      */
     _finishRecording() {
-        const chunks = this.recordedChunks;
-        if (!isArrayValue(chunks)) {
-            this.recordedChunks = [];
+        const chunks = readTeardownField(() => this.recordedChunks);
+        if (!chunks || !isArrayValue(chunks)) {
+            writeTeardownField(() => {
+                this.recordedChunks = [];
+            });
             return null;
         }
         const chunkCount = readArrayLength(chunks);
         if (chunkCount === null) {
-            this.recordedChunks = [];
+            writeTeardownField(() => {
+                this.recordedChunks = [];
+            });
             return null;
         }
         if (chunkCount === 0) return null;
-        this.recordedChunks = [];
+        const safeChunks = copyArrayItems(chunks, chunkCount);
         try {
-            const safeChunks = copyArrayItems(chunks, chunkCount);
+            this.recordedChunks = [];
+        } catch {
+            writeTeardownField(() => {
+                chunks.length = 0;
+            });
+        }
+        try {
             if (safeChunks.length === 0) return null;
             const recording = new Blob(safeChunks, { type: "video/mp4" });
-            let finishedRecordings = this.finishedRecordings;
-            if (!isArrayValue(finishedRecordings) || readArrayLength(finishedRecordings) === null) {
-                finishedRecordings = [];
-                this.finishedRecordings = finishedRecordings;
+            const rawFinished = readTeardownField(() => this.finishedRecordings);
+            /** @type {Blob[]} */
+            let finishedRecordings;
+            if (!rawFinished || !isArrayValue(rawFinished) || readArrayLength(rawFinished) === null) {
+                const emptyFinished = /** @type {Blob[]} */ ([]);
+                finishedRecordings = emptyFinished;
+                writeTeardownField(() => {
+                    this.finishedRecordings = emptyFinished;
+                });
+            } else {
+                finishedRecordings = rawFinished;
             }
             try {
                 finishedRecordings.push(recording);
             } catch {
                 const priorLen = readArrayLength(finishedRecordings);
-                finishedRecordings =
+                const nextFinished =
                     priorLen === null ? [recording] : [...copyArrayItems(finishedRecordings, priorLen), recording];
-                this.finishedRecordings = finishedRecordings;
+                finishedRecordings = nextFinished;
+                writeTeardownField(() => {
+                    this.finishedRecordings = nextFinished;
+                });
             }
             return finishedRecordings;
         } catch (error) {
@@ -3407,19 +3496,22 @@ class LiveVideoOutputManager {
 
     /** Closes the current stream's recording; each stream is its own MP4. */
     finishRecording() {
-        this._finishRecording();
+        runVideoOutputMethod(this, "_finishRecording");
     }
 
     /** @returns {Blob[]} One MP4 per stream received since the last clear. */
     getRecordings() {
-        const finalized = this._finishRecording();
-        if (finalized) return finalized;
-        let finishedRecordings = this.finishedRecordings;
-        if (!isArrayValue(finishedRecordings) || readArrayLength(finishedRecordings) === null) {
-            finishedRecordings = [];
-            this.finishedRecordings = finishedRecordings;
+        const finalized = runVideoOutputMethod(this, "_finishRecording");
+        if (isArrayValue(finalized)) return finalized;
+        const rawFinished = readTeardownField(() => this.finishedRecordings);
+        if (!rawFinished || !isArrayValue(rawFinished) || readArrayLength(rawFinished) === null) {
+            const emptyFinished = /** @type {Blob[]} */ ([]);
+            writeTeardownField(() => {
+                this.finishedRecordings = emptyFinished;
+            });
+            return emptyFinished;
         }
-        return finishedRecordings;
+        return rawFinished;
     }
 
     clearRecordedChunks() {
@@ -3468,11 +3560,7 @@ class LiveVideoOutputManager {
         writeTeardownField(() => {
             this.queuedBytes = 0;
         });
-        try {
-            this.clearRecordedChunks();
-        } catch {
-            LiveVideoOutputManager.prototype.clearRecordedChunks.call(this);
-        }
+        runVideoOutputMethod(this, "clearRecordedChunks");
 
         if (mediaSource) {
             try {
@@ -3487,11 +3575,7 @@ class LiveVideoOutputManager {
                 console.warn("resetPlayer endOfStream warning:", e);
             }
         }
-        try {
-            this.hideAvatarFrame();
-        } catch {
-            LiveVideoOutputManager.prototype.hideAvatarFrame.call(this);
-        }
+        runVideoOutputMethod(this, "hideAvatarFrame");
         const video = getAvatarVideoElement();
         if (video) {
             try {

@@ -20459,16 +20459,27 @@ test("LiveVideoOutputManager resetPlayer/initMediaSource and LiveAudioOutputMana
             return { LiveVideoOutputManager: ctx.LiveVideoOutputManager, revoked, img, video, removedImgAttrs };
         };
 
-        // 2a. Frozen instance revokes prior objectUrl and hides avatar frame before failing new setup.
+        // 2a. Frozen instance revokes prior objectUrl and hides avatar frame cleanly when video is missing,
+        //     and still revokes both prior and newly created URLs before failing new setup when video exists.
         const env1 = makeInitEnv({ hasVideo: false });
         const vo1 = new env1.LiveVideoOutputManager();
         vo1.objectUrl = "blob:prior-frozen";
         vo1.recordedChunks = [new Uint8Array([1])];
         Object.freeze(vo1);
-        assert.throws(() => vo1.initMediaSource(), { name: "TypeError" });
+        assert.doesNotThrow(() => vo1.initMediaSource());
         assert.deepEqual(env1.revoked, ["blob:prior-frozen"]);
         assert.equal(env1.img.style.display, "none");
         assert.deepEqual(env1.removedImgAttrs, ["src"]);
+
+        const env1b = makeInitEnv({ hasVideo: true });
+        const vo1b = new env1b.LiveVideoOutputManager();
+        vo1b.objectUrl = "blob:prior-frozen-setup";
+        vo1b.recordedChunks = [new Uint8Array([1])];
+        Object.freeze(vo1b);
+        assert.throws(() => vo1b.initMediaSource(), { name: "TypeError" });
+        assert.deepEqual(env1b.revoked, ["blob:prior-frozen-setup", "blob:new-1"]);
+        assert.equal(env1b.img.style.display, "none");
+        assert.deepEqual(env1b.removedImgAttrs, ["src"]);
 
         // 2b. Throwing finishRecording/hideAvatarFrame overrides and reset-field setters still revoke prior URL,
         //     hide avatar frame, and start the new stream cleanly.
@@ -23476,6 +23487,435 @@ test("G3RtcWebRtcManager.completeSession(), startStatsPolling(), and _failConnec
         } finally {
             G3RtcWebRtcManager.prototype._failConnection = origFail;
             G3RtcWebRtcManager.prototype.clearConnectTimer = origClear;
+        }
+    }
+});
+
+test("LiveVideoOutputManager isolates throwing accessors, frozen instances, and helper overrides in failure and recording paths", () => {
+    const installBrokenOverride = (target, name, mode) => {
+        if (mode === "throw") {
+            target[name] = () => {
+                throw new Error(`${name} override boom`);
+            };
+        } else if (mode === "getter") {
+            Object.defineProperty(target, name, {
+                configurable: true,
+                get() {
+                    throw new Error(`${name} getter boom`);
+                },
+            });
+        } else {
+            target[name] = "not-a-function";
+        }
+    };
+
+    class FakeBlob {
+        constructor(parts, opts) {
+            this.parts = Array.from(parts);
+            this.type = opts?.type;
+        }
+    }
+
+    const createEnv = ({ hasVideo = true, mseSupported = true } = {}) => {
+        const errors = [];
+        const warnings = [];
+        const video = {
+            style: { display: "none" },
+            src: "",
+            currentTime: 0,
+            addEventListener() {},
+            removeAttribute() {},
+            play() {
+                return Promise.resolve();
+            },
+        };
+        class FakeMediaSource {
+            static isTypeSupported() {
+                return mseSupported;
+            }
+            constructor() {
+                this.readyState = "open";
+            }
+            addEventListener() {}
+        }
+        const ctx = loadScript("live-media-manager.js", ["LiveVideoOutputManager"], {
+            atob,
+            Blob: FakeBlob,
+            MediaSource: mseSupported ? FakeMediaSource : undefined,
+            URL: {
+                createObjectURL() {
+                    return "blob:video";
+                },
+                revokeObjectURL() {},
+            },
+            document: {
+                getElementById(id) {
+                    if (id === "video_player") return hasVideo ? video : null;
+                    return null;
+                },
+            },
+            console: {
+                log() {},
+                warn(...args) {
+                    warnings.push(args);
+                },
+                error(...args) {
+                    errors.push(args);
+                },
+            },
+        });
+        return { LiveVideoOutputManager: ctx.LiveVideoOutputManager, errors, warnings };
+    };
+
+    // 1. failPlayback() guards throwing setters/getters and frozen instances, draining mutable queues in-place
+    //    and still setting playbackFailed and firing onPlaybackError.
+    {
+        const env = createEnv();
+        const mgr = new env.LiveVideoOutputManager();
+        const queued = [new ArrayBuffer(4)];
+        const playbackErrors = [];
+        mgr.onPlaybackError = (msg) => playbackErrors.push(msg);
+        mgr.queuedBytes = 4;
+        Object.defineProperty(mgr, "chunkQueue", {
+            configurable: true,
+            get() {
+                return queued;
+            },
+            set() {
+                throw new Error("chunkQueue setter boom");
+            },
+        });
+        assert.doesNotThrow(() => mgr.failPlayback("decode boom", "Video stopped."));
+        assert.equal(queued.length, 0, "mutable chunkQueue drained in-place when setter throws");
+        assert.equal(mgr.queuedBytes, 0);
+        assert.equal(mgr.playbackFailed, true);
+        assert.deepEqual(playbackErrors, ["Video stopped."]);
+
+        const mgrDualThrow = new env.LiveVideoOutputManager();
+        const dualErrors = [];
+        mgrDualThrow.onPlaybackError = (msg) => dualErrors.push(msg);
+        Object.defineProperty(mgrDualThrow, "chunkQueue", {
+            configurable: true,
+            get() {
+                throw new Error("chunkQueue getter boom");
+            },
+            set() {
+                throw new Error("chunkQueue setter boom");
+            },
+        });
+        Object.defineProperty(mgrDualThrow, "queuedBytes", {
+            configurable: true,
+            get() {
+                return 8;
+            },
+            set() {
+                throw new Error("queuedBytes setter boom");
+            },
+        });
+        Object.defineProperty(mgrDualThrow, "playbackFailed", {
+            configurable: true,
+            get() {
+                throw new Error("playbackFailed getter boom");
+            },
+            set() {
+                throw new Error("playbackFailed setter boom");
+            },
+        });
+        assert.doesNotThrow(() => mgrDualThrow.failPlayback("all accessors throw", "Video failed."));
+        assert.deepEqual(dualErrors, ["Video failed."]);
+
+        const frozen = new env.LiveVideoOutputManager();
+        const frozenErrors = [];
+        frozen.chunkQueue = [new ArrayBuffer(6)];
+        frozen.queuedBytes = 6;
+        frozen.onPlaybackError = (msg) => frozenErrors.push(msg);
+        Object.freeze(frozen);
+        assert.doesNotThrow(() => frozen.failPlayback("frozen fail", "Frozen error."));
+        assert.equal(frozen.chunkQueue.length, 0, "frozen instance drains mutable chunkQueue in-place");
+        assert.deepEqual(frozenErrors, ["Frozen error."]);
+
+        const frozenAlready = new env.LiveVideoOutputManager();
+        const alreadyErrors = [];
+        frozenAlready.playbackFailed = true;
+        frozenAlready.onPlaybackError = (msg) => alreadyErrors.push(msg);
+        Object.freeze(frozenAlready);
+        assert.doesNotThrow(() => frozenAlready.failPlayback("dup", "Should not fire."));
+        assert.equal(alreadyErrors.length, 0);
+    }
+
+    // 2. markUnplayable() guards throwing accessors, frozen instances, and broken failPlayback overrides,
+    //    and initMediaSource() with unsupported MSE does not throw on a frozen instance.
+    {
+        const env = createEnv({ mseSupported: false });
+        const mgr = new env.LiveVideoOutputManager();
+        const errors = [];
+        mgr.onPlaybackError = (msg) => errors.push(msg);
+        mgr.chunkQueue = [new ArrayBuffer(4)];
+        Object.defineProperty(mgr, "unplayableDetail", {
+            configurable: true,
+            get() {
+                return null;
+            },
+            set() {
+                throw new Error("unplayableDetail setter boom");
+            },
+        });
+        assert.doesNotThrow(() => mgr.markUnplayable("unsupported codec"));
+        assert.equal(mgr.playbackFailed, true);
+        assert.equal(mgr.chunkQueue.length, 0);
+        assert.equal(errors.length, 1);
+
+        for (const mode of ["throw", "getter", "non-function"]) {
+            const m = new env.LiveVideoOutputManager();
+            const errs = [];
+            m.onPlaybackError = (msg) => errs.push(msg);
+            m.chunkQueue = [new ArrayBuffer(4)];
+            installBrokenOverride(m, "failPlayback", mode);
+            assert.doesNotThrow(() => m.markUnplayable(`bad codec (${mode})`), `markUnplayable (${mode})`);
+            assert.equal(m.playbackFailed, true, `markUnplayable fallback set playbackFailed (${mode})`);
+            assert.equal(m.chunkQueue.length, 0, `markUnplayable fallback drained queue (${mode})`);
+            assert.equal(errs.length, 1, `markUnplayable fallback invoked onPlaybackError (${mode})`);
+        }
+
+        const frozenUnsupported = new env.LiveVideoOutputManager();
+        const frozenPlaybackErrors = [];
+        frozenUnsupported.onPlaybackError = (msg) => frozenPlaybackErrors.push(msg);
+        Object.freeze(frozenUnsupported);
+        env.errors.length = 0;
+        assert.doesNotThrow(() => frozenUnsupported.initMediaSource());
+        assert.equal(frozenPlaybackErrors.length, 0, "empty queue does not fire onPlaybackError");
+        assert.ok(
+            env.errors.some((args) => String(args[0]).includes("Media Source Extensions can't play")),
+            "frozen markUnplayable still logged unplayable detail"
+        );
+
+        const throwingQueue = new env.LiveVideoOutputManager();
+        Object.defineProperty(throwingQueue, "chunkQueue", {
+            configurable: true,
+            get() {
+                throw new Error("chunkQueue getter boom");
+            },
+            set() {
+                throw new Error("chunkQueue setter boom");
+            },
+        });
+        assert.doesNotThrow(() => throwingQueue.markUnplayable("bad queue"));
+    }
+
+    // 3. processQueue() (non-open readyState and catch path), playVideoChunk(), and initMediaSource()
+    //    isolate broken failPlayback/markUnplayable overrides and frozen instances without double-running prototype.
+    {
+        for (const mode of ["throw", "getter", "non-function"]) {
+            // 3a. Non-open MediaSource readyState preserves "MediaSource is ended" detail via prototype fallback.
+            const envEnded = createEnv();
+            const mEnded = new envEnded.LiveVideoOutputManager();
+            const endedErrors = [];
+            mEnded.onPlaybackError = (msg) => endedErrors.push(msg);
+            mEnded.initialized = true;
+            mEnded.sourceBuffer = { updating: false };
+            mEnded.mediaSource = { readyState: "ended" };
+            mEnded.chunkQueue = [new ArrayBuffer(4)];
+            installBrokenOverride(mEnded, "failPlayback", mode);
+            assert.doesNotThrow(() => mEnded.processQueue(), `processQueue non-open (${mode})`);
+            assert.equal(mEnded.playbackFailed, true, `non-open playbackFailed (${mode})`);
+            assert.equal(mEnded.chunkQueue.length, 0, `non-open queue drained (${mode})`);
+            assert.equal(endedErrors.length, 1, `non-open onPlaybackError (${mode})`);
+            assert.ok(
+                envEnded.errors.some((args) => String(args[0]) === "MediaSource is ended"),
+                `non-open preserved readyState detail (${mode})`
+            );
+
+            // 3b. appendBuffer() throw in processQueue() catch falls back to prototype failPlayback.
+            const envCatch = createEnv();
+            const mCatch = new envCatch.LiveVideoOutputManager();
+            const catchErrors = [];
+            mCatch.onPlaybackError = (msg) => catchErrors.push(msg);
+            mCatch.initialized = true;
+            mCatch.mediaSource = { readyState: "open" };
+            mCatch.sourceBuffer = {
+                updating: false,
+                buffered: { length: 0 },
+                appendBuffer() {
+                    throw new Error("append fatal");
+                },
+            };
+            mCatch.chunkQueue = [new ArrayBuffer(4)];
+            mCatch.queuedBytes = 4;
+            installBrokenOverride(mCatch, "failPlayback", mode);
+            assert.doesNotThrow(() => mCatch.processQueue(), `processQueue catch (${mode})`);
+            assert.equal(mCatch.playbackFailed, true, `catch playbackFailed (${mode})`);
+            assert.equal(mCatch.chunkQueue.length, 0, `catch queue drained (${mode})`);
+            assert.equal(catchErrors.length, 1, `catch onPlaybackError (${mode})`);
+
+            // 3c. playVideoChunk() unplayableDetail and queue overflow paths fall back to prototype failPlayback.
+            const envChunk = createEnv();
+            const mUnplayable = new envChunk.LiveVideoOutputManager();
+            const unpErrors = [];
+            mUnplayable.onPlaybackError = (msg) => unpErrors.push(msg);
+            mUnplayable.unplayableDetail = "codec missing";
+            installBrokenOverride(mUnplayable, "failPlayback", mode);
+            assert.doesNotThrow(() => mUnplayable.playVideoChunk("AQIDBA==", "video/mp4"));
+            assert.equal(mUnplayable.playbackFailed, true);
+            assert.equal(unpErrors.length, 1);
+
+            const mOverflow = new envChunk.LiveVideoOutputManager();
+            const ovfErrors = [];
+            mOverflow.onPlaybackError = (msg) => ovfErrors.push(msg);
+            mOverflow.maxQueuedBytes = 2;
+            installBrokenOverride(mOverflow, "failPlayback", mode);
+            assert.doesNotThrow(() => mOverflow.playVideoChunk("AQIDBA==", "video/mp4"));
+            assert.equal(mOverflow.playbackFailed, true);
+            assert.equal(ovfErrors.length, 1);
+        }
+
+        // 3d. Frozen instance inside processQueue() catch does not throw and still reports onPlaybackError.
+        const envFrozen = createEnv();
+        const mFrozen = new envFrozen.LiveVideoOutputManager();
+        const frozenErrs = [];
+        mFrozen.onPlaybackError = (msg) => frozenErrs.push(msg);
+        mFrozen.initialized = true;
+        mFrozen.mediaSource = { readyState: "open" };
+        mFrozen.sourceBuffer = {
+            updating: false,
+            buffered: { length: 0 },
+            appendBuffer() {
+                throw new Error("frozen append boom");
+            },
+        };
+        mFrozen.chunkQueue = [new ArrayBuffer(4)];
+        mFrozen.queuedBytes = 4;
+        Object.freeze(mFrozen);
+        assert.doesNotThrow(() => mFrozen.processQueue());
+        assert.equal(mFrozen.chunkQueue.length, 0);
+        assert.equal(frozenErrs.length, 1);
+
+        // 3e. Monkey-patched prototype failPlayback throwing does not double-run.
+        const envProto = createEnv();
+        const origFail = envProto.LiveVideoOutputManager.prototype.failPlayback;
+        let protoCalls = 0;
+        try {
+            envProto.LiveVideoOutputManager.prototype.failPlayback = function () {
+                protoCalls++;
+                throw new Error("proto failPlayback boom");
+            };
+            const mProto = new envProto.LiveVideoOutputManager();
+            mProto.initialized = true;
+            mProto.sourceBuffer = { updating: false };
+            mProto.mediaSource = { readyState: "ended" };
+            assert.doesNotThrow(() => mProto.processQueue());
+            assert.equal(protoCalls, 1, "prototype failPlayback ran once");
+        } finally {
+            envProto.LiveVideoOutputManager.prototype.failPlayback = origFail;
+        }
+    }
+
+    // 4. _finishRecording(), finishRecording(), getRecordings(), and recordChunk() limit path
+    //    isolate frozen instances, throwing accessors, and broken overrides.
+    {
+        const env = createEnv();
+        const chunk1 = new Uint8Array([1, 2, 3]).buffer;
+        const chunk2 = new Uint8Array([4, 5]).buffer;
+        const priorBlob = new FakeBlob([chunk1], { type: "video/mp4" });
+
+        // 4a. Frozen instance with mutable arrays finalizes, drains recordedChunks in-place, and avoids duplicates.
+        const mFrozenMut = new env.LiveVideoOutputManager();
+        mFrozenMut.recordedChunks = [chunk1];
+        mFrozenMut.finishedRecordings = [priorBlob];
+        Object.freeze(mFrozenMut);
+        const recs1 = mFrozenMut.getRecordings();
+        assert.equal(recs1.length, 2);
+        assert.equal(recs1[0], priorBlob);
+        assert.deepEqual(recs1[1].parts, [chunk1]);
+        assert.equal(mFrozenMut.recordedChunks.length, 0, "mutable recordedChunks drained in-place");
+        const recs1Again = mFrozenMut.getRecordings();
+        assert.equal(recs1Again.length, 2, "second getRecordings() does not duplicate finalized chunk");
+
+        // 4b. Frozen instance with frozen recordedChunks and frozen finishedRecordings still returns finalized blobs.
+        const mFrozenAll = new env.LiveVideoOutputManager();
+        mFrozenAll.recordedChunks = Object.freeze([chunk2]);
+        mFrozenAll.finishedRecordings = Object.freeze([priorBlob]);
+        Object.freeze(mFrozenAll);
+        const recsFrozen = mFrozenAll.getRecordings();
+        assert.equal(recsFrozen.length, 2);
+        assert.equal(recsFrozen[0], priorBlob);
+        assert.deepEqual(recsFrozen[1].parts, [chunk2]);
+
+        // 4c. Frozen instance with empty recordedChunks and corrupted non-array finishedRecordings returns [].
+        const mFrozenBad = new env.LiveVideoOutputManager();
+        mFrozenBad.recordedChunks = [];
+        mFrozenBad.finishedRecordings = "corrupted";
+        Object.freeze(mFrozenBad);
+        const recsBad = mFrozenBad.getRecordings();
+        assert.ok(Array.isArray(recsBad) && recsBad.length === 0);
+
+        // 4d. Throwing recordedChunks and finishedRecordings getters/setters never throw out of getRecordings().
+        const mThrowGet = new env.LiveVideoOutputManager();
+        Object.defineProperty(mThrowGet, "recordedChunks", {
+            configurable: true,
+            get() {
+                throw new Error("recordedChunks getter boom");
+            },
+            set() {
+                throw new Error("recordedChunks setter boom");
+            },
+        });
+        Object.defineProperty(mThrowGet, "finishedRecordings", {
+            configurable: true,
+            get() {
+                throw new Error("finishedRecordings getter boom");
+            },
+            set() {
+                throw new Error("finishedRecordings setter boom");
+            },
+        });
+        const recsThrowGet = mThrowGet.getRecordings();
+        assert.ok(Array.isArray(recsThrowGet) && recsThrowGet.length === 0);
+
+        const mThrowSet = new env.LiveVideoOutputManager();
+        const mutChunks = [chunk2];
+        Object.defineProperty(mThrowSet, "recordedChunks", {
+            configurable: true,
+            get() {
+                return mutChunks;
+            },
+            set() {
+                throw new Error("recordedChunks setter boom");
+            },
+        });
+        Object.defineProperty(mThrowSet, "finishedRecordings", {
+            configurable: true,
+            get() {
+                throw new Error("finishedRecordings getter boom");
+            },
+            set() {
+                throw new Error("finishedRecordings setter boom");
+            },
+        });
+        const recsThrowSet = mThrowSet.getRecordings();
+        assert.equal(recsThrowSet.length, 1);
+        assert.deepEqual(recsThrowSet[0].parts, [chunk2]);
+        assert.equal(mutChunks.length, 0);
+
+        // 4e. Broken _finishRecording overrides in getRecordings()/finishRecording() and broken finishRecording
+        //     override in recordChunk() fall back to prototype and preserve onRecordingLimit.
+        for (const mode of ["throw", "getter", "non-function"]) {
+            const mGet = new env.LiveVideoOutputManager();
+            mGet.recordedChunks = [chunk1];
+            installBrokenOverride(mGet, "_finishRecording", mode);
+            const recs = mGet.getRecordings();
+            assert.equal(recs.length, 1, `getRecordings fallback (${mode})`);
+            assert.deepEqual(recs[0].parts, [chunk1]);
+
+            const mLimit = new env.LiveVideoOutputManager();
+            const limitMsgs = [];
+            mLimit.onRecordingLimit = (msg) => limitMsgs.push(msg);
+            mLimit.maxRecordedBytes = 4;
+            mLimit.recordedChunks = [chunk1];
+            mLimit.recordedBytes = 3;
+            installBrokenOverride(mLimit, "finishRecording", mode);
+            assert.doesNotThrow(() => mLimit.recordChunk(chunk2), `recordChunk limit fallback (${mode})`);
+            assert.equal(mLimit.finishedRecordings.length, 1, `recordChunk finalized via fallback (${mode})`);
+            assert.equal(limitMsgs.length, 1, `onRecordingLimit still fired (${mode})`);
         }
     }
 });
