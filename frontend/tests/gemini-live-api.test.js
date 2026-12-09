@@ -12058,9 +12058,9 @@ test("startIdleTimer() failures tear down and report in connect(), resume(), and
         assert.deepEqual(errors, [`Could not start the session idle timer: connect ${mode} boom`], mode);
     }
 
-    // 1b. connect() still tears down and reports if abandonSession() throws during idle-timer rollback.
+    // 1b. connect() falls back to prototype abandonSession(), tears down, and reports if abandonSession() throws during idle-timer rollback.
     {
-        const { GeminiLiveAPI: Api, timers, intervals, sockets } = makeHarness();
+        const { GeminiLiveAPI: Api, timers, intervals, sockets, posts } = makeHarness();
         const api = new Api("ws://x/ws", "/api/control", "/api/post_endpoint");
         api.transportMode = "websocket";
         const errors = [];
@@ -12078,11 +12078,16 @@ test("startIdleTimer() failures tear down and report in connect(), resume(), and
             },
         });
         await api.connect();
+        // Let the prototype fallback abandonSession() POST settle and clear its request timeout.
+        await new Promise((resolve) => setImmediate(resolve));
         assert.equal(sockets.length, 1);
         assert.deepEqual(sockets[0].closedWith, [1000]);
         assert.equal(api.webSocket, null);
         assert.ok(timers.every((t) => t.cleared));
         assert.ok(intervals.every((i) => i.cleared));
+        const disconnects = posts.filter((p) => p.body.command === "disconnect");
+        assert.equal(disconnects.length, 1);
+        assert.equal(disconnects[0].body.session_id, api.sessionId);
         assert.deepEqual(errors, ["Could not start the session idle timer: idle boom"]);
     }
 
@@ -15195,5 +15200,430 @@ test("resume(), connect(), and fallBackToWebSocketMedia() isolate throwing teard
         assert.equal(customCloses, 1);
         assert.equal(protoTargetCloses, 0);
         assert.equal(fallbackCalls, 1);
+    }
+});
+
+test("startIdleTimer(), setupWebSocketToService(), onConnectionFailed, and session-abandonment paths isolate clearIdleTimer/clearSetupTimer/disconnect/abandonSession overrides", async () => {
+    const makeHarness = ({ syncClose = false, fetchHandler = null } = {}) => {
+        const timeouts = [];
+        const intervals = [];
+        const sockets = [];
+        const posts = [];
+        const rtcInstances = [];
+        let now = 50000;
+
+        class FakeWebSocket {
+            static CONNECTING = 0;
+            static OPEN = 1;
+            static CLOSING = 2;
+            static CLOSED = 3;
+            constructor(url) {
+                this.url = String(url);
+                this.readyState = FakeWebSocket.CONNECTING;
+                this.closedWith = [];
+                this.sent = [];
+                this.onopen = null;
+                this.onclose = null;
+                this.onerror = null;
+                this.onmessage = null;
+                sockets.push(this);
+            }
+            send(data) {
+                this.sent.push(data);
+            }
+            close(code) {
+                this.closedWith.push(code);
+                this.readyState = FakeWebSocket.CLOSED;
+                if (syncClose && typeof this.onclose === "function") {
+                    this.onclose({ code });
+                }
+            }
+        }
+
+        class FakeWebRtcManager {
+            constructor() {
+                this.closedCalls = [];
+                this.onConnectionFailed = null;
+                rtcInstances.push(this);
+            }
+            close(opts) {
+                this.closedCalls.push(opts);
+            }
+        }
+
+        const ctx = loadScript("gemini-live-api.js", ["GeminiLiveAPI"], {
+            WebSocket: FakeWebSocket,
+            G3RtcWebRtcManager: FakeWebRtcManager,
+            AbortController,
+            URL,
+            performance: { now: () => now },
+            fetch: async (url, init) => {
+                const body = JSON.parse(init.body);
+                posts.push({ url, body, signal: init.signal });
+                if (fetchHandler) {
+                    return fetchHandler(url, body, init);
+                }
+                return {
+                    ok: true,
+                    status: 200,
+                    statusText: "OK",
+                    headers: { get: () => "application/json" },
+                    json: async () => ({ project_id: "p-1", idle_timeout_s: 30 }),
+                };
+            },
+            setTimeout: (fn, ms) => {
+                const id = timeouts.length + 1;
+                timeouts.push({ id, fn, ms, cleared: false });
+                return id;
+            },
+            clearTimeout: (id) => {
+                const entry = timeouts.find((t) => t.id === id);
+                if (entry) entry.cleared = true;
+            },
+            setInterval: (fn, ms) => {
+                const id = intervals.length + 1;
+                intervals.push({ id, fn, ms, cleared: false });
+                return id;
+            },
+            clearInterval: (id) => {
+                const entry = intervals.find((i) => i.id === id);
+                if (entry) entry.cleared = true;
+            },
+        });
+
+        return {
+            Api: ctx.GeminiLiveAPI,
+            FakeWebSocket,
+            timeouts,
+            intervals,
+            sockets,
+            posts,
+            rtcInstances,
+            advance(ms) {
+                now += ms;
+            },
+        };
+    };
+
+    const installHostile = (obj, prop, mode) => {
+        if (mode === "throw") {
+            obj[prop] = () => {
+                throw new Error(`${prop} override boom`);
+            };
+        } else if (mode === "getter") {
+            Object.defineProperty(obj, prop, {
+                configurable: true,
+                get() {
+                    throw new Error(`${prop} getter boom`);
+                },
+            });
+        } else if (mode === "null") {
+            obj[prop] = null;
+        }
+    };
+
+    const flush = () => new Promise((resolve) => setImmediate(resolve));
+
+    // 1. startIdleTimer(): hostile clearIdleTimer overrides fall back to prototype, clearing previous timer and arming the new one.
+    for (const mode of ["throw", "getter", "null"]) {
+        const harness = makeHarness();
+        const api = new harness.Api("ws://x/ws", "/api/control", "/api/post_endpoint");
+        api.idleTimeoutMs = 10_000;
+        api.startIdleTimer();
+        const firstTimerId = api.idleTimer;
+        assert.equal(firstTimerId, 1, mode);
+
+        installHostile(api, "clearIdleTimer", mode);
+        assert.doesNotThrow(() => api.startIdleTimer(), mode);
+        assert.equal(harness.timeouts[0].cleared, true, `${mode}: previous idleTimer cleared via prototype`);
+        assert.equal(api.idleTimer, 2, `${mode}: new idleTimer armed`);
+        assert.equal(harness.timeouts[1].cleared, false, `${mode}: new idleTimer active`);
+    }
+    // 1b. startIdleTimer(): non-throwing custom clearIdleTimer override runs once without invoking prototype.
+    {
+        const harness = makeHarness();
+        const api = new harness.Api("ws://x/ws", "/api/control", "/api/post_endpoint");
+        api.idleTimeoutMs = 10_000;
+        api.startIdleTimer();
+        let customCalls = 0;
+        api.clearIdleTimer = () => {
+            customCalls++;
+        };
+        assert.doesNotThrow(() => api.startIdleTimer());
+        assert.equal(customCalls, 1);
+        assert.equal(harness.timeouts[0].cleared, false);
+        assert.equal(api.idleTimer, 2);
+    }
+
+    // 2. setupWebSocketToService(): hostile clearSetupTimer overrides fall back to prototype, clearing previous setupTimer.
+    for (const mode of ["throw", "getter", "null"]) {
+        const harness = makeHarness();
+        const api = new harness.Api("ws://x/ws", "/api/control", "/api/post_endpoint");
+        api.transportMode = "websocket";
+        api.setupWebSocketToService();
+        const firstSetupTimerId = api.setupTimer;
+        assert.equal(firstSetupTimerId, 1, mode);
+
+        installHostile(api, "clearSetupTimer", mode);
+        assert.doesNotThrow(() => api.setupWebSocketToService(), mode);
+        assert.equal(harness.timeouts[0].cleared, true, `${mode}: previous setupTimer cleared via prototype`);
+        assert.equal(api.setupTimer, 2, `${mode}: new setupTimer armed`);
+    }
+
+    // 3. startIdleTimer() stopSession() (expiry & check() error): hostile disconnect overrides fall back to
+    //    prototype disconnect(), incrementing connectAttempt so an in-flight prepare() is superseded,
+    //    aborting prepareController, and tearing down the session.
+    for (const trigger of ["expiry", "check-error"]) {
+        for (const mode of ["throw", "getter", "null"]) {
+            const harness = makeHarness();
+            const api = new harness.Api("ws://x/ws", "/api/control", "/api/post_endpoint");
+            const ws = new harness.FakeWebSocket("ws://x/ws?session_id=s-idle-disc");
+            ws.readyState = harness.FakeWebSocket.OPEN;
+            api.webSocket = ws;
+            api.connectAttempt = 4;
+            const controller = new AbortController();
+            api.prepareController = controller;
+            const errors = [];
+            const idleMsgs = [];
+            api.onErrorMessage = (msg) => errors.push(msg);
+            api.onIdleTimeout = (msg) => idleMsgs.push(msg);
+            api.idleTimeoutMs = 5_000;
+            api.startIdleTimer();
+            installHostile(api, "disconnect", mode);
+
+            if (trigger === "expiry") {
+                harness.advance(6_000);
+            } else {
+                harness.advance(1_000);
+                Object.defineProperty(api, "lastActivityAt", {
+                    configurable: true,
+                    get() {
+                        throw new Error("lastActivityAt boom");
+                    },
+                    set() {},
+                });
+            }
+
+            assert.doesNotThrow(() => harness.timeouts[0].fn(), `${trigger}/${mode}`);
+            assert.equal(api.connectAttempt, 5, `${trigger}/${mode}: connectAttempt bumped via prototype disconnect`);
+            assert.equal(controller.signal.aborted, true, `${trigger}/${mode}: prepareController aborted`);
+            assert.deepEqual(ws.closedWith, [1000], `${trigger}/${mode}: socket closed`);
+            assert.equal(api.webSocket, null, `${trigger}/${mode}: webSocket cleared`);
+            if (trigger === "expiry") {
+                assert.equal(idleMsgs.length, 1, `${trigger}/${mode}: onIdleTimeout reported`);
+                assert.deepEqual(errors, [], `${trigger}/${mode}: no error reported`);
+            } else {
+                assert.equal(errors.length, 1, `${trigger}/${mode}: onErrorMessage reported`);
+                assert.match(errors[0], /lastActivityAt boom/, `${trigger}/${mode}`);
+            }
+        }
+    }
+    // 3b. startIdleTimer() stopSession(): non-throwing custom disconnect override runs once without double-bumping connectAttempt.
+    {
+        const harness = makeHarness();
+        const api = new harness.Api("ws://x/ws", "/api/control", "/api/post_endpoint");
+        api.connectAttempt = 7;
+        api.idleTimeoutMs = 5_000;
+        const idleMsgs = [];
+        api.onIdleTimeout = (msg) => idleMsgs.push(msg);
+        let customDisconnects = 0;
+        api.disconnect = () => {
+            customDisconnects++;
+        };
+        api.startIdleTimer();
+        harness.advance(6_000);
+        assert.doesNotThrow(() => harness.timeouts[0].fn());
+        assert.equal(customDisconnects, 1);
+        assert.equal(api.connectAttempt, 7);
+        assert.equal(idleMsgs.length, 1);
+    }
+
+    // 4. webRtcManager.onConnectionFailed: hostile disconnect overrides fall back to prototype disconnect(),
+    //    bump connectAttempt, tear down, and still invoke _reportError().
+    for (const mode of ["throw", "getter", "null"]) {
+        const harness = makeHarness();
+        const api = new harness.Api("ws://x/ws", "/api/control", "/api/post_endpoint");
+        const ws = new harness.FakeWebSocket("ws://x/ws?session_id=s-rtc-fail");
+        ws.readyState = harness.FakeWebSocket.OPEN;
+        api.webSocket = ws;
+        api.connectAttempt = 2;
+        const controller = new AbortController();
+        api.prepareController = controller;
+        const errors = [];
+        api.onErrorMessage = (msg) => errors.push(msg);
+        installHostile(api, "disconnect", mode);
+
+        assert.doesNotThrow(() => harness.rtcInstances[0].onConnectionFailed(), mode);
+        assert.equal(api.connectAttempt, 3, `${mode}: connectAttempt bumped`);
+        assert.equal(controller.signal.aborted, true, `${mode}: prepareController aborted`);
+        assert.deepEqual(ws.closedWith, [1000], `${mode}: socket closed`);
+        assert.equal(api.webSocket, null, `${mode}: webSocket cleared`);
+        assert.equal(errors.length, 1, `${mode}: error reported`);
+        assert.match(errors[0], /WebRTC connection failed/, mode);
+    }
+
+    // 5. All session-abandonment call sites fall back to prototype abandonSession() when abandonSession
+    //    has a throwing override, throwing getter, or non-function override.
+    const disconnectIds = (posts) => posts.filter((p) => p.body.command === "disconnect").map((p) => p.body.session_id);
+
+    for (const mode of ["throw", "getter", "null"]) {
+        // 5a. prepare(): superseded right after initBackendService().
+        {
+            const harness = makeHarness();
+            const api = new harness.Api("ws://x/ws", "/api/control", "/api/post_endpoint");
+            api.sessionId = "s-prep-after-init";
+            api.connectAttempt = 1;
+            api.initBackendService = async () => {
+                api.connectAttempt = 2;
+                return { project_id: "p-1", idle_timeout_s: 0 };
+            };
+            installHostile(api, "abandonSession", mode);
+            const ok = await api.prepare(1);
+            await flush();
+            assert.equal(ok, false, `5a/${mode}`);
+            assert.deepEqual(disconnectIds(harness.posts), ["s-prep-after-init"], `5a/${mode}`);
+        }
+
+        // 5b. prepare(): catch after initBackendService() succeeded and setupFuncDeclarationToService() threw.
+        {
+            const harness = makeHarness();
+            const api = new harness.Api("ws://x/ws", "/api/control", "/api/post_endpoint");
+            api.sessionId = "s-prep-fc-err";
+            api.connectAttempt = 1;
+            api.onErrorMessage = () => {};
+            api.initBackendService = async () => ({ project_id: "p-1", idle_timeout_s: 0 });
+            api.setupFuncDeclarationToService = async () => {
+                throw new Error("fc boom");
+            };
+            installHostile(api, "abandonSession", mode);
+            await assert.rejects(() => api.prepare(1), /fc boom/, `5b/${mode}`);
+            await flush();
+            assert.deepEqual(disconnectIds(harness.posts), ["s-prep-fc-err"], `5b/${mode}`);
+        }
+
+        // 5c. prepare(): superseded right after setupFuncDeclarationToService().
+        {
+            const harness = makeHarness();
+            const api = new harness.Api("ws://x/ws", "/api/control", "/api/post_endpoint");
+            api.sessionId = "s-prep-after-fc";
+            api.connectAttempt = 1;
+            api.initBackendService = async () => ({ project_id: "p-1", idle_timeout_s: 0 });
+            api.setupFuncDeclarationToService = async () => {
+                api.connectAttempt = 2;
+            };
+            installHostile(api, "abandonSession", mode);
+            const ok = await api.prepare(1);
+            await flush();
+            assert.equal(ok, false, `5c/${mode}`);
+            assert.deepEqual(disconnectIds(harness.posts), ["s-prep-after-fc"], `5c/${mode}`);
+        }
+
+        // 5d. _teardownSession(): CONNECTING socket abandons via prototype fallback.
+        {
+            const harness = makeHarness();
+            const api = new harness.Api("ws://x/ws", "/api/control", "/api/post_endpoint");
+            api.sessionId = "s-td-conn";
+            const ws = new harness.FakeWebSocket("ws://x/ws?session_id=s-td-conn");
+            api.webSocket = ws;
+            installHostile(api, "abandonSession", mode);
+            assert.doesNotThrow(() => api._teardownSession(), `5d/${mode}`);
+            await flush();
+            assert.deepEqual(ws.closedWith, [1000], `5d/${mode}`);
+            assert.deepEqual(disconnectIds(harness.posts), ["s-td-conn"], `5d/${mode}`);
+        }
+
+        // 5e. openPreparedWebSocket(): setupWebSocketToService() throw abandons via prototype fallback.
+        {
+            const harness = makeHarness();
+            const api = new harness.Api("ws://x/ws", "/api/control", "/api/post_endpoint");
+            api.onErrorMessage = () => {};
+            api.setupWebSocketToService = () => {
+                throw new Error("ws open boom");
+            };
+            installHostile(api, "abandonSession", mode);
+            assert.throws(() => api.openPreparedWebSocket("s-open-fail"), /ws open boom/, `5e/${mode}`);
+            await flush();
+            assert.deepEqual(disconnectIds(harness.posts), ["s-open-fail"], `5e/${mode}`);
+        }
+
+        // 5f. _startIdleTimerForSession(): startIdleTimer() throw abandons via prototype fallback.
+        {
+            const harness = makeHarness();
+            const api = new harness.Api("ws://x/ws", "/api/control", "/api/post_endpoint");
+            api.onErrorMessage = () => {};
+            api.startIdleTimer = () => {
+                throw new Error("idle start boom");
+            };
+            installHostile(api, "abandonSession", mode);
+            assert.throws(() => api._startIdleTimerForSession("s-idle-fail"), /idle start boom/, `5f/${mode}`);
+            await flush();
+            assert.deepEqual(disconnectIds(harness.posts), ["s-idle-fail"], `5f/${mode}`);
+        }
+
+        // 5g. resume(): old CONNECTING socket + superseded after Promise.all([closed, prepare]) both abandon via prototype fallback.
+        {
+            const harness = makeHarness({ syncClose: false });
+            const api = new harness.Api("ws://x/ws", "/api/control", "/api/post_endpoint");
+            api.sessionId = "s-old-conn";
+            const oldWs = new harness.FakeWebSocket("ws://x/ws?session_id=s-old-conn");
+            oldWs.readyState = harness.FakeWebSocket.CONNECTING;
+            api.webSocket = oldWs;
+            api.prepare = async () => true;
+            installHostile(api, "abandonSession", mode);
+
+            const resumePromise = api.resume("h-1");
+            const newSessionId = api.sessionId;
+            await flush();
+            // Old socket's pending session was abandoned immediately.
+            assert.deepEqual(disconnectIds(harness.posts), ["s-old-conn"], `5g-old/${mode}`);
+            // Supersede while waiting for oldWs to close, then resolve close.
+            api.connectAttempt++;
+            oldWs.onclose();
+            await resumePromise;
+            await flush();
+            assert.deepEqual(disconnectIds(harness.posts), ["s-old-conn", newSessionId], `5g-new/${mode}`);
+        }
+
+        // 5h. initBackendService(): abortedInFlight/timeout error abandons via prototype fallback.
+        {
+            const harness = makeHarness();
+            const api = new harness.Api("ws://x/ws", "/api/control", "/api/post_endpoint");
+            api.postWithRetry = async () => {
+                throw Object.assign(new Error("timed out"), { timeouts: 1 });
+            };
+            installHostile(api, "abandonSession", mode);
+            await assert.rejects(() => api.initBackendService("s-init-to"), /timed out/, `5h/${mode}`);
+            await flush();
+            assert.deepEqual(disconnectIds(harness.posts), ["s-init-to"], `5h/${mode}`);
+        }
+
+        // 5i. setupWebSocketToService() webSocket.onclose before open abandons via prototype fallback.
+        {
+            const harness = makeHarness();
+            const api = new harness.Api("ws://x/ws", "/api/control", "/api/post_endpoint");
+            api.sessionId = "s-ws-preopen";
+            api.transportMode = "websocket";
+            api.onErrorMessage = () => {};
+            api.setupWebSocketToService();
+            installHostile(api, "abandonSession", mode);
+            assert.doesNotThrow(() => harness.sockets[0].onclose({ code: 1006, reason: "" }), `5i/${mode}`);
+            await flush();
+            assert.deepEqual(disconnectIds(harness.posts), ["s-ws-preopen"], `5i/${mode}`);
+        }
+    }
+
+    // 5j. Non-throwing custom abandonSession override runs once without invoking prototype POST.
+    {
+        const harness = makeHarness();
+        const api = new harness.Api("ws://x/ws", "/api/control", "/api/post_endpoint");
+        api.sessionId = "s-custom-abandon";
+        const ws = new harness.FakeWebSocket("ws://x/ws?session_id=s-custom-abandon");
+        api.webSocket = ws;
+        const customAbandoned = [];
+        api.abandonSession = (id) => customAbandoned.push(id);
+        api._teardownSession();
+        await flush();
+        assert.deepEqual(customAbandoned, ["s-custom-abandon"]);
+        assert.deepEqual(disconnectIds(harness.posts), []);
     }
 });

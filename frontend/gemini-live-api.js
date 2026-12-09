@@ -736,7 +736,7 @@ function recordWebRtcClose(instance) {
  * Invokes the prototype fallback of a teardown or bandwidth helper directly,
  * without re-invoking an instance override that already threw.
  * @param {GeminiLiveAPI} instance
- * @param {"clearSetupTimer" | "stopUpdateBandwidthUsage" | "clearIdleTimer" | "_closeWebRtcManager" | "cancelPrepare" | "_setBandwidthText" | "_teardownSession"} methodName
+ * @param {"clearSetupTimer" | "stopUpdateBandwidthUsage" | "clearIdleTimer" | "_closeWebRtcManager" | "cancelPrepare" | "_setBandwidthText" | "_teardownSession" | "disconnect" | "abandonSession"} methodName
  * @param {unknown[]} args
  * @returns {boolean} Whether the prototype fallback ran without throwing.
  */
@@ -760,7 +760,7 @@ function runGeminiTeardownFallback(instance, methodName, ...args) {
  * function, or throws, so remaining teardown, bandwidth updates, and error
  * reporting still run.
  * @param {GeminiLiveAPI} instance
- * @param {"clearSetupTimer" | "stopUpdateBandwidthUsage" | "clearIdleTimer" | "_closeWebRtcManager" | "cancelPrepare" | "_setBandwidthText" | "_teardownSession"} methodName
+ * @param {"clearSetupTimer" | "stopUpdateBandwidthUsage" | "clearIdleTimer" | "_closeWebRtcManager" | "cancelPrepare" | "_setBandwidthText" | "_teardownSession" | "disconnect" | "abandonSession"} methodName
  * @param {unknown[]} args
  * @returns {boolean} Whether the helper or its prototype fallback ran without throwing.
  */
@@ -875,7 +875,7 @@ class GeminiLiveAPI {
         this.webRtcManager = webRtcManager;
         if (webRtcManager) {
             webRtcManager.onConnectionFailed = () => {
-                this.disconnect();
+                runGeminiTeardownMethod(this, "disconnect");
                 this._reportError(
                     "The WebRTC connection failed. UDP may be blocked on this network; " +
                     "try the WebSocket transport."
@@ -1198,11 +1198,7 @@ class GeminiLiveAPI {
             const control = await this.initBackendService(sessionId, isCurrent, signal);
             created = true;
             if (!isCurrent()) {
-                try {
-                    this.abandonSession(sessionId);
-                } catch {
-                    // Best effort when abandoning a superseded session.
-                }
+                runGeminiTeardownMethod(this, "abandonSession", sessionId);
                 return false;
             }
             const controlObj = isNonArrayObject(control) ? control : null;
@@ -1216,11 +1212,7 @@ class GeminiLiveAPI {
             await this.setupFuncDeclarationToService(sessionId, signal);
         } catch (error) {
             if (created) {
-                try {
-                    this.abandonSession(sessionId);
-                } catch {
-                    // Best effort; still tear down and report the original error.
-                }
+                runGeminiTeardownMethod(this, "abandonSession", sessionId);
             }
             if (isSuperseded()) {
                 return false;
@@ -1238,11 +1230,7 @@ class GeminiLiveAPI {
             }
         }
         if (!isCurrent()) {
-            try {
-                this.abandonSession(sessionId);
-            } catch {
-                // Best effort when abandoning a superseded session.
-            }
+            runGeminiTeardownMethod(this, "abandonSession", sessionId);
             return false;
         }
         return true;
@@ -1414,11 +1402,7 @@ class GeminiLiveAPI {
                 if (isConnecting) {
                     const sessionId = readErrorProp(this, "sessionId");
                     if (sessionId !== undefined) {
-                        try {
-                            this.abandonSession(sessionId);
-                        } catch {
-                            // Best effort; still close the socket below.
-                        }
+                        runGeminiTeardownMethod(this, "abandonSession", sessionId);
                     }
                 }
             }
@@ -1505,11 +1489,7 @@ class GeminiLiveAPI {
         try {
             this.setupWebSocketToService();
         } catch (error) {
-            try {
-                this.abandonSession(sessionId);
-            } catch {
-                // Best effort; still tear down and report the original error.
-            }
+            runGeminiTeardownMethod(this, "abandonSession", sessionId);
             this._teardownSessionQuietly({ abandonConnecting: false });
             this._reportError(`Could not open the WebSocket connection: ${formatErrorReason(error)}`);
             throw error;
@@ -1531,11 +1511,7 @@ class GeminiLiveAPI {
                 this.startIdleTimer(options);
             }
         } catch (error) {
-            try {
-                this.abandonSession(sessionId);
-            } catch {
-                // Best effort; still tear down and report the idle-timer error.
-            }
+            runGeminiTeardownMethod(this, "abandonSession", sessionId);
             this._teardownSessionQuietly({ abandonConnecting: false });
             this._reportError(`Could not start the session idle timer: ${formatErrorReason(error)}`);
             throw error;
@@ -1678,11 +1654,7 @@ class GeminiLiveAPI {
             if (oldConnecting) {
                 // Like _teardownSession(): a handshake that never finished may not
                 // have reached the backend, so release its pending record now.
-                try {
-                    this.abandonSession(oldSessionId);
-                } catch {
-                    // Best effort; still detach and close oldWebSocket.
-                }
+                runGeminiTeardownMethod(this, "abandonSession", oldSessionId);
             }
         };
         // A new session ID keeps the backend from mixing up the two connections.
@@ -1838,11 +1810,7 @@ class GeminiLiveAPI {
         if (!ready) return; // Cancelled by disconnect().
         if (attempt !== readErrorProp(this, "connectAttempt")) {
             // Cancelled while the old connection was still closing.
-            try {
-                this.abandonSession(sessionId);
-            } catch {
-                // Best effort when abandoning a superseded resume session.
-            }
+            runGeminiTeardownMethod(this, "abandonSession", sessionId);
             return;
         }
         this.openPreparedWebSocket(sessionId);
@@ -1915,11 +1883,7 @@ class GeminiLiveAPI {
             if (readErrorProp(error, "timeouts") > 0 || readErrorProp(error, "abortedInFlight")) {
                 // The server may still create the record for an attempt we
                 // gave up on, even if a later one failed another way.
-                try {
-                    this.abandonSession(sessionId);
-                } catch {
-                    // Best effort; still rethrow the init error.
-                }
+                runGeminiTeardownMethod(this, "abandonSession", sessionId);
             }
             throw new Error(`Could not start the session: ${formatErrorReason(error)}`, { cause: error });
         }
@@ -2035,7 +1999,7 @@ class GeminiLiveAPI {
      */
     startIdleTimer(options = {}) {
         const keepActivity = Boolean(readErrorProp(options, "keepActivity"));
-        this.clearIdleTimer();
+        runGeminiTeardownMethod(this, "clearIdleTimer");
         // Even with the timeout off, so a resume that turns it on has a start.
         // Also seed lastActivityAt when keepActivity is requested on a fresh
         // or ended instance with no activity timestamp yet (e.g. direct resume()).
@@ -2066,12 +2030,7 @@ class GeminiLiveAPI {
             armedTimer = timer;
         };
         const stopSession = () => {
-            try {
-                this.disconnect();
-            } catch {
-                runGeminiTeardownMethod(this, "cancelPrepare");
-                this._teardownSessionQuietly();
-            }
+            runGeminiTeardownMethod(this, "disconnect");
         };
         const check = () => {
             if (readErrorProp(this, "idleTimer") === armedTimer) {
@@ -2412,7 +2371,7 @@ class GeminiLiveAPI {
             this.webSocket = webSocket;
             let opened = false;
             this.isSetupComplete = false;
-            this.clearSetupTimer();
+            runGeminiTeardownMethod(this, "clearSetupTimer");
             setupTimer = setTimeout(() => {
                 if (readErrorProp(this, "setupTimer") === setupTimer) {
                     try {
@@ -2454,11 +2413,7 @@ class GeminiLiveAPI {
                 if (!opened) {
                     // The handshake failed (e.g. a proxy that drops upgrades), so
                     // the server may still hold the record waiting for it.
-                    try {
-                        this.abandonSession(sessionId);
-                    } catch {
-                        // Best effort; still finish teardown and error reporting.
-                    }
+                    runGeminiTeardownMethod(this, "abandonSession", sessionId);
                 }
                 // 1001 means the server is going away (e.g. the backend restarts
                 // for a deploy); resume the session on a new connection if this
