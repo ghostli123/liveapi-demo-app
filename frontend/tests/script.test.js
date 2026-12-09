@@ -22451,3 +22451,171 @@ test("handleRecordClick(), useStockAvatar(), removeFunctionDeclarations(), and a
         assert.equal(context.AppState.customVoiceBase64, "QUJD");
     }
 });
+
+test("#voice-dropdown/#transportMode change listeners, selectBrandedVoice(), and syncTransportForEnvironment() isolate throwing AppState accessors", () => {
+    // 1. #voice-dropdown change listener: throwing voiceAttempt getter or setter still runs selectBrandedVoice().
+    for (const mode of ["get", "set"]) {
+        const errors = [];
+        const { context, element } = loadApp({
+            console: { error: (...args) => errors.push(args.join(" ")), warn() {}, log() {} },
+        });
+        context.initDOMEventListeners();
+        const dropdown = element("voice-dropdown");
+        context.BrandedVoices.set("custom-1", "QUJD");
+        dropdown.value = "custom-1";
+        let attemptVal = 2;
+        Object.defineProperty(context.AppState, "voiceAttempt", {
+            configurable: true,
+            get() {
+                if (mode === "get") throw new Error("voiceAttempt get boom");
+                return attemptVal;
+            },
+            set(v) {
+                if (mode === "set") throw new Error("voiceAttempt set boom");
+                attemptVal = v;
+            },
+        });
+        assert.doesNotThrow(() => dropdown.listeners.change[0]());
+        assert.equal(context.AppState.customVoiceBase64, "QUJD");
+        assert.ok(errors.some((line) => line.includes("bump voiceAttempt")));
+    }
+
+    // 2. selectBrandedVoice(): throwing customVoiceBase64 setter does not escape selectBrandedVoice(),
+    //    #voice-dropdown change listener, or addBrandedVoice().
+    {
+        const errors = [];
+        const { context, element } = loadApp({
+            console: { error: (...args) => errors.push(args.join(" ")), warn() {}, log() {} },
+        });
+        context.initDOMEventListeners();
+        const dropdown = element("voice-dropdown");
+        context.BrandedVoices.set("custom-1", "QUJD");
+        dropdown.value = "custom-1";
+        Object.defineProperty(context.AppState, "customVoiceBase64", {
+            configurable: true,
+            get() {
+                return "";
+            },
+            set() {
+                throw new Error("customVoiceBase64 set boom");
+            },
+        });
+        assert.doesNotThrow(() => context.selectBrandedVoice());
+
+        const beforeAttempt = context.AppState.voiceAttempt;
+        assert.doesNotThrow(() => dropdown.listeners.change[0]());
+        assert.equal(context.AppState.voiceAttempt, beforeAttempt + 1);
+
+        let added = false;
+        assert.doesNotThrow(() => {
+            added = context.addBrandedVoice("HostileVoice", "RVFG");
+        });
+        assert.equal(added, true);
+        assert.equal(dropdown.value, "custom-2");
+        assert.equal(context.BrandedVoices.get("custom-2"), "RVFG");
+        assert.ok(errors.some((line) => line.includes("set customVoiceBase64")));
+    }
+
+    // 3. #transportMode change listener: throwing preferredTransport setter does not escape the DOM listener.
+    {
+        const errors = [];
+        const { context, element } = loadApp({
+            console: { error: (...args) => errors.push(args.join(" ")), warn() {}, log() {} },
+        });
+        context.initDOMEventListeners();
+        const transport = element("transportMode");
+        transport.value = "websocket";
+        Object.defineProperty(context.AppState, "preferredTransport", {
+            configurable: true,
+            get() {
+                return null;
+            },
+            set() {
+                throw new Error("preferredTransport set boom");
+            },
+        });
+        assert.doesNotThrow(() => transport.listeners.change[0]());
+        assert.ok(errors.some((line) => line.includes("set preferredTransport")));
+    }
+
+    // 4a. syncTransportForEnvironment("prod"): throwing preferredTransport getter/setter still forces websocket.
+    for (const mode of ["get", "set", "both"]) {
+        const errors = [];
+        const { context, element } = loadApp({
+            console: { error: (...args) => errors.push(args.join(" ")), warn() {}, log() {} },
+        });
+        const transport = element("transportMode");
+        transport.value = "webrtc";
+        let stored = null;
+        Object.defineProperty(context.AppState, "preferredTransport", {
+            configurable: true,
+            get() {
+                if (mode === "get" || mode === "both") throw new Error("preferredTransport get boom");
+                return stored;
+            },
+            set(v) {
+                if (mode === "set" || mode === "both") throw new Error("preferredTransport set boom");
+                stored = v;
+            },
+        });
+        assert.doesNotThrow(() => context.syncTransportForEnvironment("prod"));
+        assert.equal(transport.value, "websocket");
+        if (mode === "get") {
+            assert.equal(stored, "webrtc");
+        } else {
+            assert.ok(errors.some((line) => line.includes("set preferredTransport")));
+        }
+    }
+
+    // 4b. syncTransportForEnvironment() reads preferredTransport once and tolerates throwing/non-string values on non-WS envs.
+    {
+        const { context, element } = loadApp();
+        const transport = element("transportMode");
+        transport.value = "websocket";
+
+        // Throwing getter on non-WS-only env leaves transport unchanged without throwing.
+        Object.defineProperty(context.AppState, "preferredTransport", {
+            configurable: true,
+            get() {
+                throw new Error("preferredTransport get boom");
+            },
+        });
+        assert.doesNotThrow(() => context.syncTransportForEnvironment("prod-us-rep"));
+        assert.equal(transport.value, "websocket");
+
+        // Non-string value on non-WS-only env leaves transport unchanged.
+        Object.defineProperty(context.AppState, "preferredTransport", {
+            configurable: true,
+            value: { bad: true },
+            writable: true,
+        });
+        assert.doesNotThrow(() => context.syncTransportForEnvironment("prod-us-rep"));
+        assert.equal(transport.value, "websocket");
+
+        // One-shot getter returning "webrtc" is read once and restores transport.
+        let reads = 0;
+        let writes = 0;
+        Object.defineProperty(context.AppState, "preferredTransport", {
+            configurable: true,
+            get() {
+                reads++;
+                if (reads > 1) throw new Error("second read boom");
+                return "webrtc";
+            },
+            set() {
+                writes++;
+            },
+        });
+        assert.doesNotThrow(() => context.syncTransportForEnvironment("prod-us-rep"));
+        assert.equal(reads, 1);
+        assert.equal(writes, 0);
+        assert.equal(transport.value, "webrtc");
+
+        // One-shot getter returning "webrtc" on "prod" is read once, does not overwrite, and switches to websocket.
+        reads = 0;
+        assert.doesNotThrow(() => context.syncTransportForEnvironment("prod"));
+        assert.equal(reads, 1);
+        assert.equal(writes, 0);
+        assert.equal(transport.value, "websocket");
+    }
+});

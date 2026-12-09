@@ -984,7 +984,9 @@ function initDOMEventListeners() {
     const voiceDropdown = AppUI.getElement("voice-dropdown");
     if (voiceDropdown) {
         addElementListener(voiceDropdown, "change", () => {
-            AppState.voiceAttempt++; // A voice file still being read doesn't replace this choice.
+            runCleanupStep("bump voiceAttempt", () => {
+                AppState.voiceAttempt++; // A voice file still being read doesn't replace this choice.
+            });
             selectBrandedVoice();
         });
     }
@@ -995,7 +997,10 @@ function initDOMEventListeners() {
     const transportSelect = AppUI.getControl("transportMode");
     if (transportSelect) {
         addElementListener(transportSelect, "change", () => {
-            AppState.preferredTransport = AppUI.getValue("transportMode", "");
+            const transport = AppUI.getValue("transportMode", "");
+            runCleanupStep("set preferredTransport", () => {
+                AppState.preferredTransport = transport;
+            });
         });
     }
 
@@ -1173,15 +1178,18 @@ function syncTransportForEnvironment(envVal) {
     try {
         if (isWebSocketOnlyEnvironment(envVal)) {
             const currentTransport = transportSelect.value;
-            if (!AppState.preferredTransport && typeof currentTransport === "string") {
-                AppState.preferredTransport = currentTransport;
+            const preferredTransport = readProp(AppState, "preferredTransport");
+            if (!preferredTransport && typeof currentTransport === "string") {
+                runCleanupStep("set preferredTransport", () => {
+                    AppState.preferredTransport = currentTransport;
+                });
             }
             if (normalizeTransportMode(currentTransport) === "webrtc") {
                 transportSelect.value = "websocket";
             }
         } else {
-            const preferredTransport = AppState.preferredTransport;
-            if (preferredTransport) {
+            const preferredTransport = readProp(AppState, "preferredTransport");
+            if (typeof preferredTransport === "string" && preferredTransport) {
                 // Back from a WebSocket-only environment: restore the user's choice.
                 transportSelect.value = preferredTransport;
             }
@@ -1572,7 +1580,9 @@ function addBrandedVoice(name, base64) {
 function selectBrandedVoice(selectedValue) {
     const selected = typeof selectedValue === "string" ? selectedValue : AppUI.getValue("voice-dropdown");
     const voice = selected ? BrandedVoices.get(selected) : "";
-    AppState.customVoiceBase64 = typeof voice === "string" ? voice : "";
+    runCleanupStep("set customVoiceBase64", () => {
+        AppState.customVoiceBase64 = typeof voice === "string" ? voice : "";
+    });
 }
 
 // --- Custom avatar image ---
