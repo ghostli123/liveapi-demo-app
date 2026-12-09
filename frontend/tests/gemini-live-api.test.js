@@ -14798,3 +14798,402 @@ test("_teardownSession(), disconnect(), updateBandwidthUsage(), and stopUpdateBa
         assert.equal(harness.domElements["download-speed"].textContent, "8.88");
     }
 });
+
+test("resume(), connect(), and fallBackToWebSocketMedia() isolate throwing teardown helper overrides", async () => {
+    const makeHarness = () => {
+        const clearedTimeouts = [];
+        const clearedIntervals = [];
+        const timeouts = [];
+        const intervals = [];
+        class FakeWebSocket {
+            static CONNECTING = 0;
+            static OPEN = 1;
+            static CLOSED = 3;
+            constructor(url) {
+                this.url = String(url);
+                this.readyState = FakeWebSocket.CONNECTING;
+                this.onopen = () => {};
+                this.onmessage = () => {};
+                this.onclose = () => {};
+                this.onerror = () => {};
+                this.closedWith = [];
+            }
+            send() {}
+            close(code) {
+                this.closedWith.push(code);
+                this.readyState = FakeWebSocket.CLOSED;
+            }
+        }
+        const ctx = loadScript("gemini-live-api.js", ["GeminiLiveAPI"], {
+            WebSocket: FakeWebSocket,
+            setTimeout: (fn, ms) => {
+                const entry = { fn, ms };
+                timeouts.push(entry);
+                return timeouts.length;
+            },
+            clearTimeout: (id) => {
+                clearedTimeouts.push(id);
+            },
+            setInterval: (fn, ms) => {
+                const entry = { fn, ms };
+                intervals.push(entry);
+                return intervals.length;
+            },
+            clearInterval: (id) => {
+                clearedIntervals.push(id);
+            },
+        });
+        return { Api: ctx.GeminiLiveAPI, FakeWebSocket, timeouts, intervals, clearedTimeouts, clearedIntervals };
+    };
+
+    const installHostile = (api, name, mode) => {
+        const state = { calls: 0 };
+        if (mode === "throw") {
+            api[name] = () => {
+                state.calls++;
+                throw new Error(`${name} boom`);
+            };
+        } else if (mode === "one-shot-throw") {
+            api[name] = () => {
+                state.calls++;
+                if (state.calls === 1) {
+                    throw new Error(`${name} once boom`);
+                }
+            };
+        } else if (mode === "getter") {
+            Object.defineProperty(api, name, {
+                configurable: true,
+                get() {
+                    state.calls++;
+                    throw new Error(`${name} getter boom`);
+                },
+            });
+        } else {
+            api[name] = null;
+        }
+        return state;
+    };
+
+    const setupSession = (harness, sessionId = "s-active") => {
+        const api = new harness.Api("ws://x/ws", "/api/control", "/api/post_endpoint");
+        api.transportMode = "webrtc";
+        api.sessionId = sessionId;
+        api.isSetupComplete = true;
+        const ws = new harness.FakeWebSocket(`ws://x/ws?session_id=${sessionId}`);
+        ws.readyState = harness.FakeWebSocket.CONNECTING;
+        api.webSocket = ws;
+        const setupTimerId = harness.timeouts.push({ fn: () => {}, ms: 15000 });
+        api.setupTimer = setupTimerId;
+        const intervalId = harness.intervals.push({ fn: () => {}, ms: 1000 });
+        api.intervalId = intervalId;
+        const rtcCloseCalls = [];
+        api.webRtcManager = { close: (opts) => rtcCloseCalls.push(opts) };
+        const controller = new AbortController();
+        api.prepareController = controller;
+        let cancelResumeCloseCalls = 0;
+        api.cancelResumeClose = () => {
+            cancelResumeCloseCalls++;
+        };
+        const abandoned = [];
+        api.abandonSession = (id) => abandoned.push(id);
+        let prepareCalls = 0;
+        api.prepare = async () => {
+            prepareCalls++;
+            return true;
+        };
+        return {
+            api,
+            ws,
+            setupTimerId,
+            intervalId,
+            rtcCloseCalls,
+            controller,
+            abandoned,
+            getCancelResumeCloseCalls: () => cancelResumeCloseCalls,
+            getPrepareCalls: () => prepareCalls,
+        };
+    };
+
+    // 1a. resume(): throwing, one-shot-throwing, throwing-getter, or non-function overrides on
+    //     clearSetupTimer / stopUpdateBandwidthUsage / _closeWebRtcManager / cancelPrepare fall back
+    //     to prototype cleanup without re-invoking the failed override and still close oldWebSocket.
+    for (const helper of ["clearSetupTimer", "stopUpdateBandwidthUsage", "_closeWebRtcManager", "cancelPrepare"]) {
+        for (const mode of ["throw", "one-shot-throw", "getter", "null"]) {
+            const harness = makeHarness();
+            const ctx = setupSession(harness, "s-resume-fail");
+            const probe = installHostile(ctx.api, helper, mode);
+
+            await assert.rejects(
+                () => ctx.api.resume("h-next"),
+                (err) =>
+                    mode === "null"
+                        ? err && err.name === "TypeError"
+                        : err && err.name === "Error" && String(err.message).includes(`${helper}`),
+                `${helper}/${mode}`
+            );
+            if (mode === "throw" || mode === "one-shot-throw") {
+                assert.equal(probe.calls, 1, `${helper}/${mode}: failed override not called twice`);
+            }
+            assert.equal(ctx.api.isSetupComplete, false, `${helper}/${mode}: isSetupComplete cleared`);
+            assert.ok(harness.clearedTimeouts.includes(ctx.setupTimerId), `${helper}/${mode}: setup timer cleared`);
+            assert.ok(harness.clearedIntervals.includes(ctx.intervalId), `${helper}/${mode}: bandwidth cleared`);
+            assert.deepEqual(
+                JSON.parse(JSON.stringify(ctx.rtcCloseCalls)),
+                [{ keepLocalMedia: true, markClosed: true }],
+                `${helper}/${mode}: WebRTC closed once via prototype`
+            );
+            assert.equal(ctx.controller.signal.aborted, true, `${helper}/${mode}: prepareController aborted`);
+            assert.equal(ctx.getCancelResumeCloseCalls(), 1, `${helper}/${mode}: cancelResumeClose called`);
+            assert.deepEqual(ctx.abandoned, ["s-resume-fail"], `${helper}/${mode}: CONNECTING session abandoned`);
+            assert.equal(ctx.ws.onopen, null, `${helper}/${mode}: oldWebSocket detached`);
+            assert.deepEqual(ctx.ws.closedWith, [1000], `${helper}/${mode}: oldWebSocket closed`);
+            assert.equal(ctx.getPrepareCalls(), 0, `${helper}/${mode}: prepare skipped`);
+        }
+    }
+
+    // 1b. resume(): when an earlier setter (this.webSocket = null) throws and all four teardown
+    //     helpers are hostile, catch preserves the original error and runs every prototype fallback.
+    for (const mode of ["throw", "getter", "null"]) {
+        const harness = makeHarness();
+        const ctx = setupSession(harness, "s-resume-all");
+        const wsErr = new Error(`webSocket setter boom (${mode})`);
+        Object.defineProperty(ctx.api, "webSocket", {
+            configurable: true,
+            get() {
+                return ctx.ws;
+            },
+            set() {
+                throw wsErr;
+            },
+        });
+        for (const helper of ["clearSetupTimer", "stopUpdateBandwidthUsage", "_closeWebRtcManager", "cancelPrepare"]) {
+            installHostile(ctx.api, helper, mode);
+        }
+
+        await assert.rejects(() => ctx.api.resume("h-all"), (err) => err === wsErr, mode);
+        assert.ok(harness.clearedTimeouts.includes(ctx.setupTimerId), `${mode}: setup timer cleared`);
+        assert.ok(harness.clearedIntervals.includes(ctx.intervalId), `${mode}: bandwidth cleared`);
+        assert.deepEqual(
+            JSON.parse(JSON.stringify(ctx.rtcCloseCalls)),
+            [{ keepLocalMedia: true, markClosed: true }],
+            `${mode}: WebRTC closed once`
+        );
+        assert.equal(ctx.controller.signal.aborted, true, `${mode}: prepareController aborted`);
+        assert.equal(ctx.getCancelResumeCloseCalls(), 1, `${mode}: cancelResumeClose called`);
+        assert.deepEqual(ctx.abandoned, ["s-resume-all"], `${mode}: old session abandoned`);
+        assert.deepEqual(ctx.ws.closedWith, [1000], `${mode}: old socket closed`);
+        assert.equal(ctx.getPrepareCalls(), 0, `${mode}: prepare skipped`);
+    }
+
+    // 1c. resume(): non-throwing custom teardown overrides that already succeeded before a later
+    //     throw (sessionId setter) are not invoked a second time in catch.
+    {
+        const harness = makeHarness();
+        const ctx = setupSession(harness, "s-resume-once");
+        const calls = [];
+        ctx.api.clearSetupTimer = () => calls.push("clearSetupTimer");
+        ctx.api.stopUpdateBandwidthUsage = () => calls.push("stopUpdateBandwidthUsage");
+        ctx.api._closeWebRtcManager = (opts) => calls.push(["_closeWebRtcManager", opts.keepLocalMedia]);
+        ctx.api.cancelPrepare = () => calls.push("cancelPrepare");
+        const sidErr = new Error("sessionId setter boom");
+        Object.defineProperty(ctx.api, "sessionId", {
+            configurable: true,
+            get() {
+                return "s-resume-once";
+            },
+            set() {
+                throw sidErr;
+            },
+        });
+
+        await assert.rejects(() => ctx.api.resume("h-once"), (err) => err === sidErr);
+        assert.deepEqual(calls, [
+            "clearSetupTimer",
+            "stopUpdateBandwidthUsage",
+            ["_closeWebRtcManager", true],
+            "cancelPrepare",
+        ]);
+        assert.deepEqual(ctx.ws.closedWith, [1000]);
+    }
+
+    // 2a. connect(): hostile cancelPrepare override falls back to prototype cancelPrepare() without
+    //     re-invoking the failed override, aborts prepareController, and tears down the prior session.
+    for (const mode of ["throw", "one-shot-throw", "getter", "null"]) {
+        const harness = makeHarness();
+        const ctx = setupSession(harness, "s-conn-cp");
+        const errors = [];
+        ctx.api.onErrorMessage = (msg) => errors.push(msg);
+        const probe = installHostile(ctx.api, "cancelPrepare", mode);
+
+        await assert.doesNotReject(() => ctx.api.connect(), mode);
+        if (mode === "throw" || mode === "one-shot-throw") {
+            assert.equal(probe.calls, 1, `${mode}: failed cancelPrepare not called twice`);
+        }
+        assert.equal(ctx.controller.signal.aborted, true, `${mode}: prepareController aborted`);
+        assert.equal(ctx.api.prepareController, null, `${mode}: prepareController cleared`);
+        assert.equal(ctx.getCancelResumeCloseCalls(), 1, `${mode}: cancelResumeClose called`);
+        assert.equal(ctx.api.cancelResumeClose, null, `${mode}: cancelResumeClose cleared`);
+        assert.ok(harness.clearedTimeouts.includes(ctx.setupTimerId), `${mode}: setup timer cleared`);
+        assert.ok(harness.clearedIntervals.includes(ctx.intervalId), `${mode}: bandwidth cleared`);
+        assert.deepEqual(
+            JSON.parse(JSON.stringify(ctx.rtcCloseCalls)),
+            [{ markClosed: true }],
+            `${mode}: WebRTC marked closed`
+        );
+        assert.deepEqual(ctx.abandoned, ["s-conn-cp"], `${mode}: CONNECTING session abandoned`);
+        assert.deepEqual(ctx.ws.closedWith, [1000], `${mode}: previous socket closed`);
+        assert.equal(ctx.getPrepareCalls(), 0, `${mode}: prepare skipped`);
+        assert.equal(errors.length, 1, `${mode}: error reported`);
+        assert.match(errors[0], /^Could not start the connection:/, mode);
+    }
+
+    // 2b. connect(): one-shot throwing _teardownSession falls back directly to prototype teardown
+    //     without re-calling the failed override; returning false from _teardownSessionQuietly
+    //     with a hostile _closeWebRtcManager still closes WebRTC via prototype fallback.
+    {
+        const harness = makeHarness();
+        const ctx = setupSession(harness, "s-conn-td");
+        const errors = [];
+        ctx.api.onErrorMessage = (msg) => errors.push(msg);
+        const probe = installHostile(ctx.api, "_teardownSession", "one-shot-throw");
+
+        await assert.doesNotReject(() => ctx.api.connect());
+        assert.equal(probe.calls, 1);
+        assert.equal(ctx.controller.signal.aborted, true);
+        assert.ok(harness.clearedTimeouts.includes(ctx.setupTimerId));
+        assert.deepEqual(JSON.parse(JSON.stringify(ctx.rtcCloseCalls)), [{ markClosed: true }]);
+        assert.deepEqual(ctx.abandoned, ["s-conn-td"]);
+        assert.deepEqual(ctx.ws.closedWith, [1000]);
+        assert.equal(errors.length, 1);
+        assert.match(errors[0], /_teardownSession once boom/);
+    }
+    for (const mode of ["throw", "getter", "null"]) {
+        const harness = makeHarness();
+        const ctx = setupSession(harness, "s-conn-fallback-rtc");
+        const errors = [];
+        ctx.api.onErrorMessage = (msg) => errors.push(msg);
+        ctx.api._teardownSessionQuietly = () => false;
+        Object.defineProperty(ctx.api, "sessionId", {
+            configurable: true,
+            get() {
+                return "s-conn-fallback-rtc";
+            },
+            set() {
+                throw new Error("sessionId write boom");
+            },
+        });
+        installHostile(ctx.api, "_closeWebRtcManager", mode);
+
+        await assert.doesNotReject(() => ctx.api.connect(), mode);
+        assert.ok(
+            ctx.rtcCloseCalls.some((opts) => opts && opts.markClosed === true),
+            `${mode}: WebRTC closed via prototype fallback`
+        );
+        assert.equal(errors.length, 1, `${mode}: error reported`);
+        assert.match(errors[0], /sessionId write boom/, mode);
+    }
+
+    // 3a. fallBackToWebSocketMedia(): throwing transportMode setter with hostile _closeWebRtcManager
+    //     preserves the original transportMode error and closes webRtcManager once via prototype
+    //     (both on direct call and via onReceiveMessage() SETUP COMPLETE).
+    for (const mode of ["throw", "getter", "null"]) {
+        const harness = makeHarness();
+        const api = new harness.Api("ws://x/ws", "/api/control", "/api/post_endpoint");
+        const rtcCloses = [];
+        api.webRtcManager = { close: (opts) => rtcCloses.push(opts) };
+        const modeErr = new Error(`transportMode setter boom (${mode})`);
+        Object.defineProperty(api, "transportMode", {
+            configurable: true,
+            get() {
+                return "webrtc";
+            },
+            set() {
+                throw modeErr;
+            },
+        });
+        installHostile(api, "_closeWebRtcManager", mode);
+
+        assert.throws(() => api.fallBackToWebSocketMedia(), (err) => err === modeErr, `direct/${mode}`);
+        assert.equal(rtcCloses.length, 1, `direct/${mode}: WebRTC closed once via prototype`);
+
+        // Via onReceiveMessage() SETUP COMPLETE without answerSdp: reports original error, closes once.
+        const harness2 = makeHarness();
+        const api2 = new harness2.Api("ws://x/ws", "/api/control", "/api/post_endpoint");
+        const ws = new harness2.FakeWebSocket("ws://x/ws?session_id=s-fb-err");
+        ws.readyState = harness2.FakeWebSocket.OPEN;
+        api2.webSocket = ws;
+        const rtcCloses2 = [];
+        api2.webRtcManager = { close: (opts) => rtcCloses2.push(opts) };
+        const errors2 = [];
+        api2.onErrorMessage = (msg) => errors2.push(msg);
+        Object.defineProperty(api2, "transportMode", {
+            configurable: true,
+            get() {
+                return "webrtc";
+            },
+            set() {
+                throw modeErr;
+            },
+        });
+        installHostile(api2, "_closeWebRtcManager", mode);
+
+        assert.doesNotThrow(
+            () => api2.onReceiveMessage({ data: JSON.stringify({ setupComplete: {} }) }),
+            `onReceiveMessage/${mode}`
+        );
+        assert.equal(rtcCloses2.length, 1, `onReceiveMessage/${mode}: WebRTC closed once (no double close)`);
+        assert.deepEqual(ws.closedWith, [1000], `onReceiveMessage/${mode}: socket closed`);
+        assert.equal(errors2.length, 1, `onReceiveMessage/${mode}: error reported`);
+        assert.match(errors2[0], /transportMode setter boom/, `onReceiveMessage/${mode}: original error preserved`);
+    }
+
+    // 3b. fallBackToWebSocketMedia(): normal path with hostile _closeWebRtcManager falls back to
+    //     prototype close, starts bandwidth polling, and still invokes onTransportFallback / onConnectionStarted.
+    for (const mode of ["throw", "getter", "null"]) {
+        const harness = makeHarness();
+        const api = new harness.Api("ws://x/ws", "/api/control", "/api/post_endpoint");
+        api.transportMode = "webrtc";
+        const ws = new harness.FakeWebSocket("ws://x/ws?session_id=s-fb-ok");
+        ws.readyState = harness.FakeWebSocket.OPEN;
+        api.webSocket = ws;
+        const rtcCloses = [];
+        api.webRtcManager = { close: (opts) => rtcCloses.push(opts) };
+        let fallbackCalls = 0;
+        let startedCalls = 0;
+        const errors = [];
+        api.onTransportFallback = () => fallbackCalls++;
+        api.onConnectionStarted = () => startedCalls++;
+        api.onErrorMessage = (msg) => errors.push(msg);
+        installHostile(api, "_closeWebRtcManager", mode);
+
+        assert.doesNotThrow(
+            () => api.onReceiveMessage({ data: JSON.stringify({ setupComplete: {} }) }),
+            `happy/${mode}`
+        );
+        assert.equal(api.transportMode, "websocket", `happy/${mode}: switched to websocket`);
+        assert.equal(rtcCloses.length, 1, `happy/${mode}: WebRTC closed once via prototype`);
+        assert.equal(harness.intervals.length, 1, `happy/${mode}: bandwidth polling started`);
+        assert.equal(fallbackCalls, 1, `happy/${mode}: onTransportFallback ran`);
+        assert.equal(startedCalls, 1, `happy/${mode}: onConnectionStarted ran`);
+        assert.deepEqual(errors, [], `happy/${mode}: no errors`);
+    }
+
+    // 3c. fallBackToWebSocketMedia(): non-throwing custom _closeWebRtcManager override runs once
+    //     without invoking prototype fallback.
+    {
+        const harness = makeHarness();
+        const api = new harness.Api("ws://x/ws", "/api/control", "/api/post_endpoint");
+        api.transportMode = "webrtc";
+        let protoTargetCloses = 0;
+        api.webRtcManager = { close: () => protoTargetCloses++ };
+        let customCloses = 0;
+        api._closeWebRtcManager = () => customCloses++;
+        let fallbackCalls = 0;
+        api.onTransportFallback = () => fallbackCalls++;
+
+        assert.doesNotThrow(() => api.fallBackToWebSocketMedia());
+        assert.equal(customCloses, 1);
+        assert.equal(protoTargetCloses, 0);
+        assert.equal(fallbackCalls, 1);
+    }
+});

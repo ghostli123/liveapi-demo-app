@@ -733,13 +733,36 @@ function recordWebRtcClose(instance) {
 }
 
 /**
+ * Invokes the prototype fallback of a teardown or bandwidth helper directly,
+ * without re-invoking an instance override that already threw.
+ * @param {GeminiLiveAPI} instance
+ * @param {"clearSetupTimer" | "stopUpdateBandwidthUsage" | "clearIdleTimer" | "_closeWebRtcManager" | "cancelPrepare" | "_setBandwidthText" | "_teardownSession"} methodName
+ * @param {unknown[]} args
+ * @returns {boolean} Whether the prototype fallback ran without throwing.
+ */
+function runGeminiTeardownFallback(instance, methodName, ...args) {
+    const fallback = /** @type {any} */ (GeminiLiveAPI.prototype)[methodName];
+    if (typeof fallback !== "function") {
+        return false;
+    }
+    try {
+        fallback.apply(instance, args);
+        return true;
+    } catch {
+        // Best effort; never let a teardown failure abort remaining cleanup.
+        return false;
+    }
+}
+
+/**
  * Invokes a teardown or bandwidth helper on `instance`, falling back to the
  * prototype implementation if the property has a throwing getter, is not a
  * function, or throws, so remaining teardown, bandwidth updates, and error
  * reporting still run.
  * @param {GeminiLiveAPI} instance
- * @param {"clearSetupTimer" | "stopUpdateBandwidthUsage" | "clearIdleTimer" | "_closeWebRtcManager" | "cancelPrepare" | "_setBandwidthText"} methodName
+ * @param {"clearSetupTimer" | "stopUpdateBandwidthUsage" | "clearIdleTimer" | "_closeWebRtcManager" | "cancelPrepare" | "_setBandwidthText" | "_teardownSession"} methodName
  * @param {unknown[]} args
+ * @returns {boolean} Whether the helper or its prototype fallback ran without throwing.
  */
 function runGeminiTeardownMethod(instance, methodName, ...args) {
     const fallback = /** @type {any} */ (GeminiLiveAPI.prototype)[methodName];
@@ -752,14 +775,12 @@ function runGeminiTeardownMethod(instance, methodName, ...args) {
         }
         called = method;
         method.apply(instance, args);
+        return true;
     } catch {
-        if (called !== fallback && typeof fallback === "function") {
-            try {
-                fallback.apply(instance, args);
-            } catch {
-                // Best effort; never let a teardown failure abort remaining cleanup.
-            }
+        if (called !== fallback) {
+            return runGeminiTeardownFallback(instance, methodName, ...args);
         }
+        return false;
     }
 }
 
@@ -1527,6 +1548,7 @@ class GeminiLiveAPI {
     async connect() {
         let sessionId;
         let attempt;
+        let cancelledPrepare = false;
         let toreDownPrevious = false;
         try {
             // Tear down any previous session first so direct callers that invoke
@@ -1534,6 +1556,7 @@ class GeminiLiveAPI {
             // Keep the "negotiating" WebRTC state set for this new attempt;
             // disconnect() or a connection failure will mark it "closed".
             this.cancelPrepare();
+            cancelledPrepare = true;
             this._teardownSession({ markClosed: false });
             toreDownPrevious = true;
             // A fresh ID per connection, so cleanup of the previous connection on
@@ -1545,14 +1568,17 @@ class GeminiLiveAPI {
             this.autoResumeTimes = [];
         } catch (error) {
             console.error("connect(): Connection sequence failed.", error);
-            if (!this._teardownSessionQuietly({ abandonConnecting: !toreDownPrevious })) {
-                try {
-                    this._closeWebRtcManager({
-                        markClosed: readErrorProp(this, "transportMode") === "webrtc",
-                    });
-                } catch {
-                    // Best effort; still report the connection error below.
-                }
+            if (!cancelledPrepare) {
+                runGeminiTeardownFallback(this, "cancelPrepare");
+            }
+            const torndown =
+                cancelledPrepare && !toreDownPrevious
+                    ? runGeminiTeardownFallback(this, "_teardownSession", { abandonConnecting: true })
+                    : this._teardownSessionQuietly({ abandonConnecting: !toreDownPrevious });
+            if (!torndown) {
+                runGeminiTeardownMethod(this, "_closeWebRtcManager", {
+                    markClosed: readErrorProp(this, "transportMode") === "webrtc",
+                });
             }
             this._reportError(`Could not start the connection: ${formatErrorReason(error)}`);
             return;
@@ -1630,8 +1656,12 @@ class GeminiLiveAPI {
     async resume(handle) {
         const oldSessionId = readErrorProp(this, "sessionId");
         const oldWebSocket = readErrorProp(this, "webSocket");
+        let clearedSetupTimer = false;
+        let stoppedBandwidth = false;
         let closedWebRtc = false;
         let cancelledPrepare = false;
+        /** @type {"" | "clearSetupTimer" | "stopUpdateBandwidthUsage" | "_closeWebRtcManager" | "cancelPrepare"} */
+        let failedTeardownStep = "";
         let abandonedOldSession = false;
         const abandonOldIfConnecting = () => {
             if (!oldWebSocket || abandonedOldSession) return;
@@ -1662,20 +1692,28 @@ class GeminiLiveAPI {
         try {
             this.webSocket = null;
             this.isSetupComplete = false;
+            failedTeardownStep = "clearSetupTimer";
             this.clearSetupTimer();
+            clearedSetupTimer = true;
+            failedTeardownStep = "stopUpdateBandwidthUsage";
             this.stopUpdateBandwidthUsage();
+            stoppedBandwidth = true;
             // Drop the old peer connection now (while keeping local mic/camera
             // for renegotiation) so its stats polling and ICE failure can't
             // overwrite metrics or abort the resume while prepare() runs.
-            closedWebRtc = true;
+            failedTeardownStep = "_closeWebRtcManager";
             this._closeWebRtcManager({
                 keepLocalMedia: true,
                 markClosed: readErrorProp(this, "transportMode") === "webrtc",
             });
+            closedWebRtc = true;
+            failedTeardownStep = "";
             this.setResumption(true, handle);
             this.sessionId = sessionId;
-            cancelledPrepare = true;
+            failedTeardownStep = "cancelPrepare";
             this.cancelPrepare();
+            cancelledPrepare = true;
+            failedTeardownStep = "";
             attempt = ++this.connectAttempt;
         } catch (error) {
             try {
@@ -1683,16 +1721,31 @@ class GeminiLiveAPI {
             } catch {
                 // Best effort on frozen/hostile instances.
             }
-            this.clearSetupTimer();
-            this.stopUpdateBandwidthUsage();
+            /**
+             * @param {"clearSetupTimer" | "stopUpdateBandwidthUsage" | "_closeWebRtcManager" | "cancelPrepare"} methodName
+             * @param {unknown[]} args
+             */
+            const finishTeardownStep = (methodName, ...args) => {
+                if (failedTeardownStep === methodName) {
+                    runGeminiTeardownFallback(this, methodName, ...args);
+                } else {
+                    runGeminiTeardownMethod(this, methodName, ...args);
+                }
+            };
+            if (!clearedSetupTimer) {
+                finishTeardownStep("clearSetupTimer");
+            }
+            if (!stoppedBandwidth) {
+                finishTeardownStep("stopUpdateBandwidthUsage");
+            }
             if (!closedWebRtc) {
-                this._closeWebRtcManager({
+                finishTeardownStep("_closeWebRtcManager", {
                     keepLocalMedia: true,
                     markClosed: readErrorProp(this, "transportMode") === "webrtc",
                 });
             }
             if (!cancelledPrepare) {
-                this.cancelPrepare();
+                finishTeardownStep("cancelPrepare");
             }
             abandonOldIfConnecting();
             GeminiLiveAPI._closeWebSocketQuietly(oldWebSocket);
@@ -2299,10 +2352,10 @@ class GeminiLiveAPI {
         try {
             this.transportMode = "websocket";
         } catch (error) {
-            this._closeWebRtcManager();
+            runGeminiTeardownMethod(this, "_closeWebRtcManager");
             throw error;
         }
-        this._closeWebRtcManager();
+        runGeminiTeardownMethod(this, "_closeWebRtcManager");
         this.updateBandwidthUsage();
         const onTransportFallback = this.onTransportFallback;
         if (typeof onTransportFallback === "function") {
