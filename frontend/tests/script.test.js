@@ -22619,3 +22619,335 @@ test("#voice-dropdown/#transportMode change listeners, selectBrandedVoice(), and
         assert.equal(transport.value, "websocket");
     }
 });
+
+test('initApplicationManagers() callbacks and setAppStatus("disconnected") isolate throwing AppState accessors and manager calls', () => {
+    // 1a. api.onTransportFallback(): throwing liveVideoOutputManager getter / initMediaSource getter / initMediaSource()
+    //     still updates transport UI, posts chat notice, starts mic if on, and starts camera & screen frame capture.
+    for (const mode of ["manager-get", "method-get", "method-throw"]) {
+        const errors = [];
+        const { context, element } = loadSession({
+            console: { error: (...args) => errors.push(args.join(" ")), warn() {}, log() {} },
+        });
+        const { AppState } = context;
+        const api = AppState.geminiLiveApi;
+        let videoStarted = 0;
+        let screenStarted = 0;
+        let micStarted = 0;
+        element("micBtn").hidden = false;
+        AppState.liveAudioInputManager.updateAudioInterval = async () => {
+            micStarted++;
+        };
+        AppState.liveVideoManager.startSendingFrames = () => {
+            videoStarted++;
+        };
+        AppState.liveScreenManager.startSendingFrames = () => {
+            screenStarted++;
+        };
+        if (mode === "manager-get") {
+            Object.defineProperty(AppState, "liveVideoOutputManager", {
+                configurable: true,
+                get() {
+                    throw new Error("videoOutput get boom");
+                },
+            });
+        } else if (mode === "method-get") {
+            Object.defineProperty(AppState.liveVideoOutputManager, "initMediaSource", {
+                configurable: true,
+                get() {
+                    throw new Error("initMediaSource get boom");
+                },
+            });
+        } else {
+            AppState.liveVideoOutputManager.initMediaSource = () => {
+                throw new Error("initMediaSource call boom");
+            };
+        }
+        assert.doesNotThrow(() => api.onTransportFallback());
+        assert.equal(element("active-transport").textContent, "WebSocket");
+        assert.equal(element("webrtc-state").textContent, "n/a");
+        assert.equal(micStarted, 1);
+        assert.equal(videoStarted, 1);
+        assert.equal(screenStarted, 1);
+        if (mode === "method-throw") {
+            assert.ok(errors.some((line) => line.includes("initMediaSource on transport fallback")));
+        }
+    }
+
+    // 1b. api.onTransportFallback(): throwing liveVideoManager getter/method still starts screen frames,
+    //     and throwing liveScreenManager getter/method does not escape.
+    for (const mode of ["manager-get", "method-get", "method-throw"]) {
+        const errors = [];
+        const { context } = loadSession({
+            console: { error: (...args) => errors.push(args.join(" ")), warn() {}, log() {} },
+        });
+        const { AppState } = context;
+        const api = AppState.geminiLiveApi;
+        let screenStarted = 0;
+        AppState.liveScreenManager.startSendingFrames = () => {
+            screenStarted++;
+        };
+        if (mode === "manager-get") {
+            Object.defineProperty(AppState, "liveVideoManager", {
+                configurable: true,
+                get() {
+                    throw new Error("liveVideoManager get boom");
+                },
+            });
+        } else if (mode === "method-get") {
+            Object.defineProperty(AppState.liveVideoManager, "startSendingFrames", {
+                configurable: true,
+                get() {
+                    throw new Error("video startSendingFrames get boom");
+                },
+            });
+        } else {
+            AppState.liveVideoManager.startSendingFrames = () => {
+                throw new Error("video startSendingFrames call boom");
+            };
+        }
+        assert.doesNotThrow(() => api.onTransportFallback());
+        assert.equal(screenStarted, 1);
+        if (mode === "method-throw") {
+            assert.ok(errors.some((line) => line.includes("startSendingFrames(camera) on transport fallback")));
+        }
+    }
+
+    for (const mode of ["manager-get", "method-get", "method-throw"]) {
+        const errors = [];
+        const { context } = loadSession({
+            console: { error: (...args) => errors.push(args.join(" ")), warn() {}, log() {} },
+        });
+        const { AppState } = context;
+        const api = AppState.geminiLiveApi;
+        let videoStarted = 0;
+        AppState.liveVideoManager.startSendingFrames = () => {
+            videoStarted++;
+        };
+        if (mode === "manager-get") {
+            Object.defineProperty(AppState, "liveScreenManager", {
+                configurable: true,
+                get() {
+                    throw new Error("liveScreenManager get boom");
+                },
+            });
+        } else if (mode === "method-get") {
+            Object.defineProperty(AppState.liveScreenManager, "startSendingFrames", {
+                configurable: true,
+                get() {
+                    throw new Error("screen startSendingFrames get boom");
+                },
+            });
+        } else {
+            AppState.liveScreenManager.startSendingFrames = () => {
+                throw new Error("screen startSendingFrames call boom");
+            };
+        }
+        assert.doesNotThrow(() => api.onTransportFallback());
+        assert.equal(videoStarted, 1);
+        if (mode === "method-throw") {
+            assert.ok(errors.some((line) => line.includes("startSendingFrames(screen) on transport fallback")));
+        }
+    }
+
+    // 1c. api.onTransportFallback(): reads each AppState manager property once.
+    {
+        const { context } = loadSession();
+        const { AppState } = context;
+        const api = AppState.geminiLiveApi;
+        const origOut = AppState.liveVideoOutputManager;
+        const origCam = AppState.liveVideoManager;
+        const origScr = AppState.liveScreenManager;
+        let outReads = 0;
+        let camReads = 0;
+        let scrReads = 0;
+        let outCalls = 0;
+        let camCalls = 0;
+        let scrCalls = 0;
+        origOut.initMediaSource = () => outCalls++;
+        origCam.startSendingFrames = () => camCalls++;
+        origScr.startSendingFrames = () => scrCalls++;
+        Object.defineProperty(AppState, "liveVideoOutputManager", {
+            configurable: true,
+            get() {
+                outReads++;
+                if (outReads > 1) throw new Error("second read");
+                return origOut;
+            },
+        });
+        Object.defineProperty(AppState, "liveVideoManager", {
+            configurable: true,
+            get() {
+                camReads++;
+                if (camReads > 1) throw new Error("second read");
+                return origCam;
+            },
+        });
+        Object.defineProperty(AppState, "liveScreenManager", {
+            configurable: true,
+            get() {
+                scrReads++;
+                if (scrReads > 1) throw new Error("second read");
+                return origScr;
+            },
+        });
+        assert.doesNotThrow(() => api.onTransportFallback());
+        assert.equal(outReads, 1);
+        assert.equal(camReads, 1);
+        assert.equal(scrReads, 1);
+        assert.equal(outCalls, 1);
+        assert.equal(camCalls, 1);
+        assert.equal(scrCalls, 1);
+    }
+
+    // 2. liveAudioInputManager.onNewAudioRecordingChunk(): isolates throwing AppState.geminiLiveApi,
+    //    sendAudioMessage getter/call, and throwing AppState.wsAudioStreamActive setter.
+    for (const mode of ["api-get", "method-get", "method-throw", "flag-set"]) {
+        const errors = [];
+        const { context } = loadSession({
+            console: { error: (...args) => errors.push(args.join(" ")), warn() {}, log() {} },
+        });
+        const { AppState } = context;
+        const api = AppState.geminiLiveApi;
+        api.isSetupComplete = true;
+        api.transportMode = "websocket";
+        AppState.wsAudioStreamActive = false;
+        let sentCount = 0;
+        if (mode === "api-get") {
+            Object.defineProperty(AppState, "geminiLiveApi", {
+                configurable: true,
+                get() {
+                    throw new Error("geminiLiveApi get boom");
+                },
+            });
+        } else if (mode === "method-get") {
+            Object.defineProperty(api, "sendAudioMessage", {
+                configurable: true,
+                get() {
+                    throw new Error("sendAudioMessage get boom");
+                },
+            });
+        } else if (mode === "method-throw") {
+            api.sendAudioMessage = () => {
+                throw new Error("sendAudioMessage call boom");
+            };
+        } else {
+            api.sendAudioMessage = () => {
+                sentCount++;
+                return true;
+            };
+            Object.defineProperty(AppState, "wsAudioStreamActive", {
+                configurable: true,
+                get() {
+                    return false;
+                },
+                set() {
+                    throw new Error("wsAudioStreamActive set boom");
+                },
+            });
+        }
+        assert.doesNotThrow(() => AppState.liveAudioInputManager.onNewAudioRecordingChunk("QUJD"));
+        if (mode === "flag-set") {
+            assert.equal(sentCount, 1);
+            assert.ok(errors.some((line) => line.includes("set wsAudioStreamActive")));
+        } else {
+            assert.equal(AppState.wsAudioStreamActive, false);
+            if (mode === "method-throw") {
+                assert.ok(errors.some((line) => line.includes("send audio chunk")));
+            }
+        }
+    }
+
+    // 3. liveVideoManager.onNewFrame() & liveScreenManager.onNewFrame(): isolate throwing AppState.geminiLiveApi,
+    //    sendImageMessage getter/call, and read AppState.geminiLiveApi once.
+    for (const [managerKey, label] of [
+        ["liveVideoManager", "send camera frame"],
+        ["liveScreenManager", "send screen frame"],
+    ]) {
+        for (const mode of ["api-get", "method-get", "method-throw", "one-shot"]) {
+            const errors = [];
+            const { context } = loadSession({
+                console: { error: (...args) => errors.push(args.join(" ")), warn() {}, log() {} },
+            });
+            const { AppState } = context;
+            const api = AppState.geminiLiveApi;
+            const manager = AppState[managerKey];
+            const sentFrames = [];
+            let apiReads = 0;
+            if (mode === "api-get") {
+                Object.defineProperty(AppState, "geminiLiveApi", {
+                    configurable: true,
+                    get() {
+                        throw new Error("geminiLiveApi get boom");
+                    },
+                });
+            } else if (mode === "method-get") {
+                Object.defineProperty(api, "sendImageMessage", {
+                    configurable: true,
+                    get() {
+                        throw new Error("sendImageMessage get boom");
+                    },
+                });
+            } else if (mode === "method-throw") {
+                api.sendImageMessage = () => {
+                    throw new Error("sendImageMessage call boom");
+                };
+            } else {
+                api.sendImageMessage = (img) => sentFrames.push(img);
+                Object.defineProperty(AppState, "geminiLiveApi", {
+                    configurable: true,
+                    get() {
+                        apiReads++;
+                        if (apiReads > 1) throw new Error("second read");
+                        return api;
+                    },
+                });
+            }
+            assert.doesNotThrow(() => manager.onNewFrame("IMG_B64"));
+            if (mode === "method-throw") {
+                assert.ok(errors.some((line) => line.includes(label)));
+            } else if (mode === "one-shot") {
+                assert.equal(apiReads, 1);
+                assert.deepEqual(sentFrames, ["IMG_B64"]);
+            }
+        }
+    }
+
+    // 4. setAppStatus("disconnected"): throwing AppState.liveVideoOutputManager getter does not escape
+    //    and one-shot getter is read once.
+    {
+        const { context, element } = loadSession();
+        const { AppState } = context;
+        Object.defineProperty(AppState, "liveVideoOutputManager", {
+            configurable: true,
+            get() {
+                throw new Error("videoOutput get boom");
+            },
+        });
+        assert.doesNotThrow(() => context.setAppStatus("disconnected"));
+        assert.equal(element("disconnected").hidden, false);
+        assert.equal(element("connectBtn").disabled, false);
+        assert.equal(element("disconnectBtn").disabled, true);
+    }
+    {
+        const { context } = loadSession();
+        const { AppState } = context;
+        const origOut = AppState.liveVideoOutputManager;
+        let reads = 0;
+        let cleared = 0;
+        origOut.getRecordings = () => [];
+        origOut.clearRecordedChunks = () => {
+            cleared++;
+        };
+        Object.defineProperty(AppState, "liveVideoOutputManager", {
+            configurable: true,
+            get() {
+                reads++;
+                if (reads > 1) throw new Error("second read");
+                return origOut;
+            },
+        });
+        assert.doesNotThrow(() => context.setAppStatus("disconnected"));
+        assert.equal(reads, 1);
+        assert.equal(cleared, 1);
+    }
+});

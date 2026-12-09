@@ -260,10 +260,14 @@ function initApplicationManagers() {
         };
         api.onReceiveResponse = handleReceiveResponse;
         api.onTransportFallback = () => {
-            const videoOutput = AppState.liveVideoOutputManager;
-            const initMediaSource = videoOutput?.initMediaSource;
+            const videoOutput = /** @type {LiveVideoOutputManager | null | undefined} */ (
+                readProp(AppState, "liveVideoOutputManager")
+            );
+            const initMediaSource = readProp(videoOutput, "initMediaSource");
             if (videoOutput && typeof initMediaSource === "function") {
-                initMediaSource.call(videoOutput);
+                runCleanupStep("initMediaSource on transport fallback", () => {
+                    initMediaSource.call(videoOutput);
+                });
             }
             AppUI.setText("active-transport", "WebSocket");
             AppUI.setText("webrtc-state", "n/a");
@@ -273,15 +277,23 @@ function initApplicationManagers() {
             // On a resume, input that was on went over the peer connection, which
             // is closed now (with the WebRTC mic). Send it over the WebSocket.
             if (isMicOn()) startAudioInput();
-            const videoManager = AppState.liveVideoManager;
-            const startVideoFrames = videoManager?.startSendingFrames;
+            const videoManager = /** @type {LiveVideoManager | null | undefined} */ (
+                readProp(AppState, "liveVideoManager")
+            );
+            const startVideoFrames = readProp(videoManager, "startSendingFrames");
             if (videoManager && typeof startVideoFrames === "function") {
-                startVideoFrames.call(videoManager);
+                runCleanupStep("startSendingFrames(camera) on transport fallback", () => {
+                    startVideoFrames.call(videoManager);
+                });
             }
-            const screenManager = AppState.liveScreenManager;
-            const startScreenFrames = screenManager?.startSendingFrames;
+            const screenManager = /** @type {LiveScreenManager | null | undefined} */ (
+                readProp(AppState, "liveScreenManager")
+            );
+            const startScreenFrames = readProp(screenManager, "startSendingFrames");
             if (screenManager && typeof startScreenFrames === "function") {
-                startScreenFrames.call(screenManager);
+                runCleanupStep("startSendingFrames(screen) on transport fallback", () => {
+                    startScreenFrames.call(screenManager);
+                });
             }
         };
         api.onReconnectNeeded = () => {
@@ -376,16 +388,17 @@ function initApplicationManagers() {
     const liveAudioInputManager = AppState.liveAudioInputManager;
     if (liveAudioInputManager) {
         liveAudioInputManager.onNewAudioRecordingChunk = (audioData) => {
-            const currentApi = AppState.geminiLiveApi;
-            const sendAudioMessage = currentApi?.sendAudioMessage;
-            if (
-                currentApi &&
-                typeof sendAudioMessage === "function" &&
-                sendAudioMessage.call(currentApi, audioData) &&
-                readProp(currentApi, "isSetupComplete") &&
-                !isWebRtcTransport(currentApi)
-            ) {
-                AppState.wsAudioStreamActive = true;
+            const currentApi = /** @type {GeminiLiveAPI | null | undefined} */ (readProp(AppState, "geminiLiveApi"));
+            const sendAudioMessage = readProp(currentApi, "sendAudioMessage");
+            if (!currentApi || typeof sendAudioMessage !== "function") return;
+            let sent = false;
+            runCleanupStep("send audio chunk", () => {
+                sent = Boolean(sendAudioMessage.call(currentApi, audioData));
+            });
+            if (sent && readProp(currentApi, "isSetupComplete") && !isWebRtcTransport(currentApi)) {
+                runCleanupStep("set wsAudioStreamActive", () => {
+                    AppState.wsAudioStreamActive = true;
+                });
             }
         };
         liveAudioInputManager.onMicrophoneEnded = () => microphoneEnded();
@@ -405,10 +418,12 @@ function initApplicationManagers() {
 
     if (liveVideoManager) {
         liveVideoManager.onNewFrame = (b64Image) => {
-            const currentApi = AppState.geminiLiveApi;
-            const sendImageMessage = currentApi?.sendImageMessage;
+            const currentApi = /** @type {GeminiLiveAPI | null | undefined} */ (readProp(AppState, "geminiLiveApi"));
+            const sendImageMessage = readProp(currentApi, "sendImageMessage");
             if (currentApi && typeof sendImageMessage === "function") {
-                sendImageMessage.call(currentApi, b64Image);
+                runCleanupStep("send camera frame", () => {
+                    sendImageMessage.call(currentApi, b64Image);
+                });
             }
         };
         liveVideoManager.onEnded = (track) => {
@@ -421,10 +436,12 @@ function initApplicationManagers() {
     const liveScreenManager = AppState.liveScreenManager;
     if (liveScreenManager) {
         liveScreenManager.onNewFrame = (b64Image) => {
-            const currentApi = AppState.geminiLiveApi;
-            const sendImageMessage = currentApi?.sendImageMessage;
+            const currentApi = /** @type {GeminiLiveAPI | null | undefined} */ (readProp(AppState, "geminiLiveApi"));
+            const sendImageMessage = readProp(currentApi, "sendImageMessage");
             if (currentApi && typeof sendImageMessage === "function") {
-                sendImageMessage.call(currentApi, b64Image);
+                runCleanupStep("send screen frame", () => {
+                    sendImageMessage.call(currentApi, b64Image);
+                });
             }
         };
         // The user ended the share with the browser's "Stop sharing" button.
@@ -3931,7 +3948,9 @@ function setAppStatus(status) {
             AppUI.setDisabled("connectBtn", false);
             AppUI.setDisabled("disconnectBtn", true);
 
-            const videoOutputManager = AppState.liveVideoOutputManager;
+            const videoOutputManager = /** @type {LiveVideoOutputManager | null | undefined} */ (
+                readProp(AppState, "liveVideoOutputManager")
+            );
             if (videoOutputManager) {
                 try {
                     const getRecordings = videoOutputManager.getRecordings;
