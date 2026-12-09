@@ -2503,7 +2503,7 @@ function cancelFunctionCalls(ids) {
  *     "cancelled", "disconnected", "replaced", or "timeout".
  */
 async function simulateFunctionResponse(funcCall, sessionId, webSocket, call) {
-    const api = AppState.geminiLiveApi;
+    const api = /** @type {GeminiLiveAPI | null | undefined} */ (readProp(AppState, "geminiLiveApi"));
     if (!api || !funcCall || !call) return null;
     const controller = /** @type {AbortController | null | undefined} */ (readProp(call, "controller"));
     if (!controller) return null;
@@ -2511,7 +2511,7 @@ async function simulateFunctionResponse(funcCall, sessionId, webSocket, call) {
         try {
             controller.abort("timeout");
         } catch (error) {
-            console.error(`Failed to abort timed-out function call "${funcCall.name}":`, error);
+            console.error(`Failed to abort timed-out function call "${readProp(funcCall, "name")}":`, error);
         }
     }, FUNCTION_RESPONSE_TIMEOUT_MS);
     let signal;
@@ -2549,9 +2549,10 @@ async function simulateFunctionResponse(funcCall, sessionId, webSocket, call) {
             reason === "timeout"
                 ? `the simulator didn't answer within ${FUNCTION_RESPONSE_TIMEOUT_MS / 1000} s`
                 : errorReason(error);
-        console.error(`Simulating ${funcCall.name} failed:`, error);
+        const funcName = readProp(funcCall, "name");
+        console.error(`Simulating ${funcName} failed:`, error);
         // After a disconnect or reconnect the old session is gone; that isn't the function's fault.
-        const currentApi = AppState.geminiLiveApi;
+        const currentApi = /** @type {GeminiLiveAPI | null | undefined} */ (readProp(AppState, "geminiLiveApi"));
         let sameSession = false;
         if (currentApi && currentApi === api) {
             try {
@@ -2562,7 +2563,7 @@ async function simulateFunctionResponse(funcCall, sessionId, webSocket, call) {
         }
         if (sameSession) {
             runCleanupStep("report function error in chat", () =>
-                newErrorMessage(`Function ${funcCall.name} failed: ${message}`)
+                newErrorMessage(`Function ${funcName} failed: ${message}`)
             );
         }
         // Answer anyway: with BLOCKING tools the model waits for a response.
@@ -2603,7 +2604,7 @@ async function handleFunctionCallRequest(functionCalls) {
         validCalls.push({ name, id, args });
     }
     if (!validCalls.length) return;
-    const api = AppState.geminiLiveApi;
+    const api = /** @type {GeminiLiveAPI | null | undefined} */ (readProp(AppState, "geminiLiveApi"));
     if (!api) return;
     console.log("Function call requested: ", validCalls);
     let webSocket;
@@ -2650,7 +2651,7 @@ async function handleFunctionCallRequest(functionCalls) {
         }
         for (const [i, funcCall] of validCalls.entries()) {
             let stillSameSocket = false;
-            if (AppState.geminiLiveApi === api) {
+            if (readProp(AppState, "geminiLiveApi") === api) {
                 try {
                     stillSameSocket = api.webSocket === webSocket;
                 } catch (error) {
@@ -2684,7 +2685,7 @@ async function handleFunctionCallRequest(functionCalls) {
     const functionResponses = responses
         .filter(({ call }) => !call.cancelled)
         .map(({ item }) => item);
-    const currentApi = AppState.geminiLiveApi;
+    const currentApi = /** @type {GeminiLiveAPI | null | undefined} */ (readProp(AppState, "geminiLiveApi"));
     let sameConnection = false;
     if (currentApi && currentApi === api) {
         try {
@@ -2693,7 +2694,7 @@ async function handleFunctionCallRequest(functionCalls) {
             console.error("Failed to verify function call connection before sending response:", error);
         }
     }
-    if (!sameConnection) {
+    if (!currentApi || !sameConnection) {
         // The connection that made these calls has closed or been replaced;
         // the new one doesn't know their IDs.
         const disconnected = endSessionCount !== endCount;
@@ -3173,7 +3174,7 @@ function runCleanupStep(label, step) {
  * Increments a numeric attempt counter on `AppState` in strict mode so a frozen
  * `AppState` or read-only property throws instead of silently failing and
  * making the new attempt look superseded on the next comparison.
- * @param {"micAttempt" | "videoAttempt" | "turnAttempt" | "avatarAttempt" | "voiceAttempt" | "fcAttempt"} key
+ * @param {"micAttempt" | "videoAttempt" | "turnAttempt" | "avatarAttempt" | "voiceAttempt" | "fcAttempt" | "deviceListAttempt"} key
  * @returns {number}
  */
 function nextAttempt(key) {
@@ -3187,7 +3188,7 @@ function nextAttempt(key) {
  * Returns `true` when `AppState[key]` is readable and differs from `attempt`.
  * Treats an unreadable getter as still current (`false`) so cleanup and error
  * reporting still run instead of throwing or leaving live streams unstopped.
- * @param {"micAttempt" | "videoAttempt" | "turnAttempt" | "avatarAttempt" | "voiceAttempt" | "fcAttempt"} key
+ * @param {"micAttempt" | "videoAttempt" | "turnAttempt" | "avatarAttempt" | "voiceAttempt" | "fcAttempt" | "deviceListAttempt"} key
  * @param {number} attempt
  * @returns {boolean}
  */
@@ -3842,12 +3843,19 @@ function setMaterialSelect(allOptions, selectElement) {
 async function refreshDeviceLists() {
     // Plugging in a headset fires several device changes; a slow enumeration
     // from an earlier one must not replace the list a later one read.
-    const attempt = ++AppState.deviceListAttempt;
+    let attempt = 0;
+    let hasAttempt = false;
+    try {
+        attempt = nextAttempt("deviceListAttempt");
+        hasAttempt = true;
+    } catch (error) {
+        console.error("Failed to track device list refresh attempt:", error);
+    }
     const [cameras, mics] = await Promise.all([
         getAvailableDevices("videoinput", "Camera"),
         getAvailableDevices("audioinput", "Microphone"),
     ]);
-    if (attempt !== AppState.deviceListAttempt) return;
+    if (hasAttempt && isAttemptSuperseded("deviceListAttempt", attempt)) return;
     runCleanupStep("setMaterialSelect(cameraSource)", () => {
         setMaterialSelect(cameras, AppUI.getElement("cameraSource"));
     });

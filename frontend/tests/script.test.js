@@ -21694,3 +21694,281 @@ test("turnBtnClick() and file/avatar upload handlers isolate throwing AppState a
         process.off("unhandledRejection", onUnhandled);
     }
 });
+
+test("simulateFunctionResponse(), handleFunctionCallRequest(), and refreshDeviceLists() isolate throwing AppState getters and frozen AppState", async () => {
+    const unhandled = [];
+    const onUnhandled = (reason) => unhandled.push(reason);
+    process.on("unhandledRejection", onUnhandled);
+    try {
+        // 1. simulateFunctionResponse(): throwing AppState.geminiLiveApi getter on entry returns null cleanly.
+        {
+            const { context } = loadFunctionCalls();
+            Object.defineProperty(context.AppState, "geminiLiveApi", {
+                configurable: true,
+                get() {
+                    throw new Error("geminiLiveApi entry boom");
+                },
+            });
+            const call = { controller: new context.AbortController(), cancelled: false };
+            const res = await context.simulateFunctionResponse({ id: "c1", name: "lookup", args: {} }, "s1", {}, call);
+            assert.equal(res, null);
+        }
+
+        // 2. simulateFunctionResponse(): throwing AppState.geminiLiveApi getter inside catch still clears timer
+        //    and returns { error } to unblock BLOCKING tools; throwing funcCall.name getter also returns { error }.
+        {
+            const { context, api, chat, timers } = loadFunctionCalls();
+            api.sendPostRequest = async () => {
+                throw new Error("sim boom");
+            };
+            let apiReads = 0;
+            Object.defineProperty(context.AppState, "geminiLiveApi", {
+                configurable: true,
+                get() {
+                    apiReads++;
+                    if (apiReads >= 2) throw new Error("geminiLiveApi catch boom");
+                    return api;
+                },
+            });
+            const call = { controller: new context.AbortController(), cancelled: false };
+            const res = await context.simulateFunctionResponse(
+                { id: "c2", name: "lookup", args: {} },
+                api.sessionId,
+                api.webSocket,
+                call
+            );
+            assert.deepEqual(JSON.parse(JSON.stringify(res)), { error: "sim boom" });
+            assert.equal(chat.length, 0);
+            assert.equal(timers.length, 1);
+            assert.equal(timers[0].cleared, true);
+
+            const { context: ctxName, api: apiName } = loadFunctionCalls();
+            apiName.sendPostRequest = async () => ({ ok: true });
+            const badFuncCall = {
+                id: "c2b",
+                get name() {
+                    throw new Error("name getter boom");
+                },
+                args: {},
+            };
+            const resName = await ctxName.simulateFunctionResponse(
+                badFuncCall,
+                apiName.sessionId,
+                apiName.webSocket,
+                { controller: new ctxName.AbortController(), cancelled: false }
+            );
+            assert.deepEqual(JSON.parse(JSON.stringify(resName)), { error: "name getter boom" });
+        }
+
+        // 3. handleFunctionCallRequest(): throwing AppState.geminiLiveApi getter on entry resolves cleanly.
+        {
+            const { context, posts } = loadFunctionCalls();
+            Object.defineProperty(context.AppState, "geminiLiveApi", {
+                configurable: true,
+                get() {
+                    throw new Error("geminiLiveApi handle entry boom");
+                },
+            });
+            await assert.doesNotReject(() =>
+                context.handleFunctionCallRequest([{ id: "c3", name: "lookup", args: {} }])
+            );
+            assert.equal(posts.length, 0);
+        }
+
+        // 4. handleFunctionCallRequest(): throwing AppState.geminiLiveApi getter mid-loop before call 2
+        //    (a) persisting into post-finally drops cleanly without rejecting;
+        //    (b) one-shot throw breaks loop cleanly and delivers call 1's completed response.
+        for (const oneShot of [false, true]) {
+            const { context, element, api, posts, chat } = loadFunctionCalls();
+            element("disconnected").hidden = true;
+            let apiReads = 0;
+            // Read 1: handle entry; Read 2: loop check for call 1; Read 3: simulateFunctionResponse entry for call 1;
+            // Read 4: loop check for call 2 (throws); Read 5: post-finally check.
+            Object.defineProperty(context.AppState, "geminiLiveApi", {
+                configurable: true,
+                get() {
+                    apiReads++;
+                    if (apiReads === 4 || (!oneShot && apiReads >= 4)) {
+                        throw new Error("geminiLiveApi loop boom");
+                    }
+                    return api;
+                },
+            });
+            const done = context.handleFunctionCallRequest([
+                { id: "c4a", name: "first", args: {} },
+                { id: "c4b", name: "second", args: {} },
+            ]);
+            assert.equal(posts.length, 1);
+            posts[0].resolve({ ok: 1 });
+            await assert.doesNotReject(() => done);
+            assert.equal(posts.length, 1);
+            if (oneShot) {
+                assert.equal(api.sent.length, 1);
+                assert.deepEqual(JSON.parse(JSON.stringify(api.sent[0])), {
+                    toolResponse: {
+                        functionResponses: [{ id: "c4a", name: "first", response: { result: { ok: 1 } } }],
+                    },
+                });
+            } else {
+                assert.equal(api.sent.length, 0);
+                assert.ok(chat.some((line) => line.includes("connection was replaced while function calls were running")));
+            }
+        }
+
+        // 5. handleFunctionCallRequest(): throwing AppState.geminiLiveApi getter post-finally resolves cleanly.
+        {
+            const { context, element, api, posts, chat } = loadFunctionCalls();
+            element("disconnected").hidden = true;
+            let apiReads = 0;
+            // Read 1: entry; Read 2: loop check; Read 3: simulateFunctionResponse entry; Read 4: post-finally.
+            Object.defineProperty(context.AppState, "geminiLiveApi", {
+                configurable: true,
+                get() {
+                    apiReads++;
+                    if (apiReads >= 4) throw new Error("geminiLiveApi post-finally boom");
+                    return api;
+                },
+            });
+            const done = context.handleFunctionCallRequest([{ id: "c5", name: "lookup", args: {} }]);
+            assert.equal(posts.length, 1);
+            posts[0].resolve({ ok: 5 });
+            await assert.doesNotReject(() => done);
+            assert.equal(api.sent.length, 0);
+            assert.ok(chat.some((line) => line.includes("connection was replaced while function calls were running")));
+        }
+
+        // 6. handleFunctionCallRequest(): throwing AppState.geminiLiveApi only inside simulateFunctionResponse catch
+        //    still returns { error } and delivers toolResponse to unblock BLOCKING tools.
+        {
+            const { context, api, posts } = loadFunctionCalls();
+            let apiReads = 0;
+            // Read 1: entry; Read 2: loop check; Read 3: simulateFunctionResponse entry;
+            // Read 4: simulateFunctionResponse catch (throws); Read 5: post-finally (returns api).
+            Object.defineProperty(context.AppState, "geminiLiveApi", {
+                configurable: true,
+                get() {
+                    apiReads++;
+                    if (apiReads === 4) throw new Error("geminiLiveApi sim catch boom");
+                    return api;
+                },
+            });
+            const done = context.handleFunctionCallRequest([{ id: "c6", name: "blockingFn", args: {} }]);
+            assert.equal(posts.length, 1);
+            posts[0].reject(new Error("sim down"));
+            await assert.doesNotReject(() => done);
+            assert.equal(api.sent.length, 1);
+            assert.deepEqual(JSON.parse(JSON.stringify(api.sent[0])), {
+                toolResponse: {
+                    functionResponses: [{ id: "c6", name: "blockingFn", response: { error: "sim down" } }],
+                },
+            });
+        }
+
+        // 7. refreshDeviceLists(): frozen AppState, throwing deviceListAttempt getter/setter on entry,
+        //    and throwing deviceListAttempt getter after enumeration all still populate #cameraSource and #audioSource.
+        const trackSelect = (element, id) => {
+            const select = element(id);
+            select.children = [];
+            select.replaceChildren = () => {
+                select.children = [];
+            };
+            select.appendChild = (option) => select.children.push(option.value);
+            return () => select.children;
+        };
+        for (const mode of ["frozen", "throwingGet", "throwingSet", "throwingPostGet"]) {
+            const { context, element } = loadApp({
+                navigator: {
+                    mediaDevices: {
+                        enumerateDevices: async () => [
+                            { kind: "videoinput", deviceId: "cam-1", label: "Desk Cam" },
+                            { kind: "audioinput", deviceId: "mic-1", label: "Desk Mic" },
+                        ],
+                    },
+                },
+                requestAnimationFrame: (cb) => {
+                    cb();
+                    return 1;
+                },
+            });
+            const camValues = trackSelect(element, "cameraSource");
+            const micValues = trackSelect(element, "audioSource");
+            let attemptVal = 0;
+            let reads = 0;
+            if (mode === "frozen") {
+                Object.freeze(context.AppState);
+            } else if (mode === "throwingGet") {
+                Object.defineProperty(context.AppState, "deviceListAttempt", {
+                    configurable: true,
+                    get() {
+                        throw new Error("deviceListAttempt get boom");
+                    },
+                    set() {},
+                });
+            } else if (mode === "throwingSet") {
+                Object.defineProperty(context.AppState, "deviceListAttempt", {
+                    configurable: true,
+                    get() {
+                        return attemptVal;
+                    },
+                    set() {
+                        throw new Error("deviceListAttempt set boom");
+                    },
+                });
+            } else {
+                Object.defineProperty(context.AppState, "deviceListAttempt", {
+                    configurable: true,
+                    get() {
+                        reads++;
+                        if (reads >= 2) throw new Error("deviceListAttempt post get boom");
+                        return attemptVal;
+                    },
+                    set(v) {
+                        attemptVal = v;
+                    },
+                });
+            }
+
+            await assert.doesNotReject(() => context.refreshDeviceLists());
+            assert.deepEqual(camValues(), ["cam-1"], `refreshDeviceLists mode=${mode}: cameras populated`);
+            assert.deepEqual(micValues(), ["mic-1"], `refreshDeviceLists mode=${mode}: mics populated`);
+        }
+
+        // 8. Overlapping normal refreshDeviceLists() calls still let the newer list win.
+        {
+            const firstEnum = Promise.withResolvers();
+            const secondEnum = Promise.withResolvers();
+            let callIndex = 0;
+            const { context, element } = loadApp({
+                navigator: {
+                    mediaDevices: {
+                        enumerateDevices: () => (callIndex++ < 2 ? firstEnum.promise : secondEnum.promise),
+                    },
+                },
+                requestAnimationFrame: (cb) => {
+                    cb();
+                    return 1;
+                },
+            });
+            const camValues = trackSelect(element, "cameraSource");
+            const micValues = trackSelect(element, "audioSource");
+            const p1 = context.refreshDeviceLists();
+            const p2 = context.refreshDeviceLists();
+            secondEnum.resolve([
+                { kind: "videoinput", deviceId: "cam-new", label: "New Cam" },
+                { kind: "audioinput", deviceId: "mic-new", label: "New Mic" },
+            ]);
+            await p2;
+            firstEnum.resolve([
+                { kind: "videoinput", deviceId: "cam-old", label: "Old Cam" },
+                { kind: "audioinput", deviceId: "mic-old", label: "Old Mic" },
+            ]);
+            await p1;
+            assert.deepEqual(camValues(), ["cam-new"]);
+            assert.deepEqual(micValues(), ["mic-new"]);
+        }
+
+        assert.deepEqual(unhandled, []);
+    } finally {
+        process.off("unhandledRejection", onUnhandled);
+    }
+});
