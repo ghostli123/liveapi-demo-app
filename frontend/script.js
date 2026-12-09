@@ -1623,7 +1623,7 @@ async function setAvatarImage(blob, name, attempt) {
     if (!base64) {
         throw new Error("the image is empty.");
     }
-    AppState.customAvatar = { image: base64, mimeType };
+    setAppState("customAvatar", { image: base64, mimeType });
     AppUI.setText("avatarName", `Avatar: ${name}`);
     AppUI.setHidden("avatarStockLink", false);
 }
@@ -1799,7 +1799,7 @@ async function handleFcFileInputChange(event) {
         if (declarations.length === 0 || hasUnnamed) {
             throw new Error("expected a list of function declarations, each with a non-empty name");
         }
-        AppState.functionCallDefinition = declarations;
+        setAppState("functionCallDefinition", declarations);
         const names = declarationNames.join(", ");
         AppUI.setText("fcFileName", `File: ${fileName} (${names})`);
         AppUI.setHidden("fcRemove", false);
@@ -3280,6 +3280,18 @@ function runCleanupStep(label, step) {
 }
 
 /**
+ * Assigns a property on `AppState` in strict mode so a frozen `AppState` or
+ * non-writable property throws instead of silently dropping the update.
+ * @template {keyof typeof AppState} K
+ * @param {K} key
+ * @param {(typeof AppState)[K]} value
+ */
+function setAppState(key, value) {
+    "use strict";
+    AppState[key] = value;
+}
+
+/**
  * Increments a numeric attempt counter on `AppState` in strict mode so a frozen
  * `AppState` or read-only property throws instead of silently failing and
  * making the new attempt look superseded on the next comparison.
@@ -3452,7 +3464,7 @@ async function turnBtnClick() {
     try {
         attempt = nextAttempt("turnAttempt");
         hasAttempt = true;
-        AppState.turnStarting = true;
+        setAppState("turnStarting", true);
         /** @type {GeminiLiveAPI | null | undefined} */
         let api = initialApi;
         if (!isMicOn()) {
@@ -3557,7 +3569,7 @@ async function startCameraCapture() {
     try {
         attempt = nextAttempt("videoAttempt");
         hasAttempt = true;
-        AppState.videoOwner = "camera";
+        setAppState("videoOwner", "camera");
         runCleanupStep("liveScreenManager.stopCapture", () => {
             const screenManager = AppState.liveScreenManager;
             const stopCapture = screenManager?.stopCapture;
@@ -3664,7 +3676,7 @@ async function startScreenCapture() {
         // the picker doesn't invalidate a camera start already in flight.
         attempt = nextAttempt("videoAttempt");
         hasAttempt = true;
-        AppState.videoOwner = "screen";
+        setAppState("videoOwner", "screen");
         // The camera and the screen share the preview, so only one runs at a time.
         runCleanupStep("liveVideoManager.stopWebcam", () => {
             const videoManager = AppState.liveVideoManager;
@@ -4843,7 +4855,7 @@ async function handleRecordClick() {
             // Let the browser choose the format (Safari records audio/mp4,
             // not WAV or WebM); toVoiceSample() decodes whatever it is.
             recorder = new MediaRecorder(stream);
-            AppState.mediaRecorder = recorder;
+            setAppState("mediaRecorder", recorder);
             // Kept local to this take so an older recorder's async ondataavailable
             // / onstop can neither mix chunks into nor clear a newer take.
             /** @type {Blob[]} */
@@ -4881,7 +4893,7 @@ async function handleRecordClick() {
                     if (AppState.mediaRecorder === activeRecorder) AppState.mediaRecorder = null;
                 });
             };
-            AppState.cleanupRecording = cleanupTake;
+            setAppState("cleanupRecording", cleanupTake);
             cancel = () => {
                 cancelled = true;
                 try {
@@ -4892,7 +4904,7 @@ async function handleRecordClick() {
                     chunks.length = 0;
                 }
             };
-            AppState.cancelRecording = cancel;
+            setAppState("cancelRecording", cancel);
 
             recorder.ondataavailable = (event) => {
                 try {
@@ -4965,8 +4977,8 @@ async function handleRecordClick() {
 
             recorder.start();
             recorderStarted = true;
-            AppState.recordingStartTime = readPerformanceNow();
-            AppState.isRecording = true;
+            setAppState("recordingStartTime", readPerformanceNow());
+            setAppState("isRecording", true);
 
             AppUI.setButtonWithIcon("recordButton", "stop", "Stop Recording");
             AppUI.setText(

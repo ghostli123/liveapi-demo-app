@@ -23836,3 +23836,235 @@ test("handleRecordClick() uses isAttemptSuperseded() in limitTimer/onstop and re
     }
     assert.deepEqual(unhandled, []);
 });
+
+test("setAppState() enforces strict writes in setAvatarImage, handleFcFileInputChange, handleRecordClick, turnBtnClick, and video start handlers", async () => {
+    const unhandled = [];
+    const onUnhandled = (reason) => unhandled.push(reason);
+    process.on("unhandledRejection", onUnhandled);
+    try {
+        // 1. setAvatarImage() directly and via handleAvatarFileInputChange() / useSampleAvatar():
+        //    frozen AppState mid-read or non-writable customAvatar rejects instead of claiming UI success.
+        for (const mode of ["frozenMidRead", "nonWritable"]) {
+            const { context, element } = loadApp({
+                FileReader: class {
+                    readAsDataURL() {
+                        if (mode === "frozenMidRead") Object.freeze(context.AppState);
+                        this.result = "data:image/png;base64,AAAA";
+                        queueMicrotask(() => this.onload && this.onload());
+                    }
+                },
+            });
+            const dialogs = recordDialogs(context);
+            element("avatarName").textContent = "Avatar: Piper (stock)";
+            element("avatarStockLink").hidden = true;
+            if (mode === "nonWritable") {
+                Object.defineProperty(context.AppState, "customAvatar", {
+                    value: { image: "", mimeType: "image/png" },
+                    writable: false,
+                    configurable: true,
+                });
+            }
+
+            const avatarFile = { name: "face.png", type: "image/png", size: 4 };
+            await assert.doesNotReject(() =>
+                context.handleAvatarFileInputChange({ target: { value: "face.png", files: [avatarFile] } })
+            );
+            assert.equal(context.AppState.customAvatar.image, "", `avatar ${mode}: customAvatar stayed empty`);
+            assert.equal(
+                element("avatarName").textContent,
+                "Avatar: Piper (stock)",
+                `avatar ${mode}: #avatarName must not claim success`
+            );
+            assert.equal(element("avatarStockLink").hidden, true, `avatar ${mode}: #avatarStockLink stays hidden`);
+            assert.equal(dialogs.length, 1, `avatar ${mode}: error modal shown`);
+            assert.match(dialogs[0], /^Could not use "face\.png" as the avatar:/);
+        }
+
+        // Direct setAvatarImage() rejects when AppState.customAvatar is non-writable.
+        {
+            const { context, element } = loadApp({
+                FileReader: class {
+                    readAsDataURL() {
+                        this.result = "data:image/png;base64,BBBB";
+                        queueMicrotask(() => this.onload && this.onload());
+                    }
+                },
+            });
+            Object.defineProperty(context.AppState, "customAvatar", {
+                value: { image: "", mimeType: "image/png" },
+                writable: false,
+                configurable: true,
+            });
+            element("avatarName").textContent = "Avatar: Piper (stock)";
+            element("avatarStockLink").hidden = true;
+            await assert.rejects(
+                () => context.setAvatarImage({ type: "image/png", size: 4 }, "direct.png", context.AppState.avatarAttempt),
+                { name: "TypeError" }
+            );
+            assert.equal(context.AppState.customAvatar.image, "");
+            assert.equal(element("avatarName").textContent, "Avatar: Piper (stock)");
+            assert.equal(element("avatarStockLink").hidden, true);
+        }
+
+        // 2. handleFcFileInputChange(): frozen AppState mid-file.text() or non-writable functionCallDefinition
+        //    reports an error modal and does not update #fcFileName / #fcRemove.
+        for (const mode of ["frozenMidRead", "nonWritable"]) {
+            const { context, element } = loadApp();
+            const dialogs = recordDialogs(context);
+            element("fcFileName").textContent = "";
+            element("fcRemove").hidden = true;
+            if (mode === "nonWritable") {
+                Object.defineProperty(context.AppState, "functionCallDefinition", {
+                    value: null,
+                    writable: false,
+                    configurable: true,
+                });
+            }
+            const file = {
+                name: "tools.json",
+                size: 18,
+                text: async () => {
+                    if (mode === "frozenMidRead") Object.freeze(context.AppState);
+                    return '[{"name":"ping"}]';
+                },
+            };
+            await assert.doesNotReject(() =>
+                context.handleFcFileInputChange({ target: { value: "tools.json", files: [file] } })
+            );
+            assert.equal(context.AppState.functionCallDefinition, null, `fc ${mode}: definition stayed null`);
+            assert.equal(element("fcFileName").textContent, "", `fc ${mode}: #fcFileName stayed empty`);
+            assert.equal(element("fcRemove").hidden, true, `fc ${mode}: #fcRemove stayed hidden`);
+            assert.equal(dialogs.length, 1, `fc ${mode}: error modal shown`);
+            assert.match(dialogs[0], /^Could not use "tools\.json":/);
+        }
+
+        // 3. handleRecordClick(): frozen AppState mid-getUserMedia() stops the mic stream immediately,
+        //    never starts MediaRecorder or leaks limitTimer, and shows an error dialog.
+        {
+            const devices = fakeRecordingDevices();
+            const { context, element } = loadApp(devices.globals);
+            const dialogs = recordDialogs(context);
+            context.openModal();
+            element("newVoiceName").value = "FrozenMidPrompt";
+
+            const click = context.handleRecordClick();
+            assert.equal(devices.prompts.length, 1);
+            Object.freeze(context.AppState);
+            devices.prompts[0].grant();
+            await assert.doesNotReject(() => click);
+
+            assert.equal(devices.prompts[0].track.stopped, true, "frozen mid-prompt must stop mic track immediately");
+            assert.equal(devices.recorders.length, 1);
+            assert.equal(
+                devices.recorders[0].state,
+                "inactive",
+                "recorder.start() must not run when mediaRecorder cannot store"
+            );
+            assert.equal(devices.timers.length, 0, "no limitTimer leaked");
+            assert.equal(dialogs.length, 1);
+            assert.match(dialogs[0], /^Could not start recording:/);
+        }
+
+        // 4. handleRecordClick(): individual non-writable AppState recording properties roll back cleanly
+        //    (pre-start properties stop stream and clear timer/state; post-start properties stop active recorder).
+        for (const prop of ["mediaRecorder", "cleanupRecording", "cancelRecording", "recordingStartTime", "isRecording"]) {
+            const devices = fakeRecordingDevices();
+            const { context, element } = loadApp(devices.globals);
+            const dialogs = recordDialogs(context);
+            context.openModal();
+            element("newVoiceName").value = `ReadOnly_${prop}`;
+
+            const click = context.handleRecordClick();
+            assert.equal(devices.prompts.length, 1);
+            Object.defineProperty(context.AppState, prop, {
+                value: context.AppState[prop],
+                writable: false,
+                configurable: true,
+            });
+            devices.prompts[0].grant();
+            await assert.doesNotReject(() => click);
+            await Promise.resolve();
+
+            assert.equal(devices.prompts[0].track.stopped, true, `${prop}: mic stream stopped`);
+            assert.ok(
+                devices.timers.every((t) => t.cleared),
+                `${prop}: all scheduled limitTimers cleared`
+            );
+            assert.equal(devices.recorders[0].state, "inactive", `${prop}: recorder not left recording`);
+            if (prop !== "mediaRecorder") {
+                assert.equal(context.AppState.mediaRecorder, null, `${prop}: mediaRecorder cleared`);
+            }
+            if (prop !== "cleanupRecording") {
+                assert.equal(context.AppState.cleanupRecording, null, `${prop}: cleanupRecording cleared`);
+            }
+            if (prop !== "cancelRecording") {
+                assert.equal(context.AppState.cancelRecording, null, `${prop}: cancelRecording cleared`);
+            }
+            assert.equal(context.AppState.isRecording, false, `${prop}: isRecording stayed false`);
+            assert.equal(dialogs.length, 1, `${prop}: single error modal shown`);
+            assert.match(dialogs[0], /^Could not start recording:/);
+        }
+
+        // 5. turnBtnClick(), startCameraCapture(), and startScreenCapture(): non-writable turnStarting / videoOwner
+        //    throw into catch instead of silently dropping state updates.
+        {
+            const { context } = loadApp();
+            const dialogs = recordDialogs(context);
+            context.AppState.geminiLiveApi.isSetupComplete = true;
+            let micStarts = 0;
+            context.AppState.liveAudioInputManager.connectMicrophone = async () => {
+                micStarts++;
+            };
+            Object.defineProperty(context.AppState, "turnStarting", {
+                value: false,
+                writable: false,
+                configurable: true,
+            });
+            await assert.doesNotReject(() => context.turnBtnClick());
+            assert.equal(micStarts, 0, "non-writable turnStarting must abort before starting mic");
+            assert.equal(dialogs.length, 1);
+            assert.match(dialogs[0], /^Could not start speaking:/);
+        }
+
+        {
+            const { context } = loadApp();
+            const dialogs = recordDialogs(context);
+            let webcamStarts = 0;
+            context.AppState.liveVideoManager.startWebcam = async () => {
+                webcamStarts++;
+                return true;
+            };
+            Object.defineProperty(context.AppState, "videoOwner", {
+                value: null,
+                writable: false,
+                configurable: true,
+            });
+            await assert.doesNotReject(() => context.startCameraCapture());
+            assert.equal(webcamStarts, 0, "non-writable videoOwner must abort before startWebcam");
+            assert.equal(dialogs.length, 1);
+            assert.match(dialogs[0], /^Could not start the camera:/);
+        }
+
+        {
+            const { context } = loadApp();
+            const dialogs = recordDialogs(context);
+            let stopped = false;
+            context.AppState.liveScreenManager.startCapture = async () => true;
+            context.AppState.liveScreenManager.stopCapture = () => {
+                stopped = true;
+            };
+            Object.defineProperty(context.AppState, "videoOwner", {
+                value: null,
+                writable: false,
+                configurable: true,
+            });
+            await assert.doesNotReject(() => context.startScreenCapture());
+            assert.equal(stopped, true, "non-writable videoOwner in startScreenCapture must stop picked screen");
+            assert.equal(dialogs.length, 1);
+            assert.match(dialogs[0], /^Could not share the screen:/);
+        }
+    } finally {
+        process.off("unhandledRejection", onUnhandled);
+    }
+    assert.deepEqual(unhandled, []);
+});
