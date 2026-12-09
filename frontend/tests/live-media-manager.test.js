@@ -26977,3 +26977,189 @@ test("LiveFrameSource._attach() cleans up interval, preview srcObject, and track
         assert.equal(stored, null);
     }
 });
+
+test("LiveAudioOutputManager._initializeAudioContext() falls back to prototype backOff() on hostile overrides", async () => {
+    const unhandled = [];
+    const onUnhandled = (reason) => unhandled.push(reason);
+    process.on("unhandledRejection", onUnhandled);
+    const settle = () => new Promise((resolve) => setTimeout(resolve, 0));
+    const pcmChunk = Buffer.alloc(4).toString("base64");
+
+    const makeHarness = ({ failureKind }) => {
+        let now = 1000;
+        let ctxCreations = 0;
+        let addModuleCalls = 0;
+        const contexts = [];
+        const errors = [];
+
+        class FakeAudioContext {
+            constructor() {
+                ctxCreations++;
+                if (failureKind === "ctxThrow") {
+                    throw new Error("AudioContext constructor boom");
+                }
+                this.state = "suspended";
+                this.destination = { kind: "dest" };
+                this.closeCalls = 0;
+                this.audioWorklet = {
+                    addModule: () => {
+                        addModuleCalls++;
+                        if (failureKind === "syncAddModuleThrow") {
+                            throw new Error("sync addModule boom");
+                        }
+                        if (failureKind === "asyncAddModuleReject") {
+                            return Promise.reject(new Error("async addModule boom"));
+                        }
+                        return Promise.resolve();
+                    },
+                };
+                contexts.push(this);
+            }
+            resume() {
+                this.state = "running";
+                return Promise.resolve();
+            }
+            close() {
+                this.closeCalls++;
+                this.state = "closed";
+                return Promise.resolve();
+            }
+        }
+
+        class FakeWorkletNode {
+            constructor() {
+                this.port = { postMessage() {} };
+            }
+            connect() {}
+            disconnect() {}
+        }
+
+        const { LiveAudioOutputManager } = loadScript("live-media-manager.js", ["LiveAudioOutputManager"], {
+            window: { AudioContext: FakeAudioContext, atob },
+            AudioWorkletNode: FakeWorkletNode,
+            performance: { now: () => now },
+            console: {
+                log() {},
+                warn() {},
+                error: (...args) => errors.push(args.map(String).join(" ")),
+            },
+        });
+        return {
+            LiveAudioOutputManager,
+            manager: new LiveAudioOutputManager(),
+            contexts,
+            errors,
+            getCtxCreations: () => ctxCreations,
+            getAddModuleCalls: () => addModuleCalls,
+            setNow: (value) => {
+                now = value;
+            },
+        };
+    };
+
+    const installHostileBackOff = (manager, mode) => {
+        let calls = 0;
+        if (mode === "throw") {
+            manager.backOff = () => {
+                calls++;
+                throw new Error("backOff override boom");
+            };
+        } else if (mode === "getter") {
+            Object.defineProperty(manager, "backOff", {
+                configurable: true,
+                get() {
+                    calls++;
+                    throw new Error("backOff getter boom");
+                },
+            });
+        } else if (mode === "nonFunction") {
+            manager.backOff = null;
+        }
+        return () => calls;
+    };
+
+    try {
+        // 1. All 3 failure paths x 3 hostile override modes fall back to LiveAudioOutputManager.prototype.backOff(),
+        //    holding backoff across subsequent chunks and doubling retryDelayMs after retryAt elapses.
+        for (const failureKind of ["ctxThrow", "syncAddModuleThrow", "asyncAddModuleReject"]) {
+            for (const mode of ["throw", "getter", "nonFunction"]) {
+                const label = `${failureKind}/${mode}`;
+                const h = makeHarness({ failureKind });
+                const getOverrideCalls = installHostileBackOff(h.manager, mode);
+
+                assert.doesNotThrow(() => h.manager.playAudioChunk(pcmChunk), `${label}: first chunk`);
+                await settle();
+
+                assert.ok(h.manager.failed && typeof h.manager.failed.then === "function", `${label}: failed promise stored`);
+                assert.equal(h.manager.retryDelayMs, 1000, `${label}: initial retryDelayMs`);
+                assert.equal(h.manager.retryAt, 2000, `${label}: initial retryAt`);
+                assert.equal(h.getCtxCreations(), 1, `${label}: one AudioContext attempt`);
+                if (failureKind !== "ctxThrow") {
+                    assert.equal(h.getAddModuleCalls(), 1, `${label}: one addModule attempt`);
+                    assert.equal(h.contexts[0].closeCalls, 1, `${label}: failed context closed once`);
+                }
+                if (mode !== "nonFunction") {
+                    assert.equal(getOverrideCalls(), 1, `${label}: hostile override attempted once`);
+                }
+
+                // Subsequent chunks before retryAt reuse the backoff failure without rebuilding AudioContext.
+                assert.doesNotThrow(() => h.manager.playAudioChunk(pcmChunk), `${label}: second chunk`);
+                assert.doesNotThrow(() => h.manager.playAudioChunk(pcmChunk), `${label}: third chunk`);
+                await settle();
+                assert.equal(h.getCtxCreations(), 1, `${label}: no AudioContext storm during backoff`);
+                if (failureKind !== "ctxThrow") {
+                    assert.equal(h.getAddModuleCalls(), 1, `${label}: no addModule refetch during backoff`);
+                }
+
+                // Once retryAt is reached, the next chunk retries and doubles retryDelayMs to 2000 ms.
+                h.setNow(2000);
+                assert.doesNotThrow(() => h.manager.playAudioChunk(pcmChunk), `${label}: retry after backoff`);
+                await settle();
+                assert.equal(h.getCtxCreations(), 2, `${label}: retried after retryAt`);
+                assert.equal(h.manager.retryDelayMs, 2000, `${label}: retryDelayMs doubled`);
+                assert.equal(h.manager.retryAt, 4000, `${label}: retryAt updated`);
+                if (failureKind !== "ctxThrow") {
+                    assert.equal(h.contexts[1].closeCalls, 1, `${label}: retried failed context closed once`);
+                }
+            }
+        }
+
+        // 2. Working custom backOff override is invoked without double-running prototype.backOff().
+        for (const failureKind of ["ctxThrow", "syncAddModuleThrow", "asyncAddModuleReject"]) {
+            const h = makeHarness({ failureKind });
+            const received = [];
+            h.manager.backOff = (failed) => {
+                received.push(failed);
+            };
+            const p = h.manager.initializeAudioContext();
+            await assert.rejects(() => p);
+            await settle();
+            assert.equal(received.length, 1, `${failureKind}: custom backOff invoked once`);
+            assert.equal(received[0], p, `${failureKind}: custom backOff received rejected promise`);
+            assert.equal(h.manager.failed, null, `${failureKind}: prototype backOff did not run after custom override`);
+            assert.equal(h.manager.retryDelayMs, 0, `${failureKind}: retryDelayMs untouched by prototype`);
+        }
+
+        // 3. Throwing prototype backOff() is not double-invoked and does not throw or leak AudioContext.
+        for (const failureKind of ["ctxThrow", "syncAddModuleThrow", "asyncAddModuleReject"]) {
+            const h = makeHarness({ failureKind });
+            let protoCalls = 0;
+            h.LiveAudioOutputManager.prototype.backOff = function () {
+                protoCalls++;
+                throw new Error("prototype backOff boom");
+            };
+            const p = h.manager.initializeAudioContext();
+            await assert.rejects(() => p);
+            await settle();
+            assert.equal(protoCalls, 1, `${failureKind}: prototype backOff invoked once`);
+            if (failureKind !== "ctxThrow") {
+                assert.equal(h.contexts[0].closeCalls, 1, `${failureKind}: AudioContext closed once`);
+            }
+        }
+
+        await settle();
+        assert.equal(unhandled.length, 0, `unexpected unhandled rejections: ${unhandled.join("; ")}`);
+    } finally {
+        process.off("unhandledRejection", onUnhandled);
+    }
+});

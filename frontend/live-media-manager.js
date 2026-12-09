@@ -442,7 +442,7 @@ function readMediaPerformanceNow() {
  * throws during execution (without double-running when the prototype itself
  * ran).
  * @param {LiveAudioOutputManager} manager
- * @param {"close" | "resumeContext" | "_resumeAudioContext" | "reportFailure"} methodName
+ * @param {"close" | "resumeContext" | "_resumeAudioContext" | "reportFailure" | "backOff"} methodName
  * @param {...any} args
  */
 function runAudioOutputMethod(manager, methodName, ...args) {
@@ -876,11 +876,7 @@ class LiveAudioOutputManager {
             console.error("Could not create the audio player:", error);
             const failed = Promise.reject(error);
             failed.catch(() => {});
-            try {
-                this.backOff(failed);
-            } catch {
-                // Best effort; callers still get the rejection instead of a throw.
-            }
+            runAudioOutputMethod(this, "backOff", failed);
             return { ready: failed, audioContext: null };
         }
         let contextClosed = false;
@@ -912,11 +908,7 @@ class LiveAudioOutputManager {
             closeOnce();
             const failed = Promise.reject(error);
             failed.catch(() => {});
-            try {
-                this.backOff(failed);
-            } catch {
-                // Best effort; callers still get the rejection instead of a throw.
-            }
+            runAudioOutputMethod(this, "backOff", failed);
             return { ready: failed, audioContext: null };
         }
         let aborted = false;
@@ -1028,11 +1020,7 @@ class LiveAudioOutputManager {
                 } catch {
                     // Best effort; continue cleanup below.
                 }
-                try {
-                    this.backOff(ready);
-                } catch {
-                    // Best effort; never leave an unhandled rejection or leak audioContext.
-                }
+                runAudioOutputMethod(this, "backOff", ready);
             } finally {
                 closeOnce();
             }
