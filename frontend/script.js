@@ -1552,7 +1552,9 @@ function addBrandedVoice(name, base64) {
         console.error("Could not add branded voice option:", error);
         return false;
     }
-    AppState.voiceAttempt++; // Supersedes voice files still being read.
+    runCleanupStep("bump voiceAttempt", () => {
+        AppState.voiceAttempt++; // Supersedes voice files still being read.
+    });
     BrandedVoices.set(id, typeof base64 === "string" ? base64 : "");
     let selectedId = id;
     try {
@@ -1671,8 +1673,12 @@ async function useSampleAvatar() {
 }
 
 function useStockAvatar() {
-    AppState.avatarAttempt++;
-    AppState.customAvatar = { image: "", mimeType: "image/png" };
+    runCleanupStep("bump avatarAttempt", () => {
+        AppState.avatarAttempt++;
+    });
+    runCleanupStep("clear customAvatar", () => {
+        AppState.customAvatar = { image: "", mimeType: "image/png" };
+    });
     AppUI.setText("avatarName", "Avatar: Piper (stock)");
     AppUI.setHidden("avatarStockLink", true);
 }
@@ -1781,8 +1787,12 @@ async function handleFcFileInputChange(event) {
 }
 
 function removeFunctionDeclarations() {
-    AppState.fcAttempt++;
-    AppState.functionCallDefinition = null;
+    runCleanupStep("bump fcAttempt", () => {
+        AppState.fcAttempt++;
+    });
+    runCleanupStep("clear functionCallDefinition", () => {
+        AppState.functionCallDefinition = null;
+    });
     AppUI.setText("fcFileName", "");
     AppUI.setHidden("fcRemove", true);
 }
@@ -3176,7 +3186,7 @@ function runCleanupStep(label, step) {
  * Increments a numeric attempt counter on `AppState` in strict mode so a frozen
  * `AppState` or read-only property throws instead of silently failing and
  * making the new attempt look superseded on the next comparison.
- * @param {"micAttempt" | "videoAttempt" | "turnAttempt" | "avatarAttempt" | "voiceAttempt" | "fcAttempt" | "deviceListAttempt"} key
+ * @param {"micAttempt" | "videoAttempt" | "turnAttempt" | "avatarAttempt" | "voiceAttempt" | "fcAttempt" | "deviceListAttempt" | "recordingAttempt"} key
  * @returns {number}
  */
 function nextAttempt(key) {
@@ -3190,7 +3200,7 @@ function nextAttempt(key) {
  * Returns `true` when `AppState[key]` is readable and differs from `attempt`.
  * Treats an unreadable getter as still current (`false`) so cleanup and error
  * reporting still run instead of throwing or leaving live streams unstopped.
- * @param {"micAttempt" | "videoAttempt" | "turnAttempt" | "avatarAttempt" | "voiceAttempt" | "fcAttempt" | "deviceListAttempt"} key
+ * @param {"micAttempt" | "videoAttempt" | "turnAttempt" | "avatarAttempt" | "voiceAttempt" | "fcAttempt" | "deviceListAttempt" | "recordingAttempt"} key
  * @param {number} attempt
  * @returns {boolean}
  */
@@ -4667,10 +4677,10 @@ function closeModal() {
 }
 
 async function handleRecordClick() {
-    if (AppState.isRecording) {
+    if (readProp(AppState, "isRecording")) {
         // The take is saved under the name it started with, so Stop works
         // even if the name box has since been cleared.
-        const startTime = AppState.recordingStartTime;
+        const startTime = readProp(AppState, "recordingStartTime");
         const duration = typeof startTime === "number" ? (performance.now() - startTime) / 1000 : NaN;
         if (!Number.isFinite(duration) || duration < 10) {
             AppUI.showModal(
@@ -4713,8 +4723,11 @@ async function handleRecordClick() {
             }
         };
         // A second click while the first waits for the microphone supersedes it.
-        const attempt = ++AppState.recordingAttempt;
+        let attempt = 0;
+        let hasAttempt = false;
         try {
+            attempt = nextAttempt("recordingAttempt");
+            hasAttempt = true;
             stream = await navigator.mediaDevices.getUserMedia({ audio: true });
             if (attempt !== AppState.recordingAttempt) {
                 // The dialog was closed, or Record clicked again, meanwhile.
@@ -4868,13 +4881,13 @@ async function handleRecordClick() {
                     if (recorder && AppState.mediaRecorder === recorder) AppState.mediaRecorder = null;
                 });
             }
-            const currentAttempt = readProp(AppState, "recordingAttempt");
-            if (attempt === currentAttempt) {
+            const superseded = hasAttempt && isAttemptSuperseded("recordingAttempt", attempt);
+            if (hasAttempt && !superseded) {
                 runCleanupStep("clear isRecording", () => {
                     AppState.isRecording = false;
                 });
             }
-            if (attempt !== currentAttempt) return;
+            if (superseded) return;
             if (recorderStarted) resetRecordButton();
             AppUI.showModal(
                 errorName(error) === "NotAllowedError"

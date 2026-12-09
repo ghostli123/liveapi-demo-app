@@ -22223,3 +22223,231 @@ test("notePageActivity(), newUserMessage(), newCameraSelected(), and newMicSelec
         assert.match(el3("dialogMessage").textContent, /ws mic deviceId boom/);
     }
 });
+
+test("handleRecordClick(), useStockAvatar(), removeFunctionDeclarations(), and addBrandedVoice() isolate throwing AppState accessors and frozen AppState", async () => {
+    // 1a. handleRecordClick(): throwing AppState.isRecording getter resolves cleanly instead of rejecting unhandled.
+    {
+        const devices = fakeRecordingDevices();
+        const { context, element } = loadApp(devices.globals);
+        context.openModal();
+        element("newVoiceName").value = "IsRecThrowVoice";
+        Object.defineProperty(context.AppState, "isRecording", {
+            configurable: true,
+            get() {
+                throw new Error("isRecording get boom");
+            },
+            set() {},
+        });
+        const click = context.handleRecordClick();
+        assert.equal(devices.prompts.length, 1);
+        devices.prompts[0].grant();
+        await assert.doesNotReject(() => click);
+        assert.equal(devices.recorders.length, 1);
+        assert.equal(devices.recorders[0].state, "recording");
+    }
+
+    // 1b. handleRecordClick(): throwing AppState.recordingStartTime getter while recording shows 10 s modal cleanly.
+    {
+        const devices = fakeRecordingDevices();
+        const { context, element } = loadApp(devices.globals);
+        context.AppState.isRecording = true;
+        Object.defineProperty(context.AppState, "recordingStartTime", {
+            configurable: true,
+            get() {
+                throw new Error("recordingStartTime get boom");
+            },
+        });
+        await assert.doesNotReject(() => context.handleRecordClick());
+        assert.match(element("dialogMessage").textContent, /at least 10 seconds/i);
+    }
+
+    // 1c. handleRecordClick(): throwing AppState.recordingAttempt getter/setter shows error modal without calling getUserMedia.
+    for (const mode of ["get", "set"]) {
+        const devices = fakeRecordingDevices();
+        const { context, element } = loadApp(devices.globals);
+        context.openModal();
+        element("newVoiceName").value = `Attempt_${mode}`;
+        let attemptVal = 2;
+        Object.defineProperty(context.AppState, "recordingAttempt", {
+            configurable: true,
+            get() {
+                if (mode === "get") throw new Error("recordingAttempt get boom");
+                return attemptVal;
+            },
+            set(v) {
+                if (mode === "set") throw new Error("recordingAttempt set boom");
+                attemptVal = v;
+            },
+        });
+        await assert.doesNotReject(() => context.handleRecordClick());
+        assert.equal(devices.prompts.length, 0);
+        assert.match(
+            element("dialogMessage").textContent,
+            mode === "get" ? /recordingAttempt get boom/ : /recordingAttempt set boom/
+        );
+    }
+
+    // 1d. handleRecordClick(): frozen AppState (with non-zero recordingAttempt) fails strict nextAttempt() and shows modal.
+    {
+        const devices = fakeRecordingDevices();
+        const { context, element } = loadApp(devices.globals);
+        context.openModal();
+        element("newVoiceName").value = "FrozenStateVoice";
+        context.AppState.recordingAttempt = 3;
+        Object.freeze(context.AppState);
+        await assert.doesNotReject(() => context.handleRecordClick());
+        assert.equal(devices.prompts.length, 0);
+        assert.match(element("dialogMessage").textContent, /^Could not start recording:/);
+    }
+
+    // 1e. handleRecordClick(): throwing recordingAttempt getter right after getUserMedia stops stream AND shows modal.
+    {
+        const devices = fakeRecordingDevices();
+        const { context, element } = loadApp(devices.globals);
+        context.openModal();
+        element("newVoiceName").value = "MidThrowVoice";
+        const click = context.handleRecordClick();
+        Object.defineProperty(context.AppState, "recordingAttempt", {
+            configurable: true,
+            get() {
+                throw new Error("mid recordingAttempt boom");
+            },
+            set() {
+                throw new Error("mid recordingAttempt set boom");
+            },
+        });
+        devices.prompts[0].grant();
+        await assert.doesNotReject(() => click);
+        assert.equal(devices.prompts[0].track.stopped, true);
+        assert.equal(context.AppState.isRecording, false);
+        assert.match(element("dialogMessage").textContent, /mid recordingAttempt boom/);
+    }
+
+    // 2. useStockAvatar(): throwing avatarAttempt or customAvatar accessors and frozen AppState still reset UI.
+    {
+        // 2a. Throwing avatarAttempt getter/setter still clears customAvatar and resets DOM.
+        const { context, element } = loadApp();
+        context.AppState.customAvatar = { image: "QUJD", mimeType: "image/png" };
+        element("avatarName").textContent = "Avatar: custom.png";
+        element("avatarStockLink").hidden = false;
+        Object.defineProperty(context.AppState, "avatarAttempt", {
+            configurable: true,
+            get() {
+                throw new Error("avatarAttempt get boom");
+            },
+            set() {
+                throw new Error("avatarAttempt set boom");
+            },
+        });
+        assert.doesNotThrow(() => context.useStockAvatar());
+        assert.deepEqual(JSON.parse(JSON.stringify(context.AppState.customAvatar)), {
+            image: "",
+            mimeType: "image/png",
+        });
+        assert.equal(element("avatarName").textContent, "Avatar: Piper (stock)");
+        assert.equal(element("avatarStockLink").hidden, true);
+
+        // 2b. Throwing customAvatar setter still bumps avatarAttempt and resets DOM.
+        const { context: ctx2, element: el2 } = loadApp();
+        const beforeAttempt = ctx2.AppState.avatarAttempt;
+        el2("avatarName").textContent = "Avatar: custom2.png";
+        el2("avatarStockLink").hidden = false;
+        Object.defineProperty(ctx2.AppState, "customAvatar", {
+            configurable: true,
+            get() {
+                return { image: "QUJD", mimeType: "image/png" };
+            },
+            set() {
+                throw new Error("customAvatar set boom");
+            },
+        });
+        assert.doesNotThrow(() => ctx2.useStockAvatar());
+        assert.equal(ctx2.AppState.avatarAttempt, beforeAttempt + 1);
+        assert.equal(el2("avatarName").textContent, "Avatar: Piper (stock)");
+        assert.equal(el2("avatarStockLink").hidden, true);
+
+        // 2c. Frozen AppState still resets DOM without throwing.
+        const { context: ctx3, element: el3 } = loadApp();
+        el3("avatarName").textContent = "Avatar: frozen.png";
+        el3("avatarStockLink").hidden = false;
+        Object.freeze(ctx3.AppState);
+        assert.doesNotThrow(() => ctx3.useStockAvatar());
+        assert.equal(el3("avatarName").textContent, "Avatar: Piper (stock)");
+        assert.equal(el3("avatarStockLink").hidden, true);
+    }
+
+    // 3. removeFunctionDeclarations(): throwing fcAttempt or functionCallDefinition accessors and frozen AppState still reset UI.
+    {
+        // 3a. Throwing fcAttempt getter/setter still clears functionCallDefinition and resets DOM.
+        const { context, element } = loadApp();
+        context.AppState.functionCallDefinition = [{ name: "get_weather" }];
+        element("fcFileName").textContent = "File: tools.json (get_weather)";
+        element("fcRemove").hidden = false;
+        Object.defineProperty(context.AppState, "fcAttempt", {
+            configurable: true,
+            get() {
+                throw new Error("fcAttempt get boom");
+            },
+            set() {
+                throw new Error("fcAttempt set boom");
+            },
+        });
+        assert.doesNotThrow(() => context.removeFunctionDeclarations());
+        assert.equal(context.AppState.functionCallDefinition, null);
+        assert.equal(element("fcFileName").textContent, "");
+        assert.equal(element("fcRemove").hidden, true);
+
+        // 3b. Throwing functionCallDefinition setter still bumps fcAttempt and resets DOM.
+        const { context: ctx2, element: el2 } = loadApp();
+        const beforeAttempt = ctx2.AppState.fcAttempt;
+        el2("fcFileName").textContent = "File: tools2.json (fn)";
+        el2("fcRemove").hidden = false;
+        Object.defineProperty(ctx2.AppState, "functionCallDefinition", {
+            configurable: true,
+            get() {
+                return [{ name: "fn" }];
+            },
+            set() {
+                throw new Error("functionCallDefinition set boom");
+            },
+        });
+        assert.doesNotThrow(() => ctx2.removeFunctionDeclarations());
+        assert.equal(ctx2.AppState.fcAttempt, beforeAttempt + 1);
+        assert.equal(el2("fcFileName").textContent, "");
+        assert.equal(el2("fcRemove").hidden, true);
+
+        // 3c. Frozen AppState still resets DOM without throwing.
+        const { context: ctx3, element: el3 } = loadApp();
+        el3("fcFileName").textContent = "File: frozen.json (fn)";
+        el3("fcRemove").hidden = false;
+        Object.freeze(ctx3.AppState);
+        assert.doesNotThrow(() => ctx3.removeFunctionDeclarations());
+        assert.equal(el3("fcFileName").textContent, "");
+        assert.equal(el3("fcRemove").hidden, true);
+    }
+
+    // 4. addBrandedVoice(): throwing AppState.voiceAttempt getter/setter still registers and selects the voice.
+    for (const mode of ["get", "set"]) {
+        const { context, element } = loadApp();
+        let voiceAttemptVal = 1;
+        Object.defineProperty(context.AppState, "voiceAttempt", {
+            configurable: true,
+            get() {
+                if (mode === "get") throw new Error("voiceAttempt get boom");
+                return voiceAttemptVal;
+            },
+            set(v) {
+                if (mode === "set") throw new Error("voiceAttempt set boom");
+                voiceAttemptVal = v;
+            },
+        });
+        let ok = false;
+        assert.doesNotThrow(() => {
+            ok = context.addBrandedVoice(`Voice_${mode}`, "QUJD");
+        });
+        assert.equal(ok, true);
+        const dropdown = element("voice-dropdown");
+        assert.equal(dropdown.value, "custom-1");
+        assert.equal(context.AppState.customVoiceBase64, "QUJD");
+    }
+});
