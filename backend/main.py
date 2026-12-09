@@ -1376,20 +1376,28 @@ def _request_target_matches_host(
         effective_target_port = target_port if target_port is not None else default_port
         effective_host_port = host_port if host_port is not None else default_port
         return target_host == host and effective_target_port == effective_host_port
-    if request.host != raw_host_header:
-        if not isinstance(request.host, str):
+    req_host_value = request.host
+    if req_host_value != raw_host_header:
+        if not isinstance(req_host_value, str):
             return False
         req_host_raw = (
-            f"[{request.host}]"
-            if request.host.count(":") >= 2 and not request.host.startswith("[")
-            else request.host
+            f"[{req_host_value}]"
+            if req_host_value.count(":") >= 2 and not req_host_value.startswith("[")
+            else req_host_value
         )
         try:
             req_host, req_port = _parse_host_header(req_host_raw)
         except ValueError:
             return False
         if req_port is None:
-            req_port = request.url.explicit_port
+            try:
+                req_port = request.url.explicit_port
+            except ValueError:
+                # aiohttp builds request.url lazily with authority=request.host,
+                # so an unbracketed IPv6 override (e.g. clone(host="::1")) makes
+                # yarl raise ValueError; unbracketed IPv6 carries no port.
+                if req_host_raw == req_host_value:
+                    return False
         if req_host != host or req_port != host_port:
             return False
     return True

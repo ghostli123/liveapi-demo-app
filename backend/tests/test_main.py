@@ -3683,6 +3683,102 @@ class ServerTest(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(resp.text, "Invalid Host header")
                 self.assertFalse(called)
 
+    async def test_request_target_matches_host_handles_unbracketed_ipv6_and_url_errors(
+        self,
+    ):
+        req_ipv6 = test_utils.make_mocked_request(
+            "POST", "/api/control", headers={"Host": "[::1]"}
+        )
+        self.assertTrue(
+            main._request_target_matches_host(
+                req_ipv6.clone(host="::1"), "[::1]", "::1", None
+            )
+        )
+        self.assertTrue(
+            main._request_target_matches_host(
+                req_ipv6.clone(host="2001:DB8::1"),
+                "[2001:db8::1]",
+                "2001:db8::1",
+                None,
+            )
+        )
+        self.assertFalse(
+            main._request_target_matches_host(
+                req_ipv6.clone(host="::1"), "[::1]:8080", "::1", 8080
+            )
+        )
+        self.assertFalse(
+            main._request_target_matches_host(
+                req_ipv6.clone(host="::2"), "[::1]", "::1", None
+            )
+        )
+
+        # When aiohttp already cached a URL with an explicit port alongside an
+        # unbracketed IPv6 request.host, the explicit port check still runs.
+        req_scheme_rel_mismatch = test_utils.make_mocked_request(
+            "POST", "//[::1]:9999/api/control", headers={"Host": "[::1]"}
+        )
+        self.assertEqual(req_scheme_rel_mismatch.host, "::1")
+        self.assertFalse(
+            main._request_target_matches_host(
+                req_scheme_rel_mismatch, "[::1]", "::1", None
+            )
+        )
+        req_scheme_rel_match = test_utils.make_mocked_request(
+            "POST", "//[::1]:8080/api/control", headers={"Host": "[::1]:8080"}
+        )
+        self.assertEqual(req_scheme_rel_match.host, "::1")
+        self.assertTrue(
+            main._request_target_matches_host(
+                req_scheme_rel_match, "[::1]:8080", "::1", 8080
+            )
+        )
+
+        # A ValueError from request.url on a non-unbracketed-IPv6 host fails
+        # closed (False) instead of bubbling up as a 500.
+        class _BadUrlRequest:
+            raw_path = "/api/control"
+            host = "LOCALHOST"
+
+            @property
+            def url(self):
+                raise ValueError("invalid URL")
+
+        self.assertFalse(
+            main._request_target_matches_host(
+                _BadUrlRequest(),  # type: ignore[arg-type]
+                "localhost",
+                "localhost",
+                None,
+            )
+        )
+
+        # Full middleware check: cloned unbracketed IPv6 request.host does not
+        # raise ValueError; matching Host succeeds and mismatched port gets 400.
+        calls = 0
+
+        async def ok_handler(_req):
+            nonlocal calls
+            calls += 1
+            return web.Response(text="ok")
+
+        resp_ok = await main.reject_cross_origin(req_ipv6.clone(host="::1"), ok_handler)
+        self.assertEqual(resp_ok.status, 200)
+        self.assertEqual(calls, 1)
+
+        req_ipv6_port = test_utils.make_mocked_request(
+            "POST", "/api/control", headers={"Host": "[::1]:8080"}
+        )
+        for label, req in (
+            ("unbracketed_ipv6_missing_port", req_ipv6_port.clone(host="::1")),
+            ("scheme_rel_ipv6_port_mismatch", req_scheme_rel_mismatch),
+        ):
+            with self.subTest(middleware_case=label):
+                resp = await main.reject_cross_origin(req, ok_handler)
+                self.assertEqual(resp.status, 400)
+                self.assertEqual(resp.text, "Invalid Host header")
+        self.assertEqual(calls, 1)
+
     async def test_rejects_dns_rebinding_and_foreign_ip_origins(self):
         body = {
             "command": "connect",
