@@ -23919,3 +23919,410 @@ test("LiveVideoOutputManager isolates throwing accessors, frozen instances, and 
         }
     }
 });
+
+test("initiateSession closes unowned pc/dataChannel on failure and connectMicrophone releases owned resources on generation bump", async () => {
+    const makeRtcHarness = ({ onSetLocalDescription = null } = {}) => {
+        const createdPcs = [];
+        const createdChannels = [];
+        const stateLabels = [];
+        const document = {
+            getElementById(id) {
+                if (id !== "webrtc-state") return null;
+                return {
+                    set textContent(v) {
+                        stateLabels.push(v);
+                    },
+                };
+            },
+        };
+        class FakeRTCPeerConnection {
+            constructor() {
+                this.iceGatheringState = "complete";
+                this.closed = 0;
+                this.transceivers = 0;
+                this.localDescription = { sdp: "v=0\r\n" };
+                createdPcs.push(this);
+            }
+            createDataChannel() {
+                const dc = {
+                    closed: 0,
+                    close() {
+                        this.closed++;
+                    },
+                };
+                createdChannels.push(dc);
+                return dc;
+            }
+            addTransceiver() {
+                this.transceivers++;
+                return {
+                    mid: String(this.transceivers),
+                    sender: { replaceTrack: async () => {} },
+                    receiver: { track: { kind: "audio", readyState: "live", stop() {} } },
+                };
+            }
+            async setLocalDescription() {
+                if (onSetLocalDescription) return onSetLocalDescription(this);
+            }
+            close() {
+                this.closed++;
+            }
+        }
+        const { G3RtcWebRtcManager } = loadScript("live-media-manager.js", ["G3RtcWebRtcManager"], {
+            document,
+            randomId: () => "group-1",
+            RTCPeerConnection: FakeRTCPeerConnection,
+            MediaStream: class {
+                constructor() {
+                    this.id = "recv-1";
+                }
+                addTrack() {}
+            },
+            clearInterval() {},
+            clearTimeout() {},
+            console: { log() {}, warn() {}, error() {} },
+        });
+        return { G3RtcWebRtcManager, createdPcs, createdChannels, stateLabels };
+    };
+
+    // 1a. Non-storing pc setter rejects immediately, closes pc once, and creates no dataChannel/transceivers.
+    {
+        const { G3RtcWebRtcManager, createdPcs, createdChannels, stateLabels } = makeRtcHarness();
+        const rtc = new G3RtcWebRtcManager(null);
+        Object.defineProperty(rtc, "pc", {
+            configurable: true,
+            get() {
+                return null;
+            },
+            set() {},
+        });
+        await assert.rejects(() => rtc.initiateSession(), /The WebRTC session was closed/);
+        assert.equal(createdPcs.length, 1);
+        assert.equal(createdPcs[0].closed, 1);
+        assert.equal(createdChannels.length, 0);
+        assert.equal(createdPcs[0].transceivers, 0);
+        assert.ok(!stateLabels.includes("negotiating"));
+    }
+
+    // 1b. Throwing pc getter right after this.pc = pc closes pc once and preserves the getter error.
+    {
+        const { G3RtcWebRtcManager, createdPcs, createdChannels } = makeRtcHarness();
+        const rtc = new G3RtcWebRtcManager(null);
+        let storedPc = null;
+        Object.defineProperty(rtc, "pc", {
+            configurable: true,
+            get() {
+                if (storedPc) throw new Error("pc getter boom");
+                return null;
+            },
+            set(v) {
+                storedPc = v;
+            },
+        });
+        await assert.rejects(() => rtc.initiateSession(), /pc getter boom/);
+        assert.equal(createdPcs.length, 1);
+        assert.equal(createdPcs[0].closed, 1);
+        assert.equal(createdChannels.length, 0);
+    }
+
+    // 1c. Non-storing dataChannel setter closes both createdDataChannel and pc once when setLocalDescription fails.
+    {
+        const { G3RtcWebRtcManager, createdPcs, createdChannels } = makeRtcHarness({
+            onSetLocalDescription() {
+                throw new Error("sld fail with silent dc");
+            },
+        });
+        const rtc = new G3RtcWebRtcManager(null);
+        Object.defineProperty(rtc, "dataChannel", {
+            configurable: true,
+            get() {
+                return null;
+            },
+            set() {},
+        });
+        await assert.rejects(() => rtc.initiateSession(), /sld fail with silent dc/);
+        assert.equal(createdChannels.length, 1);
+        assert.equal(createdChannels[0].closed, 1);
+        assert.equal(createdPcs.length, 1);
+        assert.equal(createdPcs[0].closed, 1);
+    }
+
+    // 1d. Non-storing dataChannel setter closes createdDataChannel once when superseded by close() mid-await.
+    {
+        let rtc;
+        const { G3RtcWebRtcManager, createdPcs, createdChannels } = makeRtcHarness({
+            onSetLocalDescription() {
+                rtc.close({ keepLocalMedia: true });
+            },
+        });
+        rtc = new G3RtcWebRtcManager(null);
+        Object.defineProperty(rtc, "dataChannel", {
+            configurable: true,
+            get() {
+                return null;
+            },
+            set() {},
+        });
+        await assert.rejects(() => rtc.initiateSession(), /The WebRTC session was closed/);
+        assert.equal(createdChannels.length, 1);
+        assert.equal(createdChannels[0].closed, 1);
+        assert.equal(createdPcs.length, 1);
+        assert.equal(createdPcs[0].closed, 1);
+    }
+
+    // 1e. dataChannel getter that begins throwing after assignment still closes createdDataChannel and pc once.
+    {
+        let breakDcGetter = false;
+        const { G3RtcWebRtcManager, createdPcs, createdChannels } = makeRtcHarness({
+            onSetLocalDescription() {
+                breakDcGetter = true;
+                throw new Error("sld fail after dc getter breaks");
+            },
+        });
+        const rtc = new G3RtcWebRtcManager(null);
+        let storedDc = null;
+        Object.defineProperty(rtc, "dataChannel", {
+            configurable: true,
+            get() {
+                if (breakDcGetter) throw new Error("dc getter broke");
+                return storedDc;
+            },
+            set(v) {
+                storedDc = v;
+            },
+        });
+        await assert.rejects(() => rtc.initiateSession(), /sld fail after dc getter breaks/);
+        assert.equal(createdChannels.length, 1);
+        assert.equal(createdChannels[0].closed, 1);
+        assert.equal(createdPcs.length, 1);
+        assert.equal(createdPcs[0].closed, 1);
+    }
+
+    // 2. LiveAudioInputManager.connectMicrophone() releases still-owned resources on direct generation bumps.
+    const makeAudioInputHarness = ({ onAddModule = null } = {}) => {
+        const contexts = [];
+        const tracks = [];
+        const processors = [];
+        let intervalsScheduled = 0;
+        let intervalsCleared = 0;
+        class FakeAudioContext {
+            constructor() {
+                this.state = "running";
+                this.closed = 0;
+                this.audioWorklet = {
+                    addModule: async () => {
+                        if (onAddModule) return onAddModule(this);
+                    },
+                };
+                contexts.push(this);
+            }
+            createMediaStreamSource() {
+                return { connect() {} };
+            }
+            close() {
+                this.closed++;
+                this.state = "closed";
+                return Promise.resolve();
+            }
+        }
+        class FakeAudioWorkletNode {
+            constructor() {
+                this.port = { onmessage: null };
+                this.disconnected = 0;
+                processors.push(this);
+            }
+            connect() {}
+            disconnect() {
+                this.disconnected++;
+            }
+        }
+        const { LiveAudioInputManager } = loadScript("live-media-manager.js", ["LiveAudioInputManager"], {
+            AudioContext: FakeAudioContext,
+            AudioWorkletNode: FakeAudioWorkletNode,
+            setInterval: () => ++intervalsScheduled,
+            clearInterval: () => {
+                intervalsCleared++;
+            },
+            navigator: {
+                mediaDevices: {
+                    getUserMedia: async () => {
+                        const track = {
+                            kind: "audio",
+                            readyState: "live",
+                            stopped: 0,
+                            stop() {
+                                this.stopped++;
+                                this.readyState = "ended";
+                            },
+                            addEventListener() {},
+                        };
+                        tracks.push(track);
+                        return {
+                            getTracks: () => [track],
+                            getAudioTracks: () => [track],
+                        };
+                    },
+                },
+            },
+            console: { log() {}, warn() {}, error() {} },
+        });
+        return {
+            LiveAudioInputManager,
+            contexts,
+            tracks,
+            processors,
+            getIntervalsScheduled: () => intervalsScheduled,
+            getIntervalsCleared: () => intervalsCleared,
+        };
+    };
+
+    // 2a. intervalMs getter bumps generation without disconnectMicrophone() -> releases audioContext and stream.
+    {
+        const env = makeAudioInputHarness();
+        const mgr = new env.LiveAudioInputManager();
+        Object.defineProperty(mgr, "intervalMs", {
+            configurable: true,
+            get() {
+                mgr.generation++;
+                return 250;
+            },
+            set() {},
+        });
+        await mgr.connectMicrophone();
+        assert.equal(env.contexts.length, 1);
+        assert.equal(env.contexts[0].closed, 1);
+        assert.equal(env.tracks.length, 1);
+        assert.equal(env.tracks[0].stopped, 1);
+        assert.equal(mgr.audioContext, null);
+        assert.equal(mgr.stream, null);
+        assert.equal(env.processors.length, 0);
+        assert.equal(env.getIntervalsScheduled(), 0);
+    }
+
+    // 2b. intervalMs setter bumps generation and throws -> catch still releases audioContext and stream.
+    {
+        const env = makeAudioInputHarness();
+        const mgr = new env.LiveAudioInputManager();
+        Object.defineProperty(mgr, "intervalMs", {
+            configurable: true,
+            get() {
+                return 250;
+            },
+            set() {
+                mgr.generation++;
+                throw new Error("intervalMs setter boom");
+            },
+        });
+        await assert.rejects(() => mgr.connectMicrophone(), /intervalMs setter boom/);
+        assert.equal(env.contexts[0].closed, 1);
+        assert.equal(env.tracks[0].stopped, 1);
+        assert.equal(mgr.audioContext, null);
+        assert.equal(mgr.stream, null);
+    }
+
+    // 2c. Direct generation++ during addModule() (both resolve and reject) releases audioContext and stream.
+    for (const shouldReject of [false, true]) {
+        let mgr;
+        const env = makeAudioInputHarness({
+            onAddModule() {
+                mgr.generation++;
+                if (shouldReject) throw new Error("module load failed");
+            },
+        });
+        mgr = new env.LiveAudioInputManager();
+        await mgr.connectMicrophone();
+        assert.equal(env.contexts[0].closed, 1, `addModule reject=${shouldReject} closes context`);
+        assert.equal(env.tracks[0].stopped, 1, `addModule reject=${shouldReject} stops track`);
+        assert.equal(mgr.audioContext, null);
+        assert.equal(mgr.stream, null);
+    }
+
+    // 2d. stream setter stores stream and bumps generation without disconnectMicrophone() -> releases both.
+    {
+        const env = makeAudioInputHarness();
+        const mgr = new env.LiveAudioInputManager();
+        let storedStream = null;
+        Object.defineProperty(mgr, "stream", {
+            configurable: true,
+            get() {
+                return storedStream;
+            },
+            set(v) {
+                storedStream = v;
+                if (v) mgr.generation++;
+            },
+        });
+        await mgr.connectMicrophone();
+        assert.equal(env.contexts[0].closed, 1);
+        assert.equal(env.tracks[0].stopped, 1);
+        assert.equal(mgr.audioContext, null);
+        assert.equal(mgr.stream, null);
+    }
+
+    // 2e. intervalMs calling disconnectMicrophone() does not double-close context or double-stop track.
+    {
+        const env = makeAudioInputHarness();
+        const mgr = new env.LiveAudioInputManager();
+        Object.defineProperty(mgr, "intervalMs", {
+            configurable: true,
+            get() {
+                mgr.disconnectMicrophone();
+                return 250;
+            },
+            set() {},
+        });
+        await mgr.connectMicrophone();
+        assert.equal(env.contexts[0].closed, 1);
+        assert.equal(env.tracks[0].stopped, 1);
+    }
+
+    // 2f. interval setter bumps generation and throws after processor was stored -> disconnects processor and releases all.
+    {
+        const env = makeAudioInputHarness();
+        const mgr = new env.LiveAudioInputManager();
+        Object.defineProperty(mgr, "interval", {
+            configurable: true,
+            get() {
+                return null;
+            },
+            set(v) {
+                if (v !== null) {
+                    mgr.generation++;
+                    throw new Error("interval setter boom");
+                }
+            },
+        });
+        await assert.rejects(() => mgr.connectMicrophone(), /interval setter boom/);
+        assert.equal(env.processors.length, 1);
+        assert.equal(env.processors[0].disconnected, 1);
+        assert.equal(env.processors[0].port.onmessage, null);
+        assert.equal(mgr.processor, null);
+        assert.equal(env.contexts[0].closed, 1);
+        assert.equal(env.tracks[0].stopped, 1);
+        assert.equal(mgr.audioContext, null);
+        assert.equal(mgr.stream, null);
+        assert.equal(env.getIntervalsCleared(), 1);
+    }
+
+    // 2g. Broken _releaseConnectResources override during generation bump still releases via prototype fallback.
+    {
+        const env = makeAudioInputHarness();
+        const mgr = new env.LiveAudioInputManager();
+        mgr._releaseConnectResources = () => {
+            throw new Error("release override boom");
+        };
+        Object.defineProperty(mgr, "intervalMs", {
+            configurable: true,
+            get() {
+                mgr.generation++;
+                return 250;
+            },
+            set() {},
+        });
+        await mgr.connectMicrophone();
+        assert.equal(env.contexts[0].closed, 1);
+        assert.equal(env.tracks[0].stopped, 1);
+        assert.equal(mgr.audioContext, null);
+        assert.equal(mgr.stream, null);
+    }
+});

@@ -1432,6 +1432,52 @@ class LiveAudioInputManager {
         let stream = null;
         /** @type {AudioWorkletNode | null} */
         let createdProcessor = null;
+        const disconnectLocalProcessor = () => {
+            if (!createdProcessor) return;
+            try {
+                const port = createdProcessor.port;
+                if (port) port.onmessage = null;
+            } catch (error) {
+                console.error("Error clearing microphone processor message handler", error);
+            }
+            try {
+                const disconnect = /** @type {unknown} */ (createdProcessor.disconnect);
+                if (typeof disconnect === "function") {
+                    disconnect.call(createdProcessor);
+                }
+            } catch (error) {
+                console.error("Error disconnecting microphone processor", error);
+            }
+        };
+        /**
+         * Releases this connect's resources if generation changed without
+         * disconnectMicrophone() clearing them (e.g. direct generation bump).
+         */
+        const releaseIfStillOwned = () => {
+            const ownedProcessor =
+                createdProcessor && readTeardownField(() => this.processor) === createdProcessor;
+            if (ownedProcessor) {
+                writeTeardownField(() => {
+                    this.processor = null;
+                });
+                disconnectLocalProcessor();
+            }
+            const ownedContext =
+                readTeardownField(() => this.audioContext) === audioContext ? audioContext : null;
+            const ownedStream =
+                stream && readTeardownField(() => this.stream) === stream ? stream : null;
+            if (ownedContext || ownedStream) {
+                try {
+                    this._releaseConnectResources(ownedContext, ownedStream);
+                } catch {
+                    LiveAudioInputManager.prototype._releaseConnectResources.call(
+                        this,
+                        ownedContext,
+                        ownedStream
+                    );
+                }
+            }
+        };
         /**
          * Cleans up this connect's resources on failure. Calls
          * disconnectMicrophone() when this connect still owns the instance,
@@ -1456,20 +1502,7 @@ class LiveAudioInputManager {
                 }
             }
             if (createdProcessor && !(ownedByDisconnect && ownsProcessor)) {
-                try {
-                    const port = createdProcessor.port;
-                    if (port) port.onmessage = null;
-                } catch (error) {
-                    console.error("Error clearing microphone processor message handler", error);
-                }
-                try {
-                    const disconnect = /** @type {unknown} */ (createdProcessor.disconnect);
-                    if (typeof disconnect === "function") {
-                        disconnect.call(createdProcessor);
-                    }
-                } catch (error) {
-                    console.error("Error disconnecting microphone processor", error);
-                }
+                disconnectLocalProcessor();
             }
             const remainingContext = ownedByDisconnect && ownsAudioContext ? null : audioContext;
             const remainingStream = ownedByDisconnect && ownsStream ? null : stream;
@@ -1529,7 +1562,10 @@ class LiveAudioInputManager {
             cleanupOnFailure(false);
             throw genAfterStream.error;
         }
-        if (generation !== genAfterStream.value) return;
+        if (generation !== genAfterStream.value) {
+            releaseIfStillOwned();
+            return;
+        }
         if (readAudioContextState(audioContext) === "closed") {
             cleanupOnFailure(true);
             throw new Error("Audio context closed during initialization");
@@ -1545,6 +1581,7 @@ class LiveAudioInputManager {
         } catch (error) {
             const gen = readGeneration();
             if (!gen.ok || generation === gen.value) cleanupOnFailure(gen.ok);
+            else releaseIfStillOwned();
             throw error;
         }
         if (endedBeforeAttach) {
@@ -1558,7 +1595,10 @@ class LiveAudioInputManager {
             // Superseded: disconnectMicrophone() already released both, and
             // the fields may hold a newer connect's stream.
             const gen = readGeneration();
-            if (gen.ok && generation !== gen.value) return;
+            if (gen.ok && generation !== gen.value) {
+                releaseIfStillOwned();
+                return;
+            }
             cleanupOnFailure(gen.ok);
             throw error;
         }
@@ -1567,7 +1607,10 @@ class LiveAudioInputManager {
             cleanupOnFailure(false);
             throw genAfterModule.error;
         }
-        if (generation !== genAfterModule.value) return;
+        if (generation !== genAfterModule.value) {
+            releaseIfStillOwned();
+            return;
+        }
         if (readAudioContextState(audioContext) === "closed") {
             cleanupOnFailure(true);
             throw new Error("Audio context closed during initialization");
@@ -1583,6 +1626,7 @@ class LiveAudioInputManager {
         } catch (error) {
             const gen = readGeneration();
             if (!gen.ok || generation === gen.value) cleanupOnFailure(gen.ok);
+            else releaseIfStillOwned();
             throw error;
         }
         if (endedDuringLoad) {
@@ -1593,7 +1637,10 @@ class LiveAudioInputManager {
         try {
             const intervalMs = parseIntervalMs(this.intervalMs, AUDIO_INTERVAL_MS);
             this.intervalMs = intervalMs;
-            if (generation !== this.generation) return;
+            if (generation !== this.generation) {
+                releaseIfStillOwned();
+                return;
+            }
             const maxBufferedSamples = (2 * intervalMs * MIC_SAMPLE_RATE) / 1000;
             const source = audioContext.createMediaStreamSource(stream);
 
@@ -1691,6 +1738,7 @@ class LiveAudioInputManager {
         } catch (error) {
             const gen = readGeneration();
             if (!gen.ok || generation === gen.value) cleanupOnFailure(gen.ok);
+            else releaseIfStillOwned();
             throw error;
         }
     }
@@ -3803,6 +3851,7 @@ class G3RtcWebRtcManager {
 
         try {
             this.pc = pc;
+            ensureOpen();
             pcAssigned = true;
             // close() above showed "closed"; this connection is still being set up.
             G3RtcWebRtcManager.showState("negotiating");
@@ -3833,7 +3882,7 @@ class G3RtcWebRtcManager {
 
             createdDataChannel = pc.createDataChannel("g3rtc-media-stats");
             this.dataChannel = createdDataChannel;
-            dataChannelAssigned = true;
+            dataChannelAssigned = this.dataChannel === createdDataChannel;
 
             const transceiverToGroupId = new Map();
             const sendStreamGroupId = randomId();
@@ -3927,11 +3976,22 @@ class G3RtcWebRtcManager {
                 ownsPc = true;
             }
             if (ownsPc) {
+                let closeWillSeeDataChannel = false;
+                if (createdDataChannel && dataChannelAssigned) {
+                    try {
+                        closeWillSeeDataChannel = this.dataChannel === createdDataChannel;
+                    } catch {
+                        closeWillSeeDataChannel = false;
+                    }
+                }
                 try {
                     this.close({ keepLocalMedia: true, markClosed: !failed });
                     pcClosedByClose = true;
                 } catch {
                     pcClosedByClose = false;
+                }
+                if (pcClosedByClose && createdDataChannel && dataChannelAssigned && !closeWillSeeDataChannel) {
+                    G3RtcWebRtcManager._closeQuietly(createdDataChannel);
                 }
             }
             if (ownsPc && !pcClosedByClose) {
