@@ -11,6 +11,7 @@ import signal
 import socket
 import subprocess
 import sys
+import threading
 from typing import Any, TypeGuard
 import urllib.parse
 
@@ -960,14 +961,33 @@ async def _remove_if_never_connected(
         await SESSION_MANAGER.delete_if_pending(session_id, session)
 
 
-@functools.cache
-def _genai_client() -> genai.Client:
-    return genai.Client(
-        vertexai=True,
-        project=project_id(),
-        location=FR_SIMULATOR_LOCATION,
-        credentials=get_credentials.ChainCredentials(),
-    )
+class _GenaiClientCache:
+    """Thread-safe lazy cache for the shared function-response genai.Client."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._client: genai.Client | None = None
+
+    def __call__(self) -> genai.Client:
+        client = self._client
+        if client is not None:
+            return client
+        with self._lock:
+            if self._client is None:
+                self._client = genai.Client(
+                    vertexai=True,
+                    project=project_id(),
+                    location=FR_SIMULATOR_LOCATION,
+                    credentials=get_credentials.ChainCredentials(),
+                )
+            return self._client
+
+    def cache_clear(self) -> None:
+        with self._lock:
+            self._client = None
+
+
+_genai_client = _GenaiClientCache()
 
 
 def initialize_gemini_chat_session():

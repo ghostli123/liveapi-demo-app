@@ -337,6 +337,7 @@ class ServerTest(unittest.IsolatedAsyncioTestCase):
             ProductionTestServer(await main.create_app())
         )
         await self.client.start_server()
+        self._orig_init_gemini_chat = main.initialize_gemini_chat_session
         patcher = mock.patch.object(
             main, "initialize_gemini_chat_session", side_effect=RuntimeError("no creds")
         )
@@ -4153,6 +4154,64 @@ class ServerTest(unittest.IsolatedAsyncioTestCase):
             collector.feed(f.read())
         self.assertEqual(collector.problems, [])
 
+    async def test_concurrent_cold_start_connect_creates_one_genai_client(self):
+        main._genai_client.cache_clear()
+        self.addCleanup(main._genai_client.cache_clear)
+
+        created = 0
+        count_lock = threading.Lock()
+        barrier = threading.Barrier(2, timeout=0.5)
+        clients = []
+        chat_owners = {}
+
+        class FakeClient:
+            def __init__(self, **kwargs):
+                nonlocal created
+                with count_lock:
+                    created += 1
+                    clients.append(self)
+                try:
+                    barrier.wait()
+                except threading.BrokenBarrierError:
+                    pass
+                self.aio = mock.Mock()
+
+                def create_chat(**_):
+                    chat = mock.Mock()
+                    with count_lock:
+                        chat_owners[chat] = self
+                    return chat
+
+                self.aio.chats.create.side_effect = create_chat
+
+        session_ids = [f"s-cold-{i}" for i in range(4)]
+        with (
+            mock.patch.object(main.genai, "Client", side_effect=FakeClient),
+            mock.patch.object(
+                main,
+                "initialize_gemini_chat_session",
+                self._orig_init_gemini_chat,
+            ),
+        ):
+            results = await asyncio.gather(
+                *(self.connect_session(sid) for sid in session_ids)
+            )
+            self.assertEqual([status for status, _ in results], [200] * 4)
+            self.assertEqual(created, 1)
+            self.assertEqual(len(clients), 1)
+            for sid in session_ids:
+                session = await main.SESSION_MANAGER.search_item(sid)
+                self.assertIsNotNone(session)
+                assert session is not None
+                self.assertIsNotNone(session.fr_session)
+                self.assertIs(chat_owners.get(session.fr_session), clients[0])
+            for sid in session_ids:
+                resp = await self.client.post(
+                    "/api/control",
+                    json={"command": "disconnect", "session_id": sid},
+                )
+                self.assertEqual(resp.status, 200)
+
 
 class MainAsyncTest(unittest.IsolatedAsyncioTestCase):
     """main_async with a fake Common BAG gateway subprocess."""
@@ -4742,6 +4801,70 @@ class FlagValidatorTest(unittest.TestCase):
                         self.assertEqual(
                             config.thinking_config.thinking_level, expected
                         )
+
+    def test_genai_client_cache_retries_after_error_and_clears_under_lock(self):
+        main._genai_client.cache_clear()
+        self.addCleanup(main._genai_client.cache_clear)
+
+        attempts = 0
+        first_client = mock.Mock(name="first_client")
+
+        def fail_once(**_kwargs):
+            nonlocal attempts
+            attempts += 1
+            if attempts == 1:
+                raise RuntimeError("transient cold-start failure")
+            return first_client
+
+        with mock.patch.object(main.genai, "Client", side_effect=fail_once):
+            with self.assertRaisesRegex(RuntimeError, "transient cold-start failure"):
+                main._genai_client()
+            self.assertIs(main._genai_client(), first_client)
+            self.assertIs(main._genai_client(), first_client)
+            self.assertEqual(attempts, 2)
+
+        main._genai_client.cache_clear()
+
+        in_ctor = threading.Event()
+        finish_ctor = threading.Event()
+        clear_done = threading.Event()
+        created_clients = []
+        created_results = []
+
+        def slow_then_fast(**_kwargs):
+            client = mock.Mock(name=f"client_{len(created_clients) + 1}")
+            created_clients.append(client)
+            if len(created_clients) == 1:
+                in_ctor.set()
+                self.assertTrue(finish_ctor.wait(timeout=5.0))
+            return client
+
+        with mock.patch.object(main.genai, "Client", side_effect=slow_then_fast):
+            t_create = threading.Thread(
+                target=lambda: created_results.append(main._genai_client())
+            )
+            t_clear = threading.Thread(
+                target=lambda: (main._genai_client.cache_clear(), clear_done.set())
+            )
+            t_create.start()
+            try:
+                self.assertTrue(in_ctor.wait(timeout=5.0))
+                t_clear.start()
+                # cache_clear() must block until in-flight construction releases the lock.
+                self.assertFalse(clear_done.wait(timeout=0.3))
+                finish_ctor.set()
+            finally:
+                finish_ctor.set()
+                t_create.join(timeout=5.0)
+                if t_clear.ident is not None:
+                    t_clear.join(timeout=5.0)
+            self.assertFalse(t_create.is_alive())
+            self.assertFalse(t_clear.is_alive())
+            self.assertTrue(clear_done.is_set())
+            self.assertEqual(created_results, [created_clients[0]])
+            fresh = main._genai_client()
+            self.assertIs(fresh, created_clients[1])
+            self.assertIsNot(fresh, created_clients[0])
 
     def test_listen_port(self):
         with mock.patch.dict("os.environ", {}, clear=False):
