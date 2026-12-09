@@ -2247,6 +2247,23 @@ const TURN_END_LABELS = {
 };
 
 /**
+ * Reads `performance.now()` safely with single bound lookups, returning `NaN`
+ * when `performance` or `performance.now` is missing, non-function, or throws.
+ * @returns {number}
+ */
+function readPerformanceNow() {
+    try {
+        const perf = globalThis.performance;
+        const nowFn = perf && perf.now;
+        if (typeof nowFn !== "function") return NaN;
+        const now = nowFn.call(perf);
+        return typeof now === "number" ? now : NaN;
+    } catch {
+        return NaN;
+    }
+}
+
+/**
  * Records (or moves) the end of the user's turn. Once the model is answering,
  * turn ends (trailing transcripts, an echoed ACTIVITY_END) belong to the turn
  * it is answering and are ignored, unless the user spoke again over it.
@@ -2265,44 +2282,72 @@ function markUserTurnEnd(source, options) {
             force = false;
         }
     }
-    const responding = Boolean(LatencyState.responding);
+    const responding = Boolean(readProp(LatencyState, "responding"));
     if (responding) {
         if (force) {
-            LatencyState.speechOverModel = true;
-        } else if (!LatencyState.speechOverModel) {
+            runCleanupStep("set LatencyState.speechOverModel", () => {
+                LatencyState.speechOverModel = true;
+            });
+        } else if (!readProp(LatencyState, "speechOverModel")) {
             return;
         }
     }
-    const incomingRank = TURN_END_RANK[source];
-    const currentSource = LatencyState.source;
-    const currentRank =
-        typeof currentSource === "string" && Object.hasOwn(TURN_END_RANK, currentSource)
-            ? TURN_END_RANK[currentSource]
-            : -1;
-    if (!force && LatencyState.turnEndedAt !== null && incomingRank < currentRank) {
+    if (!force) {
+        const incomingRank = TURN_END_RANK[source];
+        const currentSource = readProp(LatencyState, "source");
+        const currentRank =
+            typeof currentSource === "string" && Object.hasOwn(TURN_END_RANK, currentSource)
+                ? TURN_END_RANK[currentSource]
+                : -1;
+        if (incomingRank < currentRank && readProp(LatencyState, "turnEndedAt", null) !== null) {
+            return;
+        }
+    }
+    const now = readPerformanceNow();
+    if (!Number.isFinite(now)) {
+        runCleanupStep("clear LatencyState.turnEndedAt", () => {
+            LatencyState.turnEndedAt = null;
+        });
         return;
     }
-    LatencyState.turnEndedAt = performance.now();
-    LatencyState.source = source;
+    runCleanupStep("set LatencyState.turnEndedAt", () => {
+        LatencyState.turnEndedAt = now;
+    });
+    runCleanupStep("set LatencyState.source", () => {
+        LatencyState.source = source;
+    });
 }
 
 /** The user (re)started speaking, so their turn hasn't ended yet. */
 function markUserSpeechStart() {
-    LatencyState.turnEndedAt = null;
-    if (LatencyState.responding) LatencyState.speechOverModel = true;
+    runCleanupStep("clear LatencyState.turnEndedAt", () => {
+        LatencyState.turnEndedAt = null;
+    });
+    if (readProp(LatencyState, "responding")) {
+        runCleanupStep("set LatencyState.speechOverModel", () => {
+            LatencyState.speechOverModel = true;
+        });
+    }
 }
 
 /** The model's first response in a turn; `what` names it if not audio/text. */
 function markModelResponse(what = "") {
-    if (LatencyState.responding) return; // A later part of the same response.
-    LatencyState.responding = true;
-    LatencyState.speechOverModel = false;
-    const turnEndedAt = LatencyState.turnEndedAt;
+    if (readProp(LatencyState, "responding")) return; // A later part of the same response.
+    runCleanupStep("set LatencyState.responding", () => {
+        LatencyState.responding = true;
+    });
+    runCleanupStep("clear LatencyState.speechOverModel", () => {
+        LatencyState.speechOverModel = false;
+    });
+    const turnEndedAt = readProp(LatencyState, "turnEndedAt", null);
     if (turnEndedAt === null) return;
-    LatencyState.turnEndedAt = null;
-    const elapsedMs = typeof turnEndedAt === "number" ? performance.now() - turnEndedAt : NaN;
+    runCleanupStep("clear LatencyState.turnEndedAt", () => {
+        LatencyState.turnEndedAt = null;
+    });
+    const now = readPerformanceNow();
+    const elapsedMs = typeof turnEndedAt === "number" ? now - turnEndedAt : NaN;
     const ms = Number.isFinite(elapsedMs) ? Math.max(0, Math.round(elapsedMs)) : 0;
-    const rawSource = LatencyState.source;
+    const rawSource = readProp(LatencyState, "source");
     const source = typeof rawSource === "string" ? rawSource : "";
     const after = Object.hasOwn(TURN_END_LABELS, source) ? TURN_END_LABELS[source] : "";
     const whatText = typeof what === "string" ? what : "";
@@ -2313,9 +2358,15 @@ function markModelResponse(what = "") {
 }
 
 function resetLatencyTurn() {
-    LatencyState.turnEndedAt = null;
-    LatencyState.responding = false;
-    LatencyState.speechOverModel = false;
+    runCleanupStep("clear LatencyState.turnEndedAt", () => {
+        LatencyState.turnEndedAt = null;
+    });
+    runCleanupStep("clear LatencyState.responding", () => {
+        LatencyState.responding = false;
+    });
+    runCleanupStep("clear LatencyState.speechOverModel", () => {
+        LatencyState.speechOverModel = false;
+    });
 }
 
 /**
@@ -2324,9 +2375,17 @@ function resetLatencyTurn() {
  * interruption off, or when ACTIVITY_END arrives before INTERRUPT.
  */
 function endModelResponse() {
-    if (!LatencyState.speechOverModel) LatencyState.turnEndedAt = null;
-    LatencyState.responding = false;
-    LatencyState.speechOverModel = false;
+    if (!readProp(LatencyState, "speechOverModel")) {
+        runCleanupStep("clear LatencyState.turnEndedAt", () => {
+            LatencyState.turnEndedAt = null;
+        });
+    }
+    runCleanupStep("clear LatencyState.responding", () => {
+        LatencyState.responding = false;
+    });
+    runCleanupStep("clear LatencyState.speechOverModel", () => {
+        LatencyState.speechOverModel = false;
+    });
 }
 
 // --- Connection age ---
@@ -2337,9 +2396,13 @@ let connectionTimer = null;
 
 function startConnectionTimer() {
     stopConnectionTimer();
-    const startedAt = performance.now();
+    let startedAt = readPerformanceNow();
     const tick = () => {
-        const elapsedMs = performance.now() - startedAt;
+        const now = readPerformanceNow();
+        if (!Number.isFinite(startedAt) && Number.isFinite(now)) {
+            startedAt = now;
+        }
+        const elapsedMs = Number.isFinite(startedAt) && Number.isFinite(now) ? now - startedAt : NaN;
         const seconds = Number.isFinite(elapsedMs) ? Math.max(0, Math.floor(elapsedMs / 1000)) : 0;
         AppUI.setText(
             "connection-age",
@@ -2347,7 +2410,12 @@ function startConnectionTimer() {
         );
     };
     tick();
-    connectionTimer = setInterval(tick, 1000);
+    try {
+        connectionTimer = setInterval(tick, 1000);
+    } catch (error) {
+        console.error("Failed to start connection timer:", error);
+        connectionTimer = null;
+    }
 }
 
 function stopConnectionTimer() {

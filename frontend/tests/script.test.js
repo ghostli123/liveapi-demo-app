@@ -23164,3 +23164,270 @@ test("setModalOpen() isolates throwing AppState.modalOpener accessors across ope
         }
     }
 });
+
+test("latency helpers isolate throwing LatencyState accessors, frozen LatencyState, and performance.now() errors", async () => {
+    // 1. Throwing getters and setters on every LatencyState field never escape any latency helper.
+    for (const key of ["responding", "speechOverModel", "turnEndedAt", "source"]) {
+        for (const mode of ["getter", "setter"]) {
+            const errors = [];
+            const { context, element } = loadApp({
+                performance: { now: () => 2500 },
+                console: { error: (...args) => errors.push(args.join(" ")) },
+            });
+            context.LatencyState.turnEndedAt = 2000;
+            context.LatencyState.source = "text";
+            context.LatencyState.responding = false;
+            context.LatencyState.speechOverModel = false;
+            if (mode === "getter") {
+                Object.defineProperty(context.LatencyState, key, {
+                    configurable: true,
+                    get() {
+                        throw new Error(`${key} get boom`);
+                    },
+                    set() {},
+                });
+            } else {
+                const initial = context.LatencyState[key];
+                Object.defineProperty(context.LatencyState, key, {
+                    configurable: true,
+                    get() {
+                        return initial;
+                    },
+                    set() {
+                        throw new Error(`${key} set boom`);
+                    },
+                });
+            }
+
+            assert.doesNotThrow(() => context.markUserTurnEnd("end of speech"));
+            assert.doesNotThrow(() => context.markUserTurnEnd("text", { force: true }));
+            assert.doesNotThrow(() => context.markUserSpeechStart());
+            assert.doesNotThrow(() => context.markModelResponse("audio"));
+            assert.doesNotThrow(() => context.endModelResponse());
+            assert.doesNotThrow(() => context.resetLatencyTurn());
+            // When LatencyState.responding/turnEndedAt/source fail, other fields or UI still progress.
+            if (mode === "setter" && key === "turnEndedAt") {
+                assert.equal(context.LatencyState.source, "text");
+                assert.equal(context.LatencyState.responding, false);
+                assert.equal(context.LatencyState.speechOverModel, false);
+                assert.ok(element("response-latency").textContent.includes("500 ms"));
+            }
+            if (mode === "setter") {
+                assert.ok(errors.some((line) => line.includes(`LatencyState.${key}`)));
+            }
+        }
+    }
+
+    // 2. Frozen LatencyState does not abort handleReceiveResponse() audio, chat, transcripts, or badges.
+    {
+        const played = [];
+        const session = loadSession({
+            performance: { now: () => 3000 },
+            setInterval: () => 1,
+            clearInterval() {},
+        });
+        const { context, element } = session;
+        context.AppState.liveAudioOutputManager = {
+            playAudioChunk: (chunk) => played.push(chunk),
+            clear() {},
+        };
+        element("micBtn").hidden = false;
+        element("micOffBtn").hidden = true;
+        element("hearing").hidden = true;
+        context.setAppStatus("connected");
+        Object.freeze(context.LatencyState);
+
+        assert.doesNotThrow(() =>
+            context.handleReceiveResponse({ type: "VOICE_ACTIVITY", data: "ACTIVITY_START" })
+        );
+        assert.equal(element("hearing").hidden, false);
+        assert.doesNotThrow(() =>
+            context.handleReceiveResponse({ type: "VOICE_ACTIVITY", data: "ACTIVITY_END" })
+        );
+        assert.equal(element("hearing").hidden, true);
+        assert.doesNotThrow(() =>
+            context.handleReceiveResponse({ type: "INPUT_TRANSCRIPTION", data: { text: "hello", finished: true } })
+        );
+        assert.doesNotThrow(() => context.handleReceiveResponse({ type: "GENERATION_STARTED" }));
+        assert.equal(element("speaking").hidden, false);
+        assert.doesNotThrow(() => context.handleReceiveResponse({ type: "AUDIO", data: "AAAA" }));
+        assert.deepEqual(played, ["AAAA"]);
+        assert.doesNotThrow(() => context.handleReceiveResponse({ type: "TEXT", data: "hi there" }));
+        assert.doesNotThrow(() =>
+            context.handleReceiveResponse({ type: "OUTPUT_TRANSCRIPTION", data: { text: "hi", finished: true } })
+        );
+        assert.doesNotThrow(() => context.handleReceiveResponse({ type: "END_OF_TURN" }));
+        assert.equal(element("speaking").hidden, true);
+        assert.doesNotThrow(() => context.handleReceiveResponse({ type: "INTERRUPT" }));
+
+        // newUserMessage() still sends the text message when LatencyState is frozen or throwing.
+        const sent = [];
+        context.AppState.geminiLiveApi.isSetupComplete = true;
+        context.AppState.geminiLiveApi.sendTextMessage = (msg) => {
+            sent.push(msg);
+            return true;
+        };
+        element("text-message").value = "ping";
+        assert.doesNotThrow(() => context.newUserMessage());
+        assert.deepEqual(sent, ["ping"]);
+    }
+
+    // 3. Throwing performance getter, throwing performance.now(), or missing performance.now never escapes
+    //    and clears stale turnEndedAt in markUserTurnEnd() instead of keeping an old timestamp.
+    for (const clockMode of ["throwing-perf-getter", "throwing-now-getter", "throwing-now-call", "missing-now"]) {
+        const { context, element } = loadApp({ performance: { now: () => 1000 } });
+        context.markUserTurnEnd("text", { force: true });
+        assert.equal(context.LatencyState.turnEndedAt, 1000);
+
+        if (clockMode === "throwing-perf-getter") {
+            Object.defineProperty(context.globalThis, "performance", {
+                configurable: true,
+                get() {
+                    throw new Error("performance getter boom");
+                },
+            });
+        } else if (clockMode === "throwing-now-getter") {
+            context.globalThis.performance = {
+                get now() {
+                    throw new Error("now getter boom");
+                },
+            };
+        } else if (clockMode === "throwing-now-call") {
+            context.globalThis.performance = {
+                now() {
+                    throw new Error("now call boom");
+                },
+            };
+        } else {
+            context.globalThis.performance = {};
+        }
+
+        // markUserTurnEnd() clears stale turnEndedAt when the clock cannot be read.
+        assert.doesNotThrow(() => context.markUserTurnEnd("text", { force: true }));
+        assert.equal(context.LatencyState.turnEndedAt, null);
+
+        // markModelResponse() with an existing timestamp clamps to 0 ms instead of throwing.
+        context.LatencyState.responding = false;
+        context.LatencyState.turnEndedAt = 500;
+        context.LatencyState.source = "end of speech";
+        assert.doesNotThrow(() => context.markModelResponse());
+        assert.equal(element("response-latency").textContent, "0 ms after end of speech");
+        assert.equal(context.LatencyState.turnEndedAt, null);
+    }
+
+    // 4. markUserSpeechStart() and endModelResponse() isolate each field write independently.
+    {
+        const { context } = loadApp();
+        context.LatencyState.responding = true;
+        context.LatencyState.speechOverModel = false;
+        Object.defineProperty(context.LatencyState, "turnEndedAt", {
+            configurable: true,
+            get() {
+                return 100;
+            },
+            set() {
+                throw new Error("turnEndedAt set boom");
+            },
+        });
+        assert.doesNotThrow(() => context.markUserSpeechStart());
+        assert.equal(context.LatencyState.speechOverModel, true);
+
+        // In endModelResponse(), a throwing speechOverModel getter falls back to clearing turnEndedAt,
+        // responding, and speechOverModel without aborting on turnEndedAt's throwing setter.
+        let clearedSpeechOver = false;
+        Object.defineProperty(context.LatencyState, "speechOverModel", {
+            configurable: true,
+            get() {
+                throw new Error("speechOverModel get boom");
+            },
+            set(v) {
+                clearedSpeechOver = v === false;
+            },
+        });
+        assert.doesNotThrow(() => context.endModelResponse());
+        assert.equal(context.LatencyState.responding, false);
+        assert.equal(clearedSpeechOver, true);
+    }
+});
+
+test("startConnectionTimer() isolates throwing performance.now() and setInterval() errors", () => {
+    // 1. Throwing performance.now() on entry and during ticks clamps to 0:00 and recovers once finite.
+    {
+        let mode = "throw";
+        const ticks = [];
+        const { context, element } = loadApp({
+            performance: {
+                now() {
+                    if (mode === "throw") throw new Error("clock boom");
+                    return mode;
+                },
+            },
+            setInterval(fn) {
+                ticks.push(fn);
+                return ticks.length;
+            },
+            clearInterval() {},
+        });
+
+        assert.doesNotThrow(() => context.startConnectionTimer());
+        assert.equal(element("connection-age").textContent, "0:00");
+        assert.equal(ticks.length, 1);
+
+        // Still throwing on a tick stays 0:00 without throwing.
+        assert.doesNotThrow(() => ticks[0]());
+        assert.equal(element("connection-age").textContent, "0:00");
+
+        // Once the clock recovers, startedAt anchors on the first finite tick and counts forward.
+        mode = 10000;
+        assert.doesNotThrow(() => ticks[0]());
+        assert.equal(element("connection-age").textContent, "0:00");
+
+        mode = 75000;
+        assert.doesNotThrow(() => ticks[0]());
+        assert.equal(element("connection-age").textContent, "1:05");
+
+        // A later throw clamps that tick to 0:00 without losing startedAt.
+        mode = "throw";
+        assert.doesNotThrow(() => ticks[0]());
+        assert.equal(element("connection-age").textContent, "0:00");
+
+        mode = 135000;
+        assert.doesNotThrow(() => ticks[0]());
+        assert.equal(element("connection-age").textContent, "2:05");
+    }
+
+    // 2. Throwing performance getter and throwing/missing setInterval never abort SETUP COMPLETE.
+    for (const timerMode of ["throwing-setInterval-call", "throwing-setInterval-getter", "missing-setInterval"]) {
+        const errors = [];
+        const session = loadSession({
+            console: { error: (...args) => errors.push(args.join(" ")) },
+            clearInterval() {},
+        });
+        const { context, element } = session;
+        Object.defineProperty(context.globalThis, "performance", {
+            configurable: true,
+            get() {
+                throw new Error("perf getter boom");
+            },
+        });
+        if (timerMode === "throwing-setInterval-call") {
+            context.globalThis.setInterval = () => {
+                throw new Error("setInterval boom");
+            };
+        } else if (timerMode === "throwing-setInterval-getter") {
+            Object.defineProperty(context.globalThis, "setInterval", {
+                configurable: true,
+                get() {
+                    throw new Error("setInterval getter boom");
+                },
+            });
+        } else {
+            delete context.globalThis.setInterval;
+        }
+
+        assert.doesNotThrow(() => context.handleReceiveResponse({ type: "SETUP COMPLETE", sessionId: "sess-1" }));
+        assert.equal(element("connection-age").textContent, "0:00");
+        assert.equal(element("server-session-id").textContent, "sess-1");
+        assert.ok(errors.some((line) => line.includes("Failed to start connection timer")));
+    }
+});
