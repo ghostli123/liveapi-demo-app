@@ -4640,12 +4640,17 @@ function setModalOpen(open) {
             console.error("Failed to verify modal display:", error);
             return;
         }
+        /** @type {HTMLElement | null} */
+        let opener = null;
         try {
             const doc = globalThis.document;
-            AppState.modalOpener = /** @type {HTMLElement | null} */ ((doc && doc.activeElement) || null);
+            opener = /** @type {HTMLElement | null} */ ((doc && doc.activeElement) || null);
         } catch {
-            AppState.modalOpener = null;
+            opener = null;
         }
+        runCleanupStep("save modalOpener", () => {
+            AppState.modalOpener = opener;
+        });
     } else {
         try {
             style.display = "none";
@@ -4663,9 +4668,11 @@ function setModalOpen(open) {
         }
     }
     if (!open) {
-        const opener = AppState.modalOpener;
+        const opener = /** @type {{ focus?: unknown } | null | undefined} */ (readProp(AppState, "modalOpener"));
         if (opener) {
-            AppState.modalOpener = null;
+            runCleanupStep("clear modalOpener", () => {
+                AppState.modalOpener = null;
+            });
             focusElement(opener);
         }
     }

@@ -22951,3 +22951,216 @@ test('initApplicationManagers() callbacks and setAppStatus("disconnected") isola
         assert.equal(cleared, 1);
     }
 });
+
+test("setModalOpen() isolates throwing AppState.modalOpener accessors across open, close, Escape, and backdrop click", () => {
+    // 1. setModalOpen(true) / openModal(): throwing modalOpener setter (with readable or throwing activeElement)
+    //    still sets inert = true on background elements, clears/focuses #newVoiceName, and resets recordButton.
+    for (const activeElementThrows of [false, true]) {
+        const errors = [];
+        const { context, element } = loadApp({
+            console: { error: (...args) => errors.push(args.join(" ")), warn() {}, log() {} },
+        });
+        const modal = element("brandedVoiceModal");
+        const header = element("appHeader");
+        const container = element("appContainer");
+        const nameInput = element("newVoiceName");
+        nameInput.value = "stale name";
+        let nameFocused = 0;
+        nameInput.focus = () => {
+            nameFocused++;
+        };
+        const recordBtn = element("recordButton");
+        recordBtn.disabled = true;
+        element("recordStatus").textContent = "old status";
+        element("processingSpinner").hidden = false;
+
+        if (activeElementThrows) {
+            Object.defineProperty(context.globalThis.document, "activeElement", {
+                configurable: true,
+                get() {
+                    throw new Error("activeElement get boom");
+                },
+            });
+        } else {
+            context.globalThis.document.activeElement = element("createVoiceBtn");
+        }
+
+        let setCalls = 0;
+        Object.defineProperty(context.AppState, "modalOpener", {
+            configurable: true,
+            get() {
+                return null;
+            },
+            set() {
+                setCalls++;
+                throw new Error("modalOpener set boom");
+            },
+        });
+
+        assert.doesNotThrow(() => context.openModal());
+        assert.equal(setCalls, 1);
+        assert.equal(modal.style.display, "flex");
+        assert.equal(header.inert, true);
+        assert.equal(container.inert, true);
+        assert.equal(nameInput.value, "");
+        assert.equal(nameFocused, 1);
+        assert.equal(recordBtn.disabled, false);
+        assert.equal(element("recordStatus").textContent, "");
+        assert.equal(element("processingSpinner").hidden, true);
+        assert.ok(errors.some((line) => line.includes("save modalOpener")));
+    }
+
+    // 2. setModalOpen(false) / closeModal(): throwing modalOpener getter still hides modal,
+    //    clears inert, and cancels any active recording.
+    {
+        const { context, element } = loadApp();
+        const modal = element("brandedVoiceModal");
+        const header = element("appHeader");
+        const container = element("appContainer");
+        context.openModal();
+        let cancelled = 0;
+        context.AppState.isRecording = true;
+        context.AppState.cancelRecording = () => {
+            cancelled++;
+        };
+        Object.defineProperty(context.AppState, "modalOpener", {
+            configurable: true,
+            get() {
+                throw new Error("modalOpener get boom");
+            },
+        });
+
+        assert.doesNotThrow(() => context.closeModal());
+        assert.equal(modal.style.display, "none");
+        assert.equal(header.inert, false);
+        assert.equal(container.inert, false);
+        assert.equal(context.AppState.isRecording, false);
+        assert.equal(cancelled, 1);
+    }
+
+    // 3. setModalOpen(false) / closeModal(): throwing modalOpener setter still focuses opener
+    //    and cancels any active recording without escaping.
+    {
+        const errors = [];
+        const { context, element } = loadApp({
+            console: { error: (...args) => errors.push(args.join(" ")), warn() {}, log() {} },
+        });
+        const modal = element("brandedVoiceModal");
+        const header = element("appHeader");
+        const container = element("appContainer");
+        let focused = 0;
+        const opener = {
+            focus() {
+                focused++;
+            },
+        };
+        context.openModal();
+        let cancelled = 0;
+        context.AppState.isRecording = true;
+        context.AppState.cancelRecording = () => {
+            cancelled++;
+        };
+        Object.defineProperty(context.AppState, "modalOpener", {
+            configurable: true,
+            get() {
+                return opener;
+            },
+            set() {
+                throw new Error("modalOpener clear boom");
+            },
+        });
+
+        assert.doesNotThrow(() => context.closeModal());
+        assert.equal(modal.style.display, "none");
+        assert.equal(header.inert, false);
+        assert.equal(container.inert, false);
+        assert.equal(focused, 1);
+        assert.equal(context.AppState.isRecording, false);
+        assert.equal(cancelled, 1);
+        assert.ok(errors.some((line) => line.includes("clear modalOpener")));
+    }
+
+    // 4. setModalOpen(false): one-shot modalOpener getter is read once, cleared, and focused.
+    {
+        const { context } = loadApp();
+        context.openModal();
+        let focused = 0;
+        const opener = {
+            focus() {
+                focused++;
+            },
+        };
+        let reads = 0;
+        let stored = opener;
+        Object.defineProperty(context.AppState, "modalOpener", {
+            configurable: true,
+            get() {
+                reads++;
+                if (reads > 1) throw new Error("second read");
+                return stored;
+            },
+            set(value) {
+                stored = value;
+            },
+        });
+
+        assert.doesNotThrow(() => context.setModalOpen(false));
+        assert.equal(reads, 1);
+        assert.equal(stored, null);
+        assert.equal(focused, 1);
+    }
+
+    // 5. Escape keydown and backdrop click listeners survive throwing modalOpener getter/setter.
+    for (const mode of ["getter", "setter"]) {
+        for (const trigger of ["escape", "backdrop"]) {
+            const { context, element } = loadApp();
+            context.initDOMEventListeners();
+            const modal = element("brandedVoiceModal");
+            const header = element("appHeader");
+            const container = element("appContainer");
+            let focused = 0;
+            const opener = {
+                focus() {
+                    focused++;
+                },
+            };
+            context.openModal();
+            let cancelled = 0;
+            context.AppState.isRecording = true;
+            context.AppState.cancelRecording = () => {
+                cancelled++;
+            };
+            if (mode === "getter") {
+                Object.defineProperty(context.AppState, "modalOpener", {
+                    configurable: true,
+                    get() {
+                        throw new Error("modalOpener get boom");
+                    },
+                });
+            } else {
+                Object.defineProperty(context.AppState, "modalOpener", {
+                    configurable: true,
+                    get() {
+                        return opener;
+                    },
+                    set() {
+                        throw new Error("modalOpener set boom");
+                    },
+                });
+            }
+
+            if (trigger === "escape") {
+                assert.doesNotThrow(() => modal.listeners.keydown[0]({ key: "Escape", preventDefault() {} }));
+            } else {
+                modal.listeners.pointerdown[0]({ target: modal });
+                modal.listeners.pointerup[0]({ target: modal });
+                assert.doesNotThrow(() => modal.listeners.click[0]({ target: modal }));
+            }
+            assert.equal(modal.style.display, "none");
+            assert.equal(header.inert, false);
+            assert.equal(container.inert, false);
+            assert.equal(cancelled, 1);
+            assert.equal(focused, mode === "setter" ? 1 : 0);
+        }
+    }
+});
