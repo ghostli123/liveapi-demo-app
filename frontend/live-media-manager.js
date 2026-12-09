@@ -3120,22 +3120,55 @@ class LiveVideoOutputManager {
                     console.warn("sourceopen state check warning:", e);
                     return;
                 }
+                /** @type {SourceBuffer | null} */
+                let sourceBuffer = null;
+                let sourceBufferAttempted = false;
+                let initializedAttempted = false;
                 try {
-                    const sourceBuffer = mediaSource.addSourceBuffer(codec);
-                    sourceBuffer.addEventListener('updateend', () => {
-                        if (readTeardownField(() => this.sourceBuffer) !== sourceBuffer) return;
+                    sourceBuffer = mediaSource.addSourceBuffer(codec);
+                    const attachedSourceBuffer = sourceBuffer;
+                    attachedSourceBuffer.addEventListener('updateend', () => {
+                        if (readTeardownField(() => this.sourceBuffer) !== attachedSourceBuffer) return;
                         try {
                             this.processQueue();
                         } catch (e) {
                             console.warn("updateend processQueue warning:", e);
                         }
                     });
-                    this.sourceBuffer = sourceBuffer;
+                    sourceBufferAttempted = true;
+                    this.sourceBuffer = attachedSourceBuffer;
+                    initializedAttempted = true;
                     this.initialized = true;
                     this.processQueue();
                 } catch (e) {
-                    const detail = `Error adding source buffer: ${formatMediaError(e)}`;
-                    runVideoOutputMethod(this, "markUnplayable", { args: [detail] });
+                    let sameMediaSource = true;
+                    try {
+                        sameMediaSource = this.mediaSource === mediaSource;
+                    } catch {
+                        // Best effort: getter threw, so treat this stream as still current.
+                    }
+                    if (sourceBufferAttempted && sourceBuffer) {
+                        let clearSourceBuffer = sameMediaSource;
+                        try {
+                            clearSourceBuffer = this.sourceBuffer === sourceBuffer;
+                        } catch {
+                            // Best effort: getter threw after assignment, so clear unless stream was replaced.
+                        }
+                        if (clearSourceBuffer) {
+                            writeTeardownField(() => {
+                                this.sourceBuffer = null;
+                            });
+                        }
+                    }
+                    if (initializedAttempted && sameMediaSource) {
+                        writeTeardownField(() => {
+                            this.initialized = false;
+                        });
+                    }
+                    if (sameMediaSource) {
+                        const detail = `Error adding source buffer: ${formatMediaError(e)}`;
+                        runVideoOutputMethod(this, "markUnplayable", { args: [detail] });
+                    }
                 }
             });
             mediaSource.addEventListener('error', e => console.error('MediaSource error', e));
@@ -3557,9 +3590,9 @@ class LiveVideoOutputManager {
      * @param {number | null} [queuedBytes] - Already-read/updated this.queuedBytes, if available.
      */
     processQueue(chunkQueue = null, queuedBytes = null) {
-        // mediaSource is set whenever sourceBuffer is.
-        if (this.playbackFailed || !this.initialized) return;
         try {
+            // mediaSource is set whenever sourceBuffer is.
+            if (this.playbackFailed || !this.initialized) return;
             const sourceBuffer = this.sourceBuffer;
             if (!sourceBuffer) return;
             const mediaSource = this.mediaSource;

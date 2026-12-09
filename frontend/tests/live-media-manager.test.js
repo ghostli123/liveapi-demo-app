@@ -22032,8 +22032,12 @@ test("LiveVideoOutputManager sourceopen, updateend, playVideoElement, and play c
         );
 
         const hPfThrow = createHarness();
+        const pfErrors = [];
+        hPfThrow.mgr.onPlaybackError = (msg) => pfErrors.push(msg);
         hPfThrow.mgr.initMediaSource();
         hPfThrow.fireSourceOpen();
+        hPfThrow.mgr.chunkQueue.push(new ArrayBuffer(4));
+        hPfThrow.mgr.queuedBytes = 4;
         Object.defineProperty(hPfThrow.mgr, "playbackFailed", {
             configurable: true,
             get() {
@@ -22041,9 +22045,12 @@ test("LiveVideoOutputManager sourceopen, updateend, playVideoElement, and play c
             },
         });
         assert.doesNotThrow(() => hPfThrow.fireUpdateEnd());
+        assert.equal(hPfThrow.mgr.chunkQueue.length, 0, "failPlayback drained chunkQueue on playbackFailed getter throw");
+        assert.equal(hPfThrow.mgr.queuedBytes, 0, "failPlayback reset queuedBytes on playbackFailed getter throw");
+        assert.equal(pfErrors.length, 1, "onPlaybackError notified via failPlayback");
         assert.ok(
-            hPfThrow.warnings.some((args) => String(args[0]).includes("updateend processQueue warning")),
-            "updateend warning logged for playbackFailed getter throw inside processQueue"
+            hPfThrow.errors.some((args) => String(args[0]).includes("playbackFailed getter boom")),
+            "failPlayback logged error for playbackFailed getter throw inside processQueue"
         );
     }
 
@@ -27994,5 +28001,262 @@ test("LiveVideoOutputManager.playVideoChunk() isolates optional recording failur
         assert.equal(hFailed.mgr.chunkQueue.length, 0);
         assert.equal(hFailed.warnings.length, 1);
         assert.match(String(hFailed.warnings[0][1]), /failed-playback record boom/);
+    }
+});
+
+test("LiveVideoOutputManager sourceopen clears partial MSE state on failure and processQueue guards pre-try reads", () => {
+    function createHarness({ onSourceBufferCreated = null } = {}) {
+        const errors = [];
+        const warnings = [];
+        const mediaSources = [];
+        const sourceBuffers = [];
+        const video = {
+            src: "",
+            style: {},
+            listeners: {},
+            addEventListener(type, fn) {
+                (this.listeners[type] ||= []).push(fn);
+            },
+            removeAttribute(attr) {
+                if (attr === "src") this.src = "";
+            },
+            getAttribute(attr) {
+                return attr === "src" ? this.src : null;
+            },
+            pause() {},
+            load() {},
+            play() {
+                return Promise.resolve();
+            },
+        };
+        class FakeMediaSource {
+            constructor() {
+                this.readyState = "open";
+                this.listeners = {};
+                mediaSources.push(this);
+            }
+            static isTypeSupported() {
+                return true;
+            }
+            addEventListener(type, fn) {
+                (this.listeners[type] ||= []).push(fn);
+            }
+            addSourceBuffer() {
+                const sb = {
+                    updating: false,
+                    buffered: { length: 0, start: () => 0, end: () => 0 },
+                    listeners: {},
+                    appended: [],
+                    addEventListener(type, fn) {
+                        (this.listeners[type] ||= []).push(fn);
+                    },
+                    appendBuffer(chunk) {
+                        this.appended.push(chunk);
+                    },
+                };
+                sourceBuffers.push(sb);
+                if (onSourceBufferCreated) onSourceBufferCreated(sb);
+                return sb;
+            }
+            endOfStream() {
+                this.readyState = "ended";
+            }
+        }
+        let nextUrl = 0;
+        const { LiveVideoOutputManager, VIDEO_STOPPED_MESSAGE, VIDEO_UNSUPPORTED_MESSAGE } = loadScript(
+            "live-media-manager.js",
+            ["LiveVideoOutputManager", "VIDEO_STOPPED_MESSAGE", "VIDEO_UNSUPPORTED_MESSAGE"],
+            {
+                atob,
+                MediaSource: FakeMediaSource,
+                URL: {
+                    createObjectURL: () => `blob:sourceopen-c610-${++nextUrl}`,
+                    revokeObjectURL() {},
+                },
+                document: {
+                    getElementById: (id) => (id === "video_player" ? video : null),
+                },
+                console: {
+                    log() {},
+                    warn: (...args) => warnings.push(args),
+                    error: (...args) => errors.push(args),
+                },
+            }
+        );
+        const mgr = new LiveVideoOutputManager();
+        return {
+            mgr,
+            LiveVideoOutputManager,
+            errors,
+            warnings,
+            mediaSources,
+            sourceBuffers,
+            VIDEO_STOPPED_MESSAGE,
+            VIDEO_UNSUPPORTED_MESSAGE,
+            fireSourceOpen(index = mediaSources.length - 1) {
+                for (const fn of mediaSources[index].listeners.sourceopen || []) fn();
+            },
+            fireUpdateEnd(index = sourceBuffers.length - 1) {
+                for (const fn of sourceBuffers[index].listeners.updateend || []) fn();
+            },
+        };
+    }
+
+    // 1. Throwing processQueue() during sourceopen (with empty queue) clears sourceBuffer and initialized,
+    //    records unplayableDetail, and prevents a later updateend from re-entering processQueue().
+    {
+        const h = createHarness();
+        let processCalls = 0;
+        h.mgr.processQueue = () => {
+            processCalls++;
+            throw new Error("processQueue boom");
+        };
+        h.mgr.initMediaSource();
+        assert.doesNotThrow(() => h.fireSourceOpen());
+        assert.equal(processCalls, 1);
+        assert.equal(h.mgr.sourceBuffer, null, "sourceBuffer cleared after processQueue throw");
+        assert.equal(h.mgr.initialized, false, "initialized reset after processQueue throw");
+        assert.match(String(h.mgr.unplayableDetail), /Error adding source buffer: processQueue boom/);
+        assert.equal(h.mgr.playbackFailed, false, "empty queue defers failPlayback until first MP4 chunk");
+
+        // Subsequent updateend must not re-enter processQueue().
+        assert.doesNotThrow(() => h.fireUpdateEnd());
+        assert.equal(processCalls, 1, "updateend did not re-enter processQueue after rollback");
+
+        // A second sourceopen must not attach a new SourceBuffer because unplayableDetail is set.
+        assert.doesNotThrow(() => h.fireSourceOpen());
+        assert.equal(h.sourceBuffers.length, 1);
+
+        // First MP4 chunk reports VIDEO_UNSUPPORTED_MESSAGE once via failPlayback().
+        const notifications = [];
+        h.mgr.onPlaybackError = (msg) => notifications.push(msg);
+        assert.doesNotThrow(() => h.mgr.playVideoChunk(VIDEO_CHUNK, "video/mp4"));
+        assert.equal(h.mgr.playbackFailed, true);
+        assert.deepEqual(notifications, [h.VIDEO_UNSUPPORTED_MESSAGE]);
+    }
+
+    // 2. Throwing this.initialized setter during sourceopen clears sourceBuffer and initialized (including
+    //    store-then-throw setters) and blocks updateend re-entry.
+    {
+        const h = createHarness();
+        let storedInitialized = false;
+        let throwOnTrue = true;
+        Object.defineProperty(h.mgr, "initialized", {
+            configurable: true,
+            get() {
+                return storedInitialized;
+            },
+            set(v) {
+                storedInitialized = v;
+                if (v === true && throwOnTrue) {
+                    throw new Error("initialized setter boom");
+                }
+            },
+        });
+        let processCalls = 0;
+        h.mgr.processQueue = () => {
+            processCalls++;
+        };
+        h.mgr.initMediaSource();
+        assert.doesNotThrow(() => h.fireSourceOpen());
+        assert.equal(h.mgr.sourceBuffer, null, "sourceBuffer cleared after initialized setter throw");
+        assert.equal(storedInitialized, false, "initialized rolled back to false after store-then-throw");
+        assert.match(String(h.mgr.unplayableDetail), /Error adding source buffer: initialized setter boom/);
+        assert.equal(processCalls, 0);
+
+        assert.doesNotThrow(() => h.fireUpdateEnd());
+        assert.equal(processCalls, 0, "updateend skipped after initialized setter rollback");
+    }
+
+    // 3. Throwing this.sourceBuffer getter during sourceopen rollback still clears the backing field
+    //    after assignment succeeded (e.g., store-then-throw sourceBuffer setter or throwing getter).
+    {
+        const h = createHarness();
+        let storedSb = null;
+        let readThrows = false;
+        Object.defineProperty(h.mgr, "sourceBuffer", {
+            configurable: true,
+            get() {
+                if (readThrows) throw new Error("sourceBuffer getter boom");
+                return storedSb;
+            },
+            set(v) {
+                storedSb = v;
+                if (v !== null) {
+                    readThrows = true;
+                    throw new Error("sourceBuffer store-then-throw boom");
+                }
+            },
+        });
+        h.mgr.initMediaSource();
+        assert.doesNotThrow(() => h.fireSourceOpen());
+        assert.equal(storedSb, null, "backing sourceBuffer cleared despite throwing getter");
+        assert.equal(h.mgr.initialized, false);
+        assert.match(String(h.mgr.unplayableDetail), /sourceBuffer store-then-throw boom/);
+    }
+
+    // 4. Re-entrant initMediaSource() inside a throwing processQueue() is preserved (not clobbered by the
+    //    older stream's sourceopen catch).
+    {
+        const h = createHarness();
+        let firstCall = true;
+        h.mgr.processQueue = function () {
+            if (firstCall) {
+                firstCall = false;
+                this.initMediaSource();
+                throw new Error("old stream processQueue threw after re-init");
+            }
+        };
+        h.mgr.initMediaSource();
+        const firstMs = h.mediaSources[0];
+        assert.doesNotThrow(() => h.fireSourceOpen(0));
+        assert.equal(h.mediaSources.length, 2, "re-entrant initMediaSource created a second MediaSource");
+        assert.notEqual(h.mgr.mediaSource, firstMs);
+        assert.equal(h.mgr.mediaSource, h.mediaSources[1], "new MediaSource preserved");
+        assert.equal(h.mgr.unplayableDetail, null, "old catch did not mark new stream unplayable");
+        assert.equal(h.mgr.playbackFailed, false);
+
+        // New stream opens cleanly and appends chunks.
+        h.mgr.processQueue = h.LiveVideoOutputManager.prototype.processQueue;
+        assert.doesNotThrow(() => h.fireSourceOpen(1));
+        assert.equal(h.mgr.initialized, true);
+        assert.equal(h.mgr.sourceBuffer, h.sourceBuffers[1]);
+        assert.doesNotThrow(() => h.mgr.playVideoChunk(VIDEO_CHUNK, "video/mp4"));
+        assert.equal(h.sourceBuffers[1].appended.length, 1);
+    }
+
+    // 5. processQueue() guards throwing this.playbackFailed and this.initialized getters inside try/catch,
+    //    invoking failPlayback() cleanly instead of throwing uncaught.
+    for (const prop of ["playbackFailed", "initialized"]) {
+        const h = createHarness();
+        const notifications = [];
+        h.mgr.onPlaybackError = (msg) => notifications.push(msg);
+        h.mgr.initMediaSource();
+        h.fireSourceOpen();
+        h.mgr.chunkQueue.push(new ArrayBuffer(8));
+        h.mgr.queuedBytes = 8;
+        let storedPlaybackFailed = false;
+        Object.defineProperty(h.mgr, prop, {
+            configurable: true,
+            get() {
+                throw new Error(`${prop} getter boom`);
+            },
+            set(v) {
+                if (prop === "playbackFailed") storedPlaybackFailed = v;
+            },
+        });
+        assert.doesNotThrow(() => h.mgr.processQueue(), `processQueue catches throwing ${prop} getter`);
+        assert.equal(h.mgr.chunkQueue.length, 0, `${prop}: failPlayback drained chunkQueue`);
+        assert.equal(h.mgr.queuedBytes, 0, `${prop}: failPlayback reset queuedBytes`);
+        assert.deepEqual(notifications, [h.VIDEO_STOPPED_MESSAGE], `${prop}: onPlaybackError fired once`);
+        assert.ok(
+            h.errors.some((args) => String(args[0]).includes(`${prop} getter boom`)),
+            `${prop}: error detail logged`
+        );
+        if (prop === "playbackFailed") {
+            assert.equal(storedPlaybackFailed, true, "playbackFailed marked true via failPlayback");
+        } else {
+            assert.equal(h.mgr.playbackFailed, true, "playbackFailed marked true via failPlayback");
+        }
     }
 });
