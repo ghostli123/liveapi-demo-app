@@ -21009,3 +21009,307 @@ test("connectBtnClick() continues connecting when liveAudioOutputManager.resume(
         process.off("unhandledRejection", onUnhandled);
     }
 });
+
+test("startCameraCapture(), startScreenCapture(), and startAudioInput() isolate throwing AppState accessors and frozen AppState", async () => {
+    const unhandled = [];
+    const onUnhandled = (reason) => unhandled.push(reason);
+    process.on("unhandledRejection", onUnhandled);
+    try {
+        // 1. startCameraCapture(): started === false with throwing videoOwner setter or frozen AppState
+        //    still flips camera UI off and detaches WebRTC video without rejecting or showing an error dialog.
+        for (const mode of ["throwingOwnerSetter", "frozenAfterStart"]) {
+            let detached = 0;
+            const { context, element } = loadSession();
+            const dialogs = recordDialogs(context);
+            context.showCameraState(true);
+            context.AppState.geminiLiveApi.transportMode = "webrtc";
+            context.AppState.geminiLiveApi.webRtcManager = {
+                closed: false,
+                detachVideoStream() {
+                    detached++;
+                },
+            };
+            let ownerValue = null;
+            if (mode === "throwingOwnerSetter") {
+                Object.defineProperty(context.AppState, "videoOwner", {
+                    configurable: true,
+                    get() {
+                        return ownerValue;
+                    },
+                    set(v) {
+                        if (v === null) throw new Error("videoOwner null set boom");
+                        ownerValue = v;
+                    },
+                });
+            }
+            context.AppState.liveVideoManager = {
+                stopWebcam() {},
+                async startWebcam() {
+                    if (mode === "frozenAfterStart") Object.freeze(context.AppState);
+                    return false;
+                },
+            };
+
+            await assert.doesNotReject(() => context.startCameraCapture());
+            assert.equal(element("cameraBtn").hidden, true, `mode=${mode}: camera button hidden`);
+            assert.equal(element("cameraOffBtn").hidden, false, `mode=${mode}: camera-off button shown`);
+            assert.equal(detached, 1, `mode=${mode}: WebRTC video detached`);
+            assert.deepEqual(dialogs, [], `mode=${mode}: no spurious error dialog on started === false`);
+        }
+
+        // 2. startCameraCapture(): catch path with throwing videoAttempt getter, throwing videoOwner setter,
+        //    or frozen AppState (both during startWebcam and before entry) still stops camera, resets UI,
+        //    detaches WebRTC video, and shows an error dialog without unhandled rejections.
+        for (const mode of ["throwingAttemptGetter", "throwingOwnerSetter", "frozenOnEntry"]) {
+            let stopCalls = 0;
+            let detached = 0;
+            const { context, element } = loadSession();
+            const dialogs = recordDialogs(context);
+            context.showCameraState(true);
+            context.AppState.geminiLiveApi.transportMode = "webrtc";
+            context.AppState.geminiLiveApi.webRtcManager = {
+                closed: false,
+                detachVideoStream() {
+                    detached++;
+                },
+            };
+            let attemptVal = 0;
+            let attemptReads = 0;
+            context.AppState.liveVideoManager = {
+                stopWebcam() {
+                    stopCalls++;
+                },
+                async startWebcam() {
+                    throw new Error("camera denied");
+                },
+            };
+            if (mode === "throwingAttemptGetter") {
+                Object.defineProperty(context.AppState, "videoAttempt", {
+                    configurable: true,
+                    get() {
+                        attemptReads++;
+                        if (attemptReads >= 3) throw new Error("videoAttempt get boom");
+                        return attemptVal;
+                    },
+                    set(v) {
+                        attemptVal = v;
+                    },
+                });
+                let ownerVal = null;
+                Object.defineProperty(context.AppState, "videoOwner", {
+                    configurable: true,
+                    get() {
+                        return ownerVal;
+                    },
+                    set(v) {
+                        if (v === null) throw new Error("videoOwner null boom");
+                        ownerVal = v;
+                    },
+                });
+            } else if (mode === "throwingOwnerSetter") {
+                let ownerVal = null;
+                Object.defineProperty(context.AppState, "videoOwner", {
+                    configurable: true,
+                    get() {
+                        return ownerVal;
+                    },
+                    set(v) {
+                        if (v === null) throw new Error("videoOwner null boom");
+                        ownerVal = v;
+                    },
+                });
+            } else {
+                Object.freeze(context.AppState);
+            }
+
+            if (mode === "frozenOnEntry") {
+                assert.doesNotThrow(() => context.cameraOffBtnClick());
+                await new Promise((resolve) => setImmediate(resolve));
+            } else {
+                await assert.doesNotReject(() => context.startCameraCapture());
+            }
+            assert.ok(stopCalls >= 1, `mode=${mode}: camera.stopWebcam() ran`);
+            assert.equal(element("cameraBtn").hidden, true, `mode=${mode}: camera button hidden`);
+            assert.equal(element("cameraOffBtn").hidden, false, `mode=${mode}: camera-off button shown`);
+            assert.equal(detached, 1, `mode=${mode}: WebRTC video detached`);
+            assert.equal(dialogs.length, 1, `mode=${mode}: error dialog shown`);
+            assert.match(dialogs[0], /^Could not start the camera:/);
+        }
+
+        // 3. startScreenCapture(): post-pick throwing videoAttempt/videoOwner accessors or frozen AppState,
+        //    attachVideoStream() catch with throwing videoAttempt/videoOwner, and throwing liveScreenManager getter
+        //    all stop any live screen stream, detach WebRTC video, and show the modal without unhandled rejections.
+        for (const mode of [
+            "frozenPostPick",
+            "throwingOwnerPostPick",
+            "attachCatchThrowingAttemptAndOwner",
+            "throwingScreenGetter",
+        ]) {
+            let stopCaptureCalls = 0;
+            let detached = 0;
+            const { context } = loadSession();
+            const dialogs = recordDialogs(context);
+            context.AppState.geminiLiveApi.transportMode = "webrtc";
+            context.AppState.geminiLiveApi.webRtcManager = {
+                closed: false,
+                async attachVideoStream() {
+                    throw new Error("attach boom");
+                },
+                detachVideoStream() {
+                    detached++;
+                },
+            };
+            context.AppState.liveScreenManager = {
+                stream: { id: "screen-stream" },
+                async startCapture() {
+                    if (mode === "frozenPostPick") Object.freeze(context.AppState);
+                    return true;
+                },
+                stopCapture() {
+                    stopCaptureCalls++;
+                },
+            };
+            if (mode === "throwingOwnerPostPick") {
+                Object.defineProperty(context.AppState, "videoOwner", {
+                    configurable: true,
+                    get() {
+                        return null;
+                    },
+                    set() {
+                        throw new Error("videoOwner set boom");
+                    },
+                });
+            } else if (mode === "attachCatchThrowingAttemptAndOwner") {
+                let attemptVal = 0;
+                let attemptReads = 0;
+                Object.defineProperty(context.AppState, "videoAttempt", {
+                    configurable: true,
+                    get() {
+                        attemptReads++;
+                        if (attemptReads >= 3) throw new Error("videoAttempt catch get boom");
+                        return attemptVal;
+                    },
+                    set(v) {
+                        attemptVal = v;
+                    },
+                });
+                let ownerVal = null;
+                Object.defineProperty(context.AppState, "videoOwner", {
+                    configurable: true,
+                    get() {
+                        return ownerVal;
+                    },
+                    set(v) {
+                        if (v === null) throw new Error("videoOwner null set boom");
+                        ownerVal = v;
+                    },
+                });
+            } else if (mode === "throwingScreenGetter") {
+                Object.defineProperty(context.AppState, "liveScreenManager", {
+                    configurable: true,
+                    get() {
+                        throw new Error("liveScreenManager get boom");
+                    },
+                });
+            }
+
+            assert.doesNotThrow(() => context.screenShareBtnClick());
+            await new Promise((resolve) => setImmediate(resolve));
+            if (mode !== "throwingScreenGetter") {
+                assert.equal(stopCaptureCalls, 1, `mode=${mode}: live screen stream stopped`);
+                assert.equal(detached, 1, `mode=${mode}: WebRTC video detached`);
+            }
+            assert.equal(dialogs.length, 1, `mode=${mode}: error dialog shown`);
+            assert.match(dialogs[0], /^Could not share the screen:/);
+        }
+
+        // 4. startAudioInput(): throwing micAttempt getter in catch and frozen AppState on entry
+        //    still end the user turn, stop audio input, reset mic UI, and show the error dialog.
+        for (const mode of ["throwingAttemptInCatch", "frozenOnEntry"]) {
+            let disconnected = 0;
+            let voiceEndCalls = 0;
+            const { context, element } = loadSession();
+            const dialogs = recordDialogs(context);
+            context.showMicState(true);
+            context.AppState.userTurnActive = true;
+            context.AppState.geminiLiveApi.transportMode = "websocket";
+            context.AppState.geminiLiveApi.isSetupComplete = true;
+            context.AppState.geminiLiveApi.sendVoiceActivityMessage = (active) => {
+                if (!active) voiceEndCalls++;
+                return true;
+            };
+            context.AppState.liveAudioInputManager = {
+                async updateAudioInterval() {
+                    throw new Error("mic denied");
+                },
+                disconnectMicrophone() {
+                    disconnected++;
+                },
+            };
+            if (mode === "throwingAttemptInCatch") {
+                let attemptVal = 0;
+                let reads = 0;
+                Object.defineProperty(context.AppState, "micAttempt", {
+                    configurable: true,
+                    get() {
+                        reads++;
+                        if (reads >= 3) throw new Error("micAttempt catch get boom");
+                        return attemptVal;
+                    },
+                    set(v) {
+                        attemptVal = v;
+                    },
+                });
+            } else {
+                Object.freeze(context.AppState);
+            }
+
+            if (mode === "frozenOnEntry") {
+                assert.doesNotThrow(() => context.micOffBtnClick());
+                await new Promise((resolve) => setImmediate(resolve));
+            } else {
+                const started = await context.startAudioInput();
+                assert.equal(started, false);
+            }
+            assert.equal(voiceEndCalls, 1, `mode=${mode}: endUserTurn() ran`);
+            assert.equal(disconnected, 1, `mode=${mode}: stopAudioInput() disconnected mic`);
+            assert.equal(element("micBtn").hidden, true, `mode=${mode}: mic button hidden`);
+            assert.equal(element("micOffBtn").hidden, false, `mode=${mode}: mic-off button shown`);
+            assert.equal(dialogs.length, 1, `mode=${mode}: error dialog shown`);
+            assert.match(dialogs[0], /^Could not start the microphone:/);
+        }
+
+        // 5. startAudioInput(): throwing wsAudioStreamActive setter does not abort a working WebSocket mic start.
+        {
+            const { context } = loadSession();
+            const dialogs = recordDialogs(context);
+            context.showMicState(true);
+            context.AppState.geminiLiveApi.transportMode = "websocket";
+            context.AppState.geminiLiveApi.isSetupComplete = true;
+            context.AppState.liveAudioInputManager = {
+                processor: { id: "proc" },
+                stream: { id: "mic-stream" },
+                recordChunk() {},
+                async updateAudioInterval() {},
+            };
+            context.AppState.micLevelMeter = { start() {}, stop() {} };
+            Object.defineProperty(context.AppState, "wsAudioStreamActive", {
+                configurable: true,
+                get() {
+                    return false;
+                },
+                set() {
+                    throw new Error("wsAudioStreamActive set boom");
+                },
+            });
+
+            const started = await context.startAudioInput();
+            assert.equal(started, true);
+            assert.deepEqual(dialogs, []);
+        }
+
+        assert.deepEqual(unhandled, []);
+    } finally {
+        process.off("unhandledRejection", onUnhandled);
+    }
+});

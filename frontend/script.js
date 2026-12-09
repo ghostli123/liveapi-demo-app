@@ -3050,14 +3050,17 @@ function deviceErrorReason(err) {
 }
 
 async function startAudioInput() {
-    const attempt = ++AppState.micAttempt;
-    if (!isMicOn()) {
-        stopAudioInput();
-        runCleanupStep("showMicState", () => showMicState(false));
-        return false;
-    }
-    const deviceId = AppUI.getValue("audioSource") || null;
+    let attempt = 0;
+    let hasAttempt = false;
     try {
+        attempt = nextAttempt("micAttempt");
+        hasAttempt = true;
+        if (!isMicOn()) {
+            stopAudioInput();
+            runCleanupStep("showMicState", () => showMicState(false));
+            return false;
+        }
+        const deviceId = AppUI.getValue("audioSource") || null;
         const initialApi = /** @type {GeminiLiveAPI | null | undefined} */ (readProp(AppState, "geminiLiveApi"));
         const webRtcManager = webRtcManagerIfActive(initialApi);
         /** @type {LiveAudioInputManager | null} */
@@ -3078,7 +3081,9 @@ async function startAudioInput() {
             // Switching mics: keep the open WebSocket stream marked active
             // across disconnectMicrophone() and send what the old mic captured.
             if (readProp(currentAudioInput, "processor") && readProp(initialApi, "isSetupComplete")) {
-                AppState.wsAudioStreamActive = true;
+                runCleanupStep("set wsAudioStreamActive", () => {
+                    AppState.wsAudioStreamActive = true;
+                });
             }
             runCleanupStep("startAudioInput recordChunk", () => {
                 const recordChunk = currentAudioInput.recordChunk;
@@ -3101,7 +3106,9 @@ async function startAudioInput() {
             readProp(audioInput, "processor") &&
             readProp(readProp(AppState, "geminiLiveApi"), "isSetupComplete")
         ) {
-            AppState.wsAudioStreamActive = true;
+            runCleanupStep("set wsAudioStreamActive", () => {
+                AppState.wsAudioStreamActive = true;
+            });
         }
         const stream = webRtcManager ? readProp(webRtcManager, "micStream") : readProp(audioInput, "stream");
         startMicLevelMeter(stream);
@@ -3109,7 +3116,7 @@ async function startAudioInput() {
         refreshDeviceListsSafely();
         return true;
     } catch (err) {
-        if (attempt !== AppState.micAttempt) return false;
+        if (hasAttempt && isAttemptSuperseded("micAttempt", attempt)) return false;
         console.error("Failed to start microphone:", err);
         // E.g. switching to another mic mid-turn: like turning the mic off,
         // this ends the turn, or it stays open with nothing being sent.
@@ -3147,6 +3154,37 @@ function runCleanupStep(label, step) {
         step();
     } catch (error) {
         console.error(`Cleanup step failed (${label}):`, error);
+    }
+}
+
+/**
+ * Increments a numeric attempt counter on `AppState` in strict mode so a frozen
+ * `AppState` or read-only property throws instead of silently failing and
+ * making the new attempt look superseded on the next comparison.
+ * @param {"micAttempt" | "videoAttempt"} key
+ * @returns {number}
+ */
+function nextAttempt(key) {
+    "use strict";
+    const next = AppState[key] + 1;
+    AppState[key] = next;
+    return next;
+}
+
+/**
+ * Returns `true` when `AppState[key]` is readable and differs from `attempt`.
+ * Treats an unreadable getter as still current (`false`) so cleanup and error
+ * reporting still run instead of throwing or leaving live streams unstopped.
+ * @param {"micAttempt" | "videoAttempt"} key
+ * @param {number} attempt
+ * @returns {boolean}
+ */
+function isAttemptSuperseded(key, attempt) {
+    try {
+        return AppState[key] !== attempt;
+    } catch (error) {
+        console.error(`Failed to read AppState.${key}:`, error);
+        return false;
     }
 }
 
@@ -3384,24 +3422,31 @@ function showIntervalUsed(field, limits) {
 }
 
 async function startCameraCapture() {
-    const attempt = ++AppState.videoAttempt;
-    AppState.videoOwner = "camera";
-    runCleanupStep("liveScreenManager.stopCapture", () => {
-        const screenManager = AppState.liveScreenManager;
-        const stopCapture = screenManager?.stopCapture;
-        if (screenManager && typeof stopCapture === "function") {
-            stopCapture.call(screenManager);
-        }
-    });
-    const camera = AppState.liveVideoManager;
-    runCleanupStep("camera.stopWebcam", () => {
-        const stopWebcam = camera?.stopWebcam;
-        if (camera && typeof stopWebcam === "function") {
-            stopWebcam.call(camera);
-        }
-    });
-    if (attempt !== AppState.videoAttempt) return;
+    let attempt = 0;
+    let hasAttempt = false;
+    /** @type {LiveVideoManager | null | undefined} */
+    let camera;
+    let cameraRead = false;
     try {
+        attempt = nextAttempt("videoAttempt");
+        hasAttempt = true;
+        AppState.videoOwner = "camera";
+        runCleanupStep("liveScreenManager.stopCapture", () => {
+            const screenManager = AppState.liveScreenManager;
+            const stopCapture = screenManager?.stopCapture;
+            if (screenManager && typeof stopCapture === "function") {
+                stopCapture.call(screenManager);
+            }
+        });
+        cameraRead = true;
+        camera = AppState.liveVideoManager;
+        runCleanupStep("camera.stopWebcam", () => {
+            const stopWebcam = camera?.stopWebcam;
+            if (camera && typeof stopWebcam === "function") {
+                stopWebcam.call(camera);
+            }
+        });
+        if (attempt !== AppState.videoAttempt) return;
         const startWebcam = camera?.startWebcam;
         if (!camera || typeof startWebcam !== "function") {
             throw new Error("Camera manager is not available");
@@ -3412,7 +3457,9 @@ async function startCameraCapture() {
         const started = await startWebcam.call(camera, { sendFrames: !webRtcManagerIfActive() });
         if (attempt !== AppState.videoAttempt) return;
         if (started === false) {
-            AppState.videoOwner = null;
+            runCleanupStep("clear videoOwner", () => {
+                AppState.videoOwner = null;
+            });
             runCleanupStep("showCameraState", () => showCameraState(false));
             runCleanupStep("webRtcManager.detachVideoStream", () => {
                 const webRtcManager = webRtcManagerIfActive();
@@ -3435,13 +3482,18 @@ async function startCameraCapture() {
         }
         refreshDeviceListsSafely();
     } catch (err) {
-        if (attempt !== AppState.videoAttempt) return;
-        AppState.videoOwner = null;
+        if (hasAttempt && isAttemptSuperseded("videoAttempt", attempt)) return;
+        runCleanupStep("clear videoOwner", () => {
+            AppState.videoOwner = null;
+        });
         console.error("Failed to start camera:", err);
         runCleanupStep("camera.stopWebcam", () => {
-            const stopWebcam = camera?.stopWebcam;
-            if (camera && typeof stopWebcam === "function") {
-                stopWebcam.call(camera);
+            const activeCamera = cameraRead
+                ? camera
+                : /** @type {LiveVideoManager | null | undefined} */ (readProp(AppState, "liveVideoManager"));
+            const stopWebcam = activeCamera?.stopWebcam;
+            if (activeCamera && typeof stopWebcam === "function") {
+                stopWebcam.call(activeCamera);
             }
         });
         runCleanupStep("showCameraState", () => showCameraState(false));
@@ -3459,8 +3511,10 @@ async function startCameraCapture() {
 }
 
 async function startScreenCapture() {
-    const screen = AppState.liveScreenManager;
+    /** @type {LiveScreenManager | null | undefined} */
+    let screen = null;
     try {
+        screen = AppState.liveScreenManager;
         const startCapture = screen?.startCapture;
         if (!screen || typeof startCapture !== "function") {
             throw new Error("Screen capture is not available");
@@ -3476,21 +3530,24 @@ async function startScreenCapture() {
         }
         return;
     }
-    // Claim video ownership only after the user picks a screen, so cancelling
-    // the picker doesn't invalidate a camera start already in flight.
-    const attempt = ++AppState.videoAttempt;
-    AppState.videoOwner = "screen";
-    // The camera and the screen share the preview, so only one runs at a time.
-    runCleanupStep("liveVideoManager.stopWebcam", () => {
-        const videoManager = AppState.liveVideoManager;
-        const stopWebcam = videoManager?.stopWebcam;
-        if (videoManager && typeof stopWebcam === "function") {
-            stopWebcam.call(videoManager);
-        }
-    });
-    runCleanupStep("showCameraState", () => showCameraState(false));
-    if (attempt !== AppState.videoAttempt) return;
+    let attempt = 0;
+    let hasAttempt = false;
     try {
+        // Claim video ownership only after the user picks a screen, so cancelling
+        // the picker doesn't invalidate a camera start already in flight.
+        attempt = nextAttempt("videoAttempt");
+        hasAttempt = true;
+        AppState.videoOwner = "screen";
+        // The camera and the screen share the preview, so only one runs at a time.
+        runCleanupStep("liveVideoManager.stopWebcam", () => {
+            const videoManager = AppState.liveVideoManager;
+            const stopWebcam = videoManager?.stopWebcam;
+            if (videoManager && typeof stopWebcam === "function") {
+                stopWebcam.call(videoManager);
+            }
+        });
+        runCleanupStep("showCameraState", () => showCameraState(false));
+        if (attempt !== AppState.videoAttempt) return;
         // Re-check after the picker: media may have fallen back to WebSocket while
         // it was open, so don't attach to a closed manager.
         const webRtcManager = webRtcManagerIfActive();
@@ -3502,8 +3559,10 @@ async function startScreenCapture() {
             sendFramesIfWebSocket(screen, null);
         }
     } catch (err) {
-        if (attempt !== AppState.videoAttempt) return;
-        AppState.videoOwner = null;
+        if (hasAttempt && isAttemptSuperseded("videoAttempt", attempt)) return;
+        runCleanupStep("clear videoOwner", () => {
+            AppState.videoOwner = null;
+        });
         console.error("Failed to attach screen share:", err);
         runCleanupStep("screen.stopCapture", () => {
             const stopCapture = screen?.stopCapture;
