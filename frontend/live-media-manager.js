@@ -4286,50 +4286,55 @@ class G3RtcWebRtcManager {
             runWebRtcTeardownMethod(this, "clearConnectTimer");
             return;
         }
-        this.startStatsPolling();
-
         // If no candidate pair works, the connection can sit in "connecting"
         // without ever reaching "failed", so give up after a timeout. Cleared
         // once connected (see onconnectionstatechange above), and skipped if
         // the connection already connected or ended during setRemoteDescription.
         runWebRtcTeardownMethod(this, "clearConnectTimer");
-        if (!this.hasConnected && connectionState !== "connected") {
-            /** @type {ReturnType<typeof setTimeout> | null} */
-            let timer = null;
-            timer = setTimeout(() => {
+        this.startStatsPolling();
+
+        try {
+            if (connectionState !== "connected" && !this.hasConnected) {
+                /** @type {ReturnType<typeof setTimeout> | null} */
+                let timer = null;
+                timer = setTimeout(() => {
+                    try {
+                        if (this.connectTimer === timer) this.connectTimer = null;
+                    } catch {
+                        // Best effort on frozen/hostile instances.
+                    }
+                    let shouldFail;
+                    try {
+                        shouldFail =
+                            this.pc === pc &&
+                            !this.hasConnected &&
+                            readPeerConnectionState(pc) !== "connected";
+                    } catch (err) {
+                        console.warn("[WebRTC] connect timeout check error:", err);
+                        return;
+                    }
+                    if (shouldFail) {
+                        console.warn("[WebRTC] Not connected after", WEBRTC_CONNECT_TIMEOUT_MS, "ms");
+                        runWebRtcTeardownMethod(this, "_failConnection", {
+                            warnLabel: "[WebRTC] connect timeout failure handler error:",
+                        });
+                    }
+                }, WEBRTC_CONNECT_TIMEOUT_MS);
                 try {
-                    if (this.connectTimer === timer) this.connectTimer = null;
-                } catch {
-                    // Best effort on frozen/hostile instances.
+                    this.connectTimer = timer;
+                } catch (error) {
+                    try {
+                        if (this.connectTimer === timer) this.connectTimer = null;
+                    } catch {
+                        // Best effort; clear the local timeout below.
+                    }
+                    clearTimeoutQuietly(timer);
+                    throw error;
                 }
-                let shouldFail;
-                try {
-                    shouldFail =
-                        this.pc === pc &&
-                        !this.hasConnected &&
-                        readPeerConnectionState(pc) !== "connected";
-                } catch (err) {
-                    console.warn("[WebRTC] connect timeout check error:", err);
-                    return;
-                }
-                if (shouldFail) {
-                    console.warn("[WebRTC] Not connected after", WEBRTC_CONNECT_TIMEOUT_MS, "ms");
-                    runWebRtcTeardownMethod(this, "_failConnection", {
-                        warnLabel: "[WebRTC] connect timeout failure handler error:",
-                    });
-                }
-            }, WEBRTC_CONNECT_TIMEOUT_MS);
-            try {
-                this.connectTimer = timer;
-            } catch (error) {
-                try {
-                    if (this.connectTimer === timer) this.connectTimer = null;
-                } catch {
-                    // Best effort; clear the local timeout below.
-                }
-                clearTimeoutQuietly(timer);
-                throw error;
             }
+        } catch (error) {
+            runWebRtcTeardownMethod(this, "stopStatsPolling");
+            throw error;
         }
     }
 
@@ -4411,6 +4416,28 @@ class G3RtcWebRtcManager {
             stopStreamTracks(stream, "microphone");
             throw error;
         }
+        /**
+         * Releases this start's stream if micGeneration changed without
+         * stopMicrophone() clearing it (e.g. a direct micGeneration bump).
+         * @returns {boolean} True when this call owned and cleared `this.micStream`.
+         */
+        const releaseIfStillOwned = () => {
+            let ownedStream;
+            try {
+                ownedStream = this.micStream;
+            } catch {
+                stopStreamTracks(stream, "microphone");
+                return false;
+            }
+            if (ownedStream === stream) {
+                writeTeardownField(() => {
+                    this.micStream = null;
+                });
+                stopStreamTracks(stream, "microphone");
+                return true;
+            }
+            return false;
+        };
         let currentGeneration;
         try {
             currentGeneration = this.micGeneration;
@@ -4425,7 +4452,10 @@ class G3RtcWebRtcManager {
             stopStreamTracks(stream, "microphone");
             throw error;
         }
-        if (generation !== currentGeneration) return;
+        if (generation !== currentGeneration) {
+            releaseIfStillOwned();
+            return;
+        }
         let currentMicStream;
         try {
             currentMicStream = this.micStream;
@@ -4438,8 +4468,10 @@ class G3RtcWebRtcManager {
             return;
         }
         if (audioTrack) {
+            /** @type {RTCRtpSender | null} */
+            let audioSender;
             try {
-                const audioSender = this.audioSender;
+                audioSender = this.audioSender;
                 if (audioSender) {
                     await this._replaceTrack(audioSender, audioTrack);
                 }
@@ -4460,6 +4492,29 @@ class G3RtcWebRtcManager {
                 }
                 if (superseded) return;
                 throw error;
+            }
+            if (audioSender) {
+                let postReplaceGeneration;
+                try {
+                    postReplaceGeneration = this.micGeneration;
+                } catch (error) {
+                    if (
+                        releaseIfStillOwned() &&
+                        readTeardownField(() => this.audioSender) === audioSender
+                    ) {
+                        runWebRtcTeardownMethod(this, "_clearSenderTrack", { args: [audioSender] });
+                    }
+                    throw error;
+                }
+                if (generation !== postReplaceGeneration) {
+                    if (
+                        releaseIfStillOwned() &&
+                        readTeardownField(() => this.audioSender) === audioSender
+                    ) {
+                        runWebRtcTeardownMethod(this, "_clearSenderTrack", { args: [audioSender] });
+                    }
+                    return;
+                }
             }
         }
     }

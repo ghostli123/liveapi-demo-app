@@ -24994,3 +24994,272 @@ test("connectMicrophone, initiateSession, and LiveFrameSource._attach fall back 
         assert.equal(track.stopped, 1);
     }
 });
+
+test("G3RtcWebRtcManager.completeSession() stops statsInterval on connectTimer setup errors and startMicrophone() releases still-owned micStream on direct micGeneration bumps", async () => {
+    const makeTrack = (kind = "audio") => ({
+        kind,
+        readyState: "live",
+        stopped: 0,
+        stop() {
+            this.stopped++;
+            this.readyState = "ended";
+        },
+        addEventListener() {},
+    });
+    const makeStream = (...tracks) => ({
+        getTracks: () => tracks,
+        getAudioTracks: () => tracks.filter((t) => t.kind === "audio"),
+    });
+
+    // 1a. completeSession() skips reading this.hasConnected when pc.connectionState === "connected".
+    {
+        const activeIntervals = new Set();
+        let nextIntervalId = 1;
+        let hasConnectedReads = 0;
+        const { G3RtcWebRtcManager } = loadScript("live-media-manager.js", ["G3RtcWebRtcManager"], {
+            setInterval: () => {
+                const id = nextIntervalId++;
+                activeIntervals.add(id);
+                return id;
+            },
+            clearInterval: (id) => {
+                activeIntervals.delete(id);
+            },
+            setTimeout: () => 99,
+            clearTimeout() {},
+            document: { getElementById: () => null },
+            console: { log() {}, warn() {}, error() {} },
+        });
+        const rtc = new G3RtcWebRtcManager(null);
+        rtc.pc = {
+            connectionState: "connected",
+            setRemoteDescription: async () => {},
+        };
+        Object.defineProperty(rtc, "hasConnected", {
+            configurable: true,
+            get() {
+                hasConnectedReads++;
+                throw new Error("hasConnected getter boom");
+            },
+        });
+        await assert.doesNotReject(() => rtc.completeSession("v=0\r\n"));
+        assert.equal(hasConnectedReads, 0);
+        assert.equal(activeIntervals.size, 1);
+        assert.equal(rtc.connectTimer, null);
+        rtc.stopStatsPolling();
+        assert.equal(activeIntervals.size, 0);
+    }
+
+    // 1b. completeSession() stops statsInterval (even with a broken stopStatsPolling override) when
+    //     this.hasConnected getter, setTimeout, or this.connectTimer setter throws (including frozen instances).
+    for (const scenario of ["hasConnected-getter", "setTimeout-throw", "connectTimer-setter", "frozen"]) {
+        const activeIntervals = new Set();
+        const activeTimeouts = new Set();
+        let nextIntervalId = 1;
+        let nextTimeoutId = 100;
+        const { G3RtcWebRtcManager } = loadScript("live-media-manager.js", ["G3RtcWebRtcManager"], {
+            setInterval: () => {
+                const id = nextIntervalId++;
+                activeIntervals.add(id);
+                return id;
+            },
+            clearInterval: (id) => {
+                activeIntervals.delete(id);
+            },
+            setTimeout: () => {
+                if (scenario === "setTimeout-throw") {
+                    throw new Error("setTimeout boom");
+                }
+                const id = nextTimeoutId++;
+                activeTimeouts.add(id);
+                return id;
+            },
+            clearTimeout: (id) => {
+                activeTimeouts.delete(id);
+            },
+            document: { getElementById: () => null },
+            console: { log() {}, warn() {}, error() {} },
+        });
+        const rtc = new G3RtcWebRtcManager(null);
+        rtc.pc = {
+            connectionState: "connecting",
+            setRemoteDescription: async () => {},
+        };
+        if (scenario !== "frozen") {
+            rtc.stopStatsPolling = () => {
+                throw new Error("stopStatsPolling override boom");
+            };
+        }
+        if (scenario === "hasConnected-getter") {
+            Object.defineProperty(rtc, "hasConnected", {
+                configurable: true,
+                get() {
+                    throw new Error("hasConnected connecting boom");
+                },
+            });
+            await assert.rejects(() => rtc.completeSession("v=0\r\n"), /hasConnected connecting boom/);
+        } else if (scenario === "setTimeout-throw") {
+            await assert.rejects(() => rtc.completeSession("v=0\r\n"), /setTimeout boom/);
+        } else if (scenario === "connectTimer-setter") {
+            Object.defineProperty(rtc, "connectTimer", {
+                configurable: true,
+                get() {
+                    return null;
+                },
+                set() {
+                    throw new Error("connectTimer setter boom");
+                },
+            });
+            await assert.rejects(() => rtc.completeSession("v=0\r\n"), /connectTimer setter boom/);
+        } else {
+            Object.freeze(rtc);
+            await assert.rejects(() => rtc.completeSession("v=0\r\n"), { name: "TypeError" });
+        }
+        assert.equal(activeIntervals.size, 0, `${scenario}: statsInterval cleared`);
+        assert.equal(activeTimeouts.size, 0, `${scenario}: connectTimer cleared`);
+        assert.equal(rtc.statsInterval, null, `${scenario}: statsInterval field null`);
+    }
+
+    // 2a. startMicrophone() stops and clears micStream when micGeneration bumps directly during
+    //     this.micStream setter without stopMicrophone() running, and skips replaceTrack().
+    {
+        const track = makeTrack("audio");
+        const stream = makeStream(track);
+        let replaced = 0;
+        const { G3RtcWebRtcManager } = loadScript("live-media-manager.js", ["G3RtcWebRtcManager"], {
+            navigator: {
+                mediaDevices: {
+                    getUserMedia: async () => stream,
+                },
+            },
+            console: { log() {}, warn() {}, error() {} },
+        });
+        const rtc = new G3RtcWebRtcManager(null);
+        rtc.audioSender = {
+            replaceTrack: async (nextTrack) => {
+                if (nextTrack) replaced++;
+            },
+        };
+        let storedStream = null;
+        Object.defineProperty(rtc, "micStream", {
+            configurable: true,
+            get() {
+                return storedStream;
+            },
+            set(v) {
+                storedStream = v;
+                if (v) rtc.micGeneration++;
+            },
+        });
+        await assert.doesNotReject(() => rtc.startMicrophone());
+        assert.equal(track.readyState, "ended");
+        assert.equal(track.stopped, 1);
+        assert.equal(rtc.micStream, null);
+        assert.equal(replaced, 0);
+    }
+
+    // 2b. startMicrophone() stops stream without double-stopping when stopMicrophone() already ran
+    //     during onTrackEnded registration, and does not touch a newer replacement micStream.
+    {
+        const track1 = makeTrack("audio");
+        const track2 = makeTrack("audio");
+        const stream1 = makeStream(track1);
+        const stream2 = makeStream(track2);
+        const { G3RtcWebRtcManager } = loadScript("live-media-manager.js", ["G3RtcWebRtcManager"], {
+            navigator: {
+                mediaDevices: {
+                    getUserMedia: async () => stream1,
+                },
+            },
+            console: { log() {}, warn() {}, error() {} },
+        });
+        const rtc = new G3RtcWebRtcManager(null);
+        track1.addEventListener = () => {
+            rtc.stopMicrophone();
+            rtc.micStream = stream2;
+        };
+        await assert.doesNotReject(() => rtc.startMicrophone());
+        assert.equal(track1.stopped, 1);
+        assert.equal(track2.stopped, 0);
+        assert.equal(track2.readyState, "live");
+        assert.equal(rtc.micStream, stream2);
+    }
+
+    // 2c. startMicrophone() releases still-owned micStream and clears audioSender when micGeneration
+    //     bumps directly while awaiting _replaceTrack().
+    {
+        const track = makeTrack("audio");
+        const stream = makeStream(track);
+        const replacedTracks = [];
+        let resolveReplace;
+        const { G3RtcWebRtcManager } = loadScript("live-media-manager.js", ["G3RtcWebRtcManager"], {
+            navigator: {
+                mediaDevices: {
+                    getUserMedia: async () => stream,
+                },
+            },
+            console: { log() {}, warn() {}, error() {} },
+        });
+        const rtc = new G3RtcWebRtcManager(null);
+        rtc.audioSender = {
+            replaceTrack(nextTrack) {
+                replacedTracks.push(nextTrack);
+                if (nextTrack === null) return Promise.resolve();
+                return new Promise((resolve) => {
+                    resolveReplace = resolve;
+                });
+            },
+        };
+        const starting = rtc.startMicrophone();
+        await new Promise((r) => setTimeout(r, 0));
+        // Direct bump without stopMicrophone():
+        rtc.micGeneration++;
+        resolveReplace();
+        await assert.doesNotReject(() => starting);
+        assert.equal(track.readyState, "ended");
+        assert.equal(track.stopped, 1);
+        assert.equal(rtc.micStream, null);
+        // stopMicrophone() on entry clears sender with null, startMicrophone() sends track, then post-replace clears with null.
+        assert.deepEqual(replacedTracks, [null, track, null]);
+    }
+
+    // 2d. startMicrophone() stops still-owned stream and clears audioSender if micGeneration getter
+    //     throws after _replaceTrack() resolves.
+    {
+        const track = makeTrack("audio");
+        const stream = makeStream(track);
+        const replacedTracks = [];
+        const { G3RtcWebRtcManager } = loadScript("live-media-manager.js", ["G3RtcWebRtcManager"], {
+            navigator: {
+                mediaDevices: {
+                    getUserMedia: async () => stream,
+                },
+            },
+            console: { log() {}, warn() {}, error() {} },
+        });
+        const rtc = new G3RtcWebRtcManager(null);
+        let failGen = false;
+        let genVal = 0;
+        Object.defineProperty(rtc, "micGeneration", {
+            configurable: true,
+            get() {
+                if (failGen) throw new Error("post-replace gen boom");
+                return genVal;
+            },
+            set(v) {
+                genVal = v;
+            },
+        });
+        rtc.audioSender = {
+            replaceTrack: async (nextTrack) => {
+                replacedTracks.push(nextTrack);
+                if (nextTrack) failGen = true;
+            },
+        };
+        await assert.rejects(() => rtc.startMicrophone(), /post-replace gen boom/);
+        assert.equal(track.readyState, "ended");
+        assert.equal(track.stopped, 1);
+        assert.equal(rtc.micStream, null);
+        assert.deepEqual(replacedTracks, [null, track, null]);
+    }
+});
