@@ -25263,3 +25263,259 @@ test("G3RtcWebRtcManager.completeSession() stops statsInterval on connectTimer s
         assert.deepEqual(replacedTracks, [null, track, null]);
     }
 });
+
+test("G3RtcWebRtcManager.attachVideoStream() guards direct videoGeneration bumps and silent videoTrack setters", async () => {
+    const makeVideoTrack = (id = "v") => ({
+        id,
+        kind: "video",
+        readyState: "live",
+        addEventListener() {},
+        stop() {
+            this.readyState = "ended";
+        },
+    });
+
+    // 1. Direct videoGeneration bump during videoTrack setter clears still-owned videoTrack
+    //    and skips replaceTrack().
+    {
+        const { G3RtcWebRtcManager } = loadScript("live-media-manager.js", ["G3RtcWebRtcManager"], {
+            console: { log() {}, warn() {}, error() {} },
+        });
+        const rtc = new G3RtcWebRtcManager(null);
+        const replaced = [];
+        rtc.videoSender = {
+            replaceTrack: async (nextTrack) => {
+                replaced.push(nextTrack);
+            },
+        };
+        let storedTrack = null;
+        Object.defineProperty(rtc, "videoTrack", {
+            configurable: true,
+            get() {
+                return storedTrack;
+            },
+            set(v) {
+                storedTrack = v;
+                if (v) rtc.videoGeneration++;
+            },
+        });
+        const track = makeVideoTrack("v1");
+        await assert.doesNotReject(() => rtc.attachVideoStream({ getVideoTracks: () => [track] }));
+        assert.equal(rtc.videoTrack, null);
+        assert.deepEqual(replaced, []);
+    }
+
+    // 2. Throwing videoGeneration getter right after setting videoTrack rolls back still-owned
+    //    videoTrack and skips replaceTrack().
+    {
+        const { G3RtcWebRtcManager } = loadScript("live-media-manager.js", ["G3RtcWebRtcManager"], {
+            console: { log() {}, warn() {}, error() {} },
+        });
+        const rtc = new G3RtcWebRtcManager(null);
+        const replaced = [];
+        rtc.videoSender = {
+            replaceTrack: async (nextTrack) => {
+                replaced.push(nextTrack);
+            },
+        };
+        let genVal = 0;
+        let failGenRead = false;
+        Object.defineProperty(rtc, "videoGeneration", {
+            configurable: true,
+            get() {
+                if (failGenRead) throw new Error("pre-replace gen boom");
+                return genVal;
+            },
+            set(v) {
+                genVal = v;
+                failGenRead = true;
+            },
+        });
+        const track = makeVideoTrack("v2");
+        await assert.rejects(
+            () => rtc.attachVideoStream({ getVideoTracks: () => [track] }),
+            /pre-replace gen boom/
+        );
+        assert.equal(rtc.videoTrack, null);
+        assert.deepEqual(replaced, []);
+    }
+
+    // 3. Silent non-storing videoTrack setter skips replaceTrack() instead of sending an unowned track.
+    {
+        const { G3RtcWebRtcManager } = loadScript("live-media-manager.js", ["G3RtcWebRtcManager"], {
+            console: { log() {}, warn() {}, error() {} },
+        });
+        const rtc = new G3RtcWebRtcManager(null);
+        const replaced = [];
+        rtc.videoSender = {
+            replaceTrack: async (nextTrack) => {
+                replaced.push(nextTrack);
+            },
+        };
+        Object.defineProperty(rtc, "videoTrack", {
+            configurable: true,
+            get() {
+                return null;
+            },
+            set() {},
+        });
+        const track = makeVideoTrack("v3");
+        await assert.doesNotReject(() => rtc.attachVideoStream({ getVideoTracks: () => [track] }));
+        assert.equal(rtc.videoTrack, null);
+        assert.deepEqual(replaced, []);
+    }
+
+    // 4. Direct videoGeneration bump while awaiting _replaceTrack() clears still-owned videoTrack
+    //    and clears videoSender with null.
+    {
+        const { G3RtcWebRtcManager } = loadScript("live-media-manager.js", ["G3RtcWebRtcManager"], {
+            console: { log() {}, warn() {}, error() {} },
+        });
+        const rtc = new G3RtcWebRtcManager(null);
+        const replaced = [];
+        let resolveReplace;
+        rtc.videoSender = {
+            replaceTrack(nextTrack) {
+                replaced.push(nextTrack);
+                if (nextTrack === null) return Promise.resolve();
+                return new Promise((resolve) => {
+                    resolveReplace = resolve;
+                });
+            },
+        };
+        const track = makeVideoTrack("v4");
+        const attaching = rtc.attachVideoStream({ getVideoTracks: () => [track] });
+        await new Promise((r) => setTimeout(r, 0));
+        assert.equal(rtc.videoTrack, track);
+        rtc.videoGeneration++;
+        resolveReplace();
+        await assert.doesNotReject(() => attaching);
+        assert.equal(rtc.videoTrack, null);
+        assert.deepEqual(replaced, [track, null]);
+    }
+
+    // 5. Superseded by detachVideoStream() or a newer attachVideoStream() while awaiting _replaceTrack()
+    //    leaves the newer videoTrack and sender untouched (no extra clear).
+    {
+        const { G3RtcWebRtcManager } = loadScript("live-media-manager.js", ["G3RtcWebRtcManager"], {
+            console: { log() {}, warn() {}, error() {} },
+        });
+        const rtc = new G3RtcWebRtcManager(null);
+        const replaced = [];
+        let resolveFirst;
+        rtc.videoSender = {
+            replaceTrack(nextTrack) {
+                replaced.push(nextTrack);
+                if (nextTrack && nextTrack.id === "first") {
+                    return new Promise((resolve) => {
+                        resolveFirst = resolve;
+                    });
+                }
+                return Promise.resolve();
+            },
+        };
+        const track1 = makeVideoTrack("first");
+        const track2 = makeVideoTrack("second");
+        const first = rtc.attachVideoStream({ getVideoTracks: () => [track1] });
+        const second = rtc.attachVideoStream({ getVideoTracks: () => [track2] });
+        await second;
+        resolveFirst();
+        await first;
+        assert.equal(rtc.videoTrack, track2);
+        assert.deepEqual(replaced, [track1, track2]);
+    }
+
+    // 6. Throwing videoGeneration getter after _replaceTrack() resolves clears still-owned videoTrack
+    //    and clears videoSender before rejecting.
+    {
+        const { G3RtcWebRtcManager } = loadScript("live-media-manager.js", ["G3RtcWebRtcManager"], {
+            console: { log() {}, warn() {}, error() {} },
+        });
+        const rtc = new G3RtcWebRtcManager(null);
+        const replaced = [];
+        let genVal = 0;
+        let failGen = false;
+        Object.defineProperty(rtc, "videoGeneration", {
+            configurable: true,
+            get() {
+                if (failGen) throw new Error("post-replace video gen boom");
+                return genVal;
+            },
+            set(v) {
+                genVal = v;
+            },
+        });
+        rtc.videoSender = {
+            replaceTrack: async (nextTrack) => {
+                replaced.push(nextTrack);
+                if (nextTrack) failGen = true;
+            },
+        };
+        const track = makeVideoTrack("v6");
+        await assert.rejects(
+            () => rtc.attachVideoStream({ getVideoTracks: () => [track] }),
+            /post-replace video gen boom/
+        );
+        assert.equal(rtc.videoTrack, null);
+        assert.deepEqual(replaced, [track, null]);
+    }
+
+    // 7. Direct videoGeneration bump while awaiting _replaceTrack() with a null-track stream
+    //    does not clear a newer track or issue a redundant null clear.
+    {
+        const { G3RtcWebRtcManager } = loadScript("live-media-manager.js", ["G3RtcWebRtcManager"], {
+            console: { log() {}, warn() {}, error() {} },
+        });
+        const rtc = new G3RtcWebRtcManager(null);
+        const replaced = [];
+        let resolveNullReplace;
+        rtc.videoSender = {
+            replaceTrack(nextTrack) {
+                replaced.push(nextTrack);
+                return new Promise((resolve) => {
+                    resolveNullReplace = resolve;
+                });
+            },
+        };
+        const attaching = rtc.attachVideoStream({ getVideoTracks: () => [] });
+        await new Promise((r) => setTimeout(r, 0));
+        rtc.videoGeneration++;
+        resolveNullReplace();
+        await assert.doesNotReject(() => attaching);
+        assert.equal(rtc.videoTrack, null);
+        assert.deepEqual(replaced, [null]);
+    }
+
+    // 8. Overlapping attachVideoStream() calls for the exact same stream/track do not clear
+    //    videoTrack or videoSender when the earlier call resolves after the newer call.
+    {
+        const { G3RtcWebRtcManager } = loadScript("live-media-manager.js", ["G3RtcWebRtcManager"], {
+            console: { log() {}, warn() {}, error() {} },
+        });
+        const rtc = new G3RtcWebRtcManager(null);
+        const replaced = [];
+        let resolveFirst;
+        let callNum = 0;
+        rtc.videoSender = {
+            replaceTrack(nextTrack) {
+                replaced.push(nextTrack);
+                callNum++;
+                if (callNum === 1) {
+                    return new Promise((resolve) => {
+                        resolveFirst = resolve;
+                    });
+                }
+                return Promise.resolve();
+            },
+        };
+        const sameTrack = makeVideoTrack("same");
+        const stream = { getVideoTracks: () => [sameTrack] };
+        const first = rtc.attachVideoStream(stream);
+        const second = rtc.attachVideoStream(stream);
+        await second;
+        resolveFirst();
+        await first;
+        assert.equal(rtc.videoTrack, sameTrack);
+        assert.deepEqual(replaced, [sameTrack, sameTrack]);
+    }
+});

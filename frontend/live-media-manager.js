@@ -3790,6 +3790,9 @@ class G3RtcWebRtcManager {
         this.onSendersDropped = new Set();
         this.videoTrack = null;
         this.videoGeneration = 0;
+        // Internal token distinguishing overlapping attachVideoStream() calls
+        // that attach the same track from a direct videoGeneration bump.
+        this._videoAttachToken = 0;
         this.statsInterval = null;
         /** @type {number | null} */
         this.connectTimer = null;
@@ -4593,10 +4596,55 @@ class G3RtcWebRtcManager {
         const videoTracks = readStreamTracks(stream, "getVideoTracks");
         const track = videoTracks[0] || null;
         const generation = ++this.videoGeneration;
+        const attachToken = (readTeardownField(() => this._videoAttachToken) || 0) + 1;
+        writeTeardownField(() => {
+            this._videoAttachToken = attachToken;
+        });
         // Remembered so a renegotiated session (resumption) keeps sending it.
         this.videoTrack = track;
+        /**
+         * Clears this call's track if videoGeneration changed without
+         * detachVideoStream() or a newer attachVideoStream() taking over
+         * (e.g. a direct videoGeneration bump).
+         * @returns {boolean} True when this call owned and cleared `this.videoTrack`.
+         */
+        const releaseIfStillOwned = () => {
+            if (!track) return false;
+            if (readTeardownField(() => this._videoAttachToken) !== attachToken) {
+                return false;
+            }
+            let ownedTrack;
+            try {
+                ownedTrack = this.videoTrack;
+            } catch {
+                return false;
+            }
+            if (ownedTrack === track) {
+                writeTeardownField(() => {
+                    this.videoTrack = null;
+                });
+                return true;
+            }
+            return false;
+        };
+        let currentGeneration;
         try {
-            const videoSender = this.videoSender;
+            currentGeneration = this.videoGeneration;
+        } catch (error) {
+            releaseIfStillOwned();
+            throw error;
+        }
+        if (generation !== currentGeneration) {
+            releaseIfStillOwned();
+            return;
+        }
+        if (this.videoTrack !== track) {
+            return;
+        }
+        /** @type {RTCRtpSender | null} */
+        let videoSender;
+        try {
+            videoSender = this.videoSender;
             if (videoSender) {
                 await this._replaceTrack(videoSender, track);
             }
@@ -4616,6 +4664,29 @@ class G3RtcWebRtcManager {
                 // Best effort; still surface the attach error below.
             }
             throw error;
+        }
+        if (videoSender) {
+            let postReplaceGeneration;
+            try {
+                postReplaceGeneration = this.videoGeneration;
+            } catch (error) {
+                if (
+                    releaseIfStillOwned() &&
+                    readTeardownField(() => this.videoSender) === videoSender
+                ) {
+                    runWebRtcTeardownMethod(this, "_clearSenderTrack", { args: [videoSender] });
+                }
+                throw error;
+            }
+            if (generation !== postReplaceGeneration) {
+                if (
+                    releaseIfStillOwned() &&
+                    readTeardownField(() => this.videoSender) === videoSender
+                ) {
+                    runWebRtcTeardownMethod(this, "_clearSenderTrack", { args: [videoSender] });
+                }
+                return;
+            }
         }
     }
 
