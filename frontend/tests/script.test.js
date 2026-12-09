@@ -24068,3 +24068,138 @@ test("setAppState() enforces strict writes in setAvatarImage, handleFcFileInputC
     }
     assert.deepEqual(unhandled, []);
 });
+
+test("handleSessionResumptionReconnect() ends the session and reports errors when resume() fails pre-prepare or without ending the session", async () => {
+    const unhandled = [];
+    const onUnhandled = (reason) => unhandled.push(reason);
+    process.on("unhandledRejection", onUnhandled);
+    try {
+        // 1. Frozen real GeminiLiveAPI during handleSessionResumptionReconnect() (582-F1):
+        //    resume() reports via onErrorMessage -> endSession(), closing audio/mic and showing one dialog.
+        {
+            const { GeminiLiveAPI } = loadScript("gemini-live-api.js", ["GeminiLiveAPI"], {
+                WebSocket: class {
+                    static CONNECTING = 0;
+                    static OPEN = 1;
+                    static CLOSED = 3;
+                    constructor() {
+                        this.readyState = 1;
+                    }
+                    send() {}
+                    close() {}
+                },
+                setTimeout: () => 1,
+                clearTimeout() {},
+                setInterval: () => 1,
+                clearInterval() {},
+            });
+            const app = loadApp({
+                GeminiLiveAPI,
+                getAvatarVideoElement: () => null,
+            });
+            const api = app.context.AppState.geminiLiveApi;
+            api.transportMode = "websocket";
+            api.enableSessionResumption = true;
+            api.latestResumptionHandle = "h-resume-frozen";
+            api.webSocket = { readyState: 1, close() {}, send() {} };
+
+            let audioClosed = 0;
+            let micDisconnected = 0;
+            app.context.AppState.liveAudioOutputManager = { close() { audioClosed++; } };
+            app.context.AppState.liveAudioInputManager = { disconnectMicrophone() { micDisconnected++; } };
+            const dialogs = [];
+            const origShowModal = app.context.AppUI.showModal;
+            app.context.AppUI.showModal = (msg) => {
+                dialogs.push(msg);
+                return origShowModal.call(app.context.AppUI, msg);
+            };
+            const chat = [];
+            app.element("text-chat").appendChild = (line) => chat.push([line.className, line.textContent]);
+
+            app.context.setAppStatus("connected");
+            Object.freeze(api);
+
+            await assert.doesNotReject(() => app.context.handleSessionResumptionReconnect());
+
+            assert.equal(app.element("connecting").hidden, true, "UI leaves connecting");
+            assert.equal(app.element("disconnected").hidden, false, "UI enters disconnected");
+            assert.equal(audioClosed, 1, "audio output closed");
+            assert.equal(micDisconnected, 1, "mic disconnected");
+            assert.equal(dialogs.length, 1, "error modal shown once (no duplicate)");
+            assert.match(dialogs[0], /^Could not resume the session: /);
+            assert.equal(
+                chat.filter(([cls, text]) => cls.includes("chat-error") && /^Could not resume the session: /.test(text)).length,
+                1,
+                "error posted to chat once"
+            );
+        }
+
+        // 2. Custom/hostile api.resume() rejecting without calling onErrorMessage (and broken onErrorMessage)
+        //    still ends the session, closes media managers, and reports the failure.
+        for (const mode of ["silent-reject", "null-onErrorMessage", "throwing-api-getter"]) {
+            const app = loadFunctionCalls();
+            let audioClosed = 0;
+            let micDisconnected = 0;
+            app.context.AppState.liveAudioOutputManager = { close() { audioClosed++; } };
+            app.context.AppState.liveAudioInputManager = { disconnectMicrophone() { micDisconnected++; } };
+            app.api.latestResumptionHandle = "h-fallback";
+            if (mode === "null-onErrorMessage") {
+                app.api.onErrorMessage = null;
+            }
+            const realApi = app.api;
+            app.api.resume = async () => {
+                if (mode === "throwing-api-getter") {
+                    Object.defineProperty(app.context.AppState, "geminiLiveApi", {
+                        configurable: true,
+                        get() {
+                            throw new Error("AppState.geminiLiveApi getter boom");
+                        },
+                    });
+                }
+                throw new Error(`resume rejected (${mode})`);
+            };
+            app.context.setAppStatus("connected");
+
+            await assert.doesNotReject(() => app.context.handleSessionResumptionReconnect(), mode);
+
+            assert.equal(app.element("connecting").hidden, true, `${mode}: UI leaves connecting`);
+            assert.equal(app.element("disconnected").hidden, false, `${mode}: UI enters disconnected`);
+            assert.equal(audioClosed, 1, `${mode}: audio output closed`);
+            assert.equal(micDisconnected, 1, `${mode}: mic disconnected`);
+            assert.match(
+                app.element("dialogMessage").textContent,
+                new RegExp(`Could not resume the session: resume rejected \\(${mode}\\)`),
+                `${mode}: modal shows error`
+            );
+            assert.ok(
+                app.chat.some((line) => line.includes(`Could not resume the session: resume rejected (${mode})`)),
+                `${mode}: chat shows error`
+            );
+            assert.ok(realApi);
+        }
+
+        // 3. When endSession() runs while resume() is in flight and resume() then rejects,
+        //    handleSessionResumptionReconnect() does not double-end or show a stale dialog.
+        {
+            const app = loadFunctionCalls();
+            const deferred = Promise.withResolvers();
+            app.api.latestResumptionHandle = "h-superseded";
+            app.api.resume = () => deferred.promise;
+            const dialogs = [];
+            app.context.AppUI.showModal = (msg) => dialogs.push(msg);
+
+            app.context.setAppStatus("connected");
+            const pending = app.context.handleSessionResumptionReconnect();
+            app.context.endSession();
+            app.element("dialogMessage").textContent = "";
+            deferred.reject(new Error("late resume rejection"));
+            await assert.doesNotReject(() => pending);
+
+            assert.deepEqual(dialogs, [], "no stale error dialog after user disconnected");
+            assert.equal(app.element("disconnected").hidden, false);
+        }
+    } finally {
+        process.off("unhandledRejection", onUnhandled);
+    }
+    assert.deepEqual(unhandled, []);
+});

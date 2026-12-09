@@ -16488,3 +16488,163 @@ test("updateBandwidthUsage() isolates throwing, missing, and non-function setInt
         assert.equal(api.intervalId, 0);
     }
 });
+
+test("resume() pre-prepare failures clear idleTimer, report via _reportError, and preserve the original rejection", async () => {
+    // 1. Frozen instance, throwing setters (webSocket/sessionId/connectAttempt), and throwing setResumption()
+    //    all clear idleTimer, report "Could not resume the session: ..." after tearing down resources, and reject.
+    const cases = [
+        {
+            label: "frozen api",
+            setup(api) {
+                Object.freeze(api);
+            },
+            matches: (err) => err && err.name === "TypeError",
+        },
+        {
+            label: "throwing sessionId setter",
+            setup(api) {
+                const err = new Error("sessionId setter failed");
+                Object.defineProperty(api, "sessionId", {
+                    configurable: true,
+                    get() {
+                        return "old-sess-pre";
+                    },
+                    set() {
+                        throw err;
+                    },
+                });
+                return err;
+            },
+            matches: (err, expected) => err === expected,
+        },
+        {
+            label: "throwing connectAttempt setter",
+            setup(api) {
+                const err = new Error("connectAttempt setter failed");
+                Object.defineProperty(api, "connectAttempt", {
+                    configurable: true,
+                    get() {
+                        return 1;
+                    },
+                    set() {
+                        throw err;
+                    },
+                });
+                return err;
+            },
+            matches: (err, expected) => err === expected,
+        },
+        {
+            label: "throwing setResumption",
+            setup(api) {
+                const err = new Error("setResumption failed");
+                api.setResumption = () => {
+                    throw err;
+                };
+                return err;
+            },
+            matches: (err, expected) => err === expected,
+        },
+    ];
+
+    for (const { label, setup, matches } of cases) {
+        const clearedTimeouts = [];
+        const clearedIntervals = [];
+        const { GeminiLiveAPI: Api } = loadScript("gemini-live-api.js", ["GeminiLiveAPI"], {
+            WebSocket: class {
+                static CONNECTING = 0;
+                static OPEN = 1;
+                static CLOSED = 3;
+            },
+            setTimeout: () => 99,
+            clearTimeout: (id) => clearedTimeouts.push(id),
+            setInterval: () => 88,
+            clearInterval: (id) => clearedIntervals.push(id),
+        });
+        const api = new Api("ws://x/ws", "/api/control", "/api/post_endpoint");
+        api.sessionId = "old-sess-pre";
+        api.transportMode = "websocket";
+        const events = [];
+        const oldWs = {
+            readyState: 0,
+            onopen() {},
+            onmessage() {},
+            onclose() {},
+            onerror() {},
+            close(code) {
+                events.push(`ws.close:${code}`);
+            },
+        };
+        api.webSocket = oldWs;
+        api.setupTimer = 11;
+        api.idleTimer = 22;
+        api.intervalId = 33;
+        api.webRtcManager = {
+            close(opts) {
+                events.push(`rtc.close:${Boolean(opts && opts.keepLocalMedia)}`);
+            },
+        };
+        const prevController = new AbortController();
+        api.prepareController = prevController;
+        api.abandonSession = (id) => events.push(`abandon:${id}`);
+        const errors = [];
+        api.onErrorMessage = (msg) => {
+            events.push("onErrorMessage");
+            errors.push(msg);
+        };
+
+        const expectedErr = setup(api);
+        await assert.rejects(() => api.resume("h-pre"), (err) => matches(err, expectedErr), label);
+
+        assert.ok(clearedTimeouts.includes(11), `${label}: setupTimer cleared`);
+        assert.ok(clearedTimeouts.includes(22), `${label}: idleTimer cleared`);
+        assert.ok(clearedIntervals.includes(33), `${label}: bandwidth interval cleared`);
+        assert.equal(prevController.signal.aborted, true, `${label}: prepareController aborted`);
+        assert.equal(errors.length, 1, `${label}: reported once`);
+        assert.match(errors[0], /^Could not resume the session: /, `${label}: error prefix`);
+        assert.equal(events[events.length - 1], "onErrorMessage", `${label}: reported after teardown`);
+        assert.ok(events.includes("ws.close:1000"), `${label}: old socket closed`);
+        assert.ok(events.includes("abandon:old-sess-pre"), `${label}: connecting session abandoned`);
+    }
+
+    // 2. Hostile clearIdleTimer and _reportError overrides fall back to prototype without masking the original error.
+    for (const mode of ["throw", "getter", "null"]) {
+        const clearedTimeouts = [];
+        const { GeminiLiveAPI: Api } = loadScript("gemini-live-api.js", ["GeminiLiveAPI"], {
+            WebSocket: class {
+                static CONNECTING = 0;
+                static OPEN = 1;
+                static CLOSED = 3;
+            },
+            clearTimeout: (id) => clearedTimeouts.push(id),
+            clearInterval: () => {},
+        });
+        const api = new Api("ws://x/ws", "/api/control", "/api/post_endpoint");
+        api.idleTimer = 44;
+        const errors = [];
+        api.onErrorMessage = (msg) => errors.push(msg);
+        const origErr = new Error(`resume orig (${mode})`);
+        api.setResumption = () => {
+            throw origErr;
+        };
+        for (const helper of ["clearIdleTimer", "_reportError"]) {
+            if (mode === "throw") {
+                api[helper] = () => {
+                    throw new Error(`${helper} override boom`);
+                };
+            } else if (mode === "getter") {
+                Object.defineProperty(api, helper, {
+                    configurable: true,
+                    get() {
+                        throw new Error(`${helper} getter boom`);
+                    },
+                });
+            } else {
+                api[helper] = null;
+            }
+        }
+        await assert.rejects(() => api.resume("h-hostile"), (err) => err === origErr, mode);
+        assert.ok(clearedTimeouts.includes(44), `${mode}: prototype clearIdleTimer ran`);
+        assert.deepEqual(errors, [`Could not resume the session: resume orig (${mode})`], `${mode}: prototype _reportError ran`);
+    }
+});

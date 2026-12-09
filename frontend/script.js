@@ -2463,6 +2463,7 @@ async function handleSessionResumptionReconnect() {
     const api = /** @type {GeminiLiveAPI | null | undefined} */ (readProp(AppState, "geminiLiveApi"));
     if (!api) return;
 
+    const sessionAtStart = endSessionCount;
     let resumeFn;
     let resumptionHandle;
     try {
@@ -2527,8 +2528,24 @@ async function handleSessionResumptionReconnect() {
     try {
         await resumeFn.call(api, resumptionHandle);
     } catch (error) {
-        // resume() already reported the error and ended the session.
+        // resume() normally reports the error and ends the session via
+        // onErrorMessage(); if it rejected without ending the session (e.g.
+        // non-function/throwing onErrorMessage, custom resume(), or a pre-try
+        // throw), end the session and report the failure so the UI never
+        // sticks in "connecting".
         console.error("Session resumption failed: ", error);
+        let apiReplaced = false;
+        try {
+            apiReplaced = AppState.geminiLiveApi !== api;
+        } catch {
+            // Best effort; still recover the stuck UI if AppState.geminiLiveApi throws.
+        }
+        if (endSessionCount === sessionAtStart && !apiReplaced) {
+            const message = `Could not resume the session: ${errorReason(error)}`;
+            endSession();
+            runCleanupStep("report resume error in chat", () => newErrorMessage(message));
+            AppUI.showModal(message);
+        }
     }
 }
 

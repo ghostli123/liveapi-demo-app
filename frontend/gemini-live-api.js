@@ -754,7 +754,7 @@ function recordWebRtcClose(instance) {
  * Invokes the prototype fallback of a teardown or bandwidth helper directly,
  * without re-invoking an instance override that already threw.
  * @param {GeminiLiveAPI} instance
- * @param {"clearSetupTimer" | "stopUpdateBandwidthUsage" | "clearIdleTimer" | "_closeWebRtcManager" | "cancelPrepare" | "_setBandwidthText" | "_teardownSession" | "disconnect" | "abandonSession"} methodName
+ * @param {"clearSetupTimer" | "stopUpdateBandwidthUsage" | "clearIdleTimer" | "_closeWebRtcManager" | "cancelPrepare" | "_setBandwidthText" | "_teardownSession" | "disconnect" | "abandonSession" | "_reportError"} methodName
  * @param {unknown[]} args
  * @returns {boolean} Whether the prototype fallback ran without throwing.
  */
@@ -778,7 +778,7 @@ function runGeminiTeardownFallback(instance, methodName, ...args) {
  * function, or throws, so remaining teardown, bandwidth updates, and error
  * reporting still run.
  * @param {GeminiLiveAPI} instance
- * @param {"clearSetupTimer" | "stopUpdateBandwidthUsage" | "clearIdleTimer" | "_closeWebRtcManager" | "cancelPrepare" | "_setBandwidthText" | "_teardownSession" | "disconnect" | "abandonSession"} methodName
+ * @param {"clearSetupTimer" | "stopUpdateBandwidthUsage" | "clearIdleTimer" | "_closeWebRtcManager" | "cancelPrepare" | "_setBandwidthText" | "_teardownSession" | "disconnect" | "abandonSession" | "_reportError"} methodName
  * @param {unknown[]} args
  * @returns {boolean} Whether the helper or its prototype fallback ran without throwing.
  */
@@ -1680,10 +1680,12 @@ class GeminiLiveAPI {
             }
         };
         // A new session ID keeps the backend from mixing up the two connections.
-        const sessionId = randomId();
+        /** @type {string} */
+        let sessionId;
         /** @type {number} */
         let attempt;
         try {
+            sessionId = randomId();
             this.webSocket = null;
             this.isSetupComplete = false;
             failedTeardownStep = "clearSetupTimer";
@@ -1741,8 +1743,14 @@ class GeminiLiveAPI {
             if (!cancelledPrepare) {
                 finishTeardownStep("cancelPrepare");
             }
+            runGeminiTeardownMethod(this, "clearIdleTimer");
             abandonOldIfConnecting();
             GeminiLiveAPI._closeWebSocketQuietly(oldWebSocket);
+            runGeminiTeardownMethod(
+                this,
+                "_reportError",
+                `Could not resume the session: ${formatErrorReason(error)}`
+            );
             throw error;
         }
         abandonOldIfConnecting();
