@@ -15820,3 +15820,202 @@ test("fallBackToWebSocketMedia() isolates updateBandwidthUsage() failures withou
         assert.deepEqual(clearedIntervals, [0]);
     }
 });
+
+test("takeAutoResume(), noteActivity(), and startIdleTimer() guard throwing, missing, and non-finite performance.now()", () => {
+    const makeClockHarness = (perfSetup) => {
+        const timers = [];
+        const ctx = loadScript("gemini-live-api.js", ["GeminiLiveAPI", "globalThis"], {
+            setTimeout: (fn, ms) => {
+                const entry = { fn, ms, cleared: false };
+                timers.push(entry);
+                return timers.length;
+            },
+            clearTimeout: (id) => {
+                if (timers[id - 1]) timers[id - 1].cleared = true;
+            },
+            setInterval: () => 1,
+            clearInterval: () => {},
+            performance: undefined,
+        });
+        perfSetup(ctx.globalThis);
+        return { Api: ctx.GeminiLiveAPI, timers };
+    };
+
+    // 1. Single bound lookup: globalThis.performance and performance.now are each read once per call
+    //    and called with performance as `this`.
+    {
+        let perfGets = 0;
+        let nowGets = 0;
+        let boundMatches = 0;
+        let currentNow = 10000;
+        const { Api, timers } = makeClockHarness((g) => {
+            const perfObj = {};
+            Object.defineProperty(perfObj, "now", {
+                configurable: true,
+                get() {
+                    nowGets++;
+                    return function () {
+                        if (this === perfObj) boundMatches++;
+                        return currentNow;
+                    };
+                },
+            });
+            Object.defineProperty(g, "performance", {
+                configurable: true,
+                get() {
+                    perfGets++;
+                    return perfObj;
+                },
+            });
+        });
+        const api = new Api("ws://x/ws", "/api/control", "/api/post_endpoint");
+        assert.equal(api.takeAutoResume(), true);
+        assert.equal(perfGets, 1);
+        assert.equal(nowGets, 1);
+        assert.equal(boundMatches, 1);
+
+        currentNow = 12000;
+        api.noteActivity();
+        assert.equal(api.lastActivityAt, 12000);
+        assert.equal(perfGets, 2);
+        assert.equal(nowGets, 2);
+        assert.equal(boundMatches, 2);
+
+        currentNow = 13000;
+        api.idleTimeoutMs = 5000;
+        api.startIdleTimer({ keepActivity: true });
+        assert.equal(timers.length, 1);
+        assert.equal(timers[0].ms, 4000);
+        assert.equal(perfGets, 3);
+        assert.equal(nowGets, 3);
+        assert.equal(boundMatches, 3);
+
+        currentNow = 14000;
+        timers[0].fn();
+        assert.equal(timers.length, 2);
+        assert.equal(timers[1].ms, 3000);
+        assert.equal(perfGets, 4);
+        assert.equal(nowGets, 4);
+        assert.equal(boundMatches, 4);
+    }
+
+    // 2. takeAutoResume() and goAwayAction() fail closed (return false / "limited") without throwing
+    //    when performance or performance.now is missing, non-function, throws, or returns a non-finite/non-number value.
+    const badClockCases = [
+        ["missing-performance", (g) => { g.performance = undefined; }],
+        ["null-performance", (g) => { g.performance = null; }],
+        ["throwing-performance-getter", (g) => {
+            Object.defineProperty(g, "performance", {
+                configurable: true,
+                get() {
+                    throw new Error("performance getter boom");
+                },
+            });
+        }],
+        ["non-function-now", (g) => { g.performance = { now: "not-a-fn" }; }],
+        ["throwing-now-getter", (g) => {
+            g.performance = {};
+            Object.defineProperty(g.performance, "now", {
+                configurable: true,
+                get() {
+                    throw new Error("now getter boom");
+                },
+            });
+        }],
+        ["throwing-now-call", (g) => {
+            g.performance = {
+                now() {
+                    throw new Error("now call boom");
+                },
+            };
+        }],
+        ["nan-now", (g) => { g.performance = { now: () => NaN }; }],
+        ["pos-inf-now", (g) => { g.performance = { now: () => Infinity }; }],
+        ["neg-inf-now", (g) => { g.performance = { now: () => -Infinity }; }],
+        ["string-now", (g) => { g.performance = { now: () => "1000" }; }],
+    ];
+
+    for (const [label, setup] of badClockCases) {
+        const { Api } = makeClockHarness(setup);
+        const api = new Api("ws://x/ws", "/api/control", "/api/post_endpoint");
+        api.setResumption(true, "handle-1");
+        api.latestResumptionHandle = "handle-1";
+        api.autoResumeTimes = [1000];
+        assert.equal(api.takeAutoResume(), false, `${label}: takeAutoResume`);
+        assert.deepEqual(plain(api.autoResumeTimes), [1000], `${label}: preserves autoResumeTimes`);
+        assert.equal(api.goAwayAction(), "limited", `${label}: goAwayAction`);
+    }
+
+    // 3. noteActivity() sets lastActivityAt = null (not NaN/throw) on broken/non-finite clocks,
+    //    and startIdleTimer() does not throw when idleTimeoutMs is 0 (idle off) or > 0 (idle on).
+    for (const [label, setup] of badClockCases) {
+        const { Api, timers } = makeClockHarness(setup);
+        const api = new Api("ws://x/ws", "/api/control", "/api/post_endpoint");
+        api.lastActivityAt = 5000;
+        assert.doesNotThrow(() => api.noteActivity(), `${label}: noteActivity`);
+        assert.equal(api.lastActivityAt, null, `${label}: lastActivityAt cleared to null`);
+
+        // Idle timeout disabled (0): startIdleTimer() must not throw and arms no timer.
+        api.idleTimeoutMs = 0;
+        assert.doesNotThrow(() => api.startIdleTimer(), `${label}: startIdleTimer(0)`);
+        assert.equal(api.idleTimer, null, `${label}: no timer when idle off`);
+        assert.equal(timers.length, 0, `${label}: zero scheduled timers when idle off`);
+
+        // Idle timeout enabled with keepActivity: true and a prior finite lastActivityAt:
+        // must fall back to idleTimeoutMs instead of scheduling NaN (0 ms) or throwing.
+        api.lastActivityAt = 5000;
+        api.idleTimeoutMs = 30000;
+        assert.doesNotThrow(() => api.startIdleTimer({ keepActivity: true }), `${label}: startIdleTimer(keepActivity)`);
+        assert.equal(timers.length, 1, `${label}: armed one timer`);
+        assert.equal(timers[0].ms, 30000, `${label}: fell back to full idleTimeoutMs`);
+
+        // check() under a broken/non-finite clock must re-arm for currentIdleTimeoutMs instead of
+        // disconnecting an active session as idle or reporting a timer error.
+        const idleMessages = [];
+        const errors = [];
+        api.onIdleTimeout = (msg) => idleMessages.push(msg);
+        api.onErrorMessage = (msg) => errors.push(msg);
+        assert.doesNotThrow(() => timers[0].fn(), `${label}: check()`);
+        assert.deepEqual(idleMessages, [], `${label}: no false idle disconnect`);
+        assert.deepEqual(errors, [], `${label}: no error reported`);
+        assert.equal(timers.length, 2, `${label}: check() re-armed`);
+        assert.equal(timers[1].ms, 30000, `${label}: check() re-armed with full idleTimeoutMs`);
+    }
+
+    // 4. Recovery once the clock becomes finite again: check() resumes normal countdown and expires
+    //    only after the full idle window elapses.
+    {
+        let currentNow = NaN;
+        const { Api, timers } = makeClockHarness((g) => {
+            g.performance = { now: () => currentNow };
+        });
+        const api = new Api("ws://x/ws", "/api/control", "/api/post_endpoint");
+        const idleMessages = [];
+        api.onIdleTimeout = (msg) => idleMessages.push(msg);
+        api.idleTimeoutMs = 10000;
+        api.startIdleTimer();
+        assert.equal(api.lastActivityAt, null);
+        assert.equal(timers.length, 1);
+        assert.equal(timers[0].ms, 10000);
+
+        // First check while clock is still NaN: re-arms without disconnecting.
+        timers[0].fn();
+        assert.deepEqual(idleMessages, []);
+        assert.equal(timers.length, 2);
+        assert.equal(timers[1].ms, 10000);
+
+        // Clock recovers and activity occurs; countdown then works normally and expires at 10 s.
+        currentNow = 50000;
+        api.noteActivity();
+        assert.equal(api.lastActivityAt, 50000);
+        currentNow = 54000;
+        timers[1].fn();
+        assert.deepEqual(idleMessages, []);
+        assert.equal(timers.length, 3);
+        assert.equal(timers[2].ms, 6000);
+
+        currentNow = 60000;
+        timers[2].fn();
+        assert.deepEqual(idleMessages, ["Disconnected after 10 seconds without activity."]);
+    }
+});

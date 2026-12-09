@@ -422,6 +422,24 @@ function randomId() {
 }
 
 /**
+ * Reads `performance.now()` safely with single bound lookups, returning `NaN`
+ * when `performance` or `performance.now` is missing, non-function, throws, or
+ * returns a non-number.
+ * @returns {number}
+ */
+function readApiPerformanceNow() {
+    try {
+        const perf = globalThis.performance;
+        const nowFn = perf && perf.now;
+        if (typeof nowFn !== "function") return NaN;
+        const now = nowFn.call(perf);
+        return typeof now === "number" ? now : NaN;
+    } catch {
+        return NaN;
+    }
+}
+
+/**
  * Extracts a trimmed error detail from a failed JSON response body, falling
  * back to `statusText`. Handles string `error` values and nested
  * `{ error: { message, status } }` objects, ignoring blank or non-string fields.
@@ -1586,7 +1604,11 @@ class GeminiLiveAPI {
      * @returns {boolean} Whether another automatic resume is allowed now.
      */
     takeAutoResume() {
-        const now = performance.now();
+        const now = readApiPerformanceNow();
+        if (!Number.isFinite(now)) {
+            // Cannot measure the sliding window; fail closed against reconnect loops.
+            return false;
+        }
         const rawTimes = readErrorProp(this, "autoResumeTimes");
         const times = isSafeArray(rawTimes) ? safeArrayItems(rawTimes) : [];
         const recent = times.filter(
@@ -1973,7 +1995,8 @@ class GeminiLiveAPI {
      * postpones the idle timeout.
      */
     noteActivity() {
-        this.lastActivityAt = performance.now();
+        const now = readApiPerformanceNow();
+        this.lastActivityAt = Number.isFinite(now) ? now : null;
     }
 
     /**
@@ -2047,7 +2070,11 @@ class GeminiLiveAPI {
                 currentIdleTimeoutMs = this.idleTimeoutMs;
                 if (!(currentIdleTimeoutMs > 0) || !Number.isFinite(currentIdleTimeoutMs)) return;
                 const currentLastActivityAt = this.lastActivityAt;
-                const now = performance.now();
+                const now = readApiPerformanceNow();
+                if (!Number.isFinite(now)) {
+                    arm(currentIdleTimeoutMs);
+                    return;
+                }
                 const last =
                     typeof currentLastActivityAt === "number" && Number.isFinite(currentLastActivityAt)
                         ? currentLastActivityAt
@@ -2070,9 +2097,11 @@ class GeminiLiveAPI {
             stopSession();
             this._reportIdleTimeout(message);
         };
-        const left = hasActivity
-            ? /** @type {number} */ (lastActivityAt) + idleTimeoutMs - performance.now()
-            : idleTimeoutMs;
+        const now = hasActivity ? readApiPerformanceNow() : NaN;
+        const left =
+            hasActivity && Number.isFinite(now)
+                ? /** @type {number} */ (lastActivityAt) + idleTimeoutMs - now
+                : idleTimeoutMs;
         arm(left);
     }
 
