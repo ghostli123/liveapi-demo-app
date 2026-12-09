@@ -3178,6 +3178,9 @@ class GeminiLiveAPI {
         const controller = new AbortController();
         let timedOut = false;
         let callerAborted = false;
+        let hasAbortError = false;
+        /** @type {unknown} */
+        let abortError = undefined;
         /** @type {ReturnType<typeof setTimeout> | null} */
         let timer = null;
         const clearTimer = () => {
@@ -3194,27 +3197,43 @@ class GeminiLiveAPI {
         const forwardAbort = () => {
             callerAborted = true;
             clearTimer();
-            controller.abort(readErrorProp(signal, "reason"));
+            try {
+                controller.abort(readErrorProp(signal, "reason"));
+            } catch (err) {
+                if (!hasAbortError) {
+                    hasAbortError = true;
+                    abortError = err;
+                }
+            }
         };
         let removeAbortListener = () => {};
-        if (isSignalAborted(signal)) {
-            forwardAbort();
-        } else {
-            removeAbortListener = listenForAbort(signal, forwardAbort);
+        try {
             if (isSignalAborted(signal)) {
                 forwardAbort();
-                removeAbortListener();
+            } else {
+                removeAbortListener = listenForAbort(signal, forwardAbort);
+                if (!callerAborted && isSignalAborted(signal)) {
+                    forwardAbort();
+                }
+                if (callerAborted) {
+                    removeAbortListener();
+                }
             }
-        }
-        try {
             if (hasTimeout && !callerAborted) {
                 timer = setTimeout(() => {
                     timer = null;
                     if (!callerAborted) {
                         timedOut = true;
-                        controller.abort();
+                        try {
+                            controller.abort();
+                        } catch {
+                            // Best effort; avoid an uncaught timer callback throw.
+                        }
                     }
                 }, effectiveTimeoutMs);
+            }
+            if (hasAbortError) {
+                throw abortError;
             }
             return await this.fetchJson(url, data, controller.signal);
         } catch (error) {
@@ -3428,6 +3447,7 @@ class GeminiLiveAPI {
                     throw Object.assign(new Error("cancelled"), { cancelled: true, timeouts });
                 }
                 console.warn(`POST ${url} failed (${formatErrorReason(error)}); retrying...`);
+                let backoffFailed = false;
                 await /** @type {Promise<void>} */ (
                     new Promise((resolve) => {
                         if (isSignalAborted(signal)) {
@@ -3455,7 +3475,14 @@ class GeminiLiveAPI {
                             resolve();
                         };
                         const onAbort = () => settle(true);
-                        timer = setTimeout(() => settle(false), retryBackoffMs(attempt));
+                        try {
+                            timer = setTimeout(() => settle(false), retryBackoffMs(attempt));
+                        } catch {
+                            backoffFailed = true;
+                            settled = true;
+                            resolve();
+                            return;
+                        }
                         removeAbortListener = listenForAbort(signal, onAbort);
                         if (settled) {
                             removeAbortListener();
@@ -3464,6 +3491,16 @@ class GeminiLiveAPI {
                         }
                     })
                 );
+                if (backoffFailed) {
+                    if (!checkCurrent() || isSignalAborted(signal)) {
+                        throw Object.assign(new Error("cancelled"), { cancelled: true, timeouts });
+                    }
+                    throw withTimeouts(error, {
+                        cancelled: false,
+                        status,
+                        serializationError: isSerializationError,
+                    });
+                }
             }
         }
     }

@@ -16019,3 +16019,335 @@ test("takeAutoResume(), noteActivity(), and startIdleTimer() guard throwing, mis
         assert.deepEqual(idleMessages, ["Disconnected after 10 seconds without activity."]);
     }
 });
+
+test("sendPostRequest() cleans up abort listeners on forwardAbort() throws and postWithRetry() guards backoff setTimeout()", async () => {
+    // 1a. Signal aborts between listenForAbort() and the follow-up isSignalAborted() check
+    //     while controller.abort() throws: listener is still removed and fetch() is skipped.
+    {
+        let reads = 0;
+        let added = 0;
+        let removed = 0;
+        let fetchCalls = 0;
+        const timers = [];
+        const signal = {
+            get aborted() {
+                reads++;
+                return reads >= 2;
+            },
+            reason: "late-cancel",
+            addEventListener() {
+                added++;
+            },
+            removeEventListener() {
+                removed++;
+            },
+        };
+        class ThrowingAbortController {
+            constructor() {
+                this.signal = { aborted: false };
+            }
+            abort() {
+                throw new Error("abort boom");
+            }
+        }
+        const ctx = loadScript("gemini-live-api.js", ["GeminiLiveAPI"], {
+            AbortController: ThrowingAbortController,
+            fetch: async () => {
+                fetchCalls++;
+                return { ok: true, status: 200, json: async () => ({ ok: true }) };
+            },
+            setTimeout: (fn, ms) => {
+                timers.push({ fn, ms, cleared: false });
+                return timers.length;
+            },
+            clearTimeout: (id) => {
+                if (timers[id - 1]) timers[id - 1].cleared = true;
+            },
+        });
+        const api = new ctx.GeminiLiveAPI("ws://x/ws", "/api/control", "/api/post_endpoint");
+        await assert.rejects(
+            () => api.sendPostRequest("/api/control", { command: "connect" }, { signal, timeoutMs: 15000 }),
+            { message: "abort boom" }
+        );
+        assert.equal(added, 1);
+        assert.equal(removed, 1);
+        assert.equal(timers.length, 0);
+        assert.equal(fetchCalls, 0);
+    }
+
+    // 1b. Signal fires abort synchronously inside addEventListener() while controller.abort()
+    //     throws (including falsy null): remover is returned and invoked, fetch() is skipped.
+    for (const thrown of [new Error("sync abort boom"), null]) {
+        let added = 0;
+        let removed = 0;
+        let fetchCalls = 0;
+        const signal = {
+            aborted: false,
+            addEventListener(_ev, fn) {
+                added++;
+                fn();
+            },
+            removeEventListener() {
+                removed++;
+            },
+        };
+        class SyncThrowingAbortController {
+            constructor() {
+                this.signal = { aborted: false };
+            }
+            abort() {
+                throw thrown;
+            }
+        }
+        const ctx = loadScript("gemini-live-api.js", ["GeminiLiveAPI"], {
+            AbortController: SyncThrowingAbortController,
+            fetch: async () => {
+                fetchCalls++;
+                return { ok: true, status: 200, json: async () => ({ ok: true }) };
+            },
+            setTimeout: () => 1,
+            clearTimeout: () => {},
+        });
+        const api = new ctx.GeminiLiveAPI("ws://x/ws", "/api/control", "/api/post_endpoint");
+        await assert.rejects(
+            () => api.sendPostRequest("/api/control", {}, { signal, timeoutMs: 15000 }),
+            (err) => err === thrown
+        );
+        assert.equal(added, 1);
+        assert.equal(removed, 1);
+        assert.equal(fetchCalls, 0);
+    }
+
+    // 1c. Synchronous abort during addEventListener() without throwing invokes controller.abort() once.
+    {
+        let abortCalls = 0;
+        let removed = 0;
+        const signal = {
+            aborted: false,
+            reason: "sync-stop",
+            addEventListener(_ev, fn) {
+                this.aborted = true;
+                fn();
+            },
+            removeEventListener() {
+                removed++;
+            },
+        };
+        class CountingAbortController {
+            constructor() {
+                this.signal = { aborted: false, reason: undefined };
+            }
+            abort(reason) {
+                abortCalls++;
+                this.signal.aborted = true;
+                this.signal.reason = reason;
+            }
+        }
+        const ctx = loadScript("gemini-live-api.js", ["GeminiLiveAPI"], {
+            AbortController: CountingAbortController,
+            fetch: async (_url, init) => {
+                if (init.signal?.aborted) throw init.signal.reason;
+                return { ok: true, status: 200, json: async () => ({ ok: true }) };
+            },
+            setTimeout: () => 1,
+            clearTimeout: () => {},
+        });
+        const api = new ctx.GeminiLiveAPI("ws://x/ws", "/api/control", "/api/post_endpoint");
+        await assert.rejects(
+            () => api.sendPostRequest("/api/control", {}, { signal, timeoutMs: 15000 }),
+            (err) => err === "sync-stop"
+        );
+        assert.equal(abortCalls, 1);
+        assert.equal(removed, 1);
+    }
+
+    // 1d. Async abort and timeout callback throws inside controller.abort() do not escape listeners/timers.
+    {
+        let onAbort = null;
+        let resolveFetch;
+        const timers = [];
+        const signal = {
+            aborted: false,
+            addEventListener(_ev, fn) {
+                onAbort = fn;
+            },
+            removeEventListener() {},
+        };
+        class ThrowingAbortController {
+            constructor() {
+                this.signal = { aborted: false };
+            }
+            abort() {
+                throw new Error("async abort boom");
+            }
+        }
+        const ctx = loadScript("gemini-live-api.js", ["GeminiLiveAPI"], {
+            AbortController: ThrowingAbortController,
+            fetch: () =>
+                new Promise((resolve) => {
+                    resolveFetch = resolve;
+                }),
+            setTimeout: (fn, ms) => {
+                timers.push({ fn, ms, cleared: false });
+                return timers.length;
+            },
+            clearTimeout: (id) => {
+                if (timers[id - 1]) timers[id - 1].cleared = true;
+            },
+        });
+        const api = new ctx.GeminiLiveAPI("ws://x/ws", "/api/control", "/api/post_endpoint");
+        const p1 = api.sendPostRequest("/api/control", {}, { signal, timeoutMs: 15000 });
+        assert.equal(typeof onAbort, "function");
+        assert.doesNotThrow(() => onAbort());
+        assert.equal(timers[0].cleared, true);
+        resolveFetch({ ok: true, status: 200, json: async () => ({ ok: true }) });
+        assert.deepEqual(plain(await p1), { ok: true });
+
+        // Timeout callback with throwing controller.abort() also does not throw out of timer.
+        let rejectFetch;
+        const ctx2 = loadScript("gemini-live-api.js", ["GeminiLiveAPI"], {
+            AbortController: ThrowingAbortController,
+            fetch: () =>
+                new Promise((_resolve, reject) => {
+                    rejectFetch = reject;
+                }),
+            setTimeout: (fn, ms) => {
+                timers.push({ fn, ms, cleared: false });
+                return timers.length;
+            },
+            clearTimeout: () => {},
+        });
+        const api2 = new ctx2.GeminiLiveAPI("ws://x/ws", "/api/control", "/api/post_endpoint");
+        const p2 = api2.sendPostRequest("/api/control", {}, { timeoutMs: 5000 });
+        assert.doesNotThrow(() => timers[1].fn());
+        rejectFetch(new Error("late failure"));
+        await assert.rejects(p2, { timeout: true, message: "the server didn't answer within 5 s" });
+    }
+
+    // 2a. postWithRetry() & initBackendService(): after attempt 1 times out, a throwing, null,
+    //     deleted, or getter-throwing backoff setTimeout preserves the original timeout error and
+    //     timeouts: 1 so initBackendService() still abandons the session and leaks no abort listener.
+    const badBackoffCases = [
+        ["throws", (g) => {
+            let calls = 0;
+            g.setTimeout = (fn, ms) => {
+                calls++;
+                if (calls === 2) throw new Error("backoff timer boom");
+                g._timers.push({ fn, ms });
+                return g._timers.length;
+            };
+        }],
+        ["non-function", (g) => {
+            g.setTimeout = (fn, ms) => {
+                g._timers.push({ fn, ms });
+                g.setTimeout = null;
+                return g._timers.length;
+            };
+        }],
+        ["deleted", (g) => {
+            g.setTimeout = (fn, ms) => {
+                g._timers.push({ fn, ms });
+                delete g.setTimeout;
+                return g._timers.length;
+            };
+        }],
+        ["throwing-getter", (g) => {
+            g.setTimeout = (fn, ms) => {
+                g._timers.push({ fn, ms });
+                Object.defineProperty(g, "setTimeout", {
+                    configurable: true,
+                    get() {
+                        throw new Error("setTimeout getter boom");
+                    },
+                });
+                return g._timers.length;
+            };
+        }],
+    ];
+
+    for (const [label, installBackoffFailure] of badBackoffCases) {
+        let added = 0;
+        let removed = 0;
+        const signal = {
+            aborted: false,
+            addEventListener() {
+                added++;
+            },
+            removeEventListener() {
+                removed++;
+            },
+        };
+        const ctx = loadScript("gemini-live-api.js", ["GeminiLiveAPI", "globalThis"], {
+            AbortController,
+            fetch: (_url, init) =>
+                new Promise((_resolve, reject) => {
+                    init.signal.addEventListener("abort", () => reject(new Error("aborted")));
+                }),
+            clearTimeout: () => {},
+        });
+        ctx.globalThis._timers = [];
+        installBackoffFailure(ctx.globalThis);
+        const api = new ctx.GeminiLiveAPI("ws://x/ws", "/api/control", "/api/post_endpoint");
+        const abandoned = [];
+        api.abandonSession = (id) => abandoned.push(id);
+
+        const req = api.initBackendService("sess-backoff", () => true, signal);
+        await new Promise((r) => setImmediate(r));
+        assert.equal(ctx.globalThis._timers.length, 1, `${label}: attempt 1 armed timeout`);
+        ctx.globalThis._timers[0].fn();
+
+        await assert.rejects(req, (err) => {
+            assert.match(err.message, /the server didn't answer within 15 s/, `${label}: preserves timeout message`);
+            assert.equal(err.cause?.timeout, true, `${label}: preserves cause.timeout`);
+            assert.equal(err.cause?.timeouts, 1, `${label}: preserves cause.timeouts`);
+            return true;
+        });
+        assert.deepEqual(abandoned, ["sess-backoff"], `${label}: abandons timed-out session`);
+        assert.equal(added, 1, `${label}: only attempt 1 registered abort listener`);
+        assert.equal(removed, 1, `${label}: no leaked abort listener`);
+    }
+
+    // 2b. Transient frozen 503 with throwing backoff setTimeout preserves status: 503 and timeouts: 0.
+    {
+        const ctx = loadScript("gemini-live-api.js", ["GeminiLiveAPI"], {
+            AbortController,
+            setTimeout: () => {
+                throw new Error("no backoff timer");
+            },
+            clearTimeout: () => {},
+        });
+        const api = new ctx.GeminiLiveAPI("ws://x/ws", "/api/control", "/api/post_endpoint");
+        const frozen503 = Object.freeze({ status: 503, message: "Too many sessions" });
+        let calls = 0;
+        api.sendPostRequest = async () => {
+            calls++;
+            throw frozen503;
+        };
+        await assert.rejects(
+            () => api.postWithRetry("/api/control", {}, { attempts: 4 }),
+            (err) => err.status === 503 && err.timeouts === 0 && err.cause === frozen503 && err.message === "Too many sessions"
+        );
+        assert.equal(calls, 1);
+    }
+
+    // 2c. Backoff setTimeout that cancels/aborts before throwing still surfaces cancelled: true with timeouts.
+    {
+        let current = true;
+        const ctx = loadScript("gemini-live-api.js", ["GeminiLiveAPI"], {
+            AbortController,
+            setTimeout: () => {
+                current = false;
+                throw new Error("cancelled timer boom");
+            },
+            clearTimeout: () => {},
+        });
+        const api = new ctx.GeminiLiveAPI("ws://x/ws", "/api/control", "/api/post_endpoint");
+        api.sendPostRequest = async () => {
+            throw Object.assign(new Error("the server didn't answer within 15 s"), { timeout: true });
+        };
+        await assert.rejects(
+            () => api.postWithRetry("/api/control", {}, { attempts: 3, isCurrent: () => current }),
+            { cancelled: true, timeouts: 1 }
+        );
+    }
+});
