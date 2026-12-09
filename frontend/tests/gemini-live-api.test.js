@@ -16648,3 +16648,308 @@ test("resume() pre-prepare failures clear idleTimer, report via _reportError, an
         assert.deepEqual(errors, [`Could not resume the session: resume orig (${mode})`], `${mode}: prototype _reportError ran`);
     }
 });
+
+test("prepare() guards pre-try throws (AbortController, signal, sessionId, default connectAttempt) across prepare(), connect(), and resume()", async () => {
+    const makeHarness = (overrides = {}) => {
+        const clearedTimeouts = [];
+        const clearedIntervals = [];
+        const sockets = [];
+        class FakeWebSocket {
+            constructor(url) {
+                this.url = url;
+                this.readyState = FakeWebSocket.CONNECTING;
+                this.closedWith = [];
+                sockets.push(this);
+            }
+            close(code) {
+                this.closedWith.push(code);
+                this.readyState = FakeWebSocket.CLOSED;
+            }
+        }
+        FakeWebSocket.CONNECTING = 0;
+        FakeWebSocket.OPEN = 1;
+        FakeWebSocket.CLOSING = 2;
+        FakeWebSocket.CLOSED = 3;
+
+        const globals = {
+            WebSocket: FakeWebSocket,
+            AbortController,
+            setTimeout: () => 99,
+            clearTimeout: (id) => clearedTimeouts.push(id),
+            setInterval: () => 88,
+            clearInterval: (id) => clearedIntervals.push(id),
+            ...overrides,
+        };
+        const ctx = loadScript("gemini-live-api.js", ["GeminiLiveAPI", "globalThis"], globals);
+        return { Api: ctx.GeminiLiveAPI, vmGlobal: ctx.globalThis, clearedTimeouts, clearedIntervals, sockets };
+    };
+
+    // 1. Direct prepare() tears down local state, reports the error, skips prepareController write
+    //    when controller was never created, and rethrows the original error.
+    const prepareCases = [
+        {
+            label: "missing AbortController",
+            harnessOpts: { AbortController: undefined },
+            setup: () => null,
+            matches: (err) => err && err.name === "TypeError",
+            expectNoControllerWrite: true,
+        },
+        {
+            label: "throwing AbortController global getter",
+            harnessOpts: {},
+            setup: (_api, vmGlobal) => {
+                const err = new Error("AbortController getter boom");
+                Object.defineProperty(vmGlobal, "AbortController", {
+                    configurable: true,
+                    get() {
+                        throw err;
+                    },
+                });
+                return err;
+            },
+            matches: (err, expected) => err === expected,
+            expectNoControllerWrite: true,
+        },
+        {
+            label: "throwing AbortController constructor",
+            harnessOpts: {},
+            setup: (_api, vmGlobal) => {
+                const err = new Error("AbortController ctor boom");
+                vmGlobal.AbortController = class {
+                    constructor() {
+                        throw err;
+                    }
+                };
+                return err;
+            },
+            matches: (err, expected) => err === expected,
+            expectNoControllerWrite: true,
+        },
+        {
+            label: "throwing controller.signal getter",
+            harnessOpts: {},
+            setup: (_api, vmGlobal) => {
+                const err = new Error("signal getter boom");
+                vmGlobal.AbortController = class {
+                    get signal() {
+                        throw err;
+                    }
+                    abort() {}
+                };
+                return err;
+            },
+            matches: (err, expected) => err === expected,
+            expectNoControllerWrite: true,
+        },
+        {
+            label: "throwing sessionId getter",
+            harnessOpts: {},
+            setup: (api) => {
+                const err = new Error("sessionId getter boom");
+                Object.defineProperty(api, "sessionId", {
+                    configurable: true,
+                    get() {
+                        throw err;
+                    },
+                });
+                return err;
+            },
+            matches: (err, expected) => err === expected,
+            expectNoControllerWrite: true,
+        },
+        {
+            label: "throwing default connectAttempt getter (one-shot)",
+            harnessOpts: {},
+            setup: (api) => {
+                const err = new Error("connectAttempt getter boom");
+                let reads = 0;
+                Object.defineProperty(api, "connectAttempt", {
+                    configurable: true,
+                    get() {
+                        reads++;
+                        if (reads === 1) throw err;
+                        return 0;
+                    },
+                });
+                return err;
+            },
+            matches: (err, expected) => err === expected,
+            expectNoControllerWrite: true,
+        },
+    ];
+
+    for (const { label, harnessOpts, setup, matches, expectNoControllerWrite } of prepareCases) {
+        const { Api, vmGlobal, clearedTimeouts, clearedIntervals } = makeHarness(harnessOpts);
+        const api = new Api("ws://x/ws", "/api/control", "/api/post_endpoint");
+        api.transportMode = "webrtc";
+        api.setupTimer = 11;
+        api.idleTimer = 22;
+        api.intervalId = 33;
+        const rtcCloseCalls = [];
+        api.webRtcManager = { close: (opts) => rtcCloseCalls.push(opts) };
+        const errors = [];
+        api.onErrorMessage = (msg) => errors.push(msg);
+        let controllerWrites = 0;
+        let storedController = null;
+        Object.defineProperty(api, "prepareController", {
+            configurable: true,
+            get() {
+                return storedController;
+            },
+            set(value) {
+                controllerWrites++;
+                storedController = value;
+            },
+        });
+        let initCalled = 0;
+        api.initBackendService = async () => {
+            initCalled++;
+            return {};
+        };
+
+        const expected = setup(api, vmGlobal);
+        await assert.rejects(() => api.prepare(), (err) => matches(err, expected), label);
+        assert.equal(initCalled, 0, `${label}: initBackendService not called`);
+        assert.ok(clearedTimeouts.includes(11), `${label}: setupTimer cleared`);
+        assert.ok(clearedTimeouts.includes(22), `${label}: idleTimer cleared`);
+        assert.ok(clearedIntervals.includes(33), `${label}: intervalId cleared`);
+        assert.deepEqual(JSON.parse(JSON.stringify(rtcCloseCalls)), [{ markClosed: true }], `${label}: WebRTC closed`);
+        assert.equal(errors.length, 1, `${label}: onErrorMessage called once`);
+        if (expected) {
+            assert.equal(errors[0], expected.message, `${label}: error message reported`);
+        }
+        if (expectNoControllerWrite) {
+            assert.equal(controllerWrites, 0, `${label}: finally did not write prepareController`);
+        }
+    }
+
+    // 2. connect() does not stall silently in "connecting" when prepare() fails on AbortController,
+    //    controller.signal, or sessionId getter after connect() assigns sessionId.
+    const connectCases = [
+        {
+            label: "missing AbortController in connect()",
+            harnessOpts: { AbortController: undefined },
+            setup: () => null,
+            expectPattern: /AbortController|not a constructor/,
+        },
+        {
+            label: "throwing AbortController ctor in connect()",
+            harnessOpts: {},
+            setup: (_api, vmGlobal) => {
+                vmGlobal.AbortController = class {
+                    constructor() {
+                        throw new Error("connect AbortController boom");
+                    }
+                };
+            },
+            expectPattern: /^connect AbortController boom$/,
+        },
+        {
+            label: "throwing signal getter in connect()",
+            harnessOpts: {},
+            setup: (_api, vmGlobal) => {
+                vmGlobal.AbortController = class {
+                    get signal() {
+                        throw new Error("connect signal boom");
+                    }
+                    abort() {}
+                };
+            },
+            expectPattern: /^connect signal boom$/,
+        },
+        {
+            label: "throwing sessionId getter in connect()",
+            harnessOpts: {},
+            setup: (api) => {
+                let stored = "";
+                Object.defineProperty(api, "sessionId", {
+                    configurable: true,
+                    get() {
+                        throw new Error("connect sessionId getter boom");
+                    },
+                    set(v) {
+                        stored = v;
+                    },
+                });
+                return () => stored;
+            },
+            expectPattern: /^connect sessionId getter boom$/,
+        },
+    ];
+
+    for (const { label, harnessOpts, setup, expectPattern } of connectCases) {
+        const { Api, vmGlobal, sockets } = makeHarness(harnessOpts);
+        const api = new Api("ws://x/ws", "/api/control", "/api/post_endpoint");
+        api.transportMode = "webrtc";
+        const rtcCloseCalls = [];
+        api.webRtcManager = { close: (opts) => rtcCloseCalls.push(opts) };
+        const errors = [];
+        api.onErrorMessage = (msg) => errors.push(msg);
+        setup(api, vmGlobal);
+
+        await api.connect();
+        assert.equal(sockets.length, 0, `${label}: no WebSocket opened`);
+        assert.equal(errors.length, 1, `${label}: onErrorMessage called once`);
+        assert.match(errors[0], expectPattern, `${label}: error message`);
+        assert.deepEqual(
+            JSON.parse(JSON.stringify(rtcCloseCalls)),
+            [{ markClosed: false }, { markClosed: true }],
+            `${label}: connect teardown kept negotiating then failure marked closed`
+        );
+    }
+
+    // 3. resume() clears idleTimer, reports error once, and rejects when prepare() throws on AbortController.
+    {
+        const { Api, vmGlobal, clearedTimeouts, sockets } = makeHarness();
+        const api = new Api("ws://x/ws", "/api/control", "/api/post_endpoint");
+        api.idleTimer = 44;
+        const errors = [];
+        api.onErrorMessage = (msg) => errors.push(msg);
+        const ctorErr = new Error("resume AbortController boom");
+        vmGlobal.AbortController = class {
+            constructor() {
+                throw ctorErr;
+            }
+        };
+        await assert.rejects(() => api.resume("h-1"), (err) => err === ctorErr);
+        assert.equal(sockets.length, 0);
+        assert.ok(clearedTimeouts.includes(44), "idleTimer cleared on prepare failure during resume()");
+        assert.deepEqual(errors, ["resume AbortController boom"]);
+    }
+
+    // 4. Superseded prepare(staleAttempt) returns false cleanly without reporting an error or tearing down.
+    for (const kind of ["ctor", "signal", "sessionId"]) {
+        const { Api, vmGlobal } = makeHarness();
+        const api = new Api("ws://x/ws", "/api/control", "/api/post_endpoint");
+        api.connectAttempt = 5;
+        let rtcClosed = 0;
+        api.webRtcManager = { close: () => rtcClosed++ };
+        const errors = [];
+        api.onErrorMessage = (msg) => errors.push(msg);
+        if (kind === "ctor") {
+            vmGlobal.AbortController = class {
+                constructor() {
+                    throw new Error("superseded ctor boom");
+                }
+            };
+        } else if (kind === "signal") {
+            vmGlobal.AbortController = class {
+                get signal() {
+                    throw new Error("superseded signal boom");
+                }
+                abort() {}
+            };
+        } else {
+            Object.defineProperty(api, "sessionId", {
+                configurable: true,
+                get() {
+                    throw new Error("superseded sessionId boom");
+                },
+            });
+        }
+
+        assert.equal(await api.prepare(4), false, kind);
+        assert.deepEqual(errors, [], `${kind}: no error reported for superseded attempt`);
+        assert.equal(rtcClosed, 0, `${kind}: active WebRTC not closed for superseded attempt`);
+    }
+});

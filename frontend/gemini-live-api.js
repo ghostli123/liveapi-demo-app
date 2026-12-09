@@ -1174,12 +1174,15 @@ class GeminiLiveAPI {
     /**
      * Performs all asynchronous HTTP and media initialization steps required before
      * establishing the WebSocket connection.
+     * @param {number} [attempt]
      * @returns {Promise<boolean>} Whether the session is ready for its
      *     WebSocket; false if disconnect() abandoned the attempt meanwhile.
      */
-    async prepare(attempt = this.connectAttempt) {
+    async prepare(attempt = undefined) {
         // An attempt that disconnect() abandoned must neither report errors
         // (which would end the next attempt's session) nor touch its state.
+        let targetAttempt = attempt;
+        let hasAttempt = attempt !== undefined;
         const readConnectAttempt = () => {
             try {
                 return { ok: true, value: this.connectAttempt };
@@ -1188,29 +1191,40 @@ class GeminiLiveAPI {
             }
         };
         const isCurrent = () => {
+            if (!hasAttempt) return false;
             const current = readConnectAttempt();
-            return current.ok && current.value === attempt;
+            return current.ok && current.value === targetAttempt;
         };
         const isSuperseded = () => {
+            if (!hasAttempt) return false;
             const current = readConnectAttempt();
-            return current.ok && current.value !== attempt;
+            return current.ok && current.value !== targetAttempt;
         };
-        const controller = new AbortController();
-        const { signal } = controller;
-        const sessionId = this.sessionId;
+        /** @type {AbortController | null} */
+        let controller = null;
+        /** @type {string} */
+        let sessionId = "";
         let created = false;
         try {
+            if (!hasAttempt) {
+                targetAttempt = this.connectAttempt;
+                hasAttempt = true;
+            }
+            const nextController = new AbortController();
+            controller = nextController;
+            const { signal } = nextController;
+            sessionId = this.sessionId;
             if (isCurrent()) {
                 const previousController = readErrorProp(this, "prepareController");
                 try {
-                    this.prepareController = controller;
+                    this.prepareController = nextController;
                 } catch (error) {
                     abortControllerSafely(previousController);
                     throw error;
                 }
                 abortControllerSafely(previousController);
             } else {
-                controller.abort();
+                nextController.abort();
             }
             console.log("prepare(): Initializing backend service...");
             const control = await this.initBackendService(sessionId, isCurrent, signal);
@@ -1239,7 +1253,7 @@ class GeminiLiveAPI {
             this._reportError(formatErrorReason(error));
             throw error;
         } finally {
-            if (readErrorProp(this, "prepareController") === controller) {
+            if (controller !== null && readErrorProp(this, "prepareController") === controller) {
                 try {
                     this.prepareController = null;
                 } catch {
