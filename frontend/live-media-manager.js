@@ -2178,6 +2178,33 @@ const MAX_FRAME_DIMENSION = 1024;
 const FRAME_JPEG_QUALITY = 0.8;
 
 /**
+ * @typedef {{
+ *   protoRan: boolean,
+ *   stoppedStream: unknown,
+ *   clearedPreview: unknown,
+ * }} FrameSourceDetachOutcome
+ */
+
+/** @type {Array<{ source: LiveFrameSource, outcome: FrameSourceDetachOutcome }>} */
+const activeFrameSourceDetaches = [];
+
+/**
+ * Clears `previewVideoElement.srcObject` if it still points to `stream`.
+ * @param {HTMLVideoElement | null | undefined} previewVideoElement
+ * @param {unknown} stream
+ */
+function clearPreviewSrcObject(previewVideoElement, stream) {
+    if (!previewVideoElement) return;
+    try {
+        if (previewVideoElement.srcObject === stream) {
+            previewVideoElement.srcObject = null;
+        }
+    } catch (error) {
+        console.warn("Error clearing preview video srcObject:", error);
+    }
+}
+
+/**
  * Attaches a newly granted stream via `source._attach(stream, sendFrames)` and
  * stops `stream` if an instance `_attach` getter/override throws or is not a
  * function (detaching `source` first if the override already stored `stream`).
@@ -2207,7 +2234,10 @@ function runFrameSourceAttach(source, stream, sendFrames, label) {
                 // Treat unreadable stream as unowned so tracks are stopped below.
             }
             if (stillAttached) {
-                stillAttached = runFrameSourceDetach(source);
+                /** @type {FrameSourceDetachOutcome} */
+                const outcome = { protoRan: false, stoppedStream: null, clearedPreview: null };
+                const detached = runFrameSourceDetach(source, outcome);
+                stillAttached = outcome.protoRan ? outcome.stoppedStream === stream : detached;
             }
             if (!stillAttached) {
                 stopStreamTracks(stream, label);
@@ -2222,30 +2252,42 @@ function runFrameSourceAttach(source, stream, sendFrames, label) {
  * if an instance `_detach` getter/override throws or is not a function, without
  * running the prototype implementation twice.
  * @param {LiveFrameSource} source
+ * @param {FrameSourceDetachOutcome | null} [outcome]
  * @returns {boolean}
  */
-function runFrameSourceDetach(source) {
+function runFrameSourceDetach(source, outcome = null) {
     const fallback = LiveFrameSource.prototype._detach;
     /** @type {unknown} */
     let called = null;
+    const record = outcome ? { source, outcome } : null;
+    if (record) {
+        activeFrameSourceDetaches.push(record);
+    }
     try {
-        const method = /** @type {any} */ (source)._detach;
-        if (typeof method !== "function") {
-            throw new TypeError("_detach is not a function");
-        }
-        called = method;
-        method.call(source);
-        return true;
-    } catch {
-        if (called !== fallback && typeof fallback === "function") {
-            try {
-                fallback.call(source);
-                return true;
-            } catch {
-                // Best effort; never let a teardown failure abort remaining cleanup.
+        try {
+            const method = /** @type {any} */ (source)._detach;
+            if (typeof method !== "function") {
+                throw new TypeError("_detach is not a function");
             }
+            called = method;
+            method.call(source);
+            return true;
+        } catch {
+            if (called !== fallback && typeof fallback === "function") {
+                try {
+                    fallback.call(source);
+                    return true;
+                } catch {
+                    // Best effort; never let a teardown failure abort remaining cleanup.
+                }
+            }
+            return false;
         }
-        return false;
+    } finally {
+        if (record) {
+            const idx = activeFrameSourceDetaches.lastIndexOf(record);
+            if (idx !== -1) activeFrameSourceDetaches.splice(idx, 1);
+        }
     }
 }
 
@@ -2302,10 +2344,16 @@ class LiveFrameSource {
             invokeMediaCallback(this, "onEnded", endedTrack);
             return false;
         }
+        let streamAssigned = false;
+        /** @type {HTMLVideoElement | null | undefined} */
+        let previewVideoElement = null;
+        let previewAttempted = false;
         try {
             this.stream = stream;
-            const previewVideoElement = this.previewVideoElement;
+            streamAssigned = true;
+            previewVideoElement = this.previewVideoElement;
             if (previewVideoElement) {
+                previewAttempted = true;
                 previewVideoElement.srcObject = stream;
             }
             if (sendFrames) {
@@ -2317,16 +2365,39 @@ class LiveFrameSource {
                 invokeMediaCallback(this, "onEnded", track);
             });
         } catch (error) {
-            let ownedByDetach;
+            let currentStream;
+            let streamReadable = true;
             try {
-                ownedByDetach = this.stream === stream;
+                currentStream = this.stream;
             } catch {
-                ownedByDetach = false;
+                streamReadable = false;
             }
-            if (ownedByDetach) {
-                ownedByDetach = runFrameSourceDetach(this);
+            const ownsStream = streamReadable && currentStream === stream;
+            const shouldDetach =
+                ownsStream || (streamAssigned && (!streamReadable || !currentStream));
+            /** @type {FrameSourceDetachOutcome} */
+            const outcome = { protoRan: false, stoppedStream: null, clearedPreview: null };
+            let stoppedByDetach = false;
+            if (shouldDetach) {
+                const detached = runFrameSourceDetach(this, outcome);
+                if (!detached) {
+                    const interval = readTeardownField(() => /** @type {unknown} */ (this.interval));
+                    writeTeardownField(() => {
+                        this.interval = null;
+                    });
+                    clearIntervalQuietly(interval);
+                }
+                stoppedByDetach = outcome.protoRan
+                    ? outcome.stoppedStream === stream
+                    : ownsStream && detached;
             }
-            if (!ownedByDetach) {
+            if (
+                previewAttempted &&
+                !(outcome.stoppedStream === stream && outcome.clearedPreview === previewVideoElement)
+            ) {
+                clearPreviewSrcObject(previewVideoElement, stream);
+            }
+            if (!stoppedByDetach) {
                 stopStreamTracks(stream, "video");
             }
             throw error;
@@ -2362,6 +2433,15 @@ class LiveFrameSource {
     }
 
     _detach() {
+        /** @type {FrameSourceDetachOutcome | null} */
+        let activeOutcome = null;
+        for (let i = activeFrameSourceDetaches.length - 1; i >= 0; i--) {
+            if (activeFrameSourceDetaches[i].source === this) {
+                activeOutcome = activeFrameSourceDetaches[i].outcome;
+                activeOutcome.protoRan = true;
+                break;
+            }
+        }
         const interval = readTeardownField(() => /** @type {unknown} */ (this.interval));
         writeTeardownField(() => {
             this.interval = null;
@@ -2374,15 +2454,15 @@ class LiveFrameSource {
         if (!stream) return;
         const previewVideoElement = readTeardownField(() => this.previewVideoElement);
         if (previewVideoElement) {
-            try {
-                if (previewVideoElement.srcObject === stream) {
-                    previewVideoElement.srcObject = null;
-                }
-            } catch (error) {
-                console.warn("Error clearing preview video srcObject:", error);
+            clearPreviewSrcObject(previewVideoElement, stream);
+            if (activeOutcome) {
+                activeOutcome.clearedPreview = previewVideoElement;
             }
         }
         stopStreamTracks(stream, "video");
+        if (activeOutcome) {
+            activeOutcome.stoppedStream = stream;
+        }
     }
 
     /** @returns {string} A base64 JPEG of the current frame, or "" if none. */

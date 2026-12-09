@@ -26657,3 +26657,323 @@ test("G3RtcWebRtcManager.startStatsPolling() isolates throwing, missing, and non
         assert.ok(warnings.some((w) => w.includes("[WebRTC] Could not start stats polling:")));
     }
 });
+
+test("LiveFrameSource._attach() cleans up interval, preview srcObject, and tracks when this.stream is unreadable, non-storing, or one-shot", async () => {
+    const makeTrack = (overrides = {}) => ({
+        kind: "video",
+        readyState: "live",
+        stopped: 0,
+        addEventListener() {},
+        stop() {
+            this.stopped++;
+            this.readyState = "ended";
+        },
+        ...overrides,
+    });
+    const makeStream = (...tracks) => ({
+        getTracks: () => tracks,
+        getVideoTracks: () => tracks.filter((t) => t.kind === "video"),
+    });
+    const makeTimers = () => {
+        const active = new Set();
+        let nextId = 1;
+        return {
+            active,
+            setInterval: () => {
+                const id = nextId++;
+                active.add(id);
+                return id;
+            },
+            clearInterval: (id) => {
+                active.delete(id);
+            },
+        };
+    };
+
+    // 1. Throwing this.stream getter in catch (after preview and startSendingFrames succeed)
+    //    still clears setInterval, clears previewVideoElement.srcObject, resets stored stream, and stops tracks once.
+    {
+        const timers = makeTimers();
+        const { LiveVideoManager } = loadScript("live-media-manager.js", ["LiveVideoManager"], {
+            setInterval: timers.setInterval,
+            clearInterval: timers.clearInterval,
+            console: { log() {}, warn() {}, error() {} },
+        });
+        let stored = null;
+        let reads = 0;
+        const preview = { srcObject: null };
+        const cam = new LiveVideoManager(preview, null);
+        Object.defineProperty(cam, "stream", {
+            configurable: true,
+            get() {
+                reads++;
+                if (reads > 1) throw new Error("stream getter boom");
+                return stored;
+            },
+            set(v) {
+                stored = v;
+            },
+        });
+        const track = makeTrack({
+            addEventListener() {
+                throw new Error("addEventListener boom");
+            },
+        });
+        assert.throws(() => cam._attach(makeStream(track), true), /addEventListener boom/);
+        assert.equal(timers.active.size, 0);
+        assert.equal(cam.interval, null);
+        assert.equal(preview.srcObject, null);
+        assert.equal(stored, null);
+        assert.equal(track.stopped, 1);
+    }
+
+    // 2. Non-storing this.stream setter (and getter flipping to null after startSendingFrames)
+    //    clears armed setInterval, clears previewVideoElement.srcObject, and stops tracks once.
+    {
+        const timers = makeTimers();
+        const { LiveScreenManager } = loadScript("live-media-manager.js", ["LiveScreenManager"], {
+            setInterval: timers.setInterval,
+            clearInterval: timers.clearInterval,
+            console: { log() {}, warn() {}, error() {} },
+        });
+        // 2a. Pure non-storing setter returning null.
+        const previewA = { srcObject: null };
+        const scrA = new LiveScreenManager(previewA, null);
+        Object.defineProperty(scrA, "stream", {
+            configurable: true,
+            get() {
+                return null;
+            },
+            set() {},
+        });
+        const trackA = makeTrack({
+            addEventListener() {
+                throw new Error("non-storing addEventListener boom");
+            },
+        });
+        assert.throws(() => scrA._attach(makeStream(trackA), true), /non-storing addEventListener boom/);
+        assert.equal(previewA.srcObject, null);
+        assert.equal(trackA.stopped, 1);
+
+        // 2b. Returns stream once during startSendingFrames(), then null in catch/_detach().
+        let storedB = null;
+        let readsB = 0;
+        const previewB = { srcObject: null };
+        const scrB = new LiveScreenManager(previewB, null);
+        Object.defineProperty(scrB, "stream", {
+            configurable: true,
+            get() {
+                readsB++;
+                return readsB === 1 ? storedB : null;
+            },
+            set(v) {
+                storedB = v;
+            },
+        });
+        const trackB = makeTrack({
+            addEventListener() {
+                throw new Error("flip-null addEventListener boom");
+            },
+        });
+        assert.throws(() => scrB._attach(makeStream(trackB), true), /flip-null addEventListener boom/);
+        assert.equal(timers.active.size, 0);
+        assert.equal(scrB.interval, null);
+        assert.equal(previewB.srcObject, null);
+        assert.equal(storedB, null);
+        assert.equal(trackB.stopped, 1);
+    }
+
+    // 3. One-shot this.stream getter (returns stream in catch, undefined in _detach)
+    //    still clears previewVideoElement.srcObject and stops tracks once.
+    {
+        const { LiveVideoManager } = loadScript("live-media-manager.js", ["LiveVideoManager"], {
+            console: { log() {}, warn() {}, error() {} },
+        });
+        let stored = null;
+        let reads = 0;
+        const preview = { srcObject: null };
+        const cam = new LiveVideoManager(preview, null);
+        Object.defineProperty(cam, "stream", {
+            configurable: true,
+            get() {
+                reads++;
+                return reads === 1 ? stored : undefined;
+            },
+            set(v) {
+                stored = v;
+            },
+        });
+        const track = makeTrack({
+            addEventListener() {
+                throw new Error("one-shot stream boom");
+            },
+        });
+        assert.throws(() => cam._attach(makeStream(track), false), /one-shot stream boom/);
+        assert.equal(preview.srcObject, null);
+        assert.equal(stored, null);
+        assert.equal(track.stopped, 1);
+    }
+
+    // 4. Throwing-once this.stream getter (throws in catch, returns stream in _detach)
+    //    clears interval and preview and stops tracks exactly once (no double stop).
+    {
+        const timers = makeTimers();
+        const { LiveVideoManager } = loadScript("live-media-manager.js", ["LiveVideoManager"], {
+            setInterval: timers.setInterval,
+            clearInterval: timers.clearInterval,
+            console: { log() {}, warn() {}, error() {} },
+        });
+        let stored = null;
+        let reads = 0;
+        const preview = { srcObject: null };
+        const cam = new LiveVideoManager(preview, null);
+        Object.defineProperty(cam, "stream", {
+            configurable: true,
+            get() {
+                reads++;
+                if (reads === 2) throw new Error("catch-only stream getter boom");
+                return stored;
+            },
+            set(v) {
+                stored = v;
+            },
+        });
+        const track = makeTrack({
+            addEventListener() {
+                throw new Error("throw-once stream boom");
+            },
+        });
+        assert.throws(() => cam._attach(makeStream(track), true), /throw-once stream boom/);
+        assert.equal(timers.active.size, 0);
+        assert.equal(cam.interval, null);
+        assert.equal(preview.srcObject, null);
+        assert.equal(stored, null);
+        assert.equal(track.stopped, 1);
+    }
+
+    // 5. One-shot this.previewVideoElement getter (returns preview in _attach, undefined in _detach)
+    //    still clears preview.srcObject via the local fallback in catch.
+    {
+        const { LiveVideoManager } = loadScript("live-media-manager.js", ["LiveVideoManager"], {
+            console: { log() {}, warn() {}, error() {} },
+        });
+        const preview = { srcObject: null };
+        const cam = new LiveVideoManager(preview, null);
+        let previewReads = 0;
+        Object.defineProperty(cam, "previewVideoElement", {
+            configurable: true,
+            get() {
+                previewReads++;
+                return previewReads === 1 ? preview : undefined;
+            },
+        });
+        const track = makeTrack({
+            addEventListener() {
+                throw new Error("one-shot preview boom");
+            },
+        });
+        assert.throws(() => cam._attach(makeStream(track), false), /one-shot preview boom/);
+        assert.equal(preview.srcObject, null);
+        assert.equal(cam.stream, null);
+        assert.equal(track.stopped, 1);
+    }
+
+    // 6. Re-entrant _attach(stream2, true) inside onTrackEnded before throwing preserves stream2,
+    //    its interval, and its preview while stopping only the failed stream1.
+    {
+        const timers = makeTimers();
+        const { LiveVideoManager } = loadScript("live-media-manager.js", ["LiveVideoManager"], {
+            setInterval: timers.setInterval,
+            clearInterval: timers.clearInterval,
+            console: { log() {}, warn() {}, error() {} },
+        });
+        const preview = { srcObject: null };
+        const cam = new LiveVideoManager(preview, null);
+        const track2 = makeTrack();
+        const stream2 = makeStream(track2);
+        const track1 = makeTrack({
+            addEventListener() {
+                cam._detach();
+                cam._attach(stream2, true);
+                throw new Error("reentrant addEventListener boom");
+            },
+        });
+        const stream1 = makeStream(track1);
+        assert.throws(() => cam._attach(stream1, true), /reentrant addEventListener boom/);
+        assert.equal(cam.stream, stream2);
+        assert.equal(preview.srcObject, stream2);
+        assert.equal(timers.active.size, 1);
+        assert.equal(timers.active.has(cam.interval), true);
+        assert.equal(track1.readyState, "ended");
+        assert.equal(track2.stopped, 0);
+        cam._detach();
+        assert.equal(timers.active.size, 0);
+        assert.equal(track2.stopped, 1);
+    }
+
+    // 7. Replaced throwing prototype _detach() still clears armed interval and preview.srcObject
+    //    without double-invoking prototype _detach() or double-stopping tracks.
+    {
+        const timers = makeTimers();
+        let protoCalls = 0;
+        const { LiveVideoManager } = loadScript("live-media-manager.js", ["LiveVideoManager"], {
+            setInterval: timers.setInterval,
+            clearInterval: timers.clearInterval,
+            console: { log() {}, warn() {}, error() {} },
+        });
+        const preview = { srcObject: null };
+        const cam = new LiveVideoManager(preview, null);
+        const protoOwner = Object.getPrototypeOf(Object.getPrototypeOf(cam));
+        protoOwner._detach = function () {
+            protoCalls++;
+            throw new Error("proto detach boom");
+        };
+        const track = makeTrack({
+            addEventListener() {
+                throw new Error("proto fallback addEventListener boom");
+            },
+        });
+        assert.throws(() => cam._attach(makeStream(track), true), /proto fallback addEventListener boom/);
+        assert.equal(protoCalls, 1);
+        assert.equal(timers.active.size, 0);
+        assert.equal(cam.interval, null);
+        assert.equal(preview.srcObject, null);
+        assert.equal(track.stopped, 1);
+    }
+
+    // 8. runFrameSourceAttach() (startWebcam) with a throwing custom _attach override and one-shot
+    //    this.stream getter still stops tracks once when prototype _detach() sees undefined.
+    {
+        const track = makeTrack();
+        const stream = makeStream(track);
+        const { LiveVideoManager } = loadScript("live-media-manager.js", ["LiveVideoManager"], {
+            navigator: {
+                mediaDevices: {
+                    getUserMedia: async () => stream,
+                },
+            },
+            console: { log() {}, warn() {}, error() {} },
+        });
+        const cam = new LiveVideoManager(null, null);
+        let stored = null;
+        let reads = 0;
+        Object.defineProperty(cam, "stream", {
+            configurable: true,
+            get() {
+                reads++;
+                if (reads === 1) return null; // startWebcam() initial `if (this.stream)` check
+                return reads === 2 ? stored : undefined;
+            },
+            set(v) {
+                stored = v;
+            },
+        });
+        cam._attach = function (s) {
+            this.stream = s;
+            throw new Error("custom _attach boom");
+        };
+        await assert.rejects(() => cam.startWebcam({ sendFrames: false }), /custom _attach boom/);
+        assert.equal(track.stopped, 1);
+        assert.equal(stored, null);
+    }
+});
