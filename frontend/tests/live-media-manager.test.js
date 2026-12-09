@@ -23237,3 +23237,245 @@ test("LiveAudioOutputManager.resume(), resumeContext(), playAudioChunk(), and _i
         process.off("unhandledRejection", onUnhandled);
     }
 });
+
+test("G3RtcWebRtcManager.completeSession(), startStatsPolling(), and _failConnection() isolate throwing helper overrides with prototype fallbacks", async () => {
+    const warnings = [];
+    const clearedIntervals = [];
+    const clearedTimeouts = [];
+    let nextIntervalId = 500;
+    let nextTimeoutId = 900;
+    const timeouts = [];
+    const stateEl = { textContent: "idle" };
+    const elements = new Map([
+        ["webrtc-state", stateEl],
+        ["webrtc-fps", { textContent: "--" }],
+        ["webrtc-packet-loss", { textContent: "0" }],
+    ]);
+
+    class FakeRTCPeerConnection {
+        constructor() {
+            this.connectionState = "new";
+            this.iceGatheringState = "complete";
+            this.localDescription = { sdp: "v=0\r\n" };
+            this.onconnectionstatechange = null;
+        }
+        createDataChannel() {
+            return { close() {} };
+        }
+        addTransceiver() {
+            return {
+                mid: "0",
+                sender: { replaceTrack: async () => {} },
+                receiver: { track: { id: "remote-track" } },
+            };
+        }
+        async setLocalDescription() {}
+        async setRemoteDescription() {}
+        addEventListener() {}
+        removeEventListener() {}
+        close() {}
+    }
+
+    class FakeMediaStream {
+        constructor() {
+            this.id = "remote-stream";
+            this.tracks = [];
+        }
+        addTrack(track) {
+            this.tracks.push(track);
+        }
+    }
+
+    const { G3RtcWebRtcManager } = loadScript(
+        "live-media-manager.js",
+        ["G3RtcWebRtcManager"],
+        {
+            RTCPeerConnection: FakeRTCPeerConnection,
+            MediaStream: FakeMediaStream,
+            randomId: () => "group-1",
+            document: {
+                getElementById(id) {
+                    return elements.get(id) || null;
+                },
+            },
+            performance: { now: () => 1000 },
+            setInterval() {
+                return nextIntervalId++;
+            },
+            clearInterval(id) {
+                clearedIntervals.push(id);
+            },
+            setTimeout(fn, delay) {
+                const id = nextTimeoutId++;
+                timeouts.push({ id, fn, delay });
+                return id;
+            },
+            clearTimeout(id) {
+                clearedTimeouts.push(id);
+            },
+            console: {
+                log() {},
+                warn(...args) {
+                    warnings.push(args.map(String).join(" "));
+                },
+                error() {},
+            },
+        }
+    );
+
+    const installBrokenOverride = (obj, prop, mode) => {
+        if (mode === "throw") {
+            obj[prop] = () => {
+                throw new Error(`${prop} override boom`);
+            };
+        } else if (mode === "getter") {
+            Object.defineProperty(obj, prop, {
+                configurable: true,
+                get() {
+                    throw new Error(`${prop} getter boom`);
+                },
+            });
+        } else if (mode === "non-function") {
+            obj[prop] = "not-a-function";
+        }
+    };
+
+    // 1. completeSession() clears statsInterval and connectTimer via prototype fallback when
+    //    pc.connectionState throws or is "failed"/"closed", and before arming a new timer/polling.
+    for (const scenario of ["state-throws", "failed", "closed", "connecting"]) {
+        for (const mode of ["throw", "getter", "non-function"]) {
+            clearedIntervals.length = 0;
+            clearedTimeouts.length = 0;
+            timeouts.length = 0;
+            const rtc = new G3RtcWebRtcManager(null);
+            rtc.statsInterval = 301;
+            rtc.connectTimer = 401;
+            const pc = {
+                setRemoteDescription: async () => {},
+            };
+            if (scenario === "state-throws") {
+                Object.defineProperty(pc, "connectionState", {
+                    get() {
+                        throw new Error("connectionState read boom");
+                    },
+                });
+            } else {
+                pc.connectionState = scenario;
+            }
+            rtc.pc = pc;
+            installBrokenOverride(rtc, "stopStatsPolling", mode);
+            installBrokenOverride(rtc, "clearConnectTimer", mode);
+
+            await assert.doesNotReject(
+                () => rtc.completeSession("v=0\r\n"),
+                `completeSession ${scenario} (${mode})`
+            );
+            assert.ok(
+                clearedIntervals.includes(301),
+                `statsInterval 301 cleared in ${scenario} (${mode})`
+            );
+            assert.ok(
+                clearedTimeouts.includes(401),
+                `connectTimer 401 cleared in ${scenario} (${mode})`
+            );
+            if (scenario === "connecting") {
+                assert.notEqual(rtc.statsInterval, null);
+                assert.notEqual(rtc.statsInterval, 301);
+                assert.equal(timeouts.length, 1);
+                assert.equal(rtc.connectTimer, timeouts[0].id);
+            } else {
+                assert.equal(rtc.statsInterval, null);
+                assert.equal(rtc.connectTimer, null);
+                assert.equal(timeouts.length, 0);
+            }
+        }
+    }
+
+    // 2. initiateSession() onconnectionstatechange "failed" falls back to prototype._failConnection
+    //    on throwing override, throwing getter, and non-function override (preserving "failed" across close()).
+    for (const mode of ["throw", "getter", "non-function"]) {
+        warnings.length = 0;
+        clearedTimeouts.length = 0;
+        stateEl.textContent = "connecting";
+        const rtc = new G3RtcWebRtcManager(null);
+        let failedCount = 0;
+        rtc.onConnectionFailed = () => {
+            failedCount++;
+            rtc.close();
+        };
+        await rtc.initiateSession();
+        const pc = rtc.pc;
+        rtc.connectTimer = 410;
+        installBrokenOverride(rtc, "clearConnectTimer", mode);
+        installBrokenOverride(rtc, "_failConnection", mode);
+
+        pc.connectionState = "failed";
+        assert.doesNotThrow(() => pc.onconnectionstatechange(), `onconnectionstatechange failed (${mode})`);
+        assert.ok(clearedTimeouts.includes(410), `connectTimer cleared on failed (${mode})`);
+        assert.equal(stateEl.textContent, "failed", `#webrtc-state kept failed (${mode})`);
+        assert.equal(failedCount, 1, `onConnectionFailed invoked via fallback (${mode})`);
+        assert.ok(
+            warnings.some((w) => w.includes("connectionState failure handler error:")),
+            `warning logged on failed (${mode})`
+        );
+    }
+
+    // 3. completeSession() connect timeout callback falls back to prototype._failConnection
+    //    on throwing override, throwing getter, and non-function override.
+    for (const mode of ["throw", "getter", "non-function"]) {
+        warnings.length = 0;
+        timeouts.length = 0;
+        stateEl.textContent = "connecting";
+        const rtc = new G3RtcWebRtcManager(null);
+        let failedCount = 0;
+        rtc.onConnectionFailed = () => {
+            failedCount++;
+            rtc.close();
+        };
+        rtc.pc = {
+            connectionState: "connecting",
+            setRemoteDescription: async () => {},
+        };
+        await rtc.completeSession("v=0\r\n");
+        assert.equal(timeouts.length, 1);
+        installBrokenOverride(rtc, "_failConnection", mode);
+
+        assert.doesNotThrow(() => timeouts[0].fn(), `connect timeout (${mode})`);
+        assert.equal(stateEl.textContent, "failed", `#webrtc-state kept failed on timeout (${mode})`);
+        assert.equal(failedCount, 1, `onConnectionFailed invoked on timeout (${mode})`);
+        assert.ok(
+            warnings.some((w) => w.includes("connect timeout failure handler error:")),
+            `warning logged on timeout (${mode})`
+        );
+    }
+
+    // 4. Prototype itself throwing does not double-run when no instance override is installed.
+    {
+        const origFail = G3RtcWebRtcManager.prototype._failConnection;
+        const origClear = G3RtcWebRtcManager.prototype.clearConnectTimer;
+        let protoFailCalls = 0;
+        let protoClearCalls = 0;
+        try {
+            G3RtcWebRtcManager.prototype._failConnection = function () {
+                protoFailCalls++;
+                throw new Error("proto _failConnection boom");
+            };
+            G3RtcWebRtcManager.prototype.clearConnectTimer = function () {
+                protoClearCalls++;
+                throw new Error("proto clearConnectTimer boom");
+            };
+            const rtc = new G3RtcWebRtcManager(null);
+            await rtc.initiateSession();
+            const pc = rtc.pc;
+            protoFailCalls = 0;
+            protoClearCalls = 0;
+            pc.connectionState = "failed";
+            assert.doesNotThrow(() => pc.onconnectionstatechange());
+            assert.equal(protoFailCalls, 1, "prototype _failConnection ran once");
+            assert.equal(protoClearCalls, 1, "prototype clearConnectTimer ran once");
+        } finally {
+            G3RtcWebRtcManager.prototype._failConnection = origFail;
+            G3RtcWebRtcManager.prototype.clearConnectTimer = origClear;
+        }
+    }
+});

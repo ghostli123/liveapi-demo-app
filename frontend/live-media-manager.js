@@ -3568,6 +3568,43 @@ const WEBRTC_MAX_TIMEOUT_MS = 2 ** 31 - 1;
  */
 const connectionFailureDepths = new WeakMap();
 
+/**
+ * Runs a G3RtcWebRtcManager teardown or failure helper in isolation, falling
+ * back to the prototype method if the property getter throws, is not a
+ * function, or throws during execution (without double-running when the
+ * prototype itself ran).
+ * @param {G3RtcWebRtcManager} manager
+ * @param {"stopStatsPolling" | "clearConnectTimer" | "_failConnection" | "stopMicrophone" | "detachVideoStream" | "_clearSenderTrack"} methodName
+ * @param {{ args?: any[], warnLabel?: string }} [options]
+ */
+function runWebRtcTeardownMethod(manager, methodName, options = {}) {
+    const { args = [], warnLabel } = options;
+    const fallback = /** @type {(...a: any[]) => any} */ (G3RtcWebRtcManager.prototype[methodName]);
+    /** @type {unknown} */
+    let called = null;
+    try {
+        const method = /** @type {unknown} */ (manager[methodName]);
+        if (typeof method !== "function") {
+            throw new TypeError(`${methodName} is not a function`);
+        }
+        called = method;
+        /** @type {(...a: any[]) => any} */ (method).apply(manager, args);
+    } catch (error) {
+        if (warnLabel) {
+            console.warn(warnLabel, error);
+        }
+        if (called !== fallback && typeof fallback === "function") {
+            try {
+                fallback.apply(manager, args);
+            } catch (fallbackError) {
+                if (warnLabel) {
+                    console.warn(warnLabel, fallbackError);
+                }
+            }
+        }
+    }
+}
+
 class G3RtcWebRtcManager {
     constructor(videoPlayerElement) {
         this.videoPlayerElement = videoPlayerElement;
@@ -3692,16 +3729,10 @@ class G3RtcWebRtcManager {
                 if (readTeardownField(() => this.pc) !== pc) return; // A newer session replaced this one.
                 if (state === "failed") {
                     failed = true;
-                    try {
-                        this.clearConnectTimer();
-                    } catch {
-                        G3RtcWebRtcManager.prototype.clearConnectTimer.call(this);
-                    }
-                    try {
-                        this._failConnection();
-                    } catch (error) {
-                        console.warn("[WebRTC] connectionState failure handler error:", error);
-                    }
+                    runWebRtcTeardownMethod(this, "clearConnectTimer");
+                    runWebRtcTeardownMethod(this, "_failConnection", {
+                        warnLabel: "[WebRTC] connectionState failure handler error:",
+                    });
                     return;
                 }
                 G3RtcWebRtcManager.showState(state);
@@ -3712,11 +3743,7 @@ class G3RtcWebRtcManager {
                     // The connect timeout only covers getting connected. A later
                     // drop shows as "disconnected", which can recover, and then
                     // "failed" if it doesn't.
-                    try {
-                        this.clearConnectTimer();
-                    } catch {
-                        G3RtcWebRtcManager.prototype.clearConnectTimer.call(this);
-                    }
+                    runWebRtcTeardownMethod(this, "clearConnectTimer");
                 }
             };
 
@@ -4065,13 +4092,13 @@ class G3RtcWebRtcManager {
             connectionState = pc.connectionState ?? null;
         } catch (error) {
             console.warn("[WebRTC] Error reading connectionState:", error);
-            this.stopStatsPolling();
-            this.clearConnectTimer();
+            runWebRtcTeardownMethod(this, "stopStatsPolling");
+            runWebRtcTeardownMethod(this, "clearConnectTimer");
             return;
         }
         if (connectionState === "failed" || connectionState === "closed") {
-            this.stopStatsPolling();
-            this.clearConnectTimer();
+            runWebRtcTeardownMethod(this, "stopStatsPolling");
+            runWebRtcTeardownMethod(this, "clearConnectTimer");
             return;
         }
         this.startStatsPolling();
@@ -4080,7 +4107,7 @@ class G3RtcWebRtcManager {
         // without ever reaching "failed", so give up after a timeout. Cleared
         // once connected (see onconnectionstatechange above), and skipped if
         // the connection already connected or ended during setRemoteDescription.
-        this.clearConnectTimer();
+        runWebRtcTeardownMethod(this, "clearConnectTimer");
         if (!this.hasConnected && connectionState !== "connected") {
             /** @type {ReturnType<typeof setTimeout> | null} */
             let timer = null;
@@ -4102,11 +4129,9 @@ class G3RtcWebRtcManager {
                 }
                 if (shouldFail) {
                     console.warn("[WebRTC] Not connected after", WEBRTC_CONNECT_TIMEOUT_MS, "ms");
-                    try {
-                        this._failConnection();
-                    } catch (err) {
-                        console.warn("[WebRTC] connect timeout failure handler error:", err);
-                    }
+                    runWebRtcTeardownMethod(this, "_failConnection", {
+                        warnLabel: "[WebRTC] connect timeout failure handler error:",
+                    });
                 }
             }, WEBRTC_CONNECT_TIMEOUT_MS);
             try {
@@ -4320,11 +4345,7 @@ class G3RtcWebRtcManager {
         });
         stopStreamTracks(micStream, "microphone");
         const audioSender = readTeardownField(() => this.audioSender);
-        try {
-            this._clearSenderTrack(audioSender);
-        } catch {
-            G3RtcWebRtcManager.prototype._clearSenderTrack.call(this, audioSender);
-        }
+        runWebRtcTeardownMethod(this, "_clearSenderTrack", { args: [audioSender] });
     }
 
     async attachVideoStream(stream) {
@@ -4366,15 +4387,11 @@ class G3RtcWebRtcManager {
             this.videoTrack = null;
         });
         const videoSender = readTeardownField(() => this.videoSender);
-        try {
-            this._clearSenderTrack(videoSender);
-        } catch {
-            G3RtcWebRtcManager.prototype._clearSenderTrack.call(this, videoSender);
-        }
+        runWebRtcTeardownMethod(this, "_clearSenderTrack", { args: [videoSender] });
     }
 
     startStatsPolling() {
-        this.stopStatsPolling();
+        runWebRtcTeardownMethod(this, "stopStatsPolling");
         this.lastBytesReceived = 0;
         this.lastBytesSent = 0;
         this.lastStatsTimeMs = performance.now();
@@ -4563,30 +4580,14 @@ class G3RtcWebRtcManager {
     close(options = {}) {
         const keepLocalMedia = readBooleanOption(options, "keepLocalMedia", false);
         const markClosed = readBooleanOption(options, "markClosed", true);
-        try {
-            this.stopStatsPolling();
-        } catch {
-            G3RtcWebRtcManager.prototype.stopStatsPolling.call(this);
-        }
-        try {
-            this.clearConnectTimer();
-        } catch {
-            G3RtcWebRtcManager.prototype.clearConnectTimer.call(this);
-        }
+        runWebRtcTeardownMethod(this, "stopStatsPolling");
+        runWebRtcTeardownMethod(this, "clearConnectTimer");
         writeTeardownField(() => {
             this.hasConnected = false;
         });
         if (!keepLocalMedia) {
-            try {
-                this.stopMicrophone();
-            } catch {
-                G3RtcWebRtcManager.prototype.stopMicrophone.call(this);
-            }
-            try {
-                this.detachVideoStream();
-            } catch {
-                G3RtcWebRtcManager.prototype.detachVideoStream.call(this);
-            }
+            runWebRtcTeardownMethod(this, "stopMicrophone");
+            runWebRtcTeardownMethod(this, "detachVideoStream");
         }
         const dataChannel = readTeardownField(() => this.dataChannel);
         writeTeardownField(() => {
