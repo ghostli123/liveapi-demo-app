@@ -26053,3 +26053,401 @@ test("entry and cleanup teardown overrides fall back to prototype without leakin
         assert.equal(meter.context, null);
     }
 });
+
+test("LiveAudioOutputManager and G3RtcWebRtcManager.startStatsPolling() guard throwing, missing, and non-finite performance.now()", async () => {
+    const makeOutputHarness = (perfSetup) => {
+        const contexts = [];
+        const nodes = [];
+        class FakeAudioContext {
+            constructor() {
+                this.state = "running";
+                this.destination = {};
+                this.closed = 0;
+                this.audioWorklet = { addModule: async () => {} };
+                contexts.push(this);
+            }
+            resume() {
+                this.state = "running";
+                return Promise.resolve();
+            }
+            close() {
+                this.closed++;
+                this.state = "closed";
+                return Promise.resolve();
+            }
+        }
+        class FakeAudioWorkletNode {
+            constructor() {
+                this.port = { postMessage() {} };
+                this.disconnected = 0;
+                this.onprocessorerror = null;
+                nodes.push(this);
+            }
+            connect() {}
+            disconnect() {
+                this.disconnected++;
+            }
+        }
+        const ctx = loadScript("live-media-manager.js", ["LiveAudioOutputManager", "globalThis"], {
+            window: { AudioContext: FakeAudioContext, atob },
+            AudioWorkletNode: FakeAudioWorkletNode,
+            performance: undefined,
+            console: { log() {}, warn() {}, error() {} },
+        });
+        perfSetup(ctx.globalThis);
+        return { OutputManager: ctx.LiveAudioOutputManager, contexts, nodes };
+    };
+
+    const makeRtcHarness = (perfSetup) => {
+        const ticks = [];
+        const timers = [];
+        const warnings = [];
+        const elements = new Map();
+        const getElement = (id) => {
+            if (!elements.has(id)) elements.set(id, { textContent: "--" });
+            return elements.get(id);
+        };
+        const ctx = loadScript("live-media-manager.js", ["G3RtcWebRtcManager", "globalThis"], {
+            document: { getElementById: getElement },
+            setInterval: (fn) => {
+                ticks.push(fn);
+                return ticks.length;
+            },
+            clearInterval() {},
+            setTimeout: (fn, ms) => {
+                timers.push({ fn, ms });
+                return timers.length;
+            },
+            clearTimeout() {},
+            performance: undefined,
+            console: {
+                log() {},
+                warn: (...args) => warnings.push(args.join(" ")),
+                error() {},
+            },
+        });
+        perfSetup(ctx.globalThis);
+        return { RtcManager: ctx.G3RtcWebRtcManager, ticks, timers, warnings, getElement };
+    };
+
+    // 1. Single bound lookup across LiveAudioOutputManager and G3RtcWebRtcManager.startStatsPolling().
+    {
+        let perfGets = 0;
+        let nowGets = 0;
+        let boundMatches = 0;
+        let currentNow = 10000;
+        const installClock = (g) => {
+            const perfObj = {};
+            Object.defineProperty(perfObj, "now", {
+                configurable: true,
+                get() {
+                    nowGets++;
+                    return function () {
+                        if (this === perfObj) boundMatches++;
+                        return currentNow;
+                    };
+                },
+            });
+            Object.defineProperty(g, "performance", {
+                configurable: true,
+                get() {
+                    perfGets++;
+                    return perfObj;
+                },
+            });
+        };
+
+        const { OutputManager } = makeOutputHarness(installClock);
+        const out = new OutputManager();
+        const node = await out.initializeAudioContext();
+        assert.equal(out.startedAt, 10000);
+        assert.equal(perfGets, 1);
+        assert.equal(nowGets, 1);
+        assert.equal(boundMatches, 1);
+
+        // processorFailed() reads performance.now() once for both elapsedMs and retryAt.
+        currentNow = 15000;
+        out.processorFailed(node, { type: "processorerror" });
+        assert.equal(out.retryAt, 16000);
+        assert.equal(perfGets, 2);
+        assert.equal(nowGets, 2);
+        assert.equal(boundMatches, 2);
+
+        // Backoff check reads performance.now() once and stays in backoff.
+        currentNow = 15500;
+        assert.equal(out.initializeAudioContext(), out.failed);
+        assert.equal(perfGets, 3);
+        assert.equal(nowGets, 3);
+        assert.equal(boundMatches, 3);
+
+        // backOff() reads performance.now() once.
+        currentNow = 20000;
+        const failedP = Promise.reject(new Error("fail"));
+        failedP.catch(() => {});
+        out.backOff(failedP);
+        assert.equal(out.retryAt, 21000);
+        assert.equal(perfGets, 4);
+        assert.equal(nowGets, 4);
+        assert.equal(boundMatches, 4);
+
+        // G3RtcWebRtcManager.startStatsPolling() reads performance.now() once at entry and once per tick.
+        const { RtcManager, ticks, getElement } = makeRtcHarness(installClock);
+        const rtc = new RtcManager(null);
+        rtc.pc = {
+            getStats: async () =>
+                new Map([
+                    ["in", { type: "inbound-rtp", kind: "video", bytesReceived: 4096, packetsLost: 1, framesPerSecond: 30 }],
+                    ["out", { type: "outbound-rtp", bytesSent: 2048 }],
+                ]),
+            close() {},
+        };
+        currentNow = 30000;
+        rtc.startStatsPolling();
+        assert.equal(rtc.lastStatsTimeMs, 30000);
+        assert.equal(perfGets, 5);
+        assert.equal(nowGets, 5);
+        assert.equal(boundMatches, 5);
+
+        currentNow = 32000;
+        await ticks[0]();
+        assert.equal(getElement("download-speed").textContent, "2.00");
+        assert.equal(getElement("upload-speed").textContent, "1.00");
+        assert.equal(perfGets, 6);
+        assert.equal(nowGets, 6);
+        assert.equal(boundMatches, 6);
+    }
+
+    // 2. All broken/missing/non-finite clock shapes.
+    const badClockCases = [
+        ["missing-performance", (g) => { g.performance = undefined; }],
+        ["null-performance", (g) => { g.performance = null; }],
+        ["throwing-performance-getter", (g) => {
+            Object.defineProperty(g, "performance", {
+                configurable: true,
+                get() {
+                    throw new Error("performance getter boom");
+                },
+            });
+        }],
+        ["non-function-now", (g) => { g.performance = { now: "not-a-fn" }; }],
+        ["throwing-now-getter", (g) => {
+            g.performance = {};
+            Object.defineProperty(g.performance, "now", {
+                configurable: true,
+                get() {
+                    throw new Error("now getter boom");
+                },
+            });
+        }],
+        ["throwing-now-call", (g) => {
+            g.performance = {
+                now() {
+                    throw new Error("now call boom");
+                },
+            };
+        }],
+        ["nan-now", (g) => { g.performance = { now: () => NaN }; }],
+        ["pos-inf-now", (g) => { g.performance = { now: () => Infinity }; }],
+        ["neg-inf-now", (g) => { g.performance = { now: () => -Infinity }; }],
+        ["string-now", (g) => { g.performance = { now: () => "1000" }; }],
+    ];
+
+    for (const [label, setup] of badClockCases) {
+        // 2a. LiveAudioOutputManager initializes without throwing, processorFailed() sets backoff & reports error,
+        //     subsequent chunks stay in backoff (no spin), and resume() recovers.
+        const { OutputManager, contexts } = makeOutputHarness(setup);
+        const out = new OutputManager();
+        const playerErrors = [];
+        out.onPlayerError = (msg) => playerErrors.push(msg);
+
+        const node = await out.initializeAudioContext();
+        assert.equal(contexts.length, 1, `${label}: created one AudioContext`);
+        assert.equal(Number.isNaN(out.startedAt), true, `${label}: startedAt stored as NaN`);
+
+        // Pre-seed crashDelayMs=2000 & startedAt=0 so we also confirm reset is skipped on broken clocks.
+        out.startedAt = 0;
+        out.crashDelayMs = 2000;
+        assert.doesNotThrow(() => node.onprocessorerror({ type: "processorerror" }), `${label}: onprocessorerror`);
+        assert.equal(playerErrors.length, 1, `${label}: reportFailure called`);
+        assert.equal(out.crashDelayMs, 4000, `${label}: skipped crash reset and doubled delay`);
+        assert.equal(out.retryAt, Infinity, `${label}: retryAt set to Infinity`);
+        assert.ok(out.failed, `${label}: failed promise stored`);
+
+        // Subsequent initializeAudioContext() and playAudioChunk() stay in backoff without building a new context.
+        assert.equal(out.initializeAudioContext(), out.failed, `${label}: initializeAudioContext stays in backoff`);
+        out.playAudioChunk(AUDIO_CHUNK);
+        await settle();
+        assert.equal(contexts.length, 1, `${label}: no rebuild during backoff`);
+
+        // resume() (new Connect) clears backoff and rebuilds cleanly even with a broken clock.
+        out.resume();
+        await settle();
+        assert.equal(contexts.length, 2, `${label}: resume() clears backoff and rebuilds`);
+        assert.ok(out.workletNode, `${label}: workletNode rebuilt on resume()`);
+
+        // 2b. backOff() sets retryAt = Infinity (never NaN) so chunks do not spin, and an existing finite
+        //     retryAt stays in backoff without throwing when performance.now() fails.
+        const out2 = new OutputManager();
+        const failedInit = Promise.reject(new Error("init failed"));
+        failedInit.catch(() => {});
+        assert.doesNotThrow(() => out2.backOff(failedInit), `${label}: backOff`);
+        assert.equal(out2.retryAt, Infinity, `${label}: backOff retryAt is Infinity`);
+        assert.equal(out2.initializeAudioContext(), failedInit, `${label}: backOff holds backoff`);
+
+        const out3 = new OutputManager();
+        const priorFailed = Promise.reject(new Error("prior failed"));
+        priorFailed.catch(() => {});
+        out3.failed = priorFailed;
+        out3.retryAt = 2000;
+        assert.equal(out3.initializeAudioContext(), priorFailed, `${label}: finite retryAt stays in backoff`);
+
+        const out4 = new OutputManager();
+        out4.failed = priorFailed;
+        out4.retryAt = NaN;
+        assert.equal(out4.initializeAudioContext(), priorFailed, `${label}: NaN retryAt stays in backoff`);
+
+        // 2c. G3RtcWebRtcManager.completeSession() & startStatsPolling() fall back to 0 and keep polling cleanly.
+        const { RtcManager, ticks, timers, warnings, getElement } = makeRtcHarness(setup);
+        const rtc = new RtcManager(null);
+        rtc.pc = {
+            connectionState: "connecting",
+            setRemoteDescription: async () => {},
+            getStats: async () =>
+                new Map([
+                    ["in", { type: "inbound-rtp", kind: "video", bytesReceived: 4096, packetsLost: 3, framesPerSecond: 29.5 }],
+                    ["out", { type: "outbound-rtp", bytesSent: 2048 }],
+                ]),
+            close() {},
+        };
+        await assert.doesNotReject(() => rtc.completeSession("v=0\r\n"), `${label}: completeSession`);
+        assert.equal(rtc.lastStatsTimeMs, 0, `${label}: lastStatsTimeMs falls back to 0`);
+        assert.equal(ticks.length, 1, `${label}: stats polling scheduled`);
+        assert.equal(timers.length, 1, `${label}: connectTimer armed`);
+
+        await assert.doesNotReject(() => ticks[0](), `${label}: stats tick`);
+        assert.deepEqual(warnings, [], `${label}: zero stats warnings`);
+        assert.equal(getElement("download-speed").textContent, "0.00", `${label}: no bogus download spike`);
+        assert.equal(getElement("upload-speed").textContent, "0.00", `${label}: no bogus upload spike`);
+        assert.equal(getElement("webrtc-fps").textContent, "29.5", `${label}: fps still updated`);
+        assert.equal(getElement("webrtc-packet-loss").textContent, "3", `${label}: packet loss still updated`);
+        assert.equal(rtc.lastBytesReceived, 0, `${label}: lastBytesReceived preserved`);
+        assert.equal(rtc.lastBytesSent, 0, `${label}: lastBytesSent preserved`);
+        assert.equal(rtc.lastStatsTimeMs, 0, `${label}: lastStatsTimeMs preserved`);
+    }
+
+    // 3. Recovery once performance.now() becomes finite again.
+    {
+        let currentNow = NaN;
+        let throwNow = false;
+        const installRecoveringClock = (g) => {
+            g.performance = {
+                now() {
+                    if (throwNow) throw new Error("transient clock boom");
+                    return currentNow;
+                },
+            };
+        };
+
+        // 3a. LiveAudioOutputManager: NaN at startup skips crash-backoff reset once clock recovers,
+        //     then expires backoff normally at retryAt.
+        const { OutputManager, contexts } = makeOutputHarness(installRecoveringClock);
+        const out = new OutputManager();
+        const node = await out.initializeAudioContext();
+        assert.equal(Number.isNaN(out.startedAt), true);
+
+        out.crashDelayMs = 2000;
+        currentNow = 100000;
+        node.onprocessorerror({ type: "processorerror" });
+        assert.equal(out.crashDelayMs, 4000);
+        assert.equal(out.retryAt, 104000);
+
+        currentNow = 103999;
+        assert.equal(out.initializeAudioContext(), out.failed);
+        assert.equal(contexts.length, 1);
+
+        currentNow = 104000;
+        const rebuilt = await out.initializeAudioContext();
+        assert.ok(rebuilt);
+        assert.equal(contexts.length, 2);
+        assert.equal(out.startedAt, 104000);
+
+        // 3b. G3RtcWebRtcManager: transient throwing/NaN clock tick preserves byte/time baseline,
+        //     and the next finite tick computes the accurate rate over the full elapsed window.
+        currentNow = 0;
+        throwNow = false;
+        const { RtcManager, ticks, warnings, getElement } = makeRtcHarness(installRecoveringClock);
+        const rtc = new RtcManager(null);
+        let currentStats = new Map();
+        rtc.pc = { getStats: async () => currentStats, close() {} };
+        rtc.startStatsPolling();
+
+        // Tick 1: valid 2 s baseline.
+        currentNow = 2000;
+        currentStats = new Map([
+            ["in", { type: "inbound-rtp", kind: "video", bytesReceived: 4096, packetsLost: 1, framesPerSecond: 30 }],
+            ["out", { type: "outbound-rtp", bytesSent: 2048 }],
+        ]);
+        await ticks[0]();
+        assert.equal(getElement("download-speed").textContent, "2.00");
+        assert.equal(getElement("upload-speed").textContent, "1.00");
+        assert.equal(rtc.lastBytesReceived, 4096);
+        assert.equal(rtc.lastBytesSent, 2048);
+        assert.equal(rtc.lastStatsTimeMs, 2000);
+
+        // Tick 2: transient throwing clock updates fps/loss without bogus speed spike or baseline drift.
+        throwNow = true;
+        currentStats = new Map([
+            ["in", { type: "inbound-rtp", kind: "video", bytesReceived: 8192, packetsLost: 2, framesPerSecond: 25 }],
+            ["out", { type: "outbound-rtp", bytesSent: 4096 }],
+        ]);
+        await ticks[0]();
+        assert.equal(getElement("download-speed").textContent, "0.00");
+        assert.equal(getElement("upload-speed").textContent, "0.00");
+        assert.equal(getElement("webrtc-fps").textContent, "25.0");
+        assert.equal(getElement("webrtc-packet-loss").textContent, "2");
+        assert.equal(rtc.lastBytesReceived, 4096);
+        assert.equal(rtc.lastBytesSent, 2048);
+        assert.equal(rtc.lastStatsTimeMs, 2000);
+
+        // Tick 3: clock recovers at 6000 ms (4 s since Tick 1) -> exact 2.00 down / 1.00 up KB/s.
+        throwNow = false;
+        currentNow = 6000;
+        currentStats = new Map([
+            ["in", { type: "inbound-rtp", kind: "video", bytesReceived: 12288, packetsLost: 3, framesPerSecond: 28 }],
+            ["out", { type: "outbound-rtp", bytesSent: 6144 }],
+        ]);
+        await ticks[0]();
+        assert.equal(getElement("download-speed").textContent, "2.00");
+        assert.equal(getElement("upload-speed").textContent, "1.00");
+        assert.equal(getElement("webrtc-fps").textContent, "28.0");
+        assert.equal(getElement("webrtc-packet-loss").textContent, "3");
+        assert.equal(rtc.lastBytesReceived, 12288);
+        assert.equal(rtc.lastBytesSent, 6144);
+        assert.equal(rtc.lastStatsTimeMs, 6000);
+
+        // Tick 4: corrupted non-finite lastStatsTimeMs re-anchors cleanly on a finite tick.
+        rtc.lastStatsTimeMs = NaN;
+        currentNow = 8000;
+        currentStats = new Map([
+            ["in", { type: "inbound-rtp", kind: "video", bytesReceived: 16384, packetsLost: 4, framesPerSecond: 29 }],
+            ["out", { type: "outbound-rtp", bytesSent: 8192 }],
+        ]);
+        await ticks[0]();
+        assert.equal(getElement("download-speed").textContent, "0.00");
+        assert.equal(getElement("upload-speed").textContent, "0.00");
+        assert.equal(rtc.lastBytesReceived, 16384);
+        assert.equal(rtc.lastBytesSent, 8192);
+        assert.equal(rtc.lastStatsTimeMs, 8000);
+
+        // Tick 5: subsequent tick computes accurate rate from re-anchored baseline.
+        currentNow = 10000;
+        currentStats = new Map([
+            ["in", { type: "inbound-rtp", kind: "video", bytesReceived: 20480, packetsLost: 4, framesPerSecond: 30 }],
+            ["out", { type: "outbound-rtp", bytesSent: 10240 }],
+        ]);
+        await ticks[0]();
+        assert.equal(getElement("download-speed").textContent, "2.00");
+        assert.equal(getElement("upload-speed").textContent, "1.00");
+        assert.deepEqual(warnings, []);
+    }
+});

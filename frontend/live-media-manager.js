@@ -419,6 +419,24 @@ function readBooleanOption(options, key, defaultValue) {
 }
 
 /**
+ * Reads `performance.now()` safely with single bound lookups, returning `NaN`
+ * when `performance` or `performance.now` is missing, non-function, throws, or
+ * returns a non-number.
+ * @returns {number}
+ */
+function readMediaPerformanceNow() {
+    try {
+        const perf = globalThis.performance;
+        const nowFn = perf && perf.now;
+        if (typeof nowFn !== "function") return NaN;
+        const now = nowFn.call(perf);
+        return typeof now === "number" ? now : NaN;
+    } catch {
+        return NaN;
+    }
+}
+
+/**
  * Runs a LiveAudioOutputManager helper method in isolation, falling back to
  * the prototype method if the property getter throws, is not a function, or
  * throws during execution (without double-running when the prototype itself
@@ -822,8 +840,15 @@ class LiveAudioOutputManager {
         }
         if (existingReady) return { ready: existingReady, audioContext: currentAudioContext || null };
         const existingFailed = this.failed;
-        if (existingFailed && performance.now() < this.retryAt) {
-            return { ready: existingFailed, audioContext: null };
+        if (existingFailed) {
+            const retryAt = this.retryAt;
+            if (typeof retryAt !== "number" || retryAt === Infinity || Number.isNaN(retryAt)) {
+                return { ready: existingFailed, audioContext: null };
+            }
+            const now = readMediaPerformanceNow();
+            if (!Number.isFinite(now) || now < retryAt) {
+                return { ready: existingFailed, audioContext: null };
+            }
         }
         if (currentAudioContext) {
             try {
@@ -950,7 +975,8 @@ class LiveAudioOutputManager {
                 };
                 workletNode.connect(audioContext.destination);
                 this.workletNode = workletNode;
-                this.startedAt = performance.now();
+                const startedAt = readMediaPerformanceNow();
+                this.startedAt = Number.isFinite(startedAt) ? startedAt : NaN;
                 this.failed = null;
                 this.retryDelayMs = 0;
             } catch (error) {
@@ -1072,8 +1098,11 @@ class LiveAudioOutputManager {
             closeAudioContext(audioContext, "Error closing audio output context:");
         }
         const startedAt = readTeardownField(() => this.startedAt);
+        const now = readMediaPerformanceNow();
         const elapsedMs =
-            typeof startedAt === "number" && Number.isFinite(startedAt) ? performance.now() - startedAt : NaN;
+            typeof startedAt === "number" && Number.isFinite(startedAt) && Number.isFinite(now)
+                ? now - startedAt
+                : NaN;
         const previousDelayMs =
             elapsedMs >= PLAYER_CRASH_RESET_MS ? 0 : readTeardownField(() => this.crashDelayMs);
         const crashDelayMs = nextBackoffDelayMs(previousDelayMs);
@@ -1085,8 +1114,9 @@ class LiveAudioOutputManager {
         writeTeardownField(() => {
             this.failed = failed;
         });
+        const retryAt = Number.isFinite(now) ? now + crashDelayMs : Infinity;
         writeTeardownField(() => {
-            this.retryAt = performance.now() + crashDelayMs;
+            this.retryAt = retryAt;
         });
         const reason = "The audio player stopped, so some of the model's speech wasn't played.";
         runAudioOutputMethod(this, "reportFailure", reason);
@@ -1115,8 +1145,10 @@ class LiveAudioOutputManager {
         writeTeardownField(() => {
             this.retryDelayMs = retryDelayMs;
         });
+        const now = readMediaPerformanceNow();
+        const retryAt = Number.isFinite(now) ? now + retryDelayMs : Infinity;
         writeTeardownField(() => {
-            this.retryAt = performance.now() + retryDelayMs;
+            this.retryAt = retryAt;
         });
         writeTeardownField(() => {
             this.failed = failed;
@@ -4782,7 +4814,8 @@ class G3RtcWebRtcManager {
         runWebRtcTeardownMethod(this, "stopStatsPolling");
         this.lastBytesReceived = 0;
         this.lastBytesSent = 0;
-        this.lastStatsTimeMs = performance.now();
+        const startTimeMs = readMediaPerformanceNow();
+        this.lastStatsTimeMs = Number.isFinite(startTimeMs) ? startTimeMs : 0;
 
         const statsInterval = setInterval(async () => {
             try {
@@ -4846,8 +4879,13 @@ class G3RtcWebRtcManager {
                     });
                 }
 
-                const nowMs = performance.now();
-                const rawElapsedSec = (nowMs - this.lastStatsTimeMs) / 1000;
+                const nowMs = readMediaPerformanceNow();
+                const lastStatsTimeMs = this.lastStatsTimeMs;
+                const hasFiniteClock =
+                    Number.isFinite(nowMs) &&
+                    typeof lastStatsTimeMs === "number" &&
+                    Number.isFinite(lastStatsTimeMs);
+                const rawElapsedSec = hasFiniteClock ? (nowMs - lastStatsTimeMs) / 1000 : NaN;
                 const elapsedSec =
                     Number.isFinite(rawElapsedSec) && rawElapsedSec > 0.001
                         ? rawElapsedSec
@@ -4855,22 +4893,30 @@ class G3RtcWebRtcManager {
 
                 let downKbps = 0;
                 if (hasBytesReceived && Number.isFinite(bytesReceived)) {
-                    const candidate =
-                        Math.max(0, bytesReceived - this.lastBytesReceived) /
-                        1024 /
-                        elapsedSec;
-                    if (Number.isFinite(candidate)) downKbps = candidate;
-                    this.lastBytesReceived = bytesReceived;
+                    if (hasFiniteClock) {
+                        const candidate =
+                            Math.max(0, bytesReceived - this.lastBytesReceived) /
+                            1024 /
+                            elapsedSec;
+                        if (Number.isFinite(candidate)) downKbps = candidate;
+                        this.lastBytesReceived = bytesReceived;
+                    } else if (Number.isFinite(nowMs)) {
+                        this.lastBytesReceived = bytesReceived;
+                    }
                 }
 
                 let upKbps = 0;
                 if (hasBytesSent && Number.isFinite(bytesSent)) {
-                    const candidate =
-                        Math.max(0, bytesSent - this.lastBytesSent) /
-                        1024 /
-                        elapsedSec;
-                    if (Number.isFinite(candidate)) upKbps = candidate;
-                    this.lastBytesSent = bytesSent;
+                    if (hasFiniteClock) {
+                        const candidate =
+                            Math.max(0, bytesSent - this.lastBytesSent) /
+                            1024 /
+                            elapsedSec;
+                        if (Number.isFinite(candidate)) upKbps = candidate;
+                        this.lastBytesSent = bytesSent;
+                    } else if (Number.isFinite(nowMs)) {
+                        this.lastBytesSent = bytesSent;
+                    }
                 }
 
                 if (!Number.isFinite(packetsLost)) packetsLost = 0;
