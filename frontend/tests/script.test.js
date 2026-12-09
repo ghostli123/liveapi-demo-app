@@ -21313,3 +21313,384 @@ test("startCameraCapture(), startScreenCapture(), and startAudioInput() isolate 
         process.off("unhandledRejection", onUnhandled);
     }
 });
+
+test("turnBtnClick() and file/avatar upload handlers isolate throwing AppState accessors and frozen AppState", async () => {
+    const unhandled = [];
+    const onUnhandled = (reason) => unhandled.push(reason);
+    process.on("unhandledRejection", onUnhandled);
+    try {
+        // 1. turnBtnClick(): throwing userTurnActive / turnStarting getters do not reject and still start the turn.
+        for (const key of ["userTurnActive", "turnStarting"]) {
+            const sentActivities = [];
+            const { context } = loadSession();
+            const dialogs = recordDialogs(context);
+            context.showMicState(true);
+            context.AppState.geminiLiveApi.isSetupComplete = true;
+            context.AppState.geminiLiveApi.sendVoiceActivityMessage = (active) => {
+                sentActivities.push(active);
+                return true;
+            };
+            Object.defineProperty(context.AppState, key, {
+                configurable: true,
+                get() {
+                    throw new Error(`${key} get boom`);
+                },
+                set() {},
+            });
+
+            await assert.doesNotReject(() => context.turnBtnClick());
+            assert.deepEqual(sentActivities, [true], `key=${key}: activity_start sent`);
+            assert.deepEqual(dialogs, [], `key=${key}: no spurious error modal`);
+        }
+
+        // 2. turnBtnClick(): throwing turnAttempt getter, throwing turnStarting setter, and frozen AppState
+        //    on entry show an error modal without unhandled rejections or silently dropping the turn.
+        for (const mode of ["throwingAttemptGet", "throwingTurnStartingSet", "frozenAppState"]) {
+            let startAudioCalls = 0;
+            let voiceActivityCalls = 0;
+            const { context, element } = loadSession();
+            const dialogs = recordDialogs(context);
+            context.showMicState(false);
+            context.AppState.geminiLiveApi.isSetupComplete = true;
+            context.AppState.geminiLiveApi.sendVoiceActivityMessage = () => {
+                voiceActivityCalls++;
+                return true;
+            };
+            context.AppState.liveAudioInputManager = {
+                async updateAudioInterval() {
+                    startAudioCalls++;
+                },
+                disconnectMicrophone() {},
+            };
+            if (mode === "throwingAttemptGet") {
+                Object.defineProperty(context.AppState, "turnAttempt", {
+                    configurable: true,
+                    get() {
+                        throw new Error("turnAttempt get boom");
+                    },
+                    set() {},
+                });
+            } else if (mode === "throwingTurnStartingSet") {
+                Object.defineProperty(context.AppState, "turnStarting", {
+                    configurable: true,
+                    get() {
+                        return false;
+                    },
+                    set() {
+                        throw new Error("turnStarting set boom");
+                    },
+                });
+            } else {
+                Object.freeze(context.AppState);
+            }
+
+            await assert.doesNotReject(() => context.turnBtnClick());
+            assert.equal(startAudioCalls, 0, `mode=${mode}: did not start mic`);
+            assert.equal(voiceActivityCalls, 0, `mode=${mode}: did not send activity_start`);
+            assert.equal(element("micBtn").hidden, true, `mode=${mode}: mic button stayed off`);
+            assert.equal(dialogs.length, 1, `mode=${mode}: error modal shown`);
+            assert.match(dialogs[0], /^Could not start speaking:/);
+        }
+
+        // 3. turnBtnClick(): throwing turnAttempt getter in try/finally still clears turnStarting, and
+        //    throwing turnStarting setter in finally does not reject unhandled.
+        for (const mode of ["throwingAttemptInTryAndFinally", "throwingAttemptInFinally", "throwingTurnStartingInFinally"]) {
+            let turnStartingVal = false;
+            const { context } = loadSession();
+            const dialogs = recordDialogs(context);
+            context.showMicState(true);
+            context.AppState.geminiLiveApi.isSetupComplete = true;
+            let attemptVal = 0;
+            let attemptReads = 0;
+            context.AppState.geminiLiveApi.sendVoiceActivityMessage = () => true;
+
+            if (mode === "throwingAttemptInTryAndFinally") {
+                Object.defineProperty(context.AppState, "turnAttempt", {
+                    configurable: true,
+                    get() {
+                        attemptReads++;
+                        if (attemptReads >= 2) throw new Error("turnAttempt late get boom");
+                        return attemptVal;
+                    },
+                    set(v) {
+                        attemptVal = v;
+                    },
+                });
+            } else if (mode === "throwingAttemptInFinally") {
+                // Reads: 1 in nextAttempt, 2 before sendVoiceActivityMessage, 3 after sendVoiceActivityMessage, 4 in finally.
+                Object.defineProperty(context.AppState, "turnAttempt", {
+                    configurable: true,
+                    get() {
+                        attemptReads++;
+                        if (attemptReads >= 4) throw new Error("turnAttempt finally get boom");
+                        return attemptVal;
+                    },
+                    set(v) {
+                        attemptVal = v;
+                    },
+                });
+            } else {
+                Object.defineProperty(context.AppState, "turnStarting", {
+                    configurable: true,
+                    get() {
+                        return turnStartingVal;
+                    },
+                    set(v) {
+                        if (v === false) throw new Error("turnStarting clear boom");
+                        turnStartingVal = v;
+                    },
+                });
+            }
+
+            await assert.doesNotReject(() => context.turnBtnClick());
+            if (mode === "throwingAttemptInTryAndFinally") {
+                assert.equal(context.AppState.turnStarting, false, "turnStarting cleared after catch");
+                assert.equal(dialogs.length, 1);
+                assert.match(dialogs[0], /^Could not start speaking:/);
+            } else if (mode === "throwingAttemptInFinally") {
+                assert.equal(context.AppState.turnStarting, false, "turnStarting cleared when finally read throws");
+                assert.deepEqual(dialogs, []);
+            } else {
+                assert.deepEqual(dialogs, []);
+            }
+        }
+
+        // 4. turnBtnClick(): superseded sendVoiceActivityMessage throw suppresses stale modal and preserves newer turnStarting.
+        {
+            const { context } = loadSession();
+            const dialogs = recordDialogs(context);
+            context.showMicState(true);
+            context.AppState.geminiLiveApi.isSetupComplete = true;
+            context.AppState.geminiLiveApi.sendVoiceActivityMessage = () => {
+                context.AppState.turnAttempt += 1;
+                context.AppState.turnStarting = true;
+                throw new Error("superseded send boom");
+            };
+
+            await assert.doesNotReject(() => context.turnBtnClick());
+            assert.deepEqual(dialogs, []);
+            assert.equal(context.AppState.turnStarting, true);
+        }
+
+        // 5. handleAvatarFileInputChange(): throwing avatarAttempt getter/setter, frozen AppState, and
+        //    throwing avatarAttempt getter in catch all show the error modal without unhandled rejections.
+        for (const mode of ["throwingGet", "throwingSet", "frozen", "throwingGetInCatch"]) {
+            const { context } = loadApp();
+            const dialogs = recordDialogs(context);
+            let val = 0;
+            let reads = 0;
+            if (mode === "throwingGet") {
+                Object.defineProperty(context.AppState, "avatarAttempt", {
+                    configurable: true,
+                    get() {
+                        throw new Error("avatarAttempt get boom");
+                    },
+                    set() {},
+                });
+            } else if (mode === "throwingSet") {
+                Object.defineProperty(context.AppState, "avatarAttempt", {
+                    configurable: true,
+                    get() {
+                        return val;
+                    },
+                    set() {
+                        throw new Error("avatarAttempt set boom");
+                    },
+                });
+            } else if (mode === "frozen") {
+                Object.freeze(context.AppState);
+            } else {
+                Object.defineProperty(context.AppState, "avatarAttempt", {
+                    configurable: true,
+                    get() {
+                        reads++;
+                        if (reads >= 2) throw new Error("avatarAttempt catch get boom");
+                        return val;
+                    },
+                    set(v) {
+                        val = v;
+                    },
+                });
+            }
+
+            const badAvatar = { name: "face.png", type: "text/plain", size: 10 };
+            await assert.doesNotReject(() =>
+                context.handleAvatarFileInputChange({ target: { value: "face.png", files: [badAvatar] } })
+            );
+            assert.equal(dialogs.length, 1, `avatar mode=${mode}: error modal shown`);
+            assert.match(dialogs[0], /^Could not use "face\.png" as the avatar:/);
+        }
+
+        // 6. useSampleAvatar(): throwing avatarAttempt getter/setter, frozen AppState, and
+        //    throwing avatarAttempt getter in catch all show the error modal without unhandled rejections.
+        for (const mode of ["throwingGet", "throwingSet", "frozen", "throwingGetInCatch"]) {
+            let fetchCalls = 0;
+            const { context } = loadApp({
+                fetch: async () => {
+                    fetchCalls++;
+                    return { ok: false, status: 500 };
+                },
+            });
+            const dialogs = recordDialogs(context);
+            let val = 0;
+            let reads = 0;
+            if (mode === "throwingGet") {
+                Object.defineProperty(context.AppState, "avatarAttempt", {
+                    configurable: true,
+                    get() {
+                        throw new Error("avatarAttempt get boom");
+                    },
+                    set() {},
+                });
+            } else if (mode === "throwingSet") {
+                Object.defineProperty(context.AppState, "avatarAttempt", {
+                    configurable: true,
+                    get() {
+                        return val;
+                    },
+                    set() {
+                        throw new Error("avatarAttempt set boom");
+                    },
+                });
+            } else if (mode === "frozen") {
+                Object.freeze(context.AppState);
+            } else {
+                Object.defineProperty(context.AppState, "avatarAttempt", {
+                    configurable: true,
+                    get() {
+                        reads++;
+                        if (reads >= 2) throw new Error("avatarAttempt catch get boom");
+                        return val;
+                    },
+                    set(v) {
+                        val = v;
+                    },
+                });
+            }
+
+            await assert.doesNotReject(() => context.useSampleAvatar());
+            if (mode !== "throwingGetInCatch") {
+                assert.equal(fetchCalls, 0, `sample avatar mode=${mode}: fetch skipped when attempt failed`);
+            }
+            assert.equal(dialogs.length, 1, `sample avatar mode=${mode}: error modal shown`);
+            assert.match(dialogs[0], /^Could not load the sample avatar image:/);
+            if (mode === "throwingGetInCatch") {
+                assert.match(dialogs[0], /HTTP 500/);
+            }
+        }
+
+        // 7. handleAudioFileInputChange(): throwing voiceAttempt getter/setter, frozen AppState, and
+        //    throwing voiceAttempt getter in catch all show the error modal without unhandled rejections.
+        for (const mode of ["throwingGet", "throwingSet", "frozen", "throwingGetInCatch"]) {
+            const { context } = loadApp();
+            const dialogs = recordDialogs(context);
+            let val = 0;
+            let reads = 0;
+            if (mode === "throwingGet") {
+                Object.defineProperty(context.AppState, "voiceAttempt", {
+                    configurable: true,
+                    get() {
+                        throw new Error("voiceAttempt get boom");
+                    },
+                    set() {},
+                });
+            } else if (mode === "throwingSet") {
+                Object.defineProperty(context.AppState, "voiceAttempt", {
+                    configurable: true,
+                    get() {
+                        return val;
+                    },
+                    set() {
+                        throw new Error("voiceAttempt set boom");
+                    },
+                });
+            } else if (mode === "frozen") {
+                Object.freeze(context.AppState);
+            } else {
+                Object.defineProperty(context.AppState, "voiceAttempt", {
+                    configurable: true,
+                    get() {
+                        reads++;
+                        if (reads >= 2) throw new Error("voiceAttempt catch get boom");
+                        return val;
+                    },
+                    set(v) {
+                        val = v;
+                    },
+                });
+            }
+
+            const badVoice = {
+                name: "voice.wav",
+                size: 16,
+                async arrayBuffer() {
+                    throw new Error("read failed");
+                },
+            };
+            await assert.doesNotReject(() =>
+                context.handleAudioFileInputChange({ target: { value: "voice.wav", files: [badVoice] } })
+            );
+            assert.equal(dialogs.length, 1, `audio mode=${mode}: error modal shown`);
+            assert.match(dialogs[0], /^Could not use "voice\.wav" as a voice sample:/);
+        }
+
+        // 8. handleFcFileInputChange(): throwing fcAttempt getter/setter, frozen AppState, and
+        //    throwing fcAttempt getter in catch all show the error modal without unhandled rejections.
+        for (const mode of ["throwingGet", "throwingSet", "frozen", "throwingGetInCatch"]) {
+            const { context } = loadApp();
+            const dialogs = recordDialogs(context);
+            let val = 0;
+            let reads = 0;
+            if (mode === "throwingGet") {
+                Object.defineProperty(context.AppState, "fcAttempt", {
+                    configurable: true,
+                    get() {
+                        throw new Error("fcAttempt get boom");
+                    },
+                    set() {},
+                });
+            } else if (mode === "throwingSet") {
+                Object.defineProperty(context.AppState, "fcAttempt", {
+                    configurable: true,
+                    get() {
+                        return val;
+                    },
+                    set() {
+                        throw new Error("fcAttempt set boom");
+                    },
+                });
+            } else if (mode === "frozen") {
+                Object.freeze(context.AppState);
+            } else {
+                Object.defineProperty(context.AppState, "fcAttempt", {
+                    configurable: true,
+                    get() {
+                        reads++;
+                        if (reads >= 2) throw new Error("fcAttempt catch get boom");
+                        return val;
+                    },
+                    set(v) {
+                        val = v;
+                    },
+                });
+            }
+
+            const badFc = {
+                name: "tools.json",
+                size: 10,
+                async text() {
+                    return "{bad json";
+                },
+            };
+            await assert.doesNotReject(() =>
+                context.handleFcFileInputChange({ target: { value: "tools.json", files: [badFc] } })
+            );
+            assert.equal(dialogs.length, 1, `fc mode=${mode}: error modal shown`);
+            assert.match(dialogs[0], /^Could not use "tools\.json":/);
+        }
+
+        assert.deepEqual(unhandled, []);
+    } finally {
+        process.off("unhandledRejection", onUnhandled);
+    }
+});

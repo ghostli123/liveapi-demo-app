@@ -1640,24 +1640,30 @@ function safeFileName(file) {
 async function handleAvatarFileInputChange(event) {
     const file = takeSelectedFile(event);
     if (!file) return;
-    const attempt = ++AppState.avatarAttempt;
     const fileName = safeFileName(file);
+    let attempt = 0;
+    let hasAttempt = false;
     try {
+        attempt = nextAttempt("avatarAttempt");
+        hasAttempt = true;
         await setAvatarImage(file, fileName, attempt);
     } catch (error) {
-        if (attempt !== AppState.avatarAttempt) return;
+        if (hasAttempt && isAttemptSuperseded("avatarAttempt", attempt)) return;
         AppUI.showModal(`Could not use "${fileName}" as the avatar: ${errorReason(error)}`);
     }
 }
 
 async function useSampleAvatar() {
-    const attempt = ++AppState.avatarAttempt;
+    let attempt = 0;
+    let hasAttempt = false;
     try {
+        attempt = nextAttempt("avatarAttempt");
+        hasAttempt = true;
         const response = await fetch("/frontend/assets/avatar_image.png");
         if (!response.ok) throw new Error(`HTTP ${response.status}`);
         await setAvatarImage(await response.blob(), "sample image", attempt);
     } catch (error) {
-        if (attempt !== AppState.avatarAttempt) return;
+        if (hasAttempt && isAttemptSuperseded("avatarAttempt", attempt)) return;
         AppUI.showModal(`Could not load the sample avatar image: ${errorReason(error)}`);
     }
 }
@@ -1672,10 +1678,13 @@ function useStockAvatar() {
 async function handleAudioFileInputChange(event) {
     const file = takeSelectedFile(event);
     if (!file) return;
-    const attempt = ++AppState.voiceAttempt;
     const fileName = safeFileName(file);
+    let attempt = 0;
+    let hasAttempt = false;
 
     try {
+        attempt = nextAttempt("voiceAttempt");
+        hasAttempt = true;
         validateUploadSize(file.size, {
             maxBytes: MAX_VOICE_FILE_BYTES,
             kind: "file",
@@ -1695,7 +1704,7 @@ async function handleAudioFileInputChange(event) {
         );
     } catch (error) {
         console.error("Could not read voice sample:", error);
-        if (attempt !== AppState.voiceAttempt) return;
+        if (hasAttempt && isAttemptSuperseded("voiceAttempt", attempt)) return;
         AppUI.showModal(`Could not use "${fileName}" as a voice sample: ${errorReason(error)}`);
     }
 }
@@ -1703,10 +1712,13 @@ async function handleAudioFileInputChange(event) {
 async function handleFcFileInputChange(event) {
     const file = takeSelectedFile(event);
     if (!file) return;
-    const attempt = ++AppState.fcAttempt;
     const fileName = safeFileName(file);
+    let attempt = 0;
+    let hasAttempt = false;
 
     try {
+        attempt = nextAttempt("fcAttempt");
+        hasAttempt = true;
         validateUploadSize(file.size, {
             maxBytes: MAX_FC_FILE_BYTES,
             kind: "file",
@@ -1761,7 +1773,7 @@ async function handleFcFileInputChange(event) {
             "They apply from the next connection."
         );
     } catch (error) {
-        if (attempt !== AppState.fcAttempt) return;
+        if (hasAttempt && isAttemptSuperseded("fcAttempt", attempt)) return;
         AppUI.showModal(`Could not use "${fileName}": ${errorReason(error)}`);
     }
 }
@@ -3161,7 +3173,7 @@ function runCleanupStep(label, step) {
  * Increments a numeric attempt counter on `AppState` in strict mode so a frozen
  * `AppState` or read-only property throws instead of silently failing and
  * making the new attempt look superseded on the next comparison.
- * @param {"micAttempt" | "videoAttempt"} key
+ * @param {"micAttempt" | "videoAttempt" | "turnAttempt" | "avatarAttempt" | "voiceAttempt" | "fcAttempt"} key
  * @returns {number}
  */
 function nextAttempt(key) {
@@ -3175,7 +3187,7 @@ function nextAttempt(key) {
  * Returns `true` when `AppState[key]` is readable and differs from `attempt`.
  * Treats an unreadable getter as still current (`false`) so cleanup and error
  * reporting still run instead of throwing or leaving live streams unstopped.
- * @param {"micAttempt" | "videoAttempt"} key
+ * @param {"micAttempt" | "videoAttempt" | "turnAttempt" | "avatarAttempt" | "voiceAttempt" | "fcAttempt"} key
  * @param {number} attempt
  * @returns {boolean}
  */
@@ -3315,19 +3327,22 @@ function cancelTurnStart() {
 }
 
 async function turnBtnClick() {
-    if (AppState.userTurnActive) {
+    if (readProp(AppState, "userTurnActive")) {
         endUserTurn();
         return;
     }
-    if (AppState.turnStarting) return; // Already waiting for the microphone.
+    if (readProp(AppState, "turnStarting")) return; // Already waiting for the microphone.
     const initialApi = /** @type {GeminiLiveAPI | null | undefined} */ (readProp(AppState, "geminiLiveApi"));
     if (!initialApi || !readProp(initialApi, "isSetupComplete")) {
         AppUI.showModal(notReadyMessage("speaking"));
         return;
     }
-    const attempt = ++AppState.turnAttempt;
-    AppState.turnStarting = true;
+    let attempt = 0;
+    let hasAttempt = false;
     try {
+        attempt = nextAttempt("turnAttempt");
+        hasAttempt = true;
+        AppState.turnStarting = true;
         /** @type {GeminiLiveAPI | null | undefined} */
         let api = initialApi;
         if (!isMicOn()) {
@@ -3335,7 +3350,7 @@ async function turnBtnClick() {
             const started = await startAudioInput();
             // The session ended, resumed, or the mic was stopped/switched during
             // the permission prompt; this click no longer owns the turn.
-            if (attempt !== AppState.turnAttempt || !started) return;
+            if (!started || attempt !== AppState.turnAttempt) return;
             // The session may have started resuming during the permission prompt.
             api = /** @type {GeminiLiveAPI | null | undefined} */ (readProp(AppState, "geminiLiveApi"));
         }
@@ -3352,15 +3367,9 @@ async function turnBtnClick() {
         if (attempt !== AppState.turnAttempt) return;
         let sent = false;
         if (api) {
-            try {
-                const sendVoiceActivityMessage = api.sendVoiceActivityMessage;
-                if (typeof sendVoiceActivityMessage === "function") {
-                    sent = !!sendVoiceActivityMessage.call(api, true);
-                }
-            } catch (err) {
-                console.error("Failed to start speaking turn:", err);
-                AppUI.showModal(`Could not start speaking: ${errorReason(err)}`);
-                return;
+            const sendVoiceActivityMessage = api.sendVoiceActivityMessage;
+            if (typeof sendVoiceActivityMessage === "function") {
+                sent = !!sendVoiceActivityMessage.call(api, true);
             }
         }
         if (attempt !== AppState.turnAttempt) return;
@@ -3370,8 +3379,16 @@ async function turnBtnClick() {
         }
         setUserTurnActive(true);
         markUserSpeechStart(); // Also over the model; the server's echo may lag.
+    } catch (err) {
+        if (hasAttempt && isAttemptSuperseded("turnAttempt", attempt)) return;
+        console.error("Failed to start speaking turn:", err);
+        AppUI.showModal(`Could not start speaking: ${errorReason(err)}`);
     } finally {
-        if (attempt === AppState.turnAttempt) AppState.turnStarting = false;
+        if (hasAttempt && !isAttemptSuperseded("turnAttempt", attempt)) {
+            runCleanupStep("clear turnStarting", () => {
+                AppState.turnStarting = false;
+            });
+        }
     }
 }
 
