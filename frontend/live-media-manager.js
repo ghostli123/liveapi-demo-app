@@ -3398,7 +3398,16 @@ class LiveVideoOutputManager {
         const byteLength = arrayBuffer.byteLength;
         if (byteLength === 0) return;
         // Recording is the user's choice and doesn't need the player.
-        if (this.recordingEnabled && !this.recordingLimitReached) this.recordChunk(arrayBuffer);
+        try {
+            if (this.recordingEnabled && !this.recordingLimitReached) {
+                const recordChunk = this.recordChunk;
+                if (typeof recordChunk === "function") {
+                    recordChunk.call(this, arrayBuffer);
+                }
+            }
+        } catch (error) {
+            console.warn("Error recording video chunk:", error);
+        }
         if (this.playbackFailed) return;
         const unplayableDetail = this.unplayableDetail;
         if (unplayableDetail) {

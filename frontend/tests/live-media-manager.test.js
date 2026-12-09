@@ -27728,3 +27728,271 @@ test("LiveVideoOutputManager.initMediaSource() clears matching video.src and unr
         assert.deepEqual(revoked, ["blob:mse-1"]);
     }
 });
+
+test("LiveVideoOutputManager.playVideoChunk() isolates optional recording failures so MSE playback continues", () => {
+    const chunkBytes = Buffer.from("fake mp4 fragment").length;
+    const makeHarness = () => {
+        const warnings = [];
+        const appended = [];
+        let openListener = null;
+        const sourceBuffer = {
+            updating: false,
+            buffered: { length: 0 },
+            addEventListener() {},
+            appendBuffer(buf) {
+                appended.push(buf);
+            },
+        };
+        class FakeMediaSource {
+            constructor() {
+                this.readyState = "open";
+            }
+            static isTypeSupported() {
+                return true;
+            }
+            addEventListener(type, fn) {
+                if (type === "sourceopen") openListener = fn;
+            }
+            addSourceBuffer() {
+                return sourceBuffer;
+            }
+        }
+        const video = {
+            src: "",
+            style: {},
+            readyState: 0,
+            currentTime: 0,
+            addEventListener() {},
+            removeAttribute(name) {
+                if (name === "src") this.src = "";
+            },
+            pause() {},
+            load() {},
+            play() {
+                return Promise.resolve();
+            },
+        };
+        const ctx = loadScript("live-media-manager.js", ["LiveVideoOutputManager"], {
+            window: { MediaSource: FakeMediaSource, atob },
+            document: {
+                getElementById: (id) => (id === "video_player" ? video : null),
+            },
+            URL: {
+                createObjectURL: () => "blob:play-chunk-1",
+                revokeObjectURL() {},
+            },
+            console: {
+                log() {},
+                warn: (...args) => warnings.push(args),
+                error() {},
+            },
+        });
+        const mgr = new ctx.LiveVideoOutputManager();
+        return {
+            mgr,
+            warnings,
+            appended,
+            open() {
+                mgr.initMediaSource();
+                openListener();
+            },
+        };
+    };
+
+    // 1. Throwing recordingEnabled or recordingLimitReached getters warn and still queue/append video.
+    for (const field of ["recordingEnabled", "recordingLimitReached"]) {
+        const h = makeHarness();
+        if (field === "recordingLimitReached") h.mgr.recordingEnabled = true;
+        Object.defineProperty(h.mgr, field, {
+            configurable: true,
+            get() {
+                throw new Error(`${field} getter boom`);
+            },
+        });
+        assert.doesNotThrow(() => h.mgr.playVideoChunk(VIDEO_CHUNK, "video/mp4"));
+        assert.equal(h.mgr.chunkQueue.length, 1, `${field} throw still queues chunk`);
+        assert.equal(h.mgr.queuedBytes, chunkBytes, `${field} throw updates queuedBytes`);
+        assert.equal(h.warnings.length, 1, `${field} throw logs warning`);
+        assert.match(String(h.warnings[0][0]), /Error recording video chunk/);
+        assert.match(String(h.warnings[0][1]), new RegExp(`${field} getter boom`));
+
+        // Opened MSE player appends the chunk immediately too.
+        const hOpen = makeHarness();
+        hOpen.open();
+        if (field === "recordingLimitReached") hOpen.mgr.recordingEnabled = true;
+        Object.defineProperty(hOpen.mgr, field, {
+            configurable: true,
+            get() {
+                throw new Error(`${field} open getter boom`);
+            },
+        });
+        assert.doesNotThrow(() => hOpen.mgr.playVideoChunk(VIDEO_CHUNK, "video/mp4"));
+        assert.equal(hOpen.appended.length, 1, `${field} throw still appends to SourceBuffer`);
+        assert.equal(hOpen.appended[0].byteLength, chunkBytes);
+    }
+
+    // 2. Throwing recordChunk getter, throwing recordChunk override, and non-function recordChunk
+    //    never abort video playback.
+    {
+        const hGetter = makeHarness();
+        hGetter.open();
+        hGetter.mgr.recordingEnabled = true;
+        Object.defineProperty(hGetter.mgr, "recordChunk", {
+            configurable: true,
+            get() {
+                throw new Error("recordChunk getter boom");
+            },
+        });
+        assert.doesNotThrow(() => hGetter.mgr.playVideoChunk(VIDEO_CHUNK, "video/mp4"));
+        assert.equal(hGetter.appended.length, 1);
+        assert.equal(hGetter.warnings.length, 1);
+        assert.match(String(hGetter.warnings[0][1]), /recordChunk getter boom/);
+
+        const hThrow = makeHarness();
+        hThrow.open();
+        hThrow.mgr.recordingEnabled = true;
+        hThrow.mgr.recordChunk = () => {
+            throw new Error("recordChunk override boom");
+        };
+        assert.doesNotThrow(() => hThrow.mgr.playVideoChunk(VIDEO_CHUNK, "video/mp4"));
+        assert.equal(hThrow.appended.length, 1);
+        assert.equal(hThrow.warnings.length, 1);
+        assert.match(String(hThrow.warnings[0][1]), /recordChunk override boom/);
+
+        for (const nonFn of [null, undefined, 42, {}]) {
+            const hNonFn = makeHarness();
+            hNonFn.open();
+            hNonFn.mgr.recordingEnabled = true;
+            hNonFn.mgr.recordChunk = nonFn;
+            assert.doesNotThrow(() => hNonFn.mgr.playVideoChunk(VIDEO_CHUNK, "video/mp4"));
+            assert.equal(hNonFn.appended.length, 1, `non-function recordChunk=${String(nonFn)} still appends`);
+            assert.equal(hNonFn.warnings.length, 0);
+        }
+    }
+
+    // 3. Real recordChunk() throwing on a hostile/frozen recording field warns and continues playback,
+    //    while direct recordChunk() preserves its throwing behavior.
+    for (const scenario of [
+        {
+            name: "recordedBytes setter throw",
+            setup(mgr) {
+                Object.defineProperty(mgr, "recordedBytes", {
+                    configurable: true,
+                    get: () => 0,
+                    set() {
+                        throw new Error("recordedBytes setter boom");
+                    },
+                });
+            },
+            pattern: /recordedBytes setter boom/,
+        },
+        {
+            name: "recordedChunks getter throw",
+            setup(mgr) {
+                Object.defineProperty(mgr, "recordedChunks", {
+                    configurable: true,
+                    get() {
+                        throw new Error("recordedChunks getter boom");
+                    },
+                });
+            },
+            pattern: /recordedChunks getter boom/,
+        },
+        {
+            name: "recordingLimitReached setter throw on cap hit",
+            setup(mgr) {
+                mgr.maxRecordedBytes = 1;
+                Object.defineProperty(mgr, "recordingLimitReached", {
+                    configurable: true,
+                    get: () => false,
+                    set() {
+                        throw new Error("recordingLimitReached setter boom");
+                    },
+                });
+            },
+            pattern: /recordingLimitReached setter boom/,
+        },
+    ]) {
+        const h = makeHarness();
+        h.open();
+        h.mgr.recordingEnabled = true;
+        scenario.setup(h.mgr);
+        assert.doesNotThrow(() => h.mgr.playVideoChunk(VIDEO_CHUNK, "video/mp4"), scenario.name);
+        assert.equal(h.appended.length, 1, `${scenario.name} still plays chunk`);
+        assert.equal(h.warnings.length, 1, `${scenario.name} logs warning`);
+        assert.match(String(h.warnings[0][1]), scenario.pattern);
+        // Direct recordChunk() call still throws as before.
+        assert.throws(() => h.mgr.recordChunk(new ArrayBuffer(4)), scenario.pattern);
+    }
+
+    // 4. Single reads for recordingEnabled, recordingLimitReached, and custom recordChunk (with receiver),
+    //    and throwing recording on playbackFailed returns cleanly without queuing.
+    {
+        const defineOneShot = (obj, prop, value) => {
+            const state = { reads: 0 };
+            Object.defineProperty(obj, prop, {
+                configurable: true,
+                get() {
+                    state.reads += 1;
+                    if (state.reads > 1) {
+                        throw new Error(`${prop} read more than once`);
+                    }
+                    return value;
+                },
+            });
+            return state;
+        };
+        const h = makeHarness();
+        h.open();
+        const enabledProbe = defineOneShot(h.mgr, "recordingEnabled", true);
+        const limitProbe = defineOneShot(h.mgr, "recordingLimitReached", false);
+        const recorded = [];
+        const recordProbe = defineOneShot(h.mgr, "recordChunk", function (buf) {
+            recorded.push({ self: this, byteLength: buf.byteLength });
+        });
+        assert.doesNotThrow(() => h.mgr.playVideoChunk(VIDEO_CHUNK, "video/mp4"));
+        assert.equal(enabledProbe.reads, 1);
+        assert.equal(limitProbe.reads, 1);
+        assert.equal(recordProbe.reads, 1);
+        assert.equal(recorded.length, 1);
+        assert.equal(recorded[0].self, h.mgr);
+        assert.equal(recorded[0].byteLength, chunkBytes);
+        assert.equal(h.appended.length, 1);
+
+        // Recording disabled does not read recordingLimitReached or recordChunk.
+        const hOff = makeHarness();
+        let limitReads = 0;
+        let recordReads = 0;
+        hOff.mgr.recordingEnabled = false;
+        Object.defineProperty(hOff.mgr, "recordingLimitReached", {
+            configurable: true,
+            get() {
+                limitReads++;
+                return false;
+            },
+        });
+        Object.defineProperty(hOff.mgr, "recordChunk", {
+            configurable: true,
+            get() {
+                recordReads++;
+                return () => {};
+            },
+        });
+        assert.doesNotThrow(() => hOff.mgr.playVideoChunk(VIDEO_CHUNK, "video/mp4"));
+        assert.equal(limitReads, 0);
+        assert.equal(recordReads, 0);
+        assert.equal(hOff.mgr.chunkQueue.length, 1);
+
+        // When playbackFailed is true, a throwing recordChunk warns and does not queue.
+        const hFailed = makeHarness();
+        hFailed.mgr.recordingEnabled = true;
+        hFailed.mgr.playbackFailed = true;
+        hFailed.mgr.recordChunk = () => {
+            throw new Error("failed-playback record boom");
+        };
+        assert.doesNotThrow(() => hFailed.mgr.playVideoChunk(VIDEO_CHUNK, "video/mp4"));
+        assert.equal(hFailed.mgr.chunkQueue.length, 0);
+        assert.equal(hFailed.warnings.length, 1);
+        assert.match(String(hFailed.warnings[0][1]), /failed-playback record boom/);
+    }
+});
