@@ -751,6 +751,37 @@ function recordWebRtcClose(instance) {
 }
 
 /**
+ * Counts `resume()` invocations per instance that have either started a new
+ * attempt or torn down and reported a pre-prepare failure (works on frozen
+ * instances, unreadable `connectAttempt` getters, and non-object errors) so
+ * `webSocket.onclose`'s `onReconnectNeeded` error handler does not
+ * double-report when `onReconnectNeeded` returns `api.resume()`.
+ * @type {WeakMap<object, number>}
+ */
+const resumeHandledCounts = new WeakMap();
+
+/**
+ * @param {unknown} instance
+ * @returns {number}
+ */
+function getResumeHandledCount(instance) {
+    if (!instance || (typeof instance !== "object" && typeof instance !== "function")) {
+        return 0;
+    }
+    return resumeHandledCounts.get(instance) || 0;
+}
+
+/**
+ * @param {unknown} instance
+ */
+function recordResumeHandled(instance) {
+    if (!instance || (typeof instance !== "object" && typeof instance !== "function")) {
+        return;
+    }
+    resumeHandledCounts.set(instance, (resumeHandledCounts.get(instance) || 0) + 1);
+}
+
+/**
  * Invokes the prototype fallback of a teardown or bandwidth helper directly,
  * without re-invoking an instance override that already threw.
  * @param {GeminiLiveAPI} instance
@@ -1686,7 +1717,6 @@ class GeminiLiveAPI {
         const oldWebSocket = readErrorProp(this, "webSocket");
         let clearedSetupTimer = false;
         let stoppedBandwidth = false;
-        let closedWebRtc = false;
         let cancelledPrepare = false;
         /** @type {"" | "clearSetupTimer" | "stopUpdateBandwidthUsage" | "_closeWebRtcManager" | "cancelPrepare"} */
         let failedTeardownStep = "";
@@ -1732,7 +1762,6 @@ class GeminiLiveAPI {
                 keepLocalMedia: true,
                 markClosed: readErrorProp(this, "transportMode") === "webrtc",
             });
-            closedWebRtc = true;
             failedTeardownStep = "";
             this.setResumption(true, handle);
             this.sessionId = sessionId;
@@ -1741,6 +1770,7 @@ class GeminiLiveAPI {
             cancelledPrepare = true;
             failedTeardownStep = "";
             attempt = ++this.connectAttempt;
+            recordResumeHandled(this);
         } catch (error) {
             try {
                 this.isSetupComplete = false;
@@ -1764,18 +1794,23 @@ class GeminiLiveAPI {
             if (!stoppedBandwidth) {
                 finishTeardownStep("stopUpdateBandwidthUsage");
             }
-            if (!closedWebRtc) {
-                finishTeardownStep("_closeWebRtcManager", {
-                    keepLocalMedia: true,
-                    markClosed: readErrorProp(this, "transportMode") === "webrtc",
-                });
-            }
+            // The resume aborted before prepare(), so release local mic/camera
+            // media too (even if try already closed with keepLocalMedia: true).
+            finishTeardownStep("_closeWebRtcManager", {
+                markClosed: readErrorProp(this, "transportMode") === "webrtc",
+            });
             if (!cancelledPrepare) {
                 finishTeardownStep("cancelPrepare");
             }
             runGeminiTeardownMethod(this, "clearIdleTimer");
+            try {
+                this.lastActivityAt = null;
+            } catch {
+                // Best effort on frozen/hostile instances.
+            }
             abandonOldIfConnecting();
             GeminiLiveAPI._closeWebSocketQuietly(oldWebSocket);
+            recordResumeHandled(this);
             runGeminiTeardownMethod(
                 this,
                 "_reportError",
@@ -2532,6 +2567,7 @@ class GeminiLiveAPI {
                     markClosed: isWebRtc,
                 });
                 if (resumable) {
+                    const resumeHandledBefore = getResumeHandledCount(this);
                     runWithErrorHandler(
                         () => {
                             const onReconnectNeeded = this.onReconnectNeeded;
@@ -2545,6 +2581,7 @@ class GeminiLiveAPI {
                             const currentAttempt = readErrorProp(this, "connectAttempt");
                             const currentWs = readErrorProp(this, "webSocket");
                             if (
+                                getResumeHandledCount(this) !== resumeHandledBefore ||
                                 (currentAttempt !== undefined && currentAttempt !== connectAttempt) ||
                                 (currentWs != null && currentWs !== webSocket)
                             ) {

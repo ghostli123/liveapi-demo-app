@@ -11687,7 +11687,7 @@ test("resume() cleans up oldWebSocket and guards cancelResumeClose and connectAt
     };
 
     // 1a. Early setter throw (sessionId setter throws after webSocket=null) still detaches & closes
-    //     oldWebSocket once, abandons oldSessionId when CONNECTING, and cancels prepare without double-closing WebRTC.
+    //     oldWebSocket once, abandons oldSessionId when CONNECTING, releases WebRTC local media, and cancels prepare.
     for (const [label, readyState, expectAbandon] of [
         ["OPEN", 1, false],
         ["CONNECTING", 0, true],
@@ -11731,7 +11731,10 @@ test("resume() cleans up oldWebSocket and guards cancelResumeClose and connectAt
         assert.equal(oldWs.onerror, null);
         assert.deepEqual(oldWs.closedWith, [1000]);
         assert.deepEqual(abandoned, expectAbandon ? ["old-sess-1"] : []);
-        assert.equal(rtcCloses.length, 1);
+        assert.deepEqual(JSON.parse(JSON.stringify(rtcCloses)), [
+            { keepLocalMedia: true, markClosed: true },
+            { markClosed: true },
+        ]);
         assert.equal(prevController.signal.aborted, true);
         assert.equal(prepareCalls, 0);
     }
@@ -14944,8 +14947,10 @@ test("resume(), connect(), and fallBackToWebSocketMedia() isolate throwing teard
             assert.ok(harness.clearedIntervals.includes(ctx.intervalId), `${helper}/${mode}: bandwidth cleared`);
             assert.deepEqual(
                 JSON.parse(JSON.stringify(ctx.rtcCloseCalls)),
-                [{ keepLocalMedia: true, markClosed: true }],
-                `${helper}/${mode}: WebRTC closed once via prototype`
+                helper === "cancelPrepare"
+                    ? [{ keepLocalMedia: true, markClosed: true }, { markClosed: true }]
+                    : [{ markClosed: true }],
+                `${helper}/${mode}: WebRTC closed without keeping local media`
             );
             assert.equal(ctx.controller.signal.aborted, true, `${helper}/${mode}: prepareController aborted`);
             assert.equal(ctx.getCancelResumeCloseCalls(), 1, `${helper}/${mode}: cancelResumeClose called`);
@@ -14980,8 +14985,8 @@ test("resume(), connect(), and fallBackToWebSocketMedia() isolate throwing teard
         assert.ok(harness.clearedIntervals.includes(ctx.intervalId), `${mode}: bandwidth cleared`);
         assert.deepEqual(
             JSON.parse(JSON.stringify(ctx.rtcCloseCalls)),
-            [{ keepLocalMedia: true, markClosed: true }],
-            `${mode}: WebRTC closed once`
+            [{ markClosed: true }],
+            `${mode}: WebRTC closed once without keeping local media`
         );
         assert.equal(ctx.controller.signal.aborted, true, `${mode}: prepareController aborted`);
         assert.equal(ctx.getCancelResumeCloseCalls(), 1, `${mode}: cancelResumeClose called`);
@@ -14991,14 +14996,15 @@ test("resume(), connect(), and fallBackToWebSocketMedia() isolate throwing teard
     }
 
     // 1c. resume(): non-throwing custom teardown overrides that already succeeded before a later
-    //     throw (sessionId setter) are not invoked a second time in catch.
+    //     throw (sessionId setter) are not invoked a second time in catch, while _closeWebRtcManager
+    //     runs a full close without keepLocalMedia to release local mic/camera tracks.
     {
         const harness = makeHarness();
         const ctx = setupSession(harness, "s-resume-once");
         const calls = [];
         ctx.api.clearSetupTimer = () => calls.push("clearSetupTimer");
         ctx.api.stopUpdateBandwidthUsage = () => calls.push("stopUpdateBandwidthUsage");
-        ctx.api._closeWebRtcManager = (opts) => calls.push(["_closeWebRtcManager", opts.keepLocalMedia]);
+        ctx.api._closeWebRtcManager = (opts) => calls.push(["_closeWebRtcManager", Boolean(opts && opts.keepLocalMedia)]);
         ctx.api.cancelPrepare = () => calls.push("cancelPrepare");
         const sidErr = new Error("sessionId setter boom");
         Object.defineProperty(ctx.api, "sessionId", {
@@ -15016,6 +15022,7 @@ test("resume(), connect(), and fallBackToWebSocketMedia() isolate throwing teard
             "clearSetupTimer",
             "stopUpdateBandwidthUsage",
             ["_closeWebRtcManager", true],
+            ["_closeWebRtcManager", false],
             "cancelPrepare",
         ]);
         assert.deepEqual(ctx.ws.closedWith, [1000]);
@@ -17583,5 +17590,326 @@ test("error and teardown paths isolate hostile _teardownSessionQuietly, _reportE
             [["error", "Connection closed (code 1011): custom"]],
             "custom _reportError ran"
         );
+    }
+});
+
+test("resume() pre-prepare failures release WebRTC local media and avoid double-reporting through 1001 onReconnectNeeded", async () => {
+    const makeHarness = () => {
+        const sockets = [];
+        const timeouts = [];
+        const clearedTimeouts = [];
+        let nextTimerId = 1;
+        let nowMs = 1000;
+        class FakeWebSocket {
+            static CONNECTING = 0;
+            static OPEN = 1;
+            static CLOSED = 3;
+            constructor(url) {
+                this.url = url;
+                this.readyState = FakeWebSocket.CONNECTING;
+                this.sent = [];
+                this.closedWith = [];
+                this.onopen = null;
+                this.onmessage = null;
+                this.onclose = null;
+                this.onerror = null;
+                sockets.push(this);
+            }
+            send(data) {
+                this.sent.push(data);
+            }
+            close(code) {
+                this.closedWith.push(code);
+                this.readyState = FakeWebSocket.CLOSED;
+            }
+        }
+        const { G3RtcWebRtcManager } = loadScript("live-media-manager.js", ["G3RtcWebRtcManager"], {
+            setTimeout: (fn) => {
+                const id = nextTimerId++;
+                timeouts.push({ id, fn });
+                return id;
+            },
+            clearTimeout: (id) => clearedTimeouts.push(id),
+            setInterval: () => nextTimerId++,
+            clearInterval: () => {},
+            performance: { now: () => nowMs },
+        });
+        const { GeminiLiveAPI: Api } = loadScript("gemini-live-api.js", ["GeminiLiveAPI"], {
+            WebSocket: FakeWebSocket,
+            G3RtcWebRtcManager,
+            setTimeout: (fn) => {
+                const id = nextTimerId++;
+                timeouts.push({ id, fn });
+                return id;
+            },
+            clearTimeout: (id) => clearedTimeouts.push(id),
+            setInterval: () => nextTimerId++,
+            clearInterval: () => {},
+            performance: { now: () => nowMs },
+            fetch: async () => ({
+                ok: true,
+                status: 200,
+                headers: { get: () => "application/json" },
+                json: async () => ({ project_id: "proj-1", idle_timeout_s: 0 }),
+            }),
+        });
+        return { Api, FakeWebSocket, sockets, timeouts, clearedTimeouts, advance: (ms) => { nowMs += ms; } };
+    };
+
+    const attachLiveWebRtcMedia = (api) => {
+        let micStopped = 0;
+        let pcClosed = 0;
+        const micTrack = { kind: "audio", readyState: "live", stop() { micStopped++; } };
+        const micStream = { getTracks: () => [micTrack], getAudioTracks: () => [micTrack] };
+        const videoTrack = { kind: "video", readyState: "live", stop() {} };
+        api.webRtcManager.pc = {
+            close() { pcClosed++; },
+            getSenders: () => [],
+        };
+        api.webRtcManager.micStream = micStream;
+        api.webRtcManager.videoTrack = videoTrack;
+        return { getMicStopped: () => micStopped, getPcClosed: () => pcClosed };
+    };
+
+    // 1. Pre-prepare failures both before and after _closeWebRtcManager({ keepLocalMedia: true })
+    //    release real G3RtcWebRtcManager local media (micStream, videoTrack) and clear lastActivityAt.
+    const prePrepareCases = [
+        {
+            label: "before _closeWebRtcManager (webSocket setter throws)",
+            setup(api, ws) {
+                const err = new Error("webSocket setter boom");
+                Object.defineProperty(api, "webSocket", {
+                    configurable: true,
+                    get() { return ws; },
+                    set() { throw err; },
+                });
+                return (e) => e === err;
+            },
+        },
+        {
+            label: "at _closeWebRtcManager (hostile override throws)",
+            setup(api) {
+                const err = new Error("_closeWebRtcManager override boom");
+                api._closeWebRtcManager = () => { throw err; };
+                return (e) => e === err;
+            },
+        },
+        {
+            label: "after _closeWebRtcManager (sessionId setter throws)",
+            setup(api) {
+                const err = new Error("sessionId setter boom");
+                Object.defineProperty(api, "sessionId", {
+                    configurable: true,
+                    get() { return "s-old"; },
+                    set() { throw err; },
+                });
+                return (e) => e === err;
+            },
+        },
+        {
+            label: "after _closeWebRtcManager (one-shot _closeWebRtcManager throws on catch full close)",
+            setup(api) {
+                let calls = 0;
+                const orig = Object.getPrototypeOf(api)._closeWebRtcManager;
+                api._closeWebRtcManager = function (opts) {
+                    calls++;
+                    if (calls === 1) return orig.call(this, opts);
+                    throw new Error("second close boom");
+                };
+                const err = new Error("setResumption boom");
+                api.setResumption = () => { throw err; };
+                return (e) => e === err;
+            },
+        },
+        {
+            label: "after _closeWebRtcManager (connectAttempt setter throws)",
+            setup(api) {
+                const err = new Error("connectAttempt setter boom");
+                Object.defineProperty(api, "connectAttempt", {
+                    configurable: true,
+                    get() { return 1; },
+                    set() { throw err; },
+                });
+                return (e) => e === err;
+            },
+        },
+        {
+            label: "frozen api",
+            setup(api) {
+                Object.freeze(api);
+                return (e) => e && e.name === "TypeError";
+            },
+        },
+    ];
+
+    for (const { label, setup } of prePrepareCases) {
+        const h = makeHarness();
+        const api = new h.Api("ws://x/ws", "/api/control", "/api/post_endpoint");
+        api.transportMode = "webrtc";
+        api.sessionId = "s-old";
+        api.lastActivityAt = 1000;
+        const ws = new h.FakeWebSocket("ws://x/ws?session_id=s-old");
+        ws.readyState = h.FakeWebSocket.OPEN;
+        api.webSocket = ws;
+        const media = attachLiveWebRtcMedia(api);
+        const errors = [];
+        api.onErrorMessage = (msg) => errors.push(msg);
+
+        const matches = setup(api, ws);
+        await assert.rejects(() => api.resume("h-1"), matches, label);
+
+        assert.equal(media.getPcClosed(), 1, `${label}: peer connection closed`);
+        assert.equal(media.getMicStopped(), 1, `${label}: mic track stopped`);
+        assert.equal(api.webRtcManager.micStream, null, `${label}: micStream cleared`);
+        assert.equal(api.webRtcManager.videoTrack, null, `${label}: videoTrack cleared`);
+        if (!Object.isFrozen(api)) {
+            assert.equal(api.lastActivityAt, null, `${label}: lastActivityAt cleared`);
+        }
+        assert.equal(errors.length, 1, `${label}: error reported once`);
+        assert.match(errors[0], /^Could not resume the session: /, `${label}: error prefix`);
+    }
+
+    // 2. Standalone onReconnectNeeded returning api.resume() does not double-report on pre-prepare failures
+    //    (writable instance, frozen instance, hostile connectAttempt, or primitive throws) or post-prepare
+    //    failures when connectAttempt getter becomes unreadable.
+    const reconnectCases = [
+        {
+            label: "sessionId setter throws pre-prepare",
+            arm(api) {
+                Object.defineProperty(api, "sessionId", {
+                    configurable: true,
+                    get() { return "s-active"; },
+                    set() { throw new Error("sessionId setter boom"); },
+                });
+            },
+            expectedError: /Could not resume the session: sessionId setter boom/,
+        },
+        {
+            label: "frozen api pre-prepare",
+            arm(api) {
+                api.takeAutoResume = () => true;
+                Object.freeze(api);
+            },
+            expectedError: /^Could not resume the session: /,
+        },
+        {
+            label: "connectAttempt setter throws pre-prepare",
+            arm(api) {
+                Object.defineProperty(api, "connectAttempt", {
+                    configurable: true,
+                    get() { return 1; },
+                    set() { throw new Error("connectAttempt setter boom"); },
+                });
+            },
+            expectedError: /Could not resume the session: connectAttempt setter boom/,
+        },
+        {
+            label: "setResumption throws primitive null pre-prepare",
+            arm(api) {
+                api.setResumption = () => { throw null; };
+            },
+            expectedError: /^Could not resume the session: /,
+        },
+        {
+            label: "prepare() rejects after one-shot connectAttempt getter starts throwing",
+            arm(api) {
+                let attempt = api.connectAttempt;
+                let writes = 0;
+                Object.defineProperty(api, "connectAttempt", {
+                    configurable: true,
+                    get() {
+                        if (writes > 0) throw new Error("connectAttempt getter boom");
+                        return attempt;
+                    },
+                    set(v) {
+                        writes++;
+                        attempt = v;
+                    },
+                });
+                api.initBackendService = async () => {
+                    throw new Error("backend down");
+                };
+            },
+            expectedError: /backend down/,
+        },
+    ];
+
+    for (const { label, arm, expectedError } of reconnectCases) {
+        const h = makeHarness();
+        const api = new h.Api("ws://x/ws", "/api/control", "/api/post_endpoint");
+        api.transportMode = "webrtc";
+        api.enableSessionResumption = true;
+        api.webRtcManager.initiateSession = async () => "v=0\r\n";
+        api.webRtcManager.completeSession = async () => {};
+        const errors = [];
+        api.onErrorMessage = (msg) => errors.push(msg);
+        api.onConnectionStarted = () => {};
+        api.onReconnectNeeded = () => api.resume(api.latestResumptionHandle);
+
+        await api.connect();
+        const ws = h.sockets[0];
+        ws.readyState = h.FakeWebSocket.OPEN;
+        await ws.onopen();
+        ws.onmessage({
+            data: JSON.stringify({
+                setupComplete: { rtcSetupComplete: { answerSdp: "v=0\r\n" } },
+                sessionResumptionUpdate: { newHandle: "h-1" },
+            }),
+        });
+        await new Promise((r) => setImmediate(r));
+        api.stopUpdateBandwidthUsage();
+        const media = attachLiveWebRtcMedia(api);
+
+        arm(api);
+        ws.onclose({ code: 1001, reason: "Connection expired" });
+        await new Promise((r) => setImmediate(r));
+        await new Promise((r) => setImmediate(r));
+
+        assert.equal(errors.length, 1, `${label}: reported exactly once (got ${JSON.stringify(errors)})`);
+        assert.match(errors[0], expectedError, `${label}: error message`);
+        assert.equal(media.getMicStopped(), 1, `${label}: mic track stopped`);
+        assert.equal(api.webRtcManager.micStream, null, `${label}: micStream cleared`);
+        assert.equal(api.webRtcManager.videoTrack, null, `${label}: videoTrack cleared`);
+    }
+
+    // 3. Negative control: onReconnectNeeded that throws directly without calling api.resume()
+    //    is still torn down and reported once by webSocket.onclose.
+    {
+        const h = makeHarness();
+        const api = new h.Api("ws://x/ws", "/api/control", "/api/post_endpoint");
+        api.transportMode = "webrtc";
+        api.enableSessionResumption = true;
+        api.webRtcManager.initiateSession = async () => "v=0\r\n";
+        api.webRtcManager.completeSession = async () => {};
+        const errors = [];
+        api.onErrorMessage = (msg) => errors.push(msg);
+        api.onConnectionStarted = () => {};
+        api.onReconnectNeeded = async () => {
+            throw new Error("custom reconnect failed");
+        };
+
+        await api.connect();
+        const ws = h.sockets[0];
+        ws.readyState = h.FakeWebSocket.OPEN;
+        await ws.onopen();
+        ws.onmessage({
+            data: JSON.stringify({
+                setupComplete: { rtcSetupComplete: { answerSdp: "v=0\r\n" } },
+                sessionResumptionUpdate: { newHandle: "h-1" },
+            }),
+        });
+        await new Promise((r) => setImmediate(r));
+        api.stopUpdateBandwidthUsage();
+        const media = attachLiveWebRtcMedia(api);
+
+        ws.onclose({ code: 1001, reason: "Connection expired" });
+        await new Promise((r) => setImmediate(r));
+        await new Promise((r) => setImmediate(r));
+
+        assert.equal(errors.length, 1);
+        assert.match(errors[0], /Could not resume the session: custom reconnect failed/);
+        assert.equal(media.getMicStopped(), 1);
+        assert.equal(api.webRtcManager.micStream, null);
+        assert.equal(api.webRtcManager.videoTrack, null);
     }
 });
