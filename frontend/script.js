@@ -302,10 +302,12 @@ function initApplicationManagers() {
     }
     if (doc) {
         const notePageActivity = () => {
-            const currentApi = AppState.geminiLiveApi;
-            const noteActivity = currentApi?.noteActivity;
+            const currentApi = /** @type {GeminiLiveAPI | null | undefined} */ (readProp(AppState, "geminiLiveApi"));
+            const noteActivity = readProp(currentApi, "noteActivity");
             if (currentApi && typeof noteActivity === "function") {
-                noteActivity.call(currentApi);
+                runCleanupStep("note page activity", () => {
+                    noteActivity.call(currentApi);
+                });
             }
         };
         for (const type of ["pointerdown", "keydown", "wheel"]) {
@@ -2983,7 +2985,7 @@ function newUserMessage() {
     const val = typeof rawValue === "string" ? rawValue : "";
     if (val.trim() === "") return;
 
-    const api = AppState.geminiLiveApi;
+    const api = /** @type {GeminiLiveAPI | null | undefined} */ (readProp(AppState, "geminiLiveApi"));
     let sent = false;
     if (api) {
         try {
@@ -3680,9 +3682,11 @@ function screenShareBtnClick() {
 }
 
 function newCameraSelected() {
-    const videoManager = AppState.liveVideoManager;
+    const videoManager = /** @type {LiveVideoManager | null | undefined} */ (readProp(AppState, "liveVideoManager"));
     if (videoManager) {
-        videoManager.deviceId = AppUI.getValue("cameraSource") || null;
+        runCleanupStep("set camera deviceId", () => {
+            videoManager.deviceId = AppUI.getValue("cameraSource") || null;
+        });
     }
     if (isCameraOn()) {
         startCameraCapture();
@@ -3690,9 +3694,13 @@ function newCameraSelected() {
 }
 
 function newMicSelected() {
-    const audioInput = AppState.liveAudioInputManager;
+    const audioInput = /** @type {LiveAudioInputManager | null | undefined} */ (
+        readProp(AppState, "liveAudioInputManager")
+    );
     if (audioInput) {
-        audioInput.deviceId = AppUI.getValue("audioSource") || null;
+        runCleanupStep("set microphone deviceId", () => {
+            audioInput.deviceId = AppUI.getValue("audioSource") || null;
+        });
     }
     if (isMicOn()) {
         cancelTurnStart();

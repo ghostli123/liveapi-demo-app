@@ -21972,3 +21972,254 @@ test("simulateFunctionResponse(), handleFunctionCallRequest(), and refreshDevice
         process.off("unhandledRejection", onUnhandled);
     }
 });
+
+test("notePageActivity(), newUserMessage(), newCameraSelected(), and newMicSelected() isolate throwing AppState and property/method accessors", async () => {
+    // 1. notePageActivity(): throwing AppState.geminiLiveApi, throwing noteActivity getter,
+    //    and throwing noteActivity() call are isolated inside pointerdown/keydown/wheel listeners.
+    {
+        const docListeners = {};
+        const { context } = loadApp({
+            document: {
+                addEventListener(type, fn) {
+                    (docListeners[type] ||= []).push(fn);
+                },
+            },
+        });
+        const { AppState } = context;
+        const api = AppState.geminiLiveApi;
+        assert.equal(docListeners.pointerdown?.length, 1);
+        assert.equal(docListeners.keydown?.length, 1);
+        assert.equal(docListeners.wheel?.length, 1);
+
+        // 1a. Throwing AppState.geminiLiveApi getter.
+        Object.defineProperty(AppState, "geminiLiveApi", {
+            configurable: true,
+            get() {
+                throw new Error("notePageActivity api boom");
+            },
+        });
+        for (const type of ["pointerdown", "keydown", "wheel"]) {
+            assert.doesNotThrow(() => docListeners[type][0]());
+        }
+
+        // 1b. Throwing currentApi.noteActivity getter.
+        const throwingGetterApi = {};
+        Object.defineProperty(throwingGetterApi, "noteActivity", {
+            configurable: true,
+            get() {
+                throw new Error("noteActivity getter boom");
+            },
+        });
+        Object.defineProperty(AppState, "geminiLiveApi", {
+            configurable: true,
+            writable: true,
+            value: throwingGetterApi,
+        });
+        for (const type of ["pointerdown", "keydown", "wheel"]) {
+            assert.doesNotThrow(() => docListeners[type][0]());
+        }
+
+        // 1c. Throwing currentApi.noteActivity() invocation.
+        let noteCalls = 0;
+        const throwingFnApi = {
+            noteActivity() {
+                noteCalls++;
+                throw new Error("noteActivity call boom");
+            },
+        };
+        AppState.geminiLiveApi = throwingFnApi;
+        assert.doesNotThrow(() => docListeners.pointerdown[0]());
+        assert.equal(noteCalls, 1);
+
+        // 1d. Normal noteActivity() still runs with receiver bound to currentApi.
+        let goodReceiver = null;
+        api.noteActivity = function () {
+            goodReceiver = this;
+        };
+        AppState.geminiLiveApi = api;
+        assert.doesNotThrow(() => docListeners.keydown[0]());
+        assert.equal(goodReceiver, api);
+    }
+
+    // 2. newUserMessage(): throwing AppState.geminiLiveApi getter shows not-ready modal and preserves text.
+    {
+        const { context, element } = loadApp();
+        const { AppState } = context;
+        element("disconnected").hidden = false;
+        element("text-message").value = "hello world";
+        Object.defineProperty(AppState, "geminiLiveApi", {
+            configurable: true,
+            get() {
+                throw new Error("newUserMessage api boom");
+            },
+        });
+        assert.doesNotThrow(() => context.newUserMessage());
+        assert.equal(element("text-message").value, "hello world");
+        assert.equal(element("dialogMessage").textContent, "Connect before sending a message.");
+
+        // When connected (disconnected hidden), reports still-connecting dialog instead.
+        element("disconnected").hidden = true;
+        assert.doesNotThrow(() => context.newUserMessage());
+        assert.equal(
+            element("dialogMessage").textContent,
+            "The session is still connecting. Try sending a message again once it's connected."
+        );
+    }
+
+    // 3. newCameraSelected(): throwing AppState.liveVideoManager getter or throwing/frozen deviceId setter
+    //    does not throw and still starts camera capture when camera is on.
+    {
+        // 3a. Throwing AppState.liveVideoManager getter (camera off -> no throw, camera on -> starts capture & shows modal).
+        const { context, element } = loadApp();
+        const { AppState } = context;
+        element("cameraSource").value = "cam-2";
+        element("cameraBtn").hidden = true;
+        Object.defineProperty(AppState, "liveVideoManager", {
+            configurable: true,
+            get() {
+                throw new Error("liveVideoManager boom");
+            },
+        });
+        assert.doesNotThrow(() => context.newCameraSelected());
+        assert.equal(element("dialogMessage").textContent || "", "");
+
+        element("cameraBtn").hidden = false;
+        assert.doesNotThrow(() => context.newCameraSelected());
+        await new Promise((r) => setTimeout(r, 0));
+        assert.match(element("dialogMessage").textContent, /Could not start the camera: liveVideoManager boom/);
+
+        // 3b. Throwing deviceId setter on liveVideoManager: camera off -> silent; camera on -> reaches
+        //     startCameraCapture() (cleaning up and showing error modal) instead of throwing synchronously.
+        const { context: ctx2, element: el2 } = loadApp();
+        const state2 = ctx2.AppState;
+        el2("cameraSource").value = "cam-9";
+        el2("cameraBtn").hidden = true;
+        let stopWebcamCalls = 0;
+        const badVideoManager = {
+            set deviceId(_v) {
+                throw new Error("camera deviceId set boom");
+            },
+            async startWebcam() {
+                return false;
+            },
+            stopWebcam() {
+                stopWebcamCalls++;
+            },
+        };
+        state2.liveVideoManager = badVideoManager;
+        assert.doesNotThrow(() => ctx2.newCameraSelected());
+        assert.equal(stopWebcamCalls, 0);
+        assert.equal(el2("dialogMessage").textContent || "", "");
+
+        el2("cameraBtn").hidden = false;
+        assert.doesNotThrow(() => ctx2.newCameraSelected());
+        await new Promise((r) => setTimeout(r, 0));
+        assert.equal(stopWebcamCalls >= 1, true);
+        assert.match(el2("dialogMessage").textContent, /Could not start the camera: camera deviceId set boom/);
+
+        // 3c. Frozen liveVideoManager (unwritable deviceId) does not throw and still starts camera capture.
+        const { context: ctx3, element: el3 } = loadApp();
+        const state3 = ctx3.AppState;
+        el3("cameraSource").value = "cam-frozen";
+        el3("cameraBtn").hidden = false;
+        let frozenStarts = 0;
+        state3.liveVideoManager = Object.freeze({
+            deviceId: "cam-old",
+            async startWebcam() {
+                frozenStarts++;
+                return false;
+            },
+            stopWebcam() {},
+        });
+        assert.doesNotThrow(() => ctx3.newCameraSelected());
+        await new Promise((r) => setTimeout(r, 0));
+        assert.equal(frozenStarts, 1);
+    }
+
+    // 4. newMicSelected(): throwing AppState.liveAudioInputManager getter or throwing deviceId setter
+    //    does not throw and still cancels pending turn start and starts audio input when mic is on.
+    {
+        // 4a. Throwing AppState.liveAudioInputManager getter with mic on still cancels turn start and runs startAudioInput().
+        const { context, element } = loadApp();
+        const { AppState } = context;
+        element("audioSource").value = "mic-2";
+        element("micBtn").hidden = false;
+        AppState.turnStarting = true;
+        const beforeTurnAttempt = AppState.turnAttempt;
+        let webRtcMicDevice = null;
+        AppState.geminiLiveApi = {
+            transportMode: "webrtc",
+            webRtcManager: {
+                async startMicrophone(devId) {
+                    webRtcMicDevice = devId;
+                },
+                stopMicrophone() {},
+            },
+        };
+        Object.defineProperty(AppState, "liveAudioInputManager", {
+            configurable: true,
+            get() {
+                throw new Error("liveAudioInputManager boom");
+            },
+        });
+        assert.doesNotThrow(() => context.newMicSelected());
+        await new Promise((r) => setTimeout(r, 0));
+        assert.equal(AppState.turnAttempt, beforeTurnAttempt + 1);
+        assert.equal(AppState.turnStarting, false);
+        assert.equal(webRtcMicDevice, "mic-2");
+
+        // 4b. Throwing deviceId setter on liveAudioInputManager still cancels turn start and runs startAudioInput().
+        const { context: ctx2, element: el2 } = loadApp();
+        const state2 = ctx2.AppState;
+        el2("audioSource").value = "mic-7";
+        el2("micBtn").hidden = false;
+        state2.turnStarting = true;
+        const beforeTurnAttempt2 = state2.turnAttempt;
+        let webRtcMicDevice2 = null;
+        state2.geminiLiveApi = {
+            transportMode: "webrtc",
+            webRtcManager: {
+                async startMicrophone(devId) {
+                    webRtcMicDevice2 = devId;
+                },
+                stopMicrophone() {},
+            },
+        };
+        state2.liveAudioInputManager = {
+            set deviceId(_v) {
+                throw new Error("mic deviceId set boom");
+            },
+        };
+        assert.doesNotThrow(() => ctx2.newMicSelected());
+        await new Promise((r) => setTimeout(r, 0));
+        assert.equal(state2.turnAttempt, beforeTurnAttempt2 + 1);
+        assert.equal(state2.turnStarting, false);
+        assert.equal(webRtcMicDevice2, "mic-7");
+
+        // 4c. Throwing deviceId setter on WebSocket liveAudioInputManager (mic off -> silent; mic on -> cancels turn
+        //     and reaches startAudioInput error modal instead of uncaught throw).
+        const { context: ctx3, element: el3 } = loadApp();
+        const state3 = ctx3.AppState;
+        el3("audioSource").value = "mic-ws";
+        el3("micBtn").hidden = true;
+        state3.geminiLiveApi = { transportMode: "websocket" };
+        state3.liveAudioInputManager = {
+            set deviceId(_v) {
+                throw new Error("ws mic deviceId boom");
+            },
+            async updateAudioInterval() {},
+            disconnectMicrophone() {},
+        };
+        assert.doesNotThrow(() => ctx3.newMicSelected());
+        assert.equal(el3("dialogMessage").textContent || "", "");
+
+        el3("micBtn").hidden = false;
+        state3.turnStarting = true;
+        const beforeTurnAttempt3 = state3.turnAttempt;
+        assert.doesNotThrow(() => ctx3.newMicSelected());
+        await new Promise((r) => setTimeout(r, 0));
+        assert.equal(state3.turnAttempt >= beforeTurnAttempt3 + 1, true);
+        assert.equal(state3.turnStarting, false);
+        assert.match(el3("dialogMessage").textContent, /ws mic deviceId boom/);
+    }
+});
