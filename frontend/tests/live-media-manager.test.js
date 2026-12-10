@@ -22316,7 +22316,9 @@ test("startWebcam, LiveAudioInputManager callbacks, and attachVideoStream catch 
     }
 
     // 3c. G3RtcWebRtcManager.attachVideoStream(): superseded catch reads videoGeneration once,
-    //     returns cleanly without touching videoTrack, and throwing videoSender rolls back videoTrack.
+    //     checks ownership without overwriting a newer videoTrack, skips reading videoTrack when
+    //     a newer attachVideoStream() advanced _videoAttachToken, and throwing videoSender rolls
+    //     back videoTrack.
     {
         const { G3RtcWebRtcManager } = loadScript("live-media-manager.js", ["G3RtcWebRtcManager"], {});
         const rtc = new G3RtcWebRtcManager(null);
@@ -22336,7 +22338,7 @@ test("startWebcam, LiveAudioInputManager callbacks, and attachVideoStream catch 
             configurable: true,
             get() {
                 genReads++;
-                return 2; // Superseded
+                return 2; // Superseded directly without advancing _videoAttachToken
             },
         });
         Object.defineProperty(rtc, "videoTrack", {
@@ -22352,7 +22354,39 @@ test("startWebcam, LiveAudioInputManager callbacks, and attachVideoStream catch 
         rejectReplace(new Error("stale replaceTrack failure"));
         await assert.doesNotReject(attachPromise);
         assert.equal(genReads, 1, "videoGeneration read once in catch");
-        assert.equal(videoTrackReads, 0, "videoTrack untouched when superseded");
+        assert.equal(videoTrackReads, 1, "videoTrack checked once for ownership without overwriting");
+
+        // When a newer attachVideoStream() supersedes via _videoAttachToken, catch does not even read videoTrack.
+        const rtcOverlap = new G3RtcWebRtcManager(null);
+        let rejectFirst;
+        let callIdx = 0;
+        rtcOverlap.videoSender = {
+            replaceTrack: () => {
+                callIdx++;
+                if (callIdx === 1) {
+                    return new Promise((_, reject) => {
+                        rejectFirst = reject;
+                    });
+                }
+                return Promise.resolve();
+            },
+        };
+        const firstAttach = rtcOverlap.attachVideoStream({ getVideoTracks: () => [fakeTrack()] });
+        await rtcOverlap.attachVideoStream({ getVideoTracks: () => [newerTrack] });
+        let overlapTrackReads = 0;
+        Object.defineProperty(rtcOverlap, "videoTrack", {
+            configurable: true,
+            get() {
+                overlapTrackReads++;
+                return newerTrack;
+            },
+            set() {
+                throw new Error("must not overwrite overlapping attachVideoStream videoTrack");
+            },
+        });
+        rejectFirst(new Error("stale overlapping replaceTrack failure"));
+        await assert.doesNotReject(firstAttach);
+        assert.equal(overlapTrackReads, 0, "videoTrack untouched when superseded by newer attachVideoStream");
 
         const rtcSenderThrow = new G3RtcWebRtcManager(null);
         Object.defineProperty(rtcSenderThrow, "videoSender", {
@@ -30283,5 +30317,215 @@ test("LiveAudioInputManager.connectMicrophone() and _releaseConnectResources() r
         assert.equal(tracks[0].stopped, 1);
         assert.equal(mgr.stream, replacementStream);
         assert.deepEqual(storedCtx, { id: "replacement-ctx" });
+    }
+});
+
+test("G3RtcWebRtcManager.attachVideoStream() clears still-owned videoTrack on superseded reject and completeSession() stops statsInterval when pc changes during startStatsPolling()", async () => {
+    const makeVideoTrack = (id) => ({
+        id,
+        kind: "video",
+        readyState: "live",
+        stop() {
+            this.readyState = "ended";
+        },
+        addEventListener() {},
+    });
+
+    // 1. Direct videoGeneration bump while _replaceTrack() is pending + rejection clears videoTrack.
+    {
+        const { G3RtcWebRtcManager } = loadScript("live-media-manager.js", ["G3RtcWebRtcManager"], {
+            console: { log() {}, warn() {}, error() {} },
+        });
+        const rtc = new G3RtcWebRtcManager(null);
+        let rejectReplace;
+        rtc.videoSender = {
+            replaceTrack: () =>
+                new Promise((_, reject) => {
+                    rejectReplace = reject;
+                }),
+        };
+        const track = makeVideoTrack("v1");
+        const p = rtc.attachVideoStream({ getVideoTracks: () => [track] });
+        assert.equal(rtc.videoTrack, track);
+        rtc.videoGeneration++;
+        rejectReplace(new Error("replaceTrack failed"));
+        await assert.doesNotReject(p);
+        assert.equal(rtc.videoTrack, null);
+    }
+
+    // 2. Overlapping attachVideoStream() with the same track preserves the newer call's track when the older rejects.
+    {
+        const { G3RtcWebRtcManager } = loadScript("live-media-manager.js", ["G3RtcWebRtcManager"], {
+            console: { log() {}, warn() {}, error() {} },
+        });
+        const rtc = new G3RtcWebRtcManager(null);
+        let rejectFirst;
+        let callIdx = 0;
+        rtc.videoSender = {
+            replaceTrack: () => {
+                callIdx++;
+                if (callIdx === 1) {
+                    return new Promise((_, reject) => {
+                        rejectFirst = reject;
+                    });
+                }
+                return Promise.resolve();
+            },
+        };
+        const sharedTrack = makeVideoTrack("v-shared");
+        const sharedStream = { getVideoTracks: () => [sharedTrack] };
+        const first = rtc.attachVideoStream(sharedStream);
+        await rtc.attachVideoStream(sharedStream);
+        rejectFirst(new Error("stale same-track replaceTrack failure"));
+        await assert.doesNotReject(first);
+        assert.equal(rtc.videoTrack, sharedTrack);
+    }
+
+    // 3. Direct videoGeneration bump + throwing videoSender getter clears still-owned videoTrack quietly.
+    {
+        const { G3RtcWebRtcManager } = loadScript("live-media-manager.js", ["G3RtcWebRtcManager"], {
+            console: { log() {}, warn() {}, error() {} },
+        });
+        const rtc = new G3RtcWebRtcManager(null);
+        Object.defineProperty(rtc, "videoSender", {
+            configurable: true,
+            get() {
+                rtc.videoGeneration++;
+                throw new Error("videoSender getter boom");
+            },
+        });
+        const track = makeVideoTrack("v-sender");
+        await assert.doesNotReject(() => rtc.attachVideoStream({ getVideoTracks: () => [track] }));
+        assert.equal(rtc.videoTrack, null);
+    }
+
+    // 4. Direct videoGeneration bump + throwing videoTrack getter/setter during superseded reject settles quietly.
+    for (const mode of ["getter", "setter"]) {
+        const { G3RtcWebRtcManager } = loadScript("live-media-manager.js", ["G3RtcWebRtcManager"], {
+            console: { log() {}, warn() {}, error() {} },
+        });
+        const rtc = new G3RtcWebRtcManager(null);
+        let rejectReplace;
+        rtc.videoSender = {
+            replaceTrack: () =>
+                new Promise((_, reject) => {
+                    rejectReplace = reject;
+                }),
+        };
+        const track = makeVideoTrack(`v-${mode}`);
+        const p = rtc.attachVideoStream({ getVideoTracks: () => [track] });
+        rtc.videoGeneration++;
+        Object.defineProperty(rtc, "videoTrack", {
+            configurable: true,
+            get() {
+                if (mode === "getter") throw new Error("videoTrack getter boom");
+                return track;
+            },
+            set() {
+                if (mode === "setter") throw new Error("videoTrack setter boom");
+            },
+        });
+        rejectReplace(new Error("superseded boom"));
+        await assert.doesNotReject(p);
+    }
+
+    // 5. completeSession() stops statsInterval when statsInterval setter clears pc without calling stopStatsPolling().
+    {
+        const activeIntervals = new Set();
+        const activeTimeouts = new Set();
+        let nextIntervalId = 1;
+        let nextTimeoutId = 100;
+        const { G3RtcWebRtcManager } = loadScript("live-media-manager.js", ["G3RtcWebRtcManager"], {
+            setInterval: () => {
+                const id = nextIntervalId++;
+                activeIntervals.add(id);
+                return id;
+            },
+            clearInterval: (id) => {
+                activeIntervals.delete(id);
+            },
+            setTimeout: () => {
+                const id = nextTimeoutId++;
+                activeTimeouts.add(id);
+                return id;
+            },
+            clearTimeout: (id) => {
+                activeTimeouts.delete(id);
+            },
+            document: { getElementById: () => null },
+            console: { log() {}, warn() {}, error() {} },
+        });
+        const rtc = new G3RtcWebRtcManager(null);
+        rtc.pc = {
+            connectionState: "connecting",
+            setRemoteDescription: async () => {},
+        };
+        let storedInterval = null;
+        Object.defineProperty(rtc, "statsInterval", {
+            configurable: true,
+            get() {
+                return storedInterval;
+            },
+            set(v) {
+                storedInterval = v;
+                if (v !== null) {
+                    rtc.pc = null;
+                }
+            },
+        });
+        await assert.doesNotReject(() => rtc.completeSession("v=0\r\n"));
+        assert.equal(activeIntervals.size, 0);
+        assert.equal(storedInterval, null);
+        assert.equal(activeTimeouts.size, 0);
+    }
+
+    // 6. completeSession() stops statsInterval via prototype fallback when startStatsPolling() replaces/clears pc
+    //    (both returning normally and throwing partway) even if stopStatsPolling override throws.
+    for (const scenario of ["replace-pc", "clear-and-throw"]) {
+        const activeIntervals = new Set();
+        const activeTimeouts = new Set();
+        let nextIntervalId = 1;
+        let nextTimeoutId = 100;
+        const { G3RtcWebRtcManager } = loadScript("live-media-manager.js", ["G3RtcWebRtcManager"], {
+            setInterval: () => {
+                const id = nextIntervalId++;
+                activeIntervals.add(id);
+                return id;
+            },
+            clearInterval: (id) => {
+                activeIntervals.delete(id);
+            },
+            setTimeout: () => {
+                const id = nextTimeoutId++;
+                activeTimeouts.add(id);
+                return id;
+            },
+            clearTimeout: (id) => {
+                activeTimeouts.delete(id);
+            },
+            document: { getElementById: () => null },
+            console: { log() {}, warn() {}, error() {} },
+        });
+        const rtc = new G3RtcWebRtcManager(null);
+        rtc.pc = {
+            connectionState: "connecting",
+            setRemoteDescription: async () => {},
+        };
+        rtc.startStatsPolling = function () {
+            G3RtcWebRtcManager.prototype.startStatsPolling.call(this);
+            if (scenario === "replace-pc") {
+                this.pc = { connectionState: "new" };
+            } else {
+                this.pc = null;
+                throw new Error("startStatsPolling late boom");
+            }
+        };
+        rtc.stopStatsPolling = () => {
+            throw new Error("stopStatsPolling override boom");
+        };
+        await assert.doesNotReject(() => rtc.completeSession("v=0\r\n"));
+        assert.equal(activeIntervals.size, 0, `${scenario}: statsInterval cleared`);
+        assert.equal(rtc.statsInterval, null, `${scenario}: statsInterval reset to null`);
+        assert.equal(activeTimeouts.size, 0, `${scenario}: connectTimer not armed`);
     }
 });

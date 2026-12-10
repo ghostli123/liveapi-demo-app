@@ -4944,7 +4944,10 @@ class G3RtcWebRtcManager {
         }
 
         try {
-            if (this.pc !== pc) return;
+            if (this.pc !== pc) {
+                runWebRtcTeardownMethod(this, "stopStatsPolling");
+                return;
+            }
             if (connectionState !== "connected" && !this.hasConnected) {
                 /** @type {ReturnType<typeof setTimeout> | null} */
                 let timer = null;
@@ -5303,7 +5306,10 @@ class G3RtcWebRtcManager {
             } catch {
                 // Treat unreadable generation as still current so the error surfaces.
             }
-            if (superseded) return;
+            if (superseded) {
+                releaseIfStillOwned();
+                return;
+            }
             try {
                 if (this.videoTrack === track) {
                     this.videoTrack = null;
