@@ -305,6 +305,30 @@ function writeTeardownField(write) {
 }
 
 /**
+ * Clears `target[key]` to `null` via `writeTeardownField()` when its current
+ * value equals `expectedValue` or cannot be read (throwing getter), while
+ * preserving readable replacement values. Pass `canClearOnReadError` returning
+ * `false` when a readable peer field proves a newer owner replaced the slot.
+ * @param {object} target
+ * @param {string} key
+ * @param {*} expectedValue
+ * @param {(() => boolean)=} canClearOnReadError
+ */
+function clearOwnedMediaField(target, key, expectedValue, canClearOnReadError) {
+    let shouldClear;
+    try {
+        shouldClear = /** @type {Record<string, unknown>} */ (target)[key] === expectedValue;
+    } catch {
+        shouldClear = typeof canClearOnReadError === "function" ? Boolean(canClearOnReadError()) : true;
+    }
+    if (shouldClear) {
+        writeTeardownField(() => {
+            /** @type {Record<string, unknown>} */ (target)[key] = null;
+        });
+    }
+}
+
+/**
  * Doubles a prior backoff delay in milliseconds, resetting non-positive or
  * non-finite values to 1000 ms and capping at 30000 ms.
  * @param {unknown} previousDelayMs
@@ -2384,11 +2408,14 @@ class MicLevelMeter {
                         try {
                             this.frame = frame;
                         } catch (error) {
-                            try {
-                                if (this.frame === frame) this.frame = null;
-                            } catch {
-                                // Best effort; cancel the local frame below.
-                            }
+                            clearOwnedMediaField(this, "frame", frame, () => {
+                                try {
+                                    const currentContext = this.context;
+                                    return !currentContext || currentContext === context;
+                                } catch {
+                                    return true;
+                                }
+                            });
                             cancelAnimationFrameQuietly(frame);
                             throw error;
                         }
@@ -2429,8 +2456,11 @@ class MicLevelMeter {
         } catch (error) {
             let contextOwnedByStop = false;
             let isCurrentGeneration = false;
+            let generationReplaced = false;
             try {
-                isCurrentGeneration = this.generation === generation;
+                const currentGeneration = this.generation;
+                isCurrentGeneration = currentGeneration === generation;
+                generationReplaced = !isCurrentGeneration;
             } catch {
                 // Treat unreadable generation as non-current; still close local context below.
             }
@@ -2445,11 +2475,7 @@ class MicLevelMeter {
                 }
             }
             if (createdContext && !contextOwnedByStop) {
-                try {
-                    if (this.context === createdContext) this.context = null;
-                } catch {
-                    // Best effort; still close the local context below.
-                }
+                clearOwnedMediaField(this, "context", createdContext, () => !generationReplaced);
                 closeAudioContext(createdContext);
             }
             throw error;
@@ -2462,11 +2488,20 @@ class MicLevelMeter {
             this.frame = null;
         });
         cancelAnimationFrameQuietly(frame);
-        const context = readTeardownField(() => this.context);
-        if (context) {
+        /** @type {AudioContext | null} */
+        let context = null;
+        let contextReadFailed = false;
+        try {
+            context = this.context;
+        } catch {
+            contextReadFailed = true;
+        }
+        if (context || contextReadFailed) {
             writeTeardownField(() => {
                 this.context = null;
             });
+        }
+        if (context) {
             closeAudioContext(context);
         }
         if (stoppingMicLevelMeters.has(this) || readTeardownField(() => this.stopping)) return;
@@ -2743,7 +2778,8 @@ class LiveFrameSource {
      * started for WebRTC when media moves to the WebSocket. No-op if stopped.
      */
     startSendingFrames() {
-        if (!this.stream) return;
+        const stream = this.stream;
+        if (!stream) return;
         const interval = this.interval;
         if (interval === null || interval === undefined) {
             const intervalMs = parseIntervalMs(this.intervalMs, VIDEO_INTERVAL_MS);
@@ -2754,11 +2790,14 @@ class LiveFrameSource {
             try {
                 this.interval = nextInterval;
             } catch (error) {
-                try {
-                    if (this.interval === nextInterval) this.interval = null;
-                } catch {
-                    // Best effort; clear the local interval below.
-                }
+                clearOwnedMediaField(this, "interval", nextInterval, () => {
+                    try {
+                        const currentStream = this.stream;
+                        return !currentStream || currentStream === stream;
+                    } catch {
+                        return true;
+                    }
+                });
                 clearIntervalQuietly(nextInterval);
                 throw error;
             }
@@ -4951,16 +4990,27 @@ class G3RtcWebRtcManager {
             if (connectionState !== "connected" && !this.hasConnected) {
                 /** @type {ReturnType<typeof setTimeout> | null} */
                 let timer = null;
+                let connectTimerAttempted = false;
                 timer = setTimeout(() => {
-                    try {
-                        if (this.connectTimer === timer) this.connectTimer = null;
-                    } catch {
-                        // Best effort on frozen/hostile instances.
+                    let hasCurrentPc = false;
+                    /** @type {RTCPeerConnection | null} */
+                    let cachedCurrentPc = null;
+                    if (connectTimerAttempted) {
+                        clearOwnedMediaField(this, "connectTimer", timer, () => {
+                            try {
+                                cachedCurrentPc = this.pc;
+                                hasCurrentPc = true;
+                                return !cachedCurrentPc || cachedCurrentPc === pc;
+                            } catch {
+                                return true;
+                            }
+                        });
                     }
                     let shouldFail;
                     try {
+                        const currentPc = hasCurrentPc ? cachedCurrentPc : this.pc;
                         shouldFail =
-                            this.pc === pc &&
+                            currentPc === pc &&
                             !this.hasConnected &&
                             readPeerConnectionState(pc) !== "connected";
                     } catch (err) {
@@ -4975,13 +5025,17 @@ class G3RtcWebRtcManager {
                     }
                 }, WEBRTC_CONNECT_TIMEOUT_MS);
                 try {
+                    connectTimerAttempted = true;
                     this.connectTimer = timer;
                 } catch (error) {
-                    try {
-                        if (this.connectTimer === timer) this.connectTimer = null;
-                    } catch {
-                        // Best effort; clear the local timeout below.
-                    }
+                    clearOwnedMediaField(this, "connectTimer", timer, () => {
+                        try {
+                            const currentPc = this.pc;
+                            return !currentPc || currentPc === pc;
+                        } catch {
+                            return true;
+                        }
+                    });
                     clearTimeoutQuietly(timer);
                     throw error;
                 }
@@ -5488,11 +5542,7 @@ class G3RtcWebRtcManager {
         try {
             this.statsInterval = statsInterval;
         } catch (error) {
-            try {
-                if (this.statsInterval === statsInterval) this.statsInterval = null;
-            } catch {
-                // Best effort; clear the local interval below.
-            }
+            clearOwnedMediaField(this, "statsInterval", statsInterval);
             clearIntervalQuietly(statsInterval);
             throw error;
         }

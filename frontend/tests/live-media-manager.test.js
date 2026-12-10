@@ -30529,3 +30529,644 @@ test("G3RtcWebRtcManager.attachVideoStream() clears still-owned videoTrack on su
         assert.equal(activeTimeouts.size, 0, `${scenario}: connectTimer not armed`);
     }
 });
+
+test("MicLevelMeter, LiveFrameSource, and G3RtcWebRtcManager clear unreadable timer, frame, and context rollback/timeout fields while preserving replacements", async () => {
+    // 1a. LiveFrameSource.startSendingFrames(): store-then-throw interval setter + throwing getter
+    //     clears backing slot and cancels the interval (including timer ID 0).
+    for (const timerId of [0, 11]) {
+        const cleared = [];
+        const { LiveVideoManager } = loadScript("live-media-manager.js", ["LiveVideoManager"], {
+            setInterval: () => timerId,
+            clearInterval: (id) => cleared.push(id),
+            console: { log() {}, warn() {}, error() {} },
+        });
+        const vm = new LiveVideoManager(null, null);
+        vm.stream = { getTracks: () => [], getVideoTracks: () => [] };
+        let storedInterval = null;
+        let getterShouldThrow = false;
+        Object.defineProperty(vm, "interval", {
+            configurable: true,
+            get() {
+                if (getterShouldThrow) throw new Error("interval getter boom");
+                return storedInterval;
+            },
+            set(v) {
+                storedInterval = v;
+                if (v !== null) {
+                    getterShouldThrow = true;
+                    throw new Error("fs int set");
+                }
+            },
+        });
+        assert.throws(() => vm.startSendingFrames(), /fs int set/);
+        assert.equal(storedInterval, null, `timerId=${timerId}: storedInterval cleared`);
+        assert.deepStrictEqual(cleared, [timerId]);
+    }
+
+    // 1b. LiveFrameSource.startSendingFrames(): readable replacement interval and unreadable
+    //     interval on a re-entrantly replaced stream are both preserved.
+    {
+        const cleared = [];
+        const { LiveVideoManager } = loadScript("live-media-manager.js", ["LiveVideoManager"], {
+            setInterval: () => 11,
+            clearInterval: (id) => cleared.push(id),
+            console: { log() {}, warn() {}, error() {} },
+        });
+        const vm = new LiveVideoManager(null, null);
+        vm.stream = { getTracks: () => [], getVideoTracks: () => [] };
+        let storedInterval = null;
+        Object.defineProperty(vm, "interval", {
+            configurable: true,
+            get() {
+                return storedInterval;
+            },
+            set(v) {
+                if (v === 11) {
+                    storedInterval = 99; // Re-entrant replacement
+                    throw new Error("fs int replace boom");
+                }
+                storedInterval = v;
+            },
+        });
+        assert.throws(() => vm.startSendingFrames(), /fs int replace boom/);
+        assert.equal(storedInterval, 99);
+        assert.deepStrictEqual(cleared, [11]);
+    }
+    {
+        const cleared = [];
+        const { LiveVideoManager } = loadScript("live-media-manager.js", ["LiveVideoManager"], {
+            setInterval: () => 11,
+            clearInterval: (id) => cleared.push(id),
+            console: { log() {}, warn() {}, error() {} },
+        });
+        const vm = new LiveVideoManager(null, null);
+        const stream1 = { id: 1, getTracks: () => [], getVideoTracks: () => [] };
+        const stream2 = { id: 2, getTracks: () => [], getVideoTracks: () => [] };
+        vm.stream = stream1;
+        let storedInterval = null;
+        let getterShouldThrow = false;
+        Object.defineProperty(vm, "interval", {
+            configurable: true,
+            get() {
+                if (getterShouldThrow) throw new Error("interval getter boom");
+                return storedInterval;
+            },
+            set(v) {
+                if (v !== null) {
+                    vm.stream = stream2;
+                    storedInterval = 99;
+                    getterShouldThrow = true;
+                    throw new Error("fs stream replaced boom");
+                }
+                storedInterval = v;
+            },
+        });
+        assert.throws(() => vm.startSendingFrames(), /fs stream replaced boom/);
+        assert.equal(storedInterval, 99);
+        assert.deepStrictEqual(cleared, [11]);
+    }
+
+    // 1c. LiveFrameSource.startSendingFrames(): throwing null rollback setter still cancels interval
+    //     and propagates the original error.
+    {
+        const cleared = [];
+        const { LiveVideoManager } = loadScript("live-media-manager.js", ["LiveVideoManager"], {
+            setInterval: () => 14,
+            clearInterval: (id) => cleared.push(id),
+            console: { log() {}, warn() {}, error() {} },
+        });
+        const vm = new LiveVideoManager(null, null);
+        vm.stream = { getTracks: () => [], getVideoTracks: () => [] };
+        let getterShouldThrow = false;
+        Object.defineProperty(vm, "interval", {
+            configurable: true,
+            get() {
+                if (getterShouldThrow) throw new Error("interval getter boom");
+                return null;
+            },
+            set(v) {
+                if (v !== null) {
+                    getterShouldThrow = true;
+                    throw new Error("fs int set orig");
+                }
+                throw new Error("fs int null boom");
+            },
+        });
+        assert.throws(() => vm.startSendingFrames(), /fs int set orig/);
+        assert.deepStrictEqual(cleared, [14]);
+    }
+
+    // 2a. MicLevelMeter.start(): store-then-throw frame setter + throwing frame/context getters
+    //     clears both storedFrame and storedContext, cancels rAF, and closes AudioContext once
+    //     (both with normal stop() and with a no-op stop() override / throwing generation getter).
+    for (const variant of ["default-stop", "noop-stop", "throwing-generation"]) {
+        const cancelled = [];
+        let ctxClosed = 0;
+        const { MicLevelMeter } = loadScript("live-media-manager.js", ["MicLevelMeter"], {
+            AudioContext: class {
+                constructor() {
+                    this.state = "running";
+                }
+                createAnalyser() {
+                    return {
+                        fftSize: 512,
+                        getFloatTimeDomainData(buf) {
+                            buf.fill(0);
+                        },
+                    };
+                }
+                createMediaStreamSource() {
+                    return { connect() {} };
+                }
+                close() {
+                    ctxClosed++;
+                    this.state = "closed";
+                    return Promise.resolve();
+                }
+            },
+            requestAnimationFrame: () => 21,
+            cancelAnimationFrame: (id) => cancelled.push(id),
+            console: { log() {}, warn() {}, error() {} },
+        });
+        const meter = new MicLevelMeter(() => {});
+        if (variant === "noop-stop") {
+            meter.stop = () => {};
+        }
+        let storedFrame = null;
+        let storedCtx = null;
+        let throwFrameGet = false;
+        let throwCtxGet = false;
+        let throwGenGet = false;
+        let genVal = 0;
+        Object.defineProperty(meter, "generation", {
+            configurable: true,
+            get() {
+                if (throwGenGet) throw new Error("generation getter boom");
+                return genVal;
+            },
+            set(v) {
+                genVal = v;
+            },
+        });
+        Object.defineProperty(meter, "context", {
+            configurable: true,
+            get() {
+                if (throwCtxGet) throw new Error("context getter boom");
+                return storedCtx;
+            },
+            set(v) {
+                storedCtx = v;
+            },
+        });
+        Object.defineProperty(meter, "frame", {
+            configurable: true,
+            get() {
+                if (throwFrameGet) throw new Error("frame getter boom");
+                return storedFrame;
+            },
+            set(v) {
+                storedFrame = v;
+                if (v !== null) {
+                    throwFrameGet = true;
+                    throwCtxGet = true;
+                    if (variant === "throwing-generation") throwGenGet = true;
+                    throw new Error("frame set");
+                }
+            },
+        });
+        assert.throws(() => meter.start({}), /frame set/);
+        assert.equal(storedFrame, null, `${variant}: storedFrame cleared`);
+        assert.equal(storedCtx, null, `${variant}: storedCtx cleared`);
+        assert.equal(ctxClosed, 1, `${variant}: created AudioContext closed once`);
+        assert.deepStrictEqual(cancelled, [21], `${variant}: rAF handle cancelled`);
+    }
+
+    // 2b. MicLevelMeter.start(): re-entrant replacement in frame setter (readable frame, or
+    //     throwing frame getter + newer start() context/generation) preserves replacement state
+    //     while cancelling the failed frame and closing only the superseded context.
+    {
+        const cancelled = [];
+        const closedIds = [];
+        let nextCtxId = 1;
+        let nextFrameId = 21;
+        const { MicLevelMeter } = loadScript("live-media-manager.js", ["MicLevelMeter"], {
+            AudioContext: class {
+                constructor() {
+                    this.id = nextCtxId++;
+                    this.state = "running";
+                }
+                createAnalyser() {
+                    return {
+                        fftSize: 512,
+                        getFloatTimeDomainData(buf) {
+                            buf.fill(0);
+                        },
+                    };
+                }
+                createMediaStreamSource() {
+                    return { connect() {} };
+                }
+                close() {
+                    closedIds.push(this.id);
+                    this.state = "closed";
+                    return Promise.resolve();
+                }
+            },
+            requestAnimationFrame: () => nextFrameId++,
+            cancelAnimationFrame: (id) => cancelled.push(id),
+            console: { log() {}, warn() {}, error() {} },
+        });
+        const meter = new MicLevelMeter(() => {});
+        let storedFrame = null;
+        let storedCtx = null;
+        let throwFrameGet = false;
+        let throwCtxGet = false;
+        let reentered = false;
+        Object.defineProperty(meter, "context", {
+            configurable: true,
+            get() {
+                if (throwCtxGet) throw new Error("ctx getter boom");
+                return storedCtx;
+            },
+            set(v) {
+                storedCtx = v;
+            },
+        });
+        Object.defineProperty(meter, "frame", {
+            configurable: true,
+            get() {
+                if (throwFrameGet) throw new Error("frame getter boom");
+                return storedFrame;
+            },
+            set(v) {
+                if (v === 21 && !reentered) {
+                    reentered = true;
+                    // Simulate a re-entrant start() replacing generation, context, and frame.
+                    meter.start({});
+                    throwFrameGet = true;
+                    throwCtxGet = false;
+                    throw new Error("frame set after reentrant start");
+                }
+                storedFrame = v;
+            },
+        });
+        assert.throws(() => meter.start({}), /frame set after reentrant start/);
+        // Replacement call's frame (22) and context (id 2) must be preserved.
+        assert.equal(storedFrame, 22);
+        assert.equal(storedCtx && storedCtx.id, 2);
+        assert.deepStrictEqual(closedIds, [1]);
+        assert.deepStrictEqual(cancelled, [21]);
+    }
+
+    // 2c. MicLevelMeter.start(): when generation was bumped by a newer start() and context getter
+    //     throws, rollback closes the superseded context without clearing the newer context slot;
+    //     when generation was NOT bumped and context setter store-then-throws with throwing getter,
+    //     rollback clears storedCtx and closes once.
+    {
+        const closedIds = [];
+        let nextCtxId = 1;
+        const { MicLevelMeter } = loadScript("live-media-manager.js", ["MicLevelMeter"], {
+            AudioContext: class {
+                constructor() {
+                    this.id = nextCtxId++;
+                    this.state = "running";
+                }
+                createAnalyser() {
+                    return {
+                        fftSize: 512,
+                        getFloatTimeDomainData(buf) {
+                            buf.fill(0);
+                        },
+                    };
+                }
+                createMediaStreamSource() {
+                    return { connect() {} };
+                }
+                close() {
+                    closedIds.push(this.id);
+                    this.state = "closed";
+                    return Promise.resolve();
+                }
+            },
+            requestAnimationFrame: () => 30,
+            cancelAnimationFrame: () => {},
+            console: { log() {}, warn() {}, error() {} },
+        });
+        const meter = new MicLevelMeter(() => {});
+        let storedCtx = null;
+        let throwCtxGet = false;
+        let bumped = false;
+        Object.defineProperty(meter, "context", {
+            configurable: true,
+            get() {
+                if (throwCtxGet) throw new Error("ctx getter boom");
+                return storedCtx;
+            },
+            set(v) {
+                storedCtx = v;
+                if (v && v.id === 1 && !bumped) {
+                    bumped = true;
+                    meter.start({});
+                    throwCtxGet = true;
+                    throw new Error("ctx1 set after reentrant start");
+                }
+            },
+        });
+        assert.throws(() => meter.start({}), /ctx1 set after reentrant start/);
+        assert.equal(storedCtx && storedCtx.id, 2);
+        assert.deepStrictEqual(closedIds, [1]);
+    }
+    {
+        let ctxClosed = 0;
+        const { MicLevelMeter } = loadScript("live-media-manager.js", ["MicLevelMeter"], {
+            AudioContext: class {
+                constructor() {
+                    this.state = "running";
+                }
+                close() {
+                    ctxClosed++;
+                    this.state = "closed";
+                    return Promise.resolve();
+                }
+            },
+            console: { log() {}, warn() {}, error() {} },
+        });
+        const meter = new MicLevelMeter(() => {});
+        let storedCtx = null;
+        let throwCtxGet = false;
+        Object.defineProperty(meter, "context", {
+            configurable: true,
+            get() {
+                if (throwCtxGet) throw new Error("ctx getter boom");
+                return storedCtx;
+            },
+            set(v) {
+                storedCtx = v;
+                if (v !== null) {
+                    throwCtxGet = true;
+                    throw new Error("ctx store-then-throw");
+                }
+            },
+        });
+        assert.throws(() => meter.start({}), /ctx store-then-throw/);
+        assert.equal(storedCtx, null);
+        assert.equal(ctxClosed, 1);
+    }
+
+    // 2d. Direct MicLevelMeter.stop() clears an unreadable this.context slot.
+    {
+        const { MicLevelMeter } = loadScript("live-media-manager.js", ["MicLevelMeter"], {
+            console: { log() {}, warn() {}, error() {} },
+        });
+        const meter = new MicLevelMeter(() => {});
+        let storedCtx = { state: "running", close() {} };
+        Object.defineProperty(meter, "context", {
+            configurable: true,
+            get() {
+                throw new Error("unreadable context");
+            },
+            set(v) {
+                storedCtx = v;
+            },
+        });
+        assert.doesNotThrow(() => meter.stop());
+        assert.equal(storedCtx, null);
+    }
+
+    // 3a. G3RtcWebRtcManager.startStatsPolling(): store-then-throw setter + throwing getter
+    //     clears storedStatsInterval and cancels interval (including timer ID 0).
+    for (const intervalId of [0, 12]) {
+        const cleared = [];
+        const { G3RtcWebRtcManager } = loadScript("live-media-manager.js", ["G3RtcWebRtcManager"], {
+            setInterval: () => intervalId,
+            clearInterval: (id) => cleared.push(id),
+            console: { log() {}, warn() {}, error() {} },
+        });
+        const rtc = new G3RtcWebRtcManager(null);
+        let storedStatsInt = null;
+        let throwGet = false;
+        Object.defineProperty(rtc, "statsInterval", {
+            configurable: true,
+            get() {
+                if (throwGet) throw new Error("statsInterval getter boom");
+                return storedStatsInt;
+            },
+            set(v) {
+                storedStatsInt = v;
+                if (v !== null) {
+                    throwGet = true;
+                    throw new Error("stats set");
+                }
+            },
+        });
+        assert.throws(() => rtc.startStatsPolling(), /stats set/);
+        assert.equal(storedStatsInt, null, `intervalId=${intervalId}: storedStatsInt cleared`);
+        assert.deepStrictEqual(cleared, [intervalId]);
+    }
+
+    // 3b. G3RtcWebRtcManager.startStatsPolling(): readable replacement is preserved.
+    {
+        const cleared = [];
+        const { G3RtcWebRtcManager } = loadScript("live-media-manager.js", ["G3RtcWebRtcManager"], {
+            setInterval: () => 12,
+            clearInterval: (id) => cleared.push(id),
+            console: { log() {}, warn() {}, error() {} },
+        });
+        const rtc = new G3RtcWebRtcManager(null);
+        let storedStatsInt = null;
+        Object.defineProperty(rtc, "statsInterval", {
+            configurable: true,
+            get() {
+                return storedStatsInt;
+            },
+            set(v) {
+                if (v === 12) {
+                    storedStatsInt = 88;
+                    throw new Error("stats replace boom");
+                }
+                storedStatsInt = v;
+            },
+        });
+        assert.throws(() => rtc.startStatsPolling(), /stats replace boom/);
+        assert.equal(storedStatsInt, 88);
+        assert.deepStrictEqual(cleared, [12]);
+    }
+
+    // 4a. G3RtcWebRtcManager.completeSession(): store-then-throw connectTimer setter + throwing
+    //     getter clears storedConnectTimer, cancels timeout, and stops statsInterval (including ID 0).
+    for (const timerId of [0, 13]) {
+        const clearedTimeouts = [];
+        const clearedIntervals = [];
+        const { G3RtcWebRtcManager } = loadScript("live-media-manager.js", ["G3RtcWebRtcManager"], {
+            setInterval: () => 50,
+            clearInterval: (id) => clearedIntervals.push(id),
+            setTimeout: () => timerId,
+            clearTimeout: (id) => clearedTimeouts.push(id),
+            document: { getElementById: () => null },
+            console: { log() {}, warn() {}, error() {} },
+        });
+        const rtc = new G3RtcWebRtcManager(null);
+        rtc.pc = {
+            connectionState: "connecting",
+            setRemoteDescription: async () => {},
+        };
+        let storedTimer = null;
+        let throwGet = false;
+        Object.defineProperty(rtc, "connectTimer", {
+            configurable: true,
+            get() {
+                if (throwGet) throw new Error("connectTimer getter boom");
+                return storedTimer;
+            },
+            set(v) {
+                storedTimer = v;
+                if (v !== null) {
+                    throwGet = true;
+                    throw new Error("timer set");
+                }
+            },
+        });
+        await assert.rejects(() => rtc.completeSession("v=0\r\n"), /timer set/);
+        assert.equal(storedTimer, null, `timerId=${timerId}: storedTimer cleared`);
+        assert.deepStrictEqual(clearedTimeouts, [timerId]);
+        assert.deepStrictEqual(clearedIntervals, [50]);
+    }
+
+    // 4b. G3RtcWebRtcManager.completeSession(): store-then-throw connectTimer setter preserves a
+    //     readable replacement or an unreadable slot owned by a replacement pc.
+    for (const mode of ["readable-replacement", "unreadable-replaced-pc"]) {
+        const clearedTimeouts = [];
+        const { G3RtcWebRtcManager } = loadScript("live-media-manager.js", ["G3RtcWebRtcManager"], {
+            setInterval: () => 50,
+            clearInterval: () => {},
+            setTimeout: () => 13,
+            clearTimeout: (id) => clearedTimeouts.push(id),
+            document: { getElementById: () => null },
+            console: { log() {}, warn() {}, error() {} },
+        });
+        const rtc = new G3RtcWebRtcManager(null);
+        const pc1 = { connectionState: "connecting", setRemoteDescription: async () => {} };
+        const pc2 = { connectionState: "connecting", setRemoteDescription: async () => {} };
+        rtc.pc = pc1;
+        let storedTimer = null;
+        let throwGet = false;
+        Object.defineProperty(rtc, "connectTimer", {
+            configurable: true,
+            get() {
+                if (throwGet) throw new Error("connectTimer getter boom");
+                return storedTimer;
+            },
+            set(v) {
+                if (v === 13) {
+                    storedTimer = 77;
+                    if (mode === "unreadable-replaced-pc") {
+                        rtc.pc = pc2;
+                        throwGet = true;
+                    }
+                    throw new Error("timer replace boom");
+                }
+                storedTimer = v;
+            },
+        });
+        await assert.rejects(() => rtc.completeSession("v=0\r\n"), /timer replace boom/);
+        assert.equal(storedTimer, 77, `${mode}: replacement timer preserved`);
+        assert.deepStrictEqual(clearedTimeouts, [13]);
+    }
+
+    // 4c. G3RtcWebRtcManager.completeSession(): fired connectTimer callback clears an unreadable
+    //     connectTimer slot when pc still matches (reading pc only once), and fails the connection.
+    {
+        let timeoutFn = null;
+        let failCount = 0;
+        const { G3RtcWebRtcManager } = loadScript("live-media-manager.js", ["G3RtcWebRtcManager"], {
+            setInterval: () => 50,
+            clearInterval: () => {},
+            setTimeout: (fn) => {
+                timeoutFn = fn;
+                return 15;
+            },
+            clearTimeout: () => {},
+            document: { getElementById: () => null },
+            console: { log() {}, warn() {}, error() {} },
+        });
+        const rtc = new G3RtcWebRtcManager(null);
+        const pc = { connectionState: "connecting", setRemoteDescription: async () => {} };
+        let pcReadsAfterComplete = 0;
+        let countingPcReads = false;
+        Object.defineProperty(rtc, "pc", {
+            configurable: true,
+            get() {
+                if (countingPcReads) pcReadsAfterComplete++;
+                return pc;
+            },
+            set() {},
+        });
+        let storedTimer = null;
+        let throwGet = false;
+        Object.defineProperty(rtc, "connectTimer", {
+            configurable: true,
+            get() {
+                if (throwGet) throw new Error("connectTimer getter boom");
+                return storedTimer;
+            },
+            set(v) {
+                storedTimer = v;
+            },
+        });
+        rtc._failConnection = () => {
+            failCount++;
+        };
+        await rtc.completeSession("v=0\r\n");
+        assert.equal(storedTimer, 15);
+        throwGet = true;
+        countingPcReads = true;
+        timeoutFn();
+        assert.equal(storedTimer, null);
+        assert.equal(pcReadsAfterComplete, 1);
+        assert.equal(failCount, 1);
+    }
+
+    // 4d. G3RtcWebRtcManager.completeSession(): fired connectTimer callback preserves a readable
+    //     replacement timer or an unreadable timer owned by a newer pc.
+    for (const mode of ["readable-replacement", "unreadable-replaced-pc"]) {
+        let timeoutFn = null;
+        let failCount = 0;
+        const { G3RtcWebRtcManager } = loadScript("live-media-manager.js", ["G3RtcWebRtcManager"], {
+            setInterval: () => 50,
+            clearInterval: () => {},
+            setTimeout: (fn) => {
+                timeoutFn = fn;
+                return 15;
+            },
+            clearTimeout: () => {},
+            document: { getElementById: () => null },
+            console: { log() {}, warn() {}, error() {} },
+        });
+        const rtc = new G3RtcWebRtcManager(null);
+        const pc1 = { connectionState: "connecting", setRemoteDescription: async () => {} };
+        const pc2 = { connectionState: "connecting", setRemoteDescription: async () => {} };
+        rtc.pc = pc1;
+        let storedTimer = null;
+        let throwGet = false;
+        Object.defineProperty(rtc, "connectTimer", {
+            configurable: true,
+            get() {
+                if (throwGet) throw new Error("connectTimer getter boom");
+                return storedTimer;
+            },
+            set(v) {
+                storedTimer = v;
+            },
+        });
+        rtc._failConnection = () => {
+            failCount++;
+        };
+        await rtc.completeSession("v=0\r\n");
+        storedTimer = 88;
+        rtc.pc = pc2;
+        if (mode === "unreadable-replaced-pc") throwGet = true;
+        timeoutFn();
+        assert.equal(storedTimer, 88, `${mode}: replacement connectTimer preserved`);
+        assert.equal(failCount, 0, `${mode}: replacement session not failed`);
+    }
+});
