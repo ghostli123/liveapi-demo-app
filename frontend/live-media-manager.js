@@ -628,14 +628,16 @@ class LiveAudioOutputManager {
      * worklet load or queued chunks so they can't start or report errors after
      * Disconnect.
      * @param {AudioContext | null} [cachedAudioContext] - Already-read this.audioContext, if available.
+     * @param {AudioWorkletNode | null} [cachedWorkletNode] - Already-read this.workletNode, if available.
      */
-    close(cachedAudioContext) {
+    close(cachedAudioContext, cachedWorkletNode) {
         writeTeardownField(() => {
             this.generation++;
         });
-        const workletNode = readTeardownField(() => this.workletNode);
+        const workletNode =
+            arguments.length >= 2 ? cachedWorkletNode || null : readTeardownField(() => this.workletNode);
         const audioContext =
-            arguments.length > 0 ? cachedAudioContext || null : readTeardownField(() => this.audioContext);
+            arguments.length >= 1 ? cachedAudioContext || null : readTeardownField(() => this.audioContext);
         writeTeardownField(() => {
             this.workletNode = null;
         });
@@ -712,16 +714,19 @@ class LiveAudioOutputManager {
         let audioContext = readTeardownField(() => this.audioContext);
         /** @type {Promise<AudioWorkletNode> | null} */
         let ready = null;
+        /** @type {AudioWorkletNode | null} */
+        let workletNode = null;
         if (readAudioContextState(audioContext) === "closed") {
             runAudioOutputMethod(this, "close", audioContext);
             audioContext = null;
         } else {
             ready = readTeardownField(() => this.ready) || null;
-            const workletNode = ready ? readTeardownField(() => this.workletNode) : null;
-            if (ready && !workletNode) {
-                runAudioOutputMethod(this, "close", audioContext);
+            workletNode = readTeardownField(() => this.workletNode);
+            if ((ready && !workletNode) || (!ready && (audioContext || workletNode))) {
+                runAudioOutputMethod(this, "close", audioContext, workletNode);
                 audioContext = null;
                 ready = null;
+                workletNode = null;
             } else {
                 if (readTeardownField(() => this.failed)) {
                     writeTeardownField(() => {
@@ -745,7 +750,7 @@ class LiveAudioOutputManager {
                 });
             }
         }
-        runAudioOutputMethod(this, "resumeContext", audioContext, ready);
+        runAudioOutputMethod(this, "resumeContext", audioContext, ready, workletNode);
     }
 
     /** @param {AudioContext | null} audioContext */
@@ -767,17 +772,20 @@ class LiveAudioOutputManager {
     /**
      * @param {AudioContext | null} [cachedAudioContext] - Already-read this.audioContext, if available.
      * @param {Promise<AudioWorkletNode> | null} [cachedReady] - Already-read this.ready, if available.
+     * @param {AudioWorkletNode | null} [cachedWorkletNode] - Already-read this.workletNode, if available.
      */
-    resumeContext(cachedAudioContext, cachedReady) {
+    resumeContext(cachedAudioContext, cachedReady, cachedWorkletNode) {
         // Failures are logged where they happen; Connect goes on without sound.
         let init;
         try {
             init =
-                arguments.length >= 2
-                    ? this._initializeAudioContext(cachedAudioContext, cachedReady)
-                    : arguments.length === 1
-                      ? this._initializeAudioContext(cachedAudioContext)
-                      : this._initializeAudioContext();
+                arguments.length >= 3
+                    ? this._initializeAudioContext(cachedAudioContext, cachedReady, cachedWorkletNode)
+                    : arguments.length >= 2
+                      ? this._initializeAudioContext(cachedAudioContext, cachedReady)
+                      : arguments.length === 1
+                        ? this._initializeAudioContext(cachedAudioContext)
+                        : this._initializeAudioContext();
         } catch (error) {
             console.error("Could not start the audio player:", error);
             return;
@@ -822,18 +830,28 @@ class LiveAudioOutputManager {
     /**
      * @param {AudioContext | null} [cachedAudioContext] - Already-read this.audioContext, if available.
      * @param {Promise<AudioWorkletNode> | null} [cachedReady] - Already-read this.ready, if available.
+     * @param {AudioWorkletNode | null} [cachedWorkletNode] - Already-read this.workletNode, if available.
      * @returns {{ ready: Promise<AudioWorkletNode>, audioContext: AudioContext | null }}
      */
-    _initializeAudioContext(cachedAudioContext, cachedReady) {
+    _initializeAudioContext(cachedAudioContext, cachedReady, cachedWorkletNode) {
         let currentAudioContext = arguments.length >= 1 ? cachedAudioContext || null : this.audioContext;
         let hasCachedReady = arguments.length >= 2;
         /** @type {Promise<AudioWorkletNode> | null | undefined} */
         let existingReady = cachedReady;
+        let hasCachedWorkletNode = arguments.length >= 3;
+        /** @type {AudioWorkletNode | null | undefined} */
+        let staleWorkletNode = cachedWorkletNode;
         if (readAudioContextState(currentAudioContext) === "closed") {
-            runAudioOutputMethod(this, "close", currentAudioContext);
+            if (hasCachedWorkletNode) {
+                runAudioOutputMethod(this, "close", currentAudioContext, staleWorkletNode || null);
+            } else {
+                runAudioOutputMethod(this, "close", currentAudioContext);
+            }
             currentAudioContext = null;
             hasCachedReady = true;
             existingReady = null;
+            hasCachedWorkletNode = true;
+            staleWorkletNode = null;
         }
         if (!hasCachedReady) {
             existingReady = this.ready;
@@ -849,6 +867,26 @@ class LiveAudioOutputManager {
             if (!Number.isFinite(now) || now < retryAt) {
                 return { ready: existingFailed, audioContext: null };
             }
+        }
+        const existingWorkletNode = hasCachedWorkletNode
+            ? staleWorkletNode || null
+            : readTeardownField(() => this.workletNode);
+        if (existingWorkletNode) {
+            writeTeardownField(() => {
+                this.workletNode = null;
+            });
+            if (currentAudioContext && readAudioContextState(currentAudioContext) !== "closed") {
+                try {
+                    const port = existingWorkletNode.port;
+                    const postMessage = port ? /** @type {unknown} */ (port.postMessage) : null;
+                    if (typeof postMessage === "function") {
+                        postMessage.call(port, "clear");
+                    }
+                } catch {
+                    // Best effort; the stale worklet node is disconnected below.
+                }
+            }
+            releaseAudioWorkletNode(existingWorkletNode);
         }
         if (currentAudioContext) {
             try {
@@ -943,6 +981,7 @@ class LiveAudioOutputManager {
             const workletNode = new AudioWorkletNodeCtor(audioContext, "pcm-processor", {
                 outputChannelCount: [1],
             });
+            let workletNodeAttempted = false;
             try {
                 workletNode.onprocessorerror = (event) => {
                     const fallback = LiveAudioOutputManager.prototype.processorFailed;
@@ -966,16 +1005,31 @@ class LiveAudioOutputManager {
                     }
                 };
                 workletNode.connect(audioContext.destination);
+                workletNodeAttempted = true;
                 this.workletNode = workletNode;
                 const startedAt = readMediaPerformanceNow();
                 this.startedAt = Number.isFinite(startedAt) ? startedAt : NaN;
                 this.failed = null;
                 this.retryDelayMs = 0;
             } catch (error) {
-                try {
-                    if (this.workletNode === workletNode) this.workletNode = null;
-                } catch {
-                    // Best effort; disconnect the local workletNode below.
+                if (workletNodeAttempted) {
+                    let sameGeneration = true;
+                    try {
+                        sameGeneration = this.generation === generation;
+                    } catch {
+                        // Best effort: getter threw, so treat this attempt as still current.
+                    }
+                    let clearWorkletNode = sameGeneration;
+                    try {
+                        clearWorkletNode = this.workletNode === workletNode;
+                    } catch {
+                        // Best effort: getter threw after assignment, so clear unless superseded.
+                    }
+                    if (clearWorkletNode) {
+                        writeTeardownField(() => {
+                            this.workletNode = null;
+                        });
+                    }
                 }
                 releaseAudioWorkletNode(workletNode);
                 throw error;
@@ -989,15 +1043,37 @@ class LiveAudioOutputManager {
                 try {
                     currentGeneration = this.generation;
                 } catch {
+                    let audioContextReadable = false;
+                    let audioContextReplaced = false;
+                    let clearAudioContext = false;
                     try {
-                        if (this.audioContext === audioContext) this.audioContext = null;
+                        const currentAc = this.audioContext;
+                        audioContextReadable = true;
+                        clearAudioContext = currentAc === audioContext;
+                        audioContextReplaced = Boolean(currentAc) && currentAc !== audioContext;
                     } catch {
-                        // Best effort; close the local audioContext in finally.
+                        // Unreadable; fall back below unless ready shows a replacement session.
                     }
+                    let readyReadable = false;
+                    let readyReplaced = false;
+                    let clearReady = false;
                     try {
-                        if (this.ready === ready) this.ready = null;
+                        const currentReady = this.ready;
+                        readyReadable = true;
+                        clearReady = currentReady === ready;
+                        readyReplaced = Boolean(currentReady) && currentReady !== ready;
                     } catch {
-                        // Best effort; close the local audioContext in finally.
+                        // Unreadable; fall back below unless audioContext shows a replacement session.
+                    }
+                    if (clearAudioContext || (!audioContextReadable && !readyReplaced)) {
+                        writeTeardownField(() => {
+                            this.audioContext = null;
+                        });
+                    }
+                    if (clearReady || (!readyReadable && !audioContextReplaced)) {
+                        writeTeardownField(() => {
+                            this.ready = null;
+                        });
                     }
                     return;
                 }
@@ -1025,20 +1101,40 @@ class LiveAudioOutputManager {
                 closeOnce();
             }
         });
+        let audioContextAttempted = false;
+        let readyAttempted = false;
         try {
+            audioContextAttempted = true;
             this.audioContext = audioContext;
+            readyAttempted = true;
             this.ready = ready;
         } catch (error) {
             aborted = true;
-            try {
-                if (this.audioContext === audioContext) this.audioContext = null;
-            } catch {
-                // Best effort; close the local audioContext below.
+            if (audioContextAttempted) {
+                let clearAudioContext = true;
+                try {
+                    clearAudioContext = this.audioContext === audioContext;
+                } catch {
+                    // Best effort: getter threw after assignment, so clear below.
+                }
+                if (clearAudioContext) {
+                    writeTeardownField(() => {
+                        this.audioContext = null;
+                    });
+                }
             }
-            try {
-                if (this.ready === ready) this.ready = null;
-            } catch {
-                // Best effort; aborted prevents ready.then from publishing state.
+            if (readyAttempted) {
+                let clearReady = true;
+                try {
+                    clearReady = this.ready === ready;
+                } catch {
+                    // Best effort: getter threw after assignment, so clear below.
+                }
+                if (clearReady) {
+                    writeTeardownField(() => {
+                        this.ready = null;
+                    });
+                }
             }
             closeOnce();
             throw error;

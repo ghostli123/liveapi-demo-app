@@ -28796,3 +28796,585 @@ test("LiveVideoOutputManager.initMediaSource() detaches matching video.src befor
         }
     }
 });
+
+test("LiveAudioOutputManager clears unreadable rollback fields and releases stale workletNode when ready is null", async () => {
+    const unhandled = [];
+    const onUnhandled = (reason) => unhandled.push(reason);
+    process.on("unhandledRejection", onUnhandled);
+
+    const makeEnv = ({ holdAddModule = true, rejectAddModule = false, throwConnect = false } = {}) => {
+        const contexts = [];
+        const nodes = [];
+        const pendingLoads = [];
+        class FakeAudioContext {
+            constructor() {
+                this.state = "running";
+                this.destination = { kind: "dest" };
+                this.closeCalls = 0;
+                this.audioWorklet = {
+                    addModule: () => {
+                        if (rejectAddModule) return Promise.reject(new Error("addModule fail"));
+                        if (holdAddModule) {
+                            return new Promise((resolve, reject) => {
+                                pendingLoads.push({ resolve, reject });
+                            });
+                        }
+                        return Promise.resolve();
+                    },
+                };
+                contexts.push(this);
+            }
+            resume() {
+                this.state = "running";
+                return Promise.resolve();
+            }
+            close() {
+                this.closeCalls++;
+                this.state = "closed";
+                return Promise.resolve();
+            }
+        }
+        class FakeWorkletNode {
+            constructor(ctx) {
+                this.context = ctx;
+                this.onprocessorerror = null;
+                this.disconnectCalls = 0;
+                this.posted = [];
+                this.port = { postMessage: (m) => this.posted.push(m) };
+                nodes.push(this);
+            }
+            connect() {
+                if (throwConnect) throw new Error("connect boom");
+            }
+            disconnect() {
+                this.disconnectCalls++;
+            }
+        }
+        const { LiveAudioOutputManager } = loadScript("live-media-manager.js", ["LiveAudioOutputManager"], {
+            AudioContext: FakeAudioContext,
+            AudioWorkletNode: FakeWorkletNode,
+            atob,
+            performance: { now: () => 1000 },
+            console: { log() {}, warn() {}, error() {} },
+        });
+        return {
+            mgr: new LiveAudioOutputManager(),
+            contexts,
+            nodes,
+            pendingLoads,
+        };
+    };
+
+    try {
+        // 1a. Synchronous rollback clears unreadable audioContext and store-then-throw ready backing fields.
+        {
+            const env = makeEnv();
+            let storedAc = null;
+            let acReads = 0;
+            Object.defineProperty(env.mgr, "audioContext", {
+                configurable: true,
+                get() {
+                    acReads++;
+                    if (acReads === 1) return null;
+                    throw new Error("audioContext getter boom");
+                },
+                set(v) {
+                    storedAc = v;
+                },
+            });
+            let storedReady = null;
+            let readyReads = 0;
+            Object.defineProperty(env.mgr, "ready", {
+                configurable: true,
+                get() {
+                    readyReads++;
+                    if (readyReads === 1) return null;
+                    throw new Error("ready getter boom");
+                },
+                set(v) {
+                    storedReady = v;
+                    if (v !== null) throw new Error("ready store-then-throw");
+                },
+            });
+            assert.throws(() => env.mgr._initializeAudioContext(), /ready store-then-throw/);
+            assert.equal(env.contexts.length, 1);
+            assert.equal(env.contexts[0].closeCalls, 1);
+            assert.equal(storedAc, null);
+            assert.equal(storedReady, null);
+            env.pendingLoads[0].resolve();
+            await settle();
+            assert.equal(env.nodes.length, 0);
+        }
+
+        // 1b. Synchronous audioContext store-then-throw with throwing getter clears audioContext without touching ready.
+        {
+            const env = makeEnv();
+            let storedAc = null;
+            let acReads = 0;
+            let readyWrites = 0;
+            Object.defineProperty(env.mgr, "audioContext", {
+                configurable: true,
+                get() {
+                    acReads++;
+                    if (acReads === 1) return null;
+                    throw new Error("audioContext getter boom");
+                },
+                set(v) {
+                    storedAc = v;
+                    if (v !== null) throw new Error("audioContext store-then-throw");
+                },
+            });
+            Object.defineProperty(env.mgr, "ready", {
+                configurable: true,
+                get() {
+                    return null;
+                },
+                set() {
+                    readyWrites++;
+                    throw new Error("ready must not be touched");
+                },
+            });
+            assert.throws(() => env.mgr._initializeAudioContext(), /audioContext store-then-throw/);
+            assert.equal(env.contexts[0].closeCalls, 1);
+            assert.equal(storedAc, null);
+            assert.equal(readyWrites, 0);
+        }
+
+        // 1c. Synchronous rollback preserves a readable re-entrantly replaced audioContext.
+        {
+            const env = makeEnv();
+            const replacementAc = { state: "running", close() {} };
+            Object.defineProperty(env.mgr, "ready", {
+                configurable: true,
+                get() {
+                    return null;
+                },
+                set(v) {
+                    if (v !== null) {
+                        env.mgr.audioContext = replacementAc;
+                        throw new Error("ready replaced-then-throw");
+                    }
+                },
+            });
+            assert.throws(() => env.mgr._initializeAudioContext(), /ready replaced-then-throw/);
+            assert.equal(env.contexts[0].closeCalls, 1);
+            assert.equal(env.mgr.audioContext, replacementAc);
+        }
+
+        // 2a. loaded.then() rollback clears unreadable workletNode on throwing startedAt/failed/retryDelayMs
+        //     and on store-then-throw workletNode setter with throwing getter.
+        for (const prop of ["startedAt", "failed", "retryDelayMs"]) {
+            const env = makeEnv({ holdAddModule: false });
+            let storedNode = null;
+            Object.defineProperty(env.mgr, "workletNode", {
+                configurable: true,
+                get() {
+                    throw new Error("workletNode getter boom");
+                },
+                set(v) {
+                    storedNode = v;
+                },
+            });
+            let propReads = 0;
+            Object.defineProperty(env.mgr, prop, {
+                configurable: true,
+                get() {
+                    propReads++;
+                    return prop === "failed" && propReads === 1 ? null : 0;
+                },
+                set() {
+                    throw new Error(`${prop} setter boom`);
+                },
+            });
+            await assert.rejects(() => env.mgr._initializeAudioContext().ready, new RegExp(`${prop} setter boom`));
+            await settle();
+            assert.equal(storedNode, null, `${prop}: unreadable workletNode cleared`);
+            assert.equal(env.nodes[0].disconnectCalls, 1, `${prop}: workletNode disconnected`);
+            assert.equal(env.nodes[0].onprocessorerror, null, `${prop}: onprocessorerror cleared`);
+            assert.equal(env.contexts[0].closeCalls, 1, `${prop}: audioContext closed`);
+        }
+
+        {
+            const env = makeEnv({ holdAddModule: false });
+            let storedNode = null;
+            Object.defineProperty(env.mgr, "workletNode", {
+                configurable: true,
+                get() {
+                    throw new Error("workletNode getter boom");
+                },
+                set(v) {
+                    storedNode = v;
+                    if (v !== null) throw new Error("workletNode store-then-throw");
+                },
+            });
+            await assert.rejects(() => env.mgr._initializeAudioContext().ready, /workletNode store-then-throw/);
+            await settle();
+            assert.equal(storedNode, null);
+            assert.equal(env.nodes[0].disconnectCalls, 1);
+            assert.equal(env.contexts[0].closeCalls, 1);
+        }
+
+        // 2b. loaded.then() preserves readable re-entrant workletNode replacement, skips workletNode writes if
+        //     connect() threw before assignment, and does not clobber a newer generation's unreadable workletNode.
+        {
+            const env1 = makeEnv({ holdAddModule: false });
+            const replacementNode = { kind: "replacement" };
+            Object.defineProperty(env1.mgr, "startedAt", {
+                configurable: true,
+                get: () => 0,
+                set() {
+                    env1.mgr.workletNode = replacementNode;
+                    throw new Error("startedAt replaced boom");
+                },
+            });
+            await assert.rejects(() => env1.mgr._initializeAudioContext().ready, /startedAt replaced boom/);
+            await settle();
+            assert.equal(env1.mgr.workletNode, replacementNode);
+            assert.equal(env1.nodes[0].disconnectCalls, 1);
+
+            const env2 = makeEnv({ holdAddModule: false, throwConnect: true });
+            let workletWrites = 0;
+            Object.defineProperty(env2.mgr, "workletNode", {
+                configurable: true,
+                get() {
+                    return null;
+                },
+                set() {
+                    workletWrites++;
+                },
+            });
+            await assert.rejects(() => env2.mgr._initializeAudioContext().ready, /connect boom/);
+            await settle();
+            assert.equal(workletWrites, 0);
+            assert.equal(env2.nodes[0].disconnectCalls, 1);
+
+            const env3 = makeEnv({ holdAddModule: false });
+            const newerNode = { kind: "newer-unreadable" };
+            let storedNode = null;
+            Object.defineProperty(env3.mgr, "workletNode", {
+                configurable: true,
+                get() {
+                    throw new Error("workletNode getter boom");
+                },
+                set(v) {
+                    storedNode = v;
+                },
+            });
+            Object.defineProperty(env3.mgr, "startedAt", {
+                configurable: true,
+                get: () => 0,
+                set() {
+                    env3.mgr.generation++;
+                    storedNode = newerNode;
+                    throw new Error("startedAt superseded boom");
+                },
+            });
+            await assert.rejects(() => env3.mgr._initializeAudioContext().ready, /startedAt superseded boom/);
+            await settle();
+            assert.equal(storedNode, newerNode);
+            assert.equal(env3.nodes[0].disconnectCalls, 1);
+        }
+
+        // 3a. ready.catch() clears unreadable audioContext and ready when generation getter also throws.
+        {
+            const env = makeEnv({ rejectAddModule: true });
+            let storedAc = null;
+            let storedReady = null;
+            let throwOnRead = false;
+            Object.defineProperty(env.mgr, "generation", {
+                configurable: true,
+                get() {
+                    if (throwOnRead) throw new Error("generation getter boom");
+                    return 0;
+                },
+            });
+            Object.defineProperty(env.mgr, "audioContext", {
+                configurable: true,
+                get() {
+                    if (throwOnRead) throw new Error("audioContext getter boom");
+                    return storedAc;
+                },
+                set(v) {
+                    storedAc = v;
+                },
+            });
+            Object.defineProperty(env.mgr, "ready", {
+                configurable: true,
+                get() {
+                    if (throwOnRead) throw new Error("ready getter boom");
+                    return storedReady;
+                },
+                set(v) {
+                    storedReady = v;
+                },
+            });
+            const init = env.mgr._initializeAudioContext();
+            throwOnRead = true;
+            await assert.rejects(() => init.ready, /addModule fail/);
+            await settle();
+            assert.equal(storedAc, null);
+            assert.equal(storedReady, null);
+            assert.equal(env.contexts[0].closeCalls, 1);
+        }
+
+        // 3b. ready.catch() when generation throws preserves a replacement session when either peer field proves replacement,
+        //     but clears an unreadable peer when the readable peer is null.
+        {
+            // Readable replaced audioContext protects unreadable ready:
+            const env1 = makeEnv({ rejectAddModule: true });
+            const newAc = { state: "running", close() {} };
+            const newReady = Promise.resolve();
+            let storedReady1 = null;
+            let throwOnRead1 = false;
+            Object.defineProperty(env1.mgr, "generation", {
+                configurable: true,
+                get() {
+                    if (throwOnRead1) throw new Error("gen boom");
+                    return 0;
+                },
+            });
+            Object.defineProperty(env1.mgr, "ready", {
+                configurable: true,
+                get() {
+                    if (throwOnRead1) throw new Error("ready boom");
+                    return storedReady1;
+                },
+                set(v) {
+                    storedReady1 = v;
+                },
+            });
+            const init1 = env1.mgr._initializeAudioContext();
+            env1.mgr.audioContext = newAc;
+            storedReady1 = newReady;
+            throwOnRead1 = true;
+            await assert.rejects(() => init1.ready, /addModule fail/);
+            await settle();
+            assert.equal(env1.mgr.audioContext, newAc);
+            assert.equal(storedReady1, newReady);
+            assert.equal(env1.contexts[0].closeCalls, 1);
+
+            // Readable replaced ready protects unreadable audioContext:
+            const env2 = makeEnv({ rejectAddModule: true });
+            const newAc2 = { state: "running", close() {} };
+            const newReady2 = Promise.resolve();
+            let storedAc2 = null;
+            let throwOnRead2 = false;
+            Object.defineProperty(env2.mgr, "generation", {
+                configurable: true,
+                get() {
+                    if (throwOnRead2) throw new Error("gen boom");
+                    return 0;
+                },
+            });
+            Object.defineProperty(env2.mgr, "audioContext", {
+                configurable: true,
+                get() {
+                    if (throwOnRead2) throw new Error("ac boom");
+                    return storedAc2;
+                },
+                set(v) {
+                    storedAc2 = v;
+                },
+            });
+            const init2 = env2.mgr._initializeAudioContext();
+            storedAc2 = newAc2;
+            env2.mgr.ready = newReady2;
+            throwOnRead2 = true;
+            await assert.rejects(() => init2.ready, /addModule fail/);
+            await settle();
+            assert.equal(storedAc2, newAc2);
+            assert.equal(env2.mgr.ready, newReady2);
+            assert.equal(env2.contexts[0].closeCalls, 1);
+
+            // Readable null audioContext still clears unreadable ready without redundantly writing audioContext:
+            const env3 = makeEnv({ rejectAddModule: true });
+            let acWritesAfterNull = 0;
+            let storedAc3 = null;
+            let storedReady3 = null;
+            let throwOnRead3 = false;
+            Object.defineProperty(env3.mgr, "generation", {
+                configurable: true,
+                get() {
+                    if (throwOnRead3) throw new Error("gen boom");
+                    return 0;
+                },
+            });
+            Object.defineProperty(env3.mgr, "audioContext", {
+                configurable: true,
+                get: () => storedAc3,
+                set(v) {
+                    if (throwOnRead3) acWritesAfterNull++;
+                    storedAc3 = v;
+                },
+            });
+            Object.defineProperty(env3.mgr, "ready", {
+                configurable: true,
+                get() {
+                    if (throwOnRead3) throw new Error("ready boom");
+                    return storedReady3;
+                },
+                set(v) {
+                    storedReady3 = v;
+                },
+            });
+            const init3 = env3.mgr._initializeAudioContext();
+            storedAc3 = null;
+            throwOnRead3 = true;
+            await assert.rejects(() => init3.ready, /addModule fail/);
+            await settle();
+            assert.equal(acWritesAfterNull, 0);
+            assert.equal(storedReady3, null);
+            assert.equal(env3.contexts[0].closeCalls, 1);
+        }
+
+        // 4a. resume() with ready === null releases stale workletNode (and non-closed audioContext),
+        //     reading a one-shot workletNode getter only once.
+        {
+            const env = makeEnv();
+            let staleDisconnected = 0;
+            const stalePosted = [];
+            const staleNode = {
+                onprocessorerror: () => {},
+                port: { postMessage: (m) => stalePosted.push(m) },
+                disconnect() {
+                    staleDisconnected++;
+                },
+            };
+            let oldCtxClosed = 0;
+            const oldCtx = {
+                state: "running",
+                close() {
+                    oldCtxClosed++;
+                    this.state = "closed";
+                    return Promise.resolve();
+                },
+            };
+            env.mgr.audioContext = oldCtx;
+            env.mgr.ready = null;
+            let nodeReads = 0;
+            let storedNode = staleNode;
+            Object.defineProperty(env.mgr, "workletNode", {
+                configurable: true,
+                get() {
+                    nodeReads++;
+                    const v = storedNode;
+                    storedNode = undefined;
+                    return v;
+                },
+                set(v) {
+                    storedNode = v;
+                },
+            });
+
+            env.mgr.resume();
+            assert.equal(nodeReads, 1);
+            assert.equal(oldCtxClosed, 1);
+            assert.equal(staleDisconnected, 1);
+            assert.equal(staleNode.onprocessorerror, null);
+            assert.deepEqual(stalePosted, ["clear"]);
+            assert.equal(storedNode, null);
+            assert.equal(env.contexts.length, 1);
+            env.mgr.close();
+        }
+
+        // 4b. resume() with ready === null, audioContext === null, and stale workletNode disconnects and clears it.
+        {
+            const env = makeEnv();
+            let staleDisconnected = 0;
+            const staleNode = {
+                onprocessorerror: () => {},
+                port: { postMessage() {} },
+                disconnect() {
+                    staleDisconnected++;
+                },
+            };
+            env.mgr.audioContext = null;
+            env.mgr.ready = null;
+            env.mgr.workletNode = staleNode;
+
+            env.mgr.resume();
+            assert.equal(staleDisconnected, 1);
+            assert.equal(staleNode.onprocessorerror, null);
+            assert.equal(env.mgr.workletNode, null);
+            assert.equal(env.contexts.length, 1);
+            env.mgr.close();
+        }
+
+        // 4c. Direct initializeAudioContext() and playAudioChunk() with ready === null disconnect and clear stale workletNode
+        //     both with and without an orphaned audioContext.
+        for (const mode of ["init-with-ctx", "init-no-ctx", "play-with-ctx"]) {
+            const env = makeEnv();
+            let staleDisconnected = 0;
+            const stalePosted = [];
+            const staleNode = {
+                onprocessorerror: () => {},
+                port: { postMessage: (m) => stalePosted.push(m) },
+                disconnect() {
+                    staleDisconnected++;
+                },
+            };
+            let oldCtxClosed = 0;
+            if (mode !== "init-no-ctx") {
+                env.mgr.audioContext = {
+                    state: "running",
+                    close() {
+                        oldCtxClosed++;
+                        this.state = "closed";
+                        return Promise.resolve();
+                    },
+                };
+            }
+            env.mgr.ready = null;
+            env.mgr.workletNode = staleNode;
+
+            if (mode === "play-with-ctx") {
+                env.mgr.playAudioChunk(btoa("AAAA"));
+            } else {
+                env.mgr.initializeAudioContext().catch(() => {});
+            }
+            assert.equal(staleDisconnected, 1, `${mode}: stale workletNode disconnected`);
+            assert.equal(staleNode.onprocessorerror, null, `${mode}: onprocessorerror cleared`);
+            assert.equal(env.mgr.workletNode, null, `${mode}: workletNode cleared`);
+            assert.equal(env.contexts.length, 1, `${mode}: rebuilt context`);
+            if (mode !== "init-no-ctx") {
+                assert.equal(oldCtxClosed, 1, `${mode}: orphan audioContext closed`);
+                assert.deepEqual(stalePosted, ["clear"], `${mode}: sent clear before closing running context`);
+            }
+            env.mgr.close();
+        }
+
+        // 4d. Frozen instance with stale workletNode and ready === null disconnects once (no double disconnect) on resume().
+        {
+            const env = makeEnv();
+            let staleDisconnected = 0;
+            let oldCtxClosed = 0;
+            env.mgr.audioContext = {
+                state: "running",
+                close() {
+                    oldCtxClosed++;
+                    this.state = "closed";
+                    return Promise.resolve();
+                },
+            };
+            env.mgr.workletNode = {
+                onprocessorerror: () => {},
+                port: { postMessage() {} },
+                disconnect() {
+                    staleDisconnected++;
+                },
+            };
+            env.mgr.ready = null;
+            Object.freeze(env.mgr);
+
+            assert.doesNotThrow(() => env.mgr.resume());
+            assert.equal(oldCtxClosed, 1);
+            assert.equal(staleDisconnected, 1);
+            assert.equal(env.contexts.length, 1);
+            assert.equal(env.contexts[0].closeCalls, 1);
+        }
+
+        assert.deepEqual(unhandled, []);
+    } finally {
+        process.off("unhandledRejection", onUnhandled);
+    }
+});
