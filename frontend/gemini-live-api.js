@@ -678,6 +678,33 @@ function abortControllerSafely(controller) {
     }
 }
 
+/**
+ * Clears `target[key]` to `null` when its current value equals `expectedValue`
+ * or cannot be read (throwing getter), while preserving readable replacement
+ * values. Returns `true` when the slot no longer holds `expectedValue` (either
+ * replaced or cleared without throwing) and `false` if clearing threw.
+ * @param {object} target
+ * @param {string} key
+ * @param {*} expectedValue
+ * @returns {boolean}
+ */
+function clearOwnedApiField(target, key, expectedValue) {
+    let shouldClear = true;
+    try {
+        shouldClear = /** @type {Record<string, unknown>} */ (target)[key] === expectedValue;
+    } catch {
+        // Getter threw after an assignment attempt; clear the backing field best-effort.
+    }
+    if (!shouldClear) return true;
+    try {
+        /** @type {Record<string, unknown>} */ (target)[key] = null;
+        return true;
+    } catch {
+        // Best effort; never mask results or errors.
+        return false;
+    }
+}
+
 /** @type {typeof TextEncoder | null} */
 let cachedTextEncoderCtor = null;
 /** @type {TextEncoder | null} */
@@ -1235,6 +1262,7 @@ class GeminiLiveAPI {
         };
         /** @type {AbortController | null} */
         let controller = null;
+        let prepareControllerAttempted = false;
         /** @type {string} */
         let sessionId = "";
         let created = false;
@@ -1250,6 +1278,7 @@ class GeminiLiveAPI {
             if (isCurrent()) {
                 const previousController = readErrorProp(this, "prepareController");
                 try {
+                    prepareControllerAttempted = true;
                     this.prepareController = nextController;
                 } catch (error) {
                     abortControllerSafely(previousController);
@@ -1286,12 +1315,8 @@ class GeminiLiveAPI {
             runGeminiTeardownMethod(this, "_reportError", formatErrorReason(error));
             throw error;
         } finally {
-            if (controller !== null && readErrorProp(this, "prepareController") === controller) {
-                try {
-                    this.prepareController = null;
-                } catch {
-                    // Best effort; never mask prepare() results or errors.
-                }
+            if (prepareControllerAttempted && controller !== null) {
+                clearOwnedApiField(this, "prepareController", controller);
             }
         }
         if (!isCurrent()) {
@@ -1821,17 +1846,17 @@ class GeminiLiveAPI {
         abandonOldIfConnecting();
         let finishClose = () => {};
         let closeSettled = !oldWebSocket;
+        let cancelResumeCloseAttempted = false;
         const closed = oldWebSocket
             ? /** @type {Promise<void>} */ (new Promise((resolve) => {
                 finishClose = resolve;
                 const done = () => {
                     closeSettled = true;
-                    if (readErrorProp(this, "cancelResumeClose") === finishClose) {
-                        try {
-                            this.cancelResumeClose = null;
-                        } catch {
-                            // Best effort; still resolve `closed` below.
-                        }
+                    if (
+                        cancelResumeCloseAttempted &&
+                        clearOwnedApiField(this, "cancelResumeClose", finishClose)
+                    ) {
+                        cancelResumeCloseAttempted = false;
                     }
                     resolve();
                 };
@@ -1881,6 +1906,7 @@ class GeminiLiveAPI {
             : Promise.resolve();
         if (!closeSettled) {
             try {
+                cancelResumeCloseAttempted = true;
                 this.cancelResumeClose = finishClose;
             } catch {
                 // Best effort; resume still awaits close and prepare.
@@ -1894,12 +1920,8 @@ class GeminiLiveAPI {
         try {
             [, ready] = await Promise.all([closed, this.prepare(attempt)]);
         } finally {
-            if (readErrorProp(this, "cancelResumeClose") === finishClose) {
-                try {
-                    this.cancelResumeClose = null;
-                } catch {
-                    // Best effort; never mask prepare() results or errors.
-                }
+            if (cancelResumeCloseAttempted) {
+                clearOwnedApiField(this, "cancelResumeClose", finishClose);
             }
         }
         if (!ready) return; // Cancelled by disconnect().
@@ -2108,12 +2130,15 @@ class GeminiLiveAPI {
         // so a longer --idle_timeout_s would make check() spin; it re-arms.
         /** @type {ReturnType<typeof setTimeout> | null} */
         let armedTimer = null;
+        let hasArmedTimer = false;
         /** @param {number} ms */
         const arm = (ms) => {
+            hasArmedTimer = false;
             const timer = setTimeout(check, Math.min(Math.max(0, ms), MAX_TIMEOUT_MS));
             try {
                 this.idleTimer = timer;
             } catch (error) {
+                clearOwnedApiField(this, "idleTimer", timer);
                 if (timer !== null && timer !== undefined) {
                     try {
                         clearTimeout(timer);
@@ -2124,17 +2149,14 @@ class GeminiLiveAPI {
                 throw error;
             }
             armedTimer = timer;
+            hasArmedTimer = true;
         };
         const stopSession = () => {
             runGeminiTeardownMethod(this, "disconnect");
         };
         const check = () => {
-            if (readErrorProp(this, "idleTimer") === armedTimer) {
-                try {
-                    this.idleTimer = null;
-                } catch {
-                    // Best effort on frozen/hostile instances.
-                }
+            if (hasArmedTimer) {
+                clearOwnedApiField(this, "idleTimer", armedTimer);
             }
             /** @type {number} */
             let currentIdleTimeoutMs;
@@ -2499,12 +2521,8 @@ class GeminiLiveAPI {
             this.isSetupComplete = false;
             runGeminiTeardownMethod(this, "clearSetupTimer");
             setupTimer = setTimeout(() => {
-                if (readErrorProp(this, "setupTimer") === setupTimer) {
-                    try {
-                        this.setupTimer = null;
-                    } catch {
-                        // Best effort on frozen/hostile instances.
-                    }
+                if (setupTimerAttempted) {
+                    clearOwnedApiField(this, "setupTimer", setupTimer);
                 }
                 if (
                     readErrorProp(this, "webSocket") === webSocket &&
@@ -2668,19 +2686,7 @@ class GeminiLiveAPI {
         } catch (error) {
             if (setupTimer !== null && setupTimer !== undefined) {
                 if (setupTimerAttempted) {
-                    let clearSetupTimer = true;
-                    try {
-                        clearSetupTimer = this.setupTimer === setupTimer;
-                    } catch {
-                        // Best effort: getter threw after assignment, so clear below.
-                    }
-                    if (clearSetupTimer) {
-                        try {
-                            this.setupTimer = null;
-                        } catch {
-                            // Best effort; still clear the local setup timer below.
-                        }
-                    }
+                    clearOwnedApiField(this, "setupTimer", setupTimer);
                 }
                 try {
                     clearTimeout(setupTimer);
@@ -2689,19 +2695,7 @@ class GeminiLiveAPI {
                 }
             }
             if (webSocketAttempted) {
-                let clearWebSocket = true;
-                try {
-                    clearWebSocket = this.webSocket === webSocket;
-                } catch {
-                    // Best effort: getter threw after assignment, so clear below.
-                }
-                if (clearWebSocket) {
-                    try {
-                        this.webSocket = null;
-                    } catch {
-                        // Best effort; still detach and close the local socket below.
-                    }
-                }
+                clearOwnedApiField(this, "webSocket", webSocket);
             }
             GeminiLiveAPI._closeWebSocketQuietly(webSocket);
             throw error;
@@ -2813,6 +2807,7 @@ class GeminiLiveAPI {
         try {
             this.intervalId = intervalId;
         } catch (error) {
+            clearOwnedApiField(this, "intervalId", intervalId);
             if (intervalId !== null && intervalId !== undefined) {
                 try {
                     clearInterval(intervalId);

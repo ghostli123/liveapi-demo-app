@@ -18247,3 +18247,562 @@ test("setupWebSocketToService() clears unreadable webSocket/setupTimer on rollba
         assert.equal(supersededReads, 0);
     }
 });
+
+test("prepare(), resume(), startIdleTimer(), updateBandwidthUsage(), and setupTimer clear unreadable and store-then-throw fields", async () => {
+    // 1. prepare() finally: clears unreadable prepareController after assignment and on store-then-throw,
+    //    preserves readable replacements, and skips untouched unreadable slots.
+    {
+        const ctx = loadScript("gemini-live-api.js", ["GeminiLiveAPI"], {
+            AbortController,
+            document: { getElementById: () => null },
+        });
+
+        // 1a. Normal completion with throwing prepareController getter clears the backing slot.
+        {
+            const api = new ctx.GeminiLiveAPI("ws://x/ws", "/api/control", "/api/post_endpoint");
+            api.initBackendService = async () => ({ project_id: "p", idle_timeout_s: 0 });
+            api.setupFuncDeclarationToService = async () => {};
+            let stored = null;
+            let sets = 0;
+            Object.defineProperty(api, "prepareController", {
+                configurable: true,
+                get() {
+                    throw new Error("prepareController getter boom");
+                },
+                set(v) {
+                    sets++;
+                    stored = v;
+                },
+            });
+            const ok = await api.prepare();
+            assert.equal(ok, true);
+            assert.equal(stored, null);
+            assert.equal(sets, 2);
+        }
+
+        // 1b. Store-then-throw prepareController setter with throwing getter (superseded so cancelPrepare skipped)
+        //     still clears the backing slot in finally.
+        {
+            const api = new ctx.GeminiLiveAPI("ws://x/ws", "/api/control", "/api/post_endpoint");
+            let stored = null;
+            let sets = 0;
+            Object.defineProperty(api, "prepareController", {
+                configurable: true,
+                get() {
+                    throw new Error("prepareController getter boom");
+                },
+                set(v) {
+                    sets++;
+                    stored = v;
+                    if (sets === 1) {
+                        api.connectAttempt++;
+                        throw new Error("prepareController store-then-throw");
+                    }
+                },
+            });
+            const ok = await api.prepare();
+            assert.equal(ok, false);
+            assert.equal(stored, null);
+            assert.equal(sets, 2);
+        }
+
+        // 1c. Pre-assignment failure (sessionId throws) or !isCurrent() does not touch an unreadable prepareController.
+        {
+            const api = new ctx.GeminiLiveAPI("ws://x/ws", "/api/control", "/api/post_endpoint");
+            let stored = "prior-controller";
+            let sets = 0;
+            Object.defineProperty(api, "prepareController", {
+                configurable: true,
+                get() {
+                    throw new Error("prepareController getter boom");
+                },
+                set(v) {
+                    sets++;
+                    stored = v;
+                },
+            });
+            api.initBackendService = async () => ({ project_id: "p", idle_timeout_s: 0 });
+            api.setupFuncDeclarationToService = async () => {};
+            const ok = await api.prepare(api.connectAttempt + 1);
+            assert.equal(ok, false);
+            assert.equal(stored, "prior-controller");
+            assert.equal(sets, 0);
+        }
+
+        // 1d. Readable replacement prepareController installed mid-prepare is preserved in finally.
+        {
+            const api = new ctx.GeminiLiveAPI("ws://x/ws", "/api/control", "/api/post_endpoint");
+            const replacement = new AbortController();
+            api.initBackendService = async () => {
+                api.prepareController = replacement;
+                return { project_id: "p", idle_timeout_s: 0 };
+            };
+            api.setupFuncDeclarationToService = async () => {};
+            const ok = await api.prepare();
+            assert.equal(ok, true);
+            assert.equal(api.prepareController, replacement);
+        }
+    }
+
+    // 2. resume() done() and finally: clears unreadable cancelResumeClose immediately in done() and in finally,
+    //    handles store-then-throw, skips untouched unreadable slots, and preserves replacements.
+    {
+        const ctx = loadScript("gemini-live-api.js", ["GeminiLiveAPI"], {
+            AbortController,
+            document: { getElementById: () => null },
+        });
+
+        // 2a. Throwing cancelResumeClose getter is cleared immediately when oldWebSocket.onclose fires done(),
+        //     and a subsequent unreadable replacement installed before prepare() settles is not clobbered by finally.
+        {
+            const api = new ctx.GeminiLiveAPI("ws://x/ws", "/api/control", "/api/post_endpoint");
+            const prepareDeferred = Promise.withResolvers();
+            const oldWs = { readyState: 1, close() {} };
+            api.webSocket = oldWs;
+            api.prepare = () => prepareDeferred.promise;
+
+            let stored = null;
+            let sets = 0;
+            Object.defineProperty(api, "cancelResumeClose", {
+                configurable: true,
+                get() {
+                    throw new Error("cancelResumeClose getter boom");
+                },
+                set(v) {
+                    sets++;
+                    stored = v;
+                },
+            });
+
+            const resumePromise = api.resume();
+            // cancelPrepare() performs set #1 (null), then resume() assigns finishClose (set #2).
+            assert.equal(typeof stored, "function");
+            assert.equal(sets, 2);
+
+            oldWs.onclose();
+            assert.equal(stored, null);
+            assert.equal(sets, 3);
+
+            const replacement = () => {};
+            api.cancelResumeClose = replacement;
+            assert.equal(stored, replacement);
+            assert.equal(sets, 4);
+
+            prepareDeferred.resolve(false);
+            await resumePromise;
+            assert.equal(stored, replacement);
+            assert.equal(sets, 4);
+        }
+
+        // 2b. When cancelPrepare() resolves closed directly without done(), finally clears unreadable cancelResumeClose.
+        {
+            const api = new ctx.GeminiLiveAPI("ws://x/ws", "/api/control", "/api/post_endpoint");
+            const oldWs = { readyState: 1, close() {} };
+            api.webSocket = oldWs;
+            let stored = null;
+            Object.defineProperty(api, "cancelResumeClose", {
+                configurable: true,
+                get() {
+                    throw new Error("cancelResumeClose getter boom");
+                },
+                set(v) {
+                    stored = v;
+                },
+            });
+            api.prepare = async () => {
+                // Simulate waking `closed` directly without calling done() or clearing the field.
+                if (typeof stored === "function") stored();
+                return false;
+            };
+            await api.resume();
+            assert.equal(stored, null);
+        }
+
+        // 2c. Store-then-throw cancelResumeClose setter (readable and throwing getter) is cleared in finally.
+        for (const getterThrows of [false, true]) {
+            const api = new ctx.GeminiLiveAPI("ws://x/ws", "/api/control", "/api/post_endpoint");
+            const oldWs = { readyState: 1, close() {} };
+            api.webSocket = oldWs;
+            let stored = null;
+            let sets = 0;
+            Object.defineProperty(api, "cancelResumeClose", {
+                configurable: true,
+                get() {
+                    if (getterThrows) throw new Error("cancelResumeClose getter boom");
+                    return stored;
+                },
+                set(v) {
+                    sets++;
+                    stored = v;
+                    if (v !== null) throw new Error("cancelResumeClose store-then-throw");
+                },
+            });
+            api.prepare = async () => {
+                if (typeof stored === "function") stored();
+                return false;
+            };
+            await api.resume();
+            assert.equal(stored, null, `getterThrows=${getterThrows}`);
+            // cancelPrepare() set #1 (null), resume() store-then-throw set #2 (finishClose), finally set #3 (null).
+            assert.equal(sets, 3, `getterThrows=${getterThrows}`);
+        }
+
+        // 2d. No oldWebSocket skips touching an unreadable cancelResumeClose slot in resume() finally.
+        {
+            const api = new ctx.GeminiLiveAPI("ws://x/ws", "/api/control", "/api/post_endpoint");
+            api.webSocket = null;
+            api.cancelPrepare = () => {};
+            api.prepare = async () => false;
+            let stored = "prior-cancel";
+            let sets = 0;
+            Object.defineProperty(api, "cancelResumeClose", {
+                configurable: true,
+                get() {
+                    throw new Error("cancelResumeClose getter boom");
+                },
+                set(v) {
+                    sets++;
+                    stored = v;
+                },
+            });
+            await api.resume();
+            assert.equal(stored, "prior-cancel");
+            assert.equal(sets, 0);
+        }
+
+        // 2e. Readable replacement cancelResumeClose is preserved across done() and finally.
+        {
+            const api = new ctx.GeminiLiveAPI("ws://x/ws", "/api/control", "/api/post_endpoint");
+            const oldWs = { readyState: 1, close() {} };
+            api.webSocket = oldWs;
+            const replacement = () => {};
+            api.prepare = async () => {
+                api.cancelResumeClose = replacement;
+                oldWs.onclose();
+                return false;
+            };
+            await api.resume();
+            assert.equal(api.cancelResumeClose, replacement);
+        }
+    }
+
+    // 3. startIdleTimer() arm() and check(): store-then-throw rollback (readable/throwing getter, timer ID 0,
+    //    initial arm & re-arm), readable replacement preservation, and unreadable check() clearing.
+    {
+        for (const startId of [11, 0]) {
+            for (const getterThrows of [false, true]) {
+                const cleared = [];
+                let nextId = startId;
+                const ctx = loadScript("gemini-live-api.js", ["GeminiLiveAPI"], {
+                    setTimeout: () => nextId++,
+                    clearTimeout: (id) => cleared.push(id),
+                    performance: { now: () => 1000 },
+                });
+                const api = new ctx.GeminiLiveAPI("ws://x/ws", "/api/control", "/api/post_endpoint");
+                api.idleTimeoutMs = 5000;
+                let stored = null;
+                let sets = 0;
+                Object.defineProperty(api, "idleTimer", {
+                    configurable: true,
+                    get() {
+                        if (getterThrows) throw new Error("idleTimer getter boom");
+                        return stored;
+                    },
+                    set(v) {
+                        sets++;
+                        stored = v;
+                        if (v !== null) throw new Error("idle store-then-throw");
+                    },
+                });
+                assert.throws(() => api.startIdleTimer(), /idle store-then-throw/);
+                assert.equal(stored, null, `startId=${startId} getterThrows=${getterThrows}`);
+                assert.deepEqual(cleared, [startId]);
+                // clearIdleTimer() set #1 (null), arm() set #2 (startId, throws), rollback set #3 (null).
+                assert.equal(sets, 3);
+            }
+        }
+
+        // 3b. Re-entrant readable replacement installed inside idleTimer setter before throwing is preserved,
+        //     while the local scheduled timer is still cleared.
+        {
+            const cleared = [];
+            const ctx = loadScript("gemini-live-api.js", ["GeminiLiveAPI"], {
+                setTimeout: () => 15,
+                clearTimeout: (id) => cleared.push(id),
+                performance: { now: () => 1000 },
+            });
+            const api = new ctx.GeminiLiveAPI("ws://x/ws", "/api/control", "/api/post_endpoint");
+            api.idleTimeoutMs = 5000;
+            let stored = null;
+            Object.defineProperty(api, "idleTimer", {
+                configurable: true,
+                get() {
+                    return stored;
+                },
+                set(v) {
+                    if (v === 15) {
+                        stored = 999;
+                        throw new Error("replaced then threw");
+                    }
+                    stored = v;
+                },
+            });
+            assert.throws(() => api.startIdleTimer(), /replaced then threw/);
+            assert.equal(stored, 999);
+            assert.deepEqual(cleared, [15]);
+        }
+
+        // 3c. check() with throwing idleTimer getter clears the fired timer (including ID 0) even when
+        //     idleTimeoutMs is turned off, and re-arm store-then-throw clears the re-armed slot.
+        for (const startId of [33, 0]) {
+            const timers = [];
+            const cleared = [];
+            let now = 1000;
+            let nextId = startId;
+            const ctx = loadScript("gemini-live-api.js", ["GeminiLiveAPI"], {
+                setTimeout: (fn) => {
+                    const id = nextId++;
+                    timers.push({ id, fn });
+                    return id;
+                },
+                clearTimeout: (id) => cleared.push(id),
+                performance: { now: () => now },
+            });
+            const api = new ctx.GeminiLiveAPI("ws://x/ws", "/api/control", "/api/post_endpoint");
+            api.idleTimeoutMs = 5000;
+            let stored = null;
+            Object.defineProperty(api, "idleTimer", {
+                configurable: true,
+                get() {
+                    throw new Error("idleTimer getter boom");
+                },
+                set(v) {
+                    stored = v;
+                },
+            });
+            api.startIdleTimer();
+            assert.equal(stored, startId);
+            api.idleTimeoutMs = 0;
+            timers[0].fn();
+            assert.equal(stored, null, `startId=${startId}: fired unreadable idleTimer cleared`);
+
+            // Re-arm store-then-throw on check() clears backing slot, cancels timer, disconnects, and reports.
+            api.idleTimeoutMs = 5000;
+            api.startIdleTimer();
+            const errors = [];
+            let disconnected = 0;
+            api.onErrorMessage = (msg) => errors.push(msg);
+            api.disconnect = () => {
+                disconnected++;
+            };
+            Object.defineProperty(api, "idleTimer", {
+                configurable: true,
+                get() {
+                    return stored;
+                },
+                set(v) {
+                    stored = v;
+                    if (v !== null) throw new Error("rearm store-then-throw");
+                },
+            });
+            now += 1000;
+            timers[1].fn();
+            assert.equal(stored, null);
+            assert.deepEqual(cleared, [startId + 2]);
+            assert.equal(disconnected, 1);
+            assert.deepEqual(errors, ["Session idle timer failed: rearm store-then-throw"]);
+        }
+
+        // 3d. Synchronous setTimeout invoking check() before assignment does not overwrite an unreadable slot.
+        {
+            const ctx = loadScript("gemini-live-api.js", ["GeminiLiveAPI"], {
+                setTimeout: (fn) => {
+                    fn();
+                    return 50;
+                },
+                clearTimeout: () => {},
+                performance: { now: () => 1000 },
+            });
+            const api = new ctx.GeminiLiveAPI("ws://x/ws", "/api/control", "/api/post_endpoint");
+            api.clearIdleTimer = () => {};
+            api.idleTimeoutMs = 5000;
+            const writes = [];
+            Object.defineProperty(api, "idleTimer", {
+                configurable: true,
+                get() {
+                    throw new Error("idleTimer getter boom");
+                },
+                set(v) {
+                    writes.push(v);
+                },
+            });
+            api.disconnect = () => {};
+            // Inside setTimeout, check() runs while idleTimeoutMs is 0 -> returns early; must not write null first.
+            let reads = 0;
+            Object.defineProperty(api, "idleTimeoutMs", {
+                configurable: true,
+                get() {
+                    reads++;
+                    return reads === 1 ? 5000 : 0;
+                },
+            });
+            api.startIdleTimer();
+            assert.deepEqual(writes, [50]);
+        }
+    }
+
+    // 4. updateBandwidthUsage(): store-then-throw rollback (readable/throwing getter, interval ID 0),
+    //    readable replacement preservation, and always-throwing setter + clearInterval error isolation.
+    {
+        for (const startId of [22, 0]) {
+            for (const getterThrows of [false, true]) {
+                const cleared = [];
+                const ctx = loadScript("gemini-live-api.js", ["GeminiLiveAPI"], {
+                    setInterval: () => startId,
+                    clearInterval: (id) => cleared.push(id),
+                });
+                const api = new ctx.GeminiLiveAPI("ws://x/ws", "/api/control", "/api/post_endpoint");
+                let stored = null;
+                let sets = 0;
+                Object.defineProperty(api, "intervalId", {
+                    configurable: true,
+                    get() {
+                        if (getterThrows) throw new Error("intervalId getter boom");
+                        return stored;
+                    },
+                    set(v) {
+                        sets++;
+                        stored = v;
+                        if (v !== null) throw new Error("interval store-then-throw");
+                    },
+                });
+                assert.throws(() => api.updateBandwidthUsage(), /interval store-then-throw/);
+                assert.equal(stored, null, `startId=${startId} getterThrows=${getterThrows}`);
+                assert.deepEqual(cleared, [startId]);
+                assert.equal(sets, 2);
+            }
+        }
+
+        // 4b. Re-entrant readable replacement installed inside intervalId setter before throwing is preserved,
+        //     while the local scheduled interval is still cleared.
+        {
+            const cleared = [];
+            const ctx = loadScript("gemini-live-api.js", ["GeminiLiveAPI"], {
+                setInterval: () => 25,
+                clearInterval: (id) => cleared.push(id),
+            });
+            const api = new ctx.GeminiLiveAPI("ws://x/ws", "/api/control", "/api/post_endpoint");
+            let stored = null;
+            Object.defineProperty(api, "intervalId", {
+                configurable: true,
+                get() {
+                    return stored;
+                },
+                set(v) {
+                    if (v === 25) {
+                        stored = 777;
+                        throw new Error("interval replaced then threw");
+                    }
+                    stored = v;
+                },
+            });
+            assert.throws(() => api.updateBandwidthUsage(), /interval replaced then threw/);
+            assert.equal(stored, 777);
+            assert.deepEqual(cleared, [25]);
+        }
+
+        // 4c. Always-throwing intervalId setter + throwing clearInterval still cancels and rethrows original error.
+        {
+            const cleared = [];
+            const ctx = loadScript("gemini-live-api.js", ["GeminiLiveAPI"], {
+                setInterval: () => 0,
+                clearInterval: (id) => {
+                    cleared.push(id);
+                    throw new Error("clearInterval boom");
+                },
+            });
+            const api = new ctx.GeminiLiveAPI("ws://x/ws", "/api/control", "/api/post_endpoint");
+            const setterErr = new Error("always-throw intervalId");
+            Object.defineProperty(api, "intervalId", {
+                configurable: true,
+                get() {
+                    throw new Error("intervalId getter boom");
+                },
+                set() {
+                    throw setterErr;
+                },
+            });
+            assert.throws(() => api.updateBandwidthUsage(), (err) => err === setterErr);
+            assert.deepEqual(cleared, [0]);
+        }
+    }
+
+    // 5. setupWebSocketToService() setupTimer callback clears unreadable setupTimer (including ID 0)
+    //    while preserving readable replacements.
+    {
+        for (const startId of [44, 0]) {
+            const timers = [];
+            class FakeWS {
+                constructor() {
+                    this.readyState = 1;
+                    this.send = () => {};
+                }
+                close() {}
+            }
+            FakeWS.CLOSED = 3;
+            const ctx = loadScript("gemini-live-api.js", ["GeminiLiveAPI"], {
+                WebSocket: FakeWS,
+                setTimeout: (fn) => {
+                    timers.push(fn);
+                    return startId;
+                },
+                clearTimeout: () => {},
+            });
+            const api = new ctx.GeminiLiveAPI("ws://x/ws", "/api/control", "/api/post_endpoint");
+            api.transportMode = "webrtc";
+            let stored = null;
+            Object.defineProperty(api, "setupTimer", {
+                configurable: true,
+                get() {
+                    throw new Error("setupTimer getter boom");
+                },
+                set(v) {
+                    stored = v;
+                },
+            });
+            api.setupWebSocketToService();
+            assert.equal(stored, startId);
+            api.isSetupComplete = true;
+            timers[0]();
+            assert.equal(stored, null, `startId=${startId}: fired unreadable setupTimer cleared`);
+        }
+
+        // Readable replacement setupTimer is preserved when stale timer fires.
+        {
+            const timers = [];
+            class FakeWS {
+                constructor() {
+                    this.readyState = 1;
+                    this.send = () => {};
+                }
+                close() {}
+            }
+            FakeWS.CLOSED = 3;
+            const ctx = loadScript("gemini-live-api.js", ["GeminiLiveAPI"], {
+                WebSocket: FakeWS,
+                setTimeout: (fn) => {
+                    timers.push(fn);
+                    return 45;
+                },
+                clearTimeout: () => {},
+            });
+            const api = new ctx.GeminiLiveAPI("ws://x/ws", "/api/control", "/api/post_endpoint");
+            api.transportMode = "webrtc";
+            api.setupWebSocketToService();
+            api.isSetupComplete = true;
+            api.setupTimer = 888;
+            timers[0]();
+            assert.equal(api.setupTimer, 888);
+        }
+    }
+});
