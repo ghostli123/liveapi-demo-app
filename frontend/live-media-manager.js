@@ -1495,6 +1495,50 @@ function parseIntervalMs(value, { min, max, fallback }) {
 }
 
 /**
+ * Returns true if a value can be stored as a WeakSet/WeakMap key.
+ * @param {unknown} value
+ * @returns {value is object}
+ */
+function isWeakKey(value) {
+    return (typeof value === "object" && value !== null) || typeof value === "function";
+}
+
+/**
+ * Reads an instance field once and classifies it relative to an expected value.
+ * @param {() => unknown} read
+ * @param {unknown} expected
+ * @returns {"match" | "empty" | "replaced" | "unreadable"}
+ */
+function readOwnedFieldState(read, expected) {
+    try {
+        const current = read();
+        if (current === expected) return "match";
+        return current ? "replaced" : "empty";
+    } catch {
+        return "unreadable";
+    }
+}
+
+/**
+ * Tracks audio-input resources already released by disconnectMicrophone() or
+ * _releaseConnectResources() so a superseded connectMicrophone() still releases
+ * local handles that disconnectMicrophone() could not read (e.g. direct
+ * generation bump, throwing getter, or non-storing setter) without double-
+ * releasing them on the normal disconnectMicrophone() path.
+ * @type {WeakSet<object>}
+ */
+const releasedAudioInputResources = new WeakSet();
+
+/**
+ * Counts prototype disconnectMicrophone() runs per LiveAudioInputManager so a
+ * superseded connectMicrophone() can tell a direct generation bump apart from
+ * a disconnectMicrophone() that already cleared unreadable slots (which a newer
+ * connect may now own).
+ * @type {WeakMap<object, number>}
+ */
+const audioInputDisconnectCounts = new WeakMap();
+
+/**
  * Runs a LiveAudioInputManager teardown helper in isolation, falling back to
  * the prototype method if the property getter throws, is not a function, or
  * throws during execution (without double-running when the prototype itself
@@ -1562,6 +1606,7 @@ class LiveAudioInputManager {
         // Release any active mic/interval and bump generation to abandon a
         // connect still in flight.
         runAudioInputMethod(this, "disconnectMicrophone");
+        const disconnectCount = audioInputDisconnectCounts.get(this) || 0;
         const generation = this.generation;
         /** @returns {{ ok: true, value: number } | { ok: false, error: unknown }} */
         const readGeneration = () => {
@@ -1582,8 +1627,15 @@ class LiveAudioInputManager {
         let stream = null;
         /** @type {AudioWorkletNode | null} */
         let createdProcessor = null;
+        let audioContextAttempted = false;
+        let streamAttempted = false;
+        let processorAttempted = false;
         const disconnectLocalProcessor = () => {
             if (!createdProcessor) return;
+            if (isWeakKey(createdProcessor)) {
+                if (releasedAudioInputResources.has(createdProcessor)) return;
+                releasedAudioInputResources.add(createdProcessor);
+            }
             try {
                 const port = createdProcessor.port;
                 if (port) port.onmessage = null;
@@ -1599,25 +1651,92 @@ class LiveAudioInputManager {
                 console.error("Error disconnecting microphone processor", error);
             }
         };
+        const releaseLocalResources = (targetContext, targetStream, options) => {
+            const called = runAudioInputMethod(
+                this,
+                "_releaseConnectResources",
+                targetContext,
+                targetStream,
+                options
+            );
+            const needContext = Boolean(
+                targetContext && (!isWeakKey(targetContext) || !releasedAudioInputResources.has(targetContext))
+            );
+            const needStream = Boolean(
+                targetStream && (!isWeakKey(targetStream) || !releasedAudioInputResources.has(targetStream))
+            );
+            if (!called && (needContext || needStream)) {
+                if (needStream) {
+                    if (isWeakKey(targetStream)) releasedAudioInputResources.add(targetStream);
+                    stopStreamTracks(targetStream, "microphone");
+                    if (options && options.clearStreamField) {
+                        writeTeardownField(() => {
+                            this.stream = null;
+                        });
+                    }
+                }
+                if (needContext) {
+                    if (options && options.clearAudioContextField) {
+                        writeTeardownField(() => {
+                            this.audioContext = null;
+                        });
+                    }
+                    if (isWeakKey(targetContext)) releasedAudioInputResources.add(targetContext);
+                    closeAudioContext(targetContext, "Error closing microphone audio context");
+                }
+            }
+        };
         /**
          * Releases this connect's resources if generation changed without
-         * disconnectMicrophone() clearing them (e.g. direct generation bump).
+         * disconnectMicrophone() clearing them (e.g. direct generation bump),
+         * or if disconnectMicrophone() could not read them (e.g. throwing
+         * getter or non-storing setter).
          */
         const releaseIfStillOwned = () => {
-            const ownedProcessor =
-                createdProcessor && readTeardownField(() => this.processor) === createdProcessor;
-            if (ownedProcessor) {
-                writeTeardownField(() => {
-                    this.processor = null;
-                });
-                disconnectLocalProcessor();
+            const disconnectedSince = (audioInputDisconnectCounts.get(this) || 0) !== disconnectCount;
+            const procState = createdProcessor ? readOwnedFieldState(() => this.processor, createdProcessor) : "empty";
+            const ctxState = readOwnedFieldState(() => this.audioContext, audioContext);
+            const streamState = stream ? readOwnedFieldState(() => this.stream, stream) : "empty";
+            const peerReplaced = procState === "replaced" || ctxState === "replaced" || streamState === "replaced";
+
+            if (createdProcessor) {
+                if (
+                    procState === "match" ||
+                    (processorAttempted && procState === "unreadable" && !disconnectedSince && !peerReplaced)
+                ) {
+                    writeTeardownField(() => {
+                        this.processor = null;
+                    });
+                }
+                if (
+                    procState === "match" ||
+                    !isWeakKey(createdProcessor) ||
+                    !releasedAudioInputResources.has(createdProcessor)
+                ) {
+                    disconnectLocalProcessor();
+                }
             }
-            const ownedContext =
-                readTeardownField(() => this.audioContext) === audioContext ? audioContext : null;
-            const ownedStream =
-                stream && readTeardownField(() => this.stream) === stream ? stream : null;
-            if (ownedContext || ownedStream) {
-                runAudioInputMethod(this, "_releaseConnectResources", ownedContext, ownedStream);
+            const clearContextField =
+                ctxState === "match" ||
+                (audioContextAttempted && ctxState === "unreadable" && !disconnectedSince && !peerReplaced);
+            const clearStreamField =
+                streamState === "match" ||
+                (streamAttempted && streamState === "unreadable" && !disconnectedSince && !peerReplaced);
+            const releaseContext =
+                clearContextField || !isWeakKey(audioContext) || !releasedAudioInputResources.has(audioContext)
+                    ? audioContext
+                    : null;
+            const releaseStream =
+                stream && (clearStreamField || !isWeakKey(stream) || !releasedAudioInputResources.has(stream))
+                    ? stream
+                    : null;
+            if (releaseContext || releaseStream) {
+                releaseLocalResources(releaseContext, releaseStream, {
+                    clearAudioContextField: clearContextField,
+                    clearStreamField,
+                    audioContextState: ctxState,
+                    streamState,
+                });
             }
         };
         /**
@@ -1628,31 +1747,78 @@ class LiveAudioInputManager {
          * @param {boolean} isCurrentGeneration
          */
         const cleanupOnFailure = (isCurrentGeneration) => {
-            const currentAudioContext = readTeardownField(() => this.audioContext);
-            const currentStream = stream ? readTeardownField(() => this.stream) : null;
-            const currentProcessor = createdProcessor ? readTeardownField(() => this.processor) : null;
-            const ownsAudioContext = currentAudioContext === audioContext;
-            const ownsStream = Boolean(stream && currentStream === stream);
-            const ownsProcessor = Boolean(createdProcessor && currentProcessor === createdProcessor);
+            const disconnectedBefore = (audioInputDisconnectCounts.get(this) || 0) !== disconnectCount;
+            const ctxState = readOwnedFieldState(() => this.audioContext, audioContext);
+            const streamState = stream ? readOwnedFieldState(() => this.stream, stream) : "empty";
+            const procState = createdProcessor ? readOwnedFieldState(() => this.processor, createdProcessor) : "empty";
+            const ownsAudioContext = ctxState === "match";
+            const ownsStream = Boolean(stream && streamState === "match");
+            const ownsProcessor = Boolean(createdProcessor && procState === "match");
+            const peerReplaced = ctxState === "replaced" || streamState === "replaced" || procState === "replaced";
             let ownedByDisconnect = false;
             if (isCurrentGeneration || ownsAudioContext || ownsStream || ownsProcessor) {
                 ownedByDisconnect = runAudioInputMethod(this, "disconnectMicrophone");
             }
-            if (createdProcessor && !(ownedByDisconnect && ownsProcessor)) {
+            if (
+                createdProcessor &&
+                !(
+                    ownedByDisconnect &&
+                    ownsProcessor &&
+                    isWeakKey(createdProcessor) &&
+                    releasedAudioInputResources.has(createdProcessor)
+                )
+            ) {
+                if (
+                    procState === "match" ||
+                    (processorAttempted && procState === "unreadable" && !disconnectedBefore && !peerReplaced)
+                ) {
+                    writeTeardownField(() => {
+                        this.processor = null;
+                    });
+                }
                 disconnectLocalProcessor();
             }
-            const remainingContext = ownedByDisconnect && ownsAudioContext ? null : audioContext;
-            const remainingStream = ownedByDisconnect && ownsStream ? null : stream;
+            const clearContextField =
+                !ownedByDisconnect &&
+                (ctxState === "match" ||
+                    (audioContextAttempted && ctxState === "unreadable" && !disconnectedBefore && !peerReplaced));
+            const clearStreamField =
+                !ownedByDisconnect &&
+                (streamState === "match" ||
+                    (streamAttempted && streamState === "unreadable" && !disconnectedBefore && !peerReplaced));
+            const remainingContext =
+                ownedByDisconnect &&
+                ownsAudioContext &&
+                isWeakKey(audioContext) &&
+                releasedAudioInputResources.has(audioContext)
+                    ? null
+                    : audioContext;
+            const remainingStream =
+                ownedByDisconnect && ownsStream && isWeakKey(stream) && releasedAudioInputResources.has(stream)
+                    ? null
+                    : stream;
             if (remainingContext || remainingStream) {
-                runAudioInputMethod(this, "_releaseConnectResources", remainingContext, remainingStream);
+                releaseLocalResources(remainingContext, remainingStream, {
+                    clearAudioContextField: clearContextField,
+                    clearStreamField,
+                    audioContextState: ctxState,
+                    streamState,
+                });
             }
         };
         // Held before getUserMedia() so disconnectMicrophone() while the
         // permission prompt is open closes it right away.
         try {
+            audioContextAttempted = true;
             this.audioContext = audioContext;
         } catch (error) {
-            runAudioInputMethod(this, "_releaseConnectResources", audioContext);
+            const disconnectedSince = (audioInputDisconnectCounts.get(this) || 0) !== disconnectCount;
+            const ctxState = readOwnedFieldState(() => this.audioContext, audioContext);
+            releaseLocalResources(audioContext, null, {
+                clearAudioContextField: ctxState === "match" || (ctxState === "unreadable" && !disconnectedSince),
+                clearStreamField: false,
+                audioContextState: ctxState,
+            });
             throw error;
         }
 
@@ -1670,7 +1836,13 @@ class LiveAudioInputManager {
             }
             stream = await navigator.mediaDevices.getUserMedia(constraints);
         } catch (error) {
-            runAudioInputMethod(this, "_releaseConnectResources", audioContext);
+            const disconnectedSince = (audioInputDisconnectCounts.get(this) || 0) !== disconnectCount;
+            const ctxState = readOwnedFieldState(() => this.audioContext, audioContext);
+            releaseLocalResources(audioContext, null, {
+                clearAudioContextField: ctxState === "match" || (ctxState === "unreadable" && !disconnectedSince),
+                clearStreamField: false,
+                audioContextState: ctxState,
+            });
             // A refusal for a connect that was superseded while the prompt was
             // open isn't reported: the caller would turn off the newer mic.
             const gen = readGeneration();
@@ -1679,19 +1851,43 @@ class LiveAudioInputManager {
         }
         const genAfterMic = readGeneration();
         if (!genAfterMic.ok) {
-            runAudioInputMethod(this, "_releaseConnectResources", audioContext, stream);
+            const disconnectedSince = (audioInputDisconnectCounts.get(this) || 0) !== disconnectCount;
+            const ctxState = readOwnedFieldState(() => this.audioContext, audioContext);
+            releaseLocalResources(audioContext, stream, {
+                clearAudioContextField: ctxState === "match" || (ctxState === "unreadable" && !disconnectedSince),
+                clearStreamField: false,
+                audioContextState: ctxState,
+            });
             throw genAfterMic.error;
         }
         if (generation !== genAfterMic.value) {
-            runAudioInputMethod(this, "_releaseConnectResources", audioContext, stream);
+            const disconnectedSince = (audioInputDisconnectCounts.get(this) || 0) !== disconnectCount;
+            const ctxState = readOwnedFieldState(() => this.audioContext, audioContext);
+            releaseLocalResources(audioContext, stream, {
+                clearAudioContextField: ctxState === "match" || (ctxState === "unreadable" && !disconnectedSince),
+                clearStreamField: false,
+                audioContextState: ctxState,
+            });
             return;
         }
         // Held before the worklet module loads, so a disconnectMicrophone()
         // during the load releases the mic at once, not when the load ends.
         try {
+            streamAttempted = true;
             this.stream = stream;
         } catch (error) {
-            runAudioInputMethod(this, "_releaseConnectResources", audioContext, stream);
+            const disconnectedSince = (audioInputDisconnectCounts.get(this) || 0) !== disconnectCount;
+            const ctxState = readOwnedFieldState(() => this.audioContext, audioContext);
+            const streamState = readOwnedFieldState(() => this.stream, stream);
+            const peerReplaced = ctxState === "replaced" || streamState === "replaced";
+            releaseLocalResources(audioContext, stream, {
+                clearAudioContextField:
+                    ctxState === "match" || (ctxState === "unreadable" && !disconnectedSince && !peerReplaced),
+                clearStreamField:
+                    streamState === "match" || (streamState === "unreadable" && !disconnectedSince && !peerReplaced),
+                audioContextState: ctxState,
+                streamState,
+            });
             throw error;
         }
         const genAfterStream = readGeneration();
@@ -1793,6 +1989,7 @@ class LiveAudioInputManager {
                 channelCountMode: "explicit",
             });
             createdProcessor = processor;
+            processorAttempted = true;
             this.processor = processor;
             // A worklet that throws is stopped by the browser and sends nothing
             // more, with the mic still on.
@@ -1864,10 +2061,12 @@ class LiveAudioInputManager {
             try {
                 this.interval = interval;
             } catch (error) {
-                try {
-                    if (this.interval === interval) this.interval = null;
-                } catch {
-                    // Best effort; clear the local interval below.
+                const disconnectedSince = (audioInputDisconnectCounts.get(this) || 0) !== disconnectCount;
+                const intervalState = readOwnedFieldState(() => /** @type {unknown} */ (this.interval), interval);
+                if (intervalState === "match" || (intervalState === "unreadable" && !disconnectedSince)) {
+                    writeTeardownField(() => {
+                        this.interval = null;
+                    });
                 }
                 clearIntervalQuietly(interval);
                 throw error;
@@ -1951,26 +2150,60 @@ class LiveAudioInputManager {
      * the connect is superseded before disconnectMicrophone() owns them.
      * @param {AudioContext | null} audioContext
      * @param {MediaStream | null} [stream]
+     * @param {{
+     *   clearAudioContextField?: boolean,
+     *   clearStreamField?: boolean,
+     *   audioContextState?: "match" | "empty" | "replaced" | "unreadable",
+     *   streamState?: "match" | "empty" | "replaced" | "unreadable",
+     * }} [options]
      */
-    _releaseConnectResources(audioContext, stream = null) {
+    _releaseConnectResources(audioContext, stream = null, options = undefined) {
         if (stream) {
-            stopStreamTracks(stream, "microphone");
-            try {
-                if (this.stream === stream) this.stream = null;
-            } catch {
-                // Best effort; stream tracks are already stopped.
+            const alreadyReleased = isWeakKey(stream) && releasedAudioInputResources.has(stream);
+            if (!alreadyReleased) {
+                if (isWeakKey(stream)) releasedAudioInputResources.add(stream);
+                stopStreamTracks(stream, "microphone");
+            }
+            const clearStream =
+                options && typeof options.clearStreamField === "boolean"
+                    ? options.clearStreamField
+                    : (() => {
+                          const state =
+                              options && options.streamState
+                                  ? options.streamState
+                                  : readOwnedFieldState(() => this.stream, stream);
+                          return state === "match" || state === "unreadable";
+                      })();
+            if (clearStream) {
+                writeTeardownField(() => {
+                    this.stream = null;
+                });
             }
         }
         if (audioContext) {
-            try {
-                if (this.audioContext === audioContext) this.audioContext = null;
-            } catch {
-                // Best effort; close the local audioContext below.
+            const clearAudioContext =
+                options && typeof options.clearAudioContextField === "boolean"
+                    ? options.clearAudioContextField
+                    : (() => {
+                          const state =
+                              options && options.audioContextState
+                                  ? options.audioContextState
+                                  : readOwnedFieldState(() => this.audioContext, audioContext);
+                          return state === "match" || state === "unreadable";
+                      })();
+            if (clearAudioContext) {
+                writeTeardownField(() => {
+                    this.audioContext = null;
+                });
             }
-            try {
-                this._closeAudioContext(audioContext);
-            } catch {
-                closeAudioContext(audioContext, "Error closing microphone audio context");
+            const alreadyClosed = isWeakKey(audioContext) && releasedAudioInputResources.has(audioContext);
+            if (!alreadyClosed) {
+                if (isWeakKey(audioContext)) releasedAudioInputResources.add(audioContext);
+                try {
+                    this._closeAudioContext(audioContext);
+                } catch {
+                    closeAudioContext(audioContext, "Error closing microphone audio context");
+                }
             }
         }
     }
@@ -1981,6 +2214,7 @@ class LiveAudioInputManager {
     }
 
     disconnectMicrophone() {
+        audioInputDisconnectCounts.set(this, (audioInputDisconnectCounts.get(this) || 0) + 1);
         writeTeardownField(() => {
             this.generation++;
         });
@@ -2006,8 +2240,10 @@ class LiveAudioInputManager {
         });
         clearIntervalQuietly(interval);
 
+        if (isWeakKey(stream)) releasedAudioInputResources.add(stream);
         stopStreamTracks(stream, "microphone");
         if (processor) {
+            if (isWeakKey(processor)) releasedAudioInputResources.add(processor);
             // Messages the worklet posted before this are still queued; without
             // a handler they don't land in the next connection's pcmData.
             try {
@@ -2025,6 +2261,7 @@ class LiveAudioInputManager {
                 console.error("Error disconnecting microphone processor", error);
             }
         }
+        if (isWeakKey(audioContext)) releasedAudioInputResources.add(audioContext);
         try {
             this._closeAudioContext(audioContext);
         } catch {

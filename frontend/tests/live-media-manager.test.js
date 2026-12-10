@@ -29825,3 +29825,463 @@ test("G3RtcWebRtcManager.initiateSession() clears unreadable pc and dataChannel 
         assert.equal(storedDc, replacementDc);
     }
 });
+
+test("LiveAudioInputManager.connectMicrophone() and _releaseConnectResources() release local resources and clear unreadable fields", async () => {
+    const makeHarness = ({
+        addModule,
+        getUserMedia,
+        onCreateSource,
+        onCreateProcessor,
+        onConnect,
+        onSetInterval,
+    } = {}) => {
+        const contexts = [];
+        const tracks = [];
+        const processors = [];
+        const clearedIntervals = [];
+        let nextIntervalId = 100;
+        const makeTrack = () => {
+            const track = {
+                kind: "audio",
+                readyState: "live",
+                stopped: 0,
+                addEventListener() {},
+                stop() {
+                    this.stopped++;
+                    this.readyState = "ended";
+                },
+            };
+            tracks.push(track);
+            return track;
+        };
+        const makeStream = () => {
+            const track = makeTrack();
+            return {
+                track,
+                getTracks: () => [track],
+                getAudioTracks: () => [track],
+            };
+        };
+        const { LiveAudioInputManager } = loadScript("live-media-manager.js", ["LiveAudioInputManager"], {
+            AudioContext: class {
+                constructor() {
+                    this.state = "running";
+                    this.closed = 0;
+                    this.audioWorklet = {
+                        addModule: async () => {
+                            if (addModule) await addModule(this);
+                        },
+                    };
+                    contexts.push(this);
+                }
+                createMediaStreamSource(stream) {
+                    if (onCreateSource) return onCreateSource(stream, this);
+                    return {
+                        connect: (node) => {
+                            if (onConnect) onConnect(node, this);
+                        },
+                    };
+                }
+                close() {
+                    this.closed++;
+                    this.state = "closed";
+                    return Promise.resolve();
+                }
+            },
+            AudioWorkletNode: class {
+                constructor() {
+                    this.disconnected = 0;
+                    this.port = { onmessage: null };
+                    processors.push(this);
+                    if (onCreateProcessor) onCreateProcessor(this);
+                }
+                disconnect() {
+                    this.disconnected++;
+                }
+            },
+            navigator: {
+                mediaDevices: {
+                    getUserMedia: async () => (getUserMedia ? getUserMedia(makeStream) : makeStream()),
+                },
+            },
+            setInterval: (fn) => {
+                if (onSetInterval) return onSetInterval(fn);
+                return nextIntervalId++;
+            },
+            clearInterval: (id) => {
+                clearedIntervals.push(id);
+            },
+            console: { log() {}, warn() {}, error() {} },
+        });
+        return { LiveAudioInputManager, contexts, tracks, processors, clearedIntervals };
+    };
+
+    // 1. Direct _releaseConnectResources(): clears unreadable stream and audioContext backing fields
+    //    while preserving readable replacement values and avoiding double-closing/stopping.
+    {
+        const { LiveAudioInputManager, contexts } = makeHarness();
+        const mgr = new LiveAudioInputManager();
+        let storedStream = {
+            stopped: 0,
+            getTracks() {
+                return [
+                    {
+                        stop: () => {
+                            storedStream.stopped++;
+                        },
+                    },
+                ];
+            },
+        };
+        const targetStream = storedStream;
+        let storedCtx = {
+            state: "running",
+            closed: 0,
+            close() {
+                this.closed++;
+                this.state = "closed";
+                return Promise.resolve();
+            },
+        };
+        const targetCtx = storedCtx;
+        Object.defineProperty(mgr, "stream", {
+            configurable: true,
+            get() {
+                throw new Error("stream getter boom");
+            },
+            set(v) {
+                storedStream = v;
+            },
+        });
+        Object.defineProperty(mgr, "audioContext", {
+            configurable: true,
+            get() {
+                throw new Error("audioContext getter boom");
+            },
+            set(v) {
+                storedCtx = v;
+            },
+        });
+        mgr._releaseConnectResources(targetCtx, targetStream);
+        assert.equal(storedStream, null);
+        assert.equal(storedCtx, null);
+        assert.equal(targetStream.stopped, 1);
+        assert.equal(targetCtx.closed, 1);
+        assert.equal(contexts.length, 0);
+
+        // Readable replacement fields are preserved while the passed handles are still released.
+        const mgr2 = new LiveAudioInputManager();
+        const replacementStream = { id: "replacement-stream" };
+        const replacementCtx = { id: "replacement-ctx" };
+        mgr2.stream = replacementStream;
+        mgr2.audioContext = replacementCtx;
+        let oldStopped = 0;
+        const oldStream = { getTracks: () => [{ stop: () => oldStopped++ }] };
+        const oldCtx = {
+            state: "running",
+            closed: 0,
+            close() {
+                this.closed++;
+                this.state = "closed";
+                return Promise.resolve();
+            },
+        };
+        mgr2._releaseConnectResources(oldCtx, oldStream);
+        assert.equal(oldStopped, 1);
+        assert.equal(oldCtx.closed, 1);
+        assert.equal(mgr2.stream, replacementStream);
+        assert.equal(mgr2.audioContext, replacementCtx);
+    }
+
+    // 2. Store-then-throw this.audioContext setter + throwing getter clears audioContext backing slot.
+    {
+        const { LiveAudioInputManager, contexts } = makeHarness();
+        const mgr = new LiveAudioInputManager();
+        let storedCtx = null;
+        Object.defineProperty(mgr, "audioContext", {
+            configurable: true,
+            get() {
+                throw new Error("ctx getter boom");
+            },
+            set(v) {
+                storedCtx = v;
+                if (v !== null) throw new Error("ctx store-then-throw");
+            },
+        });
+        await assert.rejects(() => mgr.connectMicrophone(), /ctx store-then-throw/);
+        assert.equal(contexts.length, 1);
+        assert.equal(contexts[0].closed, 1);
+        assert.equal(storedCtx, null);
+    }
+
+    // 3. getUserMedia() rejection with throwing audioContext getter clears audioContext backing slot.
+    {
+        const { LiveAudioInputManager, contexts } = makeHarness({
+            getUserMedia: async () => {
+                throw Object.assign(new Error("denied"), { name: "NotAllowedError" });
+            },
+        });
+        const mgr = new LiveAudioInputManager();
+        let storedCtx = null;
+        Object.defineProperty(mgr, "audioContext", {
+            configurable: true,
+            get() {
+                throw new Error("ctx getter boom");
+            },
+            set(v) {
+                storedCtx = v;
+            },
+        });
+        await assert.rejects(() => mgr.connectMicrophone(), { name: "NotAllowedError" });
+        assert.equal(contexts.length, 1);
+        assert.equal(contexts[0].closed, 1);
+        assert.equal(storedCtx, null);
+    }
+
+    // 4. Store-then-throw this.stream setter + throwing getters clears both stream and audioContext slots.
+    {
+        const { LiveAudioInputManager, contexts, tracks } = makeHarness();
+        const mgr = new LiveAudioInputManager();
+        let storedCtx = null;
+        let storedStream = null;
+        Object.defineProperty(mgr, "audioContext", {
+            configurable: true,
+            get() {
+                throw new Error("ctx getter boom");
+            },
+            set(v) {
+                storedCtx = v;
+            },
+        });
+        Object.defineProperty(mgr, "stream", {
+            configurable: true,
+            get() {
+                throw new Error("stream getter boom");
+            },
+            set(v) {
+                storedStream = v;
+                if (v !== null) throw new Error("stream store-then-throw");
+            },
+        });
+        await assert.rejects(() => mgr.connectMicrophone(), /stream store-then-throw/);
+        assert.equal(contexts.length, 1);
+        assert.equal(contexts[0].closed, 1);
+        assert.equal(tracks.length, 1);
+        assert.equal(tracks[0].stopped, 1);
+        assert.equal(storedCtx, null);
+        assert.equal(storedStream, null);
+    }
+
+    // 5. Direct generation bump during addModule() with non-storing setters OR throwing getters
+    //    releases audioContext and stream (and clears unreadable backing slots).
+    for (const mode of ["non-storing", "throwing-getter"]) {
+        let mgr;
+        const { LiveAudioInputManager, contexts, tracks } = makeHarness({
+            addModule: async () => {
+                mgr.generation++;
+            },
+        });
+        mgr = new LiveAudioInputManager();
+        let storedCtx = null;
+        let storedStream = null;
+        if (mode === "non-storing") {
+            Object.defineProperty(mgr, "audioContext", { configurable: true, get: () => null, set() {} });
+            Object.defineProperty(mgr, "stream", { configurable: true, get: () => null, set() {} });
+        } else {
+            Object.defineProperty(mgr, "audioContext", {
+                configurable: true,
+                get() {
+                    throw new Error("ctx getter boom");
+                },
+                set(v) {
+                    storedCtx = v;
+                },
+            });
+            Object.defineProperty(mgr, "stream", {
+                configurable: true,
+                get() {
+                    throw new Error("stream getter boom");
+                },
+                set(v) {
+                    storedStream = v;
+                },
+            });
+        }
+        await mgr.connectMicrophone();
+        assert.equal(contexts.length, 1, mode);
+        assert.equal(contexts[0].closed, 1, mode);
+        assert.equal(tracks.length, 1, mode);
+        assert.equal(tracks[0].stopped, 1, mode);
+        if (mode === "throwing-getter") {
+            assert.equal(storedCtx, null, mode);
+            assert.equal(storedStream, null, mode);
+        }
+    }
+
+    // 6. Direct generation bump + throwing processor/stream/audioContext getters after processor assignment
+    //    (when source.connect throws) disconnects processor, releases context/stream, and clears all slots.
+    {
+        let mgr;
+        const { LiveAudioInputManager, contexts, tracks, processors } = makeHarness({
+            onConnect() {
+                mgr.generation++;
+                throw new Error("connect boom after gen bump");
+            },
+        });
+        mgr = new LiveAudioInputManager();
+        let storedCtx = null;
+        let storedStream = null;
+        let storedProc = null;
+        Object.defineProperty(mgr, "audioContext", {
+            configurable: true,
+            get() {
+                throw new Error("ctx getter boom");
+            },
+            set(v) {
+                storedCtx = v;
+            },
+        });
+        Object.defineProperty(mgr, "stream", {
+            configurable: true,
+            get() {
+                throw new Error("stream getter boom");
+            },
+            set(v) {
+                storedStream = v;
+            },
+        });
+        Object.defineProperty(mgr, "processor", {
+            configurable: true,
+            get() {
+                throw new Error("proc getter boom");
+            },
+            set(v) {
+                storedProc = v;
+            },
+        });
+        await assert.rejects(() => mgr.connectMicrophone(), /connect boom after gen bump/);
+        assert.equal(processors.length, 1);
+        assert.equal(processors[0].disconnected, 1);
+        assert.equal(processors[0].port.onmessage, null);
+        assert.equal(contexts.length, 1);
+        assert.equal(contexts[0].closed, 1);
+        assert.equal(tracks.length, 1);
+        assert.equal(tracks[0].stopped, 1);
+        assert.equal(storedProc, null);
+        assert.equal(storedCtx, null);
+        assert.equal(storedStream, null);
+    }
+
+    // 7. Overlapping connectMicrophone() while first connect's addModule() is pending with throwing getters:
+    //    second connect's disconnectMicrophone() increments disconnect count so late first connect releases
+    //    its own local resources WITHOUT wiping the second connect's unreadable backing slots.
+    {
+        const moduleResolvers = [];
+        const { LiveAudioInputManager, contexts, tracks } = makeHarness({
+            addModule: () => new Promise((resolve) => moduleResolvers.push(resolve)),
+        });
+        const mgr = new LiveAudioInputManager();
+        let storedCtx = null;
+        let storedStream = null;
+        Object.defineProperty(mgr, "audioContext", {
+            configurable: true,
+            get() {
+                throw new Error("ctx getter boom");
+            },
+            set(v) {
+                storedCtx = v;
+            },
+        });
+        Object.defineProperty(mgr, "stream", {
+            configurable: true,
+            get() {
+                throw new Error("stream getter boom");
+            },
+            set(v) {
+                storedStream = v;
+            },
+        });
+        const first = mgr.connectMicrophone();
+        await new Promise((resolve) => setImmediate(resolve));
+        assert.equal(moduleResolvers.length, 1);
+        const firstCtx = storedCtx;
+        const firstStream = storedStream;
+        assert.ok(firstCtx && firstStream);
+
+        // Start second connect (calls disconnectMicrophone() + assigns new context/stream).
+        const second = mgr.connectMicrophone();
+        await new Promise((resolve) => setImmediate(resolve));
+        assert.equal(moduleResolvers.length, 2);
+        const secondCtx = storedCtx;
+        const secondStream = storedStream;
+        assert.notEqual(secondCtx, firstCtx);
+        assert.notEqual(secondStream, firstStream);
+
+        // Finish second connect first, then settle the superseded first connect.
+        moduleResolvers[1]();
+        await second;
+        moduleResolvers[0]();
+        await first;
+
+        // First connect released its own local context & track, while second connect remains intact.
+        assert.equal(contexts[0].closed, 1);
+        assert.equal(tracks[0].stopped, 1);
+        assert.equal(contexts[1].closed, 0);
+        assert.equal(tracks[1].stopped, 0);
+        assert.equal(storedCtx, secondCtx);
+        assert.equal(storedStream, secondStream);
+        mgr.disconnectMicrophone();
+    }
+
+    // 8. Store-then-throw this.interval setter + throwing getter clears interval backing slot and cancels timer.
+    {
+        const { LiveAudioInputManager, contexts, tracks, processors, clearedIntervals } = makeHarness();
+        const mgr = new LiveAudioInputManager();
+        let storedInterval = null;
+        Object.defineProperty(mgr, "interval", {
+            configurable: true,
+            get() {
+                throw new Error("interval getter boom");
+            },
+            set(v) {
+                storedInterval = v;
+                if (v !== null) throw new Error("interval store-then-throw");
+            },
+        });
+        await assert.rejects(() => mgr.connectMicrophone(), /interval store-then-throw/);
+        assert.equal(clearedIntervals.length, 1);
+        assert.equal(storedInterval, null);
+        assert.equal(processors[0].disconnected, 1);
+        assert.equal(contexts[0].closed, 1);
+        assert.equal(tracks[0].stopped, 1);
+    }
+
+    // 9. Readable replacement peer preserves unreadable sibling field during direct generation bump.
+    {
+        let mgr;
+        const replacementStream = { id: "replacement-stream" };
+        let storedCtx = null;
+        const { LiveAudioInputManager, contexts, tracks } = makeHarness({
+            addModule: async () => {
+                mgr.generation++;
+                mgr.stream = replacementStream;
+                storedCtx = { id: "replacement-ctx" };
+            },
+        });
+        mgr = new LiveAudioInputManager();
+        Object.defineProperty(mgr, "audioContext", {
+            configurable: true,
+            get() {
+                throw new Error("ctx getter boom");
+            },
+            set(v) {
+                storedCtx = v;
+            },
+        });
+        await mgr.connectMicrophone();
+        assert.equal(contexts[0].closed, 1);
+        assert.equal(tracks[0].stopped, 1);
+        assert.equal(mgr.stream, replacementStream);
+        assert.deepEqual(storedCtx, { id: "replacement-ctx" });
+    }
+});
