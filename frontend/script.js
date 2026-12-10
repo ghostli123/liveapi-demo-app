@@ -3351,6 +3351,32 @@ function setAppState(key, value) {
 }
 
 /**
+ * Clears `AppState[key]` to `null` when its current value equals `expectedValue`
+ * or cannot be read (throwing getter), while preserving readable replacement
+ * values. Pass `canClearOnReadError` returning `false` when a newer take has
+ * already claimed the slot.
+ * @template {"mediaRecorder" | "cleanupRecording" | "cancelRecording"} K
+ * @param {K} key
+ * @param {(typeof AppState)[K]} expectedValue
+ * @param {(() => boolean)=} canClearOnReadError
+ * @returns {boolean} True when the field matched or was unreadable without replacement.
+ */
+function clearOwnedAppStateField(key, expectedValue, canClearOnReadError) {
+    let shouldClear;
+    try {
+        shouldClear = AppState[key] === expectedValue;
+    } catch {
+        shouldClear = typeof canClearOnReadError === "function" ? Boolean(canClearOnReadError()) : true;
+    }
+    if (shouldClear) {
+        runCleanupStep(`clear ${key}`, () => {
+            AppState[key] = null;
+        });
+    }
+    return shouldClear;
+}
+
+/**
  * Increments a numeric attempt counter on `AppState` in strict mode so a frozen
  * `AppState` or read-only property throws instead of silently failing and
  * making the new attempt look superseded on the next comparison.
@@ -4705,6 +4731,11 @@ function recorderMimeType(recorder) {
     }
 }
 
+// Monotonic token advanced whenever handleRecordClick() begins claiming
+// AppState.mediaRecorder / cleanupRecording / cancelRecording for a take, so an
+// older take's cleanup never clears unreadable slots owned by a newer take.
+let recordingTakeToken = 0;
+
 /**
  * Runs the active take's cleanup hook (stopping its stream, clearing its limit
  * timer, and clearing AppState references), falling back to stopping the
@@ -4713,6 +4744,8 @@ function recorderMimeType(recorder) {
  * @param {(() => void) | null | undefined} [cleanupHook]
  */
 function cleanupActiveRecording(recorder, cleanupHook) {
+    const takeTokenAtStart = recordingTakeToken;
+    const isSameTake = () => recordingTakeToken === takeTokenAtStart;
     const cleanup = /** @type {(() => void) | null | undefined} */ (
         arguments.length >= 2 ? cleanupHook : readProp(AppState, "cleanupRecording")
     );
@@ -4733,14 +4766,20 @@ function cleanupActiveRecording(recorder, cleanupHook) {
             stopStreamTracks(recorderStream(recorder), "voice recording")
         );
     }
-    runCleanupStep("clear mediaRecorder", () => {
-        if (!recorder || AppState.mediaRecorder === recorder) {
-            AppState.mediaRecorder = null;
+    if (!recorder) {
+        if (isSameTake()) {
+            runCleanupStep("clear mediaRecorder", () => {
+                AppState.mediaRecorder = null;
+            });
         }
-    });
-    runCleanupStep("clear cancelRecording", () => {
-        AppState.cancelRecording = null;
-    });
+    } else {
+        clearOwnedAppStateField("mediaRecorder", recorder, isSameTake);
+    }
+    if (isSameTake()) {
+        runCleanupStep("clear cancelRecording", () => {
+            AppState.cancelRecording = null;
+        });
+    }
 }
 
 /** Abandons any voice recording in progress or still waiting for the microphone. */
@@ -4920,8 +4959,13 @@ async function handleRecordClick() {
         let cancel = null;
         /** @type {(() => void) | null} */
         let cleanupTake = null;
+        let takeToken = 0;
+        let mediaRecorderAttempted = false;
+        let cleanupRecordingAttempted = false;
+        let cancelRecordingAttempted = false;
         let cancelled = false;
         let recorderStarted = false;
+        const isCurrentTake = () => takeToken !== 0 && recordingTakeToken === takeToken;
         const clearLimitTimer = () => {
             const activeLimitTimer = limitTimer;
             limitTimer = null;
@@ -4948,6 +4992,8 @@ async function handleRecordClick() {
             // Let the browser choose the format (Safari records audio/mp4,
             // not WAV or WebM); toVoiceSample() decodes whatever it is.
             recorder = new MediaRecorder(stream);
+            takeToken = ++recordingTakeToken;
+            mediaRecorderAttempted = true;
             setAppState("mediaRecorder", recorder);
             // Kept local to this take so an older recorder's async ondataavailable
             // / onstop can neither mix chunks into nor clear a newer take.
@@ -4976,16 +5022,17 @@ async function handleRecordClick() {
                     stopStreamTracks(recorderStream(activeRecorder) || stream, "voice recording")
                 );
                 clearLimitTimer();
-                runCleanupStep("clear cancelRecording", () => {
-                    if (cancel && AppState.cancelRecording === cancel) AppState.cancelRecording = null;
-                });
-                runCleanupStep("clear cleanupRecording", () => {
-                    if (AppState.cleanupRecording === cleanupTake) AppState.cleanupRecording = null;
-                });
-                runCleanupStep("clear mediaRecorder", () => {
-                    if (AppState.mediaRecorder === activeRecorder) AppState.mediaRecorder = null;
-                });
+                if (cancelRecordingAttempted) {
+                    clearOwnedAppStateField("cancelRecording", cancel, isCurrentTake);
+                }
+                if (cleanupRecordingAttempted) {
+                    clearOwnedAppStateField("cleanupRecording", cleanupTake, isCurrentTake);
+                }
+                if (mediaRecorderAttempted) {
+                    clearOwnedAppStateField("mediaRecorder", activeRecorder, isCurrentTake);
+                }
             };
+            cleanupRecordingAttempted = true;
             setAppState("cleanupRecording", cleanupTake);
             cancel = () => {
                 cancelled = true;
@@ -4997,6 +5044,7 @@ async function handleRecordClick() {
                     chunks.length = 0;
                 }
             };
+            cancelRecordingAttempted = true;
             setAppState("cancelRecording", cancel);
 
             recorder.ondataavailable = (event) => {
@@ -5091,12 +5139,12 @@ async function handleRecordClick() {
                     stopStreamTracks(recorderStream(recorder) || stream, "voice recording")
                 );
                 clearLimitTimer();
-                runCleanupStep("clear cancelRecording", () => {
-                    if (cancel && AppState.cancelRecording === cancel) AppState.cancelRecording = null;
-                });
-                runCleanupStep("clear mediaRecorder", () => {
-                    if (recorder && AppState.mediaRecorder === recorder) AppState.mediaRecorder = null;
-                });
+                if (cancelRecordingAttempted) {
+                    clearOwnedAppStateField("cancelRecording", cancel, isCurrentTake);
+                }
+                if (mediaRecorderAttempted) {
+                    clearOwnedAppStateField("mediaRecorder", recorder, isCurrentTake);
+                }
             }
             const superseded = hasAttempt && isAttemptSuperseded("recordingAttempt", attempt);
             if (hasAttempt && !superseded) {

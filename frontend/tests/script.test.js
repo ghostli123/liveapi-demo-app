@@ -25003,3 +25003,356 @@ test("handleSessionResumptionReconnect() pre-resume catch aligns fallback with e
     }
     assert.deepEqual(unhandled, []);
 });
+
+test("cleanupActiveRecording() and handleRecordClick() clear unreadable and store-then-throw recording fields while preserving replacements", async () => {
+    // 1. handleRecordClick() catch fallback clears store-then-throw mediaRecorder with throwing getter,
+    //    and skips touching mediaRecorder when MediaRecorder construction throws before assignment.
+    {
+        const devices = fakeRecordingDevices();
+        const { context, element } = loadApp(devices.globals);
+        context.openModal();
+        element("newVoiceName").value = "StoreThrowRec";
+        let storedRec = null;
+        Object.defineProperty(context.AppState, "mediaRecorder", {
+            configurable: true,
+            get() {
+                throw new Error("mediaRecorder unreadable");
+            },
+            set(value) {
+                storedRec = value;
+                if (value !== null) throw new Error("mediaRecorder store-then-throw");
+            },
+        });
+
+        const click = context.handleRecordClick();
+        devices.prompts[0].grant();
+        await assert.doesNotReject(() => click);
+
+        assert.equal(devices.prompts[0].track.stopped, true);
+        assert.equal(storedRec, null, "store-then-throw mediaRecorder must be cleared on catch fallback");
+        assert.equal(context.AppState.isRecording, false);
+        assert.equal(element("dialogMessage").textContent, "Could not start recording: mediaRecorder store-then-throw");
+
+        // When new MediaRecorder() throws before assignment, an existing AppState.mediaRecorder is untouched.
+        const devices2 = fakeRecordingDevices();
+        const existingRec = { id: "pre-existing" };
+        let recReads = 0;
+        let recWrites = 0;
+        const app2 = loadApp({
+            ...devices2.globals,
+            MediaRecorder: class {
+                constructor() {
+                    throw new Error("ctor boom");
+                }
+            },
+        });
+        app2.context.openModal();
+        app2.element("newVoiceName").value = "CtorBoomVoice";
+        Object.defineProperty(app2.context.AppState, "mediaRecorder", {
+            configurable: true,
+            get() {
+                recReads++;
+                return existingRec;
+            },
+            set() {
+                recWrites++;
+            },
+        });
+        const click2 = app2.context.handleRecordClick();
+        devices2.prompts[0].grant();
+        await assert.doesNotReject(() => click2);
+
+        assert.equal(devices2.prompts[0].track.stopped, true);
+        assert.equal(recReads, 0, "must not read mediaRecorder when assignment was never attempted");
+        assert.equal(recWrites, 0, "must not overwrite pre-existing mediaRecorder when ctor threw");
+    }
+
+    // 2. cleanupTake() clears store-then-throw cleanupRecording with throwing getter without touching cancelRecording.
+    {
+        const devices = fakeRecordingDevices();
+        const { context, element } = loadApp(devices.globals);
+        context.openModal();
+        element("newVoiceName").value = "StoreThrowCleanup";
+        let storedCleanup = null;
+        let cancelReads = 0;
+        let cancelWrites = 0;
+        Object.defineProperty(context.AppState, "cancelRecording", {
+            configurable: true,
+            get() {
+                cancelReads++;
+                return null;
+            },
+            set() {
+                cancelWrites++;
+            },
+        });
+        Object.defineProperty(context.AppState, "cleanupRecording", {
+            configurable: true,
+            get() {
+                throw new Error("cleanupRecording unreadable");
+            },
+            set(value) {
+                storedCleanup = value;
+                if (value !== null) throw new Error("cleanupRecording store-then-throw");
+            },
+        });
+
+        const click = context.handleRecordClick();
+        devices.prompts[0].grant();
+        await assert.doesNotReject(() => click);
+
+        assert.equal(devices.prompts[0].track.stopped, true);
+        assert.equal(devices.timers[0].cleared, true);
+        assert.equal(storedCleanup, null, "store-then-throw cleanupRecording must be cleared");
+        assert.equal(context.AppState.mediaRecorder, null);
+        assert.equal(cancelReads, 0);
+        assert.equal(cancelWrites, 0);
+        assert.equal(
+            element("dialogMessage").textContent,
+            "Could not start recording: cleanupRecording store-then-throw"
+        );
+    }
+
+    // 3. cleanupTake() clears store-then-throw cancelRecording with throwing getter.
+    {
+        const devices = fakeRecordingDevices();
+        const { context, element } = loadApp(devices.globals);
+        context.openModal();
+        element("newVoiceName").value = "StoreThrowCancel";
+        let storedCancel = null;
+        Object.defineProperty(context.AppState, "cancelRecording", {
+            configurable: true,
+            get() {
+                throw new Error("cancelRecording unreadable");
+            },
+            set(value) {
+                storedCancel = value;
+                if (value !== null) throw new Error("cancelRecording store-then-throw");
+            },
+        });
+
+        const click = context.handleRecordClick();
+        devices.prompts[0].grant();
+        await assert.doesNotReject(() => click);
+
+        assert.equal(devices.prompts[0].track.stopped, true);
+        assert.equal(devices.timers[0].cleared, true);
+        assert.equal(storedCancel, null, "store-then-throw cancelRecording must be cleared");
+        assert.equal(context.AppState.cleanupRecording, null);
+        assert.equal(context.AppState.mediaRecorder, null);
+        assert.equal(
+            element("dialogMessage").textContent,
+            "Could not start recording: cancelRecording store-then-throw"
+        );
+    }
+
+    // 4. cleanupTake() from recorder.onstop (normal stop and closeModal abandon) clears all three fields when getters throw.
+    for (const mode of ["onstop", "closeModal"]) {
+        const devices = fakeRecordingDevices({ deferStop: true });
+        const { context, element } = loadApp({
+            ...devices.globals,
+            Blob,
+            FileReader: FakeFileReader,
+            OfflineAudioContext: fakeOfflineAudioContext(11),
+        });
+        context.openModal();
+        element("newVoiceName").value = `AllThrow-${mode}`;
+        const take = context.handleRecordClick();
+        devices.prompts[0].grant();
+        await take;
+
+        const backing = {
+            mediaRecorder: context.AppState.mediaRecorder,
+            cleanupRecording: context.AppState.cleanupRecording,
+            cancelRecording: context.AppState.cancelRecording,
+        };
+        assert.ok(backing.mediaRecorder && backing.cleanupRecording && backing.cancelRecording);
+        for (const key of ["mediaRecorder", "cleanupRecording", "cancelRecording"]) {
+            Object.defineProperty(context.AppState, key, {
+                configurable: true,
+                get() {
+                    if (mode === "closeModal" && key === "cancelRecording") {
+                        return backing[key];
+                    }
+                    throw new Error(`${key} unreadable`);
+                },
+                set(value) {
+                    backing[key] = value;
+                },
+            });
+        }
+        if (mode === "onstop") {
+            devices.recorders[0].ondataavailable({
+                data: new Blob([new Uint8Array([1, 2, 3])], { type: "audio/webm" }),
+            });
+            context.AppState.isRecording = false;
+            await assert.doesNotReject(() => devices.recorders[0].finishStop());
+            assert.equal(context.BrandedVoices.size, 1);
+        } else {
+            assert.doesNotThrow(() => context.closeModal());
+            await assert.doesNotReject(() => devices.recorders[0].finishStop());
+        }
+
+        assert.equal(devices.prompts[0].track.stopped, true, `${mode}: mic track stopped`);
+        assert.equal(devices.timers[0].cleared, true, `${mode}: limitTimer cleared`);
+        assert.equal(backing.mediaRecorder, null, `${mode}: mediaRecorder cleared`);
+        assert.equal(backing.cleanupRecording, null, `${mode}: cleanupRecording cleared`);
+        assert.equal(backing.cancelRecording, null, `${mode}: cancelRecording cleared`);
+    }
+
+    // 5. cleanupTake() preserves readable replacement values and preserves a newer take's unreadable slots.
+    {
+        const devices = fakeRecordingDevices({ deferStop: true });
+        const { context, element } = loadApp({ ...devices.globals, Blob });
+        context.openModal();
+        element("newVoiceName").value = "TakeOne";
+        const take1 = context.handleRecordClick();
+        devices.prompts[0].grant();
+        await take1;
+
+        // Close modal so take 1 stops (with deferred onstop), then start take 2.
+        context.closeModal();
+        context.openModal();
+        element("newVoiceName").value = "TakeTwo";
+        const take2 = context.handleRecordClick();
+        devices.prompts[1].grant();
+        await take2;
+
+        const backing2 = {
+            mediaRecorder: context.AppState.mediaRecorder,
+            cleanupRecording: context.AppState.cleanupRecording,
+            cancelRecording: context.AppState.cancelRecording,
+        };
+        assert.equal(backing2.mediaRecorder, devices.recorders[1]);
+        for (const key of ["mediaRecorder", "cleanupRecording", "cancelRecording"]) {
+            Object.defineProperty(context.AppState, key, {
+                configurable: true,
+                get() {
+                    throw new Error(`take2 ${key} unreadable`);
+                },
+                set(value) {
+                    backing2[key] = value;
+                },
+            });
+        }
+
+        // Now take 1's late onstop runs; it must stop take 1's track without clearing take 2's slots.
+        await assert.doesNotReject(() => devices.recorders[0].finishStop());
+        assert.equal(devices.prompts[0].track.stopped, true);
+        assert.equal(devices.prompts[1].track.stopped, false);
+        assert.equal(backing2.mediaRecorder, devices.recorders[1], "take 1 must not clear take 2's mediaRecorder");
+        assert.equal(typeof backing2.cleanupRecording, "function", "take 1 must not clear take 2's cleanupRecording");
+        assert.equal(typeof backing2.cancelRecording, "function", "take 1 must not clear take 2's cancelRecording");
+
+        // Readable direct-API replacement on the latest take is also preserved.
+        const devices3 = fakeRecordingDevices({ deferStop: true });
+        const app3 = loadApp({ ...devices3.globals, Blob });
+        app3.context.openModal();
+        app3.element("newVoiceName").value = "ReadableReplace";
+        const take3 = app3.context.handleRecordClick();
+        devices3.prompts[0].grant();
+        await take3;
+        const replacementRec = { id: "external-recorder" };
+        app3.context.AppState.mediaRecorder = replacementRec;
+        app3.context.AppState.isRecording = false;
+        await assert.doesNotReject(() => devices3.recorders[0].finishStop());
+        assert.equal(app3.context.AppState.mediaRecorder, replacementRec);
+    }
+
+    // 6. cleanupActiveRecording(recorder) via stopRecording() (with and without cleanupTake) and abandonActiveRecording()
+    //    clears unreadable mediaRecorder on a throwing second read while preserving readable replacements.
+    for (const hasCleanupHook of [true, false]) {
+        let trackStopped = 0;
+        let storedRec = null;
+        let recReads = 0;
+        let throwOnSecondRead = false;
+        class FailingStopRecorder {
+            constructor(stream) {
+                this.stream = stream;
+                this.mimeType = "audio/webm";
+            }
+            start() {}
+            stop() {
+                throw new Error("stop boom");
+            }
+        }
+        const { context, element } = loadApp({
+            MediaRecorder: FailingStopRecorder,
+            navigator: {
+                mediaDevices: {
+                    getUserMedia: async () => ({
+                        getTracks: () => [{ stop() { trackStopped++; } }],
+                    }),
+                },
+            },
+            setTimeout: () => 1,
+            clearTimeout() {},
+        });
+        Object.defineProperty(context.AppState, "mediaRecorder", {
+            configurable: true,
+            get() {
+                recReads++;
+                if (throwOnSecondRead && recReads >= 2) throw new Error("mediaRecorder get boom");
+                return storedRec;
+            },
+            set(value) {
+                storedRec = value;
+            },
+        });
+        if (hasCleanupHook) {
+            context.openModal();
+            element("newVoiceName").value = "StopSecondReadThrow";
+            await context.handleRecordClick();
+        } else {
+            context.AppState.mediaRecorder = new FailingStopRecorder({
+                getTracks: () => [{ stop() { trackStopped++; } }],
+            });
+            context.AppState.isRecording = true;
+            context.AppState.cancelRecording = () => {};
+        }
+        assert.ok(storedRec !== null);
+        recReads = 0;
+        throwOnSecondRead = true;
+
+        assert.doesNotThrow(() => context.stopRecording());
+        assert.equal(trackStopped, 1, `hasCleanupHook=${hasCleanupHook}: stream stopped`);
+        assert.equal(storedRec, null, `hasCleanupHook=${hasCleanupHook}: unreadable mediaRecorder cleared`);
+        assert.equal(context.AppState.cleanupRecording, null);
+        assert.equal(context.AppState.cancelRecording, null);
+        assert.equal(element("dialogMessage").textContent, "Could not stop recording: stop boom");
+    }
+
+    // Direct cleanupActiveRecording(oldRec) preserves readable replacement, and abandonActiveRecording()
+    // clears unreadable mediaRecorder on a throwing second read.
+    {
+        const { context } = loadApp();
+        const oldRec = { stream: { getTracks: () => [] } };
+        const otherRec = { id: "replacement" };
+        context.AppState.mediaRecorder = otherRec;
+        assert.doesNotThrow(() => context.cleanupActiveRecording(oldRec, null));
+        assert.equal(context.AppState.mediaRecorder, otherRec, "readable replacement preserved");
+
+        const app2 = loadApp();
+        let abandonTrackStopped = 0;
+        let abandonRec = {
+            stream: { getTracks: () => [{ stop() { abandonTrackStopped++; } }] },
+            stop() {},
+        };
+        let abandonReads = 0;
+        Object.defineProperty(app2.context.AppState, "mediaRecorder", {
+            configurable: true,
+            get() {
+                abandonReads++;
+                if (abandonReads >= 2) throw new Error("abandon second read boom");
+                return abandonRec;
+            },
+            set(value) {
+                abandonRec = value;
+            },
+        });
+        app2.context.AppState.cancelRecording = null;
+        assert.doesNotThrow(() => app2.context.abandonActiveRecording());
+        assert.equal(abandonTrackStopped, 1);
+        assert.equal(abandonRec, null, "abandonActiveRecording() clears unreadable mediaRecorder on throwing second read");
+    }
+});
