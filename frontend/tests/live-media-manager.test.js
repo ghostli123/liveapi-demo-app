@@ -21345,7 +21345,8 @@ test("MicLevelMeter.stop, LiveScreenManager.startCapture, G3RtcWebRtcManager.sta
         // Read 4: after this.stream = stream (or in pre-module getAudioTracks catch).
         // Read 5: after addModule (or in addModule catch).
         // Read 6: in post-module getAudioTracks catch or inside wiring try block (after intervalMs).
-        // Read 7: in wiring catch block.
+        // Read 7: pre-interval generation check (after onTrackEnded).
+        // Read 8: in wiring catch block (when setInterval throws).
         const scenarios = [
             {
                 name: "getUserMedia catch throwing generation",
@@ -21398,9 +21399,15 @@ test("MicLevelMeter.stop, LiveScreenManager.startCapture, G3RtcWebRtcManager.sta
                 expectedError: /generation boom @6/,
             },
             {
+                name: "pre-interval throwing generation after processor created",
+                throwOnGenRead: 7,
+                expectProcDisconnected: true,
+                expectedError: /generation boom @7/,
+            },
+            {
                 name: "wiring catch throwing generation after processor created",
                 setIntervalFail: true,
-                throwOnGenRead: 7,
+                throwOnGenRead: 8,
                 expectProcDisconnected: true,
                 expectedError: /setInterval boom/,
             },
@@ -32023,5 +32030,400 @@ test("LiveFrameSource clears unreadable stream and previewVideoElement.srcObject
         assert.equal(storedExisting, otherStream);
         assert.equal(preview2.srcObject, otherStream);
         assert.equal(secondTrack.stopped, 1);
+    }
+});
+
+test("LiveAudioInputManager.connectMicrophone() re-checks generation and disconnect state across wiring, onTrackEnded, setInterval, and this.interval assignment", async () => {
+    const makeEnv = ({ firstIntervalId = 1, onTrackAddEnded = null, onSetInterval = null } = {}) => {
+        const contexts = [];
+        const tracks = [];
+        const processors = [];
+        const scheduledIntervals = [];
+        const clearedIntervals = [];
+        let sourceConnectCalls = 0;
+        let nextIntervalId = firstIntervalId;
+        const { LiveAudioInputManager } = loadScript("live-media-manager.js", ["LiveAudioInputManager"], {
+            setInterval: (fn, ms) => {
+                const id = nextIntervalId++;
+                scheduledIntervals.push({ id, fn, ms });
+                if (onSetInterval) onSetInterval(id);
+                return id;
+            },
+            clearInterval: (id) => {
+                clearedIntervals.push(id);
+            },
+            AudioContext: class {
+                constructor() {
+                    this.state = "running";
+                    this.closed = 0;
+                    this.audioWorklet = { addModule: async () => {} };
+                    contexts.push(this);
+                }
+                createMediaStreamSource() {
+                    return {
+                        connect() {
+                            sourceConnectCalls++;
+                        },
+                    };
+                }
+                close() {
+                    this.closed++;
+                    this.state = "closed";
+                    return Promise.resolve();
+                }
+            },
+            AudioWorkletNode: class {
+                constructor() {
+                    this.port = { onmessage: null };
+                    this.disconnected = 0;
+                    processors.push(this);
+                }
+                disconnect() {
+                    this.disconnected++;
+                }
+            },
+            navigator: {
+                mediaDevices: {
+                    getUserMedia: async () => {
+                        const track = {
+                            kind: "audio",
+                            readyState: "live",
+                            stopped: 0,
+                            stop() {
+                                this.stopped++;
+                                this.readyState = "ended";
+                            },
+                            addEventListener(type, listener) {
+                                if (type === "ended" && onTrackAddEnded) {
+                                    onTrackAddEnded(listener, track);
+                                }
+                            },
+                        };
+                        tracks.push(track);
+                        return { getTracks: () => [track], getAudioTracks: () => [track] };
+                    },
+                },
+            },
+            console: { log() {}, warn() {}, error() {} },
+        });
+        return {
+            LiveAudioInputManager,
+            contexts,
+            tracks,
+            processors,
+            scheduledIntervals,
+            clearedIntervals,
+            getSourceConnectCalls: () => sourceConnectCalls,
+        };
+    };
+
+    // 1. onTrackEnded() synchronously firing "ended" -> onMicrophoneEnded() calls disconnectMicrophone():
+    //    must not arm setInterval or store this.interval.
+    {
+        const env = makeEnv({
+            onTrackAddEnded: (listener) => listener(),
+        });
+        const mgr = new env.LiveAudioInputManager();
+        let endedCount = 0;
+        mgr.onMicrophoneEnded = () => {
+            endedCount++;
+            mgr.disconnectMicrophone();
+        };
+        await mgr.connectMicrophone();
+        assert.equal(endedCount, 1);
+        assert.equal(env.scheduledIntervals.length, 0);
+        assert.equal(env.clearedIntervals.length, 0);
+        assert.equal(mgr.interval, null);
+        assert.equal(mgr.stream, null);
+        assert.equal(mgr.audioContext, null);
+        assert.equal(mgr.processor, null);
+        assert.equal(env.tracks[0].stopped, 1);
+        assert.equal(env.contexts[0].closed, 1);
+        assert.equal(env.processors[0].disconnected, 1);
+    }
+
+    // 2. onTrackEnded() synchronously bumping this.generation directly (without disconnectMicrophone()):
+    //    must not arm setInterval and must release processor, stream, and audioContext.
+    {
+        let mgr;
+        const env = makeEnv({
+            onTrackAddEnded: () => {
+                mgr.generation++;
+            },
+        });
+        mgr = new env.LiveAudioInputManager();
+        await mgr.connectMicrophone();
+        assert.equal(env.scheduledIntervals.length, 0);
+        assert.equal(mgr.interval, null);
+        assert.equal(mgr.stream, null);
+        assert.equal(mgr.audioContext, null);
+        assert.equal(mgr.processor, null);
+        assert.equal(env.tracks[0].stopped, 1);
+        assert.equal(env.contexts[0].closed, 1);
+        assert.equal(env.processors[0].disconnected, 1);
+        assert.equal(env.processors[0].port.onmessage, null);
+    }
+
+    // 3. setInterval() synchronously calls disconnectMicrophone() (including timer ID 0):
+    //    must clear timer once and never store this.interval.
+    {
+        let mgr;
+        let intervalSetCalls = 0;
+        const env = makeEnv({
+            firstIntervalId: 0,
+            onSetInterval: () => {
+                mgr.disconnectMicrophone();
+            },
+        });
+        mgr = new env.LiveAudioInputManager();
+        let storedInterval = null;
+        Object.defineProperty(mgr, "interval", {
+            configurable: true,
+            get() {
+                return storedInterval;
+            },
+            set(v) {
+                if (v !== null) intervalSetCalls++;
+                storedInterval = v;
+            },
+        });
+        await mgr.connectMicrophone();
+        assert.equal(env.scheduledIntervals.length, 1);
+        assert.deepEqual(env.clearedIntervals, [0]);
+        assert.equal(intervalSetCalls, 0);
+        assert.equal(storedInterval, null);
+        assert.equal(env.tracks[0].stopped, 1);
+        assert.equal(env.contexts[0].closed, 1);
+        assert.equal(env.processors[0].disconnected, 1);
+    }
+
+    // 4. setInterval() synchronously bumps this.generation directly:
+    //    must clear timer once and release processor, stream, and audioContext.
+    {
+        let mgr;
+        const env = makeEnv({
+            onSetInterval: () => {
+                mgr.generation++;
+            },
+        });
+        mgr = new env.LiveAudioInputManager();
+        await mgr.connectMicrophone();
+        assert.deepEqual(env.clearedIntervals, [1]);
+        assert.equal(mgr.interval, null);
+        assert.equal(mgr.stream, null);
+        assert.equal(mgr.audioContext, null);
+        assert.equal(mgr.processor, null);
+        assert.equal(env.tracks[0].stopped, 1);
+        assert.equal(env.contexts[0].closed, 1);
+        assert.equal(env.processors[0].disconnected, 1);
+    }
+
+    // 5. this.interval setter calls disconnectMicrophone() FIRST, then stores the interval:
+    //    must roll back this.interval to null and clear the timer once.
+    {
+        const env = makeEnv({ firstIntervalId: 42 });
+        const mgr = new env.LiveAudioInputManager();
+        let storedInterval = null;
+        Object.defineProperty(mgr, "interval", {
+            configurable: true,
+            get() {
+                return storedInterval;
+            },
+            set(v) {
+                if (v !== null) {
+                    mgr.disconnectMicrophone();
+                }
+                storedInterval = v;
+            },
+        });
+        await mgr.connectMicrophone();
+        assert.equal(storedInterval, null);
+        assert.deepEqual(env.clearedIntervals, [42]);
+        assert.equal(mgr.stream, null);
+        assert.equal(mgr.audioContext, null);
+        assert.equal(mgr.processor, null);
+        assert.equal(env.tracks[0].stopped, 1);
+        assert.equal(env.contexts[0].closed, 1);
+        assert.equal(env.processors[0].disconnected, 1);
+    }
+
+    // 6. this.interval setter stores the interval FIRST, then calls disconnectMicrophone():
+    //    must leave this.interval === null and clear the timer only once (no double clearInterval).
+    {
+        const env = makeEnv({ firstIntervalId: 0 });
+        const mgr = new env.LiveAudioInputManager();
+        let storedInterval = null;
+        Object.defineProperty(mgr, "interval", {
+            configurable: true,
+            get() {
+                return storedInterval;
+            },
+            set(v) {
+                storedInterval = v;
+                if (v !== null) {
+                    mgr.disconnectMicrophone();
+                }
+            },
+        });
+        await mgr.connectMicrophone();
+        assert.equal(storedInterval, null);
+        assert.deepEqual(env.clearedIntervals, [0]);
+        assert.equal(env.tracks[0].stopped, 1);
+        assert.equal(env.contexts[0].closed, 1);
+    }
+
+    // 7. this.interval silent setter (does not store) calls disconnectMicrophone():
+    //    disconnectMicrophone() sees null, so connectMicrophone() must still clear the timer once.
+    {
+        const env = makeEnv({ firstIntervalId: 17 });
+        const mgr = new env.LiveAudioInputManager();
+        Object.defineProperty(mgr, "interval", {
+            configurable: true,
+            get() {
+                return null;
+            },
+            set(v) {
+                if (v !== null) {
+                    mgr.disconnectMicrophone();
+                }
+            },
+        });
+        await mgr.connectMicrophone();
+        assert.deepEqual(env.clearedIntervals, [17]);
+        assert.equal(env.tracks[0].stopped, 1);
+        assert.equal(env.contexts[0].closed, 1);
+    }
+
+    // 8. this.interval setter calls disconnectMicrophone() then stores v with a throwing getter:
+    //    must clear the unreadable backing slot to null and clear the timer once.
+    {
+        const env = makeEnv({ firstIntervalId: 23 });
+        const mgr = new env.LiveAudioInputManager();
+        let storedInterval = null;
+        Object.defineProperty(mgr, "interval", {
+            configurable: true,
+            get() {
+                throw new Error("interval getter boom");
+            },
+            set(v) {
+                if (v !== null) {
+                    mgr.disconnectMicrophone();
+                }
+                storedInterval = v;
+            },
+        });
+        await mgr.connectMicrophone();
+        assert.equal(storedInterval, null);
+        assert.deepEqual(env.clearedIntervals, [23]);
+        assert.equal(env.tracks[0].stopped, 1);
+        assert.equal(env.contexts[0].closed, 1);
+    }
+
+    // 9. this.interval setter stores v and bumps this.generation directly (and replacement case):
+    //    matching slot is cleared; readable replacement slot is preserved while old timer is cleared.
+    {
+        const env = makeEnv({ firstIntervalId: 31 });
+        const mgr = new env.LiveAudioInputManager();
+        let storedInterval = null;
+        Object.defineProperty(mgr, "interval", {
+            configurable: true,
+            get() {
+                return storedInterval;
+            },
+            set(v) {
+                storedInterval = v;
+                if (v !== null) {
+                    mgr.generation++;
+                }
+            },
+        });
+        await mgr.connectMicrophone();
+        assert.equal(storedInterval, null);
+        assert.deepEqual(env.clearedIntervals, [31]);
+        assert.equal(env.tracks[0].stopped, 1);
+        assert.equal(env.contexts[0].closed, 1);
+        assert.equal(env.processors[0].disconnected, 1);
+
+        const env2 = makeEnv({ firstIntervalId: 32 });
+        const mgr2 = new env2.LiveAudioInputManager();
+        let storedInterval2 = null;
+        Object.defineProperty(mgr2, "interval", {
+            configurable: true,
+            get() {
+                return storedInterval2;
+            },
+            set(v) {
+                if (v === 32) {
+                    mgr2.generation++;
+                    storedInterval2 = 999;
+                } else {
+                    storedInterval2 = v;
+                }
+            },
+        });
+        await mgr2.connectMicrophone();
+        assert.equal(storedInterval2, 999);
+        assert.deepEqual(env2.clearedIntervals, [32]);
+        assert.equal(env2.tracks[0].stopped, 1);
+        assert.equal(env2.contexts[0].closed, 1);
+    }
+
+    // 10. this.generation throws after setInterval() (read 8) and after this.interval = interval (read 9):
+    //     both clear the interval once, clear this.interval, release all resources, and reject.
+    for (const throwAtRead of [8, 9]) {
+        const env = makeEnv({ firstIntervalId: 50 + throwAtRead });
+        const mgr = new env.LiveAudioInputManager();
+        let genReads = 0;
+        let genVal = 0;
+        Object.defineProperty(mgr, "generation", {
+            configurable: true,
+            get() {
+                genReads++;
+                if (genReads >= throwAtRead) {
+                    throw new Error(`gen boom @${throwAtRead}`);
+                }
+                return genVal;
+            },
+            set(v) {
+                genVal = v;
+            },
+        });
+        await assert.rejects(() => mgr.connectMicrophone(), new RegExp(`gen boom @${throwAtRead}`));
+        assert.deepEqual(env.clearedIntervals, [50 + throwAtRead]);
+        assert.equal(mgr.interval, null);
+        assert.equal(mgr.stream, null);
+        assert.equal(mgr.audioContext, null);
+        assert.equal(mgr.processor, null);
+        assert.equal(env.tracks[0].stopped, 1);
+        assert.equal(env.contexts[0].closed, 1);
+        assert.equal(env.processors[0].disconnected, 1);
+    }
+
+    // 11. this.processor setter stores processor and calls disconnectMicrophone():
+    //     must return before assigning port.onmessage, connecting source, or arming setInterval.
+    {
+        const env = makeEnv();
+        const mgr = new env.LiveAudioInputManager();
+        let storedProc = null;
+        Object.defineProperty(mgr, "processor", {
+            configurable: true,
+            get() {
+                return storedProc;
+            },
+            set(v) {
+                storedProc = v;
+                if (v !== null) {
+                    mgr.disconnectMicrophone();
+                }
+            },
+        });
+        await mgr.connectMicrophone();
+        assert.equal(storedProc, null);
+        assert.equal(env.processors[0].disconnected, 1);
+        assert.equal(env.processors[0].port.onmessage, null);
+        assert.equal(env.getSourceConnectCalls(), 0);
+        assert.equal(env.scheduledIntervals.length, 0);
+        assert.equal(env.tracks[0].stopped, 1);
+        assert.equal(env.contexts[0].closed, 1);
     }
 });

@@ -1565,6 +1565,16 @@ const releasedAudioInputResources = new WeakSet();
 const audioInputDisconnectCounts = new WeakMap();
 
 /**
+ * Records the latest non-null interval cleared by prototype
+ * disconnectMicrophone() alongside the disconnect count at which it was
+ * cleared, so connectMicrophone() can avoid double-clearing an interval that
+ * disconnectMicrophone() already stopped while still clearing leaked intervals
+ * when disconnectMicrophone() saw null/unreadable `this.interval`.
+ * @type {WeakMap<object, { count: number, interval: unknown }>}
+ */
+const audioInputClearedIntervals = new WeakMap();
+
+/**
  * Runs a LiveAudioInputManager teardown helper in isolation, falling back to
  * the prototype method if the property getter throws, is not a function, or
  * throws during execution (without double-running when the prototype itself
@@ -1996,7 +2006,7 @@ class LiveAudioInputManager {
         try {
             const intervalMs = parseIntervalMs(this.intervalMs, AUDIO_INTERVAL_MS);
             this.intervalMs = intervalMs;
-            if (generation !== this.generation) {
+            if (generation !== this.generation || (audioInputDisconnectCounts.get(this) || 0) !== disconnectCount) {
                 releaseIfStillOwned();
                 return;
             }
@@ -2017,6 +2027,10 @@ class LiveAudioInputManager {
             createdProcessor = processor;
             processorAttempted = true;
             this.processor = processor;
+            if ((audioInputDisconnectCounts.get(this) || 0) !== disconnectCount) {
+                releaseIfStillOwned();
+                return;
+            }
             // A worklet that throws is stopped by the browser and sends nothing
             // more, with the mic still on.
             processor.onprocessorerror = (event) => {
@@ -2081,26 +2095,94 @@ class LiveAudioInputManager {
                 }
             });
 
-            const interval = setInterval(() => {
-                invokeMediaCallback(this, "recordChunk");
-            }, intervalMs);
-            try {
-                this.interval = interval;
-            } catch (error) {
-                const disconnectedSince = (audioInputDisconnectCounts.get(this) || 0) !== disconnectCount;
-                const intervalState = readOwnedFieldState(() => /** @type {unknown} */ (this.interval), interval);
-                if (intervalState === "match" || (intervalState === "unreadable" && !disconnectedSince)) {
+            // Re-check after wiring and onTrackEnded(): a synchronous "ended"
+            // callback or hostile host API may have disconnected or superseded
+            // this connect before we arm the interval.
+            const genBeforeInterval = readGeneration();
+            if (!genBeforeInterval.ok) {
+                throw genBeforeInterval.error;
+            }
+            if (
+                generation !== genBeforeInterval.value ||
+                (audioInputDisconnectCounts.get(this) || 0) !== disconnectCount
+            ) {
+                releaseIfStillOwned();
+                return;
+            }
+
+            const rollbackInterval = (targetInterval) => {
+                const cleared = audioInputClearedIntervals.get(this);
+                const alreadyCleared = Boolean(
+                    cleared && cleared.count > disconnectCount && cleared.interval === targetInterval
+                );
+                const intervalState = readOwnedFieldState(
+                    () => /** @type {unknown} */ (this.interval),
+                    targetInterval
+                );
+                const procState = createdProcessor
+                    ? readOwnedFieldState(() => this.processor, createdProcessor)
+                    : "empty";
+                const ctxState = readOwnedFieldState(() => this.audioContext, audioContext);
+                const streamState = stream ? readOwnedFieldState(() => this.stream, stream) : "empty";
+                const peerReplaced = procState === "replaced" || ctxState === "replaced" || streamState === "replaced";
+                if (intervalState === "match" || (intervalState === "unreadable" && !peerReplaced && !alreadyCleared)) {
                     writeTeardownField(() => {
                         this.interval = null;
                     });
                 }
+                if (!alreadyCleared) {
+                    clearIntervalQuietly(targetInterval);
+                }
+            };
+
+            const interval = setInterval(() => {
+                invokeMediaCallback(this, "recordChunk");
+            }, intervalMs);
+
+            const genAfterSetInterval = readGeneration();
+            if (!genAfterSetInterval.ok) {
                 clearIntervalQuietly(interval);
+                throw genAfterSetInterval.error;
+            }
+            if (
+                generation !== genAfterSetInterval.value ||
+                (audioInputDisconnectCounts.get(this) || 0) !== disconnectCount
+            ) {
+                clearIntervalQuietly(interval);
+                releaseIfStillOwned();
+                return;
+            }
+
+            try {
+                this.interval = interval;
+            } catch (error) {
+                rollbackInterval(interval);
                 throw error;
+            }
+
+            const genAfterAssign = readGeneration();
+            if (!genAfterAssign.ok) {
+                rollbackInterval(interval);
+                throw genAfterAssign.error;
+            }
+            if (
+                generation !== genAfterAssign.value ||
+                (audioInputDisconnectCounts.get(this) || 0) !== disconnectCount
+            ) {
+                rollbackInterval(interval);
+                releaseIfStillOwned();
+                return;
             }
         } catch (error) {
             const gen = readGeneration();
-            if (!gen.ok || generation === gen.value) cleanupOnFailure(gen.ok);
-            else releaseIfStillOwned();
+            if (
+                (!gen.ok || generation === gen.value) &&
+                (audioInputDisconnectCounts.get(this) || 0) === disconnectCount
+            ) {
+                cleanupOnFailure(gen.ok);
+            } else {
+                releaseIfStillOwned();
+            }
             throw error;
         }
     }
@@ -2240,7 +2322,8 @@ class LiveAudioInputManager {
     }
 
     disconnectMicrophone() {
-        audioInputDisconnectCounts.set(this, (audioInputDisconnectCounts.get(this) || 0) + 1);
+        const nextDisconnectCount = (audioInputDisconnectCounts.get(this) || 0) + 1;
+        audioInputDisconnectCounts.set(this, nextDisconnectCount);
         writeTeardownField(() => {
             this.generation++;
         });
@@ -2264,6 +2347,9 @@ class LiveAudioInputManager {
         writeTeardownField(() => {
             this.interval = null;
         });
+        if (interval !== null && interval !== undefined) {
+            audioInputClearedIntervals.set(this, { count: nextDisconnectCount, interval });
+        }
         clearIntervalQuietly(interval);
 
         if (isWeakKey(stream)) releasedAudioInputResources.add(stream);
