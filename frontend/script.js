@@ -2909,6 +2909,25 @@ const ChatState = {
     savedVideoLinks: [],
 };
 
+// Private fallback tracking for saved avatar video links when ChatState or
+// ChatState.savedVideoLinks is frozen/non-writable, plus a WeakSet of links
+// already expired so repeated releaseSavedVideoLinks() calls cannot double-
+// revoke or append "(expired)" repeatedly when clearing ChatState fails.
+/** @type {HTMLAnchorElement[]} */
+let savedVideoLinksFallback = [];
+/** @type {WeakSet<object>} */
+const expiredSavedVideoLinks = new WeakSet();
+
+/**
+ * Assigns `ChatState.savedVideoLinks` in strict mode so a frozen `ChatState`
+ * or non-writable property throws instead of silently dropping the update.
+ * @param {HTMLAnchorElement[]} links
+ */
+function setSavedVideoLinks(links) {
+    "use strict";
+    ChatState.savedVideoLinks = links;
+}
+
 const TRANSCRIPT_LABELS = { input: "You: ", output: "Gemini: " };
 
 function isScrolledToBottom(container) {
@@ -4231,7 +4250,7 @@ function setAppStatus(status) {
                                             }
                                             if (!isArrayValue(savedLinks)) {
                                                 const nextLinks = [link];
-                                                ChatState.savedVideoLinks = nextLinks;
+                                                setSavedVideoLinks(nextLinks);
                                                 savedLinks = nextLinks;
                                             } else {
                                                 let pushed = false;
@@ -4260,11 +4279,12 @@ function setAppStatus(status) {
                                                         }
                                                     }
                                                     existing.push(link);
-                                                    ChatState.savedVideoLinks = existing;
+                                                    setSavedVideoLinks(existing);
                                                     savedLinks = existing;
                                                 }
                                             }
                                         } catch (trackError) {
+                                            savedVideoLinksFallback.push(link);
                                             console.error("Failed to track saved avatar video link:", trackError);
                                         }
                                     } catch (error) {
@@ -4332,44 +4352,55 @@ function releaseSavedVideoLinks() {
         // Continue to reset ChatState.savedVideoLinks below.
     }
     try {
-        ChatState.savedVideoLinks = [];
+        setSavedVideoLinks([]);
     } catch {
         // Ignore unwritable ChatState.savedVideoLinks.
     }
-    if (!isArrayValue(links)) return;
-    const length = arrayLength(links);
-    if (!length) return;
+    const fallbackLinks = savedVideoLinksFallback;
+    savedVideoLinksFallback = [];
+    const publicLength = isArrayValue(links) ? arrayLength(links) : 0;
+    if (!publicLength && !fallbackLinks.length) return;
     /** @type {typeof URL | null} */
     let urlApi = null;
     /** @type {((url: string) => void) | null} */
     let revokeObjectURL = null;
-    try {
-        const candidateUrl = globalThis.URL;
-        if (candidateUrl) {
-            urlApi = candidateUrl;
-            const revokeFn = urlApi.revokeObjectURL;
-            if (typeof revokeFn === "function") {
-                revokeObjectURL = revokeFn;
-            }
-        }
-    } catch {
-        // Continue expiring links even when URL / URL.revokeObjectURL lookup throws.
-    }
-    const linkList = /** @type {unknown[]} */ (links);
-    for (let i = 0; i < length; i++) {
-        /** @type {HTMLAnchorElement | null} */
-        let link;
+    let urlResolved = false;
+
+    /** @param {unknown} rawLink */
+    const expireLink = (rawLink) => {
+        if (!rawLink || (typeof rawLink !== "object" && typeof rawLink !== "function")) return;
+        if (expiredSavedVideoLinks.has(rawLink)) return;
+        expiredSavedVideoLinks.add(rawLink);
+        const link = /** @type {HTMLAnchorElement} */ (rawLink);
+        /** @type {unknown} */
+        let href;
         try {
-            link = /** @type {HTMLAnchorElement | null} */ (linkList[i]);
+            href = link.href;
         } catch {
-            continue;
+            href = null;
         }
-        if (!link) continue;
-        if (urlApi && revokeObjectURL) {
-            try {
-                revokeObjectURL.call(urlApi, link.href);
-            } catch {
-                // Continue expiring links and releasing remaining blob URLs.
+        if (typeof href === "string" && href.trim()) {
+            if (!urlResolved) {
+                urlResolved = true;
+                try {
+                    const candidateUrl = globalThis.URL;
+                    if (candidateUrl) {
+                        urlApi = candidateUrl;
+                        const revokeFn = urlApi.revokeObjectURL;
+                        if (typeof revokeFn === "function") {
+                            revokeObjectURL = revokeFn;
+                        }
+                    }
+                } catch {
+                    // Continue expiring links even when URL / URL.revokeObjectURL lookup throws.
+                }
+            }
+            if (urlApi && revokeObjectURL) {
+                try {
+                    revokeObjectURL.call(urlApi, href);
+                } catch {
+                    // Continue expiring links and releasing remaining blob URLs.
+                }
             }
         }
         try {
@@ -4382,6 +4413,23 @@ function releaseSavedVideoLinks() {
         } catch {
             // Ignore DOM errors on detached or stubbed link elements.
         }
+    };
+
+    if (publicLength) {
+        const linkList = /** @type {unknown[]} */ (links);
+        for (let i = 0; i < publicLength; i++) {
+            /** @type {unknown} */
+            let link;
+            try {
+                link = linkList[i];
+            } catch {
+                continue;
+            }
+            expireLink(link);
+        }
+    }
+    for (let i = 0; i < fallbackLinks.length; i++) {
+        expireLink(fallbackLinks[i]);
     }
 }
 

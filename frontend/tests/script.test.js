@@ -25767,3 +25767,244 @@ test("AppStateFallback guards frozen/non-writable turnStarting, isRecording, and
     }
     assert.deepEqual(unhandled, []);
 });
+
+test('setAppStatus("disconnected") and releaseSavedVideoLinks() guard frozen/unwritable ChatState.savedVideoLinks and double-expiry', () => {
+    const makeLink = (href, text) => {
+        const removed = [];
+        return {
+            href,
+            download: `${text}.mp4`,
+            textContent: text,
+            removed,
+            removeAttribute(attr) {
+                removed.push(attr);
+                delete this[attr];
+            },
+        };
+    };
+
+    const makeDisconnectApp = (errors = []) => {
+        const created = [];
+        const revoked = [];
+        const lines = [];
+        const app = loadApp({
+            console: { error: (...a) => errors.push(a.join(" ")), warn() {}, log() {} },
+            URL: {
+                createObjectURL: (blob) => {
+                    const url = `blob:${blob}`;
+                    created.push(url);
+                    return url;
+                },
+                revokeObjectURL: (url) => revoked.push(url),
+            },
+        });
+        const origCreateElement = app.context.document.createElement;
+        app.context.document.createElement = (tag) => {
+            const el = origCreateElement(tag);
+            el.removed = [];
+            el.removeAttribute = function (attr) {
+                this.removed.push(attr);
+                delete this[attr];
+            };
+            return el;
+        };
+        app.element("text-chat").appendChild = (node) => {
+            node.children = [];
+            node.append = (...items) => node.children.push(...items.filter((x) => typeof x !== "string"));
+            lines.push(node);
+        };
+        app.context.AppState.liveVideoOutputManager = {
+            getRecordings: () => ["part-1", "part-2"],
+            clearRecordedChunks() {},
+        };
+        return { ...app, created, revoked, lines, errors };
+    };
+
+    // 1. Frozen ChatState: repeated releaseSavedVideoLinks() revokes and expires each link once,
+    //    never calls revokeObjectURL(undefined), and skips URL lookup once all links are expired.
+    {
+        const revoked = [];
+        let urlReads = 0;
+        const urlApi = { revokeObjectURL: (url) => revoked.push(url) };
+        const { context } = loadApp();
+        Object.defineProperty(context.globalThis, "URL", {
+            configurable: true,
+            get() {
+                urlReads++;
+                return urlApi;
+            },
+        });
+        const link1 = makeLink("blob:existing-1", "part 1");
+        const link2 = makeLink("blob:existing-2", "part 2");
+        context.ChatState.savedVideoLinks = Object.freeze([link1, link2]);
+        Object.freeze(context.ChatState);
+
+        assert.doesNotThrow(() => context.releaseSavedVideoLinks());
+        assert.doesNotThrow(() => context.releaseSavedVideoLinks());
+        assert.deepEqual(revoked, ["blob:existing-1", "blob:existing-2"]);
+        assert.equal(urlReads, 1);
+        assert.equal(link1.textContent, "part 1 (expired)");
+        assert.equal(link2.textContent, "part 2 (expired)");
+        assert.deepEqual(link1.removed, ["href", "download"]);
+        assert.deepEqual(link2.removed, ["href", "download"]);
+    }
+
+    // 2. Frozen ChatState + frozen savedVideoLinks (both empty and pre-populated) track multi-part
+    //    recording links in fallback storage and release every blob URL exactly once.
+    {
+        // 2a. Frozen empty savedVideoLinks on frozen ChatState.
+        const { context, created, revoked, lines, errors } = makeDisconnectApp();
+        Object.freeze(context.ChatState.savedVideoLinks);
+        Object.freeze(context.ChatState);
+
+        assert.doesNotThrow(() => context.setAppStatus("disconnected"));
+        assert.deepEqual(created, ["blob:part-1", "blob:part-2"]);
+        assert.equal(context.ChatState.savedVideoLinks.length, 0);
+        assert.equal(lines[0].children.length, 2);
+        assert.equal(errors.length, 2);
+        assert.deepEqual(revoked, []);
+
+        assert.doesNotThrow(() => context.releaseSavedVideoLinks());
+        assert.doesNotThrow(() => context.releaseSavedVideoLinks());
+        assert.deepEqual(revoked, ["blob:part-1", "blob:part-2"]);
+        assert.deepEqual(
+            lines[0].children.map((l) => l.textContent),
+            ["part 1 (expired)", "part 2 (expired)"]
+        );
+
+        // 2b. Frozen pre-populated savedVideoLinks on frozen ChatState releases old + fallback links once.
+        const app2 = makeDisconnectApp();
+        const existingLink = makeLink("blob:prior", "prior part");
+        app2.context.ChatState.savedVideoLinks = Object.freeze([existingLink]);
+        Object.freeze(app2.context.ChatState);
+
+        assert.doesNotThrow(() => app2.context.setAppStatus("disconnected"));
+        assert.doesNotThrow(() => app2.context.releaseSavedVideoLinks());
+        assert.doesNotThrow(() => app2.context.releaseSavedVideoLinks());
+        assert.deepEqual(app2.revoked, ["blob:prior", "blob:part-1", "blob:part-2"]);
+        assert.equal(existingLink.textContent, "prior part (expired)");
+        assert.deepEqual(
+            app2.lines[0].children.map((l) => l.textContent),
+            ["part 1 (expired)", "part 2 (expired)"]
+        );
+
+        // 2c. Non-writable data property (non-array value) on unfrozen ChatState uses fallback tracking.
+        const app3 = makeDisconnectApp();
+        Object.defineProperty(app3.context.ChatState, "savedVideoLinks", {
+            configurable: true,
+            writable: false,
+            value: null,
+        });
+        assert.doesNotThrow(() => app3.context.setAppStatus("disconnected"));
+        assert.equal(app3.errors.length, 2);
+        assert.doesNotThrow(() => app3.context.releaseSavedVideoLinks());
+        assert.doesNotThrow(() => app3.context.releaseSavedVideoLinks());
+        assert.deepEqual(app3.revoked, ["blob:part-1", "blob:part-2"]);
+        assert.deepEqual(
+            app3.lines[0].children.map((l) => l.textContent),
+            ["part 1 (expired)", "part 2 (expired)"]
+        );
+    }
+
+    // 3. Store-then-throw setter deduplicates links present in both ChatState and fallback,
+    //    and throwing getter+setter still releases fallback-tracked links.
+    {
+        const { context, revoked, lines } = makeDisconnectApp();
+        let backing = null;
+        Object.defineProperty(context.ChatState, "savedVideoLinks", {
+            configurable: true,
+            get() {
+                return backing;
+            },
+            set(value) {
+                backing = value;
+                throw new Error("savedVideoLinks store-then-throw");
+            },
+        });
+        assert.doesNotThrow(() => context.setAppStatus("disconnected"));
+        assert.doesNotThrow(() => context.releaseSavedVideoLinks());
+        assert.doesNotThrow(() => context.releaseSavedVideoLinks());
+        assert.equal(revoked.length, 2);
+        assert.deepEqual([...revoked].sort(), ["blob:part-1", "blob:part-2"]);
+        assert.deepEqual(
+            lines[0].children.map((l) => l.textContent),
+            ["part 1 (expired)", "part 2 (expired)"]
+        );
+
+        // Throwing getter+setter on releaseSavedVideoLinks still drains fallback links.
+        const app2 = makeDisconnectApp();
+        Object.defineProperty(app2.context.ChatState, "savedVideoLinks", {
+            configurable: true,
+            get() {
+                throw new Error("savedVideoLinks get boom");
+            },
+            set() {
+                throw new Error("savedVideoLinks set boom");
+            },
+        });
+        assert.doesNotThrow(() => app2.context.setAppStatus("disconnected"));
+        assert.doesNotThrow(() => app2.context.releaseSavedVideoLinks());
+        assert.doesNotThrow(() => app2.context.releaseSavedVideoLinks());
+        assert.deepEqual(app2.revoked, ["blob:part-1", "blob:part-2"]);
+        assert.deepEqual(
+            app2.lines[0].children.map((l) => l.textContent),
+            ["part 1 (expired)", "part 2 (expired)"]
+        );
+    }
+
+    // 4. Blank/non-string/throwing hrefs skip revokeObjectURL, primitives are ignored, and
+    //    re-entrant releaseSavedVideoLinks() on frozen ChatState does not double-revoke or double-expire.
+    {
+        const revoked = [];
+        let reentered = false;
+        const { context } = loadApp({
+            URL: {
+                revokeObjectURL(url) {
+                    revoked.push(url);
+                    if (!reentered) {
+                        reentered = true;
+                        context.releaseSavedVideoLinks();
+                    }
+                },
+            },
+        });
+        const validLink = makeLink("blob:reentrant-1", "part 1");
+        const secondLink = makeLink("blob:reentrant-2", "part 2");
+        const emptyHrefLink = makeLink("", "empty");
+        const blankHrefLink = makeLink("   ", "blank");
+        const missingHrefLink = makeLink(undefined, "missing");
+        const numericHrefLink = makeLink(42, "numeric");
+        const throwingHrefLink = makeLink("blob:unused", "throwing");
+        Object.defineProperty(throwingHrefLink, "href", {
+            configurable: true,
+            get() {
+                throw new Error("href getter boom");
+            },
+        });
+
+        context.ChatState.savedVideoLinks = [
+            "primitive-string",
+            123,
+            null,
+            emptyHrefLink,
+            blankHrefLink,
+            missingHrefLink,
+            numericHrefLink,
+            throwingHrefLink,
+            validLink,
+            secondLink,
+        ];
+        Object.freeze(context.ChatState);
+
+        assert.doesNotThrow(() => context.releaseSavedVideoLinks());
+        assert.equal(reentered, true);
+        assert.deepEqual(revoked, ["blob:reentrant-1", "blob:reentrant-2"]);
+        assert.equal(emptyHrefLink.textContent, "empty (expired)");
+        assert.equal(blankHrefLink.textContent, "blank (expired)");
+        assert.equal(missingHrefLink.textContent, "missing (expired)");
+        assert.equal(numericHrefLink.textContent, "numeric (expired)");
+        assert.equal(throwingHrefLink.textContent, "throwing (expired)");
+        assert.equal(validLink.textContent, "part 1 (expired)");
+        assert.equal(secondLink.textContent, "part 2 (expired)");
+    }
+});
