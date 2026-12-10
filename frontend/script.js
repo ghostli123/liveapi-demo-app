@@ -4692,9 +4692,12 @@ function recorderMimeType(recorder) {
  * timer, and clearing AppState references), falling back to stopping the
  * recorder's stream directly if no hook is installed or the hook throws.
  * @param {MediaRecorder | null | undefined} recorder
+ * @param {(() => void) | null | undefined} [cleanupHook]
  */
-function cleanupActiveRecording(recorder) {
-    const cleanup = /** @type {(() => void) | null | undefined} */ (readProp(AppState, "cleanupRecording"));
+function cleanupActiveRecording(recorder, cleanupHook) {
+    const cleanup = /** @type {(() => void) | null | undefined} */ (
+        arguments.length >= 2 ? cleanupHook : readProp(AppState, "cleanupRecording")
+    );
     runCleanupStep("clear cleanupRecording", () => {
         AppState.cleanupRecording = null;
     });
@@ -4742,6 +4745,22 @@ function abandonActiveRecording() {
             cleanupActiveRecording(
                 /** @type {MediaRecorder | null | undefined} */ (readProp(AppState, "mediaRecorder"))
             );
+        }
+    } else {
+        const recorder = /** @type {MediaRecorder | null | undefined} */ (readProp(AppState, "mediaRecorder"));
+        const cleanup = /** @type {(() => void) | null | undefined} */ (readProp(AppState, "cleanupRecording"));
+        if (recorder) {
+            try {
+                const stop = recorder.stop;
+                if (typeof stop === "function") {
+                    stop.call(recorder);
+                }
+            } catch (error) {
+                console.error("Could not stop voice recording during cancel:", error);
+            }
+        }
+        if (recorder !== null || cleanup !== null) {
+            cleanupActiveRecording(recorder, cleanup);
         }
     }
 }
@@ -5080,25 +5099,66 @@ async function handleRecordClick() {
 
 /** Stops the voice recording in progress; its onstop handler processes it. */
 function stopRecording() {
-    const recorder = /** @type {MediaRecorder | null | undefined} */ (readProp(AppState, "mediaRecorder"));
-    if (recorder) {
+    /** @type {MediaRecorder | null | undefined} */
+    let recorder = null;
+    /** @type {unknown} */
+    let stopError = null;
+    let hasStopError = false;
+    try {
+        recorder = AppState.mediaRecorder;
+    } catch (error) {
+        stopError = error;
+        hasStopError = true;
+    }
+    let stopped = false;
+    if (!hasStopError && recorder) {
         try {
-            recorder.stop();
+            const stop = recorder.stop;
+            if (typeof stop === "function") {
+                stop.call(recorder);
+                stopped = true;
+            } else {
+                stopError = new Error("recorder is unavailable.");
+                hasStopError = true;
+            }
         } catch (error) {
-            console.error("Could not stop the reference voice recording:", error);
-            runCleanupStep("bump recordingAttempt", () => {
-                AppState.recordingAttempt++;
-            });
-            runCleanupStep("clear isRecording", () => {
-                AppState.isRecording = false;
-            });
-            cleanupActiveRecording(recorder);
-            resetRecordButton();
-            AppUI.showModal(`Could not stop recording: ${errorReason(error)}`);
-            return;
+            stopError = error;
+            hasStopError = true;
         }
     }
-    showRecordingProcessing();
+    if (stopped) {
+        showRecordingProcessing();
+        return;
+    }
+
+    const cleanup = hasStopError
+        ? undefined
+        : /** @type {(() => void) | null | undefined} */ (readProp(AppState, "cleanupRecording"));
+    const hadActiveTake =
+        !hasStopError &&
+        (Boolean(readProp(AppState, "isRecording")) ||
+            cleanup !== null ||
+            readProp(AppState, "cancelRecording") !== null);
+    const shouldReport = hasStopError || hadActiveTake;
+    const error = hasStopError ? stopError : new Error("recorder is unavailable.");
+    if (shouldReport) {
+        console.error("Could not stop the reference voice recording:", error);
+    }
+    runCleanupStep("bump recordingAttempt", () => {
+        AppState.recordingAttempt++;
+    });
+    runCleanupStep("clear isRecording", () => {
+        AppState.isRecording = false;
+    });
+    if (hasStopError) {
+        cleanupActiveRecording(recorder);
+    } else if (hadActiveTake) {
+        cleanupActiveRecording(recorder, cleanup);
+    }
+    resetRecordButton();
+    if (shouldReport) {
+        AppUI.showModal(`Could not stop recording: ${errorReason(error)}`);
+    }
 }
 
 /** The take is over; its onstop handler is processing it. */
