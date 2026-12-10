@@ -2490,7 +2490,10 @@ class GeminiLiveAPI {
         const webSocket = new WebSocket(wsUrl);
         /** @type {ReturnType<typeof setTimeout> | null} */
         let setupTimer = null;
+        let webSocketAttempted = false;
+        let setupTimerAttempted = false;
         try {
+            webSocketAttempted = true;
             this.webSocket = webSocket;
             let opened = false;
             this.isSetupComplete = false;
@@ -2515,6 +2518,7 @@ class GeminiLiveAPI {
                     );
                 }
             }, SETUP_TIMEOUT_MS);
+            setupTimerAttempted = true;
             this.setupTimer = setupTimer;
 
             webSocket.onclose = (event) => {
@@ -2634,7 +2638,7 @@ class GeminiLiveAPI {
 
             webSocket.onmessage = (event) => {
                 if (readErrorProp(this, "webSocket") !== webSocket) return; // Superseded by disconnect() or resume().
-                this.onReceiveMessage(event);
+                invokeApiCallback(this, "onReceiveMessage", event);
             };
 
             // Override send to track outbound bandwidth
@@ -2663,11 +2667,19 @@ class GeminiLiveAPI {
             }
         } catch (error) {
             if (setupTimer !== null && setupTimer !== undefined) {
-                if (readErrorProp(this, "setupTimer") === setupTimer) {
+                if (setupTimerAttempted) {
+                    let clearSetupTimer = true;
                     try {
-                        this.setupTimer = null;
+                        clearSetupTimer = this.setupTimer === setupTimer;
                     } catch {
-                        // Best effort; still clear the local setup timer below.
+                        // Best effort: getter threw after assignment, so clear below.
+                    }
+                    if (clearSetupTimer) {
+                        try {
+                            this.setupTimer = null;
+                        } catch {
+                            // Best effort; still clear the local setup timer below.
+                        }
                     }
                 }
                 try {
@@ -2676,11 +2688,19 @@ class GeminiLiveAPI {
                     // Best effort; continue cleaning up the socket below.
                 }
             }
-            if (readErrorProp(this, "webSocket") === webSocket) {
+            if (webSocketAttempted) {
+                let clearWebSocket = true;
                 try {
-                    this.webSocket = null;
+                    clearWebSocket = this.webSocket === webSocket;
                 } catch {
-                    // Best effort; still detach and close the local socket below.
+                    // Best effort: getter threw after assignment, so clear below.
+                }
+                if (clearWebSocket) {
+                    try {
+                        this.webSocket = null;
+                    } catch {
+                        // Best effort; still detach and close the local socket below.
+                    }
                 }
             }
             GeminiLiveAPI._closeWebSocketQuietly(webSocket);

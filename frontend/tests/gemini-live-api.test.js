@@ -17913,3 +17913,337 @@ test("resume() pre-prepare failures release WebRTC local media and avoid double-
         assert.equal(api.webRtcManager.videoTrack, null);
     }
 });
+
+test("setupWebSocketToService() clears unreadable webSocket/setupTimer on rollback and isolates onReceiveMessage()", async () => {
+    const makeHarness = (overrides = {}) => {
+        const cleared = [];
+        const sockets = [];
+        const consoleErrors = [];
+        let nextTimerId = overrides.startTimerId ?? 1;
+        class TrackingWebSocket {
+            constructor(url) {
+                this.url = url;
+                this.readyState = TrackingWebSocket.CONNECTING;
+                this.closedWith = [];
+                this.onopen = null;
+                this.onclose = null;
+                this.onerror = null;
+                this.onmessage = null;
+                if (overrides.throwOnSendSetter) {
+                    Object.defineProperty(this, "send", {
+                        configurable: true,
+                        get() {
+                            return () => {};
+                        },
+                        set() {
+                            throw new Error("ws send setter boom");
+                        },
+                    });
+                } else {
+                    this.send = () => {};
+                }
+                sockets.push(this);
+            }
+            close(code) {
+                this.closedWith.push(code);
+                this.readyState = TrackingWebSocket.CLOSED;
+            }
+        }
+        TrackingWebSocket.CONNECTING = 0;
+        TrackingWebSocket.OPEN = 1;
+        TrackingWebSocket.CLOSING = 2;
+        TrackingWebSocket.CLOSED = 3;
+
+        const ctx = loadScript("gemini-live-api.js", ["GeminiLiveAPI"], {
+            WebSocket: TrackingWebSocket,
+            document: { getElementById: () => null },
+            console: {
+                log() {},
+                warn() {},
+                error(...args) {
+                    consoleErrors.push(args);
+                },
+            },
+            setTimeout: () => {
+                if (overrides.setTimeoutThrows) {
+                    throw new Error("setTimeout boom");
+                }
+                return nextTimerId++;
+            },
+            clearTimeout: (id) => {
+                cleared.push(id);
+            },
+        });
+        return { Api: ctx.GeminiLiveAPI, cleared, sockets, consoleErrors };
+    };
+
+    // 1. Unreadable webSocket and setupTimer getters (including timer ID 0) are cleared on rollback.
+    for (const startTimerId of [1, 0]) {
+        const h = makeHarness({ startTimerId, throwOnSendSetter: true });
+        const api = new h.Api("ws://x/ws", "/api/control", "/api/post_endpoint");
+        api.transportMode = "webrtc";
+        let storedWs = null;
+        let storedTimer = null;
+        Object.defineProperty(api, "webSocket", {
+            configurable: true,
+            get() {
+                throw new Error("ws getter boom");
+            },
+            set(v) {
+                storedWs = v;
+            },
+        });
+        Object.defineProperty(api, "setupTimer", {
+            configurable: true,
+            get() {
+                throw new Error("timer getter boom");
+            },
+            set(v) {
+                storedTimer = v;
+            },
+        });
+
+        assert.throws(() => api.setupWebSocketToService(), /ws send setter boom/);
+        assert.equal(storedWs, null, `startTimerId=${startTimerId}: storedWs cleared`);
+        assert.equal(storedTimer, null, `startTimerId=${startTimerId}: storedTimer cleared`);
+        assert.deepEqual(h.cleared, [startTimerId]);
+        assert.equal(h.sockets.length, 1);
+        assert.deepEqual(h.sockets[0].closedWith, [1000]);
+    }
+
+    // 2. Store-then-throw webSocket and setupTimer setters with throwing getters still clear their backing slots.
+    {
+        const h = makeHarness();
+        const api = new h.Api("ws://x/ws", "/api/control", "/api/post_endpoint");
+        let storedWs = null;
+        let wsSets = 0;
+        Object.defineProperty(api, "webSocket", {
+            configurable: true,
+            get() {
+                throw new Error("ws getter boom");
+            },
+            set(v) {
+                wsSets++;
+                storedWs = v;
+                if (wsSets === 1) throw new Error("ws store-then-throw");
+            },
+        });
+        assert.throws(() => api.setupWebSocketToService(), /ws store-then-throw/);
+        assert.equal(storedWs, null);
+        assert.equal(wsSets, 2);
+        assert.deepEqual(h.sockets[0].closedWith, [1000]);
+    }
+    {
+        const h = makeHarness({ startTimerId: 0 });
+        const api = new h.Api("ws://x/ws", "/api/control", "/api/post_endpoint");
+        let storedWs = null;
+        let storedTimer = null;
+        let timerSets = 0;
+        Object.defineProperty(api, "webSocket", {
+            configurable: true,
+            get() {
+                throw new Error("ws getter boom");
+            },
+            set(v) {
+                storedWs = v;
+            },
+        });
+        Object.defineProperty(api, "setupTimer", {
+            configurable: true,
+            get() {
+                throw new Error("timer getter boom");
+            },
+            set(v) {
+                timerSets++;
+                storedTimer = v;
+                if (timerSets === 2) throw new Error("timer store-then-throw");
+            },
+        });
+        // clearSetupTimer() performs set #1 (null), then this.setupTimer = 0 is set #2 (store-then-throw),
+        // then catch clears it with set #3 (null).
+        assert.throws(() => api.setupWebSocketToService(), /timer store-then-throw/);
+        assert.equal(storedTimer, null);
+        assert.equal(storedWs, null);
+        assert.equal(timerSets, 3);
+        assert.deepEqual(h.cleared, [0]);
+        assert.deepEqual(h.sockets[0].closedWith, [1000]);
+    }
+
+    // 3. Throw before setupTimer assignment (setTimeout throws) does not overwrite an unreadable setupTimer field,
+    //    while still clearing unreadable webSocket.
+    {
+        const h = makeHarness({ setTimeoutThrows: true });
+        const api = new h.Api("ws://x/ws", "/api/control", "/api/post_endpoint");
+        let storedWs = null;
+        let storedTimer = "prior";
+        let timerWritesAfterClear = 0;
+        api.clearSetupTimer = () => {};
+        Object.defineProperty(api, "webSocket", {
+            configurable: true,
+            get() {
+                throw new Error("ws getter boom");
+            },
+            set(v) {
+                storedWs = v;
+            },
+        });
+        Object.defineProperty(api, "setupTimer", {
+            configurable: true,
+            get() {
+                throw new Error("timer getter boom");
+            },
+            set(v) {
+                timerWritesAfterClear++;
+                storedTimer = v;
+            },
+        });
+        assert.throws(() => api.setupWebSocketToService(), /setTimeout boom/);
+        assert.equal(storedWs, null);
+        assert.equal(storedTimer, "prior");
+        assert.equal(timerWritesAfterClear, 0);
+        assert.deepEqual(h.cleared, []);
+        assert.deepEqual(h.sockets[0].closedWith, [1000]);
+    }
+
+    // 4. Re-entrantly replaced readable webSocket and setupTimer values are preserved on rollback,
+    //    while local setupTimer and local webSocket are still cancelled/closed.
+    {
+        const h = makeHarness({ startTimerId: 7, throwOnSendSetter: true });
+        const api = new h.Api("ws://x/ws", "/api/control", "/api/post_endpoint");
+        api.transportMode = "webrtc";
+        const replacementWs = { tag: "replacement-ws" };
+        const replacementTimer = 99;
+        let currentWs = null;
+        let currentTimer = null;
+        Object.defineProperty(api, "webSocket", {
+            configurable: true,
+            get() {
+                return currentWs;
+            },
+            set(v) {
+                currentWs = v;
+            },
+        });
+        Object.defineProperty(api, "setupTimer", {
+            configurable: true,
+            get() {
+                return currentTimer;
+            },
+            set(v) {
+                if (v === 7) {
+                    currentWs = replacementWs;
+                    currentTimer = replacementTimer;
+                    return;
+                }
+                currentTimer = v;
+            },
+        });
+
+        assert.throws(() => api.setupWebSocketToService(), /ws send setter boom/);
+        assert.equal(api.webSocket, replacementWs);
+        assert.equal(api.setupTimer, replacementTimer);
+        assert.deepEqual(h.cleared, [7]);
+        assert.deepEqual(h.sockets[0].closedWith, [1000]);
+    }
+
+    // 5. webSocket.onmessage isolates throwing, getter-throwing, non-function, and rejecting onReceiveMessage
+    //    overrides, reads one-shot getters once, skips superseded sockets, and preserves direct api.onReceiveMessage() throws.
+    {
+        const h = makeHarness();
+        const api = new h.Api("ws://x/ws", "/api/control", "/api/post_endpoint");
+        api.transportMode = "webrtc";
+        api.setupWebSocketToService();
+        const ws = h.sockets[0];
+
+        // 5a. Synchronous throw
+        api.onReceiveMessage = () => {
+            throw new Error("onReceiveMessage sync boom");
+        };
+        assert.doesNotThrow(() => ws.onmessage({ data: "{}" }));
+        assert.equal(h.consoleErrors.length, 1);
+        assert.match(String(h.consoleErrors[0][1]), /onReceiveMessage sync boom/);
+
+        // Direct call still throws (not swallowed).
+        assert.throws(() => api.onReceiveMessage({ data: "{}" }), /onReceiveMessage sync boom/);
+
+        // 5b. Async rejection
+        let unhandled = 0;
+        const onUnhandled = () => {
+            unhandled++;
+        };
+        process.on("unhandledRejection", onUnhandled);
+        try {
+            api.onReceiveMessage = async () => {
+                throw new Error("onReceiveMessage async boom");
+            };
+            assert.doesNotThrow(() => ws.onmessage({ data: "{}" }));
+            await new Promise((r) => setImmediate(r));
+            assert.equal(unhandled, 0);
+            assert.equal(h.consoleErrors.length, 2);
+            assert.match(String(h.consoleErrors[1][1]), /onReceiveMessage async boom/);
+
+            // 5c. Throwing .then getter on returned object
+            api.onReceiveMessage = () => ({
+                get then() {
+                    throw new Error("then getter boom");
+                },
+            });
+            assert.doesNotThrow(() => ws.onmessage({ data: "{}" }));
+            assert.equal(h.consoleErrors.length, 3);
+            assert.match(String(h.consoleErrors[2][1]), /then getter boom/);
+        } finally {
+            process.off("unhandledRejection", onUnhandled);
+        }
+
+        // 5d. Non-function override
+        api.onReceiveMessage = null;
+        assert.doesNotThrow(() => ws.onmessage({ data: "{}" }));
+        api.onReceiveMessage = 42;
+        assert.doesNotThrow(() => ws.onmessage({ data: "{}" }));
+        assert.equal(h.consoleErrors.length, 3);
+
+        // 5e. Throwing getter
+        Object.defineProperty(api, "onReceiveMessage", {
+            configurable: true,
+            get() {
+                throw new Error("onReceiveMessage getter boom");
+            },
+        });
+        assert.doesNotThrow(() => ws.onmessage({ data: "{}" }));
+        assert.equal(h.consoleErrors.length, 4);
+        assert.match(String(h.consoleErrors[3][1]), /onReceiveMessage getter boom/);
+
+        // 5f. One-shot getter read once with receiver === api
+        let getterReads = 0;
+        const seen = [];
+        Object.defineProperty(api, "onReceiveMessage", {
+            configurable: true,
+            get() {
+                getterReads++;
+                if (getterReads > 1) throw new Error("second read boom");
+                return function (ev) {
+                    seen.push({ self: this, ev });
+                };
+            },
+        });
+        const evObj = { data: JSON.stringify({ setupComplete: {} }) };
+        assert.doesNotThrow(() => ws.onmessage(evObj));
+        assert.equal(getterReads, 1);
+        assert.equal(seen.length, 1);
+        assert.equal(seen[0].self, api);
+        assert.equal(seen[0].ev, evObj);
+
+        // 5g. Superseded socket does not read onReceiveMessage
+        let supersededReads = 0;
+        Object.defineProperty(api, "onReceiveMessage", {
+            configurable: true,
+            get() {
+                supersededReads++;
+                return () => {};
+            },
+        });
+        api.webSocket = null;
+        assert.doesNotThrow(() => ws.onmessage({ data: "{}" }));
+        assert.equal(supersededReads, 0);
+    }
+});
