@@ -3076,10 +3076,11 @@ class LiveVideoOutputManager {
         writeTeardownField(() => {
             this.objectUrl = null;
         });
-        revokeObjectUrl(previousObjectUrl);
         runVideoOutputMethod(this, "hideAvatarFrame");
 
         const video = getAvatarVideoElement();
+        clearMatchingVideoSrc(video, previousObjectUrl, false, "initMediaSource");
+        revokeObjectUrl(previousObjectUrl);
         if (!video) {
             runVideoOutputMethod(this, "failPlayback", {
                 args: ["video_player element not found for LiveVideoOutputManager", null],

@@ -27673,7 +27673,7 @@ test("LiveVideoOutputManager.initMediaSource() clears matching video.src and unr
 
     // 4. Re-entrant attachVideoListeners() that replaces the stream and then throws preserves the new stream.
     {
-        const { LiveVideoOutputManager, revoked, stats } = makeHarness();
+        const { LiveVideoOutputManager, events, revoked, stats } = makeHarness();
         const mgr = new LiveVideoOutputManager();
         let replaced = false;
         mgr.attachVideoListeners = () => {
@@ -27688,10 +27688,23 @@ test("LiveVideoOutputManager.initMediaSource() clears matching video.src and unr
         assert.equal(mgr.objectUrl, "blob:mse-2");
         assert.notEqual(mgr.mediaSource, null);
         assert.equal(stats().videoSrc, "blob:mse-2");
-        assert.equal(stats().pauseCalls, 0);
-        assert.equal(stats().removeCalls, 0);
-        assert.equal(stats().loadCalls, 0);
+        assert.equal(stats().pauseCalls, 1);
+        assert.equal(stats().removeCalls, 1);
+        assert.equal(stats().loadCalls, 1);
         assert.equal(stats().playCalls, 1);
+        assert.deepEqual(
+            events,
+            [
+                "set-src:blob:mse-1",
+                "pause",
+                "removeAttribute:src",
+                "load",
+                "revoke:blob:mse-1",
+                "set-src:blob:mse-2",
+                "revoke:blob:mse-1",
+            ],
+            "inner initMediaSource detaches blob:mse-1 before revoking, and outer catch preserves blob:mse-2",
+        );
         assert.ok(revoked.every((u) => u === "blob:mse-1"), "replacement blob URL not revoked");
     }
 
@@ -28471,5 +28484,315 @@ test("MicLevelMeter.stop() falls back to prototype _emitLevel(0) and completeSes
         assert.ok(rtcConnected.statsInterval !== null, "startStatsPolling armed when connected");
         assert.equal(rtcConnected.connectTimer, null, "connectTimer not armed when already connected");
         rtcConnected.close();
+    }
+});
+
+test("LiveVideoOutputManager.initMediaSource() detaches matching video.src before revoking previousObjectUrl", () => {
+    const makeEnv = ({
+        omitGetAttribute = false,
+        throwGetAttribute = false,
+        throwPause = false,
+        throwRemoveAttribute = false,
+        throwLoad = false,
+        oneShotDetachMethods = false,
+    } = {}) => {
+        let supported = true;
+        let videoExists = true;
+        let throwInCtor = false;
+        let throwInCreateUrl = false;
+        let nextUrl = 1;
+        let videoLookups = 0;
+        let currentSrc = "";
+        const events = [];
+        const revoked = [];
+        const warnings = [];
+        const consoleErrors = [];
+        const imgEl = {
+            style: { display: "block" },
+            src: "data:image/jpeg;base64,AAAA",
+            removeAttribute(attr) {
+                events.push(`img-remove:${attr}`);
+                if (attr === "src") this.src = "";
+            },
+        };
+        const video = {
+            style: { display: "none" },
+            addEventListener() {},
+            play: () => Promise.resolve(),
+        };
+        Object.defineProperty(video, "src", {
+            configurable: true,
+            get() {
+                return currentSrc;
+            },
+            set(v) {
+                currentSrc = v;
+                events.push(`set-src:${v}`);
+            },
+        });
+
+        const defineMethod = (name, impl) => {
+            if (!oneShotDetachMethods) {
+                video[name] = impl;
+                return;
+            }
+            let reads = 0;
+            Object.defineProperty(video, name, {
+                configurable: true,
+                get() {
+                    reads++;
+                    if (reads > 1) throw new Error(`${name} double read`);
+                    return impl;
+                },
+            });
+        };
+
+        if (!omitGetAttribute) {
+            defineMethod("getAttribute", function (attr) {
+                assert.equal(this, video, "getAttribute receiver");
+                if (throwGetAttribute) throw new Error("getAttribute boom");
+                return attr === "src" ? currentSrc : null;
+            });
+        }
+        defineMethod("pause", function () {
+            assert.equal(this, video, "pause receiver");
+            events.push("pause");
+            if (throwPause) throw new Error("pause boom");
+        });
+        defineMethod("removeAttribute", function (attr) {
+            assert.equal(this, video, "removeAttribute receiver");
+            events.push(`removeAttribute:${attr}`);
+            if (throwRemoveAttribute) throw new Error("removeAttribute boom");
+            if (attr === "src") currentSrc = "";
+        });
+        defineMethod("load", function () {
+            assert.equal(this, video, "load receiver");
+            events.push("load");
+            if (throwLoad) throw new Error("load boom");
+        });
+
+        class FakeMediaSource {
+            constructor() {
+                if (throwInCtor) throw new Error("MediaSource ctor boom");
+            }
+            static isTypeSupported() {
+                return supported;
+            }
+            addEventListener() {}
+        }
+
+        const ctx = loadScript("live-media-manager.js", ["LiveVideoOutputManager", "globalThis"], {
+            MediaSource: FakeMediaSource,
+            URL: {
+                createObjectURL: () => {
+                    if (throwInCreateUrl) throw new Error("createObjectURL boom");
+                    return `blob:prev-${nextUrl++}`;
+                },
+                revokeObjectURL: (url) => {
+                    revoked.push(url);
+                    events.push(`revoke:${url}`);
+                },
+            },
+            document: {
+                getElementById: (id) => {
+                    if (id === "video_player") {
+                        videoLookups++;
+                        return videoExists ? video : null;
+                    }
+                    if (id === "avatar_frame_img") return imgEl;
+                    return null;
+                },
+            },
+            console: {
+                log() {},
+                warn: (...args) => warnings.push(args),
+                error: (...args) => consoleErrors.push(args),
+            },
+        });
+        return {
+            mgr: new ctx.LiveVideoOutputManager(),
+            video,
+            imgEl,
+            events,
+            revoked,
+            warnings,
+            consoleErrors,
+            setSrc: (v) => {
+                currentSrc = v;
+            },
+            getSrc: () => currentSrc,
+            resetCounters: () => {
+                events.length = 0;
+                revoked.length = 0;
+                videoLookups = 0;
+            },
+            getVideoLookups: () => videoLookups,
+            setSupported: (v) => {
+                supported = v;
+            },
+            setHasMediaSource: (v) => {
+                ctx.globalThis.MediaSource = v ? FakeMediaSource : undefined;
+            },
+            setVideoExists: (v) => {
+                videoExists = v;
+            },
+            setThrowInCtor: (v) => {
+                throwInCtor = v;
+            },
+            setThrowInCreateUrl: (v) => {
+                throwInCreateUrl = v;
+            },
+        };
+    };
+
+    // 1. Early return (!codecSupported or missing MediaSource) detaches matching video.src before revoking previousObjectUrl.
+    for (const reason of ["unsupported-codec", "no-media-source"]) {
+        const env = makeEnv({ oneShotDetachMethods: true });
+        env.mgr.initMediaSource();
+        assert.equal(env.getSrc(), "blob:prev-1");
+        env.imgEl.style.display = "block";
+        env.imgEl.src = "data:image/jpeg;base64,BBBB";
+        env.resetCounters();
+
+        if (reason === "unsupported-codec") {
+            env.setSupported(false);
+        } else {
+            env.setHasMediaSource(false);
+        }
+        assert.doesNotThrow(() => env.mgr.initMediaSource());
+        assert.equal(env.mgr.objectUrl, null, `${reason}: objectUrl cleared`);
+        assert.match(env.mgr.unplayableDetail, /Media Source Extensions can't play/);
+        assert.equal(env.getSrc(), "", `${reason}: matching video.src cleared`);
+        assert.equal(env.imgEl.style.display, "none", `${reason}: JPEG frame hidden`);
+        assert.equal(env.imgEl.src, "", `${reason}: JPEG frame src cleared`);
+        assert.equal(env.getVideoLookups(), 1, `${reason}: single video_player DOM lookup`);
+        assert.deepEqual(
+            env.events,
+            ["img-remove:src", "pause", "removeAttribute:src", "load", "revoke:blob:prev-1"],
+            `${reason}: detach runs before revoke`,
+        );
+    }
+
+    // 2. Throws in this.codec getter, new MediaSourceClass(), or URL.createObjectURL() still detach matching video.src first.
+    for (const failure of ["codec-getter", "ctor", "create-url"]) {
+        const env = makeEnv({ oneShotDetachMethods: true });
+        env.mgr.initMediaSource();
+        assert.equal(env.getSrc(), "blob:prev-1");
+        env.resetCounters();
+
+        if (failure === "codec-getter") {
+            Object.defineProperty(env.mgr, "codec", {
+                configurable: true,
+                get() {
+                    throw new Error("codec getter boom");
+                },
+            });
+            assert.throws(() => env.mgr.initMediaSource(), /codec getter boom/);
+        } else if (failure === "ctor") {
+            env.setThrowInCtor(true);
+            assert.throws(() => env.mgr.initMediaSource(), /MediaSource ctor boom/);
+        } else {
+            env.setThrowInCreateUrl(true);
+            assert.throws(() => env.mgr.initMediaSource(), /createObjectURL boom/);
+        }
+        assert.equal(env.mgr.objectUrl, null, `${failure}: objectUrl cleared`);
+        assert.equal(env.mgr.mediaSource, null, `${failure}: mediaSource cleared`);
+        assert.equal(env.getSrc(), "", `${failure}: matching video.src cleared`);
+        assert.equal(env.getVideoLookups(), 1, `${failure}: single video_player DOM lookup`);
+        assert.deepEqual(
+            env.events,
+            ["img-remove:src", "pause", "removeAttribute:src", "load", "revoke:blob:prev-1"],
+            `${failure}: detach runs before revoke`,
+        );
+    }
+
+    // 3. Normal re-init / resume detaches previousObjectUrl before revoking it and attaching the new stream.
+    {
+        const env = makeEnv({ oneShotDetachMethods: true });
+        env.mgr.initMediaSource();
+        assert.equal(env.getSrc(), "blob:prev-1");
+        env.resetCounters();
+
+        assert.doesNotThrow(() => env.mgr.initMediaSource());
+        assert.equal(env.mgr.objectUrl, "blob:prev-2");
+        assert.equal(env.getSrc(), "blob:prev-2");
+        assert.equal(env.getVideoLookups(), 1);
+        assert.deepEqual(env.events, [
+            "img-remove:src",
+            "pause",
+            "removeAttribute:src",
+            "load",
+            "revoke:blob:prev-1",
+            "set-src:blob:prev-2",
+        ]);
+    }
+
+    // 4. Unrelated video.src, WebRTC srcObject (no src attr), and throwing getAttribute are preserved untouched.
+    for (const mode of ["unrelated-src", "no-src", "throwing-getAttribute"]) {
+        const env = makeEnv({ throwGetAttribute: mode === "throwing-getAttribute" });
+        env.mgr.initMediaSource();
+        env.resetCounters();
+        if (mode === "unrelated-src") {
+            env.setSrc("https://example.com/other.mp4");
+        } else if (mode === "no-src") {
+            env.setSrc("");
+        }
+        env.setSupported(false);
+
+        assert.doesNotThrow(() => env.mgr.initMediaSource());
+        assert.equal(env.mgr.objectUrl, null);
+        assert.deepEqual(env.revoked, ["blob:prev-1"]);
+        assert.deepEqual(env.events, ["img-remove:src", "revoke:blob:prev-1"]);
+        if (mode === "unrelated-src") {
+            assert.equal(env.getSrc(), "https://example.com/other.mp4");
+        } else if (mode === "throwing-getAttribute") {
+            assert.equal(env.getSrc(), "blob:prev-1");
+            assert.ok(env.warnings.some((args) => String(args[0]).includes("initMediaSource video src check warning")));
+        }
+    }
+
+    // 5. Missing #video_player still hides avatar frame, revokes previousObjectUrl, and calls failPlayback.
+    {
+        const env = makeEnv();
+        const errors = [];
+        env.mgr.onPlaybackError = (msg) => errors.push(msg);
+        env.mgr.initMediaSource();
+        env.resetCounters();
+        env.setVideoExists(false);
+
+        assert.doesNotThrow(() => env.mgr.initMediaSource());
+        assert.equal(env.mgr.objectUrl, null);
+        assert.equal(env.mgr.playbackFailed, true);
+        assert.deepEqual(env.revoked, ["blob:prev-1"]);
+        assert.deepEqual(env.events, ["img-remove:src", "revoke:blob:prev-1"]);
+        assert.equal(errors.length, 0);
+        assert.ok(env.consoleErrors.some((args) => String(args[0]).includes("video_player element not found")));
+    }
+
+    // 6. Fallback without getAttribute and individual pause()/removeAttribute()/load() throws still finish revoke + re-init.
+    for (const opts of [
+        { omitGetAttribute: true },
+        { throwPause: true },
+        { throwRemoveAttribute: true },
+        { throwLoad: true },
+    ]) {
+        const env = makeEnv(opts);
+        env.mgr.initMediaSource();
+        env.resetCounters();
+        env.setSupported(false);
+
+        assert.doesNotThrow(() => env.mgr.initMediaSource());
+        assert.equal(env.mgr.objectUrl, null);
+        assert.deepEqual(env.revoked, ["blob:prev-1"]);
+        assert.deepEqual(env.events, [
+            "img-remove:src",
+            "pause",
+            "removeAttribute:src",
+            "load",
+            "revoke:blob:prev-1",
+        ]);
+        if (!opts.throwRemoveAttribute) {
+            assert.equal(env.getSrc(), "");
+        }
     }
 });
