@@ -2559,25 +2559,36 @@ const FRAME_JPEG_QUALITY = 0.8;
 const activeFrameSourceDetaches = [];
 
 /**
- * Clears `previewVideoElement.srcObject` if it still points to `stream`.
+ * Clears `previewVideoElement.srcObject` if it still points to `stream`
+ * (or, when `clearOnReadError` is true, if reading `srcObject` throws while
+ * this call owns the preview slot).
  * @param {HTMLVideoElement | null | undefined} previewVideoElement
  * @param {unknown} stream
+ * @param {boolean} [clearOnReadError]
  */
-function clearPreviewSrcObject(previewVideoElement, stream) {
+function clearPreviewSrcObject(previewVideoElement, stream, clearOnReadError = false) {
     if (!previewVideoElement) return;
+    let shouldClear;
     try {
-        if (previewVideoElement.srcObject === stream) {
-            previewVideoElement.srcObject = null;
-        }
+        shouldClear = previewVideoElement.srcObject === stream;
     } catch (error) {
         console.warn("Error clearing preview video srcObject:", error);
+        shouldClear = Boolean(clearOnReadError);
+    }
+    if (shouldClear) {
+        try {
+            previewVideoElement.srcObject = null;
+        } catch (error) {
+            console.warn("Error clearing preview video srcObject:", error);
+        }
     }
 }
 
 /**
  * Attaches a newly granted stream via `source._attach(stream, sendFrames)` and
  * stops `stream` if an instance `_attach` getter/override throws or is not a
- * function (detaching `source` first if the override already stored `stream`).
+ * function (detaching `source` first if the override already stored `stream`
+ * or left `source.stream` unreadable).
  * @param {LiveFrameSource} source
  * @param {MediaStream} stream
  * @param {boolean} sendFrames
@@ -2597,19 +2608,42 @@ function runFrameSourceAttach(source, stream, sendFrames, label) {
         return method.call(source, stream, sendFrames);
     } catch (error) {
         if (called !== fallback) {
-            let stillAttached = false;
+            let currentStream;
+            let streamReadable = true;
             try {
-                stillAttached = source.stream === stream;
+                currentStream = source.stream;
             } catch {
-                // Treat unreadable stream as unowned so tracks are stopped below.
+                streamReadable = false;
             }
-            if (stillAttached) {
-                /** @type {FrameSourceDetachOutcome} */
-                const outcome = { protoRan: false, stoppedStream: null, clearedPreview: null };
+            const ownsStream = streamReadable && currentStream === stream;
+            const shouldDetach = ownsStream || (called !== null && !streamReadable);
+            /** @type {FrameSourceDetachOutcome} */
+            const outcome = { protoRan: false, stoppedStream: null, clearedPreview: null };
+            let stoppedByDetach = false;
+            if (shouldDetach) {
                 const detached = runFrameSourceDetach(source, outcome);
-                stillAttached = outcome.protoRan ? outcome.stoppedStream === stream : detached;
+                if (!detached) {
+                    const interval = readTeardownField(() => /** @type {unknown} */ (source.interval));
+                    writeTeardownField(() => {
+                        source.interval = null;
+                    });
+                    clearIntervalQuietly(interval);
+                    writeTeardownField(() => {
+                        source.stream = null;
+                    });
+                }
+                stoppedByDetach = outcome.protoRan
+                    ? outcome.stoppedStream === stream
+                    : ownsStream && detached;
+                const previewVideoElement = readTeardownField(() => source.previewVideoElement);
+                if (
+                    previewVideoElement &&
+                    !(outcome.stoppedStream === stream && outcome.clearedPreview === previewVideoElement)
+                ) {
+                    clearPreviewSrcObject(previewVideoElement, stream, !streamReadable);
+                }
             }
-            if (!stillAttached) {
+            if (!stoppedByDetach) {
                 stopStreamTracks(stream, label);
             }
         }
@@ -2714,13 +2748,13 @@ class LiveFrameSource {
             invokeMediaCallback(this, "onEnded", endedTrack);
             return false;
         }
-        let streamAssigned = false;
+        let streamAttempted = false;
         /** @type {HTMLVideoElement | null | undefined} */
         let previewVideoElement = null;
         let previewAttempted = false;
         try {
+            streamAttempted = true;
             this.stream = stream;
-            streamAssigned = true;
             previewVideoElement = this.previewVideoElement;
             if (previewVideoElement) {
                 previewAttempted = true;
@@ -2743,8 +2777,9 @@ class LiveFrameSource {
                 streamReadable = false;
             }
             const ownsStream = streamReadable && currentStream === stream;
+            const streamReplaced = streamReadable && Boolean(currentStream) && currentStream !== stream;
             const shouldDetach =
-                ownsStream || (streamAssigned && (!streamReadable || !currentStream));
+                ownsStream || (streamAttempted && (!streamReadable || !currentStream));
             /** @type {FrameSourceDetachOutcome} */
             const outcome = { protoRan: false, stoppedStream: null, clearedPreview: null };
             let stoppedByDetach = false;
@@ -2756,6 +2791,9 @@ class LiveFrameSource {
                         this.interval = null;
                     });
                     clearIntervalQuietly(interval);
+                    writeTeardownField(() => {
+                        this.stream = null;
+                    });
                 }
                 stoppedByDetach = outcome.protoRan
                     ? outcome.stoppedStream === stream
@@ -2765,7 +2803,7 @@ class LiveFrameSource {
                 previewAttempted &&
                 !(outcome.stoppedStream === stream && outcome.clearedPreview === previewVideoElement)
             ) {
-                clearPreviewSrcObject(previewVideoElement, stream);
+                clearPreviewSrcObject(previewVideoElement, stream, !streamReplaced);
             }
             if (!stoppedByDetach) {
                 stopStreamTracks(stream, "video");
@@ -2828,7 +2866,7 @@ class LiveFrameSource {
         if (!stream) return;
         const previewVideoElement = readTeardownField(() => this.previewVideoElement);
         if (previewVideoElement) {
-            clearPreviewSrcObject(previewVideoElement, stream);
+            clearPreviewSrcObject(previewVideoElement, stream, true);
             if (activeOutcome) {
                 activeOutcome.clearedPreview = previewVideoElement;
             }

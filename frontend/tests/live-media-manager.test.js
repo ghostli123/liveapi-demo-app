@@ -31669,3 +31669,359 @@ test("G3RtcWebRtcManager.startMicrophone() and attachVideoStream() clear unreada
         assert.deepEqual(replaced, [track1, track2], "newer videoSender not cleared");
     }
 });
+
+test("LiveFrameSource clears unreadable stream and previewVideoElement.srcObject fields on rollback, detach, and _attach override failures while preserving unrelated streams", async () => {
+    const makeTrack = (overrides = {}) => ({
+        kind: "video",
+        readyState: "live",
+        stopped: 0,
+        addEventListener() {},
+        stop() {
+            this.stopped++;
+            this.readyState = "ended";
+        },
+        ...overrides,
+    });
+    const makeStream = (...tracks) => ({
+        getTracks: () => tracks,
+        getVideoTracks: () => tracks.filter((t) => t.kind === "video"),
+    });
+    const makeTimers = () => {
+        const active = new Set();
+        let nextId = 1;
+        return {
+            active,
+            setInterval: () => {
+                const id = nextId++;
+                active.add(id);
+                return id;
+            },
+            clearInterval: (id) => {
+                active.delete(id);
+            },
+        };
+    };
+
+    // 1. _attach(): store-then-throw this.stream setter with throwing getter clears stored stream
+    //    (both via normal _detach and when prototype _detach also throws) and stops tracks once.
+    for (const breakProtoDetach of [false, true]) {
+        const { LiveVideoManager } = loadScript("live-media-manager.js", ["LiveVideoManager"], {
+            console: { log() {}, warn() {}, error() {} },
+        });
+        const cam = new LiveVideoManager(null, null);
+        if (breakProtoDetach) {
+            const protoOwner = Object.getPrototypeOf(Object.getPrototypeOf(cam));
+            protoOwner._detach = () => {
+                throw new Error("proto detach boom");
+            };
+        }
+        let storedStream = null;
+        Object.defineProperty(cam, "stream", {
+            configurable: true,
+            get() {
+                throw new Error("stream getter boom");
+            },
+            set(v) {
+                storedStream = v;
+                if (v !== null) throw new Error("stream store-then-throw");
+            },
+        });
+        const track = makeTrack();
+        const stream = makeStream(track);
+        assert.throws(() => cam._attach(stream, false), /stream store-then-throw/);
+        assert.equal(storedStream, null, `stored stream cleared (breakProtoDetach=${breakProtoDetach})`);
+        assert.equal(track.stopped, 1);
+    }
+
+    // 2. _attach(): pure throwing this.stream setter preserves a readable unrelated prior stream.
+    {
+        const { LiveVideoManager } = loadScript("live-media-manager.js", ["LiveVideoManager"], {
+            console: { log() {}, warn() {}, error() {} },
+        });
+        const priorTrack = makeTrack();
+        const priorStream = makeStream(priorTrack);
+        const preview = { srcObject: priorStream };
+        const cam = new LiveVideoManager(preview, null);
+        Object.defineProperty(cam, "stream", {
+            configurable: true,
+            get() {
+                return priorStream;
+            },
+            set() {
+                throw new Error("stream pure setter boom");
+            },
+        });
+        const newTrack = makeTrack();
+        assert.throws(() => cam._attach(makeStream(newTrack), false), /stream pure setter boom/);
+        assert.equal(cam.stream, priorStream);
+        assert.equal(preview.srcObject, priorStream);
+        assert.equal(priorTrack.stopped, 0);
+        assert.equal(newTrack.stopped, 1);
+    }
+
+    // 3. _attach(): store-then-throw previewVideoElement.srcObject setter with throwing getter
+    //    clears previewVideoElement.srcObject and this.stream and stops tracks once.
+    {
+        const { LiveVideoManager } = loadScript("live-media-manager.js", ["LiveVideoManager"], {
+            console: { log() {}, warn() {}, error() {} },
+        });
+        let storedSrc = null;
+        const preview = {};
+        Object.defineProperty(preview, "srcObject", {
+            configurable: true,
+            get() {
+                throw new Error("srcObject getter boom");
+            },
+            set(v) {
+                storedSrc = v;
+                if (v !== null) throw new Error("srcObject store-then-throw");
+            },
+        });
+        const cam = new LiveVideoManager(preview, null);
+        const track = makeTrack();
+        assert.throws(() => cam._attach(makeStream(track), false), /srcObject store-then-throw/);
+        assert.equal(storedSrc, null);
+        assert.equal(cam.stream, null);
+        assert.equal(track.stopped, 1);
+    }
+
+    // 4. _attach(): later failure (startSendingFrames / onTrackEnded) with throwing srcObject getter
+    //    clears previewVideoElement.srcObject, while preserving readable unrelated srcObject and
+    //    preserving unreadable srcObject when a re-entrant _attach() replaced this.stream.
+    {
+        const timers = makeTimers();
+        const { LiveVideoManager } = loadScript("live-media-manager.js", ["LiveVideoManager"], {
+            setInterval: timers.setInterval,
+            clearInterval: timers.clearInterval,
+            console: { log() {}, warn() {}, error() {} },
+        });
+        // 4a. Unreadable srcObject cleared when startSendingFrames() throws.
+        let storedSrc = null;
+        const preview = {};
+        Object.defineProperty(preview, "srcObject", {
+            configurable: true,
+            get() {
+                throw new Error("srcObject getter boom");
+            },
+            set(v) {
+                storedSrc = v;
+            },
+        });
+        const cam = new LiveVideoManager(preview, null);
+        cam.startSendingFrames = () => {
+            throw new Error("startSendingFrames boom");
+        };
+        const track = makeTrack();
+        assert.throws(() => cam._attach(makeStream(track), true), /startSendingFrames boom/);
+        assert.equal(storedSrc, null);
+        assert.equal(cam.stream, null);
+        assert.equal(track.stopped, 1);
+
+        // 4b. Readable unrelated srcObject preserved when later attach step throws.
+        const unrelatedStream = { id: "unrelated" };
+        const previewB = { srcObject: null };
+        const camB = new LiveVideoManager(previewB, null);
+        camB.startSendingFrames = () => {
+            previewB.srcObject = unrelatedStream;
+            throw new Error("startSendingFrames unrelated boom");
+        };
+        const trackB = makeTrack();
+        assert.throws(() => camB._attach(makeStream(trackB), true), /startSendingFrames unrelated boom/);
+        assert.equal(previewB.srcObject, unrelatedStream);
+        assert.equal(camB.stream, null);
+        assert.equal(trackB.stopped, 1);
+
+        // 4c. Re-entrant _attach(stream2) before throwing preserves unreadable stream2 preview.
+        let storedSrcC = null;
+        let throwSrcGetC = false;
+        const previewC = {};
+        Object.defineProperty(previewC, "srcObject", {
+            configurable: true,
+            get() {
+                if (throwSrcGetC) throw new Error("reentrant srcObject getter boom");
+                return storedSrcC;
+            },
+            set(v) {
+                storedSrcC = v;
+            },
+        });
+        const camC = new LiveVideoManager(previewC, null);
+        const track2 = makeTrack();
+        const stream2 = makeStream(track2);
+        const track1 = makeTrack({
+            addEventListener() {
+                camC._detach();
+                camC._attach(stream2, true);
+                throwSrcGetC = true;
+                throw new Error("reentrant addEventListener boom");
+            },
+        });
+        assert.throws(() => camC._attach(makeStream(track1), true), /reentrant addEventListener boom/);
+        assert.equal(camC.stream, stream2);
+        assert.equal(storedSrcC, stream2, "replacement stream2 preview must be preserved");
+        assert.equal(track1.readyState, "ended");
+        assert.equal(track2.stopped, 0);
+        camC._detach();
+        assert.equal(storedSrcC, null, "detaching stream2 clears unreadable preview");
+        assert.equal(track2.stopped, 1);
+    }
+
+    // 5. _detach() (stopWebcam / stopCapture): clears unreadable previewVideoElement.srcObject
+    //    while preserving a readable unrelated srcObject.
+    for (const Manager of ["LiveVideoManager", "LiveScreenManager"]) {
+        const exports = loadScript("live-media-manager.js", [Manager], {
+            console: { log() {}, warn() {}, error() {} },
+        });
+        const Ctor = exports[Manager];
+
+        // 5a. Throwing srcObject getter still clears stored preview srcObject on detach.
+        let storedSrc = null;
+        let throwGet = false;
+        const preview = {};
+        Object.defineProperty(preview, "srcObject", {
+            configurable: true,
+            get() {
+                if (throwGet) throw new Error("detach srcObject getter boom");
+                return storedSrc;
+            },
+            set(v) {
+                storedSrc = v;
+            },
+        });
+        const mgr = new Ctor(preview, null);
+        const track = makeTrack();
+        assert.equal(mgr._attach(makeStream(track), false), true);
+        assert.equal(storedSrc, mgr.stream);
+        throwGet = true;
+        if (Manager === "LiveVideoManager") {
+            mgr.stopWebcam();
+        } else {
+            mgr.stopCapture();
+        }
+        assert.equal(storedSrc, null, `${Manager} detach clears unreadable srcObject`);
+        assert.equal(mgr.stream, null);
+        assert.equal(track.stopped, 1);
+
+        // 5b. Readable unrelated srcObject is preserved on detach.
+        const unrelatedStream = { id: "other" };
+        const previewB = { srcObject: null };
+        const mgrB = new Ctor(previewB, null);
+        const trackB = makeTrack();
+        assert.equal(mgrB._attach(makeStream(trackB), false), true);
+        previewB.srcObject = unrelatedStream;
+        mgrB._detach();
+        assert.equal(previewB.srcObject, unrelatedStream, `${Manager} detach preserves unrelated srcObject`);
+        assert.equal(mgrB.stream, null);
+        assert.equal(trackB.stopped, 1);
+    }
+
+    // 6. runFrameSourceAttach() (startWebcam / startCapture): throwing _attach override with
+    //    unreadable source.stream (and unreadable preview.srcObject, or failing _detach) clears
+    //    stored stream, interval, and preview and stops tracks once; preserves readable unrelated
+    //    source.stream and skips detach when _attach itself is not callable.
+    for (const breakProtoDetach of [false, true]) {
+        const timers = makeTimers();
+        const track = makeTrack();
+        const stream = makeStream(track);
+        const { LiveVideoManager } = loadScript("live-media-manager.js", ["LiveVideoManager"], {
+            setInterval: timers.setInterval,
+            clearInterval: timers.clearInterval,
+            navigator: { mediaDevices: { getUserMedia: async () => stream } },
+            console: { log() {}, warn() {}, error() {} },
+        });
+        let storedStream = null;
+        let storedSrc = null;
+        let armStreamThrow = false;
+        const preview = {};
+        Object.defineProperty(preview, "srcObject", {
+            configurable: true,
+            get() {
+                throw new Error("override srcObject getter boom");
+            },
+            set(v) {
+                storedSrc = v;
+            },
+        });
+        const cam = new LiveVideoManager(preview, null);
+        if (breakProtoDetach) {
+            const protoOwner = Object.getPrototypeOf(Object.getPrototypeOf(cam));
+            protoOwner._detach = () => {
+                throw new Error("override proto detach boom");
+            };
+        }
+        Object.defineProperty(cam, "stream", {
+            configurable: true,
+            get() {
+                if (armStreamThrow) throw new Error("override stream getter boom");
+                return storedStream;
+            },
+            set(v) {
+                storedStream = v;
+            },
+        });
+        cam._attach = function (s) {
+            this.stream = s;
+            preview.srcObject = s;
+            this.interval = timers.setInterval();
+            armStreamThrow = true;
+            throw new Error("_attach override boom");
+        };
+        await assert.rejects(() => cam.startWebcam({ sendFrames: false }), /_attach override boom/);
+        assert.equal(storedStream, null, `override stored stream cleared (breakProtoDetach=${breakProtoDetach})`);
+        assert.equal(storedSrc, null, `override stored srcObject cleared (breakProtoDetach=${breakProtoDetach})`);
+        assert.equal(cam.interval, null);
+        assert.equal(timers.active.size, 0);
+        assert.equal(track.stopped, 1);
+    }
+
+    // 6b. runFrameSourceAttach(): preserves readable unrelated source.stream when _attach override
+    //     throws without replacing it (and preserves unreadable stream when _attach is non-callable).
+    {
+        const otherTrack = makeTrack();
+        const otherStream = makeStream(otherTrack);
+        const newTrack = makeTrack();
+        const newStream = makeStream(newTrack);
+        const { LiveScreenManager } = loadScript("live-media-manager.js", ["LiveScreenManager"], {
+            navigator: { mediaDevices: { getDisplayMedia: async () => newStream } },
+            console: { log() {}, warn() {}, error() {} },
+        });
+        const preview = { srcObject: otherStream };
+        const screen = new LiveScreenManager(preview, null);
+        screen._detach = () => {}; // Simulate override leaving otherStream attached.
+        screen.stream = otherStream;
+        screen._attach = () => {
+            throw new Error("screen override boom");
+        };
+        await assert.rejects(() => screen.startCapture({ sendFrames: false }), /screen override boom/);
+        assert.equal(screen.stream, otherStream);
+        assert.equal(preview.srcObject, otherStream);
+        assert.equal(otherTrack.stopped, 0);
+        assert.equal(newTrack.stopped, 1);
+
+        // Non-callable _attach does not detach a pre-existing unreadable stream.
+        const secondTrack = makeTrack();
+        const secondStream = makeStream(secondTrack);
+        const { LiveScreenManager: LSM2 } = loadScript("live-media-manager.js", ["LiveScreenManager"], {
+            navigator: { mediaDevices: { getDisplayMedia: async () => secondStream } },
+            console: { log() {}, warn() {}, error() {} },
+        });
+        let storedExisting = otherStream;
+        const preview2 = { srcObject: otherStream };
+        const screen2 = new LSM2(preview2, null);
+        screen2._detach = () => {};
+        Object.defineProperty(screen2, "stream", {
+            configurable: true,
+            get() {
+                throw new Error("existing unreadable stream");
+            },
+            set(v) {
+                storedExisting = v;
+            },
+        });
+        screen2._attach = "not-a-function";
+        await assert.rejects(() => screen2.startCapture({ sendFrames: false }), { name: "TypeError" });
+        assert.equal(storedExisting, otherStream);
+        assert.equal(preview2.srcObject, otherStream);
+        assert.equal(secondTrack.stopped, 1);
+    }
+});
