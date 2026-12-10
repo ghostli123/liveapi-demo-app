@@ -24674,3 +24674,332 @@ test("abandonActiveRecording() falls back to stopping and cleaning up active tak
         assert.equal(element("dialogMessage").textContent || "", "");
     }
 });
+
+test("handleSessionResumptionReconnect() pre-resume catch aligns fallback with endSessionCount/apiReplaced, and turnBtnClick() enforces strict userTurnActive with rollback", async () => {
+    const unhandled = [];
+    const onUnhandled = (reason) => unhandled.push(reason);
+    process.on("unhandledRejection", onUnhandled);
+    try {
+        // 1. Custom api.onErrorMessage that does not call endSession() (sync return or async rejection)
+        //    falls back to ending the session, closing media managers, and showing the error modal.
+        for (const mode of ["noop-callback", "async-reject-callback", "throwing-api-getter"]) {
+            const app = loadFunctionCalls();
+            let audioClosed = 0;
+            let micDisconnected = 0;
+            app.context.AppState.liveAudioOutputManager = { close() { audioClosed++; } };
+            app.context.AppState.liveAudioInputManager = { disconnectMicrophone() { micDisconnected++; } };
+            const seenMessages = [];
+            app.api.resume = null; // Triggers pre-resume catch.
+            app.api.onErrorMessage =
+                mode === "async-reject-callback"
+                    ? async (msg) => {
+                          seenMessages.push(msg);
+                          throw new Error("async callback boom");
+                      }
+                    : (msg) => {
+                          seenMessages.push(msg);
+                          if (mode === "throwing-api-getter") {
+                              Object.defineProperty(app.context.AppState, "geminiLiveApi", {
+                                  configurable: true,
+                                  get() {
+                                      throw new Error("AppState.geminiLiveApi getter boom");
+                                  },
+                              });
+                          }
+                      };
+            app.context.setAppStatus("connected");
+            app.element("dialogMessage").textContent = "";
+
+            await assert.doesNotReject(() => app.context.handleSessionResumptionReconnect(), mode);
+            await settle();
+
+            assert.deepEqual(
+                seenMessages,
+                ["Could not resume the session: Live API client cannot resume"],
+                `${mode}: onErrorMessage invoked`
+            );
+            assert.equal(app.element("connecting").hidden, true, `${mode}: leaves connecting`);
+            assert.equal(app.element("disconnected").hidden, false, `${mode}: enters disconnected`);
+            assert.equal(audioClosed, 1, `${mode}: audio output closed`);
+            assert.equal(micDisconnected, 1, `${mode}: mic disconnected`);
+            assert.equal(
+                app.element("dialogMessage").textContent,
+                "Could not resume the session: Live API client cannot resume",
+                `${mode}: error modal shown`
+            );
+            assert.ok(
+                app.chat.some((line) => line.includes("Could not resume the session: Live API client cannot resume")),
+                `${mode}: error posted to chat`
+            );
+            if (mode === "async-reject-callback") {
+                assert.ok(
+                    app.errors.some((line) => /Session resumption error callback rejected/.test(line)),
+                    "async rejection logged"
+                );
+            }
+        }
+
+        // 2. Custom api.onErrorMessage that calls endSession() and then throws must not double-end or double-report.
+        {
+            const app = loadFunctionCalls();
+            let disconnectCalls = 0;
+            app.api.disconnect = () => {
+                disconnectCalls++;
+            };
+            const dialogs = [];
+            app.context.AppUI.showModal = (msg) => dialogs.push(msg);
+            app.api.resume = null;
+            app.api.onErrorMessage = () => {
+                app.context.endSession();
+                throw new Error("post-endSession callback error");
+            };
+            app.context.setAppStatus("connected");
+
+            await assert.doesNotReject(() => app.context.handleSessionResumptionReconnect());
+
+            assert.equal(disconnectCalls, 1, "endSession() ran once");
+            assert.deepEqual(dialogs, [], "no duplicate modal from fallback");
+            assert.equal(app.element("disconnected").hidden, false);
+            assert.ok(app.errors.some((line) => /Session resumption error callback failed/.test(line)));
+        }
+
+        // 3. Custom api.onErrorMessage that replaces AppState.geminiLiveApi without calling endSession()
+        //    must not have the replacement session torn down by the pre-resume fallback.
+        {
+            const app = loadFunctionCalls();
+            let replacementDisconnected = 0;
+            const replacementApi = {
+                disconnect() {
+                    replacementDisconnected++;
+                },
+            };
+            const dialogs = [];
+            app.context.AppUI.showModal = (msg) => dialogs.push(msg);
+            app.api.resume = null;
+            app.api.onErrorMessage = () => {
+                app.context.AppState.geminiLiveApi = replacementApi;
+            };
+            app.context.setAppStatus("connected");
+
+            await assert.doesNotReject(() => app.context.handleSessionResumptionReconnect());
+
+            assert.equal(replacementDisconnected, 0, "replacement API not disconnected");
+            assert.deepEqual(dialogs, [], "no fallback modal for replaced session");
+            assert.equal(app.context.AppState.geminiLiveApi, replacementApi);
+        }
+
+        // 4. Pre-resume throw after endSession() or API replacement skips stale api.onErrorMessage and fallback.
+        for (const mode of ["ended-in-try", "replaced-in-try"]) {
+            const app = loadFunctionCalls();
+            let onErrorCalls = 0;
+            const dialogs = [];
+            app.context.AppUI.showModal = (msg) => dialogs.push(msg);
+            app.api.onErrorMessage = () => {
+                onErrorCalls++;
+            };
+            app.context.AppState.liveVideoOutputManager.initMediaSource = () => {
+                if (mode === "ended-in-try") {
+                    app.context.endSession();
+                } else {
+                    app.context.AppState.geminiLiveApi = { disconnect() {} };
+                }
+                throw new Error(`late ${mode}`);
+            };
+            app.context.setAppStatus("connected");
+
+            await assert.doesNotReject(() => app.context.handleSessionResumptionReconnect(), mode);
+
+            assert.equal(onErrorCalls, 0, `${mode}: stale onErrorMessage skipped`);
+            assert.deepEqual(dialogs, [], `${mode}: no stale fallback modal`);
+        }
+
+        // 5. turnBtnClick() with non-writable userTurnActive fails strict write, rolls back activity_start
+        //    via the single bound sendVoiceActivityMessage lookup, keeps #turnBtn 'Start speaking', and shows modal.
+        {
+            const { context, element, api } = loadSession();
+            api.isSetupComplete = true;
+            context.showMicState(true);
+            const activities = [];
+            let sendReads = 0;
+            Object.defineProperty(api, "sendVoiceActivityMessage", {
+                configurable: true,
+                get() {
+                    sendReads++;
+                    if (sendReads > 1) throw new Error("sendVoiceActivityMessage read twice");
+                    return function (active) {
+                        assert.equal(this, api);
+                        activities.push(active);
+                        return true;
+                    };
+                },
+            });
+            Object.defineProperty(context.AppState, "userTurnActive", {
+                configurable: true,
+                writable: false,
+                value: false,
+            });
+            element("turnBtn").textContent = "Start speaking";
+            element("dialogMessage").textContent = "";
+
+            await assert.doesNotReject(() => context.turnBtnClick());
+
+            assert.equal(sendReads, 1, "sendVoiceActivityMessage read once even across rollback");
+            assert.deepEqual(activities, [true, false], "activity_start rolled back with activity_end");
+            assert.equal(context.AppState.userTurnActive, false);
+            assert.equal(context.AppState.turnStarting, false);
+            assert.equal(element("turnBtn").textContent, "Start speaking");
+            assert.match(element("dialogMessage").textContent, /^Could not start speaking: /);
+        }
+
+        // 6. turnBtnClick() when AppState is frozen mid-await during startAudioInput() rolls back activity_start
+        //    and does not flip #turnBtn to 'Done speaking'.
+        {
+            const { context, element, api, mic } = loadSession();
+            api.isSetupComplete = true;
+            context.showMicState(false);
+            const activities = [];
+            api.sendVoiceActivityMessage = (active) => {
+                activities.push(active);
+                return true;
+            };
+            element("turnBtn").textContent = "Start speaking";
+            element("dialogMessage").textContent = "";
+
+            const click = context.turnBtnClick();
+            assert.equal(mic.starts.length, 1, "startAudioInput() awaits mic permission");
+            Object.freeze(context.AppState);
+            mic.starts[0]();
+            await assert.doesNotReject(() => click);
+
+            assert.deepEqual(activities, [true, false], "activity_start rolled back after mid-await freeze");
+            assert.equal(context.AppState.userTurnActive, false);
+            assert.equal(element("turnBtn").textContent, "Start speaking");
+            assert.match(element("dialogMessage").textContent, /^Could not start speaking: /);
+        }
+
+        // 7. turnBtnClick() with a store-then-throw userTurnActive setter rolls back both activity_start
+        //    and the stored userTurnActive flag.
+        {
+            const { context, element, api } = loadSession();
+            api.isSetupComplete = true;
+            context.showMicState(true);
+            const activities = [];
+            api.sendVoiceActivityMessage = (active) => {
+                activities.push(active);
+                return true;
+            };
+            let stored = false;
+            Object.defineProperty(context.AppState, "userTurnActive", {
+                configurable: true,
+                get() {
+                    return stored;
+                },
+                set(v) {
+                    stored = v;
+                    if (v === true) throw new Error("userTurnActive store-then-throw");
+                },
+            });
+            element("turnBtn").textContent = "Start speaking";
+            element("dialogMessage").textContent = "";
+
+            await assert.doesNotReject(() => context.turnBtnClick());
+
+            assert.deepEqual(activities, [true, false], "activity_end sent on store-then-throw");
+            assert.equal(stored, false, "stored userTurnActive rolled back to false");
+            assert.equal(context.AppState.turnStarting, false);
+            assert.equal(element("turnBtn").textContent, "Start speaking");
+            assert.equal(
+                element("dialogMessage").textContent,
+                "Could not start speaking: userTurnActive store-then-throw"
+            );
+        }
+
+        // 8. turnBtnClick() suppresses rollback activity_end and error modal if throwing userTurnActive setter
+        //    superseded turnAttempt (e.g. via endSession()).
+        {
+            const { context, element, api } = loadSession();
+            api.isSetupComplete = true;
+            context.showMicState(true);
+            const activities = [];
+            api.sendVoiceActivityMessage = (active) => {
+                activities.push(active);
+                return true;
+            };
+            Object.defineProperty(context.AppState, "userTurnActive", {
+                configurable: true,
+                get() {
+                    return false;
+                },
+                set(v) {
+                    if (v === true) {
+                        context.AppState.turnAttempt++;
+                        throw new Error("superseded during userTurnActive set");
+                    }
+                },
+            });
+            element("turnBtn").textContent = "Start speaking";
+            element("dialogMessage").textContent = "";
+
+            await assert.doesNotReject(() => context.turnBtnClick());
+
+            assert.deepEqual(activities, [true], "no rollback activity_end for superseded turnAttempt");
+            assert.equal(element("turnBtn").textContent, "Start speaking");
+            assert.equal(element("dialogMessage").textContent, "");
+        }
+
+        // 9. turnBtnClick() rolls back activity_start if reading AppState.turnAttempt throws after sendVoiceActivityMessage(true).
+        {
+            const { context, element, api } = loadSession();
+            api.isSetupComplete = true;
+            context.showMicState(true);
+            const activities = [];
+            let throwOnAttempt = false;
+            let storedAttempt = context.AppState.turnAttempt;
+            Object.defineProperty(context.AppState, "turnAttempt", {
+                configurable: true,
+                get() {
+                    if (throwOnAttempt) throw new Error("turnAttempt get boom");
+                    return storedAttempt;
+                },
+                set(v) {
+                    storedAttempt = v;
+                },
+            });
+            api.sendVoiceActivityMessage = (active) => {
+                activities.push(active);
+                if (active) throwOnAttempt = true;
+                return true;
+            };
+            element("turnBtn").textContent = "Start speaking";
+            element("dialogMessage").textContent = "";
+
+            await assert.doesNotReject(() => context.turnBtnClick());
+
+            assert.deepEqual(activities, [true, false], "activity_start rolled back on post-send turnAttempt throw");
+            assert.equal(context.AppState.userTurnActive, false);
+            assert.equal(element("turnBtn").textContent, "Start speaking");
+            assert.equal(element("dialogMessage").textContent, "Could not start speaking: turnAttempt get boom");
+        }
+
+        // 10. Teardown paths (endUserTurn, endSession, handleSessionResumptionReconnect) keep setUserTurnActive(false)
+        //     best-effort when userTurnActive is non-writable, still resetting #turnBtn to 'Start speaking'.
+        {
+            const { context, element } = loadSession();
+            Object.defineProperty(context.AppState, "userTurnActive", {
+                configurable: true,
+                writable: false,
+                value: true,
+            });
+            element("turnBtn").textContent = "Done speaking";
+            assert.doesNotThrow(() => context.endUserTurn());
+            assert.equal(element("turnBtn").textContent, "Start speaking");
+
+            element("turnBtn").textContent = "Done speaking";
+            assert.doesNotThrow(() => context.endSession());
+            assert.equal(element("turnBtn").textContent, "Start speaking");
+        }
+    } finally {
+        process.off("unhandledRejection", onUnhandled);
+    }
+    assert.deepEqual(unhandled, []);
+});

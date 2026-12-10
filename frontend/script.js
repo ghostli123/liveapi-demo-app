@@ -2464,6 +2464,15 @@ async function handleSessionResumptionReconnect() {
     if (!api) return;
 
     const sessionAtStart = endSessionCount;
+    const isSessionUnended = () => {
+        if (endSessionCount !== sessionAtStart) return false;
+        try {
+            return AppState.geminiLiveApi === api;
+        } catch {
+            // Best effort; still recover the stuck UI if AppState.geminiLiveApi throws.
+            return true;
+        }
+    };
     let resumeFn;
     let resumptionHandle;
     try {
@@ -2500,28 +2509,28 @@ async function handleSessionResumptionReconnect() {
     } catch (error) {
         console.error("Session resumption setup failed:", error);
         const message = `Could not resume the session: ${errorReason(error)}`;
-        let reported = false;
-        try {
-            const onErrorMessage = api.onErrorMessage;
-            if (typeof onErrorMessage === "function") {
-                const result = /** @type {unknown} */ (onErrorMessage.call(api, message));
-                reported = true;
-                if (result && (typeof result === "object" || typeof result === "function")) {
-                    const then = /** @type {{then?: unknown}} */ (result).then;
-                    if (typeof then === "function") {
-                        then.call(result, undefined, (callbackError) => {
-                            console.error("Session resumption error callback rejected:", callbackError);
-                        });
+        if (isSessionUnended()) {
+            try {
+                const onErrorMessage = api.onErrorMessage;
+                if (typeof onErrorMessage === "function") {
+                    const result = /** @type {unknown} */ (onErrorMessage.call(api, message));
+                    if (result && (typeof result === "object" || typeof result === "function")) {
+                        const then = /** @type {{then?: unknown}} */ (result).then;
+                        if (typeof then === "function") {
+                            then.call(result, undefined, (callbackError) => {
+                                console.error("Session resumption error callback rejected:", callbackError);
+                            });
+                        }
                     }
                 }
+            } catch (callbackError) {
+                console.error("Session resumption error callback failed:", callbackError);
             }
-        } catch (callbackError) {
-            console.error("Session resumption error callback failed:", callbackError);
-        }
-        if (!reported) {
-            endSession();
-            runCleanupStep("report resume error in chat", () => newErrorMessage(message));
-            AppUI.showModal(message);
+            if (isSessionUnended()) {
+                endSession();
+                runCleanupStep("report resume error in chat", () => newErrorMessage(message));
+                AppUI.showModal(message);
+            }
         }
         return;
     }
@@ -2534,13 +2543,7 @@ async function handleSessionResumptionReconnect() {
         // throw), end the session and report the failure so the UI never
         // sticks in "connecting".
         console.error("Session resumption failed: ", error);
-        let apiReplaced = false;
-        try {
-            apiReplaced = AppState.geminiLiveApi !== api;
-        } catch {
-            // Best effort; still recover the stuck UI if AppState.geminiLiveApi throws.
-        }
-        if (endSessionCount === sessionAtStart && !apiReplaced) {
+        if (isSessionUnended()) {
             const message = `Could not resume the session: ${errorReason(error)}`;
             endSession();
             runCleanupStep("report resume error in chat", () => newErrorMessage(message));
@@ -3517,12 +3520,15 @@ async function turnBtnClick() {
     }
     let attempt = 0;
     let hasAttempt = false;
+    /** @type {GeminiLiveAPI | null | undefined} */
+    let activeApi = initialApi;
+    /** @type {((active: boolean) => unknown) | null} */
+    let sendVoiceActivityMessage = null;
+    let activityStarted = false;
     try {
         attempt = nextAttempt("turnAttempt");
         hasAttempt = true;
         setAppState("turnStarting", true);
-        /** @type {GeminiLiveAPI | null | undefined} */
-        let api = initialApi;
         if (!isMicOn()) {
             showMicState(true);
             const started = await startAudioInput();
@@ -3530,12 +3536,12 @@ async function turnBtnClick() {
             // the permission prompt; this click no longer owns the turn.
             if (!started || attempt !== AppState.turnAttempt) return;
             // The session may have started resuming during the permission prompt.
-            api = /** @type {GeminiLiveAPI | null | undefined} */ (readProp(AppState, "geminiLiveApi"));
+            activeApi = /** @type {GeminiLiveAPI | null | undefined} */ (readProp(AppState, "geminiLiveApi"));
         }
         // Over WebSocket, audio is sent every audioInterval ms; send what the mic
         // captured before the click first, or it arrives inside the turn.
         runCleanupStep("turnBtnClick recordChunk", () => {
-            if (isWebRtcTransport(api)) return;
+            if (isWebRtcTransport(activeApi)) return;
             const audioInput = AppState.liveAudioInputManager;
             const recordChunk = audioInput?.recordChunk;
             if (audioInput && typeof recordChunk === "function") {
@@ -3544,21 +3550,33 @@ async function turnBtnClick() {
         });
         if (attempt !== AppState.turnAttempt) return;
         let sent = false;
-        if (api) {
-            const sendVoiceActivityMessage = api.sendVoiceActivityMessage;
-            if (typeof sendVoiceActivityMessage === "function") {
-                sent = !!sendVoiceActivityMessage.call(api, true);
+        if (activeApi) {
+            const sendFn = activeApi.sendVoiceActivityMessage;
+            if (typeof sendFn === "function") {
+                sendVoiceActivityMessage = sendFn;
+                sent = !!sendVoiceActivityMessage.call(activeApi, true);
             }
         }
+        if (sent) activityStarted = true;
         if (attempt !== AppState.turnAttempt) return;
         if (!sent) {
             AppUI.showModal(notReadyMessage("speaking"));
             return;
         }
-        setUserTurnActive(true);
+        setAppState("userTurnActive", true);
+        activityStarted = false;
+        AppUI.setText("turnBtn", "Done speaking");
         markUserSpeechStart(); // Also over the model; the server's echo may lag.
     } catch (err) {
         if (hasAttempt && isAttemptSuperseded("turnAttempt", attempt)) return;
+        if (activityStarted) {
+            runCleanupStep("rollback activity_start on turn start failure", () => {
+                if (activeApi && typeof sendVoiceActivityMessage === "function") {
+                    sendVoiceActivityMessage.call(activeApi, false);
+                }
+            });
+            setUserTurnActive(false);
+        }
         console.error("Failed to start speaking turn:", err);
         AppUI.showModal(`Could not start speaking: ${errorReason(err)}`);
     } finally {
