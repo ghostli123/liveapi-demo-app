@@ -4244,9 +4244,11 @@ class G3RtcWebRtcManager {
             iceServers: [{ urls: "stun:stun.l.google.com:19302" }],
         });
         let failed = false;
+        let pcAttempted = false;
         let pcAssigned = false;
         /** @type {RTCDataChannel | null} */
         let createdDataChannel = null;
+        let dataChannelAttempted = false;
         let dataChannelAssigned = false;
         // close() (e.g. Disconnect) or a newer initiateSession() may run while
         // this awaits; stop then instead of touching the newer connection.
@@ -4255,6 +4257,7 @@ class G3RtcWebRtcManager {
         };
 
         try {
+            pcAttempted = true;
             this.pc = pc;
             ensureOpen();
             pcAssigned = true;
@@ -4286,6 +4289,7 @@ class G3RtcWebRtcManager {
             };
 
             createdDataChannel = pc.createDataChannel("g3rtc-media-stats");
+            dataChannelAttempted = true;
             this.dataChannel = createdDataChannel;
             dataChannelAssigned = this.dataChannel === createdDataChannel;
 
@@ -4357,19 +4361,44 @@ class G3RtcWebRtcManager {
             return G3RtcWebRtcManager.applyG3rtcAttributesToSdp(rawSdp, midToGroupId);
         } catch (error) {
             if (!pcAssigned) {
-                try {
-                    if (this.pc === pc) this.pc = null;
-                } catch {
-                    // Best effort; still close the local peer connection below.
+                if (pcAttempted) {
+                    let clearPcField = true;
+                    try {
+                        clearPcField = this.pc === pc;
+                    } catch {
+                        // Best effort: getter threw after assignment, so clear below.
+                    }
+                    if (clearPcField) {
+                        writeTeardownField(() => {
+                            this.pc = null;
+                        });
+                    }
                 }
                 G3RtcWebRtcManager._closeQuietly(pc);
                 throw error;
             }
             if (createdDataChannel && !dataChannelAssigned) {
-                try {
-                    if (this.dataChannel === createdDataChannel) this.dataChannel = null;
-                } catch {
-                    // Best effort; still close the local data channel below.
+                if (dataChannelAttempted) {
+                    let clearDataChannelField = true;
+                    try {
+                        clearDataChannelField = this.dataChannel === createdDataChannel;
+                    } catch {
+                        // Best effort: getter threw after assignment; clear unless a
+                        // replacement peer connection owns the manager.
+                        try {
+                            const currentPc = this.pc;
+                            if (currentPc && currentPc !== pc) {
+                                clearDataChannelField = false;
+                            }
+                        } catch {
+                            // Unreadable pc too; still clear below.
+                        }
+                    }
+                    if (clearDataChannelField) {
+                        writeTeardownField(() => {
+                            this.dataChannel = null;
+                        });
+                    }
                 }
                 G3RtcWebRtcManager._closeQuietly(createdDataChannel);
             }
@@ -4405,41 +4434,42 @@ class G3RtcWebRtcManager {
             }
             if (ownsPc && !pcClosedByClose) {
                 if (createdDataChannel && dataChannelAssigned) {
-                    let stillOwnsDataChannel;
-                    let clearDataChannelField = false;
+                    let stillOwnsDataChannel = true;
+                    let clearDataChannelField = true;
                     try {
                         clearDataChannelField = this.dataChannel === createdDataChannel;
                         stillOwnsDataChannel = clearDataChannelField;
                     } catch {
-                        stillOwnsDataChannel = true;
+                        // Best effort: getter threw after assignment; clear unless a
+                        // replacement peer connection owns the manager, and still close below.
+                        try {
+                            const currentPc = this.pc;
+                            if (currentPc && currentPc !== pc) {
+                                clearDataChannelField = false;
+                            }
+                        } catch {
+                            // Unreadable pc too; still clear below.
+                        }
                     }
                     if (clearDataChannelField) {
-                        try {
+                        writeTeardownField(() => {
                             this.dataChannel = null;
-                        } catch {
-                            // Best effort; still close the local data channel below.
-                        }
+                        });
                     }
                     if (stillOwnsDataChannel) {
                         G3RtcWebRtcManager._closeQuietly(createdDataChannel);
                     }
                 }
-                let stillOwnsPc;
-                let clearPcField = false;
+                let stillOwnsPc = true;
                 try {
-                    clearPcField = this.pc === pc;
-                    stillOwnsPc = clearPcField;
+                    stillOwnsPc = this.pc === pc;
                 } catch {
-                    stillOwnsPc = true;
-                }
-                if (clearPcField) {
-                    try {
-                        this.pc = null;
-                    } catch {
-                        // Best effort; still close the local peer connection below.
-                    }
+                    // Best effort: getter threw after assignment, so clear and close below.
                 }
                 if (stillOwnsPc) {
+                    writeTeardownField(() => {
+                        this.pc = null;
+                    });
                     G3RtcWebRtcManager._closeQuietly(pc);
                 }
             }

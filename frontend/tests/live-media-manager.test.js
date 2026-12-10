@@ -29378,3 +29378,450 @@ test("LiveAudioOutputManager clears unreadable rollback fields and releases stal
         process.off("unhandledRejection", onUnhandled);
     }
 });
+
+test("G3RtcWebRtcManager.initiateSession() clears unreadable pc and dataChannel fields on rollback", async () => {
+    const makeHarness = (hooks = {}) => {
+        const createdPcs = [];
+        const createdChannels = [];
+        class FakeRTCPeerConnection {
+            constructor() {
+                this.closed = 0;
+                this.iceGatheringState = "complete";
+                this.localDescription = { sdp: "v=0\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\na=mid:0" };
+                createdPcs.push(this);
+            }
+            createDataChannel(label) {
+                const dc = {
+                    label,
+                    closed: 0,
+                    close() {
+                        this.closed++;
+                    },
+                };
+                createdChannels.push(dc);
+                if (hooks.onCreateDataChannel) hooks.onCreateDataChannel(dc, this);
+                return dc;
+            }
+            addTransceiver(kind) {
+                if (hooks.onAddTransceiver) hooks.onAddTransceiver(kind, this);
+                return {
+                    mid: kind === "audio" ? "0" : "1",
+                    sender: { replaceTrack: async () => {} },
+                    receiver: { track: { kind, readyState: "live", stop() {} } },
+                };
+            }
+            async setLocalDescription() {
+                if (hooks.onSetLocalDescription) return await hooks.onSetLocalDescription(this);
+            }
+            close() {
+                this.closed++;
+            }
+        }
+        class FakeMediaStream {
+            constructor() {
+                this.id = "remote-stream";
+            }
+            addTrack() {}
+        }
+        const ctx = loadScript("live-media-manager.js", ["G3RtcWebRtcManager"], {
+            RTCPeerConnection: FakeRTCPeerConnection,
+            MediaStream: FakeMediaStream,
+            randomId: () => "group-1",
+            document: { getElementById: () => null },
+            setTimeout,
+            clearTimeout,
+            setInterval,
+            clearInterval,
+            console: { log() {}, warn() {}, error() {} },
+        });
+        return { G3RtcWebRtcManager: ctx.G3RtcWebRtcManager, createdPcs, createdChannels };
+    };
+
+    // 1a. !pcAssigned: store-then-throw pc setter with throwing getter clears backing field and closes pc once.
+    {
+        const { G3RtcWebRtcManager, createdPcs } = makeHarness();
+        const rtc = new G3RtcWebRtcManager(null);
+        let storedPc = null;
+        Object.defineProperty(rtc, "pc", {
+            configurable: true,
+            get() {
+                throw new Error("pc getter boom");
+            },
+            set(v) {
+                storedPc = v;
+                if (v !== null) throw new Error("pc store-then-throw boom");
+            },
+        });
+        await assert.rejects(() => rtc.initiateSession(), /pc store-then-throw boom/);
+        assert.equal(createdPcs.length, 1);
+        assert.equal(createdPcs[0].closed, 1);
+        assert.equal(storedPc, null);
+    }
+
+    // 1b. !pcAssigned: pc stored cleanly, then ensureOpen() throws from pc getter -> clears backing field and closes pc once.
+    {
+        const { G3RtcWebRtcManager, createdPcs } = makeHarness();
+        const rtc = new G3RtcWebRtcManager(null);
+        let storedPc = null;
+        Object.defineProperty(rtc, "pc", {
+            configurable: true,
+            get() {
+                throw new Error("pc getter boom");
+            },
+            set(v) {
+                storedPc = v;
+            },
+        });
+        await assert.rejects(() => rtc.initiateSession(), /pc getter boom/);
+        assert.equal(createdPcs.length, 1);
+        assert.equal(createdPcs[0].closed, 1);
+        assert.equal(storedPc, null);
+    }
+
+    // 1c. !pcAssigned: readable re-entrant replacement pc is preserved while failed pc is closed once.
+    {
+        const { G3RtcWebRtcManager, createdPcs } = makeHarness();
+        const rtc = new G3RtcWebRtcManager(null);
+        const replacementPc = { id: "replacement-pc" };
+        let storedPc = null;
+        let nullWrites = 0;
+        Object.defineProperty(rtc, "pc", {
+            configurable: true,
+            get() {
+                return storedPc;
+            },
+            set(v) {
+                if (v === null) {
+                    nullWrites++;
+                    storedPc = null;
+                    return;
+                }
+                storedPc = replacementPc;
+                throw new Error("pc replaced then threw");
+            },
+        });
+        await assert.rejects(() => rtc.initiateSession(), /pc replaced then threw/);
+        assert.equal(createdPcs.length, 1);
+        assert.equal(createdPcs[0].closed, 1);
+        assert.equal(storedPc, replacementPc);
+        assert.equal(nullWrites, 1); // Only from initial close({ keepLocalMedia: true }).
+    }
+
+    // 1d. !pcAssigned: pc setter throws without storing (readable null) skips redundant null rollback write.
+    {
+        const { G3RtcWebRtcManager, createdPcs } = makeHarness();
+        const rtc = new G3RtcWebRtcManager(null);
+        let nullWritesAfterInitialClose = 0;
+        let sawNonNull = false;
+        Object.defineProperty(rtc, "pc", {
+            configurable: true,
+            get() {
+                return null;
+            },
+            set(v) {
+                if (v !== null) {
+                    sawNonNull = true;
+                    throw new Error("pc no-store boom");
+                }
+                if (sawNonNull) nullWritesAfterInitialClose++;
+            },
+        });
+        await assert.rejects(() => rtc.initiateSession(), /pc no-store boom/);
+        assert.equal(createdPcs.length, 1);
+        assert.equal(createdPcs[0].closed, 1);
+        assert.equal(nullWritesAfterInitialClose, 0);
+    }
+
+    // 2a. !dataChannelAssigned: store-then-throw dataChannel setter with throwing getter when close() does not run
+    //     clears backing field and closes createdDataChannel once.
+    {
+        const { G3RtcWebRtcManager, createdPcs, createdChannels } = makeHarness();
+        const rtc = new G3RtcWebRtcManager(null);
+        let storedDc = null;
+        Object.defineProperty(rtc, "dataChannel", {
+            configurable: true,
+            get() {
+                throw new Error("dc getter boom");
+            },
+            set(v) {
+                storedDc = v;
+                if (v !== null) {
+                    rtc.pc = null;
+                    throw new Error("dc store-then-throw boom");
+                }
+            },
+        });
+        await assert.rejects(() => rtc.initiateSession(), /dc store-then-throw boom/);
+        assert.equal(createdChannels.length, 1);
+        assert.equal(createdChannels[0].closed, 1);
+        assert.equal(createdPcs.length, 1);
+        assert.equal(createdPcs[0].closed, 0);
+        assert.equal(storedDc, null);
+    }
+
+    // 2b. !dataChannelAssigned: dataChannel stored cleanly, then equality read throws from getter -> clears backing field
+    //     and closes both createdDataChannel and pc once.
+    {
+        const { G3RtcWebRtcManager, createdPcs, createdChannels } = makeHarness();
+        const rtc = new G3RtcWebRtcManager(null);
+        let storedDc = null;
+        Object.defineProperty(rtc, "dataChannel", {
+            configurable: true,
+            get() {
+                throw new Error("dc getter boom");
+            },
+            set(v) {
+                storedDc = v;
+            },
+        });
+        await assert.rejects(() => rtc.initiateSession(), /dc getter boom/);
+        assert.equal(createdChannels.length, 1);
+        assert.equal(createdChannels[0].closed, 1);
+        assert.equal(createdPcs.length, 1);
+        assert.equal(createdPcs[0].closed, 1);
+        assert.equal(storedDc, null);
+        assert.equal(rtc.pc, null);
+    }
+
+    // 2c. !dataChannelAssigned: readable re-entrant replacement dataChannel is preserved.
+    {
+        const { G3RtcWebRtcManager, createdPcs, createdChannels } = makeHarness();
+        const rtc = new G3RtcWebRtcManager(null);
+        const replacementPc = { id: "replacement-pc", close() {} };
+        const replacementDc = { id: "replacement-dc", close() {} };
+        let storedDc = null;
+        Object.defineProperty(rtc, "dataChannel", {
+            configurable: true,
+            get() {
+                return storedDc;
+            },
+            set(v) {
+                if (v === null) {
+                    storedDc = null;
+                    return;
+                }
+                rtc.pc = replacementPc;
+                storedDc = replacementDc;
+                throw new Error("dc replaced then threw");
+            },
+        });
+        await assert.rejects(() => rtc.initiateSession(), /dc replaced then threw/);
+        assert.equal(createdChannels.length, 1);
+        assert.equal(createdChannels[0].closed, 1);
+        assert.equal(createdPcs.length, 1);
+        assert.equal(createdPcs[0].closed, 0);
+        assert.equal(rtc.pc, replacementPc);
+        assert.equal(storedDc, replacementDc);
+    }
+
+    // 2d. !dataChannelAssigned: when a replacement peer connection owns rtc.pc and dataChannel getter throws,
+    //     preserve the replacement session's unreadable dataChannel while still closing createdDataChannel once.
+    {
+        let rtc;
+        let breakDcGetter = false;
+        let storedDc = null;
+        const replacementPc = { id: "replacement-pc" };
+        const replacementDc = { id: "replacement-dc" };
+        const { G3RtcWebRtcManager, createdPcs, createdChannels } = makeHarness({
+            onSetLocalDescription() {
+                rtc.pc = replacementPc;
+                storedDc = replacementDc;
+                breakDcGetter = true;
+                throw new Error("sld fail after replacement");
+            },
+        });
+        rtc = new G3RtcWebRtcManager(null);
+        Object.defineProperty(rtc, "dataChannel", {
+            configurable: true,
+            get() {
+                if (breakDcGetter) throw new Error("dc getter broke");
+                return null; // Non-storing behavior during initial assignment -> dataChannelAssigned === false.
+            },
+            set(v) {
+                if (breakDcGetter) storedDc = v;
+            },
+        });
+        await assert.rejects(() => rtc.initiateSession(), /sld fail after replacement/);
+        assert.equal(createdChannels.length, 1);
+        assert.equal(createdChannels[0].closed, 1);
+        assert.equal(createdPcs.length, 1);
+        assert.equal(createdPcs[0].closed, 0);
+        assert.equal(rtc.pc, replacementPc);
+        assert.equal(storedDc, replacementDc);
+    }
+
+    // 3a. !pcClosedByClose fallback: throwing pc and dataChannel getters after assignment still clear both backing fields
+    //     and close both handles once when prototype.close throws.
+    {
+        let breakGetters = false;
+        const { G3RtcWebRtcManager, createdPcs, createdChannels } = makeHarness({
+            onAddTransceiver() {
+                breakGetters = true;
+                throw new Error("addTransceiver boom");
+            },
+        });
+        const origProtoClose = G3RtcWebRtcManager.prototype.close;
+        let initialCloseDone = false;
+        G3RtcWebRtcManager.prototype.close = function (...args) {
+            if (!initialCloseDone) {
+                initialCloseDone = true;
+                return origProtoClose.apply(this, args);
+            }
+            throw new Error("proto close boom");
+        };
+        const rtc = new G3RtcWebRtcManager(null);
+        let storedPc = null;
+        let storedDc = null;
+        Object.defineProperty(rtc, "pc", {
+            configurable: true,
+            get() {
+                if (breakGetters) throw new Error("pc getter broke");
+                return storedPc;
+            },
+            set(v) {
+                storedPc = v;
+            },
+        });
+        Object.defineProperty(rtc, "dataChannel", {
+            configurable: true,
+            get() {
+                if (breakGetters) throw new Error("dc getter broke");
+                return storedDc;
+            },
+            set(v) {
+                storedDc = v;
+            },
+        });
+        await assert.rejects(() => rtc.initiateSession(), /addTransceiver boom/);
+        assert.equal(createdChannels.length, 1);
+        assert.equal(createdChannels[0].closed, 1);
+        assert.equal(createdPcs.length, 1);
+        assert.equal(createdPcs[0].closed, 1);
+        assert.equal(storedPc, null);
+        assert.equal(storedDc, null);
+    }
+
+    // 3b. !pcClosedByClose fallback: throwing rollback null setters do not block closing both handles or mask error.
+    {
+        let breakAccessors = false;
+        const { G3RtcWebRtcManager, createdPcs, createdChannels } = makeHarness({
+            onAddTransceiver() {
+                breakAccessors = true;
+                throw new Error("addTransceiver setter boom");
+            },
+        });
+        const origProtoClose = G3RtcWebRtcManager.prototype.close;
+        let initialCloseDone = false;
+        G3RtcWebRtcManager.prototype.close = function (...args) {
+            if (!initialCloseDone) {
+                initialCloseDone = true;
+                return origProtoClose.apply(this, args);
+            }
+            throw new Error("proto close boom");
+        };
+        const rtc = new G3RtcWebRtcManager(null);
+        let storedPc = null;
+        let storedDc = null;
+        Object.defineProperty(rtc, "pc", {
+            configurable: true,
+            get() {
+                if (breakAccessors) throw new Error("pc getter broke");
+                return storedPc;
+            },
+            set(v) {
+                if (breakAccessors && v === null) throw new Error("pc null setter boom");
+                storedPc = v;
+            },
+        });
+        Object.defineProperty(rtc, "dataChannel", {
+            configurable: true,
+            get() {
+                if (breakAccessors) throw new Error("dc getter broke");
+                return storedDc;
+            },
+            set(v) {
+                if (breakAccessors && v === null) throw new Error("dc null setter boom");
+                storedDc = v;
+            },
+        });
+        await assert.rejects(() => rtc.initiateSession(), /addTransceiver setter boom/);
+        assert.equal(createdChannels.length, 1);
+        assert.equal(createdChannels[0].closed, 1);
+        assert.equal(createdPcs.length, 1);
+        assert.equal(createdPcs[0].closed, 1);
+    }
+
+    // 3c. !pcClosedByClose fallback: readable replacement pc/dataChannel set by throwing close() are preserved.
+    {
+        const { G3RtcWebRtcManager, createdPcs, createdChannels } = makeHarness({
+            onAddTransceiver() {
+                throw new Error("addTransceiver replaced boom");
+            },
+        });
+        const replacementPc = { id: "replacement-pc" };
+        const replacementDc = { id: "replacement-dc" };
+        const origProtoClose = G3RtcWebRtcManager.prototype.close;
+        let initialCloseDone = false;
+        G3RtcWebRtcManager.prototype.close = function (...args) {
+            if (!initialCloseDone) {
+                initialCloseDone = true;
+                return origProtoClose.apply(this, args);
+            }
+            this.pc = replacementPc;
+            this.dataChannel = replacementDc;
+            throw new Error("proto close replaced then threw");
+        };
+        const rtc = new G3RtcWebRtcManager(null);
+        await assert.rejects(() => rtc.initiateSession(), /addTransceiver replaced boom/);
+        assert.equal(createdChannels.length, 1);
+        assert.equal(createdChannels[0].closed, 0);
+        assert.equal(createdPcs.length, 1);
+        assert.equal(createdPcs[0].closed, 0);
+        assert.equal(rtc.pc, replacementPc);
+        assert.equal(rtc.dataChannel, replacementDc);
+    }
+
+    // 3d. !pcClosedByClose fallback: replacement pc set by throwing close() preserves replacement's unreadable dataChannel
+    //     while still closing the failed session's createdDataChannel once.
+    {
+        let breakDcGetter = false;
+        let storedDc = null;
+        const replacementPc = { id: "replacement-pc" };
+        const replacementDc = { id: "replacement-dc" };
+        const { G3RtcWebRtcManager, createdPcs, createdChannels } = makeHarness({
+            onAddTransceiver() {
+                throw new Error("addTransceiver replaced unreadable dc");
+            },
+        });
+        const origProtoClose = G3RtcWebRtcManager.prototype.close;
+        let initialCloseDone = false;
+        G3RtcWebRtcManager.prototype.close = function (...args) {
+            if (!initialCloseDone) {
+                initialCloseDone = true;
+                return origProtoClose.apply(this, args);
+            }
+            this.pc = replacementPc;
+            storedDc = replacementDc;
+            breakDcGetter = true;
+            throw new Error("proto close replaced dc then threw");
+        };
+        const rtc = new G3RtcWebRtcManager(null);
+        Object.defineProperty(rtc, "dataChannel", {
+            configurable: true,
+            get() {
+                if (breakDcGetter) throw new Error("dc getter broke");
+                return storedDc;
+            },
+            set(v) {
+                storedDc = v;
+            },
+        });
+        await assert.rejects(() => rtc.initiateSession(), /addTransceiver replaced unreadable dc/);
+        assert.equal(createdChannels.length, 1);
+        assert.equal(createdChannels[0].closed, 1);
+        assert.equal(createdPcs.length, 1);
+        assert.equal(createdPcs[0].closed, 0);
+        assert.equal(rtc.pc, replacementPc);
+        assert.equal(storedDc, replacementDc);
+    }
+});
