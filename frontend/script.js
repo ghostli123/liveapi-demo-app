@@ -2909,6 +2909,42 @@ const ChatState = {
     savedVideoLinks: [],
 };
 
+// Private fallback tracking for active transcript lines when ChatState or
+// ChatState.transcriptLines is frozen, non-writable, or throws on write.
+const transcriptLinesFallback = {
+    input: { active: false, value: /** @type {HTMLElement | null} */ (null) },
+    output: { active: false, value: /** @type {HTMLElement | null} */ (null) },
+};
+/** @type {{input: HTMLElement | null, output: HTMLElement | null}} */
+const fallbackTranscriptLines = Object.freeze({ input: null, output: null });
+
+/**
+ * Assigns `ChatState.transcriptLines` in strict mode so a frozen `ChatState`
+ * or non-writable property throws instead of silently dropping the update.
+ * @param {{input: HTMLElement | null, output: HTMLElement | null}} lines
+ */
+function setTranscriptLinesObject(lines) {
+    "use strict";
+    ChatState.transcriptLines = lines;
+}
+
+/**
+ * Clears one or both private transcript-line fallback slots once a public write
+ * to `ChatState.transcriptLines` succeeds.
+ * @param {"input"|"output"} [stream]
+ */
+function clearTranscriptLinesFallback(stream) {
+    if (stream) {
+        transcriptLinesFallback[stream].active = false;
+        transcriptLinesFallback[stream].value = null;
+        return;
+    }
+    transcriptLinesFallback.input.active = false;
+    transcriptLinesFallback.input.value = null;
+    transcriptLinesFallback.output.active = false;
+    transcriptLinesFallback.output.value = null;
+}
+
 // Private fallback tracking for saved avatar video links when ChatState or
 // ChatState.savedVideoLinks is frozen/non-writable, plus a WeakSet of links
 // already expired so repeated releaseSavedVideoLinks() calls cannot double-
@@ -3049,8 +3085,27 @@ function newErrorMessage(message) {
 }
 
 /**
+ * Reads the active transcript line for `stream`, preferring the private
+ * fallback when the most recent write to `ChatState.transcriptLines` failed.
+ * @param {{input: HTMLElement | null, output: HTMLElement | null}} lines
+ * @param {"input"|"output"} stream
+ * @returns {HTMLElement | null}
+ */
+function readTranscriptLine(lines, stream) {
+    const entry = transcriptLinesFallback[stream];
+    if (entry.active) {
+        return entry.value;
+    }
+    if (lines === fallbackTranscriptLines) {
+        return null;
+    }
+    return /** @type {HTMLElement | null} */ (readProp(lines, stream, null));
+}
+
+/**
  * Returns `ChatState.transcriptLines` when it is a non-array object, or
  * replaces corrupted values with a fresh `{ input: null, output: null }`.
+ * Falls back to a private sentinel when `ChatState.transcriptLines` cannot be written.
  * @returns {{input: HTMLElement | null, output: HTMLElement | null}}
  */
 function ensureTranscriptLines() {
@@ -3058,41 +3113,55 @@ function ensureTranscriptLines() {
     if (isNonArrayObject(existing)) {
         return /** @type {{input: HTMLElement | null, output: HTMLElement | null}} */ (existing);
     }
-    const fresh = { input: null, output: null };
+    /** @type {{input: HTMLElement | null, output: HTMLElement | null}} */
+    const fresh = {
+        input: transcriptLinesFallback.input.active ? transcriptLinesFallback.input.value : null,
+        output: transcriptLinesFallback.output.active ? transcriptLinesFallback.output.value : null,
+    };
     try {
-        ChatState.transcriptLines = fresh;
+        setTranscriptLinesObject(fresh);
+        clearTranscriptLinesFallback();
+        return fresh;
     } catch {
-        // Ignore unwritable ChatState.transcriptLines.
+        // Keep using private fallback tracking when ChatState.transcriptLines is unwritable.
+        return fallbackTranscriptLines;
     }
-    return fresh;
 }
 
 /**
  * Updates one transcript stream slot, replacing `ChatState.transcriptLines`
- * with a fresh object if the current object is frozen, revoked, or rejects writes.
+ * with a fresh object if the current object is frozen, revoked, or rejects writes,
+ * and storing the slot in `transcriptLinesFallback` if `ChatState` itself rejects writes.
  * @param {{input: HTMLElement | null, output: HTMLElement | null}} lines
  * @param {"input"|"output"} stream
  * @param {HTMLElement | null} line
  */
 function setTranscriptLine(lines, stream, line) {
     "use strict";
-    try {
-        lines[stream] = line;
-        return;
-    } catch {
-        // Fall back to replacing frozen/read-only/revoked transcriptLines below.
+    if (lines !== fallbackTranscriptLines) {
+        try {
+            lines[stream] = line;
+            clearTranscriptLinesFallback(stream);
+            return;
+        } catch {
+            // Fall back to replacing frozen/read-only/revoked transcriptLines below.
+        }
+        const otherStream = stream === "input" ? "output" : "input";
+        const otherLine = readTranscriptLine(lines, otherStream);
+        /** @type {{input: HTMLElement | null, output: HTMLElement | null}} */
+        const fresh = { input: null, output: null };
+        fresh[otherStream] = otherLine;
+        fresh[stream] = line;
+        try {
+            ChatState.transcriptLines = fresh;
+            clearTranscriptLinesFallback();
+            return;
+        } catch (error) {
+            console.error("Failed to update transcript line state:", error);
+        }
     }
-    const otherStream = stream === "input" ? "output" : "input";
-    const otherLine = /** @type {HTMLElement | null} */ (readProp(lines, otherStream, null));
-    /** @type {{input: HTMLElement | null, output: HTMLElement | null}} */
-    const fresh = { input: null, output: null };
-    fresh[otherStream] = otherLine;
-    fresh[stream] = line;
-    try {
-        ChatState.transcriptLines = fresh;
-    } catch (error) {
-        console.error("Failed to update transcript line state:", error);
-    }
+    transcriptLinesFallback[stream].active = true;
+    transcriptLinesFallback[stream].value = line;
 }
 
 /**
@@ -3114,7 +3183,7 @@ function appendTranscript(stream, text, options = {}) {
         }
     }
     const lines = ensureTranscriptLines();
-    let line = /** @type {HTMLElement | null} */ (readProp(lines, stream, null));
+    let line = readTranscriptLine(lines, stream);
     let connected = false;
     if (line) {
         try {

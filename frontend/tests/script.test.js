@@ -26008,3 +26008,206 @@ test('setAppStatus("disconnected") and releaseSavedVideoLinks() guard frozen/unw
         assert.equal(secondLink.textContent, "part 2 (expired)");
     }
 });
+
+test("appendTranscript() and closeTranscriptLine() maintain fallback tracking when ChatState and transcriptLines are frozen or unwritable", () => {
+    const makeTranscriptApp = () => {
+        const errors = [];
+        const lines = [];
+        const { context, element } = loadApp({
+            console: {
+                error: (...args) => errors.push(args),
+                warn() {},
+                log() {},
+            },
+        });
+        element("text-chat").appendChild = (node) => {
+            node.isConnected = true;
+            lines.push(node);
+            return node;
+        };
+        return { context, lines, errors };
+    };
+
+    // 1. Initially frozen ChatState + ChatState.transcriptLines stream fragments into one line per
+    //    stream, honor closeTranscriptLine() per stream, and start a fresh line when disconnected.
+    {
+        const { context, lines, errors } = makeTranscriptApp();
+        Object.freeze(context.ChatState.transcriptLines);
+        Object.freeze(context.ChatState);
+
+        assert.doesNotThrow(() => context.appendTranscript("output", "Hello"));
+        assert.doesNotThrow(() => context.appendTranscript("output", " world"));
+        assert.doesNotThrow(() => context.appendTranscript("input", "Hi"));
+        assert.doesNotThrow(() => context.appendTranscript("input", " there"));
+        assert.deepEqual(
+            lines.map((l) => l.textContent),
+            ["Gemini: Hello world", "You: Hi there"]
+        );
+
+        assert.doesNotThrow(() => context.closeTranscriptLine("output"));
+        assert.doesNotThrow(() => context.appendTranscript("input", "!"));
+        assert.doesNotThrow(() => context.appendTranscript("output", "Turn 2."));
+        assert.doesNotThrow(() => context.appendTranscript("output", "Next"));
+        assert.deepEqual(
+            lines.map((l) => l.textContent),
+            ["Gemini: Hello world", "You: Hi there!", "Gemini: Turn 2. Next"]
+        );
+
+        // Disconnected fallback line starts a new bubble and updates fallback for subsequent chunks.
+        lines[2].isConnected = false;
+        assert.doesNotThrow(() => context.appendTranscript("output", "After clear"));
+        assert.doesNotThrow(() => context.appendTranscript("output", " ok"));
+        assert.deepEqual(
+            lines.map((l) => l.textContent),
+            ["Gemini: Hello world", "You: Hi there!", "Gemini: Turn 2. Next", "Gemini: After clear ok"]
+        );
+        assert.ok(errors.length > 0);
+    }
+
+    // 2. Frozen after Turn 1: open lines continue streaming until closed, closeTranscriptLine()
+    //    clears the slot in fallback so Turn 2 starts a new bubble instead of appending onto Turn 1.
+    {
+        const { context, lines } = makeTranscriptApp();
+        context.appendTranscript("input", "User 1");
+        context.appendTranscript("output", "Turn 1.");
+        Object.freeze(context.ChatState.transcriptLines);
+        Object.freeze(context.ChatState);
+
+        context.appendTranscript("output", "More.");
+        assert.deepEqual(
+            lines.map((l) => l.textContent),
+            ["You: User 1", "Gemini: Turn 1. More."]
+        );
+
+        assert.doesNotThrow(() => context.closeTranscriptLine("output"));
+        context.appendTranscript("input", " still");
+        context.appendTranscript("output", "Turn 2.");
+        context.appendTranscript("output", "Done.");
+        assert.deepEqual(
+            lines.map((l) => l.textContent),
+            ["You: User 1 still", "Gemini: Turn 1. More.", "Gemini: Turn 2. Done."]
+        );
+
+        assert.doesNotThrow(() => context.closeTranscriptLine("input"));
+        context.appendTranscript("input", "User 2");
+        assert.deepEqual(
+            lines.map((l) => l.textContent),
+            ["You: User 1 still", "Gemini: Turn 1. More.", "Gemini: Turn 2. Done.", "You: User 2"]
+        );
+    }
+
+    // 3. Corrupted ChatState.transcriptLines (null, array, revoked Proxy) on frozen ChatState,
+    //    and throwing getter+setter, keep streaming fragments on one line and honor closeTranscriptLine().
+    for (const [label, corrupt] of [
+        [
+            "null-frozen",
+            (ctx) => {
+                ctx.ChatState.transcriptLines = null;
+                Object.freeze(ctx.ChatState);
+            },
+        ],
+        [
+            "array-nonwritable",
+            (ctx) => {
+                Object.defineProperty(ctx.ChatState, "transcriptLines", {
+                    configurable: true,
+                    writable: false,
+                    value: [],
+                });
+            },
+        ],
+        [
+            "revoked-frozen",
+            (ctx) => {
+                const rev = Proxy.revocable({ input: null, output: null }, {});
+                rev.revoke();
+                ctx.ChatState.transcriptLines = rev.proxy;
+                Object.freeze(ctx.ChatState);
+            },
+        ],
+        [
+            "throwing-accessor",
+            (ctx) => {
+                Object.defineProperty(ctx.ChatState, "transcriptLines", {
+                    configurable: true,
+                    get() {
+                        throw new Error("transcriptLines get boom");
+                    },
+                    set() {
+                        throw new Error("transcriptLines set boom");
+                    },
+                });
+            },
+        ],
+    ]) {
+        const { context, lines } = makeTranscriptApp();
+        corrupt(context);
+        assert.doesNotThrow(() => context.appendTranscript("output", "Hello"), `${label} chunk 1`);
+        assert.doesNotThrow(() => context.appendTranscript("output", " world"), `${label} chunk 2`);
+        assert.doesNotThrow(() => context.closeTranscriptLine("output"), `${label} close`);
+        assert.doesNotThrow(() => context.appendTranscript("output", "Turn 2."), `${label} turn 2`);
+        assert.deepEqual(
+            lines.map((l) => l.textContent),
+            ["Gemini: Hello world", "Gemini: Turn 2."],
+            label
+        );
+    }
+
+    // 4. Partially non-writable stream slot on frozen ChatState and recovery once ChatState.transcriptLines
+    //    becomes writable again preserve the fallback stream when synchronizing back to ChatState.
+    {
+        const { context, lines } = makeTranscriptApp();
+        Object.defineProperty(context.ChatState.transcriptLines, "output", {
+            configurable: false,
+            writable: false,
+            value: null,
+        });
+        Object.freeze(context.ChatState);
+
+        context.appendTranscript("input", "In");
+        context.appendTranscript("output", "Out 1");
+        context.appendTranscript("output", " Out 2");
+        assert.ok(context.ChatState.transcriptLines.input);
+        assert.equal(context.ChatState.transcriptLines.output, null);
+        assert.deepEqual(
+            lines.map((l) => l.textContent),
+            ["You: In", "Gemini: Out 1 Out 2"]
+        );
+    }
+    {
+        const { context, lines } = makeTranscriptApp();
+        const keepIn = { isConnected: true, textContent: "You: prior" };
+        const frozenLines = Object.freeze({ input: keepIn, output: null });
+        Object.defineProperty(context.ChatState, "transcriptLines", {
+            configurable: true,
+            writable: false,
+            value: frozenLines,
+        });
+
+        context.appendTranscript("output", "Hello");
+        context.appendTranscript("output", " world");
+        assert.deepEqual(
+            lines.map((l) => l.textContent),
+            ["Gemini: Hello world"]
+        );
+
+        // Once ChatState.transcriptLines becomes writable again, replacing it preserves fallback output.
+        Object.defineProperty(context.ChatState, "transcriptLines", {
+            configurable: true,
+            writable: true,
+            value: frozenLines,
+        });
+        context.closeTranscriptLine("input");
+        assert.equal(Object.isFrozen(context.ChatState.transcriptLines), false);
+        assert.equal(context.ChatState.transcriptLines.input, null);
+        assert.equal(context.ChatState.transcriptLines.output, lines[0]);
+
+        context.appendTranscript("output", "!");
+        assert.deepEqual(
+            lines.map((l) => l.textContent),
+            ["Gemini: Hello world!"]
+        );
+        context.closeTranscriptLine("output");
+        assert.equal(context.ChatState.transcriptLines.output, null);
+    }
+});
