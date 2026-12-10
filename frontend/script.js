@@ -243,6 +243,15 @@ const AppState = {
     videoOwner: null, // Which source claimed the current videoAttempt
 };
 
+// Private fallback values used when AppState is frozen or a tracked property is
+// non-writable / throws on write, so internal transitions do not stall on stale
+// AppState values while staying synchronized whenever writes succeed.
+const AppStateFallback = {
+    turnStarting: { active: false, value: false },
+    isRecording: { active: false, value: false },
+    customVoiceBase64: { active: false, value: "" },
+};
+
 // --- Manager Callbacks ---
 function initApplicationManagers() {
     const api = AppState.geminiLiveApi;
@@ -1597,9 +1606,7 @@ function addBrandedVoice(name, base64) {
 function selectBrandedVoice(selectedValue) {
     const selected = typeof selectedValue === "string" ? selectedValue : AppUI.getValue("voice-dropdown");
     const voice = selected ? BrandedVoices.get(selected) : "";
-    runCleanupStep("set customVoiceBase64", () => {
-        AppState.customVoiceBase64 = typeof voice === "string" ? voice : "";
-    });
+    writeAppStateWithFallback("customVoiceBase64", typeof voice === "string" ? voice : "", "set customVoiceBase64");
 }
 
 // --- Custom avatar image ---
@@ -3348,6 +3355,47 @@ function runCleanupStep(label, step) {
 function setAppState(key, value) {
     "use strict";
     AppState[key] = value;
+    if (Object.prototype.hasOwnProperty.call(AppStateFallback, key)) {
+        AppStateFallback[/** @type {keyof typeof AppStateFallback} */ (key)].active = false;
+    }
+}
+
+/**
+ * Writes a tracked `AppState` field in strict mode, storing the value in
+ * `AppStateFallback` if `AppState` is frozen, non-writable, or throws on write.
+ * @template {keyof typeof AppStateFallback} K
+ * @param {K} key
+ * @param {(typeof AppState)[K]} value
+ * @param {string} label - Short step name for error logs.
+ * @returns {boolean} True when the write succeeded on `AppState`.
+ */
+function writeAppStateWithFallback(key, value, label) {
+    try {
+        setAppState(key, value);
+        return true;
+    } catch (error) {
+        console.error(`Cleanup step failed (${label}):`, error);
+        const entry = /** @type {{ active: boolean, value: unknown }} */ (AppStateFallback[key]);
+        entry.active = true;
+        entry.value = value;
+        return false;
+    }
+}
+
+/**
+ * Reads a tracked `AppState` field, preferring `AppStateFallback` when the most
+ * recent write to `AppState[key]` failed.
+ * @template {keyof typeof AppStateFallback} K
+ * @param {K} key
+ * @param {(typeof AppState)[K]} defaultValue
+ * @returns {(typeof AppState)[K]}
+ */
+function readAppStateWithFallback(key, defaultValue) {
+    const entry = AppStateFallback[key];
+    if (entry.active) {
+        return /** @type {(typeof AppState)[K]} */ (entry.value);
+    }
+    return /** @type {(typeof AppState)[K]} */ (readProp(AppState, key, defaultValue));
 }
 
 /**
@@ -3528,9 +3576,7 @@ function cancelTurnStart() {
     runCleanupStep("increment turnAttempt", () => {
         AppState.turnAttempt++;
     });
-    runCleanupStep("clear turnStarting", () => {
-        AppState.turnStarting = false;
-    });
+    writeAppStateWithFallback("turnStarting", false, "clear turnStarting");
 }
 
 async function turnBtnClick() {
@@ -3538,7 +3584,7 @@ async function turnBtnClick() {
         endUserTurn();
         return;
     }
-    if (readProp(AppState, "turnStarting")) return; // Already waiting for the microphone.
+    if (readAppStateWithFallback("turnStarting", false)) return; // Already waiting for the microphone.
     const initialApi = /** @type {GeminiLiveAPI | null | undefined} */ (readProp(AppState, "geminiLiveApi"));
     if (!initialApi || !readProp(initialApi, "isSetupComplete")) {
         AppUI.showModal(notReadyMessage("speaking"));
@@ -3607,9 +3653,7 @@ async function turnBtnClick() {
         AppUI.showModal(`Could not start speaking: ${errorReason(err)}`);
     } finally {
         if (hasAttempt && !isAttemptSuperseded("turnAttempt", attempt)) {
-            runCleanupStep("clear turnStarting", () => {
-                AppState.turnStarting = false;
-            });
+            writeAppStateWithFallback("turnStarting", false, "clear turnStarting");
         }
     }
 }
@@ -4610,7 +4654,7 @@ function connectBtnClick() {
             AppUI.getValue("startSensitivity"),
             AppUI.getValue("endSensitivity")
         );
-        api.setCustomVoice(AppState.customVoiceBase64);
+        api.setCustomVoice(readAppStateWithFallback("customVoiceBase64", ""));
         const rawCustomAvatar = readProp(AppState, "customAvatar");
         const customAvatar = isNonArrayObject(rawCustomAvatar) ? rawCustomAvatar : null;
         const avatarImage = customAvatar ? readProp(customAvatar, "image", "") : "";
@@ -4787,9 +4831,7 @@ function abandonActiveRecording() {
     runCleanupStep("bump recordingAttempt", () => {
         AppState.recordingAttempt++;
     });
-    runCleanupStep("clear isRecording", () => {
-        AppState.isRecording = false;
-    });
+    writeAppStateWithFallback("isRecording", false, "clear isRecording");
     const cancel = /** @type {(() => void) | null | undefined} */ (readProp(AppState, "cancelRecording"));
     runCleanupStep("clear cancelRecording", () => {
         AppState.cancelRecording = null;
@@ -4927,7 +4969,7 @@ function closeModal() {
 }
 
 async function handleRecordClick() {
-    if (readProp(AppState, "isRecording")) {
+    if (readAppStateWithFallback("isRecording", false)) {
         // The take is saved under the name it started with, so Stop works
         // even if the name box has since been cleared.
         const startTime = readProp(AppState, "recordingStartTime");
@@ -5006,7 +5048,7 @@ async function handleRecordClick() {
                 if (
                     cancelled ||
                     isAttemptSuperseded("recordingAttempt", attempt) ||
-                    !readProp(AppState, "isRecording")
+                    !readAppStateWithFallback("isRecording", false)
                 ) {
                     return;
                 }
@@ -5036,6 +5078,7 @@ async function handleRecordClick() {
             setAppState("cleanupRecording", cleanupTake);
             cancel = () => {
                 cancelled = true;
+                if (cleanedUp) return;
                 try {
                     activeRecorder.stop();
                 } catch (error) {
@@ -5075,7 +5118,7 @@ async function handleRecordClick() {
                 // Stop and the sample limit end the take through stopRecording();
                 // otherwise the microphone's track ended (unplugged, or access
                 // turned off) and the recorder stopped by itself.
-                const micEnded = Boolean(readProp(AppState, "isRecording"));
+                const micEnded = Boolean(readAppStateWithFallback("isRecording", false));
                 if (micEnded) showRecordingProcessing();
                 const takenChunks = chunks.splice(0);
                 try {
@@ -5148,9 +5191,7 @@ async function handleRecordClick() {
             }
             const superseded = hasAttempt && isAttemptSuperseded("recordingAttempt", attempt);
             if (hasAttempt && !superseded) {
-                runCleanupStep("clear isRecording", () => {
-                    AppState.isRecording = false;
-                });
+                writeAppStateWithFallback("isRecording", false, "clear isRecording");
             }
             if (superseded) return;
             if (recorderStarted) resetRecordButton();
@@ -5202,7 +5243,7 @@ function stopRecording() {
         : /** @type {(() => void) | null | undefined} */ (readProp(AppState, "cleanupRecording"));
     const hadActiveTake =
         !hasStopError &&
-        (Boolean(readProp(AppState, "isRecording")) ||
+        (Boolean(readAppStateWithFallback("isRecording", false)) ||
             cleanup !== null ||
             readProp(AppState, "cancelRecording") !== null);
     const shouldReport = hasStopError || hadActiveTake;
@@ -5213,9 +5254,7 @@ function stopRecording() {
     runCleanupStep("bump recordingAttempt", () => {
         AppState.recordingAttempt++;
     });
-    runCleanupStep("clear isRecording", () => {
-        AppState.isRecording = false;
-    });
+    writeAppStateWithFallback("isRecording", false, "clear isRecording");
     if (hasStopError) {
         cleanupActiveRecording(recorder);
     } else if (hadActiveTake) {
@@ -5229,9 +5268,7 @@ function stopRecording() {
 
 /** The take is over; its onstop handler is processing it. */
 function showRecordingProcessing() {
-    runCleanupStep("clear isRecording", () => {
-        AppState.isRecording = false;
-    });
+    writeAppStateWithFallback("isRecording", false, "clear isRecording");
     runCleanupStep("disable recordButton", () => AppUI.setDisabled("recordButton", true));
     runCleanupStep("set processing recordStatus", () => AppUI.setText("recordStatus", "Processing recorded sample..."));
     runCleanupStep("show processingSpinner", () => AppUI.setHidden("processingSpinner", false));

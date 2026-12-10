@@ -25356,3 +25356,414 @@ test("cleanupActiveRecording() and handleRecordClick() clear unreadable and stor
         assert.equal(abandonRec, null, "abandonActiveRecording() clears unreadable mediaRecorder on throwing second read");
     }
 });
+
+test("AppStateFallback guards frozen/non-writable turnStarting, isRecording, and customVoiceBase64 transitions", async () => {
+    const unhandled = [];
+    const onUnhandled = (err) => unhandled.push(err);
+    process.on("unhandledRejection", onUnhandled);
+    try {
+        // 1a. turnBtnClick(): AppState freezing mid-startAudioInput() clears fallback turnStarting in finally
+        //     so subsequent turnBtnClick() calls do not silently deadlock.
+        {
+            const errors = [];
+            const { context, element, api, mic } = loadSession({
+                console: { error: (...args) => errors.push(args.join(" ")), warn() {}, log() {} },
+            });
+            api.isSetupComplete = true;
+            context.showMicState(false);
+            const activities = [];
+            api.sendVoiceActivityMessage = (active) => {
+                activities.push(active);
+                return true;
+            };
+            element("dialogMessage").textContent = "";
+
+            const click1 = context.turnBtnClick();
+            assert.equal(mic.starts.length, 1);
+            assert.equal(context.AppState.turnStarting, true);
+            Object.freeze(context.AppState);
+            mic.starts[0]();
+            await assert.doesNotReject(() => click1);
+
+            assert.deepEqual(activities, [true, false], "click1 rolled back activity_start");
+            assert.match(element("dialogMessage").textContent, /^Could not start speaking: /);
+            assert.ok(errors.some((line) => line.includes("clear turnStarting")));
+
+            // Clear the dialog and click again: must not silently return at the turnStarting guard.
+            element("dialogMessage").textContent = "";
+            await assert.doesNotReject(() => context.turnBtnClick());
+            assert.match(
+                element("dialogMessage").textContent,
+                /^Could not start speaking: /,
+                "subsequent turnBtnClick() must not silently deadlock when AppState.turnStarting is frozen true"
+            );
+        }
+
+        // 1b. turnBtnClick(): throwing set(false) on turnStarting activates fallback false so a second turn
+        //     can start cleanly and re-sync on setAppState("turnStarting", true).
+        {
+            const { context, api } = loadSession();
+            api.isSetupComplete = true;
+            context.showMicState(true);
+            const activities = [];
+            api.sendVoiceActivityMessage = (active) => {
+                activities.push(active);
+                return true;
+            };
+            let stored = false;
+            Object.defineProperty(context.AppState, "turnStarting", {
+                configurable: true,
+                get() {
+                    return stored;
+                },
+                set(v) {
+                    if (v === false) throw new Error("turnStarting clear boom");
+                    stored = v;
+                },
+            });
+
+            await assert.doesNotReject(() => context.turnBtnClick());
+            assert.deepEqual(activities, [true]);
+            assert.equal(stored, true, "backing property stayed stale true when clear threw");
+
+            context.endUserTurn();
+            assert.deepEqual(activities, [true, false]);
+
+            await assert.doesNotReject(() => context.turnBtnClick());
+            assert.deepEqual(activities, [true, false, true], "second turn started instead of deadlocking");
+        }
+
+        // 1c. cancelTurnStart() clears fallback turnStarting when non-writable, and re-syncs once writable again.
+        {
+            const { context, element, api } = loadSession();
+            api.isSetupComplete = true;
+            context.showMicState(true);
+            const activities = [];
+            api.sendVoiceActivityMessage = (active) => {
+                activities.push(active);
+                return true;
+            };
+            Object.defineProperty(context.AppState, "turnStarting", {
+                configurable: true,
+                writable: false,
+                value: true,
+            });
+
+            context.cancelTurnStart();
+
+            // While still non-writable, turnBtnClick() does not silently return; it hits strict setAppState().
+            element("dialogMessage").textContent = "";
+            await assert.doesNotReject(() => context.turnBtnClick());
+            assert.match(element("dialogMessage").textContent, /^Could not start speaking: /);
+
+            // Once writable again, turnBtnClick() succeeds and re-syncs AppState.turnStarting.
+            Object.defineProperty(context.AppState, "turnStarting", {
+                configurable: true,
+                writable: true,
+                value: false,
+            });
+            element("dialogMessage").textContent = "";
+            await assert.doesNotReject(() => context.turnBtnClick());
+            assert.deepEqual(activities, [true]);
+            assert.equal(context.AppState.turnStarting, false);
+            assert.equal(element("dialogMessage").textContent, "");
+        }
+
+        // 2a. showRecordingProcessing() & selectBrandedVoice() on frozen AppState: normal Stop does not
+        //     falsely report an unplugged mic, late limitTimer/Stop clicks do not re-stop, and connectBtnClick()
+        //     sends the newly created branded voice via fallback customVoiceBase64.
+        {
+            let nowMs = 1000;
+            let stopCalls = 0;
+            const customVoicesSent = [];
+            const devices = fakeRecordingDevices({ deferStop: true });
+            const origMediaRecorder = devices.globals.MediaRecorder;
+            class CountingRecorder extends origMediaRecorder {
+                stop() {
+                    stopCalls++;
+                    super.stop();
+                }
+            }
+            const { context, element } = loadApp({
+                ...devices.globals,
+                MediaRecorder: CountingRecorder,
+                Blob,
+                FileReader: FakeFileReader,
+                OfflineAudioContext: fakeOfflineAudioContext(12),
+                performance: { now: () => nowMs },
+                getAvatarVideoElement: () => null,
+                GeminiLiveAPI: class extends FakeGeminiLiveAPI {
+                    constructor(...args) {
+                        super(...args);
+                        this.setTransportMode = () => {};
+                        this.setModel = () => {};
+                        this.setTranscript = () => {};
+                        this.setResumption = () => {};
+                        this.setBitrates = () => {};
+                        this.setVoice = () => {};
+                        this.setVad = () => {};
+                        this.setCustomVoice = (voice) => customVoicesSent.push(voice);
+                        this.setCustomizedAvatar = () => {};
+                        this.setFunctionCall = () => {};
+                        this.setProactiveVideo = () => {};
+                        this.setS2ST = () => {};
+                        this.setLocation = () => {};
+                        this.setApiHost = () => {};
+                        this.connect = () => Promise.resolve();
+                    }
+                },
+            });
+            element("transportMode").value = "websocket";
+            context.openModal();
+            element("newVoiceName").value = "FrozenStopVoice";
+
+            const startP = context.handleRecordClick();
+            devices.prompts[0].grant();
+            await startP;
+            assert.equal(context.AppState.isRecording, true);
+
+            // Freeze AppState after recording starts, then click Stop normally at 12 s.
+            Object.freeze(context.AppState);
+            nowMs = 13000;
+            await context.handleRecordClick();
+            assert.equal(stopCalls, 1);
+
+            // Late limitTimer firing after showRecordingProcessing() must not call stopRecording() again.
+            assert.equal(devices.timers.length, 1);
+            devices.timers[0].callback();
+            assert.equal(stopCalls, 1, "limitTimer skipped after fallback isRecording cleared");
+
+            // Deliver recorder.onstop and wait for toVoiceSample() + addBrandedVoice().
+            await devices.recorders[0].finishStop();
+            const dialogText = element("dialogMessage").textContent;
+            assert.doesNotMatch(dialogText, /The microphone stopped/, "normal Stop must not report unplugged mic");
+            assert.match(dialogText, /New branded voice "FrozenStopVoice" has been created and selected\./);
+
+            // connectBtnClick() must send the recorded branded voice even though AppState.customVoiceBase64 is frozen "".
+            assert.equal(context.AppState.customVoiceBase64, "");
+            context.connectBtnClick();
+            await Promise.resolve();
+            assert.equal(customVoicesSent.length, 1);
+            assert.ok(typeof customVoicesSent[0] === "string" && customVoicesSent[0].length > 0);
+            const recordedVoice = customVoicesSent[0];
+            assert.equal(recordedVoice, context.BrandedVoices.get("custom-1"));
+
+            // Clicking Record again while AppState is frozen must enter the Start branch (not Stop).
+            element("dialogMessage").textContent = "";
+            element("newVoiceName").value = "SecondTake";
+            await assert.doesNotReject(() => context.handleRecordClick());
+            assert.equal(stopCalls, 1, "must not re-enter Stop branch after fallback isRecording cleared");
+            assert.match(element("dialogMessage").textContent, /^Could not start recording:/);
+        }
+
+        // 2b. Genuine mic unplug (recorder.onstop without stopRecording()) on frozen AppState still reports unplug.
+        {
+            const devices = fakeRecordingDevices({ deferStop: true });
+            const { context, element } = loadApp({
+                ...devices.globals,
+                Blob,
+                FileReader: FakeFileReader,
+                OfflineAudioContext: fakeOfflineAudioContext(12),
+            });
+            context.openModal();
+            element("newVoiceName").value = "FrozenUnplugVoice";
+            const startP = context.handleRecordClick();
+            devices.prompts[0].grant();
+            await startP;
+
+            Object.freeze(context.AppState);
+            await devices.recorders[0].finishStop();
+            assert.match(
+                element("dialogMessage").textContent,
+                /The microphone stopped after 12\.0 s/,
+                "genuine unplug on frozen AppState must still report microphone stopped"
+            );
+        }
+
+        // 2c. stopRecording() error path and abandonActiveRecording() clear fallback isRecording on frozen AppState.
+        for (const action of ["stopError", "abandon"]) {
+            let stopCalls = 0;
+            const devices = fakeRecordingDevices({ deferStop: true });
+            const origMediaRecorder = devices.globals.MediaRecorder;
+            class ThrowingStopRecorder extends origMediaRecorder {
+                stop() {
+                    stopCalls++;
+                    throw new Error("stop fail on frozen");
+                }
+            }
+            const { context, element } = loadApp({
+                ...devices.globals,
+                MediaRecorder: ThrowingStopRecorder,
+            });
+            context.openModal();
+            element("newVoiceName").value = `Frozen-${action}`;
+            const startP = context.handleRecordClick();
+            devices.prompts[0].grant();
+            await startP;
+
+            Object.freeze(context.AppState);
+            if (action === "stopError") {
+                context.stopRecording();
+                assert.equal(stopCalls, 1);
+            } else {
+                context.abandonActiveRecording();
+            }
+
+            // Subsequent handleRecordClick() must see isRecording === false and enter the Start branch.
+            element("dialogMessage").textContent = "";
+            element("newVoiceName").value = "AfterClear";
+            await assert.doesNotReject(() => context.handleRecordClick());
+            assert.match(
+                element("dialogMessage").textContent,
+                /^Could not start recording:/,
+                `action=${action}: fallback isRecording cleared`
+            );
+        }
+
+        // 2d. Throwing set(false) on isRecording (accepting set(true)): Take 1 stops without false unplug notice
+        //     and Take 2 re-syncs cleanly when setAppState("isRecording", true) runs.
+        {
+            let nowMs = 1000;
+            let storedRecording = false;
+            const devices = fakeRecordingDevices({ deferStop: true });
+            const { context, element } = loadApp({
+                ...devices.globals,
+                Blob,
+                FileReader: FakeFileReader,
+                OfflineAudioContext: fakeOfflineAudioContext(11),
+                performance: { now: () => nowMs },
+            });
+            Object.defineProperty(context.AppState, "isRecording", {
+                configurable: true,
+                get() {
+                    return storedRecording;
+                },
+                set(v) {
+                    if (v === false) throw new Error("isRecording clear boom");
+                    storedRecording = v;
+                },
+            });
+
+            context.openModal();
+            element("newVoiceName").value = "Take1";
+            const take1 = context.handleRecordClick();
+            devices.prompts[0].grant();
+            await take1;
+            nowMs = 13000;
+            await context.handleRecordClick();
+            await devices.recorders[0].finishStop();
+            assert.doesNotMatch(element("dialogMessage").textContent, /The microphone stopped/);
+
+            // Take 2: starts normally and detects genuine unplug because setAppState("isRecording", true) re-synced.
+            context.openModal();
+            element("newVoiceName").value = "Take2";
+            const take2 = context.handleRecordClick();
+            devices.prompts[1].grant();
+            await take2;
+            await devices.recorders[1].finishStop();
+            assert.match(element("dialogMessage").textContent, /The microphone stopped after 11\.0 s/);
+        }
+
+        // 3a & 3b. selectBrandedVoice() / addBrandedVoice() / connectBtnClick(): frozen & temporarily non-writable
+        //          customVoiceBase64 uses fallback, updates on dropdown switch to None, and re-syncs when writable again.
+        {
+            const customVoicesSent = [];
+            const errors = [];
+            const makeConnectApp = () =>
+                loadApp({
+                    console: { error: (...args) => errors.push(args.join(" ")), warn() {}, log() {} },
+                    getAvatarVideoElement: () => null,
+                    GeminiLiveAPI: class extends FakeGeminiLiveAPI {
+                        constructor(...args) {
+                            super(...args);
+                            this.setTransportMode = () => {};
+                            this.setModel = () => {};
+                            this.setTranscript = () => {};
+                            this.setResumption = () => {};
+                            this.setBitrates = () => {};
+                            this.setVoice = () => {};
+                            this.setVad = () => {};
+                            this.setCustomVoice = (voice) => customVoicesSent.push(voice);
+                            this.setCustomizedAvatar = () => {};
+                            this.setFunctionCall = () => {};
+                            this.setProactiveVideo = () => {};
+                            this.setS2ST = () => {};
+                            this.setLocation = () => {};
+                            this.setApiHost = () => {};
+                            this.connect = () => Promise.resolve();
+                        }
+                    },
+                });
+
+            // 3a. Frozen AppState: addBrandedVoice() -> connect sends voice; switch to None -> connect sends "".
+            const app1 = makeConnectApp();
+            app1.element("transportMode").value = "websocket";
+            Object.freeze(app1.context.AppState);
+            assert.equal(app1.context.addBrandedVoice("FrozenVoice", "QUFBQQ=="), true);
+            assert.ok(errors.some((line) => line.includes("set customVoiceBase64")));
+            app1.context.connectBtnClick();
+            await Promise.resolve();
+            assert.equal(customVoicesSent.at(-1), "QUFBQQ==");
+
+            app1.element("voice-dropdown").value = "";
+            app1.context.selectBrandedVoice();
+            app1.context.connectBtnClick();
+            await Promise.resolve();
+            assert.equal(customVoicesSent.at(-1), "");
+
+            // 3b. Temporarily non-writable customVoiceBase64 re-syncs once writable again.
+            const app2 = makeConnectApp();
+            app2.element("transportMode").value = "websocket";
+            Object.defineProperty(app2.context.AppState, "customVoiceBase64", {
+                configurable: true,
+                writable: false,
+                value: "",
+            });
+            assert.equal(app2.context.addBrandedVoice("LockedVoice", "QUJD"), true);
+            app2.context.connectBtnClick();
+            await Promise.resolve();
+            assert.equal(customVoicesSent.at(-1), "QUJD");
+
+            Object.defineProperty(app2.context.AppState, "customVoiceBase64", {
+                configurable: true,
+                writable: true,
+                value: "",
+            });
+            assert.equal(app2.context.addBrandedVoice("UnlockedVoice", "RVFG"), true);
+            assert.equal(app2.context.AppState.customVoiceBase64, "RVFG");
+            app2.context.AppState.customVoiceBase64 = "MANUAL";
+            app2.context.connectBtnClick();
+            await Promise.resolve();
+            assert.equal(customVoicesSent.at(-1), "MANUAL");
+
+            // 3c. Throwing getter on customVoiceBase64 falls back to "" in connectBtnClick(), and one-shot getter is read once.
+            const app3 = makeConnectApp();
+            app3.element("transportMode").value = "websocket";
+            Object.defineProperty(app3.context.AppState, "customVoiceBase64", {
+                configurable: true,
+                get() {
+                    throw new Error("customVoiceBase64 get boom");
+                },
+            });
+            app3.context.connectBtnClick();
+            await Promise.resolve();
+            assert.equal(customVoicesSent.at(-1), "");
+
+            let reads = 0;
+            Object.defineProperty(app3.context.AppState, "customVoiceBase64", {
+                configurable: true,
+                get() {
+                    reads++;
+                    return reads === 1 ? "T05F" : "SECOND";
+                },
+            });
+            app3.context.connectBtnClick();
+            await Promise.resolve();
+            assert.equal(reads, 1);
+            assert.equal(customVoicesSent.at(-1), "T05F");
+        }
+    } finally {
+        process.off("unhandledRejection", onUnhandled);
+    }
+    assert.deepEqual(unhandled, []);
+});
