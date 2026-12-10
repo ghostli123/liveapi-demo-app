@@ -31170,3 +31170,502 @@ test("MicLevelMeter, LiveFrameSource, and G3RtcWebRtcManager clear unreadable ti
         assert.equal(failCount, 0, `${mode}: replacement session not failed`);
     }
 });
+
+test("G3RtcWebRtcManager.startMicrophone() and attachVideoStream() clear unreadable fields and sender tracks on rollback/supersede while preserving replacements", async () => {
+    const makeTrack = (kind, id = kind) => ({
+        id,
+        kind,
+        readyState: "live",
+        stopped: 0,
+        addEventListener() {},
+        stop() {
+            this.stopped++;
+            this.readyState = "ended";
+        },
+    });
+    const makeAudioStream = (track) => ({
+        getAudioTracks: () => [track],
+        getTracks: () => [track],
+    });
+
+    // 1a. startMicrophone(): store-then-throw micStream setter + throwing getter clears backing field and stops track.
+    {
+        const track = makeTrack("audio", "a1");
+        const stream = makeAudioStream(track);
+        const { G3RtcWebRtcManager } = loadScript("live-media-manager.js", ["G3RtcWebRtcManager"], {
+            navigator: { mediaDevices: { getUserMedia: async () => stream } },
+            console: { log() {}, warn() {}, error() {} },
+        });
+        const rtc = new G3RtcWebRtcManager(null);
+        let storedMic = null;
+        let throwGet = false;
+        Object.defineProperty(rtc, "micStream", {
+            configurable: true,
+            get() {
+                if (throwGet) throw new Error("micStream getter boom");
+                return storedMic;
+            },
+            set(v) {
+                storedMic = v;
+                if (v) {
+                    throwGet = true;
+                    throw new Error("micStream store-then-throw");
+                }
+            },
+        });
+        await assert.rejects(() => rtc.startMicrophone(), /micStream store-then-throw/);
+        assert.equal(track.stopped, 1);
+        assert.equal(storedMic, null);
+    }
+
+    // 1b. startMicrophone(): throwing micGeneration after assignment + throwing micStream getter clears backing field.
+    {
+        const track = makeTrack("audio", "a2");
+        const stream = makeAudioStream(track);
+        const { G3RtcWebRtcManager } = loadScript("live-media-manager.js", ["G3RtcWebRtcManager"], {
+            navigator: { mediaDevices: { getUserMedia: async () => stream } },
+            console: { log() {}, warn() {}, error() {} },
+        });
+        const rtc = new G3RtcWebRtcManager(null);
+        let storedMic = null;
+        let throwMicGet = false;
+        Object.defineProperty(rtc, "micStream", {
+            configurable: true,
+            get() {
+                if (throwMicGet) throw new Error("micStream getter boom");
+                return storedMic;
+            },
+            set(v) {
+                storedMic = v;
+                if (v) throwMicGet = true;
+            },
+        });
+        let genVal = 0;
+        let genReads = 0;
+        Object.defineProperty(rtc, "micGeneration", {
+            configurable: true,
+            get() {
+                genReads++;
+                // Read 1 stopMicrophone++, Read 2 generation, Read 3 after gUM, Read 4 post-assign.
+                if (genReads >= 4) throw new Error("micGeneration post-assign boom");
+                return genVal;
+            },
+            set(v) {
+                genVal = v;
+            },
+        });
+        await assert.rejects(() => rtc.startMicrophone(), /micGeneration post-assign boom/);
+        assert.equal(track.stopped, 1);
+        assert.equal(storedMic, null);
+    }
+
+    // 1c. startMicrophone(): throwing micStream getter on post-assign read clears backing field and stops track.
+    {
+        const track = makeTrack("audio", "a3");
+        const stream = makeAudioStream(track);
+        const { G3RtcWebRtcManager } = loadScript("live-media-manager.js", ["G3RtcWebRtcManager"], {
+            navigator: { mediaDevices: { getUserMedia: async () => stream } },
+            console: { log() {}, warn() {}, error() {} },
+        });
+        const rtc = new G3RtcWebRtcManager(null);
+        let storedMic = null;
+        let throwMicGet = false;
+        Object.defineProperty(rtc, "micStream", {
+            configurable: true,
+            get() {
+                if (throwMicGet) throw new Error("micStream post-assign getter boom");
+                return storedMic;
+            },
+            set(v) {
+                storedMic = v;
+                if (v) throwMicGet = true;
+            },
+        });
+        await assert.rejects(() => rtc.startMicrophone(), /micStream post-assign getter boom/);
+        assert.equal(track.stopped, 1);
+        assert.equal(storedMic, null);
+    }
+
+    // 1d. startMicrophone(): _replaceTrack() rejection with throwing micStream getter clears backing field.
+    {
+        const track = makeTrack("audio", "a4");
+        const stream = makeAudioStream(track);
+        const { G3RtcWebRtcManager } = loadScript("live-media-manager.js", ["G3RtcWebRtcManager"], {
+            navigator: { mediaDevices: { getUserMedia: async () => stream } },
+            console: { log() {}, warn() {}, error() {} },
+        });
+        const rtc = new G3RtcWebRtcManager(null);
+        let storedMic = null;
+        let throwMicGet = false;
+        Object.defineProperty(rtc, "micStream", {
+            configurable: true,
+            get() {
+                if (throwMicGet) throw new Error("micStream getter boom");
+                return storedMic;
+            },
+            set(v) {
+                storedMic = v;
+            },
+        });
+        rtc.audioSender = {
+            replaceTrack: async (nextTrack) => {
+                if (nextTrack) {
+                    throwMicGet = true;
+                    throw new Error("replaceTrack audio boom");
+                }
+            },
+        };
+        await assert.rejects(() => rtc.startMicrophone(), /replaceTrack audio boom/);
+        assert.equal(track.stopped, 1);
+        assert.equal(storedMic, null);
+    }
+
+    // 1e. startMicrophone(): post-_replaceTrack() direct micGeneration bump or throwing micGeneration getter
+    //     with throwing micStream getter clears backing field, stops track, and clears audioSender.
+    for (const mode of ["direct-bump", "throw-gen"]) {
+        const track = makeTrack("audio", `a5-${mode}`);
+        const stream = makeAudioStream(track);
+        const replaced = [];
+        let resolveReplace;
+        const { G3RtcWebRtcManager } = loadScript("live-media-manager.js", ["G3RtcWebRtcManager"], {
+            navigator: { mediaDevices: { getUserMedia: async () => stream } },
+            console: { log() {}, warn() {}, error() {} },
+        });
+        const rtc = new G3RtcWebRtcManager(null);
+        let storedMic = null;
+        let throwMicGet = false;
+        Object.defineProperty(rtc, "micStream", {
+            configurable: true,
+            get() {
+                if (throwMicGet) throw new Error("micStream getter boom");
+                return storedMic;
+            },
+            set(v) {
+                storedMic = v;
+            },
+        });
+        let genVal = 0;
+        let throwGen = false;
+        Object.defineProperty(rtc, "micGeneration", {
+            configurable: true,
+            get() {
+                if (throwGen) throw new Error("post-replace micGeneration boom");
+                return genVal;
+            },
+            set(v) {
+                genVal = v;
+            },
+        });
+        rtc.audioSender = {
+            replaceTrack(nextTrack) {
+                replaced.push(nextTrack);
+                if (nextTrack === null) return Promise.resolve();
+                return new Promise((resolve) => {
+                    resolveReplace = resolve;
+                });
+            },
+        };
+        const starting = rtc.startMicrophone();
+        await new Promise((r) => setTimeout(r, 0));
+        assert.equal(storedMic, stream);
+        throwMicGet = true;
+        if (mode === "direct-bump") {
+            genVal++;
+            resolveReplace();
+            await assert.doesNotReject(() => starting);
+        } else {
+            throwGen = true;
+            resolveReplace();
+            await assert.rejects(() => starting, /post-replace micGeneration boom/);
+        }
+        assert.equal(track.stopped, 1, `${mode}: track stopped`);
+        assert.equal(storedMic, null, `${mode}: unreadable micStream cleared`);
+        assert.deepEqual(replaced, [null, track, null], `${mode}: audioSender cleared`);
+    }
+
+    // 1f. startMicrophone(): preserves unreadable replacement micStream and audioSender when superseded by
+    //     a newer startMicrophone() call, and preserves a readable external replacement on reject.
+    {
+        const track1 = makeTrack("audio", "a6-1");
+        const track2 = makeTrack("audio", "a6-2");
+        const stream1 = makeAudioStream(track1);
+        const stream2 = makeAudioStream(track2);
+        const streams = [stream1, stream2];
+        const replaced = [];
+        let resolveFirstReplace;
+        const { G3RtcWebRtcManager } = loadScript("live-media-manager.js", ["G3RtcWebRtcManager"], {
+            navigator: { mediaDevices: { getUserMedia: async () => streams.shift() } },
+            console: { log() {}, warn() {}, error() {} },
+        });
+        const rtc = new G3RtcWebRtcManager(null);
+        let storedMic = null;
+        let throwMicGet = false;
+        Object.defineProperty(rtc, "micStream", {
+            configurable: true,
+            get() {
+                if (throwMicGet) throw new Error("micStream getter boom");
+                return storedMic;
+            },
+            set(v) {
+                storedMic = v;
+            },
+        });
+        let callNum = 0;
+        rtc.audioSender = {
+            replaceTrack(nextTrack) {
+                replaced.push(nextTrack);
+                if (nextTrack === null) return Promise.resolve();
+                callNum++;
+                if (callNum === 1) {
+                    return new Promise((resolve) => {
+                        resolveFirstReplace = resolve;
+                    });
+                }
+                return Promise.resolve();
+            },
+        };
+        const first = rtc.startMicrophone("a");
+        await new Promise((r) => setTimeout(r, 0));
+        assert.equal(storedMic, stream1);
+        await rtc.startMicrophone("b");
+        assert.equal(storedMic, stream2);
+        throwMicGet = true;
+        resolveFirstReplace();
+        await assert.doesNotReject(() => first);
+        assert.equal(storedMic, stream2, "newer startMicrophone() micStream preserved");
+        assert.equal(track2.stopped, 0, "newer startMicrophone() track untouched");
+        assert.deepEqual(replaced, [null, track1, null, track2], "newer audioSender not cleared");
+    }
+
+    // 2a. attachVideoStream(): store-then-throw videoTrack setter with throwing getter clears backing field,
+    //     while a throwing setter that did not store preserves an existing readable replacement track.
+    for (const mode of ["store-then-throw-unreadable", "no-store-preserve-existing"]) {
+        const { G3RtcWebRtcManager } = loadScript("live-media-manager.js", ["G3RtcWebRtcManager"], {
+            console: { log() {}, warn() {}, error() {} },
+        });
+        const rtc = new G3RtcWebRtcManager(null);
+        const existingTrack = makeTrack("video", "v-existing");
+        const nextTrack = makeTrack("video", `v-${mode}`);
+        let storedTrack = mode === "no-store-preserve-existing" ? existingTrack : null;
+        let throwGet = false;
+        Object.defineProperty(rtc, "videoTrack", {
+            configurable: true,
+            get() {
+                if (throwGet) throw new Error("videoTrack getter boom");
+                return storedTrack;
+            },
+            set(v) {
+                if (mode === "store-then-throw-unreadable") {
+                    storedTrack = v;
+                    if (v) {
+                        throwGet = true;
+                        throw new Error("vt store-then-throw");
+                    }
+                    return;
+                }
+                if (v) throw new Error("vt non-storing throw");
+                storedTrack = v;
+            },
+        });
+        await assert.rejects(
+            () => rtc.attachVideoStream({ getVideoTracks: () => [nextTrack] }),
+            mode === "store-then-throw-unreadable" ? /vt store-then-throw/ : /vt non-storing throw/
+        );
+        assert.equal(
+            storedTrack,
+            mode === "store-then-throw-unreadable" ? null : existingTrack,
+            `${mode}: expected backing videoTrack`
+        );
+    }
+
+    // 2b. attachVideoStream(): post-assignment videoTrack getter throw and videoGeneration getter throw
+    //     with throwing videoTrack getter both roll back backing videoTrack.
+    for (const mode of ["vt-getter-after-assign", "gen-getter-after-assign"]) {
+        const { G3RtcWebRtcManager } = loadScript("live-media-manager.js", ["G3RtcWebRtcManager"], {
+            console: { log() {}, warn() {}, error() {} },
+        });
+        const rtc = new G3RtcWebRtcManager(null);
+        const track = makeTrack("video", `v2b-${mode}`);
+        let storedTrack = null;
+        let throwTrackGet = false;
+        Object.defineProperty(rtc, "videoTrack", {
+            configurable: true,
+            get() {
+                if (throwTrackGet) throw new Error("vt getter after assign");
+                return storedTrack;
+            },
+            set(v) {
+                storedTrack = v;
+                if (v) throwTrackGet = true;
+            },
+        });
+        if (mode === "gen-getter-after-assign") {
+            let genVal = 0;
+            let throwGen = false;
+            Object.defineProperty(rtc, "videoGeneration", {
+                configurable: true,
+                get() {
+                    if (throwGen) throw new Error("videoGeneration getter boom");
+                    return genVal;
+                },
+                set(v) {
+                    genVal = v;
+                    throwGen = true;
+                },
+            });
+        }
+        await assert.rejects(
+            () => rtc.attachVideoStream({ getVideoTracks: () => [track] }),
+            mode === "vt-getter-after-assign" ? /vt getter after assign/ : /videoGeneration getter boom/
+        );
+        assert.equal(storedTrack, null, `${mode}: unreadable videoTrack rolled back`);
+    }
+
+    // 2c. attachVideoStream(): _replaceTrack() rejection (non-superseded and direct-bump superseded)
+    //     with throwing videoTrack getter clears backing field.
+    for (const mode of ["active-reject", "superseded-reject"]) {
+        const { G3RtcWebRtcManager } = loadScript("live-media-manager.js", ["G3RtcWebRtcManager"], {
+            console: { log() {}, warn() {}, error() {} },
+        });
+        const rtc = new G3RtcWebRtcManager(null);
+        const track = makeTrack("video", `v2c-${mode}`);
+        let storedTrack = null;
+        let throwTrackGet = false;
+        Object.defineProperty(rtc, "videoTrack", {
+            configurable: true,
+            get() {
+                if (throwTrackGet) throw new Error("videoTrack getter boom");
+                return storedTrack;
+            },
+            set(v) {
+                storedTrack = v;
+            },
+        });
+        let rejectReplace;
+        rtc.videoSender = {
+            replaceTrack: () =>
+                new Promise((_, reject) => {
+                    rejectReplace = reject;
+                }),
+        };
+        const attaching = rtc.attachVideoStream({ getVideoTracks: () => [track] });
+        assert.equal(storedTrack, track);
+        throwTrackGet = true;
+        if (mode === "superseded-reject") {
+            rtc.videoGeneration++;
+        }
+        rejectReplace(new Error("replaceTrack video boom"));
+        if (mode === "superseded-reject") {
+            await assert.doesNotReject(() => attaching);
+        } else {
+            await assert.rejects(() => attaching, /replaceTrack video boom/);
+        }
+        assert.equal(storedTrack, null, `${mode}: unreadable videoTrack cleared`);
+    }
+
+    // 2d. attachVideoStream(): post-_replaceTrack() direct videoGeneration bump or throwing videoGeneration getter
+    //     with throwing videoTrack getter clears both backing videoTrack and videoSender.
+    for (const mode of ["direct-bump", "throw-gen"]) {
+        const { G3RtcWebRtcManager } = loadScript("live-media-manager.js", ["G3RtcWebRtcManager"], {
+            console: { log() {}, warn() {}, error() {} },
+        });
+        const rtc = new G3RtcWebRtcManager(null);
+        const track = makeTrack("video", `v2d-${mode}`);
+        const replaced = [];
+        let resolveReplace;
+        let storedTrack = null;
+        let throwTrackGet = false;
+        Object.defineProperty(rtc, "videoTrack", {
+            configurable: true,
+            get() {
+                if (throwTrackGet) throw new Error("videoTrack getter boom");
+                return storedTrack;
+            },
+            set(v) {
+                storedTrack = v;
+            },
+        });
+        let genVal = 0;
+        let throwGen = false;
+        Object.defineProperty(rtc, "videoGeneration", {
+            configurable: true,
+            get() {
+                if (throwGen) throw new Error("post-replace videoGeneration boom");
+                return genVal;
+            },
+            set(v) {
+                genVal = v;
+            },
+        });
+        rtc.videoSender = {
+            replaceTrack(nextTrack) {
+                replaced.push(nextTrack);
+                if (nextTrack === null) return Promise.resolve();
+                return new Promise((resolve) => {
+                    resolveReplace = resolve;
+                });
+            },
+        };
+        const attaching = rtc.attachVideoStream({ getVideoTracks: () => [track] });
+        assert.equal(storedTrack, track);
+        throwTrackGet = true;
+        if (mode === "direct-bump") {
+            genVal++;
+            resolveReplace();
+            await assert.doesNotReject(() => attaching);
+        } else {
+            throwGen = true;
+            resolveReplace();
+            await assert.rejects(() => attaching, /post-replace videoGeneration boom/);
+        }
+        assert.equal(storedTrack, null, `${mode}: unreadable videoTrack cleared`);
+        assert.deepEqual(replaced, [track, null], `${mode}: videoSender cleared`);
+    }
+
+    // 2e. attachVideoStream(): preserves unreadable replacement videoTrack and videoSender when
+    //     superseded by a newer attachVideoStream() call.
+    {
+        const { G3RtcWebRtcManager } = loadScript("live-media-manager.js", ["G3RtcWebRtcManager"], {
+            console: { log() {}, warn() {}, error() {} },
+        });
+        const rtc = new G3RtcWebRtcManager(null);
+        const track1 = makeTrack("video", "v2e-1");
+        const track2 = makeTrack("video", "v2e-2");
+        const replaced = [];
+        let resolveFirstReplace;
+        let callNum = 0;
+        rtc.videoSender = {
+            replaceTrack(nextTrack) {
+                replaced.push(nextTrack);
+                callNum++;
+                if (callNum === 1) {
+                    return new Promise((resolve) => {
+                        resolveFirstReplace = resolve;
+                    });
+                }
+                return Promise.resolve();
+            },
+        };
+        let storedTrack = null;
+        let throwTrackGet = false;
+        Object.defineProperty(rtc, "videoTrack", {
+            configurable: true,
+            get() {
+                if (throwTrackGet) throw new Error("videoTrack getter boom");
+                return storedTrack;
+            },
+            set(v) {
+                storedTrack = v;
+            },
+        });
+        const first = rtc.attachVideoStream({ getVideoTracks: () => [track1] });
+        assert.equal(storedTrack, track1);
+        await rtc.attachVideoStream({ getVideoTracks: () => [track2] });
+        assert.equal(storedTrack, track2);
+        throwTrackGet = true;
+        resolveFirstReplace();
+        await assert.doesNotReject(() => first);
+        assert.equal(storedTrack, track2, "newer attachVideoStream() videoTrack preserved");
+        assert.deepEqual(replaced, [track1, track2], "newer videoSender not cleared");
+    }
+});

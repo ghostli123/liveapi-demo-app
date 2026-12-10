@@ -313,6 +313,7 @@ function writeTeardownField(write) {
  * @param {string} key
  * @param {*} expectedValue
  * @param {(() => boolean)=} canClearOnReadError
+ * @returns {boolean} True when the field matched or was unreadable without replacement.
  */
 function clearOwnedMediaField(target, key, expectedValue, canClearOnReadError) {
     let shouldClear;
@@ -326,6 +327,7 @@ function clearOwnedMediaField(target, key, expectedValue, canClearOnReadError) {
             /** @type {Record<string, unknown>} */ (target)[key] = null;
         });
     }
+    return shouldClear;
 }
 
 /**
@@ -4425,6 +4427,9 @@ class G3RtcWebRtcManager {
         this.remoteStream = null;
         this.micStream = null;
         this.micGeneration = 0;
+        // Internal token distinguishing overlapping startMicrophone() calls
+        // from a direct micGeneration bump.
+        this._micStartToken = 0;
         // Called by close(), which closes pc and drops the senders; wakes
         // pending _replaceTrack() and waitForIceGathering() calls.
         /** @type {Set<() => void>} */
@@ -5050,6 +5055,22 @@ class G3RtcWebRtcManager {
     async startMicrophone(deviceId = null) {
         runWebRtcTeardownMethod(this, "stopMicrophone");
         const generation = this.micGeneration;
+        const micStartToken = (readTeardownField(() => this._micStartToken) || 0) + 1;
+        let micStartTokenStored = false;
+        try {
+            this._micStartToken = micStartToken;
+            micStartTokenStored = true;
+        } catch {
+            // Best effort; fallback ownership checks still guard micStream.
+        }
+        const isSupersededByNewerStart = () => {
+            if (!micStartTokenStored) return false;
+            try {
+                return this._micStartToken !== micStartToken;
+            } catch {
+                return false;
+            }
+        };
         const audioConstraints = {
             channelCount: 1,
             sampleRate: 16000,
@@ -5105,7 +5126,9 @@ class G3RtcWebRtcManager {
             return;
         }
         let audioTrack;
+        let micStreamAttempted = false;
         try {
+            micStreamAttempted = true;
             this.micStream = stream;
             onTrackEnded(audioTracks, () => {
                 if (readTeardownField(() => this.micStream) === stream) {
@@ -5114,12 +5137,8 @@ class G3RtcWebRtcManager {
             });
             audioTrack = audioTracks[0] || null;
         } catch (error) {
-            try {
-                if (this.micStream === stream) {
-                    this.micStream = null;
-                }
-            } catch {
-                // Best effort; still stop stream tracks below.
+            if (micStreamAttempted && !isSupersededByNewerStart()) {
+                clearOwnedMediaField(this, "micStream", stream);
             }
             stopStreamTracks(stream, "microphone");
             throw error;
@@ -5127,20 +5146,14 @@ class G3RtcWebRtcManager {
         /**
          * Releases this start's stream if micGeneration changed without
          * stopMicrophone() clearing it (e.g. a direct micGeneration bump).
-         * @returns {boolean} True when this call owned and cleared `this.micStream`.
+         * @returns {boolean} True when this call owned and cleared `this.micStream`
+         *     (or cleared an unreadable slot not superseded by a newer start).
          */
         const releaseIfStillOwned = () => {
-            let ownedStream;
-            try {
-                ownedStream = this.micStream;
-            } catch {
-                stopStreamTracks(stream, "microphone");
+            if (isSupersededByNewerStart()) {
                 return false;
             }
-            if (ownedStream === stream) {
-                writeTeardownField(() => {
-                    this.micStream = null;
-                });
+            if (clearOwnedMediaField(this, "micStream", stream)) {
                 stopStreamTracks(stream, "microphone");
                 return true;
             }
@@ -5150,12 +5163,8 @@ class G3RtcWebRtcManager {
         try {
             currentGeneration = this.micGeneration;
         } catch (error) {
-            try {
-                if (this.micStream === stream) {
-                    this.micStream = null;
-                }
-            } catch {
-                // Best effort; still stop stream tracks below.
+            if (!isSupersededByNewerStart()) {
+                clearOwnedMediaField(this, "micStream", stream);
             }
             stopStreamTracks(stream, "microphone");
             throw error;
@@ -5168,6 +5177,11 @@ class G3RtcWebRtcManager {
         try {
             currentMicStream = this.micStream;
         } catch (error) {
+            if (!isSupersededByNewerStart()) {
+                writeTeardownField(() => {
+                    this.micStream = null;
+                });
+            }
             stopStreamTracks(stream, "microphone");
             throw error;
         }
@@ -5184,12 +5198,8 @@ class G3RtcWebRtcManager {
                     await this._replaceTrack(audioSender, audioTrack);
                 }
             } catch (error) {
-                try {
-                    if (this.micStream === stream) {
-                        this.micStream = null;
-                    }
-                } catch {
-                    // Best effort; still stop stream tracks below.
+                if (!isSupersededByNewerStart()) {
+                    clearOwnedMediaField(this, "micStream", stream);
                 }
                 stopStreamTracks(stream, "microphone");
                 let superseded = false;
@@ -5302,35 +5312,43 @@ class G3RtcWebRtcManager {
         const track = videoTracks[0] || null;
         const generation = ++this.videoGeneration;
         const attachToken = (readTeardownField(() => this._videoAttachToken) || 0) + 1;
-        writeTeardownField(() => {
+        let attachTokenStored = false;
+        try {
             this._videoAttachToken = attachToken;
-        });
+            attachTokenStored = true;
+        } catch {
+            // Best effort; fallback ownership checks still guard videoTrack.
+        }
+        const isSupersededByNewerAttach = () => {
+            if (!attachTokenStored) return false;
+            try {
+                return this._videoAttachToken !== attachToken;
+            } catch {
+                return false;
+            }
+        };
         // Remembered so a renegotiated session (resumption) keeps sending it.
-        this.videoTrack = track;
+        try {
+            this.videoTrack = track;
+        } catch (error) {
+            if (track && !isSupersededByNewerAttach()) {
+                clearOwnedMediaField(this, "videoTrack", track);
+            }
+            throw error;
+        }
         /**
          * Clears this call's track if videoGeneration changed without
          * detachVideoStream() or a newer attachVideoStream() taking over
          * (e.g. a direct videoGeneration bump).
-         * @returns {boolean} True when this call owned and cleared `this.videoTrack`.
+         * @returns {boolean} True when this call owned and cleared `this.videoTrack`
+         *     (or cleared an unreadable slot not superseded by a newer attach).
          */
         const releaseIfStillOwned = () => {
             if (!track) return false;
-            if (readTeardownField(() => this._videoAttachToken) !== attachToken) {
+            if (isSupersededByNewerAttach()) {
                 return false;
             }
-            let ownedTrack;
-            try {
-                ownedTrack = this.videoTrack;
-            } catch {
-                return false;
-            }
-            if (ownedTrack === track) {
-                writeTeardownField(() => {
-                    this.videoTrack = null;
-                });
-                return true;
-            }
-            return false;
+            return clearOwnedMediaField(this, "videoTrack", track);
         };
         let currentGeneration;
         try {
@@ -5343,7 +5361,18 @@ class G3RtcWebRtcManager {
             releaseIfStillOwned();
             return;
         }
-        if (this.videoTrack !== track) {
+        let currentVideoTrack;
+        try {
+            currentVideoTrack = this.videoTrack;
+        } catch (error) {
+            if (track && !isSupersededByNewerAttach()) {
+                writeTeardownField(() => {
+                    this.videoTrack = null;
+                });
+            }
+            throw error;
+        }
+        if (currentVideoTrack !== track) {
             return;
         }
         /** @type {RTCRtpSender | null} */
@@ -5360,16 +5389,9 @@ class G3RtcWebRtcManager {
             } catch {
                 // Treat unreadable generation as still current so the error surfaces.
             }
+            releaseIfStillOwned();
             if (superseded) {
-                releaseIfStillOwned();
                 return;
-            }
-            try {
-                if (this.videoTrack === track) {
-                    this.videoTrack = null;
-                }
-            } catch {
-                // Best effort; still surface the attach error below.
             }
             throw error;
         }
