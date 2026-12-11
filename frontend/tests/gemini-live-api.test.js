@@ -18806,3 +18806,735 @@ test("prepare(), resume(), startIdleTimer(), updateBandwidthUsage(), and setupTi
         }
     }
 });
+
+test("setupWebSocketToService() re-checks ownership across re-entrant teardown, timer, and nested setup callbacks", async () => {
+    const makeHarness = (hooks = {}) => {
+        let nextTimerId = hooks.startTimerId ?? 0;
+        let nextIntervalId = hooks.startIntervalId ?? 0;
+        const activeTimers = new Set();
+        const clearedTimers = [];
+        const timerCallbacks = new Map();
+        const activeIntervals = new Set();
+        const clearedIntervals = [];
+        const sockets = [];
+        let abandonCalls = 0;
+
+        class TrackingWS {
+            constructor(url) {
+                this.url = String(url);
+                this.readyState = hooks.initialReadyState ?? TrackingWS.OPEN;
+                this.closedWith = [];
+                this.onopen = null;
+                this.onclose = null;
+                this.onerror = null;
+                this.onmessage = null;
+                this.send = () => {};
+                sockets.push(this);
+                if (hooks.onNewWebSocket) hooks.onNewWebSocket(this, sockets.length);
+            }
+            close(code) {
+                this.closedWith.push(code);
+                this.readyState = TrackingWS.CLOSED;
+            }
+        }
+        TrackingWS.CONNECTING = 0;
+        TrackingWS.OPEN = 1;
+        TrackingWS.CLOSING = 2;
+        TrackingWS.CLOSED = 3;
+
+        const ctx = loadScript("gemini-live-api.js", ["GeminiLiveAPI"], {
+            WebSocket: TrackingWS,
+            performance: { now: () => 1000 },
+            fetch: async () => ({
+                ok: true,
+                status: 200,
+                headers: { get: () => "application/json" },
+                json: async () => ({ project_id: "p1", idle_timeout_s: 60 }),
+            }),
+            setTimeout: (fn, ms) => {
+                const id = nextTimerId++;
+                activeTimers.add(id);
+                timerCallbacks.set(id, { fn, ms });
+                if (hooks.onSetTimeout) hooks.onSetTimeout(id, fn, ms);
+                return id;
+            },
+            clearTimeout: (id) => {
+                clearedTimers.push(id);
+                activeTimers.delete(id);
+            },
+            setInterval: (fn, ms) => {
+                const id = nextIntervalId++;
+                activeIntervals.add(id);
+                if (hooks.onSetInterval) hooks.onSetInterval(id, fn, ms);
+                return id;
+            },
+            clearInterval: (id) => {
+                clearedIntervals.push(id);
+                activeIntervals.delete(id);
+            },
+        });
+        const api = new ctx.GeminiLiveAPI("ws://x/ws", "/api/control", "/api/post_endpoint");
+        api.transportMode = "websocket";
+        api.sessionId = "sid-1";
+        api.abandonSession = () => {
+            abandonCalls++;
+        };
+        return {
+            api,
+            sockets,
+            activeTimers,
+            clearedTimers,
+            timerCallbacks,
+            activeIntervals,
+            clearedIntervals,
+            getAbandonCalls: () => abandonCalls,
+        };
+    };
+
+    // 1. Re-entrant disconnect() inside clearSetupTimer() skips setTimeout() and updateBandwidthUsage().
+    {
+        const h = makeHarness();
+        const origClear = h.api.clearSetupTimer;
+        let ran = false;
+        h.api.clearSetupTimer = function () {
+            origClear.call(this);
+            if (!ran) {
+                ran = true;
+                this.disconnect();
+            }
+        };
+        h.api.setupWebSocketToService();
+        assert.equal(h.api.webSocket, null);
+        assert.equal(h.api.setupTimer, null);
+        assert.equal(h.api.intervalId, null);
+        assert.equal(h.activeTimers.size, 0);
+        assert.equal(h.activeIntervals.size, 0);
+        assert.equal(h.sockets.length, 1);
+        assert.deepEqual(h.sockets[0].closedWith, [1000]);
+    }
+
+    // 2. Re-entrant disconnect() inside setTimeout() (including timer ID 0) cancels setupTimer once,
+    //    avoids double-closing the socket, and skips updateBandwidthUsage().
+    {
+        let apiRef;
+        let ran = false;
+        const h = makeHarness({
+            startTimerId: 0,
+            onSetTimeout: () => {
+                if (!ran) {
+                    ran = true;
+                    apiRef.disconnect();
+                }
+            },
+        });
+        apiRef = h.api;
+        h.api.setupWebSocketToService();
+        assert.equal(h.api.webSocket, null);
+        assert.equal(h.api.setupTimer, null);
+        assert.equal(h.api.intervalId, null);
+        assert.deepEqual([...h.activeTimers], []);
+        assert.deepEqual(h.clearedTimers, [0]);
+        assert.deepEqual([...h.activeIntervals], []);
+        assert.deepEqual(h.sockets[0].closedWith, [1000]);
+    }
+
+    // 3. Re-entrant clearSetupTimer() (without disconnect) inside setTimeout() cancels setupTimer
+    //    once and leaves setupTimer null while still completing WebSocket wiring and bandwidth polling.
+    {
+        let apiRef;
+        let ran = false;
+        const h = makeHarness({
+            startTimerId: 0,
+            onSetTimeout: () => {
+                if (!ran) {
+                    ran = true;
+                    apiRef.clearSetupTimer();
+                }
+            },
+        });
+        apiRef = h.api;
+        h.api.setupWebSocketToService();
+        assert.equal(h.api.webSocket, h.sockets[0]);
+        assert.equal(h.api.setupTimer, null);
+        assert.equal(h.api.intervalId, 0);
+        assert.deepEqual([...h.activeTimers], []);
+        assert.deepEqual(h.clearedTimers, [0]);
+        assert.deepEqual([...h.activeIntervals], [0]);
+        h.api.disconnect();
+    }
+
+    // 4. Re-entrant disconnect() inside setupTimer setter (both store-before-disconnect and
+    //    disconnect-before-store, plus throwing setter) avoids leaks and avoids double-clearing/double-closing.
+    {
+        // 4a. Store before disconnect: clearSetupTimer() clears timer once; rollback does not double-clear.
+        const h1 = makeHarness({ startTimerId: 0 });
+        let stored1 = null;
+        let triggered1 = false;
+        Object.defineProperty(h1.api, "setupTimer", {
+            configurable: true,
+            get: () => stored1,
+            set(v) {
+                stored1 = v;
+                if (!triggered1 && v !== null) {
+                    triggered1 = true;
+                    h1.api.disconnect();
+                }
+            },
+        });
+        h1.api.setupWebSocketToService();
+        assert.equal(stored1, null);
+        assert.equal(h1.api.webSocket, null);
+        assert.equal(h1.api.intervalId, null);
+        assert.deepEqual(h1.clearedTimers, [0]);
+        assert.deepEqual(h1.sockets[0].closedWith, [1000]);
+
+        // 4b. Disconnect before store: clearSetupTimer() misses v; rollback clears field & timer once.
+        const h2 = makeHarness({ startTimerId: 0 });
+        let stored2 = null;
+        let triggered2 = false;
+        Object.defineProperty(h2.api, "setupTimer", {
+            configurable: true,
+            get: () => stored2,
+            set(v) {
+                if (!triggered2 && v !== null) {
+                    triggered2 = true;
+                    h2.api.disconnect();
+                }
+                stored2 = v;
+            },
+        });
+        h2.api.setupWebSocketToService();
+        assert.equal(stored2, null);
+        assert.equal(h2.api.webSocket, null);
+        assert.equal(h2.api.intervalId, null);
+        assert.deepEqual(h2.clearedTimers, [0]);
+        assert.deepEqual(h2.sockets[0].closedWith, [1000]);
+
+        // 4c. Store, disconnect, then throw: rethrows original error without double-clearing or double-closing.
+        const h3 = makeHarness({ startTimerId: 0 });
+        let stored3 = null;
+        let triggered3 = false;
+        const setterErr = new Error("setupTimer setter boom");
+        Object.defineProperty(h3.api, "setupTimer", {
+            configurable: true,
+            get: () => stored3,
+            set(v) {
+                stored3 = v;
+                if (!triggered3 && v !== null) {
+                    triggered3 = true;
+                    h3.api.disconnect();
+                    throw setterErr;
+                }
+            },
+        });
+        assert.throws(() => h3.api.setupWebSocketToService(), (err) => err === setterErr);
+        assert.equal(stored3, null);
+        assert.deepEqual(h3.clearedTimers, [0]);
+        assert.deepEqual(h3.sockets[0].closedWith, [1000]);
+    }
+
+    // 5. Re-entrant nested setupWebSocketToService() inside new WebSocket() or setTimeout() preserves
+    //    the inner replacement socket, setupTimer, and bandwidth interval while cleaning up outer resources once.
+    {
+        let apiRef;
+        let nestedOnce = false;
+        const h = makeHarness({
+            startTimerId: 10,
+            startIntervalId: 20,
+            onNewWebSocket: (_ws, count) => {
+                if (count === 1 && !nestedOnce) {
+                    nestedOnce = true;
+                    apiRef.sessionId = "sid-inner";
+                    apiRef.setupWebSocketToService();
+                }
+            },
+        });
+        apiRef = h.api;
+        h.api.setupWebSocketToService();
+        assert.equal(h.sockets.length, 2);
+        assert.equal(h.api.webSocket, h.sockets[1]);
+        assert.equal(h.api.setupTimer, 10);
+        assert.equal(h.api.intervalId, 20);
+        assert.deepEqual(h.sockets[0].closedWith, [1000]);
+        assert.deepEqual(h.sockets[1].closedWith, []);
+        h.api.disconnect();
+    }
+    {
+        let apiRef;
+        let nestedOnce = false;
+        const h = makeHarness({
+            startTimerId: 10,
+            startIntervalId: 20,
+            onSetTimeout: () => {
+                if (!nestedOnce) {
+                    nestedOnce = true;
+                    apiRef.sessionId = "sid-inner-2";
+                    apiRef.setupWebSocketToService();
+                }
+            },
+        });
+        apiRef = h.api;
+        h.api.setupWebSocketToService();
+        assert.equal(h.sockets.length, 2);
+        assert.equal(h.api.webSocket, h.sockets[1]);
+        assert.equal(h.api.setupTimer, 11);
+        assert.equal(h.api.intervalId, 20);
+        assert.deepEqual([...h.activeTimers], [11]);
+        assert.deepEqual(h.clearedTimers, [10]);
+        assert.deepEqual(h.sockets[0].closedWith, [1000]);
+        assert.deepEqual(h.sockets[1].closedWith, []);
+        h.api.disconnect();
+    }
+
+    // 6. Re-entrant disconnect() inside transportMode getter rolls back setupTimer and webSocket
+    //    without starting bandwidth polling.
+    {
+        const h = makeHarness({ startTimerId: 0 });
+        let disconnected = false;
+        Object.defineProperty(h.api, "transportMode", {
+            configurable: true,
+            get() {
+                if (!disconnected) {
+                    disconnected = true;
+                    h.api.disconnect();
+                }
+                return "websocket";
+            },
+        });
+        h.api.setupWebSocketToService();
+        assert.equal(h.api.webSocket, null);
+        assert.equal(h.api.setupTimer, null);
+        assert.equal(h.api.intervalId, null);
+        assert.deepEqual(h.clearedTimers, [0]);
+        assert.deepEqual([...h.activeIntervals], []);
+        assert.deepEqual(h.sockets[0].closedWith, [1000]);
+    }
+
+    // 7. Re-entrant disconnect() inside setupWebSocketToService() during connect() and resume()
+    //    does not arm idleTimer afterward.
+    {
+        let apiRef;
+        let disconnected = false;
+        const h = makeHarness({
+            startTimerId: 1,
+            onSetTimeout: () => {
+                if (!disconnected) {
+                    disconnected = true;
+                    apiRef.disconnect();
+                }
+            },
+        });
+        apiRef = h.api;
+        await h.api.connect();
+        assert.equal(h.api.webSocket, null);
+        assert.equal(h.api.setupTimer, null);
+        assert.equal(h.api.idleTimer, null);
+        assert.equal(h.api.intervalId, null);
+        assert.deepEqual([...h.activeTimers], []);
+        assert.deepEqual([...h.activeIntervals], []);
+    }
+
+    // 8. Stale setupTimer callback fired manually after clearSetupTimer() is a no-op.
+    {
+        const h = makeHarness({ startTimerId: 5 });
+        const errors = [];
+        h.api.onErrorMessage = (m) => errors.push(m);
+        h.api.setupWebSocketToService();
+        const cb = h.timerCallbacks.get(5).fn;
+        h.api.clearSetupTimer();
+        cb();
+        assert.equal(h.api.webSocket, h.sockets[0]);
+        assert.deepEqual(errors, []);
+        h.api.disconnect();
+    }
+});
+
+test("startIdleTimer() re-checks ownership across re-entrant clear, disconnect, clock, and nested start callbacks", () => {
+    const makeHarness = (hooks = {}) => {
+        let now = hooks.startNow ?? 10000;
+        let nextTimerId = hooks.startTimerId ?? 0;
+        const activeTimers = new Set();
+        const clearedTimers = [];
+        const timerCallbacks = new Map();
+
+        const ctx = loadScript("gemini-live-api.js", ["GeminiLiveAPI"], {
+            performance: {
+                now: () => {
+                    if (hooks.onNow) hooks.onNow();
+                    return now;
+                },
+            },
+            setTimeout: (fn, ms) => {
+                const id = nextTimerId++;
+                activeTimers.add(id);
+                timerCallbacks.set(id, { fn, ms });
+                if (hooks.onSetTimeout) hooks.onSetTimeout(id, fn, ms);
+                return id;
+            },
+            clearTimeout: (id) => {
+                clearedTimers.push(id);
+                activeTimers.delete(id);
+            },
+        });
+        const api = new ctx.GeminiLiveAPI("ws://x/ws", "/api/control", "/api/post_endpoint");
+        api.idleTimeoutMs = 5000;
+        return {
+            api,
+            activeTimers,
+            clearedTimers,
+            timerCallbacks,
+            advance(ms) {
+                now += ms;
+            },
+        };
+    };
+
+    // 1. Re-entrant clearIdleTimer() and disconnect() inside setTimeout() (including timer ID 0)
+    //    cancel the scheduled timer once and leave idleTimer null.
+    for (const action of ["clearIdleTimer", "disconnect"]) {
+        let apiRef;
+        let ran = false;
+        const h = makeHarness({
+            startTimerId: 0,
+            onSetTimeout: () => {
+                if (!ran) {
+                    ran = true;
+                    apiRef[action]();
+                }
+            },
+        });
+        apiRef = h.api;
+        h.api.startIdleTimer();
+        assert.equal(h.api.idleTimer, null, `${action}: idleTimer must stay null`);
+        assert.deepEqual([...h.activeTimers], [], `${action}: no leaked timer`);
+        assert.deepEqual(h.clearedTimers, [0], `${action}: cleared once`);
+    }
+
+    // 2. Re-entrant clearIdleTimer() inside performance.now() stops arming before setTimeout().
+    {
+        let apiRef;
+        let ran = false;
+        const h = makeHarness({
+            onNow: () => {
+                if (!ran) {
+                    ran = true;
+                    apiRef.clearIdleTimer();
+                }
+            },
+        });
+        apiRef = h.api;
+        h.api.startIdleTimer();
+        assert.equal(h.api.idleTimer, null);
+        assert.equal(h.timerCallbacks.size, 0);
+        assert.deepEqual([...h.activeTimers], []);
+    }
+
+    // 3. Re-entrant clearIdleTimer() inside idleTimer setter:
+    //    3a. store-before-clear does not double-clear;
+    //    3b. clear-before-store rolls back field and cancels timer once;
+    //    3c. store-then-clear-then-throw preserves original error without double-clearing.
+    {
+        const h1 = makeHarness({ startTimerId: 0 });
+        let stored1 = null;
+        let triggered1 = false;
+        Object.defineProperty(h1.api, "idleTimer", {
+            configurable: true,
+            get: () => stored1,
+            set(v) {
+                stored1 = v;
+                if (!triggered1 && v !== null) {
+                    triggered1 = true;
+                    h1.api.clearIdleTimer();
+                }
+            },
+        });
+        h1.api.startIdleTimer();
+        assert.equal(stored1, null);
+        assert.deepEqual([...h1.activeTimers], []);
+        assert.deepEqual(h1.clearedTimers, [0]);
+
+        const h2 = makeHarness({ startTimerId: 0 });
+        let stored2 = null;
+        let triggered2 = false;
+        Object.defineProperty(h2.api, "idleTimer", {
+            configurable: true,
+            get: () => stored2,
+            set(v) {
+                if (!triggered2 && v !== null) {
+                    triggered2 = true;
+                    h2.api.clearIdleTimer();
+                }
+                stored2 = v;
+            },
+        });
+        h2.api.startIdleTimer();
+        assert.equal(stored2, null);
+        assert.deepEqual([...h2.activeTimers], []);
+        assert.deepEqual(h2.clearedTimers, [0]);
+
+        const h3 = makeHarness({ startTimerId: 0 });
+        let stored3 = null;
+        let triggered3 = false;
+        const setterErr = new Error("idleTimer setter boom");
+        Object.defineProperty(h3.api, "idleTimer", {
+            configurable: true,
+            get: () => stored3,
+            set(v) {
+                stored3 = v;
+                if (!triggered3 && v !== null) {
+                    triggered3 = true;
+                    h3.api.clearIdleTimer();
+                    throw setterErr;
+                }
+            },
+        });
+        assert.throws(() => h3.api.startIdleTimer(), (err) => err === setterErr);
+        assert.equal(stored3, null);
+        assert.deepEqual([...h3.activeTimers], []);
+        assert.deepEqual(h3.clearedTimers, [0]);
+    }
+
+    // 4. Re-entrant nested startIdleTimer() inside setTimeout() or idleTimer setter preserves the
+    //    inner replacement timer and cancels only the superseded outer timer.
+    {
+        let apiRef;
+        let nested = false;
+        const h = makeHarness({
+            startTimerId: 10,
+            onSetTimeout: () => {
+                if (!nested) {
+                    nested = true;
+                    apiRef.startIdleTimer();
+                }
+            },
+        });
+        apiRef = h.api;
+        h.api.startIdleTimer();
+        assert.equal(h.api.idleTimer, 11);
+        assert.deepEqual([...h.activeTimers], [11]);
+        assert.deepEqual(h.clearedTimers, [10]);
+        h.api.clearIdleTimer();
+    }
+
+    // 5. Re-entrant clearIdleTimer() inside check() (during performance.now() or re-arm setTimeout())
+    //    does not leak a timer, and a stale check() callback after clearIdleTimer() is a no-op.
+    {
+        let apiRef;
+        let clearOnSecondNow = false;
+        let nowCalls = 0;
+        const h = makeHarness({
+            startTimerId: 1,
+            onNow: () => {
+                nowCalls++;
+                if (clearOnSecondNow && nowCalls === 2) {
+                    apiRef.clearIdleTimer();
+                }
+            },
+        });
+        apiRef = h.api;
+        const idleEvents = [];
+        h.api.onIdleTimeout = (m) => idleEvents.push(m);
+        h.api.startIdleTimer();
+        assert.equal(h.api.idleTimer, 1);
+        clearOnSecondNow = true;
+        h.advance(1000);
+        h.activeTimers.delete(1);
+        h.timerCallbacks.get(1).fn();
+        assert.equal(h.api.idleTimer, null);
+        assert.equal(h.timerCallbacks.size, 1);
+        assert.deepEqual([...h.activeTimers], []);
+        assert.deepEqual(idleEvents, []);
+
+        // Firing the stale check() callback again after clearIdleTimer() does nothing.
+        h.advance(60000);
+        h.timerCallbacks.get(1).fn();
+        assert.equal(h.api.idleTimer, null);
+        assert.equal(h.timerCallbacks.size, 1);
+        assert.deepEqual(idleEvents, []);
+    }
+});
+
+test("updateBandwidthUsage() re-checks ownership across re-entrant stop, disconnect, and nested start callbacks", () => {
+    const makeHarness = (hooks = {}) => {
+        let nextIntervalId = hooks.startIntervalId ?? 0;
+        const activeIntervals = new Set();
+        const clearedIntervals = [];
+        const intervalCallbacks = new Map();
+        const dom = {
+            "upload-speed": { textContent: "0.00" },
+            "download-speed": { textContent: "0.00" },
+        };
+
+        const ctx = loadScript("gemini-live-api.js", ["GeminiLiveAPI"], {
+            document: { getElementById: (id) => dom[id] || null },
+            setInterval: (fn, ms) => {
+                const id = nextIntervalId++;
+                activeIntervals.add(id);
+                intervalCallbacks.set(id, { fn, ms });
+                if (hooks.onSetInterval) hooks.onSetInterval(id, fn, ms);
+                return id;
+            },
+            clearInterval: (id) => {
+                clearedIntervals.push(id);
+                activeIntervals.delete(id);
+            },
+        });
+        const api = new ctx.GeminiLiveAPI("ws://x/ws", "/api/control", "/api/post_endpoint");
+        return {
+            api,
+            dom,
+            activeIntervals,
+            clearedIntervals,
+            intervalCallbacks,
+        };
+    };
+
+    // 1. Re-entrant stopUpdateBandwidthUsage() and disconnect() inside setInterval() (including ID 0)
+    //    cancel the scheduled interval once and leave intervalId null.
+    for (const action of ["stopUpdateBandwidthUsage", "disconnect"]) {
+        let apiRef;
+        let ran = false;
+        const h = makeHarness({
+            startIntervalId: 0,
+            onSetInterval: () => {
+                if (!ran) {
+                    ran = true;
+                    apiRef[action]();
+                }
+            },
+        });
+        apiRef = h.api;
+        h.api.updateBandwidthUsage();
+        assert.equal(h.api.intervalId, null, `${action}: intervalId must stay null`);
+        assert.deepEqual([...h.activeIntervals], [], `${action}: no leaked interval`);
+        assert.deepEqual(h.clearedIntervals, [0], `${action}: cleared once`);
+    }
+
+    // 2. Re-entrant stopUpdateBandwidthUsage() inside intervalMs getter stops before setInterval().
+    {
+        const h = makeHarness({ startIntervalId: 0 });
+        let stopped = false;
+        Object.defineProperty(h.api, "intervalMs", {
+            configurable: true,
+            get() {
+                if (!stopped) {
+                    stopped = true;
+                    h.api.stopUpdateBandwidthUsage();
+                }
+                return 2000;
+            },
+        });
+        h.api.updateBandwidthUsage();
+        assert.equal(h.api.intervalId, null);
+        assert.equal(h.intervalCallbacks.size, 0);
+        assert.deepEqual([...h.activeIntervals], []);
+    }
+
+    // 3. Re-entrant stopUpdateBandwidthUsage() inside intervalId setter:
+    //    3a. store-before-stop does not double-clear;
+    //    3b. stop-before-store clears field and cancels interval once;
+    //    3c. store-then-stop-then-throw preserves error without double-clearing.
+    {
+        const h1 = makeHarness({ startIntervalId: 0 });
+        let stored1 = null;
+        let triggered1 = false;
+        Object.defineProperty(h1.api, "intervalId", {
+            configurable: true,
+            get: () => stored1,
+            set(v) {
+                stored1 = v;
+                if (!triggered1 && v !== null) {
+                    triggered1 = true;
+                    h1.api.stopUpdateBandwidthUsage();
+                }
+            },
+        });
+        h1.api.updateBandwidthUsage();
+        assert.equal(stored1, null);
+        assert.deepEqual([...h1.activeIntervals], []);
+        assert.deepEqual(h1.clearedIntervals, [0]);
+
+        const h2 = makeHarness({ startIntervalId: 0 });
+        let stored2 = null;
+        let triggered2 = false;
+        Object.defineProperty(h2.api, "intervalId", {
+            configurable: true,
+            get: () => stored2,
+            set(v) {
+                if (!triggered2 && v !== null) {
+                    triggered2 = true;
+                    h2.api.stopUpdateBandwidthUsage();
+                }
+                stored2 = v;
+            },
+        });
+        h2.api.updateBandwidthUsage();
+        assert.equal(stored2, null);
+        assert.deepEqual([...h2.activeIntervals], []);
+        assert.deepEqual(h2.clearedIntervals, [0]);
+
+        const h3 = makeHarness({ startIntervalId: 0 });
+        let stored3 = null;
+        let triggered3 = false;
+        const setterErr = new Error("intervalId setter boom");
+        Object.defineProperty(h3.api, "intervalId", {
+            configurable: true,
+            get: () => stored3,
+            set(v) {
+                stored3 = v;
+                if (!triggered3 && v !== null) {
+                    triggered3 = true;
+                    h3.api.stopUpdateBandwidthUsage();
+                    throw setterErr;
+                }
+            },
+        });
+        assert.throws(() => h3.api.updateBandwidthUsage(), (err) => err === setterErr);
+        assert.equal(stored3, null);
+        assert.deepEqual([...h3.activeIntervals], []);
+        assert.deepEqual(h3.clearedIntervals, [0]);
+    }
+
+    // 4. Re-entrant nested updateBandwidthUsage() inside setInterval() preserves the inner replacement
+    //    interval and cancels only the superseded outer interval; duplicate no-op updateBandwidthUsage()
+    //    while already running keeps ticks working; stale ticks after stopUpdateBandwidthUsage() are no-ops.
+    {
+        let apiRef;
+        let nested = false;
+        const h = makeHarness({
+            startIntervalId: 10,
+            onSetInterval: () => {
+                if (!nested) {
+                    nested = true;
+                    apiRef.updateBandwidthUsage();
+                }
+            },
+        });
+        apiRef = h.api;
+        h.api.updateBandwidthUsage();
+        assert.equal(h.api.intervalId, 11);
+        assert.deepEqual([...h.activeIntervals], [11]);
+        assert.deepEqual(h.clearedIntervals, [10]);
+
+        // No-op duplicate updateBandwidthUsage() must not supersede the active interval's ticks.
+        h.api.updateBandwidthUsage();
+        assert.equal(h.api.intervalId, 11);
+        h.api.bytesOut = 2048;
+        h.api.bytesIn = 1024;
+        h.intervalCallbacks.get(11).fn();
+        assert.equal(h.dom["upload-speed"].textContent, "1.00");
+        assert.equal(h.dom["download-speed"].textContent, "0.50");
+        assert.equal(h.api.bytesOut, 0);
+        assert.equal(h.api.bytesIn, 0);
+
+        // Stale tick fired after stopUpdateBandwidthUsage() is ignored.
+        h.api.stopUpdateBandwidthUsage();
+        h.api.bytesOut = 4096;
+        h.api.bytesIn = 2048;
+        h.intervalCallbacks.get(11).fn();
+        assert.equal(h.dom["upload-speed"].textContent, "0.00");
+        assert.equal(h.dom["download-speed"].textContent, "0.00");
+        assert.equal(h.api.bytesOut, 4096);
+        assert.equal(h.api.bytesIn, 2048);
+    }
+});

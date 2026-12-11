@@ -830,6 +830,197 @@ function runGeminiTeardownFallback(instance, methodName, ...args) {
 }
 
 /**
+ * Clears a timeout handle best-effort without letting a throwing `clearTimeout`
+ * mask an error or abort rollback.
+ * @param {ReturnType<typeof setTimeout> | null | undefined} timer
+ */
+function clearTimeoutQuietly(timer) {
+    if (timer === null || timer === undefined) return;
+    try {
+        clearTimeout(timer);
+    } catch {
+        // Best effort; never mask errors or abort rollback.
+    }
+}
+
+/**
+ * Clears an interval handle best-effort without letting a throwing
+ * `clearInterval` mask an error or abort rollback.
+ * @param {ReturnType<typeof setInterval> | null | undefined} interval
+ */
+function clearIntervalQuietly(interval) {
+    if (interval === null || interval === undefined) return;
+    try {
+        clearInterval(interval);
+    } catch {
+        // Best effort; never mask errors or abort rollback.
+    }
+}
+
+/**
+ * @param {WeakMap<object, number>} map
+ * @param {unknown} instance
+ * @returns {number}
+ */
+function getApiCounter(map, instance) {
+    if (!instance || (typeof instance !== "object" && typeof instance !== "function")) {
+        return 0;
+    }
+    return map.get(instance) || 0;
+}
+
+/**
+ * @param {WeakMap<object, number>} map
+ * @param {unknown} instance
+ * @returns {number}
+ */
+function bumpApiCounter(map, instance) {
+    if (!instance || (typeof instance !== "object" && typeof instance !== "function")) {
+        return 0;
+    }
+    const next = (map.get(instance) || 0) + 1;
+    map.set(instance, next);
+    return next;
+}
+
+/**
+ * Counts session teardown / disconnect runs per instance so active setup and
+ * timer-arming calls detect re-entrant teardown even on frozen instances.
+ * @type {WeakMap<object, number>}
+ */
+const sessionTeardownCounts = new WeakMap();
+
+/**
+ * Counts `setupWebSocketToService()` and WebSocket-superseding transitions per
+ * instance so an outer setup call rolls back instead of clobbering a newer one.
+ * @type {WeakMap<object, number>}
+ */
+const setupWsAttemptCounts = new WeakMap();
+
+/**
+ * Counts `clearSetupTimer()` runs per instance.
+ * @type {WeakMap<object, number>}
+ */
+const setupTimerClearCounts = new WeakMap();
+
+/**
+ * Counts `setupTimer` arming attempts per instance.
+ * @type {WeakMap<object, number>}
+ */
+const setupTimerArmCounts = new WeakMap();
+
+/**
+ * Counts `clearIdleTimer()` runs per instance.
+ * @type {WeakMap<object, number>}
+ */
+const idleTimerClearCounts = new WeakMap();
+
+/**
+ * Counts `startIdleTimer()` invocations per instance.
+ * @type {WeakMap<object, number>}
+ */
+const idleTimerStartCounts = new WeakMap();
+
+/**
+ * Counts `idleTimer` arming attempts per instance.
+ * @type {WeakMap<object, number>}
+ */
+const idleTimerArmCounts = new WeakMap();
+
+/**
+ * Counts `stopUpdateBandwidthUsage()` runs per instance.
+ * @type {WeakMap<object, number>}
+ */
+const bandwidthStopCounts = new WeakMap();
+
+/**
+ * Counts `updateBandwidthUsage()` arming attempts per instance.
+ * @type {WeakMap<object, number>}
+ */
+const bandwidthArmCounts = new WeakMap();
+
+/**
+ * Tracks active `setupWebSocketToService()` invocations so rollback knows
+ * whether teardown already closed the socket or cancelled `setupTimer`.
+ * @type {Array<{ api: unknown, webSocket: unknown, closed: boolean, cancelledTimers: Set<unknown> }>}
+ */
+const activeSetupWsRecords = [];
+
+/**
+ * Tracks active `startIdleTimer()` arming calls so rollback knows whether
+ * `clearIdleTimer()` already cancelled the timer handle.
+ * @type {Array<{ api: unknown, cancelledTimers: Set<unknown> }>}
+ */
+const activeIdleTimerArms = [];
+
+/**
+ * Tracks active `updateBandwidthUsage()` arming calls so rollback knows
+ * whether `stopUpdateBandwidthUsage()` already cancelled the interval handle.
+ * @type {Array<{ api: unknown, cancelledIntervals: Set<unknown> }>}
+ */
+const activeBandwidthArms = [];
+
+/**
+ * @template T
+ * @param {T[]} list
+ * @param {T} record
+ */
+function removeActiveRecord(list, record) {
+    const idx = list.lastIndexOf(record);
+    if (idx !== -1) {
+        list.splice(idx, 1);
+    }
+}
+
+/**
+ * @param {Array<{ api: unknown, cancelledTimers: Set<unknown> }>} list
+ * @param {unknown} api
+ * @param {unknown} timer
+ */
+function markCancelledApiTimer(list, api, timer) {
+    for (let i = list.length - 1; i >= 0; i--) {
+        if (list[i].api === api) {
+            list[i].cancelledTimers.add(timer);
+        }
+    }
+}
+
+/**
+ * @param {unknown} api
+ * @param {unknown} interval
+ */
+function markCancelledApiInterval(api, interval) {
+    for (let i = activeBandwidthArms.length - 1; i >= 0; i--) {
+        if (activeBandwidthArms[i].api === api) {
+            activeBandwidthArms[i].cancelledIntervals.add(interval);
+        }
+    }
+}
+
+/**
+ * @param {unknown} api
+ * @param {unknown} webSocket
+ */
+function markClosedSetupWebSocket(api, webSocket) {
+    if (!webSocket) return;
+    for (let i = activeSetupWsRecords.length - 1; i >= 0; i--) {
+        if (activeSetupWsRecords[i].api === api && activeSetupWsRecords[i].webSocket === webSocket) {
+            activeSetupWsRecords[i].closed = true;
+        }
+    }
+}
+
+/** @type {Partial<Record<string, WeakMap<object, number>>>} */
+const GEMINI_TEARDOWN_COUNTER_MAPS = {
+    clearSetupTimer: setupTimerClearCounts,
+    clearIdleTimer: idleTimerClearCounts,
+    stopUpdateBandwidthUsage: bandwidthStopCounts,
+    _teardownSession: sessionTeardownCounts,
+    _teardownSessionQuietly: sessionTeardownCounts,
+    disconnect: sessionTeardownCounts,
+};
+
+/**
  * Invokes a teardown or bandwidth helper on `instance`, falling back to the
  * prototype implementation if the property has a throwing getter, is not a
  * function, or throws, so remaining teardown, bandwidth updates, and error
@@ -841,6 +1032,8 @@ function runGeminiTeardownFallback(instance, methodName, ...args) {
  */
 function runGeminiTeardownMethod(instance, methodName, ...args) {
     const fallback = /** @type {any} */ (GeminiLiveAPI.prototype)[methodName];
+    const counterMap = GEMINI_TEARDOWN_COUNTER_MAPS[methodName];
+    const beforeCount = counterMap ? getApiCounter(counterMap, instance) : 0;
     /** @type {unknown} */
     let called = null;
     try {
@@ -849,7 +1042,11 @@ function runGeminiTeardownMethod(instance, methodName, ...args) {
             throw new TypeError(`${methodName} is not a function`);
         }
         called = method;
-        return method.apply(instance, args) !== false;
+        const ok = method.apply(instance, args) !== false;
+        if (counterMap && getApiCounter(counterMap, instance) === beforeCount) {
+            bumpApiCounter(counterMap, instance);
+        }
+        return ok;
     } catch {
         if (called !== fallback) {
             return runGeminiTeardownFallback(instance, methodName, ...args);
@@ -1435,6 +1632,7 @@ class GeminiLiveAPI {
      * @param {{abandonConnecting?: boolean, closeWebRtc?: boolean, markClosed?: boolean} | null} [options]
      */
     _teardownSession(options = {}) {
+        bumpApiCounter(sessionTeardownCounts, this);
         const abandonConnectingOpt = readErrorProp(options, "abandonConnecting");
         const abandonConnecting =
             abandonConnectingOpt === undefined ? true : Boolean(abandonConnectingOpt);
@@ -1496,6 +1694,7 @@ class GeminiLiveAPI {
                     }
                 }
             }
+            markClosedSetupWebSocket(this, webSocket);
             try {
                 const close = webSocket.close;
                 if (typeof close === "function") {
@@ -1666,7 +1865,15 @@ class GeminiLiveAPI {
         try {
             if (!(await this.prepare(attempt))) return; // Cancelled by disconnect().
             console.log("connect(): Preparation successful. Starting WebSocket connection...");
+            const teardownBeforeOpen = getApiCounter(sessionTeardownCounts, this);
             this.openPreparedWebSocket(sessionId);
+            const currentAttempt = readErrorProp(this, "connectAttempt");
+            if (
+                getApiCounter(sessionTeardownCounts, this) !== teardownBeforeOpen ||
+                (currentAttempt !== undefined && currentAttempt !== attempt)
+            ) {
+                return;
+            }
             this._startIdleTimerForSession(sessionId);
         } catch (error) {
             console.error("connect(): Connection sequence failed.", error);
@@ -1770,6 +1977,7 @@ class GeminiLiveAPI {
         /** @type {number} */
         let attempt;
         try {
+            bumpApiCounter(setupWsAttemptCounts, this);
             sessionId = randomId();
             this.webSocket = null;
             this.isSetupComplete = false;
@@ -1834,6 +2042,7 @@ class GeminiLiveAPI {
                 // Best effort on frozen/hostile instances.
             }
             abandonOldIfConnecting();
+            markClosedSetupWebSocket(this, oldWebSocket);
             GeminiLiveAPI._closeWebSocketQuietly(oldWebSocket);
             recordResumeHandled(this);
             runGeminiTeardownMethod(
@@ -1886,8 +2095,10 @@ class GeminiLiveAPI {
                     // Fall through to best-effort close below.
                 }
                 if (isClosed) {
+                    markClosedSetupWebSocket(this, oldWebSocket);
                     done();
                 } else {
+                    markClosedSetupWebSocket(this, oldWebSocket);
                     try {
                         const close = oldWebSocket.close;
                         if (typeof close === "function") {
@@ -1930,7 +2141,15 @@ class GeminiLiveAPI {
             runGeminiTeardownMethod(this, "abandonSession", sessionId);
             return;
         }
+        const teardownBeforeOpen = getApiCounter(sessionTeardownCounts, this);
         this.openPreparedWebSocket(sessionId);
+        const currentAttempt = readErrorProp(this, "connectAttempt");
+        if (
+            getApiCounter(sessionTeardownCounts, this) !== teardownBeforeOpen ||
+            (currentAttempt !== undefined && currentAttempt !== attempt)
+        ) {
+            return;
+        }
         // The same conversation goes on, so its last activity still counts;
         // re-arm because the server's idle_timeout_s may have changed.
         this._startIdleTimerForSession(sessionId, { keepActivity: true });
@@ -2039,6 +2258,7 @@ class GeminiLiveAPI {
 
     /** Stops any pending setup timeout. */
     clearSetupTimer() {
+        bumpApiCounter(setupTimerClearCounts, this);
         const timer = readErrorProp(this, "setupTimer");
         try {
             this.setupTimer = null;
@@ -2046,16 +2266,14 @@ class GeminiLiveAPI {
             // Best effort; still clear any captured timer below.
         }
         if (timer !== null && timer !== undefined) {
-            try {
-                clearTimeout(timer);
-            } catch {
-                // Best effort; continue teardown even if clearTimeout throws.
-            }
+            markCancelledApiTimer(activeSetupWsRecords, this, timer);
+            clearTimeoutQuietly(timer);
         }
     }
 
     /** Stops the idle-inactivity timer, if one is armed. */
     clearIdleTimer() {
+        bumpApiCounter(idleTimerClearCounts, this);
         const timer = readErrorProp(this, "idleTimer");
         try {
             this.idleTimer = null;
@@ -2063,11 +2281,8 @@ class GeminiLiveAPI {
             // Best effort; still clear any captured timer below.
         }
         if (timer !== null && timer !== undefined) {
-            try {
-                clearTimeout(timer);
-            } catch {
-                // Best effort; continue teardown even if clearTimeout throws.
-            }
+            markCancelledApiTimer(activeIdleTimerArms, this, timer);
+            clearTimeoutQuietly(timer);
         }
     }
 
@@ -2076,6 +2291,7 @@ class GeminiLiveAPI {
      * the server, this doesn't report an error.
      */
     disconnect() {
+        bumpApiCounter(sessionTeardownCounts, this);
         try {
             this.connectAttempt++; // Abandons a connect() or resume() in progress.
         } catch {
@@ -2116,45 +2332,105 @@ class GeminiLiveAPI {
      *     the last noteActivity() (a resume) instead of from now (a connect).
      */
     startIdleTimer(options = {}) {
+        const startGen = bumpApiCounter(idleTimerStartCounts, this);
+        const teardownBefore = getApiCounter(sessionTeardownCounts, this);
         const keepActivity = Boolean(readErrorProp(options, "keepActivity"));
         runGeminiTeardownMethod(this, "clearIdleTimer");
+        if (
+            getApiCounter(sessionTeardownCounts, this) !== teardownBefore ||
+            getApiCounter(idleTimerStartCounts, this) !== startGen
+        ) {
+            return;
+        }
+        const clearCountBefore = getApiCounter(idleTimerClearCounts, this);
+        const isSuperseded = () =>
+            getApiCounter(sessionTeardownCounts, this) !== teardownBefore ||
+            getApiCounter(idleTimerStartCounts, this) !== startGen ||
+            getApiCounter(idleTimerClearCounts, this) !== clearCountBefore;
+
         // Even with the timeout off, so a resume that turns it on has a start.
         // Also seed lastActivityAt when keepActivity is requested on a fresh
         // or ended instance with no activity timestamp yet (e.g. direct resume()).
         const lastActivityAt = keepActivity ? this.lastActivityAt : null;
+        if (isSuperseded()) return;
         const hasActivity = typeof lastActivityAt === "number" && Number.isFinite(lastActivityAt);
-        if (!hasActivity) this.noteActivity();
+        if (!hasActivity) {
+            this.noteActivity();
+            if (isSuperseded()) return;
+        }
         const idleTimeoutMs = this.idleTimeoutMs;
+        if (isSuperseded()) return;
         if (!(idleTimeoutMs > 0) || !Number.isFinite(idleTimeoutMs)) return;
         // Browsers run a timeout longer than 2^31-1 ms (~24.8 days) at once,
         // so a longer --idle_timeout_s would make check() spin; it re-arms.
         /** @type {ReturnType<typeof setTimeout> | null} */
         let armedTimer = null;
         let hasArmedTimer = false;
+        let armedSeq = 0;
         /** @param {number} ms */
         const arm = (ms) => {
             hasArmedTimer = false;
-            const timer = setTimeout(check, Math.min(Math.max(0, ms), MAX_TIMEOUT_MS));
+            if (isSuperseded()) return;
+            const armSeq = bumpApiCounter(idleTimerArmCounts, this);
+            const armSuperseded = () =>
+                isSuperseded() || getApiCounter(idleTimerArmCounts, this) !== armSeq;
+            /** @type {{ api: unknown, cancelledTimers: Set<unknown> }} */
+            const armRecord = { api: this, cancelledTimers: new Set() };
+            activeIdleTimerArms.push(armRecord);
             try {
-                this.idleTimer = timer;
-            } catch (error) {
-                clearOwnedApiField(this, "idleTimer", timer);
-                if (timer !== null && timer !== undefined) {
-                    try {
-                        clearTimeout(timer);
-                    } catch {
-                        // Best effort; rethrow the original setter error.
+                const timer = setTimeout(check, Math.min(Math.max(0, ms), MAX_TIMEOUT_MS));
+                if (armSuperseded()) {
+                    if (
+                        timer !== null &&
+                        timer !== undefined &&
+                        !armRecord.cancelledTimers.has(timer)
+                    ) {
+                        clearTimeoutQuietly(timer);
+                        armRecord.cancelledTimers.add(timer);
                     }
+                    return;
                 }
-                throw error;
+                try {
+                    this.idleTimer = timer;
+                } catch (error) {
+                    clearOwnedApiField(this, "idleTimer", timer);
+                    if (
+                        timer !== null &&
+                        timer !== undefined &&
+                        !armRecord.cancelledTimers.has(timer)
+                    ) {
+                        clearTimeoutQuietly(timer);
+                        armRecord.cancelledTimers.add(timer);
+                    }
+                    throw error;
+                }
+                if (armSuperseded()) {
+                    clearOwnedApiField(this, "idleTimer", timer);
+                    if (
+                        timer !== null &&
+                        timer !== undefined &&
+                        !armRecord.cancelledTimers.has(timer)
+                    ) {
+                        clearTimeoutQuietly(timer);
+                        armRecord.cancelledTimers.add(timer);
+                    }
+                    return;
+                }
+                armedTimer = timer;
+                hasArmedTimer = true;
+                armedSeq = armSeq;
+            } finally {
+                removeActiveRecord(activeIdleTimerArms, armRecord);
             }
-            armedTimer = timer;
-            hasArmedTimer = true;
         };
         const stopSession = () => {
             runGeminiTeardownMethod(this, "disconnect");
         };
         const check = () => {
+            if (isSuperseded() || (hasArmedTimer && getApiCounter(idleTimerArmCounts, this) !== armedSeq)) {
+                return;
+            }
+            const checkArmSeq = armedSeq;
             if (hasArmedTimer) {
                 clearOwnedApiField(this, "idleTimer", armedTimer);
             }
@@ -2163,9 +2439,18 @@ class GeminiLiveAPI {
             try {
                 // A resume's prepare() may have turned the timeout off.
                 currentIdleTimeoutMs = this.idleTimeoutMs;
+                if (isSuperseded() || (hasArmedTimer && getApiCounter(idleTimerArmCounts, this) !== checkArmSeq)) {
+                    return;
+                }
                 if (!(currentIdleTimeoutMs > 0) || !Number.isFinite(currentIdleTimeoutMs)) return;
                 const currentLastActivityAt = this.lastActivityAt;
+                if (isSuperseded() || (hasArmedTimer && getApiCounter(idleTimerArmCounts, this) !== checkArmSeq)) {
+                    return;
+                }
                 const now = readApiPerformanceNow();
+                if (isSuperseded() || (hasArmedTimer && getApiCounter(idleTimerArmCounts, this) !== checkArmSeq)) {
+                    return;
+                }
                 if (!Number.isFinite(now)) {
                     arm(currentIdleTimeoutMs);
                     return;
@@ -2181,6 +2466,7 @@ class GeminiLiveAPI {
                 }
             } catch (error) {
                 console.error("Idle timer check failed:", error);
+                if (isSuperseded()) return;
                 stopSession();
                 runGeminiTeardownMethod(
                     this,
@@ -2197,6 +2483,7 @@ class GeminiLiveAPI {
             runGeminiTeardownMethod(this, "_reportIdleTimeout", message);
         };
         const now = hasActivity ? readApiPerformanceNow() : NaN;
+        if (isSuperseded()) return;
         const left =
             hasActivity && Number.isFinite(now)
                 ? /** @type {number} */ (lastActivityAt) + idleTimeoutMs - now
@@ -2502,25 +2789,82 @@ class GeminiLiveAPI {
      * Establishes the WebSocket connection to the proxy service and binds event handlers.
      */
     setupWebSocketToService() {
+        const setupWsGen = bumpApiCounter(setupWsAttemptCounts, this);
+        const teardownBefore = getApiCounter(sessionTeardownCounts, this);
+        const isSetupSuperseded = () =>
+            getApiCounter(sessionTeardownCounts, this) !== teardownBefore ||
+            getApiCounter(setupWsAttemptCounts, this) !== setupWsGen;
+
         const proxyUrl = this.proxyUrl;
+        if (isSetupSuperseded()) return;
         console.log("connecting: ", proxyUrl);
 
         const sessionId = this.sessionId;
+        if (isSetupSuperseded()) return;
         const connectAttempt = this.connectAttempt;
+        if (isSetupSuperseded()) return;
         const wsUrl = new URL(proxyUrl);
         wsUrl.searchParams.append("session_id", sessionId);
         const webSocket = new WebSocket(wsUrl);
+        if (isSetupSuperseded()) {
+            GeminiLiveAPI._closeWebSocketQuietly(webSocket);
+            return;
+        }
+        /** @type {{ api: unknown, webSocket: unknown, closed: boolean, cancelledTimers: Set<unknown> }} */
+        const setupRecord = { api: this, webSocket, closed: false, cancelledTimers: new Set() };
+        activeSetupWsRecords.push(setupRecord);
         /** @type {ReturnType<typeof setTimeout> | null} */
         let setupTimer = null;
         let webSocketAttempted = false;
         let setupTimerAttempted = false;
+        const rollbackSetupTimer = () => {
+            if (setupTimer !== null && setupTimer !== undefined) {
+                if (setupTimerAttempted) {
+                    clearOwnedApiField(this, "setupTimer", setupTimer);
+                }
+                if (!setupRecord.cancelledTimers.has(setupTimer)) {
+                    clearTimeoutQuietly(setupTimer);
+                    setupRecord.cancelledTimers.add(setupTimer);
+                }
+                setupTimer = null;
+                setupTimerAttempted = false;
+            }
+        };
+        const rollbackWebSocket = () => {
+            if (webSocketAttempted) {
+                clearOwnedApiField(this, "webSocket", webSocket);
+            }
+            if (!setupRecord.closed) {
+                GeminiLiveAPI._closeWebSocketQuietly(webSocket);
+                setupRecord.closed = true;
+            }
+        };
         try {
             webSocketAttempted = true;
             this.webSocket = webSocket;
+            if (isSetupSuperseded()) {
+                rollbackWebSocket();
+                return;
+            }
             let opened = false;
             this.isSetupComplete = false;
+            if (isSetupSuperseded()) {
+                rollbackWebSocket();
+                return;
+            }
             runGeminiTeardownMethod(this, "clearSetupTimer");
+            if (isSetupSuperseded()) {
+                rollbackWebSocket();
+                return;
+            }
+            const clearSetupBefore = getApiCounter(setupTimerClearCounts, this);
+            const setupTimerArmGen = bumpApiCounter(setupTimerArmCounts, this);
+            const isSetupTimerSuperseded = () =>
+                isSetupSuperseded() ||
+                getApiCounter(setupTimerClearCounts, this) !== clearSetupBefore ||
+                getApiCounter(setupTimerArmCounts, this) !== setupTimerArmGen;
             setupTimer = setTimeout(() => {
+                if (isSetupTimerSuperseded()) return;
                 if (setupTimerAttempted) {
                     clearOwnedApiField(this, "setupTimer", setupTimer);
                 }
@@ -2536,8 +2880,25 @@ class GeminiLiveAPI {
                     );
                 }
             }, SETUP_TIMEOUT_MS);
-            setupTimerAttempted = true;
-            this.setupTimer = setupTimer;
+            if (isSetupSuperseded()) {
+                rollbackSetupTimer();
+                rollbackWebSocket();
+                return;
+            }
+            if (isSetupTimerSuperseded()) {
+                rollbackSetupTimer();
+            } else {
+                setupTimerAttempted = true;
+                this.setupTimer = setupTimer;
+                if (isSetupSuperseded()) {
+                    rollbackSetupTimer();
+                    rollbackWebSocket();
+                    return;
+                }
+                if (isSetupTimerSuperseded()) {
+                    rollbackSetupTimer();
+                }
+            }
 
             webSocket.onclose = (event) => {
                 const code = readErrorProp(event, "code");
@@ -2546,6 +2907,8 @@ class GeminiLiveAPI {
                 if (readErrorProp(this, "webSocket") !== webSocket) {
                     return; // Superseded by disconnect() or resume().
                 }
+                bumpApiCounter(setupWsAttemptCounts, this);
+                markClosedSetupWebSocket(this, webSocket);
                 const wasSetUp = Boolean(readErrorProp(this, "isSetupComplete"));
                 try {
                     this.webSocket = null;
@@ -2672,10 +3035,27 @@ class GeminiLiveAPI {
                 }
             };
 
+            if (isSetupSuperseded()) {
+                rollbackSetupTimer();
+                rollbackWebSocket();
+                return;
+            }
+
             // Start periodic bandwidth updates for WebSocket mode
-            if (readErrorProp(this, "transportMode") !== "webrtc") {
+            const transportMode = readErrorProp(this, "transportMode");
+            if (isSetupSuperseded()) {
+                rollbackSetupTimer();
+                rollbackWebSocket();
+                return;
+            }
+            if (transportMode !== "webrtc") {
                 try {
                     const updateBandwidthUsage = this.updateBandwidthUsage;
+                    if (isSetupSuperseded()) {
+                        rollbackSetupTimer();
+                        rollbackWebSocket();
+                        return;
+                    }
                     if (typeof updateBandwidthUsage === "function") {
                         updateBandwidthUsage.call(this);
                     }
@@ -2684,21 +3064,11 @@ class GeminiLiveAPI {
                 }
             }
         } catch (error) {
-            if (setupTimer !== null && setupTimer !== undefined) {
-                if (setupTimerAttempted) {
-                    clearOwnedApiField(this, "setupTimer", setupTimer);
-                }
-                try {
-                    clearTimeout(setupTimer);
-                } catch {
-                    // Best effort; continue cleaning up the socket below.
-                }
-            }
-            if (webSocketAttempted) {
-                clearOwnedApiField(this, "webSocket", webSocket);
-            }
-            GeminiLiveAPI._closeWebSocketQuietly(webSocket);
+            rollbackSetupTimer();
+            rollbackWebSocket();
             throw error;
+        } finally {
+            removeActiveRecord(activeSetupWsRecords, setupRecord);
         }
     }
 
@@ -2726,96 +3096,144 @@ class GeminiLiveAPI {
      * Starts periodic calculation and DOM reporting of upload/download bandwidth usage.
      */
     updateBandwidthUsage() {
+        const teardownBefore = getApiCounter(sessionTeardownCounts, this);
+        const stopBefore = getApiCounter(bandwidthStopCounts, this);
+        const armBefore = getApiCounter(bandwidthArmCounts, this);
         const interval = readErrorProp(this, "intervalId");
         if (interval !== null && interval !== undefined) return;
+        if (
+            getApiCounter(sessionTeardownCounts, this) !== teardownBefore ||
+            getApiCounter(bandwidthStopCounts, this) !== stopBefore ||
+            getApiCounter(bandwidthArmCounts, this) !== armBefore
+        ) {
+            return;
+        }
+
+        const armSeq = bumpApiCounter(bandwidthArmCounts, this);
+        const isSuperseded = () =>
+            getApiCounter(sessionTeardownCounts, this) !== teardownBefore ||
+            getApiCounter(bandwidthStopCounts, this) !== stopBefore ||
+            getApiCounter(bandwidthArmCounts, this) !== armSeq;
 
         const intervalMs = parseBandwidthIntervalMs(readErrorProp(this, "intervalMs"));
+        if (isSuperseded()) return;
         const timeSec = intervalMs / 1000;
+        /** @type {{ api: unknown, cancelledIntervals: Set<unknown> }} */
+        const armRecord = { api: this, cancelledIntervals: new Set() };
+        activeBandwidthArms.push(armRecord);
         /** @type {ReturnType<typeof setInterval>} */
         let intervalId;
         try {
-            intervalId = setInterval(() => {
-                const rawBytesOut = readErrorProp(this, "bytesOut");
-                const rawBytesIn = readErrorProp(this, "bytesIn");
-                const bytesOut =
-                    typeof rawBytesOut === "number" && Number.isFinite(rawBytesOut) && rawBytesOut >= 0
-                        ? rawBytesOut
-                        : 0;
-                const bytesIn =
-                    typeof rawBytesIn === "number" && Number.isFinite(rawBytesIn) && rawBytesIn >= 0
-                        ? rawBytesIn
-                        : 0;
+            try {
+                intervalId = setInterval(() => {
+                    if (isSuperseded()) return;
+                    const rawBytesOut = readErrorProp(this, "bytesOut");
+                    const rawBytesIn = readErrorProp(this, "bytesIn");
+                    const bytesOut =
+                        typeof rawBytesOut === "number" && Number.isFinite(rawBytesOut) && rawBytesOut >= 0
+                            ? rawBytesOut
+                            : 0;
+                    const bytesIn =
+                        typeof rawBytesIn === "number" && Number.isFinite(rawBytesIn) && rawBytesIn >= 0
+                            ? rawBytesIn
+                            : 0;
 
-                // Convert to Kilobytes per second (KB/s)
-                const uploadSpeed = (bytesOut / 1024) / timeSec;
-                const downloadSpeed = (bytesIn / 1024) / timeSec;
+                    // Convert to Kilobytes per second (KB/s)
+                    const uploadSpeed = (bytesOut / 1024) / timeSec;
+                    const downloadSpeed = (bytesIn / 1024) / timeSec;
 
-                const stats = {
-                    uploadKbps: uploadSpeed,
-                    downloadKbps: downloadSpeed,
-                    totalKbps: uploadSpeed + downloadSpeed,
-                };
+                    const stats = {
+                        uploadKbps: uploadSpeed,
+                        downloadKbps: downloadSpeed,
+                        totalKbps: uploadSpeed + downloadSpeed,
+                    };
 
-                const rawHistory = readErrorProp(this, "history");
-                const historyIsArray = isSafeArray(rawHistory);
-                let historyUpdated = false;
-                let pushed = false;
-                if (historyIsArray) {
+                    const rawHistory = readErrorProp(this, "history");
+                    const historyIsArray = isSafeArray(rawHistory);
+                    let historyUpdated = false;
+                    let pushed = false;
+                    if (historyIsArray) {
+                        try {
+                            rawHistory.push(stats);
+                            pushed = true;
+                            if (rawHistory.length > 60) rawHistory.shift(); // Keep last minute of history
+                            historyUpdated = true;
+                        } catch {
+                            // Frozen array or Proxy with throwing push/shift/length; replace below.
+                        }
+                    }
+                    if (!historyUpdated) {
+                        const nextHistory = historyIsArray ? safeArrayItems(rawHistory) : [];
+                        if (!pushed || nextHistory[nextHistory.length - 1] !== stats) {
+                            nextHistory.push(stats);
+                        }
+                        if (nextHistory.length > 60) {
+                            nextHistory.splice(0, nextHistory.length - 60);
+                        }
+                        try {
+                            this.history = nextHistory;
+                        } catch {
+                            // Non-writable or throwing history setter; continue updating DOM and resetting counters.
+                        }
+                    }
+
+                    runGeminiTeardownMethod(this, "_setBandwidthText", "upload-speed", uploadSpeed.toFixed(2));
+                    runGeminiTeardownMethod(this, "_setBandwidthText", "download-speed", downloadSpeed.toFixed(2));
+
+                    // Reset counters for the next interval
                     try {
-                        rawHistory.push(stats);
-                        pushed = true;
-                        if (rawHistory.length > 60) rawHistory.shift(); // Keep last minute of history
-                        historyUpdated = true;
+                        this.bytesIn = 0;
                     } catch {
-                        // Frozen array or Proxy with throwing push/shift/length; replace below.
-                    }
-                }
-                if (!historyUpdated) {
-                    const nextHistory = historyIsArray ? safeArrayItems(rawHistory) : [];
-                    if (!pushed || nextHistory[nextHistory.length - 1] !== stats) {
-                        nextHistory.push(stats);
-                    }
-                    if (nextHistory.length > 60) {
-                        nextHistory.splice(0, nextHistory.length - 60);
+                        // Non-writable or throwing setter; continue resetting bytesOut.
                     }
                     try {
-                        this.history = nextHistory;
+                        this.bytesOut = 0;
                     } catch {
-                        // Non-writable or throwing history setter; continue updating DOM and resetting counters.
+                        // Non-writable or throwing setter.
                     }
+                }, intervalMs);
+            } catch (error) {
+                console.warn("Could not start bandwidth usage updates:", error);
+                return;
+            }
+            if (isSuperseded()) {
+                if (
+                    intervalId !== null &&
+                    intervalId !== undefined &&
+                    !armRecord.cancelledIntervals.has(intervalId)
+                ) {
+                    clearIntervalQuietly(intervalId);
+                    armRecord.cancelledIntervals.add(intervalId);
                 }
-
-                runGeminiTeardownMethod(this, "_setBandwidthText", "upload-speed", uploadSpeed.toFixed(2));
-                runGeminiTeardownMethod(this, "_setBandwidthText", "download-speed", downloadSpeed.toFixed(2));
-
-                // Reset counters for the next interval
-                try {
-                    this.bytesIn = 0;
-                } catch {
-                    // Non-writable or throwing setter; continue resetting bytesOut.
+                return;
+            }
+            try {
+                this.intervalId = intervalId;
+            } catch (error) {
+                clearOwnedApiField(this, "intervalId", intervalId);
+                if (
+                    intervalId !== null &&
+                    intervalId !== undefined &&
+                    !armRecord.cancelledIntervals.has(intervalId)
+                ) {
+                    clearIntervalQuietly(intervalId);
+                    armRecord.cancelledIntervals.add(intervalId);
                 }
-                try {
-                    this.bytesOut = 0;
-                } catch {
-                    // Non-writable or throwing setter.
-                }
-            }, intervalMs);
-        } catch (error) {
-            console.warn("Could not start bandwidth usage updates:", error);
-            return;
-        }
-        try {
-            this.intervalId = intervalId;
-        } catch (error) {
-            clearOwnedApiField(this, "intervalId", intervalId);
-            if (intervalId !== null && intervalId !== undefined) {
-                try {
-                    clearInterval(intervalId);
-                } catch {
-                    // Best effort; rethrow the original setter error.
+                throw error;
+            }
+            if (isSuperseded()) {
+                clearOwnedApiField(this, "intervalId", intervalId);
+                if (
+                    intervalId !== null &&
+                    intervalId !== undefined &&
+                    !armRecord.cancelledIntervals.has(intervalId)
+                ) {
+                    clearIntervalQuietly(intervalId);
+                    armRecord.cancelledIntervals.add(intervalId);
                 }
             }
-            throw error;
+        } finally {
+            removeActiveRecord(activeBandwidthArms, armRecord);
         }
     }
 
@@ -2825,6 +3243,7 @@ class GeminiLiveAPI {
      * figures on screen or in the next connection's first reading.
      */
     stopUpdateBandwidthUsage() {
+        bumpApiCounter(bandwidthStopCounts, this);
         const interval = readErrorProp(this, "intervalId");
         try {
             this.intervalId = null;
@@ -2832,11 +3251,8 @@ class GeminiLiveAPI {
             // Best effort; still clear any captured interval and reset DOM below.
         }
         if (interval !== null && interval !== undefined) {
-            try {
-                clearInterval(interval);
-            } catch {
-                // Best effort; continue resetting counters and speed readouts even if clearInterval throws.
-            }
+            markCancelledApiInterval(this, interval);
+            clearIntervalQuietly(interval);
         }
         for (const [key, value] of /** @type {const} */ ([
             ["bytesIn", 0],
