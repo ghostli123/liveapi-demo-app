@@ -3093,6 +3093,15 @@ class GeminiLiveAPI {
             console.warn("Received invalid WebSocket message event, ignoring:", messageEvent);
             return;
         }
+        const teardownBefore = getApiCounter(sessionTeardownCounts, this);
+        const setupWsBefore = getApiCounter(setupWsAttemptCounts, this);
+        const wsCloseBefore = getApiCounter(wsCloseCounts, this);
+        const startBefore = getApiCounter(sessionStartCounts, this);
+        const isLifecycleSuperseded = () =>
+            getApiCounter(sessionTeardownCounts, this) !== teardownBefore ||
+            getApiCounter(setupWsAttemptCounts, this) !== setupWsBefore ||
+            getApiCounter(wsCloseCounts, this) !== wsCloseBefore ||
+            getApiCounter(sessionStartCounts, this) !== startBefore;
         let data;
         try {
             data = messageEvent.data;
@@ -3100,11 +3109,13 @@ class GeminiLiveAPI {
             console.warn("Received unreadable WebSocket message event, ignoring:", error);
             return;
         }
+        if (isLifecycleSuperseded()) return;
         try {
             this.bytesIn += this.calculateByteSize(data);
         } catch {
             // Best-effort bandwidth accounting; still process the received frame.
         }
+        if (isLifecycleSuperseded()) return;
 
         if (typeof data !== "string") {
             console.warn("Received binary message, ignoring: ", data);
@@ -3132,6 +3143,7 @@ class GeminiLiveAPI {
         const webSocket = initialWebSocket.value;
         const connectAttempt = initialConnectAttempt.value;
         const isCurrent = () => {
+            if (isLifecycleSuperseded()) return false;
             const currentWebSocket = readCurrentProp("webSocket");
             if (!currentWebSocket.ok || currentWebSocket.value !== webSocket) return false;
             const currentAttempt = readCurrentProp("connectAttempt");
@@ -3156,6 +3168,7 @@ class GeminiLiveAPI {
                     }
                     return;
                 }
+                if (!isCurrent()) return;
                 if (!message.answerSdp) {
                     // Like onConnectionStarted below: a throw or rejection here
                     // would skip it and leave the UI "connecting" with the timer cleared.
@@ -3166,6 +3179,7 @@ class GeminiLiveAPI {
                                 return undefined;
                             }
                             const fallback = this.fallBackToWebSocketMedia;
+                            if (!isCurrent()) return undefined;
                             if (typeof fallback !== "function") {
                                 throw new TypeError("fallBackToWebSocketMedia is not a function");
                             }
@@ -3233,6 +3247,7 @@ class GeminiLiveAPI {
             runWithErrorHandler(
                 () => {
                     const onReceiveResponse = this.onReceiveResponse;
+                    if (!isCurrent()) return undefined;
                     if (typeof onReceiveResponse === "function") {
                         return onReceiveResponse.call(this, message);
                     }
@@ -3249,6 +3264,7 @@ class GeminiLiveAPI {
                 const ok = runWithErrorHandler(
                     () => {
                         const onConnectionStarted = this.onConnectionStarted;
+                        if (!isCurrent()) return undefined;
                         if (typeof onConnectionStarted === "function") {
                             return onConnectionStarted.call(this);
                         }
@@ -3265,7 +3281,7 @@ class GeminiLiveAPI {
                         );
                     }
                 );
-                if (!ok) return; // The session has ended; drop the rest.
+                if (!ok || !isCurrent()) return; // The session has ended; drop the rest.
             }
         }
     }
@@ -3278,22 +3294,41 @@ class GeminiLiveAPI {
      */
     fallBackToWebSocketMedia() {
         console.warn("[WebRTC] setupComplete has no SDP answer; using WebSocket media.");
+        const teardownBefore = getApiCounter(sessionTeardownCounts, this);
+        const setupWsBefore = getApiCounter(setupWsAttemptCounts, this);
+        const wsCloseBefore = getApiCounter(wsCloseCounts, this);
+        const startBefore = getApiCounter(sessionStartCounts, this);
+        const closeCountBefore = getWebRtcCloseCount(this);
+        const isFallbackSuperseded = () =>
+            getApiCounter(sessionTeardownCounts, this) !== teardownBefore ||
+            getApiCounter(setupWsAttemptCounts, this) !== setupWsBefore ||
+            getApiCounter(wsCloseCounts, this) !== wsCloseBefore ||
+            getApiCounter(sessionStartCounts, this) !== startBefore;
         try {
             this.transportMode = "websocket";
         } catch (error) {
-            runGeminiTeardownMethod(this, "_closeWebRtcManager");
+            if (!isFallbackSuperseded() && getWebRtcCloseCount(this) === closeCountBefore) {
+                runGeminiTeardownMethod(this, "_closeWebRtcManager");
+            }
             throw error;
         }
-        runGeminiTeardownMethod(this, "_closeWebRtcManager");
+        if (isFallbackSuperseded()) return undefined;
+        if (getWebRtcCloseCount(this) === closeCountBefore) {
+            runGeminiTeardownMethod(this, "_closeWebRtcManager");
+        }
+        if (isFallbackSuperseded()) return undefined;
         try {
             const updateBandwidthUsage = this.updateBandwidthUsage;
+            if (isFallbackSuperseded()) return undefined;
             if (typeof updateBandwidthUsage === "function") {
                 updateBandwidthUsage.call(this);
             }
         } catch (error) {
             console.warn("Could not start bandwidth usage updates:", error);
         }
+        if (isFallbackSuperseded()) return undefined;
         const onTransportFallback = this.onTransportFallback;
+        if (isFallbackSuperseded()) return undefined;
         if (typeof onTransportFallback === "function") {
             return onTransportFallback.call(this);
         }
@@ -3337,9 +3372,13 @@ class GeminiLiveAPI {
         const setupWsGen = bumpApiCounter(setupWsAttemptCounts, this);
         claimActiveOpenWsGen(this, setupWsGen);
         const teardownBefore = getApiCounter(sessionTeardownCounts, this);
+        const wsCloseBefore = getApiCounter(wsCloseCounts, this);
+        const startBefore = getApiCounter(sessionStartCounts, this);
         const isSetupSuperseded = () =>
             getApiCounter(sessionTeardownCounts, this) !== teardownBefore ||
-            getApiCounter(setupWsAttemptCounts, this) !== setupWsGen;
+            getApiCounter(setupWsAttemptCounts, this) !== setupWsGen ||
+            getApiCounter(wsCloseCounts, this) !== wsCloseBefore ||
+            getApiCounter(sessionStartCounts, this) !== startBefore;
 
         const proxyUrl = this.proxyUrl;
         if (isSetupSuperseded()) return;
@@ -3450,7 +3489,7 @@ class GeminiLiveAPI {
                 const code = readErrorProp(event, "code");
                 const reason = readErrorProp(event, "reason");
                 console.log("websocket closed: ", code, reason);
-                if (readErrorProp(this, "webSocket") !== webSocket) {
+                if (isSetupSuperseded() || readErrorProp(this, "webSocket") !== webSocket) {
                     return; // Superseded by disconnect() or resume().
                 }
                 bumpApiCounter(wsCloseCounts, this);
@@ -3550,14 +3589,18 @@ class GeminiLiveAPI {
             };
 
             webSocket.onopen = async () => {
-                if (readErrorProp(this, "webSocket") !== webSocket) return; // Superseded by disconnect() or resume().
+                if (isSetupSuperseded() || readErrorProp(this, "webSocket") !== webSocket) {
+                    return; // Superseded by disconnect() or resume().
+                }
                 opened = true;
                 console.log("websocket open");
                 try {
                     // onConnectionStarted() runs when the server confirms setup.
                     await this.sendInitialSetupMessages(webSocket);
                 } catch (err) {
-                    if (readErrorProp(this, "webSocket") !== webSocket) return; // Cancelled meanwhile.
+                    if (isSetupSuperseded() || readErrorProp(this, "webSocket") !== webSocket) {
+                        return; // Cancelled meanwhile.
+                    }
                     console.error("Failed during initial setup:", err);
                     runGeminiTeardownMethod(this, "_teardownSessionQuietly");
                     runGeminiTeardownMethod(this, "_reportError", `Setup failed: ${formatErrorReason(err)}`);
@@ -3565,7 +3608,9 @@ class GeminiLiveAPI {
             };
 
             webSocket.onmessage = (event) => {
-                if (readErrorProp(this, "webSocket") !== webSocket) return; // Superseded by disconnect() or resume().
+                if (isSetupSuperseded() || readErrorProp(this, "webSocket") !== webSocket) {
+                    return; // Superseded by disconnect() or resume().
+                }
                 invokeApiCallback(this, "onReceiveMessage", event);
             };
 
@@ -3574,7 +3619,7 @@ class GeminiLiveAPI {
             webSocket.send = (data) => {
                 originalSend(data);
                 try {
-                    if (this.webSocket === webSocket) {
+                    if (!isSetupSuperseded() && this.webSocket === webSocket) {
                         this.bytesOut += this.calculateByteSize(data);
                     }
                 } catch {
@@ -3851,6 +3896,15 @@ class GeminiLiveAPI {
      * Constructs and sends the initial WebSocket session setup message.
      */
     async sendInitialSetupMessages(webSocket = this.webSocket) {
+        const teardownBefore = getApiCounter(sessionTeardownCounts, this);
+        const setupWsBefore = getApiCounter(setupWsAttemptCounts, this);
+        const wsCloseBefore = getApiCounter(wsCloseCounts, this);
+        const startBefore = getApiCounter(sessionStartCounts, this);
+        const isSetupSuperseded = () =>
+            getApiCounter(sessionTeardownCounts, this) !== teardownBefore ||
+            getApiCounter(setupWsAttemptCounts, this) !== setupWsBefore ||
+            getApiCounter(wsCloseCounts, this) !== wsCloseBefore ||
+            getApiCounter(sessionStartCounts, this) !== startBefore;
         console.log("start setting up");
 
         const endPoint = normalizeEnvironment(this.endPoint) || normalizeEnvironment(this.environment);
@@ -3899,16 +3953,23 @@ class GeminiLiveAPI {
 
         if (this.transportMode === "webrtc") {
             const webRtcManager = this.webRtcManager;
+            if (isSetupSuperseded()) return;
             if (webRtcManager) {
                 const wantsVideo = responseModalities.includes("VIDEO");
                 console.log(
                     `[WebRTC] Generating SDP offer (wantsVideo=${wantsVideo})...`
                 );
-                const offerSdp = await webRtcManager.initiateSession({
-                    wantsVideo,
-                });
+                let offerSdp;
+                try {
+                    offerSdp = await webRtcManager.initiateSession({
+                        wantsVideo,
+                    });
+                } catch (error) {
+                    if (isSetupSuperseded()) return;
+                    throw error;
+                }
                 // ICE gathering takes up to 3 s; the user may have disconnected.
-                if (this.webSocket !== webSocket) return;
+                if (isSetupSuperseded() || this.webSocket !== webSocket) return;
                 sessionSetupMessage.setup.rtc_setup = {
                     offer_sdp: offerSdp,
                 };
@@ -3957,8 +4018,9 @@ class GeminiLiveAPI {
         } catch (error) {
             console.warn("Could not log setup message:", error);
         }
-        if (this.webSocket !== webSocket) return;
+        if (isSetupSuperseded() || this.webSocket !== webSocket) return;
         if (!this.sendMessage(sessionSetupMessage)) {
+            if (isSetupSuperseded()) return;
             throw new Error("Could not send the initial setup message.");
         }
     }

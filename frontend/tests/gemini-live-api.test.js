@@ -20937,3 +20937,403 @@ test("updateBandwidthUsage() interval tick and _setBandwidthText() re-check owne
         assert.equal(h.api.bytesOut, 600);
     }
 });
+
+test("fallBackToWebSocketMedia() re-checks teardown and replacement ownership across callbacks", async () => {
+    const makeHarness = () => {
+        let nextId = 1;
+        const intervals = new Map();
+        const timers = [];
+        const dom = {
+            "upload-speed": { textContent: "0.00" },
+            "download-speed": { textContent: "0.00" },
+        };
+        const { GeminiLiveAPI } = loadScript("gemini-live-api.js", ["GeminiLiveAPI"], {
+            WebSocket: FakeWebSocket,
+            setInterval(fn, ms) {
+                const id = nextId++;
+                intervals.set(id, { fn, ms });
+                return id;
+            },
+            clearInterval(id) {
+                intervals.delete(id);
+            },
+            setTimeout(fn, ms) {
+                const timer = { fn, ms, cleared: false };
+                timers.push(timer);
+                return timer;
+            },
+            clearTimeout(timer) {
+                if (timer) timer.cleared = true;
+            },
+            document: {
+                getElementById(id) {
+                    return dom[id] || null;
+                },
+            },
+            fetch: async () => ({ ok: true, json: async () => ({}) }),
+        });
+        const api = new GeminiLiveAPI("ws://x/ws", "http://x/c", "http://x/fr");
+        api.setTransportMode("webrtc");
+        return { api, intervals, timers, dom };
+    };
+
+    // 1. webRtcManager.close() calling disconnect() skips updateBandwidthUsage() and onTransportFallback().
+    {
+        const h = makeHarness();
+        let rtcCloses = 0;
+        let fallbacks = 0;
+        h.api.webRtcManager = {
+            close() {
+                rtcCloses++;
+                if (rtcCloses === 1) h.api.disconnect();
+            },
+        };
+        h.api.onTransportFallback = () => {
+            fallbacks++;
+        };
+        assert.equal(h.api.fallBackToWebSocketMedia(), undefined);
+        assert.equal(h.api.intervalId, null);
+        assert.equal(h.intervals.size, 0);
+        assert.equal(fallbacks, 0);
+        assert.equal(rtcCloses, 2); // fallback's _closeWebRtcManager + disconnect()'s own _closeWebRtcManager
+    }
+
+    // 2. transportMode setter calling disconnect() without throwing does not double-close WebRTC,
+    //    arm bandwidth polling, or invoke onTransportFallback().
+    {
+        const h = makeHarness();
+        let rtcCloses = 0;
+        let fallbacks = 0;
+        let storedMode = "webrtc";
+        let triggered = false;
+        h.api.webRtcManager = {
+            close() {
+                rtcCloses++;
+            },
+        };
+        h.api.onTransportFallback = () => {
+            fallbacks++;
+        };
+        Object.defineProperty(h.api, "transportMode", {
+            configurable: true,
+            get: () => storedMode,
+            set(v) {
+                storedMode = v;
+                if (!triggered) {
+                    triggered = true;
+                    h.api.disconnect();
+                }
+            },
+        });
+        assert.equal(h.api.fallBackToWebSocketMedia(), undefined);
+        assert.equal(rtcCloses, 1);
+        assert.equal(h.api.intervalId, null);
+        assert.equal(h.intervals.size, 0);
+        assert.equal(fallbacks, 0);
+    }
+
+    // 3. transportMode setter calling disconnect() then throwing does not double-close WebRTC,
+    //    and via onReceiveMessage() SETUP COMPLETE does not report a stale error or double-teardown.
+    {
+        const h = makeHarness();
+        let rtcCloses = 0;
+        const errors = [];
+        let storedMode = "webrtc";
+        let triggered = false;
+        h.api.webRtcManager = {
+            close() {
+                rtcCloses++;
+            },
+        };
+        h.api.onErrorMessage = (msg) => errors.push(msg);
+        h.api.setupWebSocketToService();
+        Object.defineProperty(h.api, "transportMode", {
+            configurable: true,
+            get: () => storedMode,
+            set(v) {
+                storedMode = v;
+                if (!triggered) {
+                    triggered = true;
+                    h.api.disconnect();
+                    throw new Error("setter disconnect boom");
+                }
+            },
+        });
+        h.api.onReceiveMessage({ data: JSON.stringify({ setupComplete: {} }) });
+        assert.equal(rtcCloses, 1);
+        assert.equal(h.intervals.size, 0);
+        assert.deepEqual(errors, []);
+    }
+
+    // 4. updateBandwidthUsage getter/call or onTransportFallback getter calling disconnect()
+    //    stops before invoking onTransportFallback() or leaving a live interval.
+    {
+        const h = makeHarness();
+        let fallbacks = 0;
+        h.api.webRtcManager = { close() {} };
+        h.api.onTransportFallback = () => {
+            fallbacks++;
+        };
+        Object.defineProperty(h.api, "updateBandwidthUsage", {
+            configurable: true,
+            get() {
+                h.api.disconnect();
+                return () => {
+                    throw new Error("should not call stale updateBandwidthUsage");
+                };
+            },
+        });
+        assert.equal(h.api.fallBackToWebSocketMedia(), undefined);
+        assert.equal(h.intervals.size, 0);
+        assert.equal(fallbacks, 0);
+    }
+    {
+        const h = makeHarness();
+        let fallbacks = 0;
+        h.api.webRtcManager = { close() {} };
+        Object.defineProperty(h.api, "onTransportFallback", {
+            configurable: true,
+            get() {
+                h.api.disconnect();
+                return () => {
+                    fallbacks++;
+                };
+            },
+        });
+        assert.equal(h.api.fallBackToWebSocketMedia(), undefined);
+        assert.equal(h.intervals.size, 0);
+        assert.equal(fallbacks, 0);
+    }
+
+    // 5. Normal fallback still closes WebRTC once, arms bandwidth polling, and invokes onTransportFallback().
+    {
+        const h = makeHarness();
+        let rtcCloses = 0;
+        let fallbacks = 0;
+        h.api.webRtcManager = {
+            close() {
+                rtcCloses++;
+            },
+        };
+        h.api.onTransportFallback = () => {
+            fallbacks++;
+            return "ok";
+        };
+        assert.equal(h.api.fallBackToWebSocketMedia(), "ok");
+        assert.equal(rtcCloses, 1);
+        assert.equal(h.intervals.size, 1);
+        assert.equal(fallbacks, 1);
+        h.api.disconnect();
+        assert.equal(h.intervals.size, 0);
+    }
+});
+
+test("onReceiveMessage(), webSocket handlers, and sendInitialSetupMessages() re-check lifecycle counters across frozen/non-writable instances", async () => {
+    const makeHarness = () => {
+        const timers = [];
+        const intervals = new Map();
+        let nextId = 1;
+        const { GeminiLiveAPI } = loadScript("gemini-live-api.js", ["GeminiLiveAPI"], {
+            WebSocket: FakeWebSocket,
+            setTimeout(fn, ms) {
+                const timer = { fn, ms, cleared: false };
+                timers.push(timer);
+                return timer;
+            },
+            clearTimeout(timer) {
+                if (timer) timer.cleared = true;
+            },
+            setInterval(fn, ms) {
+                const id = nextId++;
+                intervals.set(id, { fn, ms });
+                return id;
+            },
+            clearInterval(id) {
+                intervals.delete(id);
+            },
+            fetch: async () => ({ ok: true, json: async () => ({}) }),
+        });
+        const api = new GeminiLiveAPI("ws://x/ws", "http://x/c", "http://x/fr");
+        return { api, timers, intervals };
+    };
+
+    // 1. Frozen GeminiLiveAPI: disconnect() during first event in a multi-event frame stops trailing events.
+    {
+        const { api } = makeHarness();
+        const seen = [];
+        api.setupWebSocketToService();
+        api.onReceiveResponse = (msg) => {
+            seen.push(msg.type);
+            if (msg.type === "TEXT") api.disconnect();
+        };
+        Object.freeze(api);
+        api.onReceiveMessage({
+            data: JSON.stringify({
+                serverContent: { modelTurn: { parts: [{ text: "hello" }] } },
+                goAway: { timeLeft: "5s" },
+            }),
+        });
+        assert.deepEqual(seen, ["TEXT"]);
+    }
+
+    // 2. Non-writable webSocket/connectAttempt: disconnect() inside bytesIn setter, isSetupComplete setter,
+    //    onReceiveResponse, or throwing/rejecting onConnectionStarted stops trailing steps and stale errors.
+    {
+        const { api } = makeHarness();
+        const seen = [];
+        let storedBytes = 0;
+        api.setupWebSocketToService();
+        api.onReceiveResponse = (msg) => seen.push(msg.type);
+        Object.defineProperty(api, "bytesIn", {
+            configurable: true,
+            get: () => storedBytes,
+            set(v) {
+                storedBytes = v;
+                api.disconnect();
+            },
+        });
+        Object.defineProperty(api, "webSocket", { value: api.webSocket, writable: false });
+        Object.defineProperty(api, "connectAttempt", { value: api.connectAttempt, writable: false });
+        api.onReceiveMessage({
+            data: JSON.stringify({ serverContent: { modelTurn: { parts: [{ text: "hi" }] } } }),
+        });
+        assert.deepEqual(seen, []);
+    }
+    {
+        const { api } = makeHarness();
+        const seen = [];
+        let fallbacks = 0;
+        let started = 0;
+        let storedSetup = false;
+        api.setTransportMode("webrtc");
+        api.webRtcManager = { close() {} };
+        api.setupWebSocketToService();
+        api.onTransportFallback = () => fallbacks++;
+        api.onReceiveResponse = (msg) => seen.push(msg.type);
+        api.onConnectionStarted = () => started++;
+        Object.defineProperty(api, "isSetupComplete", {
+            configurable: true,
+            get: () => storedSetup,
+            set(v) {
+                storedSetup = v;
+                if (v) api.disconnect();
+            },
+        });
+        Object.defineProperty(api, "webSocket", { value: api.webSocket, writable: false });
+        Object.defineProperty(api, "connectAttempt", { value: api.connectAttempt, writable: false });
+        api.onReceiveMessage({ data: JSON.stringify({ setupComplete: {} }) });
+        assert.equal(fallbacks, 0);
+        assert.deepEqual(seen, []);
+        assert.equal(started, 0);
+    }
+    {
+        const { api } = makeHarness();
+        const errors = [];
+        const seen = [];
+        api.setupWebSocketToService();
+        api.onErrorMessage = (msg) => errors.push(msg);
+        api.onReceiveResponse = (msg) => seen.push(msg.type);
+        api.onConnectionStarted = () => {
+            api.disconnect();
+            throw new Error("stale start throw");
+        };
+        Object.defineProperty(api, "webSocket", { value: api.webSocket, writable: false });
+        Object.defineProperty(api, "connectAttempt", { value: api.connectAttempt, writable: false });
+        api.onReceiveMessage({
+            data: JSON.stringify({
+                setupComplete: {},
+                goAway: { timeLeft: "5s" },
+            }),
+        });
+        assert.deepEqual(seen, ["SETUP COMPLETE"]);
+        assert.deepEqual(errors, []);
+    }
+
+    // 3. Non-writable webSocket: disconnect() during initiateSession() prevents sending setup on resolve
+    //    and suppresses stale setup error reporting on reject.
+    for (const outcome of ["resolve", "reject"]) {
+        const { api } = makeHarness();
+        const errors = [];
+        const { promise: iceWait, resolve: resolveIce, reject: rejectIce } = Promise.withResolvers();
+        api.setTransportMode("webrtc");
+        api.webRtcManager = {
+            initiateSession: () => iceWait,
+            close() {},
+        };
+        api.onErrorMessage = (msg) => errors.push(msg);
+        api.setupWebSocketToService();
+        const ws = api.webSocket;
+        Object.defineProperty(api, "webSocket", { value: ws, writable: false });
+        const opening = ws.onopen();
+        api.disconnect();
+        if (outcome === "resolve") {
+            resolveIce("v=0\r\n");
+        } else {
+            rejectIce(new Error("ice cancelled"));
+        }
+        await opening;
+        assert.equal(ws.sent.length, 0, outcome);
+        assert.deepEqual(errors, [], outcome);
+    }
+
+    // 4. Pre-initiateSession getter calling disconnect() skips initiateSession() and setup send.
+    {
+        const { api } = makeHarness();
+        let initiateCalls = 0;
+        api.setTransportMode("webrtc");
+        api.setupWebSocketToService();
+        const ws = api.webSocket;
+        Object.defineProperty(api, "webSocket", { value: ws, writable: false });
+        Object.defineProperty(api, "webRtcManager", {
+            configurable: true,
+            get() {
+                api.disconnect();
+                return {
+                    initiateSession: async () => {
+                        initiateCalls++;
+                        return "v=0\r\n";
+                    },
+                    close() {},
+                };
+            },
+        });
+        await ws.onopen();
+        assert.equal(initiateCalls, 0);
+        assert.equal(ws.sent.length, 0);
+    }
+
+    // 5. Frozen instance after setupWebSocketToService(): saved onopen, onmessage, and onclose
+    //    handlers are ignored after disconnect(), and duplicate onclose reports only once.
+    {
+        const { api } = makeHarness();
+        const seen = [];
+        const errors = [];
+        api.onReceiveResponse = (msg) => seen.push(msg.type);
+        api.onErrorMessage = (msg) => errors.push(msg);
+        api.setupWebSocketToService();
+        const ws = api.webSocket;
+        const savedOnOpen = ws.onopen;
+        const savedOnMessage = ws.onmessage;
+        const savedOnClose = ws.onclose;
+        Object.freeze(api);
+        api.disconnect();
+        await savedOnOpen();
+        savedOnMessage({ data: JSON.stringify({ setupComplete: {} }) });
+        savedOnClose({ code: 1006, reason: "" });
+        assert.equal(ws.sent.length, 0);
+        assert.deepEqual(seen, []);
+        assert.deepEqual(errors, []);
+    }
+    {
+        const { api } = makeHarness();
+        const errors = [];
+        api.onErrorMessage = (msg) => errors.push(msg);
+        api.setupWebSocketToService();
+        const ws = api.webSocket;
+        const savedOnClose = ws.onclose;
+        Object.freeze(api);
+        savedOnClose({ code: 1006, reason: "" });
+        savedOnClose({ code: 1006, reason: "" });
+        assert.equal(errors.length, 1);
+    }
+});
