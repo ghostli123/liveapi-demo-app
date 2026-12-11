@@ -26928,3 +26928,658 @@ test("AppStateFallback guards frozen/non-writable userTurnActive, wsAudioStreamA
         assert.equal(JSON.parse(items.get("liveapi-demo-settings")).preferredTransport, "websocket");
     }
 });
+
+test("startConnectionTimer() re-checks generation ownership across re-entrant stopConnectionTimer(), endSession(), and nested startConnectionTimer() callbacks", () => {
+    // 1a. setInterval() synchronously calling stopConnectionTimer() clears the returned timer once (including ID 0).
+    for (const firstId of [0, 1]) {
+        const active = new Map();
+        const cleared = [];
+        let nextId = firstId;
+        let stopOnSetInterval = true;
+        let ctx;
+        const { context, element } = loadApp({
+            performance: { now: () => 1000 },
+            setInterval: (fn) => {
+                const id = nextId++;
+                active.set(id, fn);
+                if (stopOnSetInterval) {
+                    stopOnSetInterval = false;
+                    ctx.stopConnectionTimer();
+                    element("connection-age").textContent = "--";
+                }
+                return id;
+            },
+            clearInterval: (id) => {
+                cleared.push(id);
+                active.delete(id);
+            },
+        });
+        ctx = context;
+
+        context.startConnectionTimer();
+        assert.deepEqual([...active.keys()], []);
+        assert.deepEqual(cleared, [firstId]);
+        assert.equal(element("connection-age").textContent, "--");
+
+        // A later stopConnectionTimer() does not double-clear the rolled-back timer.
+        context.stopConnectionTimer();
+        assert.deepEqual(cleared, [firstId]);
+    }
+
+    // 1b. setInterval() synchronously calling endSession() clears the timer and preserves "--".
+    {
+        const active = new Map();
+        const cleared = [];
+        let nextId = 1;
+        let endOnSetInterval = true;
+        let ctx;
+        const { context, element } = loadApp({
+            performance: { now: () => 2000 },
+            setInterval: (fn) => {
+                const id = nextId++;
+                active.set(id, fn);
+                if (endOnSetInterval) {
+                    endOnSetInterval = false;
+                    ctx.endSession();
+                }
+                return id;
+            },
+            clearInterval: (id) => {
+                cleared.push(id);
+                active.delete(id);
+            },
+        });
+        ctx = context;
+
+        context.startConnectionTimer();
+        assert.deepEqual([...active.keys()], []);
+        assert.deepEqual(cleared, [1]);
+        assert.equal(element("connection-age").textContent, "--");
+    }
+
+    // 1c. setInterval() synchronously calling a nested startConnectionTimer() clears only the outer timer
+    //     and preserves the inner timer until stopConnectionTimer() runs.
+    {
+        let now = 1000;
+        const active = new Map();
+        const cleared = [];
+        let nextId = 1;
+        let nestOnce = true;
+        let ctx;
+        const { context, element } = loadApp({
+            performance: { now: () => now },
+            setInterval: (fn) => {
+                const id = nextId++;
+                active.set(id, fn);
+                if (nestOnce) {
+                    nestOnce = false;
+                    now = 5000;
+                    ctx.startConnectionTimer();
+                }
+                return id;
+            },
+            clearInterval: (id) => {
+                cleared.push(id);
+                active.delete(id);
+            },
+        });
+        ctx = context;
+
+        context.startConnectionTimer();
+        assert.deepEqual([...active.keys()], [2]);
+        assert.deepEqual(cleared, [1]);
+
+        now = 65_000;
+        active.get(2)();
+        assert.equal(element("connection-age").textContent, "1:00");
+
+        context.stopConnectionTimer();
+        assert.deepEqual([...active.keys()], []);
+        assert.deepEqual(cleared, [1, 2]);
+    }
+
+    // 1d. setInterval() calling a nested startConnectionTimer() and then throwing preserves the inner timer.
+    {
+        const active = new Map();
+        const cleared = [];
+        let nextId = 1;
+        let nestAndThrow = true;
+        let ctx;
+        const { context } = loadApp({
+            performance: { now: () => 1000 },
+            setInterval: (fn) => {
+                if (nestAndThrow) {
+                    nestAndThrow = false;
+                    ctx.startConnectionTimer();
+                    throw new Error("outer setInterval boom");
+                }
+                const id = nextId++;
+                active.set(id, fn);
+                return id;
+            },
+            clearInterval: (id) => {
+                cleared.push(id);
+                active.delete(id);
+            },
+        });
+        ctx = context;
+
+        assert.doesNotThrow(() => context.startConnectionTimer());
+        assert.deepEqual([...active.keys()], [1]);
+        context.stopConnectionTimer();
+        assert.deepEqual([...active.keys()], []);
+        assert.deepEqual(cleared, [1]);
+    }
+
+    // 1e. clearInterval() inside initial stopConnectionTimer() calling stopConnectionTimer() or nested
+    //     startConnectionTimer() aborts the outer start cleanly.
+    for (const mode of ["stop", "nested-start"]) {
+        const active = new Map();
+        const cleared = [];
+        let nextId = 1;
+        let triggered = false;
+        let ctx;
+        const { context, element } = loadApp({
+            performance: { now: () => 1000 },
+            setInterval: (fn) => {
+                const id = nextId++;
+                active.set(id, fn);
+                return id;
+            },
+            clearInterval: (id) => {
+                cleared.push(id);
+                active.delete(id);
+                if (!triggered) {
+                    triggered = true;
+                    if (mode === "stop") {
+                        ctx.stopConnectionTimer();
+                        element("connection-age").textContent = "--";
+                    } else {
+                        ctx.startConnectionTimer();
+                    }
+                }
+            },
+        });
+        ctx = context;
+
+        context.startConnectionTimer(); // arms id 1
+        assert.deepEqual([...active.keys()], [1]);
+
+        context.startConnectionTimer(); // clears id 1 -> re-enters
+        if (mode === "stop") {
+            assert.deepEqual([...active.keys()], []);
+            assert.equal(element("connection-age").textContent, "--");
+        } else {
+            assert.deepEqual([...active.keys()], [2]);
+            context.stopConnectionTimer();
+            assert.deepEqual([...active.keys()], []);
+        }
+        assert.equal(cleared.filter((id) => id === 1).length, 1);
+    }
+
+    // 1f. performance.now() and #connection-age textContent setter calling stopConnectionTimer()
+    //     prevent arming setInterval() and prevent overwriting "--".
+    for (const phase of ["initial-now", "tick-now", "text-setter"]) {
+        let setIntervalCalls = 0;
+        let nowCalls = 0;
+        let stoppedOnce = false;
+        let ctx;
+        const { context, element } = loadApp({
+            performance: {
+                now: () => {
+                    nowCalls++;
+                    if (phase === "initial-now" && nowCalls === 1 && !stoppedOnce) {
+                        stoppedOnce = true;
+                        ctx.stopConnectionTimer();
+                        element("connection-age").textContent = "--";
+                    } else if (phase === "tick-now" && nowCalls === 2 && !stoppedOnce) {
+                        stoppedOnce = true;
+                        ctx.stopConnectionTimer();
+                        element("connection-age").textContent = "--";
+                    }
+                    return 1000;
+                },
+            },
+            setInterval: () => {
+                setIntervalCalls++;
+                return setIntervalCalls;
+            },
+        });
+        ctx = context;
+
+        if (phase === "text-setter") {
+            const ageEl = element("connection-age");
+            let text = "";
+            Object.defineProperty(ageEl, "textContent", {
+                configurable: true,
+                get: () => text,
+                set(v) {
+                    text = v;
+                    if (!stoppedOnce) {
+                        stoppedOnce = true;
+                        ctx.stopConnectionTimer();
+                        text = "--";
+                    }
+                },
+            });
+        }
+
+        context.startConnectionTimer();
+        assert.equal(setIntervalCalls, 0, phase);
+        assert.equal(element("connection-age").textContent, "--", phase);
+    }
+
+    // 1g. Stale tick firing after stopConnectionTimer() (e.g. when clearInterval threw) is a no-op.
+    {
+        let now = 1000;
+        let capturedTick = null;
+        const { context, element } = loadApp({
+            performance: { now: () => now },
+            setInterval: (fn) => {
+                capturedTick = fn;
+                return 7;
+            },
+            clearInterval: () => {
+                throw new Error("clearInterval boom");
+            },
+        });
+
+        context.startConnectionTimer();
+        context.stopConnectionTimer();
+        element("connection-age").textContent = "--";
+        now = 65_000;
+        capturedTick();
+        assert.equal(element("connection-age").textContent, "--");
+    }
+});
+
+test("handleRecordClick() re-checks ownership across re-entrant closeModal(), abandonActiveRecording(), and modal-close callbacks", async () => {
+    const makeTrackRecorderRig = ({
+        firstTimerId = 1,
+        onMediaRecorderCtor,
+        onSetTimeout,
+        onRecorderStart,
+        onPerfNow,
+    } = {}) => {
+        const prompts = [];
+        const activeTimers = new Map();
+        const clearedTimers = [];
+        const recorders = [];
+        let nextTimerId = firstTimerId;
+        let startedCount = 0;
+
+        class SpyMediaRecorder {
+            constructor(stream) {
+                this.stream = stream;
+                this.mimeType = "audio/webm";
+                this.state = "inactive";
+                this.startCalls = 0;
+                this.stopCalls = 0;
+                this.ondataavailable = null;
+                this.onstop = null;
+                recorders.push(this);
+                if (onMediaRecorderCtor) onMediaRecorderCtor(this);
+            }
+            start() {
+                this.startCalls++;
+                startedCount++;
+                this.state = "recording";
+                if (onRecorderStart) onRecorderStart(this);
+            }
+            stop() {
+                this.stopCalls++;
+                this.state = "inactive";
+            }
+        }
+
+        const getUserMedia = () =>
+            new Promise((resolve) => {
+                const track = {
+                    stopped: false,
+                    stopCalls: 0,
+                    stop() {
+                        this.stopped = true;
+                        this.stopCalls++;
+                    },
+                };
+                prompts.push({
+                    track,
+                    grant: () => resolve({ getTracks: () => [track] }),
+                });
+            });
+
+        const globals = {
+            navigator: { mediaDevices: { getUserMedia } },
+            MediaRecorder: SpyMediaRecorder,
+            performance: {
+                now: () => (onPerfNow ? onPerfNow() : 10_000),
+            },
+            setTimeout: (callback, ms) => {
+                const id = nextTimerId++;
+                activeTimers.set(id, { callback, ms });
+                if (onSetTimeout) onSetTimeout(id);
+                return id;
+            },
+            clearTimeout: (id) => {
+                clearedTimers.push(id);
+                activeTimers.delete(id);
+            },
+        };
+        return {
+            prompts,
+            activeTimers,
+            clearedTimers,
+            recorders,
+            get startedCount() {
+                return startedCount;
+            },
+            globals,
+        };
+    };
+
+    // 2a. setTimeout() synchronously calling closeModal() clears limitTimer once (including ID 0),
+    //     stops tracks, skips recorder.start(), and leaves isRecording false and recording hooks null.
+    for (const firstTimerId of [0, 1]) {
+        let ctx;
+        let triggered = false;
+        const rig = makeTrackRecorderRig({
+            firstTimerId,
+            onSetTimeout: () => {
+                if (!triggered) {
+                    triggered = true;
+                    ctx.closeModal();
+                }
+            },
+        });
+        const { context, element } = loadApp(rig.globals);
+        ctx = context;
+        context.openModal();
+        element("newVoiceName").value = "TimeoutCloseVoice";
+
+        const click = context.handleRecordClick();
+        rig.prompts[0].grant();
+        await assert.doesNotReject(() => click);
+
+        assert.deepEqual([...rig.activeTimers.keys()], []);
+        assert.deepEqual(rig.clearedTimers, [firstTimerId]);
+        assert.equal(rig.startedCount, 0);
+        assert.equal(rig.prompts[0].track.stopped, true);
+        assert.equal(context.AppState.isRecording, false);
+        assert.equal(context.AppState.mediaRecorder, null);
+        assert.equal(context.AppState.cleanupRecording, null);
+        assert.equal(context.AppState.cancelRecording, null);
+        assert.equal(element("recordStatus").textContent, "");
+    }
+
+    // 2b. setTimeout() synchronously calling abandonActiveRecording() + starting a replacement take
+    //     clears only the outer timer and preserves the replacement take's state.
+    {
+        let ctx;
+        let el;
+        let secondClick = null;
+        let triggered = false;
+        const rig = makeTrackRecorderRig({
+            firstTimerId: 10,
+            onSetTimeout: () => {
+                if (!triggered) {
+                    triggered = true;
+                    ctx.abandonActiveRecording();
+                    el("newVoiceName").value = "SecondVoice";
+                    secondClick = ctx.handleRecordClick();
+                }
+            },
+        });
+        const { context, element } = loadApp(rig.globals);
+        ctx = context;
+        el = element;
+        context.openModal();
+        element("newVoiceName").value = "FirstVoice";
+
+        const firstClick = context.handleRecordClick();
+        rig.prompts[0].grant();
+        await assert.doesNotReject(() => firstClick);
+
+        assert.deepEqual([...rig.activeTimers.keys()], []);
+        assert.deepEqual(rig.clearedTimers, [10]);
+        assert.equal(rig.startedCount, 0);
+        assert.equal(rig.prompts[0].track.stopped, true);
+        assert.equal(context.AppState.isRecording, false);
+        assert.equal(context.AppState.mediaRecorder, null);
+
+        rig.prompts[1].grant();
+        await assert.doesNotReject(() => secondClick);
+        assert.equal(context.AppState.isRecording, true);
+        assert.equal(context.AppState.mediaRecorder, rig.recorders[1]);
+        assert.deepEqual([...rig.activeTimers.keys()], [11]);
+        assert.equal(rig.recorders[1].startCalls, 1);
+        context.closeModal();
+    }
+
+    // 2c. setTimeout() synchronously calling setModalOpen(false) (without abandonActiveRecording)
+    //     still rolls back limitTimer, stream, and mediaRecorder without starting the recorder.
+    {
+        let ctx;
+        const rig = makeTrackRecorderRig({
+            onSetTimeout: () => ctx.setModalOpen(false),
+        });
+        const { context, element } = loadApp(rig.globals);
+        ctx = context;
+        context.openModal();
+        element("newVoiceName").value = "ModalHiddenVoice";
+
+        const click = context.handleRecordClick();
+        rig.prompts[0].grant();
+        await assert.doesNotReject(() => click);
+
+        assert.deepEqual([...rig.activeTimers.keys()], []);
+        assert.deepEqual(rig.clearedTimers, [1]);
+        assert.equal(rig.startedCount, 0);
+        assert.equal(rig.prompts[0].track.stopped, true);
+        assert.equal(context.AppState.isRecording, false);
+        assert.equal(context.AppState.mediaRecorder, null);
+        assert.equal(context.AppState.cleanupRecording, null);
+        assert.equal(context.AppState.cancelRecording, null);
+    }
+
+    // 2d. Synchronous closeModal() inside MediaRecorder ctor and AppState recording hook setters
+    //     (both before-store and after-store) leaves zero leaked timers, zero double-clears,
+    //     zero recorder.start() calls, and null recording hooks.
+    for (const hook of [
+        "ctor",
+        "mediaRecorder-before",
+        "mediaRecorder-after",
+        "cleanupRecording-before",
+        "cleanupRecording-after",
+        "cancelRecording-before",
+        "cancelRecording-after",
+    ]) {
+        let ctx;
+        let triggered = false;
+        const rig = makeTrackRecorderRig({
+            onMediaRecorderCtor: () => {
+                if (hook === "ctor" && !triggered) {
+                    triggered = true;
+                    ctx.closeModal();
+                }
+            },
+        });
+        const { context, element } = loadApp(rig.globals);
+        ctx = context;
+        context.openModal();
+        element("newVoiceName").value = `Hook-${hook}`;
+
+        if (hook !== "ctor") {
+            const [field, order] = hook.split("-");
+            let stored = context.AppState[field];
+            Object.defineProperty(context.AppState, field, {
+                configurable: true,
+                get: () => stored,
+                set(v) {
+                    if (v && !triggered && order === "before") {
+                        triggered = true;
+                        ctx.closeModal();
+                    }
+                    stored = v;
+                    if (v && !triggered && order === "after") {
+                        triggered = true;
+                        ctx.closeModal();
+                    }
+                },
+            });
+        }
+
+        const click = context.handleRecordClick();
+        rig.prompts[0].grant();
+        await assert.doesNotReject(() => click);
+
+        assert.deepEqual([...rig.activeTimers.keys()], [], hook);
+        assert.ok(rig.clearedTimers.length <= 1, `${hook}: clearedTimers=${rig.clearedTimers}`);
+        assert.equal(rig.startedCount, 0, hook);
+        assert.equal(rig.prompts[0].track.stopped, true, hook);
+        assert.equal(context.AppState.isRecording, false, hook);
+        assert.equal(context.AppState.mediaRecorder, null, hook);
+        assert.equal(context.AppState.cleanupRecording, null, hook);
+        assert.equal(context.AppState.cancelRecording, null, hook);
+    }
+
+    // 2e. recorder.start() re-entrantly closing the modal, firing onstop, or hiding the modal
+    //     cleans up cleanly without double-stopping or setting isRecording = true.
+    for (const mode of ["closeModal", "sync-onstop", "setModalOpen-false"]) {
+        let ctx;
+        const rig = makeTrackRecorderRig({
+            onRecorderStart: (rec) => {
+                if (mode === "closeModal") {
+                    ctx.closeModal();
+                } else if (mode === "sync-onstop") {
+                    rec.state = "inactive";
+                    rec.onstop();
+                } else if (mode === "setModalOpen-false") {
+                    ctx.setModalOpen(false);
+                }
+            },
+        });
+        const { context, element } = loadApp(rig.globals);
+        ctx = context;
+        context.openModal();
+        element("newVoiceName").value = `Start-${mode}`;
+
+        const click = context.handleRecordClick();
+        rig.prompts[0].grant();
+        await assert.doesNotReject(() => click);
+
+        assert.deepEqual([...rig.activeTimers.keys()], [], mode);
+        assert.deepEqual(rig.clearedTimers, [1], mode);
+        assert.equal(rig.prompts[0].track.stopped, true, mode);
+        assert.equal(context.AppState.isRecording, false, mode);
+        assert.equal(context.AppState.mediaRecorder, null, mode);
+        assert.equal(context.AppState.cleanupRecording, null, mode);
+        assert.equal(context.AppState.cancelRecording, null, mode);
+        assert.equal(element("recordStatus").textContent, "", mode);
+        if (mode === "closeModal" || mode === "setModalOpen-false") {
+            assert.equal(rig.recorders[0].stopCalls, 1, mode);
+        }
+    }
+
+    // 2f. Synchronous closeModal() inside performance.now(), recordingStartTime setter, isRecording setter
+    //     (before or after store), or AppUI.setButtonWithIcon() rolls back cleanly without setting
+    //     isRecording = true or writing "Recording..." into #recordStatus.
+    for (const phase of [
+        "perf-now",
+        "recordingStartTime",
+        "isRecording-before",
+        "isRecording-after",
+        "setButtonWithIcon",
+    ]) {
+        let ctx;
+        let triggered = false;
+        const rig = makeTrackRecorderRig({
+            onPerfNow: () => {
+                if (phase === "perf-now" && !triggered) {
+                    triggered = true;
+                    ctx.closeModal();
+                }
+                return 10_000;
+            },
+        });
+        const { context, element } = loadApp(rig.globals);
+        ctx = context;
+        context.openModal();
+        element("newVoiceName").value = `PostStart-${phase}`;
+
+        if (phase === "recordingStartTime") {
+            let stored = context.AppState.recordingStartTime;
+            Object.defineProperty(context.AppState, "recordingStartTime", {
+                configurable: true,
+                get: () => stored,
+                set(v) {
+                    stored = v;
+                    if (!triggered) {
+                        triggered = true;
+                        ctx.closeModal();
+                    }
+                },
+            });
+        } else if (phase === "isRecording-before" || phase === "isRecording-after") {
+            let stored = context.AppState.isRecording;
+            Object.defineProperty(context.AppState, "isRecording", {
+                configurable: true,
+                get: () => stored,
+                set(v) {
+                    if (v === true && !triggered && phase === "isRecording-before") {
+                        triggered = true;
+                        ctx.closeModal();
+                    }
+                    stored = v;
+                    if (v === true && !triggered && phase === "isRecording-after") {
+                        triggered = true;
+                        ctx.closeModal();
+                    }
+                },
+            });
+        } else if (phase === "setButtonWithIcon") {
+            const origSetButton = context.AppUI.setButtonWithIcon;
+            context.AppUI.setButtonWithIcon = function (...args) {
+                const res = origSetButton.apply(this, args);
+                if (args[0] === "recordButton" && args[1] === "stop" && !triggered) {
+                    triggered = true;
+                    ctx.closeModal();
+                }
+                return res;
+            };
+        }
+
+        const click = context.handleRecordClick();
+        rig.prompts[0].grant();
+        await assert.doesNotReject(() => click);
+
+        assert.deepEqual([...rig.activeTimers.keys()], [], phase);
+        assert.deepEqual(rig.clearedTimers, [1], phase);
+        assert.equal(rig.prompts[0].track.stopped, true, phase);
+        assert.equal(rig.recorders[0].stopCalls, 1, phase);
+        assert.equal(context.AppState.isRecording, false, phase);
+        assert.equal(context.AppState.mediaRecorder, null, phase);
+        assert.equal(context.AppState.cleanupRecording, null, phase);
+        assert.equal(context.AppState.cancelRecording, null, phase);
+        assert.equal(element("recordStatus").textContent, "", phase);
+    }
+
+    // 2g. Even if AppState is frozen after nextAttempt("recordingAttempt") so abandonActiveRecording()
+    //     cannot increment AppState.recordingAttempt, recordingAbandonCount still aborts the take.
+    {
+        const rig = makeTrackRecorderRig();
+        const { context, element } = loadApp(rig.globals);
+        context.openModal();
+        element("newVoiceName").value = "FrozenMidPromptVoice";
+
+        const click = context.handleRecordClick();
+        Object.freeze(context.AppState);
+        context.abandonActiveRecording();
+        rig.prompts[0].grant();
+        await assert.doesNotReject(() => click);
+
+        assert.equal(rig.prompts[0].track.stopped, true);
+        assert.equal(rig.recorders.length, 0);
+        assert.deepEqual([...rig.activeTimers.keys()], []);
+        assert.equal(context.AppState.isRecording, false);
+    }
+});

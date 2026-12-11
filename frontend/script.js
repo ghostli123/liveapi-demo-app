@@ -2435,12 +2435,33 @@ function endModelResponse() {
 // server sends GoAway based on connection age, so this helps when testing it.
 /** @type {number | null} */
 let connectionTimer = null;
+let connectionTimerGeneration = 0;
+
+/** @param {number | null | undefined} timer */
+function clearConnectionTimerHandle(timer) {
+    if (timer !== null && timer !== undefined) {
+        try {
+            clearInterval(timer);
+        } catch {
+            // Best effort; continue teardown or timer restart even if clearInterval throws.
+        }
+    }
+}
 
 function startConnectionTimer() {
+    const stopGenBefore = connectionTimerGeneration;
     stopConnectionTimer();
+    if (connectionTimerGeneration !== stopGenBefore + 1) {
+        return;
+    }
+    const generation = connectionTimerGeneration;
+    const isCurrent = () => connectionTimerGeneration === generation;
     let startedAt = readPerformanceNow();
+    if (!isCurrent()) return;
     const tick = () => {
+        if (!isCurrent()) return;
         const now = readPerformanceNow();
+        if (!isCurrent()) return;
         if (!Number.isFinite(startedAt) && Number.isFinite(now)) {
             startedAt = now;
         }
@@ -2452,24 +2473,30 @@ function startConnectionTimer() {
         );
     };
     tick();
+    if (!isCurrent()) return;
+    /** @type {number | null} */
+    let timer;
     try {
-        connectionTimer = setInterval(tick, 1000);
+        timer = setInterval(tick, 1000);
     } catch (error) {
         console.error("Failed to start connection timer:", error);
-        connectionTimer = null;
+        if (isCurrent()) {
+            connectionTimer = null;
+        }
+        return;
     }
+    if (!isCurrent()) {
+        clearConnectionTimerHandle(timer);
+        return;
+    }
+    connectionTimer = timer;
 }
 
 function stopConnectionTimer() {
+    connectionTimerGeneration += 1;
     const timer = connectionTimer;
     connectionTimer = null;
-    if (timer !== null && timer !== undefined) {
-        try {
-            clearInterval(timer);
-        } catch {
-            // Best effort; continue teardown or timer restart even if clearInterval throws.
-        }
-    }
+    clearConnectionTimerHandle(timer);
 }
 
 /**
@@ -4904,6 +4931,10 @@ function recorderMimeType(recorder) {
 // AppState.mediaRecorder / cleanupRecording / cancelRecording for a take, so an
 // older take's cleanup never clears unreadable slots owned by a newer take.
 let recordingTakeToken = 0;
+// Monotonic counter advanced whenever abandonActiveRecording() runs, so
+// handleRecordClick() detects synchronous cancellation even if AppState is
+// frozen or recordingAttempt cannot be updated.
+let recordingAbandonCount = 0;
 
 /**
  * Runs the active take's cleanup hook (stopping its stream, clearing its limit
@@ -4953,6 +4984,7 @@ function cleanupActiveRecording(recorder, cleanupHook) {
 
 /** Abandons any voice recording in progress or still waiting for the microphone. */
 function abandonActiveRecording() {
+    recordingAbandonCount += 1;
     runCleanupStep("bump recordingAttempt", () => {
         AppState.recordingAttempt++;
     });
@@ -5131,7 +5163,9 @@ async function handleRecordClick() {
         let cleanupRecordingAttempted = false;
         let cancelRecordingAttempted = false;
         let cancelled = false;
+        let cleanedUp = false;
         let recorderStarted = false;
+        const modalWasOpen = isModalOpen();
         const isCurrentTake = () => takeToken !== 0 && recordingTakeToken === takeToken;
         const clearLimitTimer = () => {
             const activeLimitTimer = limitTimer;
@@ -5147,21 +5181,72 @@ async function handleRecordClick() {
         // A second click while the first waits for the microphone supersedes it.
         let attempt = 0;
         let hasAttempt = false;
+        let abandonCountAtStart = recordingAbandonCount;
+        const isTakeSuperseded = () =>
+            cancelled ||
+            recordingAbandonCount !== abandonCountAtStart ||
+            (takeToken !== 0 && !isCurrentTake()) ||
+            (modalWasOpen && !isModalOpen()) ||
+            isAttemptSuperseded("recordingAttempt", attempt);
+        const clearOwnedRecordingFields = () => {
+            if (cancelRecordingAttempted) {
+                clearOwnedAppStateField("cancelRecording", cancel, isCurrentTake);
+            }
+            if (cleanupRecordingAttempted) {
+                clearOwnedAppStateField("cleanupRecording", cleanupTake, isCurrentTake);
+            }
+            if (mediaRecorderAttempted) {
+                clearOwnedAppStateField("mediaRecorder", recorder, isCurrentTake);
+            }
+        };
+        const abortSupersededTake = () => {
+            const alreadyCancelled = cancelled;
+            cancelled = true;
+            if (recorderStarted && cancel && !cleanedUp && !alreadyCancelled) {
+                runCleanupStep("cancel voice recording", cancel);
+            }
+            if (cleanupTake) {
+                const wasCleanedUp = cleanedUp;
+                cleanupTake();
+                if (wasCleanedUp) {
+                    clearOwnedRecordingFields();
+                }
+            } else {
+                runCleanupStep("stop voice recording stream", () =>
+                    stopStreamTracks(recorderStream(recorder) || stream, "voice recording")
+                );
+                clearOwnedRecordingFields();
+            }
+            clearLimitTimer();
+        };
         try {
             attempt = nextAttempt("recordingAttempt");
             hasAttempt = true;
+            abandonCountAtStart = recordingAbandonCount;
             stream = await navigator.mediaDevices.getUserMedia({ audio: true });
             if (attempt !== AppState.recordingAttempt) {
                 // The dialog was closed, or Record clicked again, meanwhile.
                 stopStreamTracks(stream, "voice recording");
                 return;
             }
+            if (recordingAbandonCount !== abandonCountAtStart || (modalWasOpen && !isModalOpen())) {
+                stopStreamTracks(stream, "voice recording");
+                return;
+            }
             // Let the browser choose the format (Safari records audio/mp4,
             // not WAV or WebM); toVoiceSample() decodes whatever it is.
             recorder = new MediaRecorder(stream);
+            if (isTakeSuperseded()) {
+                abortSupersededTake();
+                return;
+            }
             takeToken = ++recordingTakeToken;
             mediaRecorderAttempted = true;
             setAppState("mediaRecorder", recorder);
+            if (isTakeSuperseded()) {
+                abortSupersededTake();
+                return;
+            }
             // Kept local to this take so an older recorder's async ondataavailable
             // / onstop can neither mix chunks into nor clear a newer take.
             /** @type {Blob[]} */
@@ -5172,6 +5257,7 @@ async function handleRecordClick() {
             limitTimer = setTimeout(() => {
                 if (
                     cancelled ||
+                    recordingAbandonCount !== abandonCountAtStart ||
                     isAttemptSuperseded("recordingAttempt", attempt) ||
                     !readAppStateWithFallback("isRecording", false)
                 ) {
@@ -5181,7 +5267,6 @@ async function handleRecordClick() {
                 stopRecording();
             }, MAX_VOICE_SAMPLE_S * 1000);
             const activeRecorder = recorder;
-            let cleanedUp = false;
             cleanupTake = () => {
                 if (cleanedUp) return;
                 cleanedUp = true;
@@ -5189,18 +5274,18 @@ async function handleRecordClick() {
                     stopStreamTracks(recorderStream(activeRecorder) || stream, "voice recording")
                 );
                 clearLimitTimer();
-                if (cancelRecordingAttempted) {
-                    clearOwnedAppStateField("cancelRecording", cancel, isCurrentTake);
-                }
-                if (cleanupRecordingAttempted) {
-                    clearOwnedAppStateField("cleanupRecording", cleanupTake, isCurrentTake);
-                }
-                if (mediaRecorderAttempted) {
-                    clearOwnedAppStateField("mediaRecorder", activeRecorder, isCurrentTake);
-                }
+                clearOwnedRecordingFields();
             };
+            if (isTakeSuperseded()) {
+                abortSupersededTake();
+                return;
+            }
             cleanupRecordingAttempted = true;
             setAppState("cleanupRecording", cleanupTake);
+            if (isTakeSuperseded() || cleanedUp) {
+                abortSupersededTake();
+                return;
+            }
             cancel = () => {
                 cancelled = true;
                 if (cleanedUp) return;
@@ -5214,6 +5299,10 @@ async function handleRecordClick() {
             };
             cancelRecordingAttempted = true;
             setAppState("cancelRecording", cancel);
+            if (isTakeSuperseded() || cleanedUp) {
+                abortSupersededTake();
+                return;
+            }
 
             recorder.ondataavailable = (event) => {
                 try {
@@ -5235,7 +5324,8 @@ async function handleRecordClick() {
                 // Closing the dialog while the take is stopping or processing
                 // abandons it, and the dialog may since hold a newer recording,
                 // which the closeModal()/resetRecordButton() below would stop or overwrite.
-                const abandoned = () => isAttemptSuperseded("recordingAttempt", attempt);
+                const abandoned = () =>
+                    recordingAbandonCount !== abandonCountAtStart || isAttemptSuperseded("recordingAttempt", attempt);
                 if (cancelled || abandoned()) {
                     chunks.length = 0;
                     return;
@@ -5284,37 +5374,74 @@ async function handleRecordClick() {
                 }
             };
 
+            if (isTakeSuperseded() || cleanedUp) {
+                abortSupersededTake();
+                return;
+            }
             recorder.start();
             recorderStarted = true;
-            setAppState("recordingStartTime", readPerformanceNow());
+            if (isTakeSuperseded() || cleanedUp) {
+                abortSupersededTake();
+                return;
+            }
+            const startedAt = readPerformanceNow();
+            if (isTakeSuperseded() || cleanedUp) {
+                abortSupersededTake();
+                return;
+            }
+            setAppState("recordingStartTime", startedAt);
+            if (isTakeSuperseded() || cleanedUp) {
+                abortSupersededTake();
+                return;
+            }
             setAppState("isRecording", true);
+            if (isTakeSuperseded() || cleanedUp) {
+                if (isCurrentTake()) {
+                    writeAppStateWithFallback("isRecording", false, "clear isRecording");
+                }
+                abortSupersededTake();
+                return;
+            }
 
             AppUI.setButtonWithIcon("recordButton", "stop", "Stop Recording");
+            if (isTakeSuperseded() || cleanedUp) {
+                if (isCurrentTake()) {
+                    writeAppStateWithFallback("isRecording", false, "clear isRecording");
+                }
+                abortSupersededTake();
+                return;
+            }
             AppUI.setText(
                 "recordStatus",
                 `Recording... (Please speak for at least 10 seconds; it stops at ${formatMinutes(MAX_VOICE_SAMPLE_S)})`
             );
         } catch (error) {
             console.error("Could not start the reference voice recording:", error);
+            const alreadyCancelled = cancelled;
             cancelled = true;
-            if (recorderStarted && cancel) {
+            if (recorderStarted && cancel && !cleanedUp && !alreadyCancelled) {
                 runCleanupStep("cancel voice recording", cancel);
             }
             if (cleanupTake) {
+                const wasCleanedUp = cleanedUp;
                 cleanupTake();
+                if (wasCleanedUp) {
+                    clearOwnedRecordingFields();
+                }
+                clearLimitTimer();
             } else {
                 runCleanupStep("stop voice recording stream", () =>
                     stopStreamTracks(recorderStream(recorder) || stream, "voice recording")
                 );
                 clearLimitTimer();
-                if (cancelRecordingAttempted) {
-                    clearOwnedAppStateField("cancelRecording", cancel, isCurrentTake);
-                }
-                if (mediaRecorderAttempted) {
-                    clearOwnedAppStateField("mediaRecorder", recorder, isCurrentTake);
-                }
+                clearOwnedRecordingFields();
             }
-            const superseded = hasAttempt && isAttemptSuperseded("recordingAttempt", attempt);
+            const superseded =
+                hasAttempt &&
+                (recordingAbandonCount !== abandonCountAtStart ||
+                    (takeToken !== 0 && !isCurrentTake()) ||
+                    (modalWasOpen && !isModalOpen()) ||
+                    isAttemptSuperseded("recordingAttempt", attempt));
             if (hasAttempt && !superseded) {
                 writeAppStateWithFallback("isRecording", false, "clear isRecording");
             }
