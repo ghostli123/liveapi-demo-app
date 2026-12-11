@@ -36107,3 +36107,627 @@ test("G3RtcWebRtcManager.startMicrophone(), attachVideoStream(), and initiateSes
         assert.equal(backing.size, 0);
     }
 });
+
+test("LiveVideoOutputManager.processQueue() and appendNextChunk() abort cleanly on re-entrant resetPlayer(), initMediaSource(), and failPlayback()", () => {
+    function makeEnv(video = { style: {}, currentTime: 25, src: "", removeAttribute() {}, getAttribute() { return this.src; }, addEventListener() {}, play() { return Promise.resolve(); } }) {
+        const errors = [];
+        const consoleErrors = [];
+        let urlSeq = 0;
+        const createdMediaSources = [];
+        const context = loadScript("live-media-manager.js", ["LiveVideoOutputManager"], {
+            MediaSource: class {
+                constructor() {
+                    this.readyState = "open";
+                    this.listeners = {};
+                    createdMediaSources.push(this);
+                }
+                addEventListener(type, fn) {
+                    this.listeners[type] = fn;
+                }
+                endOfStream() {
+                    this.readyState = "ended";
+                }
+                static isTypeSupported() {
+                    return true;
+                }
+            },
+            URL: {
+                createObjectURL: () => `blob:video-${++urlSeq}`,
+                revokeObjectURL() {},
+            },
+            document: {
+                getElementById: (id) => (id === "video_player" ? video : null),
+            },
+            console: {
+                log() {},
+                warn() {},
+                error(...args) {
+                    consoleErrors.push(args);
+                },
+            },
+        });
+        const mgr = new context.LiveVideoOutputManager();
+        mgr.onPlaybackError = (msg) => errors.push(msg);
+        return { mgr, video, errors, consoleErrors, createdMediaSources };
+    }
+
+    // 1. appendBuffer() calls resetPlayer() and throws QuotaExceededError:
+    //    must not unshift chunk, restore queuedBytes, or trim/drop stale SourceBuffer.
+    {
+        const { mgr, video, errors } = makeEnv();
+        video.currentTime = 15; // Below 2 * VIDEO_BACK_BUFFER_S so trimBufferIfLarge() skips, but trimBuffer(1) would trim.
+        let appendCalls = 0;
+        let removeCalls = 0;
+        let trimCalls = 0;
+        let dropCalls = 0;
+        const chunk = new Uint8Array(128).buffer;
+        const sb = {
+            updating: false,
+            buffered: { length: 1, start: () => 0, end: () => 15 },
+            remove() {
+                removeCalls++;
+            },
+            appendBuffer() {
+                appendCalls++;
+                mgr.resetPlayer();
+                const err = new Error("quota");
+                err.name = "QuotaExceededError";
+                throw err;
+            },
+        };
+        mgr.initialized = true;
+        mgr.mediaSource = { readyState: "open", endOfStream() {} };
+        mgr.sourceBuffer = sb;
+        mgr.chunkQueue = [chunk];
+        mgr.queuedBytes = 128;
+        const origTrim = mgr.trimBuffer.bind(mgr);
+        const origDrop = mgr.dropStaleBuffer.bind(mgr);
+        mgr.trimBuffer = (...args) => {
+            trimCalls++;
+            return origTrim(...args);
+        };
+        mgr.dropStaleBuffer = (...args) => {
+            dropCalls++;
+            return origDrop(...args);
+        };
+
+        mgr.processQueue();
+        assert.equal(appendCalls, 1);
+        assert.equal(mgr.chunkQueue.length, 0);
+        assert.equal(mgr.queuedBytes, 0);
+        assert.equal(mgr.playbackFailed, false);
+        assert.equal(trimCalls, 0);
+        assert.equal(dropCalls, 0);
+        assert.equal(removeCalls, 0);
+        assert.deepEqual(errors, []);
+    }
+
+    // 2. appendBuffer() calls initMediaSource() and throws QuotaExceededError:
+    //    must preserve replacement stream state and never trim the detached SourceBuffer.
+    {
+        const { mgr, errors, createdMediaSources } = makeEnv();
+        let trimCalls = 0;
+        const chunk = new Uint8Array(64).buffer;
+        mgr.initialized = true;
+        mgr.mediaSource = { readyState: "open", endOfStream() {} };
+        mgr.sourceBuffer = {
+            updating: false,
+            buffered: { length: 0 },
+            appendBuffer() {
+                mgr.initMediaSource();
+                const err = new Error("quota");
+                err.name = "QuotaExceededError";
+                throw err;
+            },
+        };
+        mgr.chunkQueue = [chunk];
+        mgr.queuedBytes = 64;
+        mgr.trimBuffer = () => {
+            trimCalls++;
+            return true;
+        };
+
+        mgr.processQueue();
+        assert.equal(createdMediaSources.length, 1);
+        assert.equal(mgr.mediaSource, createdMediaSources[0]);
+        assert.equal(mgr.objectUrl, "blob:video-1");
+        assert.equal(mgr.chunkQueue.length, 0);
+        assert.equal(mgr.queuedBytes, 0);
+        assert.equal(mgr.playbackFailed, false);
+        assert.equal(trimCalls, 0);
+        assert.deepEqual(errors, []);
+    }
+
+    // 3. appendBuffer() calls resetPlayer() or initMediaSource() and throws a non-quota error:
+    //    processQueue() must not fail the reset/replacement player; direct appendNextChunk() must not throw.
+    for (const action of ["reset", "init"]) {
+        const { mgr, errors, createdMediaSources } = makeEnv();
+        const chunk = new Uint8Array(32).buffer;
+        const sb = {
+            updating: false,
+            buffered: { length: 0 },
+            appendBuffer() {
+                if (action === "reset") mgr.resetPlayer();
+                else mgr.initMediaSource();
+                const err = new Error("detached");
+                err.name = "InvalidStateError";
+                throw err;
+            },
+        };
+        mgr.initialized = true;
+        mgr.mediaSource = { readyState: "open", endOfStream() {} };
+        mgr.sourceBuffer = sb;
+        mgr.chunkQueue = [chunk];
+        mgr.queuedBytes = 32;
+
+        mgr.processQueue();
+        assert.equal(mgr.playbackFailed, false, `playbackFailed stays false (${action})`);
+        assert.deepEqual(errors, [], `no onPlaybackError (${action})`);
+        if (action === "init") {
+            assert.equal(mgr.mediaSource, createdMediaSources[0]);
+        }
+
+        // Direct appendNextChunk() call also returns cleanly without throwing.
+        mgr.chunkQueue = [chunk];
+        mgr.queuedBytes = 32;
+        assert.doesNotThrow(() => mgr.appendNextChunk(sb));
+        assert.equal(mgr.playbackFailed, false);
+        assert.equal(mgr.queuedBytes, 0);
+    }
+
+    // 4. mediaSource.readyState getter calls resetPlayer() or initMediaSource() and returns "closed":
+    //    must not call failPlayback() on the reset or replacement player.
+    for (const action of ["reset", "init"]) {
+        const { mgr, errors, createdMediaSources } = makeEnv();
+        mgr.initialized = true;
+        mgr.sourceBuffer = { updating: false, buffered: { length: 0 }, appendBuffer() {} };
+        mgr.mediaSource = {
+            get readyState() {
+                if (action === "reset") mgr.resetPlayer();
+                else mgr.initMediaSource();
+                return "closed";
+            },
+            endOfStream() {},
+        };
+
+        mgr.processQueue();
+        assert.equal(mgr.playbackFailed, false, `readyState re-entrant ${action} stays unfailed`);
+        assert.deepEqual(errors, []);
+        if (action === "init") {
+            assert.equal(mgr.mediaSource, createdMediaSources[0]);
+        }
+    }
+
+    // 5. trimBufferIfLarge() calls resetPlayer() or initMediaSource() and returns false:
+    //    must not append to the stale SourceBuffer.
+    for (const action of ["reset", "init"]) {
+        const { mgr, errors } = makeEnv();
+        let appended = 0;
+        const chunk = new Uint8Array(16).buffer;
+        const oldQueue = [chunk];
+        mgr.initialized = true;
+        mgr.mediaSource = { readyState: "open", endOfStream() {} };
+        mgr.sourceBuffer = {
+            updating: false,
+            buffered: { length: 0 },
+            appendBuffer() {
+                appended++;
+            },
+        };
+        mgr.chunkQueue = oldQueue;
+        mgr.queuedBytes = 16;
+        mgr.trimBufferIfLarge = () => {
+            if (action === "reset") mgr.resetPlayer();
+            else mgr.initMediaSource();
+            return false;
+        };
+
+        mgr.processQueue(oldQueue, 16);
+        assert.equal(appended, 0, `no stale append after trimBufferIfLarge ${action}`);
+        assert.equal(mgr.queuedBytes, 0);
+        assert.equal(mgr.playbackFailed, false);
+        assert.deepEqual(errors, []);
+    }
+
+    // 6. QuotaExceededError recovery: re-entrant resetPlayer() inside trimBuffer() or dropStaleBuffer()
+    //    must abort before dropping/logging or overwriting queuedBytes.
+    for (const hook of ["trimBuffer", "dropStaleBuffer"]) {
+        const { mgr, consoleErrors } = makeEnv();
+        let dropCalled = 0;
+        const chunk = new Uint8Array(48).buffer;
+        const sb = {
+            updating: false,
+            buffered: { length: 0 },
+            appendBuffer() {
+                const err = new Error("quota");
+                err.name = "QuotaExceededError";
+                throw err;
+            },
+        };
+        mgr.initialized = true;
+        mgr.mediaSource = { readyState: "open", endOfStream() {} };
+        mgr.sourceBuffer = sb;
+        mgr.chunkQueue = [chunk];
+        mgr.queuedBytes = 48;
+        mgr.trimBuffer = () => {
+            if (hook === "trimBuffer") mgr.resetPlayer();
+            return false;
+        };
+        mgr.dropStaleBuffer = () => {
+            dropCalled++;
+            if (hook === "dropStaleBuffer") mgr.resetPlayer();
+            return false;
+        };
+
+        mgr.processQueue();
+        if (hook === "trimBuffer") {
+            assert.equal(dropCalled, 0, "dropStaleBuffer skipped after reset in trimBuffer");
+        }
+        assert.equal(mgr.chunkQueue.length, 0);
+        assert.equal(mgr.queuedBytes, 0);
+        assert.equal(
+            consoleErrors.some((args) => String(args[0]).includes("dropping chunk")),
+            false,
+            `no stale drop error log (${hook})`
+        );
+    }
+
+    // 7. appendBuffer() calls failPlayback() and throws QuotaExceededError:
+    //    must not unshift chunk, overwrite queuedBytes, or trim.
+    {
+        const { mgr, errors } = makeEnv();
+        let trimCalls = 0;
+        const chunk = new Uint8Array(80).buffer;
+        mgr.initialized = true;
+        mgr.mediaSource = { readyState: "open", endOfStream() {} };
+        mgr.sourceBuffer = {
+            updating: false,
+            buffered: { length: 0 },
+            appendBuffer() {
+                mgr.failPlayback("external failure", "Video failed");
+                const err = new Error("quota");
+                err.name = "QuotaExceededError";
+                throw err;
+            },
+        };
+        mgr.chunkQueue = [chunk];
+        mgr.queuedBytes = 80;
+        mgr.trimBuffer = () => {
+            trimCalls++;
+            return true;
+        };
+
+        mgr.processQueue();
+        assert.equal(mgr.playbackFailed, true);
+        assert.equal(mgr.chunkQueue.length, 0);
+        assert.equal(mgr.queuedBytes, 0);
+        assert.equal(trimCalls, 0);
+        assert.deepEqual(errors, ["Video failed"]);
+    }
+
+    // 8. Frozen / read-only LiveVideoOutputManager: WeakMap reset counter still aborts quota recovery,
+    //    readyState failure, and catch failPlayback() even when resetPlayer() cannot clear fields.
+    {
+        const { mgr, errors } = makeEnv();
+        mgr.initialized = true;
+        mgr.sourceBuffer = { updating: false, buffered: { length: 0 }, appendBuffer() {} };
+        mgr.mediaSource = {
+            get readyState() {
+                mgr.resetPlayer();
+                return "closed";
+            },
+            endOfStream() {},
+        };
+        Object.freeze(mgr);
+        assert.doesNotThrow(() => mgr.processQueue());
+        assert.deepEqual(errors, [], "frozen instance readyState reset skips failPlayback");
+    }
+    for (const errName of ["QuotaExceededError", "InvalidStateError"]) {
+        const { mgr, errors } = makeEnv();
+        let appendCalls = 0;
+        let trimCalls = 0;
+        const chunk = new Uint8Array(24).buffer;
+        const queue = [chunk];
+        mgr.initialized = true;
+        mgr.mediaSource = { readyState: "open", endOfStream() {} };
+        mgr.sourceBuffer = {
+            updating: false,
+            buffered: { length: 0 },
+            appendBuffer() {
+                appendCalls++;
+                Object.freeze(mgr);
+                mgr.resetPlayer();
+                const err = new Error("frozen boom");
+                err.name = errName;
+                throw err;
+            },
+        };
+        mgr.chunkQueue = queue;
+        mgr.queuedBytes = 24;
+        mgr.trimBuffer = () => {
+            trimCalls++;
+            return true;
+        };
+
+        assert.doesNotThrow(() => mgr.processQueue());
+        assert.equal(appendCalls, 1, `appendBuffer ran (${errName})`);
+        assert.equal(queue.length, 0, `frozen instance did not unshift chunk (${errName})`);
+        assert.equal(trimCalls, 0, `frozen instance did not trim (${errName})`);
+        assert.deepEqual(errors, [], `frozen instance did not call onPlaybackError (${errName})`);
+    }
+
+    // 9. Re-entrant resetPlayer() inside thrown error's .name or .message getter aborts failPlayback().
+    for (const getter of ["name", "message"]) {
+        const { mgr, errors } = makeEnv();
+        const chunk = new Uint8Array(12).buffer;
+        mgr.initialized = true;
+        mgr.mediaSource = { readyState: "open", endOfStream() {} };
+        mgr.sourceBuffer = {
+            updating: false,
+            buffered: { length: 0 },
+            appendBuffer() {
+                const err = {};
+                if (getter === "name") {
+                    Object.defineProperty(err, "name", {
+                        get() {
+                            mgr.resetPlayer();
+                            return "InvalidStateError";
+                        },
+                    });
+                } else {
+                    err.name = "InvalidStateError";
+                    Object.defineProperty(err, "message", {
+                        get() {
+                            mgr.resetPlayer();
+                            return "after reset";
+                        },
+                    });
+                }
+                throw err;
+            },
+        };
+        mgr.chunkQueue = [chunk];
+        mgr.queuedBytes = 12;
+
+        mgr.processQueue();
+        assert.equal(mgr.playbackFailed, false, `re-entrant reset in error.${getter} skips failPlayback`);
+        assert.deepEqual(errors, []);
+    }
+});
+
+test("LiveVideoOutputManager buffer helpers, playVideoChunk(), markUnplayable(), and failPlayback() re-check lifecycle ownership across re-entrant callbacks", () => {
+    function makeEnv() {
+        const errors = [];
+        const listeners = {};
+        const seeks = [];
+        let videoCurrentTime = 5;
+        let onReadCurrentTime = null;
+        const video = {
+            style: {},
+            src: "",
+            srcObject: null,
+            get currentTime() {
+                if (onReadCurrentTime) onReadCurrentTime();
+                return videoCurrentTime;
+            },
+            set currentTime(v) {
+                seeks.push(v);
+                videoCurrentTime = v;
+            },
+            removeAttribute(attr) {
+                if (attr === "src") this.src = "";
+            },
+            getAttribute(attr) {
+                return attr === "src" ? this.src : null;
+            },
+            addEventListener(type, fn) {
+                listeners[type] = fn;
+            },
+            play() {
+                return Promise.resolve();
+            },
+        };
+        let urlSeq = 0;
+        const context = loadScript("live-media-manager.js", ["LiveVideoOutputManager"], {
+            MediaSource: class {
+                constructor() {
+                    this.readyState = "open";
+                }
+                addEventListener() {}
+                endOfStream() {
+                    this.readyState = "ended";
+                }
+                static isTypeSupported() {
+                    return true;
+                }
+            },
+            URL: {
+                createObjectURL: () => `blob:v-${++urlSeq}`,
+                revokeObjectURL() {},
+            },
+            document: {
+                getElementById: (id) => (id === "video_player" ? video : null),
+            },
+            console: { log() {}, warn() {}, error() {} },
+        });
+        const mgr = new context.LiveVideoOutputManager();
+        mgr.onPlaybackError = (msg) => errors.push(msg);
+        return {
+            mgr,
+            video,
+            listeners,
+            seeks,
+            errors,
+            setVideoCurrentTime: (v) => {
+                videoCurrentTime = v;
+            },
+            setOnReadCurrentTime: (fn) => {
+                onReadCurrentTime = fn;
+            },
+        };
+    }
+
+    // 1. trimBuffer() and trimBufferIfLarge(): re-entrant resetPlayer() inside buffered or video.currentTime skips sb.remove().
+    for (const method of ["trimBuffer", "trimBufferIfLarge"]) {
+        const { mgr, setVideoCurrentTime, setOnReadCurrentTime } = makeEnv();
+        setVideoCurrentTime(40);
+        let removeCalls = 0;
+        const sb = {
+            buffered: { length: 1, start: () => 0, end: () => 40 },
+            remove() {
+                removeCalls++;
+            },
+        };
+        setOnReadCurrentTime(() => mgr.resetPlayer());
+        const started = method === "trimBuffer" ? mgr.trimBuffer(1, null, sb) : mgr.trimBufferIfLarge(sb);
+        assert.equal(started, false, `${method} returns false after re-entrant reset`);
+        assert.equal(removeCalls, 0, `${method} skips sb.remove() after re-entrant reset`);
+    }
+
+    // 2. dropStaleBuffer(): re-entrant resetPlayer() inside sb.buffered skips sb.remove(),
+    //    and inside sb.remove() skips seeking video.currentTime.
+    {
+        const { mgr, seeks } = makeEnv();
+        let removeCalls = 0;
+        const sb = {
+            get buffered() {
+                mgr.resetPlayer();
+                return { length: 1, start: () => 0, end: () => 30 };
+            },
+            remove() {
+                removeCalls++;
+            },
+        };
+        assert.equal(mgr.dropStaleBuffer(sb), false);
+        assert.equal(removeCalls, 0);
+        assert.deepEqual(seeks, []);
+    }
+    {
+        const { mgr, seeks } = makeEnv();
+        let removeCalls = 0;
+        const sb = {
+            buffered: { length: 1, start: () => 0, end: () => 30 },
+            remove() {
+                removeCalls++;
+                mgr.resetPlayer();
+            },
+        };
+        assert.equal(mgr.dropStaleBuffer(sb), false);
+        assert.equal(removeCalls, 1);
+        assert.deepEqual(seeks, [], "video.currentTime not sought after reset inside sb.remove()");
+    }
+
+    // 3. attachVideoListeners() 'play' listener skips seeking when buffered getter calls resetPlayer().
+    {
+        const { mgr, video, listeners, seeks, setVideoCurrentTime } = makeEnv();
+        setVideoCurrentTime(0);
+        mgr.attachVideoListeners(video);
+        mgr.sourceBuffer = {
+            get buffered() {
+                mgr.resetPlayer();
+                return { length: 1, start: () => 0, end: () => 20 };
+            },
+        };
+        listeners.play();
+        assert.deepEqual(seeks, [], "play listener does not seek after re-entrant reset");
+    }
+
+    // 4. playVideoChunk(): re-entrant resetPlayer() inside onRecordingLimit skips queuing old stream's chunk.
+    {
+        const { mgr } = makeEnv();
+        let processCalls = 0;
+        mgr.recordingEnabled = true;
+        mgr.maxRecordedBytes = 2;
+        mgr.onRecordingLimit = () => {
+            mgr.resetPlayer();
+        };
+        mgr.processQueue = () => {
+            processCalls++;
+        };
+        mgr.playVideoChunk("AAAA", "video/mp4");
+        assert.equal(mgr.chunkQueue.length, 0);
+        assert.equal(mgr.queuedBytes, 0);
+        assert.equal(processCalls, 0);
+    }
+
+    // 5. runVideoOutputMethod(): throwing failPlayback / markUnplayable override that called resetPlayer()
+    //    must not fall back to prototype.failPlayback() / prototype.markUnplayable() on the reset player.
+    {
+        const { mgr, errors } = makeEnv();
+        mgr.initialized = true;
+        mgr.sourceBuffer = { updating: false, buffered: { length: 0 }, appendBuffer() {} };
+        mgr.mediaSource = { readyState: "ended", endOfStream() {} };
+        mgr.failPlayback = () => {
+            mgr.resetPlayer();
+            throw new Error("override boom");
+        };
+        mgr.processQueue();
+        assert.equal(mgr.playbackFailed, false);
+        assert.deepEqual(errors, []);
+    }
+    {
+        const { mgr, errors } = makeEnv();
+        mgr.codec = "video/mp4; codecs=unsupported";
+        // Force codec unsupported via initMediaSource -> markUnplayable override that resets and throws.
+        const context = loadScript("live-media-manager.js", ["LiveVideoOutputManager"], {
+            MediaSource: { isTypeSupported: () => false },
+            document: { getElementById: () => ({ style: {} }) },
+            console: { log() {}, warn() {}, error() {} },
+        });
+        const mgr2 = new context.LiveVideoOutputManager();
+        mgr2.onPlaybackError = (msg) => errors.push(msg);
+        mgr2.markUnplayable = () => {
+            mgr2.resetPlayer();
+            throw new Error("markUnplayable override boom");
+        };
+        mgr2.initMediaSource();
+        assert.equal(mgr2.unplayableDetail, null);
+        assert.equal(mgr2.playbackFailed, false);
+        assert.deepEqual(errors, []);
+    }
+
+    // 6. failPlayback() and markUnplayable(): re-entrant resetPlayer() inside field setter aborts before failing reset player.
+    {
+        const { mgr, errors } = makeEnv();
+        let storedQueue = [];
+        let trigger = true;
+        Object.defineProperty(mgr, "chunkQueue", {
+            configurable: true,
+            get() {
+                return storedQueue;
+            },
+            set(v) {
+                storedQueue = v;
+                if (trigger) {
+                    trigger = false;
+                    mgr.resetPlayer();
+                }
+            },
+        });
+        mgr.failPlayback("stale fail", "Should not fire");
+        assert.equal(mgr.playbackFailed, false);
+        assert.deepEqual(errors, []);
+    }
+    {
+        const { mgr, errors } = makeEnv();
+        mgr.chunkQueue = [new Uint8Array(4).buffer];
+        let storedDetail = null;
+        let trigger = true;
+        Object.defineProperty(mgr, "unplayableDetail", {
+            configurable: true,
+            get() {
+                return storedDetail;
+            },
+            set(v) {
+                storedDetail = v;
+                if (trigger) {
+                    trigger = false;
+                    mgr.resetPlayer();
+                }
+            },
+        });
+        mgr.markUnplayable("unsupported");
+        assert.equal(mgr.playbackFailed, false);
+        assert.deepEqual(errors, []);
+    }
+});

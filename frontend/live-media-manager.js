@@ -4185,9 +4185,9 @@ function getMediaSourceClass() {
 }
 
 /**
- * Counts resetPlayer() runs per LiveVideoOutputManager so initMediaSource()
- * and its sourceopen / playVideoElement callbacks detect re-entrant resets
- * across synchronous DOM/MSE/URL callbacks even on frozen instances.
+ * Counts resetPlayer() runs per LiveVideoOutputManager so initMediaSource(),
+ * its callbacks, and queue/buffer helpers detect re-entrant resets across
+ * synchronous DOM/MSE/URL callbacks even on frozen instances.
  * @type {WeakMap<object, number>}
  */
 const videoOutputResetCounts = new WeakMap();
@@ -4198,6 +4198,31 @@ const videoOutputResetCounts = new WeakMap();
  * @type {WeakMap<object, number>}
  */
 const videoOutputInitCounts = new WeakMap();
+
+/**
+ * Counts failPlayback() entries per LiveVideoOutputManager so re-entrant
+ * failure inside queue, buffer, or recording callbacks stops stale work cleanly
+ * even on frozen instances.
+ * @type {WeakMap<object, number>}
+ */
+const videoOutputFailCounts = new WeakMap();
+
+/**
+ * Snapshots reset, init, and fail counts for a LiveVideoOutputManager and
+ * returns a predicate that becomes true as soon as any lifecycle transition
+ * runs (without reading any instance properties).
+ * @param {LiveVideoOutputManager} manager
+ * @returns {() => boolean}
+ */
+function trackVideoOutputLifecycle(manager) {
+    const resetBefore = videoOutputResetCounts.get(manager) || 0;
+    const initBefore = videoOutputInitCounts.get(manager) || 0;
+    const failBefore = videoOutputFailCounts.get(manager) || 0;
+    return () =>
+        (videoOutputResetCounts.get(manager) || 0) !== resetBefore ||
+        (videoOutputInitCounts.get(manager) || 0) !== initBefore ||
+        (videoOutputFailCounts.get(manager) || 0) !== failBefore;
+}
 
 /**
  * Tracks active initMediaSource() invocations so rollback knows whether
@@ -4242,6 +4267,9 @@ function removeActiveVideoInit(record) {
 function runVideoOutputMethod(manager, methodName, options = {}) {
     const { args = [], errorLabel } = options;
     const fallback = /** @type {(...a: any[]) => any} */ (LiveVideoOutputManager.prototype[methodName]);
+    const beforeResetCount = videoOutputResetCounts.get(manager) || 0;
+    const beforeInitCount = videoOutputInitCounts.get(manager) || 0;
+    const beforeFailCount = videoOutputFailCounts.get(manager) || 0;
     /** @type {unknown} */
     let called = null;
     try {
@@ -4250,10 +4278,22 @@ function runVideoOutputMethod(manager, methodName, options = {}) {
             throw new TypeError(`${methodName} is not a function`);
         }
         called = method;
-        return /** @type {(...a: any[]) => any} */ (method).apply(manager, args);
+        const result = /** @type {(...a: any[]) => any} */ (method).apply(manager, args);
+        if (methodName === "failPlayback" && (videoOutputFailCounts.get(manager) || 0) === beforeFailCount) {
+            videoOutputFailCounts.set(manager, beforeFailCount + 1);
+        }
+        return result;
     } catch (error) {
         if (errorLabel) {
             console.error(errorLabel, error);
+        }
+        const lifecycleChanged =
+            (methodName === "failPlayback" || methodName === "markUnplayable") &&
+            ((videoOutputResetCounts.get(manager) || 0) !== beforeResetCount ||
+                (videoOutputInitCounts.get(manager) || 0) !== beforeInitCount ||
+                (videoOutputFailCounts.get(manager) || 0) !== beforeFailCount);
+        if (lifecycleChanged) {
+            return undefined;
         }
         if (called !== fallback && typeof fallback === "function") {
             try {
@@ -4691,16 +4731,19 @@ class LiveVideoOutputManager {
         // After a pause (or blocked autoplay) the playhead is behind the
         // stream; jump to the live edge instead of playing stale video.
         addVideoListener('play', () => {
+            const isSuperseded = trackVideoOutputLifecycle(this);
             try {
-                if (this.playbackFailed) return;
+                if (this.playbackFailed || isSuperseded()) return;
                 const sourceBuffer = this.sourceBuffer;
-                if (!sourceBuffer || video.srcObject) return;
+                if (!sourceBuffer || isSuperseded() || video.srcObject || isSuperseded()) return;
                 const buffered = sourceBuffer.buffered;
-                if (!buffered) return;
+                if (!buffered || isSuperseded()) return;
                 const bufferedLength = buffered.length;
-                if (!Number.isInteger(bufferedLength) || bufferedLength <= 0) return;
+                if (isSuperseded() || !Number.isInteger(bufferedLength) || bufferedLength <= 0) return;
                 const liveEdge = buffered.end(bufferedLength - 1);
-                if (Number.isFinite(liveEdge) && liveEdge - video.currentTime > VIDEO_MAX_LAG_S) {
+                if (isSuperseded() || !Number.isFinite(liveEdge)) return;
+                const currentTime = video.currentTime;
+                if (!isSuperseded() && liveEdge - currentTime > VIDEO_MAX_LAG_S) {
                     video.currentTime = liveEdge - 0.3;
                 }
             } catch {
@@ -4823,6 +4866,7 @@ class LiveVideoOutputManager {
         }
         const byteLength = arrayBuffer.byteLength;
         if (byteLength === 0) return;
+        const isSuperseded = trackVideoOutputLifecycle(this);
         // Recording is the user's choice and doesn't need the player.
         try {
             if (this.recordingEnabled && !this.recordingLimitReached) {
@@ -4834,16 +4878,21 @@ class LiveVideoOutputManager {
         } catch (error) {
             console.warn("Error recording video chunk:", error);
         }
-        if (this.playbackFailed) return;
+        if (isSuperseded()) return;
+        if (this.playbackFailed || isSuperseded()) return;
         const unplayableDetail = this.unplayableDetail;
+        if (isSuperseded()) return;
         if (unplayableDetail) {
             runVideoOutputMethod(this, "failPlayback", { args: [unplayableDetail, VIDEO_UNSUPPORTED_MESSAGE] });
             return;
         }
         const maxQueuedBytes = parseByteLimit(this.maxQueuedBytes, MAX_QUEUED_VIDEO_BYTES);
+        if (isSuperseded()) return;
         const queuedBytes = normalizeByteCount(this.queuedBytes);
+        if (isSuperseded()) return;
         if (queuedBytes + byteLength > maxQueuedBytes) {
             const initialized = this.initialized;
+            if (isSuperseded()) return;
             const detail = initialized
                 ? `Video buffer queue exceeded ${maxQueuedBytes} bytes`
                 : `MediaSource did not open before queued video exceeded ${maxQueuedBytes} bytes`;
@@ -4852,20 +4901,27 @@ class LiveVideoOutputManager {
             return;
         }
         let chunkQueue = this.chunkQueue;
+        if (isSuperseded()) return;
         const queueLen = isArrayValue(chunkQueue) ? readArrayLength(chunkQueue) : null;
+        if (isSuperseded()) return;
         if (queueLen === null) {
             chunkQueue = [];
             this.chunkQueue = chunkQueue;
+            if (isSuperseded()) return;
         }
         try {
             chunkQueue.push(arrayBuffer);
         } catch {
+            if (isSuperseded()) return;
             chunkQueue =
                 queueLen === null ? [arrayBuffer] : [...copyArrayItems(chunkQueue, queueLen), arrayBuffer];
+            if (isSuperseded()) return;
             this.chunkQueue = chunkQueue;
         }
+        if (isSuperseded()) return;
         const nextQueuedBytes = (queueLen === null ? 0 : queuedBytes) + byteLength;
         this.queuedBytes = nextQueuedBytes;
+        if (isSuperseded()) return;
         this.processQueue(chunkQueue, nextQueuedBytes);
     }
 
@@ -4875,6 +4931,7 @@ class LiveVideoOutputManager {
      * @param {string} detail - Logged to the console when reported.
      */
     markUnplayable(detail) {
+        const isSuperseded = trackVideoOutputLifecycle(this);
         let wroteDetail = false;
         try {
             this.unplayableDetail = detail;
@@ -4882,15 +4939,20 @@ class LiveVideoOutputManager {
         } catch {
             // Best effort; still drain invalid queue or report waiting chunks below.
         }
+        if (isSuperseded()) return;
         const chunkQueue = readTeardownField(() => this.chunkQueue);
+        if (isSuperseded()) return;
         const queueLen = isArrayValue(chunkQueue) ? readArrayLength(chunkQueue) : null;
+        if (isSuperseded()) return;
         if (queueLen === null) {
             writeTeardownField(() => {
                 this.chunkQueue = [];
             });
+            if (isSuperseded()) return;
             writeTeardownField(() => {
                 this.queuedBytes = 0;
             });
+            if (isSuperseded()) return;
             if (!wroteDetail) {
                 console.error(detail);
             }
@@ -4912,23 +4974,30 @@ class LiveVideoOutputManager {
      * @param {?string} userMessage - Passed to onPlaybackError, if set.
      */
     failPlayback(detail, userMessage) {
+        videoOutputFailCounts.set(this, (videoOutputFailCounts.get(this) || 0) + 1);
+        const isSuperseded = trackVideoOutputLifecycle(this);
         try {
             this.chunkQueue = [];
         } catch {
+            if (isSuperseded()) return;
             const existingQueue = readTeardownField(() => this.chunkQueue);
+            if (isSuperseded()) return;
             if (existingQueue && isArrayValue(existingQueue)) {
                 writeTeardownField(() => {
                     existingQueue.length = 0;
                 });
             }
         }
+        if (isSuperseded()) return;
         writeTeardownField(() => {
             this.queuedBytes = 0;
         });
-        if (readTeardownField(() => this.playbackFailed)) return;
+        if (isSuperseded()) return;
+        if (readTeardownField(() => this.playbackFailed) || isSuperseded()) return;
         writeTeardownField(() => {
             this.playbackFailed = true;
         });
+        if (isSuperseded()) return;
         console.error(detail);
         if (userMessage) {
             invokeMediaCallback(this, "onPlaybackError", userMessage);
@@ -4963,16 +5032,19 @@ class LiveVideoOutputManager {
      * @returns {boolean} Whether a removal started (wait for updateend).
      */
     trimBuffer(keepSeconds, bufferedRanges = null, sourceBuffer = null) {
+        const isSuperseded = trackVideoOutputLifecycle(this);
         const video = getAvatarVideoElement();
+        if (isSuperseded()) return false;
         const sb = sourceBuffer || this.sourceBuffer;
-        if (!video || !sb) return false;
+        if (!video || !sb || isSuperseded()) return false;
         const buffered = bufferedRanges || sb.buffered;
-        if (!buffered) return false;
+        if (!buffered || isSuperseded()) return false;
         const bufferedLength = buffered.length;
-        if (!Number.isInteger(bufferedLength) || bufferedLength <= 0) return false;
+        if (isSuperseded() || !Number.isInteger(bufferedLength) || bufferedLength <= 0) return false;
         const bufferStart = buffered.start(0);
+        if (isSuperseded()) return false;
         const currentTime = readVideoCurrentTime(video);
-        if (currentTime === null) return false;
+        if (isSuperseded() || currentTime === null) return false;
         const removeEnd = currentTime - keepSeconds;
         return this._removeBufferRange(sb, bufferStart, removeEnd);
     }
@@ -4983,31 +5055,39 @@ class LiveVideoOutputManager {
      * @param {number | null} [queuedBytes] - Already-read/updated this.queuedBytes, if available.
      */
     processQueue(chunkQueue = null, queuedBytes = null) {
+        const isSuperseded = trackVideoOutputLifecycle(this);
         try {
             // mediaSource is set whenever sourceBuffer is.
-            if (this.playbackFailed || !this.initialized) return;
+            if (this.playbackFailed || isSuperseded()) return;
+            if (!this.initialized || isSuperseded()) return;
             const sourceBuffer = this.sourceBuffer;
-            if (!sourceBuffer) return;
+            if (!sourceBuffer || isSuperseded()) return;
             const mediaSource = this.mediaSource;
-            if (!mediaSource) return;
-            if (sourceBuffer.updating) return;
+            if (!mediaSource || isSuperseded()) return;
+            if (sourceBuffer.updating || isSuperseded()) return;
             // Once open, a MediaSource only leaves "open" on a playback error
             // (e.g. a decode error ends it); resetPlayer() clears it first.
             const readyState = mediaSource.readyState;
+            if (isSuperseded()) return;
             if (readyState !== "open") {
+                const detail = `MediaSource is ${readyState}`;
+                if (isSuperseded()) return;
                 runVideoOutputMethod(this, "failPlayback", {
-                    args: [`MediaSource is ${readyState}`, VIDEO_STOPPED_MESSAGE],
+                    args: [detail, VIDEO_STOPPED_MESSAGE],
                 });
                 return;
             }
             // Trim in batches of VIDEO_BACK_BUFFER_S rather than on every append.
-            if (this.trimBufferIfLarge(sourceBuffer)) return;
+            if (this.trimBufferIfLarge(sourceBuffer) || isSuperseded()) return;
             const queue = chunkQueue || this.chunkQueue;
+            if (isSuperseded()) return;
             const queueLen = isArrayValue(queue) ? readArrayLength(queue) : null;
+            if (isSuperseded()) return;
             if (queueLen === null) {
                 writeTeardownField(() => {
                     this.chunkQueue = [];
                 });
+                if (isSuperseded()) return;
                 writeTeardownField(() => {
                     this.queuedBytes = 0;
                 });
@@ -5015,11 +5095,14 @@ class LiveVideoOutputManager {
             }
             if (queueLen > 0) this.appendNextChunk(sourceBuffer, queue, queuedBytes);
         } catch (e) {
+            if (isSuperseded()) return;
             // Besides a full buffer, the SourceBuffer only throws when it can't
             // take data any more (removed from its MediaSource, or the video
             // element has an error), so later chunks would fail the same way.
+            const detail = `Error appending video: ${formatMediaError(e)}`;
+            if (isSuperseded()) return;
             runVideoOutputMethod(this, "failPlayback", {
-                args: [`Error appending video: ${formatMediaError(e)}`, VIDEO_STOPPED_MESSAGE],
+                args: [detail, VIDEO_STOPPED_MESSAGE],
             });
         }
     }
@@ -5031,10 +5114,14 @@ class LiveVideoOutputManager {
      * @param {number | null} [queuedBytes] - Already-read/updated this.queuedBytes, if available.
      */
     appendNextChunk(sourceBuffer, chunkQueue = null, queuedBytes = null) {
+        const isSuperseded = trackVideoOutputLifecycle(this);
         let queue = chunkQueue || this.chunkQueue;
+        if (isSuperseded()) return;
         const queueLen = isArrayValue(queue) ? readArrayLength(queue) : null;
+        if (isSuperseded()) return;
         if (queueLen === null) {
             this.chunkQueue = [];
+            if (isSuperseded()) return;
             this.queuedBytes = 0;
             return;
         }
@@ -5043,46 +5130,66 @@ class LiveVideoOutputManager {
         try {
             chunk = queue.shift();
         } catch {
+            if (isSuperseded()) return;
             const copy = copyArrayItems(queue, queueLen);
+            if (isSuperseded()) return;
             chunk = copy.shift();
             queue = copy;
             this.chunkQueue = queue;
         }
-        if (!chunk) return;
+        if (isSuperseded() || !chunk) return;
         const chunkBytes = normalizeByteCount(chunk.byteLength);
+        if (isSuperseded()) return;
         const currentQueuedBytes = normalizeByteCount(typeof queuedBytes === "number" ? queuedBytes : this.queuedBytes);
+        if (isSuperseded()) return;
         const remainingQueuedBytes = Math.max(0, currentQueuedBytes - chunkBytes);
         this.queuedBytes = remainingQueuedBytes;
+        if (isSuperseded()) return;
         try {
             sourceBuffer.appendBuffer(chunk);
         } catch (e) {
-            if (mediaErrorName(e) !== "QuotaExceededError") throw e;
+            if (isSuperseded()) return;
+            const errName = mediaErrorName(e);
+            if (isSuperseded()) return;
+            if (errName !== "QuotaExceededError") throw e;
             // Make room and retry the same chunk on updateend.
             try {
                 queue.unshift(chunk);
             } catch {
+                if (isSuperseded()) return;
                 const restLen = readArrayLength(queue);
+                if (isSuperseded()) return;
                 queue = restLen === null ? [chunk] : [chunk, ...copyArrayItems(queue, restLen)];
+                if (isSuperseded()) return;
                 this.chunkQueue = queue;
             }
+            if (isSuperseded()) return;
             const restoredQueuedBytes = remainingQueuedBytes + chunkBytes;
             this.queuedBytes = restoredQueuedBytes;
-            if (!this.trimBuffer(1, null, sourceBuffer) && !this.dropStaleBuffer(sourceBuffer)) {
-                console.error("Video buffer full and nothing to trim; dropping chunk.");
-                let dropped;
-                try {
-                    dropped = queue.shift();
-                } catch {
-                    const dropLen = readArrayLength(queue);
-                    const copy = dropLen === null ? [] : copyArrayItems(queue, dropLen);
-                    dropped = copy.shift();
-                    queue = copy;
-                    this.chunkQueue = queue;
-                }
-                if (dropped) {
-                    const droppedBytes = dropped === chunk ? chunkBytes : normalizeByteCount(dropped.byteLength);
-                    this.queuedBytes = Math.max(0, restoredQueuedBytes - droppedBytes);
-                }
+            if (isSuperseded()) return;
+            const trimmed = this.trimBuffer(1, null, sourceBuffer);
+            if (isSuperseded() || trimmed) return;
+            const droppedStale = this.dropStaleBuffer(sourceBuffer);
+            if (isSuperseded() || droppedStale) return;
+            console.error("Video buffer full and nothing to trim; dropping chunk.");
+            let dropped;
+            try {
+                dropped = queue.shift();
+            } catch {
+                if (isSuperseded()) return;
+                const dropLen = readArrayLength(queue);
+                if (isSuperseded()) return;
+                const copy = dropLen === null ? [] : copyArrayItems(queue, dropLen);
+                if (isSuperseded()) return;
+                dropped = copy.shift();
+                queue = copy;
+                this.chunkQueue = queue;
+            }
+            if (isSuperseded()) return;
+            if (dropped) {
+                const droppedBytes = dropped === chunk ? chunkBytes : normalizeByteCount(dropped.byteLength);
+                if (isSuperseded()) return;
+                this.queuedBytes = Math.max(0, restoredQueuedBytes - droppedBytes);
             }
         }
     }
@@ -5096,15 +5203,19 @@ class LiveVideoOutputManager {
      * @returns {boolean} Whether a removal started (wait for updateend).
      */
     dropStaleBuffer(sourceBuffer = null) {
+        const isSuperseded = trackVideoOutputLifecycle(this);
         const video = getAvatarVideoElement();
+        if (isSuperseded()) return false;
         const sb = sourceBuffer || this.sourceBuffer;
-        if (!video || !sb) return false;
+        if (!video || !sb || isSuperseded()) return false;
         const buffered = sb.buffered;
-        if (!buffered) return false;
+        if (!buffered || isSuperseded()) return false;
         const bufferedLength = buffered.length;
-        if (!Number.isInteger(bufferedLength) || bufferedLength <= 0) return false;
+        if (isSuperseded() || !Number.isInteger(bufferedLength) || bufferedLength <= 0) return false;
         const bufferStart = buffered.start(0);
+        if (isSuperseded()) return false;
         const liveEdge = buffered.end(bufferedLength - 1);
+        if (isSuperseded()) return false;
         const removeEnd = liveEdge - VIDEO_BACK_BUFFER_S;
         if (!Number.isFinite(bufferStart) || !Number.isFinite(removeEnd) || removeEnd <= bufferStart) {
             return false;
@@ -5115,8 +5226,10 @@ class LiveVideoOutputManager {
             console.warn("Error dropping stale video:", e);
             return false;
         }
+        if (isSuperseded()) return false;
         try {
-            if (video.currentTime < removeEnd) {
+            const currentTime = video.currentTime;
+            if (!isSuperseded() && currentTime < removeEnd) {
                 video.currentTime = liveEdge - 0.3;
             }
         } catch (e) {
@@ -5132,16 +5245,20 @@ class LiveVideoOutputManager {
      * @returns {boolean} Whether a removal started (wait for updateend).
      */
     trimBufferIfLarge(sourceBuffer = null) {
+        const isSuperseded = trackVideoOutputLifecycle(this);
         const video = getAvatarVideoElement();
+        if (isSuperseded()) return false;
         const sb = sourceBuffer || this.sourceBuffer;
-        if (!video || !sb) return false;
+        if (!video || !sb || isSuperseded()) return false;
         const buffered = sb.buffered;
-        if (!buffered) return false;
+        if (!buffered || isSuperseded()) return false;
         const bufferedLength = buffered.length;
-        if (!Number.isInteger(bufferedLength) || bufferedLength <= 0) return false;
+        if (isSuperseded() || !Number.isInteger(bufferedLength) || bufferedLength <= 0) return false;
         const bufferStart = buffered.start(0);
+        if (isSuperseded()) return false;
         const currentTime = readVideoCurrentTime(video);
         if (
+            isSuperseded() ||
             !Number.isFinite(bufferStart) ||
             currentTime === null ||
             currentTime - bufferStart < 2 * VIDEO_BACK_BUFFER_S
