@@ -4692,56 +4692,79 @@ function setMediaButtonsEnabled(enabled) {
  * @param {GeminiLiveAPI | null | undefined} [api]
  */
 function resetSessionResources(api) {
+    const sessionAtReset = endSessionCount;
+    const isCurrentSession = () => endSessionCount === sessionAtReset;
     const hasApi = arguments.length > 0;
     runCleanupStep("abortPendingFunctionCalls", () => abortPendingFunctionCalls("disconnected"));
+    if (!isCurrentSession()) return;
     runCleanupStep("stopAudioInput", () => (hasApi ? stopAudioInput(api) : stopAudioInput()));
+    if (!isCurrentSession()) return;
     bumpAttempt("videoAttempt", "increment videoAttempt");
+    if (!isCurrentSession()) return;
     writeAppStateWithFallback("videoOwner", null, "clear videoOwner");
+    if (!isCurrentSession()) return;
     runCleanupStep("liveVideoManager.stopWebcam", () => {
         const videoManager = AppState.liveVideoManager;
         const stopWebcam = videoManager?.stopWebcam;
-        if (typeof stopWebcam === "function") {
+        if (isCurrentSession() && typeof stopWebcam === "function") {
             stopWebcam.call(videoManager);
         }
     });
+    if (!isCurrentSession()) return;
     runCleanupStep("liveScreenManager.stopCapture", () => {
         const screenManager = AppState.liveScreenManager;
         const stopCapture = screenManager?.stopCapture;
-        if (typeof stopCapture === "function") {
+        if (isCurrentSession() && typeof stopCapture === "function") {
             stopCapture.call(screenManager);
         }
     });
+    if (!isCurrentSession()) return;
     runCleanupStep("showMicState", () => showMicState(false));
+    if (!isCurrentSession()) return;
     runCleanupStep("showCameraState", () => showCameraState(false));
+    if (!isCurrentSession()) return;
     runCleanupStep("setMediaButtonsEnabled", () => setMediaButtonsEnabled(false));
+    if (!isCurrentSession()) return;
     runCleanupStep("stopConnectionTimer", () => stopConnectionTimer());
+    if (!isCurrentSession()) return;
     runCleanupStep("reset connection-age", () => AppUI.setText("connection-age", "--"));
+    if (!isCurrentSession()) return;
     runCleanupStep("hide turnBtnWrap", () => AppUI.setHidden("turnBtnWrap", true));
+    if (!isCurrentSession()) return;
     // stopAudioInput() already cancelled any pending turn start.
     writeAppStateWithFallback("userTurnActive", false, "clear userTurnActive");
+    if (!isCurrentSession()) return;
     runCleanupStep("setUserTurnActive", () => setUserTurnActive(false));
+    if (!isCurrentSession()) return;
     runCleanupStep("closeTranscriptLine(input)", () => closeTranscriptLine("input"));
+    if (!isCurrentSession()) return;
     runCleanupStep("closeTranscriptLine(output)", () => closeTranscriptLine("output"));
 }
 
 /** Tears down media and UI state when a session ends, for whatever reason. */
 function endSession() {
     endSessionCount++;
+    const sessionAtEnd = endSessionCount;
+    const isCurrentEnd = () => endSessionCount === sessionAtEnd;
     const api = /** @type {GeminiLiveAPI | null | undefined} */ (readProp(AppState, "geminiLiveApi"));
+    if (!isCurrentEnd()) return;
     runCleanupStep("geminiLiveApi.disconnect", () => {
         const disconnect = api?.disconnect;
-        if (typeof disconnect === "function") {
+        if (isCurrentEnd() && typeof disconnect === "function") {
             disconnect.call(api);
         }
     });
+    if (!isCurrentEnd()) return;
     runCleanupStep("resetSessionResources", () => resetSessionResources(api));
+    if (!isCurrentEnd()) return;
     runCleanupStep("liveAudioOutputManager.close", () => {
         const audioOutput = AppState.liveAudioOutputManager;
         const close = audioOutput?.close;
-        if (typeof close === "function") {
+        if (isCurrentEnd() && typeof close === "function") {
             close.call(audioOutput);
         }
     });
+    if (!isCurrentEnd()) return;
     // The next Connect starts a new conversation unless the user pastes a
     // handle back in, so keep the last one where they can find it. Only a
     // handle the server sent this session counts: after a Connect that failed
@@ -4749,6 +4772,7 @@ function endSession() {
     runCleanupStep("post resumption handle", () => {
         if (!api) return;
         const rawHandle = api.latestResumptionHandle;
+        if (!isCurrentEnd()) return;
         const handle = typeof rawHandle === "string" ? rawHandle : "";
         if (handle) {
             try {
@@ -4757,21 +4781,26 @@ function endSession() {
                         `To resume this conversation later, enter this handle in Advanced Settings: ${handle}`
                     )
                 );
+                if (!isCurrentEnd()) return;
                 runCleanupStep("clear resumption handle input", () => {
                     const handleInput = AppUI.getControl("handle");
-                    if (handleInput) handleInput.value = "";
+                    if (isCurrentEnd() && handleInput) handleInput.value = "";
                 });
             } finally {
-                api.latestResumptionHandle = ""; // Posted once.
+                if (isCurrentEnd()) {
+                    api.latestResumptionHandle = ""; // Posted once.
+                }
             }
         }
     });
+    if (!isCurrentEnd()) return;
     // Before resetPlayer(), which discards the recorded video this saves.
     runCleanupStep("setAppStatus(disconnected)", () => setAppStatus("disconnected"));
+    if (!isCurrentEnd()) return;
     runCleanupStep("liveVideoOutputManager.resetPlayer", () => {
         const videoOutput = AppState.liveVideoOutputManager;
         const resetPlayer = videoOutput?.resetPlayer;
-        if (typeof resetPlayer === "function") {
+        if (isCurrentEnd() && typeof resetPlayer === "function") {
             resetPlayer.call(videoOutput);
         }
     });
@@ -4783,55 +4812,70 @@ function connectBtnClick() {
     endSessionCount++;
     const sessionAtConnect = endSessionCount;
     const attempt = ++connectAttempt;
+    const isCurrentConnect = () => endSessionCount === sessionAtConnect && attempt === connectAttempt;
     const reportConnectFailure = (/** @type {unknown} */ error) => {
+        if (!isCurrentConnect()) return;
         console.error("Failed to start session:", error);
         const message = `Could not start the session: ${errorReason(error)}`;
+        if (!isCurrentConnect()) return;
         endSession();
+        if (attempt !== connectAttempt) return;
         runCleanupStep("report connect error in chat", () => newErrorMessage(message));
+        if (attempt !== connectAttempt) return;
         AppUI.showModal(message);
     };
 
     try {
         resetSessionResources();
+        if (!isCurrentConnect()) return;
         runCleanupStep("liveAudioOutputManager.clear", () => {
             const audioOutput = AppState.liveAudioOutputManager;
             const clear = audioOutput?.clear;
-            if (typeof clear === "function") {
+            if (isCurrentConnect() && typeof clear === "function") {
                 clear.call(audioOutput);
             }
         });
+        if (!isCurrentConnect()) return;
         runCleanupStep("liveVideoOutputManager.resetPlayer", () => {
             const videoOutput = AppState.liveVideoOutputManager;
             const resetPlayer = videoOutput?.resetPlayer;
-            if (typeof resetPlayer === "function") {
+            if (isCurrentConnect() && typeof resetPlayer === "function") {
                 resetPlayer.call(videoOutput);
             }
         });
+        if (!isCurrentConnect()) return;
         setAppStatus("connecting");
+        if (!isCurrentConnect()) return;
         console.log("Connecting...");
         const api = AppState.geminiLiveApi;
+        if (!isCurrentConnect()) return;
         const connect = api?.connect;
+        if (!isCurrentConnect()) return;
         if (!api || typeof connect !== "function") {
             throw new Error("Live API client is unavailable");
         }
         releaseSavedVideoLinks();
+        if (!isCurrentConnect()) return;
         // Runs inside the click, so the browser's autoplay policy allows audio.
         // Safari also needs play() on the video element during the click, or it
         // refuses to start the avatar's sound when the stream arrives later.
         runCleanupStep("liveAudioOutputManager.resume", () => {
             const audioOutput = AppState.liveAudioOutputManager;
             const resume = audioOutput?.resume;
-            if (typeof resume === "function") {
+            if (isCurrentConnect() && typeof resume === "function") {
                 resume.call(audioOutput);
             }
         });
+        if (!isCurrentConnect()) return;
         const avatarVideo = getAvatarVideoElement();
+        if (!isCurrentConnect()) return;
         if (avatarVideo) {
             // No source yet; this only unlocks autoplay.
             try {
                 avatarVideo.muted = false;
+                if (!isCurrentConnect()) return;
                 const play = avatarVideo.play;
-                if (typeof play === "function") {
+                if (isCurrentConnect() && typeof play === "function") {
                     const result = /** @type {unknown} */ (play.call(avatarVideo));
                     if (result && (typeof result === "object" || typeof result === "function")) {
                         const then = /** @type {{then?: unknown}} */ (result).then;
@@ -4843,98 +4887,149 @@ function connectBtnClick() {
             } catch {
                 // Autoplay unlock is best effort; proceed with connecting.
             }
+            if (!isCurrentConnect()) return;
         }
         AppUI.setText("usage-tokens", "--");
+        if (!isCurrentConnect()) return;
         AppUI.setText("response-latency", "--");
+        if (!isCurrentConnect()) return;
         AppUI.setText("server-session-id", "--");
+        if (!isCurrentConnect()) return;
         resetLatencyTurn();
+        if (!isCurrentConnect()) return;
 
         handleModelChange();
+        if (!isCurrentConnect()) return;
 
         let transportMode = normalizeTransportMode(AppUI.getValue("transportMode", "webrtc"));
-        if (
-            isWebSocketOnlyEnvironment(AppUI.getValue("envApiHost")) &&
-            transportMode === "webrtc"
-        ) {
+        if (!isCurrentConnect()) return;
+        const envApiHost = AppUI.getValue("envApiHost");
+        if (!isCurrentConnect()) return;
+        if (isWebSocketOnlyEnvironment(envApiHost) && transportMode === "webrtc") {
             transportMode = "websocket";
             const transportSelect = AppUI.getControl("transportMode");
+            if (!isCurrentConnect()) return;
             if (transportSelect) {
                 try {
                     transportSelect.value = "websocket";
                 } catch (error) {
                     console.error("Failed to update transport mode control:", error);
                 }
+                if (!isCurrentConnect()) return;
             }
         }
         api.setTransportMode(transportMode);
+        if (!isCurrentConnect()) return;
         AppUI.setText(
             "active-transport",
             transportMode === "webrtc" ? "WebRTC" : "WebSocket"
         );
+        if (!isCurrentConnect()) return;
         AppUI.setText(
             "webrtc-state",
             transportMode === "webrtc" ? "negotiating" : "n/a"
         );
+        if (!isCurrentConnect()) return;
 
         const videoOutput = AppState.liveVideoOutputManager;
+        if (!isCurrentConnect()) return;
         if (videoOutput) {
-            videoOutput.recordingEnabled = AppUI.getChecked("saveAvatarVideo");
+            const recordingEnabled = AppUI.getChecked("saveAvatarVideo");
+            if (!isCurrentConnect()) return;
+            videoOutput.recordingEnabled = recordingEnabled;
+            if (!isCurrentConnect()) return;
             if (transportMode === "websocket") {
                 const initMediaSource = videoOutput.initMediaSource;
-                if (typeof initMediaSource === "function") {
+                if (isCurrentConnect() && typeof initMediaSource === "function") {
                     initMediaSource.call(videoOutput);
                 }
+                if (!isCurrentConnect()) return;
             }
         }
 
-        api.responseModalities = [getSelectedResponseModality()];
-        api.systemInstructions = AppUI.getValue("systemInstructions");
+        const responseModality = getSelectedResponseModality();
+        if (!isCurrentConnect()) return;
+        api.responseModalities = [responseModality];
+        if (!isCurrentConnect()) return;
+        const systemInstructions = AppUI.getValue("systemInstructions");
+        if (!isCurrentConnect()) return;
+        api.systemInstructions = systemInstructions;
+        if (!isCurrentConnect()) return;
 
-        api.setModel(AppUI.getValue("liveApiModel"));
-        api.setTranscript(
-            AppUI.getChecked("inputTranscript"),
-            AppUI.getChecked("outputTranscript")
-        );
-        api.setResumption(
-            AppUI.getChecked("resumption"),
-            AppUI.getValue("handle")
-        );
-        api.setBitrates(
-            AppUI.getValue("audioBitrate"),
-            AppUI.getValue("videoBitrate")
-        );
-        api.setVoice(
-            AppUI.getValue("voiceName"),
-            AppUI.getValue("voiceLocale")
-        );
-        api.setVad(
-            AppUI.getChecked("disableInterruption"),
-            AppUI.getChecked("disableDetection"),
-            AppUI.getValue("startSensitivity"),
-            AppUI.getValue("endSensitivity")
-        );
-        api.setCustomVoice(readAppStateWithFallback("customVoiceBase64", ""));
+        const liveApiModel = AppUI.getValue("liveApiModel");
+        if (!isCurrentConnect()) return;
+        api.setModel(liveApiModel);
+        if (!isCurrentConnect()) return;
+        const inputTranscript = AppUI.getChecked("inputTranscript");
+        const outputTranscript = AppUI.getChecked("outputTranscript");
+        if (!isCurrentConnect()) return;
+        api.setTranscript(inputTranscript, outputTranscript);
+        if (!isCurrentConnect()) return;
+        const resumptionChecked = AppUI.getChecked("resumption");
+        const handleValue = AppUI.getValue("handle");
+        if (!isCurrentConnect()) return;
+        api.setResumption(resumptionChecked, handleValue);
+        if (!isCurrentConnect()) return;
+        const audioBitrate = AppUI.getValue("audioBitrate");
+        const videoBitrate = AppUI.getValue("videoBitrate");
+        if (!isCurrentConnect()) return;
+        api.setBitrates(audioBitrate, videoBitrate);
+        if (!isCurrentConnect()) return;
+        const voiceName = AppUI.getValue("voiceName");
+        const voiceLocale = AppUI.getValue("voiceLocale");
+        if (!isCurrentConnect()) return;
+        api.setVoice(voiceName, voiceLocale);
+        if (!isCurrentConnect()) return;
+        const disableInterruption = AppUI.getChecked("disableInterruption");
+        const disableDetection = AppUI.getChecked("disableDetection");
+        const startSensitivity = AppUI.getValue("startSensitivity");
+        const endSensitivity = AppUI.getValue("endSensitivity");
+        if (!isCurrentConnect()) return;
+        api.setVad(disableInterruption, disableDetection, startSensitivity, endSensitivity);
+        if (!isCurrentConnect()) return;
+        const customVoiceBase64 = readAppStateWithFallback("customVoiceBase64", "");
+        if (!isCurrentConnect()) return;
+        api.setCustomVoice(customVoiceBase64);
+        if (!isCurrentConnect()) return;
         const rawCustomAvatar = readAppStateWithFallback("customAvatar", { image: "", mimeType: "image/png" });
+        if (!isCurrentConnect()) return;
         const customAvatar = isNonArrayObject(rawCustomAvatar) ? rawCustomAvatar : null;
         const avatarImage = customAvatar ? readProp(customAvatar, "image", "") : "";
         const avatarMimeType = customAvatar ? readProp(customAvatar, "mimeType", "image/png") : "image/png";
+        if (!isCurrentConnect()) return;
         api.setCustomizedAvatar(
             typeof avatarImage === "string" ? avatarImage : "",
             typeof avatarMimeType === "string" ? avatarMimeType : "image/png"
         );
-        api.setFunctionCall(readAppStateWithFallback("functionCallDefinition", null));
-        api.toolBehavior = AppUI.getValue("toolBehavior", "BLOCKING");
-        api.fcScheduling = AppUI.getValue("fcScheduling", "WHEN_IDLE");
-        api.setProactiveVideo(AppUI.getChecked("proactiveVideo"));
-        api.setS2ST(
-            AppUI.getChecked("enableS2ST"),
-            AppUI.getValue("s2stTargetLanguage")
-        );
+        if (!isCurrentConnect()) return;
+        const functionCallDefinition = readAppStateWithFallback("functionCallDefinition", null);
+        if (!isCurrentConnect()) return;
+        api.setFunctionCall(functionCallDefinition);
+        if (!isCurrentConnect()) return;
+        const toolBehavior = AppUI.getValue("toolBehavior", "BLOCKING");
+        if (!isCurrentConnect()) return;
+        api.toolBehavior = toolBehavior;
+        if (!isCurrentConnect()) return;
+        const fcScheduling = AppUI.getValue("fcScheduling", "WHEN_IDLE");
+        if (!isCurrentConnect()) return;
+        api.fcScheduling = fcScheduling;
+        if (!isCurrentConnect()) return;
+        const proactiveVideo = AppUI.getChecked("proactiveVideo");
+        if (!isCurrentConnect()) return;
+        api.setProactiveVideo(proactiveVideo);
+        if (!isCurrentConnect()) return;
+        const enableS2ST = AppUI.getChecked("enableS2ST");
+        const s2stTargetLanguage = AppUI.getValue("s2stTargetLanguage");
+        if (!isCurrentConnect()) return;
+        api.setS2ST(enableS2ST, s2stTargetLanguage);
+        if (!isCurrentConnect()) return;
         // The backend normalizes the location for the host; use the same value in
         // the model URI.
         const rawLocation = AppUI.getValue("location");
+        if (!isCurrentConnect()) return;
         const normalizedLocation = rawLocation.trim().toLowerCase();
         const locationInput = AppUI.getControl("location");
+        if (!isCurrentConnect()) return;
         if (locationInput) {
             try {
                 if (typeof locationInput.value === "string") {
@@ -4943,29 +5038,45 @@ function connectBtnClick() {
             } catch (error) {
                 console.error("Failed to normalize location input:", error);
             }
+            if (!isCurrentConnect()) return;
         }
         api.setLocation(normalizedLocation);
-        api.setApiHost(AppUI.getValue("envApiHost"));
-        api.googleSearchEnabled = AppUI.getChecked("enableGoogleSearch");
+        if (!isCurrentConnect()) return;
+        const apiHost = AppUI.getValue("envApiHost");
+        if (!isCurrentConnect()) return;
+        api.setApiHost(apiHost);
+        if (!isCurrentConnect()) return;
+        const googleSearchEnabled = AppUI.getChecked("enableGoogleSearch");
+        if (!isCurrentConnect()) return;
+        api.googleSearchEnabled = googleSearchEnabled;
+        if (!isCurrentConnect()) return;
 
         api.onConnectionStarted = () => {
+            if (!isCurrentConnect()) return;
             setMediaButtonsEnabled(true);
-            AppUI.setHidden("turnBtnWrap", !readProp(api, "disableDetection"));
+            if (!isCurrentConnect()) return;
+            const hideTurnBtn = !readProp(api, "disableDetection");
+            if (!isCurrentConnect()) return;
+            AppUI.setHidden("turnBtnWrap", hideTurnBtn);
+            if (!isCurrentConnect()) return;
             setAppStatus("connected");
         };
+        if (!isCurrentConnect()) return;
         const connectResult = /** @type {unknown} */ (connect.call(api));
         if (connectResult && (typeof connectResult === "object" || typeof connectResult === "function")) {
             const then = /** @type {{then?: unknown}} */ (connectResult).then;
             if (typeof then === "function") {
                 then.call(connectResult, undefined, (/** @type {unknown} */ error) => {
-                    if (endSessionCount === sessionAtConnect && attempt === connectAttempt) {
+                    if (isCurrentConnect()) {
                         reportConnectFailure(error);
                     }
                 });
             }
         }
     } catch (error) {
-        reportConnectFailure(error);
+        if (isCurrentConnect()) {
+            reportConnectFailure(error);
+        }
     }
 }
 

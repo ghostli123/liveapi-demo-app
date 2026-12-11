@@ -28634,3 +28634,382 @@ test("stopRecording() synchronous onstop, handleRecordClick() synchronous stopRe
     }
     assert.deepEqual(unhandled, []);
 });
+
+test("connectBtnClick() re-checks session/connect ownership across setup, catch, and onConnectionStarted callbacks", async () => {
+    const unhandled = [];
+    const onUnhandled = (err) => unhandled.push(err);
+    process.on("unhandledRejection", onUnhandled);
+    try {
+        const makeConnectApp = (extra = {}) =>
+            loadApp({
+                getAvatarVideoElement: () => null,
+                GeminiLiveAPI: class extends FakeGeminiLiveAPI {
+                    constructor(...args) {
+                        super(...args);
+                        this.disableDetection = false;
+                        this.setTransportMode = () => {};
+                        this.setModel = () => {};
+                        this.setTranscript = () => {};
+                        this.setResumption = () => {};
+                        this.setBitrates = () => {};
+                        this.setVoice = () => {};
+                        this.setVad = (_di, dd) => {
+                            this.disableDetection = Boolean(dd);
+                        };
+                        this.setCustomVoice = () => {};
+                        this.setCustomizedAvatar = () => {};
+                        this.setFunctionCall = () => {};
+                        this.setProactiveVideo = () => {};
+                        this.setS2ST = () => {};
+                        this.setLocation = () => {};
+                        this.setApiHost = () => {};
+                        this.connect = () => Promise.resolve();
+                    }
+                },
+                ...extra,
+            });
+
+        // 1a. Re-entrant connectBtnClick() inside api.connect() followed by a sync throw
+        //     must not disconnect or show a stale modal over the replacement session.
+        {
+            const { context, element } = makeConnectApp();
+            const dialogs = recordDialogs(context);
+            const chatLines = [];
+            element("text-chat").appendChild = (node) => chatLines.push(node.textContent);
+            const api = context.AppState.geminiLiveApi;
+            let connects = 0;
+            let disconnects = 0;
+            api.disconnect = () => {
+                disconnects++;
+            };
+            api.connect = () => {
+                connects++;
+                if (connects === 1) {
+                    context.connectBtnClick();
+                    throw new Error("stale sync connect throw");
+                }
+                return Promise.resolve();
+            };
+
+            context.connectBtnClick();
+            await Promise.resolve();
+            assert.equal(connects, 2);
+            assert.equal(disconnects, 0);
+            assert.equal(element("disconnected").hidden, true);
+            assert.equal(element("connecting").hidden, false);
+            assert.deepEqual(dialogs, []);
+            assert.deepEqual(chatLines, []);
+        }
+
+        // 1b. Re-entrant endSession() inside api.connect() followed by a sync throw or rejected
+        //     Promise must not run reportConnectFailure() or leave an unhandled rejection.
+        for (const mode of ["sync-throw", "async-reject"]) {
+            const { context, element } = makeConnectApp();
+            const dialogs = recordDialogs(context);
+            const chatLines = [];
+            element("text-chat").appendChild = (node) => chatLines.push(node.textContent);
+            const api = context.AppState.geminiLiveApi;
+            let disconnects = 0;
+            api.disconnect = () => {
+                disconnects++;
+            };
+            api.connect = () => {
+                context.endSession();
+                if (mode === "sync-throw") {
+                    throw new Error("stale connect throw after endSession");
+                }
+                return Promise.reject(new Error("stale connect reject after endSession"));
+            };
+
+            context.connectBtnClick();
+            await new Promise((r) => setTimeout(r, 0));
+            assert.equal(disconnects, 1, `${mode}: only the re-entrant endSession disconnects`);
+            assert.equal(element("disconnected").hidden, false, `${mode}: remains disconnected`);
+            assert.deepEqual(dialogs, [], `${mode}: no stale error modal`);
+            assert.deepEqual(chatLines, [], `${mode}: no stale chat error`);
+        }
+
+        // 1c. Re-entrant endSession() or nested connectBtnClick() inside videoOutput.initMediaSource()
+        //     or an api setter must stop the stale connectBtnClick() before configuring or calling connect().
+        {
+            const { context, element } = makeConnectApp();
+            element("transportMode").value = "websocket";
+            const api = context.AppState.geminiLiveApi;
+            const configuredModels = [];
+            let connects = 0;
+            api.setModel = (m) => configuredModels.push(m);
+            api.connect = () => {
+                connects++;
+                return Promise.resolve();
+            };
+
+            // Case i: initMediaSource() calls endSession().
+            context.AppState.liveVideoOutputManager.initMediaSource = () => {
+                context.endSession();
+            };
+            element("liveApiModel").value = "model-ended";
+            context.connectBtnClick();
+            assert.equal(connects, 0);
+            assert.deepEqual(configuredModels, []);
+            assert.equal(element("disconnected").hidden, false);
+
+            // Case ii: initMediaSource() starts a replacement connectBtnClick() with a newer model.
+            let nested = false;
+            context.AppState.liveVideoOutputManager.initMediaSource = () => {
+                if (!nested) {
+                    nested = true;
+                    element("liveApiModel").value = "model-new";
+                    context.connectBtnClick();
+                }
+            };
+            element("liveApiModel").value = "model-old";
+            context.connectBtnClick();
+            assert.equal(connects, 1);
+            assert.deepEqual(configuredModels, ["model-new"]);
+        }
+
+        // 1d. Stale api.onConnectionStarted() after endSession() or replacement connectBtnClick()
+        //     is ignored; valid onConnectionStarted() after resume still works; re-entrant
+        //     endSession() mid-callback stops trailing status updates.
+        {
+            const { context, element } = makeConnectApp();
+            const micIcon = { disabled: true };
+            element("micOffBtn").querySelector = () => micIcon;
+            element("cameraOffBtn").querySelector = () => ({ disabled: true });
+            element("screenBtn").querySelector = () => ({ disabled: true });
+            element("disableDetection").checked = true;
+            const api = context.AppState.geminiLiveApi;
+
+            context.connectBtnClick();
+            const firstOnStarted = api.onConnectionStarted;
+            // Works during the active session (and across GoAway resume, which preserves counters).
+            firstOnStarted();
+            assert.equal(micIcon.disabled, false);
+            assert.equal(element("connected").hidden, false);
+            assert.equal(element("turnBtnWrap").hidden, false);
+
+            // After endSession(), firing the stale callback must not re-enable controls or show connected.
+            context.endSession();
+            assert.equal(micIcon.disabled, true);
+            assert.equal(element("disconnected").hidden, false);
+            assert.equal(element("connected").hidden, true);
+            firstOnStarted();
+            assert.equal(micIcon.disabled, true);
+            assert.equal(element("disconnected").hidden, false);
+            assert.equal(element("connected").hidden, true);
+            assert.equal(element("turnBtnWrap").hidden, true);
+
+            // Re-entrant endSession() inside api.disableDetection getter during onConnectionStarted
+            // must stop before unhiding turnBtnWrap or setting status to connected.
+            context.connectBtnClick();
+            const secondOnStarted = api.onConnectionStarted;
+            let endedInGetter = false;
+            Object.defineProperty(api, "disableDetection", {
+                configurable: true,
+                get() {
+                    if (!endedInGetter) {
+                        endedInGetter = true;
+                        context.endSession();
+                    }
+                    return true;
+                },
+            });
+            secondOnStarted();
+            assert.equal(element("disconnected").hidden, false);
+            assert.equal(element("connected").hidden, true);
+            assert.equal(element("turnBtnWrap").hidden, true);
+        }
+
+        // 1e. Re-entrant connectBtnClick() inside reportConnectFailure()'s endSession() or
+        //     error.message getter must not tear down or show a stale modal over the new session.
+        {
+            const { context, element } = makeConnectApp();
+            const dialogs = recordDialogs(context);
+            const chatLines = [];
+            element("text-chat").appendChild = (node) => chatLines.push(node.textContent);
+            const api = context.AppState.geminiLiveApi;
+            let connects = 0;
+            let reentered = false;
+            api.disconnect = () => {
+                if (!reentered) {
+                    reentered = true;
+                    context.connectBtnClick();
+                }
+            };
+            api.connect = () => {
+                connects++;
+                if (connects === 1) {
+                    throw new Error("initial connect failure");
+                }
+                return Promise.resolve();
+            };
+
+            context.connectBtnClick();
+            assert.equal(connects, 2);
+            assert.equal(element("connecting").hidden, false);
+            assert.equal(element("disconnected").hidden, true);
+            assert.deepEqual(dialogs, []);
+            assert.deepEqual(chatLines, []);
+        }
+    } finally {
+        process.off("unhandledRejection", onUnhandled);
+    }
+    assert.deepEqual(unhandled, []);
+});
+
+test("endSession() and resetSessionResources() re-check session ownership across re-entrant callbacks", () => {
+    const makeConnectApp = () =>
+        loadApp({
+            getAvatarVideoElement: () => null,
+            GeminiLiveAPI: class extends FakeGeminiLiveAPI {
+                constructor(...args) {
+                    super(...args);
+                    this.setTransportMode = () => {};
+                    this.setModel = () => {};
+                    this.setTranscript = () => {};
+                    this.setResumption = () => {};
+                    this.setBitrates = () => {};
+                    this.setVoice = () => {};
+                    this.setVad = () => {};
+                    this.setCustomVoice = () => {};
+                    this.setCustomizedAvatar = () => {};
+                    this.setFunctionCall = () => {};
+                    this.setProactiveVideo = () => {};
+                    this.setS2ST = () => {};
+                    this.setLocation = () => {};
+                    this.setApiHost = () => {};
+                    this.connect = () => Promise.resolve();
+                }
+            },
+        });
+
+    // 2a. Re-entrant connectBtnClick() inside api.disconnect() must stop trailing endSession()
+    //     steps (audio close, handle clearing, disconnected status, resetPlayer) from clobbering the new session.
+    {
+        const { context, element } = makeConnectApp();
+        const api = context.AppState.geminiLiveApi;
+        let connects = 0;
+        let audioCloses = 0;
+        let resetCalls = 0;
+        let reentered = false;
+        api.connect = () => {
+            connects++;
+            api.latestResumptionHandle = "new-session-handle";
+            return Promise.resolve();
+        };
+        api.disconnect = () => {
+            if (!reentered) {
+                reentered = true;
+                context.connectBtnClick();
+            }
+        };
+        context.AppState.liveAudioOutputManager.close = () => {
+            audioCloses++;
+        };
+        context.AppState.liveVideoOutputManager.resetPlayer = () => {
+            resetCalls++;
+        };
+
+        context.endSession();
+        assert.equal(connects, 1);
+        assert.equal(audioCloses, 0);
+        // Only the single resetPlayer() inside connectBtnClick() runs, not endSession()'s trailing one.
+        assert.equal(resetCalls, 1);
+        assert.equal(api.latestResumptionHandle, "new-session-handle");
+        assert.equal(element("connecting").hidden, false);
+        assert.equal(element("disconnected").hidden, true);
+    }
+
+    // 2b. Re-entrant connectBtnClick() inside resetSessionResources() (via liveVideoManager.stopWebcam())
+    //     must stop both resetSessionResources() and endSession() without touching the new session.
+    {
+        const { context, element } = makeConnectApp();
+        const api = context.AppState.geminiLiveApi;
+        let connects = 0;
+        let stopCaptureCalls = 0;
+        let audioCloses = 0;
+        let resetCalls = 0;
+        let reentered = false;
+        api.connect = () => {
+            connects++;
+            return Promise.resolve();
+        };
+        context.AppState.liveVideoManager.stopWebcam = () => {
+            if (!reentered) {
+                reentered = true;
+                context.connectBtnClick();
+            }
+        };
+        context.AppState.liveScreenManager.stopCapture = () => {
+            stopCaptureCalls++;
+        };
+        context.AppState.liveAudioOutputManager.close = () => {
+            audioCloses++;
+        };
+        context.AppState.liveVideoOutputManager.resetPlayer = () => {
+            resetCalls++;
+        };
+
+        context.endSession();
+        assert.equal(connects, 1);
+        // Only the inner connectBtnClick()'s resetSessionResources() called stopCapture() and resetPlayer().
+        assert.equal(stopCaptureCalls, 1);
+        assert.equal(audioCloses, 0);
+        assert.equal(resetCalls, 1);
+        assert.equal(element("connecting").hidden, false);
+        assert.equal(element("disconnected").hidden, true);
+    }
+
+    // 2c. Re-entrant connectBtnClick() inside resumption-handle chat posting must preserve the
+    //     replacement session's latestResumptionHandle and skip disconnected status and resetPlayer().
+    {
+        const { context, element } = makeConnectApp();
+        const api = context.AppState.geminiLiveApi;
+        api.latestResumptionHandle = "old-session-handle";
+        element("handle").value = "old-input-handle";
+        let reentered = false;
+        let resetCalls = 0;
+        api.connect = () => {
+            api.latestResumptionHandle = "replacement-session-handle";
+            return Promise.resolve();
+        };
+        context.AppState.liveVideoOutputManager.resetPlayer = () => {
+            resetCalls++;
+        };
+        element("text-chat").appendChild = () => {
+            if (!reentered) {
+                reentered = true;
+                context.connectBtnClick();
+            }
+        };
+
+        context.endSession();
+        assert.equal(api.latestResumptionHandle, "replacement-session-handle");
+        assert.equal(resetCalls, 1);
+        assert.equal(element("connecting").hidden, false);
+        assert.equal(element("disconnected").hidden, true);
+    }
+
+    // 2d. Re-entrant connectBtnClick() inside setAppStatus("disconnected") (via getRecordings())
+    //     must skip endSession()'s trailing liveVideoOutputManager.resetPlayer() on the new session.
+    {
+        const { context, element } = makeConnectApp();
+        let reentered = false;
+        let resetCalls = 0;
+        context.AppState.liveVideoOutputManager.getRecordings = () => {
+            if (!reentered) {
+                reentered = true;
+                context.connectBtnClick();
+            }
+            return [];
+        };
+        context.AppState.liveVideoOutputManager.resetPlayer = () => {
+            resetCalls++;
+        };
+
+        context.endSession();
+        assert.equal(resetCalls, 1);
+        assert.equal(element("connecting").hidden, false);
+        assert.equal(element("disconnected").hidden, true);
+    }
+});
