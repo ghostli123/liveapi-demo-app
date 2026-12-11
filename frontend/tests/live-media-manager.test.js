@@ -27742,9 +27742,8 @@ test("LiveVideoOutputManager.initMediaSource() clears matching video.src and unr
                 "load",
                 "revoke:blob:mse-1",
                 "set-src:blob:mse-2",
-                "revoke:blob:mse-1",
             ],
-            "inner initMediaSource detaches blob:mse-1 before revoking, and outer catch preserves blob:mse-2",
+            "inner initMediaSource detaches and revokes blob:mse-1 once, and outer catch preserves blob:mse-2 without double-revoking",
         );
         assert.ok(revoked.every((u) => u === "blob:mse-1"), "replacement blob URL not revoked");
     }
@@ -33755,5 +33754,663 @@ test("G3RtcWebRtcManager.startStatsPolling() re-checks ownership across re-entra
         } else {
             assert.equal(getStatsCalls, 1, `${phase}: getStats called once`);
         }
+    }
+});
+
+test("LiveVideoOutputManager.initMediaSource() re-checks ownership across re-entrant resetPlayer() and nested initMediaSource() callbacks", () => {
+    function makeEnv(opts = {}) {
+        let urlSeq = 0;
+        const revoked = [];
+        let videoSrc = "";
+        let playCalls = 0;
+        let pauseCalls = 0;
+        let loadCalls = 0;
+        let removeSrcCalls = 0;
+        const mediaSources = [];
+        const video = {
+            style: { display: "none" },
+            get src() {
+                return videoSrc;
+            },
+            set src(v) {
+                if (opts.onSetVideoSrcBefore) opts.onSetVideoSrcBefore(v);
+                videoSrc = v;
+                if (opts.onSetVideoSrcAfter) opts.onSetVideoSrcAfter(v);
+            },
+            getAttribute(name) {
+                return name === "src" ? videoSrc : null;
+            },
+            removeAttribute(name) {
+                if (name === "src") {
+                    removeSrcCalls++;
+                    videoSrc = "";
+                }
+            },
+            pause() {
+                pauseCalls++;
+            },
+            load() {
+                loadCalls++;
+            },
+            play() {
+                playCalls++;
+                return Promise.resolve();
+            },
+            addEventListener() {},
+        };
+        class FakeMediaSource {
+            constructor() {
+                this.readyState = "closed";
+                this.listeners = new Map();
+                this.index = mediaSources.length;
+                mediaSources.push(this);
+            }
+            static isTypeSupported() {
+                return true;
+            }
+            addEventListener(type, fn) {
+                this.listeners.set(type, fn);
+                if (opts.onAddEventListener) opts.onAddEventListener(type, this);
+            }
+            addSourceBuffer(codec) {
+                if (opts.onAddSourceBuffer) {
+                    return opts.onAddSourceBuffer(codec, this);
+                }
+                const sb = {
+                    updating: false,
+                    listeners: new Map(),
+                    addEventListener(type, fn) {
+                        this.listeners.set(type, fn);
+                        if (opts.onSbAddEventListener) opts.onSbAddEventListener(type, this);
+                    },
+                    appendBuffer() {},
+                    abort() {},
+                };
+                return sb;
+            }
+            endOfStream() {}
+        }
+        const ctx = loadScript("live-media-manager.js", ["LiveVideoOutputManager"], {
+            document: {
+                getElementById(id) {
+                    return id === "video_player" ? video : null;
+                },
+            },
+            MediaSource: FakeMediaSource,
+            URL: {
+                createObjectURL(ms) {
+                    const url = `blob:reentrant-${++urlSeq}`;
+                    if (opts.onCreateObjectURL) opts.onCreateObjectURL(url, ms);
+                    return url;
+                },
+                revokeObjectURL(url) {
+                    revoked.push(url);
+                },
+            },
+        });
+        return {
+            LiveVideoOutputManager: ctx.LiveVideoOutputManager,
+            video,
+            revoked,
+            mediaSources,
+            stats: () => ({ videoSrc, playCalls, pauseCalls, loadCalls, removeSrcCalls }),
+        };
+    }
+
+    // 1. mediaSource.addEventListener("sourceopen") synchronously calls resetPlayer():
+    //    does not assign revoked URL to video.src, does not attach listeners or play(), and revokes once.
+    {
+        let mgr;
+        let attachCalls = 0;
+        const env = makeEnv({
+            onAddEventListener(type) {
+                if (type === "sourceopen") mgr.resetPlayer();
+            },
+        });
+        mgr = new env.LiveVideoOutputManager();
+        mgr.attachVideoListeners = () => {
+            attachCalls++;
+        };
+        mgr.initMediaSource();
+        assert.equal(mgr.mediaSource, null);
+        assert.equal(mgr.objectUrl, null);
+        assert.equal(env.stats().videoSrc, "");
+        assert.equal(env.stats().playCalls, 0);
+        assert.equal(attachCalls, 0);
+        assert.deepEqual(env.revoked, ["blob:reentrant-1"]);
+    }
+
+    // 2. mediaSource.addEventListener("sourceopen") synchronously calls nested initMediaSource():
+    //    preserves replacement stream, plays only once, and revokes outer URL once.
+    {
+        let mgr;
+        let nested = false;
+        const env = makeEnv({
+            onAddEventListener(type) {
+                if (type === "sourceopen" && !nested) {
+                    nested = true;
+                    mgr.initMediaSource();
+                }
+            },
+        });
+        mgr = new env.LiveVideoOutputManager();
+        mgr.initMediaSource();
+        assert.equal(mgr.objectUrl, "blob:reentrant-2");
+        assert.equal(mgr.mediaSource, env.mediaSources[1]);
+        assert.equal(env.stats().videoSrc, "blob:reentrant-2");
+        assert.equal(env.stats().playCalls, 1);
+        assert.deepEqual(env.revoked, ["blob:reentrant-1"]);
+    }
+
+    // 3. mediaSource.addEventListener("error") synchronously calls resetPlayer():
+    //    aborts before video.src and play(), revokes once.
+    {
+        let mgr;
+        const env = makeEnv({
+            onAddEventListener(type) {
+                if (type === "error") mgr.resetPlayer();
+            },
+        });
+        mgr = new env.LiveVideoOutputManager();
+        mgr.initMediaSource();
+        assert.equal(mgr.mediaSource, null);
+        assert.equal(mgr.objectUrl, null);
+        assert.equal(env.stats().videoSrc, "");
+        assert.equal(env.stats().playCalls, 0);
+        assert.deepEqual(env.revoked, ["blob:reentrant-1"]);
+    }
+
+    // 4. video.src setter synchronously calls resetPlayer() (both before and after storing src):
+    //    clears video.src, skips attachVideoListeners() and play(), revokes once.
+    for (const timing of ["before", "after"]) {
+        let mgr;
+        let attachCalls = 0;
+        const env = makeEnv({
+            onSetVideoSrcBefore: timing === "before" ? () => mgr.resetPlayer() : undefined,
+            onSetVideoSrcAfter: timing === "after" ? () => mgr.resetPlayer() : undefined,
+        });
+        mgr = new env.LiveVideoOutputManager();
+        mgr.attachVideoListeners = () => {
+            attachCalls++;
+        };
+        mgr.initMediaSource();
+        assert.equal(mgr.mediaSource, null, `${timing}: mediaSource cleared`);
+        assert.equal(mgr.objectUrl, null, `${timing}: objectUrl cleared`);
+        assert.equal(env.stats().videoSrc, "", `${timing}: video.src cleared`);
+        assert.equal(env.stats().playCalls, 0, `${timing}: play() skipped`);
+        assert.equal(attachCalls, 0, `${timing}: attachVideoListeners() skipped`);
+        assert.deepEqual(env.revoked, ["blob:reentrant-1"], `${timing}: revoked once`);
+    }
+
+    // 5. video.src setter synchronously calls nested initMediaSource():
+    //    preserves replacement stream and revokes outer URL once.
+    {
+        let mgr;
+        let nested = false;
+        const env = makeEnv({
+            onSetVideoSrcAfter() {
+                if (!nested) {
+                    nested = true;
+                    mgr.initMediaSource();
+                }
+            },
+        });
+        mgr = new env.LiveVideoOutputManager();
+        mgr.initMediaSource();
+        assert.equal(mgr.objectUrl, "blob:reentrant-2");
+        assert.equal(mgr.mediaSource, env.mediaSources[1]);
+        assert.equal(env.stats().videoSrc, "blob:reentrant-2");
+        assert.equal(env.stats().playCalls, 1);
+        assert.deepEqual(env.revoked, ["blob:reentrant-1"]);
+    }
+
+    // 6. URL.createObjectURL() and attachVideoListeners() synchronously calling resetPlayer():
+    //    revokes created URL once and skips play().
+    {
+        let mgr;
+        const env = makeEnv({
+            onCreateObjectURL() {
+                mgr.resetPlayer();
+            },
+        });
+        mgr = new env.LiveVideoOutputManager();
+        mgr.initMediaSource();
+        assert.equal(mgr.mediaSource, null);
+        assert.equal(mgr.objectUrl, null);
+        assert.equal(env.stats().videoSrc, "");
+        assert.equal(env.stats().playCalls, 0);
+        assert.deepEqual(env.revoked, ["blob:reentrant-1"]);
+    }
+    {
+        let mgr;
+        const env = makeEnv();
+        mgr = new env.LiveVideoOutputManager();
+        mgr.attachVideoListeners = () => {
+            mgr.resetPlayer();
+        };
+        mgr.initMediaSource();
+        assert.equal(mgr.mediaSource, null);
+        assert.equal(mgr.objectUrl, null);
+        assert.equal(env.stats().videoSrc, "");
+        assert.equal(env.stats().playCalls, 0);
+        assert.deepEqual(env.revoked, ["blob:reentrant-1"]);
+    }
+
+    // 7. finishRecording() synchronously calling nested initMediaSource() preserves the nested stream.
+    {
+        const env = makeEnv();
+        const mgr = new env.LiveVideoOutputManager();
+        let nested = false;
+        mgr.finishRecording = () => {
+            if (!nested) {
+                nested = true;
+                mgr.initMediaSource();
+            }
+        };
+        mgr.initMediaSource();
+        assert.equal(mgr.objectUrl, "blob:reentrant-1");
+        assert.equal(env.stats().videoSrc, "blob:reentrant-1");
+        assert.equal(env.stats().playCalls, 1);
+        assert.deepEqual(env.revoked, []);
+    }
+
+    // 8. sourceopen re-entrant resetPlayer() inside addSourceBuffer(), updateend addEventListener(),
+    //    or this.sourceBuffer / this.initialized setters rolls back and skips processQueue().
+    for (const phase of ["addSourceBuffer", "updateend", "sourceBufferSetter", "initializedSetter"]) {
+        let mgr;
+        let processCalls = 0;
+        const env = makeEnv({
+            onAddSourceBuffer(codec) {
+                if (phase === "addSourceBuffer") mgr.resetPlayer();
+                return {
+                    updating: false,
+                    codec,
+                    addEventListener(type) {
+                        if (phase === "updateend" && type === "updateend") mgr.resetPlayer();
+                    },
+                    appendBuffer() {},
+                    abort() {},
+                };
+            },
+        });
+        mgr = new env.LiveVideoOutputManager();
+        mgr.processQueue = () => {
+            processCalls++;
+        };
+        mgr.initMediaSource();
+        if (phase === "sourceBufferSetter") {
+            let storedSb = null;
+            Object.defineProperty(mgr, "sourceBuffer", {
+                configurable: true,
+                get: () => storedSb,
+                set(v) {
+                    if (v) mgr.resetPlayer();
+                    storedSb = v;
+                },
+            });
+        } else if (phase === "initializedSetter") {
+            let storedInit = false;
+            Object.defineProperty(mgr, "initialized", {
+                configurable: true,
+                get: () => storedInit,
+                set(v) {
+                    if (v) mgr.resetPlayer();
+                    storedInit = v;
+                },
+            });
+        }
+        const sourceopen = env.mediaSources[0].listeners.get("sourceopen");
+        sourceopen();
+        assert.equal(mgr.mediaSource, null, `${phase}: mediaSource reset`);
+        assert.equal(mgr.sourceBuffer, null, `${phase}: sourceBuffer cleared`);
+        assert.equal(mgr.initialized, false, `${phase}: initialized cleared`);
+        assert.equal(processCalls, 0, `${phase}: processQueue skipped`);
+    }
+});
+
+test("LiveAudioOutputManager._initializeAudioContext() re-checks ownership across re-entrant close() and nested init callbacks", async () => {
+    const settle = () => new Promise((resolve) => setTimeout(resolve, 0));
+
+    function makeEnv(opts = {}) {
+        const contexts = [];
+        const nodes = [];
+        const errors = [];
+        const pendingLoads = [];
+        let nowMs = 1000;
+
+        class FakeAudioContext {
+            constructor() {
+                this.state = "running";
+                this.destination = { kind: "dest" };
+                this.closeCalls = 0;
+                this.index = contexts.length;
+                contexts.push(this);
+                this.audioWorklet = {
+                    addModule: () => {
+                        if (opts.onAddModule) {
+                            const res = opts.onAddModule(this);
+                            if (res !== undefined) return res;
+                        }
+                        if (opts.holdAddModule) {
+                            const d = Promise.withResolvers();
+                            pendingLoads.push(d);
+                            return d.promise;
+                        }
+                        return Promise.resolve();
+                    },
+                };
+                if (opts.onNewAudioContext) opts.onNewAudioContext(this);
+            }
+            close() {
+                this.closeCalls++;
+                if (!opts.keepStateOnClose) {
+                    this.state = "closed";
+                }
+                return Promise.resolve();
+            }
+            resume() {
+                return Promise.resolve();
+            }
+        }
+
+        class FakeAudioWorkletNode {
+            constructor(ctx, name, options) {
+                this.ctx = ctx;
+                this.name = name;
+                this.options = options;
+                this.disconnectCalls = 0;
+                this.connectCalls = 0;
+                this.onprocessorerror = null;
+                this.port = { postMessage() {} };
+                this.index = nodes.length;
+                nodes.push(this);
+                if (opts.onNewWorkletNode) opts.onNewWorkletNode(this, ctx);
+            }
+            connect(dest) {
+                this.connectCalls++;
+                this.connectedTo = dest;
+                if (opts.onConnect) opts.onConnect(this);
+            }
+            disconnect() {
+                this.disconnectCalls++;
+            }
+        }
+
+        const ctx = loadScript("live-media-manager.js", ["LiveAudioOutputManager"], {
+            AudioContext: FakeAudioContext,
+            AudioWorkletNode: FakeAudioWorkletNode,
+            performance: {
+                now() {
+                    if (opts.onNow) opts.onNow();
+                    return nowMs;
+                },
+            },
+            console: {
+                log() {},
+                warn() {},
+                error(...args) {
+                    errors.push(args);
+                },
+            },
+        });
+        return {
+            mgr: new ctx.LiveAudioOutputManager(),
+            contexts,
+            nodes,
+            errors,
+            pendingLoads,
+            setNow(v) {
+                nowMs = v;
+            },
+        };
+    }
+
+    // 1. new AudioWorkletNode() and workletNode.connect() synchronously calling close()
+    //    (with keepStateOnClose: true to catch double-close): rejects as superseded, disconnects node once,
+    //    closes AudioContext once, leaves workletNode/audioContext/ready/failed null.
+    for (const phase of ["ctor", "connect"]) {
+        let env;
+        env = makeEnv({
+            keepStateOnClose: true,
+            onNewWorkletNode: phase === "ctor" ? () => env.mgr.close() : undefined,
+            onConnect: phase === "connect" ? () => env.mgr.close() : undefined,
+        });
+        const ready = env.mgr.initializeAudioContext();
+        await assert.rejects(() => ready, /superseded/);
+        await settle();
+        assert.equal(env.mgr.workletNode, null, `${phase}: workletNode null`);
+        assert.equal(env.mgr.audioContext, null, `${phase}: audioContext null`);
+        assert.equal(env.mgr.ready, null, `${phase}: ready null`);
+        assert.equal(env.mgr.failed, null, `${phase}: no backoff recorded`);
+        assert.equal(env.contexts[0].closeCalls, 1, `${phase}: context closed once`);
+        assert.equal(env.nodes[0].disconnectCalls, 1, `${phase}: node disconnected once`);
+        assert.equal(env.errors.length, 0, `${phase}: no error logged`);
+    }
+
+    // 2. new AudioWorkletNode() synchronously calling nested initializeAudioContext() after close():
+    //    preserves the replacement context & workletNode, rejects outer as superseded, cleans outer once.
+    {
+        let env;
+        let replaced = false;
+        let replacementReady;
+        env = makeEnv({
+            keepStateOnClose: true,
+            onNewWorkletNode() {
+                if (!replaced) {
+                    replaced = true;
+                    env.mgr.close();
+                    replacementReady = env.mgr.initializeAudioContext();
+                }
+            },
+        });
+        const outerReady = env.mgr.initializeAudioContext();
+        await assert.rejects(() => outerReady, /superseded/);
+        const activeNode = await replacementReady;
+        await settle();
+        assert.equal(activeNode, env.nodes[1]);
+        assert.equal(env.mgr.workletNode, env.nodes[1]);
+        assert.equal(env.mgr.audioContext, env.contexts[1]);
+        assert.equal(env.contexts[0].closeCalls, 1);
+        assert.equal(env.contexts[1].closeCalls, 0);
+        assert.equal(env.nodes[0].disconnectCalls, 1);
+        assert.equal(env.nodes[1].disconnectCalls, 0);
+    }
+
+    // 3. this.workletNode setter synchronously calling close() (both store-then-close and close-then-store):
+    //    rejects as superseded, clears workletNode, disconnects once, closes context once.
+    for (const order of ["store-then-close", "close-then-store"]) {
+        const env = makeEnv({ keepStateOnClose: true });
+        let storedNode = null;
+        let triggered = false;
+        Object.defineProperty(env.mgr, "workletNode", {
+            configurable: true,
+            get: () => storedNode,
+            set(v) {
+                if (order === "store-then-close") {
+                    storedNode = v;
+                    if (v && !triggered) {
+                        triggered = true;
+                        env.mgr.close();
+                    }
+                } else {
+                    if (v && !triggered) {
+                        triggered = true;
+                        env.mgr.close();
+                    }
+                    storedNode = v;
+                }
+            },
+        });
+        await assert.rejects(() => env.mgr.initializeAudioContext(), /superseded/);
+        await settle();
+        assert.equal(storedNode, null, `${order}: workletNode cleared`);
+        assert.equal(env.mgr.audioContext, null, `${order}: audioContext cleared`);
+        assert.equal(env.contexts[0].closeCalls, 1, `${order}: context closed once`);
+        assert.equal(env.nodes[0].disconnectCalls, 1, `${order}: node disconnected once`);
+    }
+
+    // 4. performance.now() and post-workletNode setters (startedAt, failed, retryDelayMs) calling close():
+    //    rejects as superseded, rolls back workletNode, does not overwrite closed fields or double-close.
+    for (const phase of ["now", "startedAt", "failed", "retryDelayMs"]) {
+        let env;
+        let triggered = false;
+        env = makeEnv({
+            keepStateOnClose: true,
+            onNow:
+                phase === "now"
+                    ? () => {
+                          if (!triggered) {
+                              triggered = true;
+                              env.mgr.close();
+                          }
+                      }
+                    : undefined,
+        });
+        if (phase !== "now") {
+            let val = phase === "failed" ? null : 0;
+            Object.defineProperty(env.mgr, phase, {
+                configurable: true,
+                get: () => val,
+                set(v) {
+                    val = v;
+                    if (!triggered) {
+                        triggered = true;
+                        env.mgr.close();
+                    }
+                },
+            });
+        }
+        await assert.rejects(() => env.mgr.initializeAudioContext(), /superseded/);
+        await settle();
+        assert.equal(env.mgr.workletNode, null, `${phase}: workletNode cleared`);
+        assert.equal(env.mgr.audioContext, null, `${phase}: audioContext cleared`);
+        assert.equal(env.mgr.ready, null, `${phase}: ready cleared`);
+        assert.equal(env.contexts[0].closeCalls, 1, `${phase}: context closed once`);
+        assert.equal(env.nodes[0].disconnectCalls, 1, `${phase}: node disconnected once`);
+    }
+
+    // 5. Direct this.generation++ inside AudioWorkletNode ctor or connect():
+    //    rejects as superseded, disconnects node once, closes context once.
+    for (const phase of ["ctor", "connect"]) {
+        let env;
+        env = makeEnv({
+            keepStateOnClose: true,
+            onNewWorkletNode: phase === "ctor" ? () => env.mgr.generation++ : undefined,
+            onConnect: phase === "connect" ? () => env.mgr.generation++ : undefined,
+        });
+        await assert.rejects(() => env.mgr.initializeAudioContext(), /superseded/);
+        await settle();
+        assert.equal(env.mgr.workletNode, null, `${phase}: workletNode not stored`);
+        assert.equal(env.contexts[0].closeCalls, 1, `${phase}: context closed once`);
+        assert.equal(env.nodes[0].disconnectCalls, 1, `${phase}: node disconnected once`);
+    }
+
+    // 6. Synchronous setup phase: new AudioContext(), addModule(), this.audioContext setter, and this.ready setter
+    //    synchronously calling close() (including close-then-throw on ctor/addModule):
+    //    never stores leaked ready/audioContext, closes context once, and skips backOff() on closed manager.
+    {
+        let env;
+        env = makeEnv({
+            keepStateOnClose: true,
+            onNewAudioContext() {
+                env.mgr.close();
+            },
+        });
+        await assert.rejects(() => env.mgr.initializeAudioContext(), /superseded/);
+        await settle();
+        assert.equal(env.mgr.audioContext, null);
+        assert.equal(env.mgr.ready, null);
+        assert.equal(env.mgr.failed, null);
+        assert.equal(env.contexts[0].closeCalls, 1);
+    }
+    {
+        let env;
+        env = makeEnv({
+            keepStateOnClose: true,
+            onNewAudioContext() {
+                env.mgr.close();
+                throw new Error("ctor boom after close");
+            },
+        });
+        await assert.rejects(() => env.mgr.initializeAudioContext(), /ctor boom after close/);
+        await settle();
+        assert.equal(env.mgr.failed, null, "no backOff after re-entrant close in AudioContext ctor");
+    }
+    {
+        let env;
+        env = makeEnv({
+            keepStateOnClose: true,
+            onAddModule() {
+                env.mgr.close();
+                return Promise.resolve();
+            },
+        });
+        await assert.rejects(() => env.mgr.initializeAudioContext(), /superseded/);
+        await settle();
+        assert.equal(env.mgr.audioContext, null);
+        assert.equal(env.mgr.ready, null);
+        assert.equal(env.mgr.failed, null);
+        assert.equal(env.contexts[0].closeCalls, 1);
+    }
+    {
+        let env;
+        env = makeEnv({
+            keepStateOnClose: true,
+            onAddModule() {
+                env.mgr.close();
+                throw new Error("addModule boom after close");
+            },
+        });
+        await assert.rejects(() => env.mgr.initializeAudioContext(), /addModule boom after close/);
+        await settle();
+        assert.equal(env.mgr.failed, null, "no backOff after re-entrant close in addModule");
+        assert.equal(env.contexts[0].closeCalls, 1);
+    }
+    for (const setterField of ["audioContext", "ready"]) {
+        const env = makeEnv({ keepStateOnClose: true, holdAddModule: true });
+        let stored = null;
+        let triggered = false;
+        Object.defineProperty(env.mgr, setterField, {
+            configurable: true,
+            get: () => stored,
+            set(v) {
+                stored = v;
+                if (v && !triggered) {
+                    triggered = true;
+                    env.mgr.close();
+                }
+            },
+        });
+        const ready = env.mgr.initializeAudioContext();
+        env.pendingLoads[0].resolve();
+        await assert.rejects(() => ready, /superseded/);
+        await settle();
+        assert.equal(stored, null, `${setterField}: cleared`);
+        assert.equal(env.mgr.audioContext, null, `${setterField}: audioContext cleared`);
+        assert.equal(env.mgr.ready, null, `${setterField}: ready cleared`);
+        assert.equal(env.mgr.workletNode, null, `${setterField}: workletNode null`);
+        assert.equal(env.contexts[0].closeCalls, 1, `${setterField}: closed once`);
+        assert.equal(env.nodes.length, 0, `${setterField}: no worklet created`);
+    }
+
+    // 7. Frozen manager where close() runs during AudioWorkletNode ctor:
+    //    still detects close via WeakMap counter, disconnects node once, closes context once, and rejects.
+    {
+        let env;
+        env = makeEnv({
+            keepStateOnClose: true,
+            holdAddModule: true,
+            onNewWorkletNode() {
+                env.mgr.close();
+            },
+        });
+        const ready = env.mgr.initializeAudioContext();
+        Object.freeze(env.mgr);
+        env.pendingLoads[0].resolve();
+        await assert.rejects(() => ready, /superseded/);
+        await settle();
+        assert.equal(env.contexts[0].closeCalls, 1);
+        assert.equal(env.nodes[0].disconnectCalls, 1);
+        assert.equal(env.errors.length, 0);
     }
 });

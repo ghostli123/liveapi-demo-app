@@ -463,16 +463,97 @@ function readMediaPerformanceNow() {
 }
 
 /**
- * Runs a LiveAudioOutputManager helper method in isolation, falling back to
- * the prototype method if the property getter throws, is not a function, or
- * throws during execution (without double-running when the prototype itself
- * ran).
+ * Counts close() / teardown runs per LiveAudioOutputManager so
+ * _initializeAudioContext() detects re-entrant close() or processorFailed()
+ * calls across synchronous constructors, callbacks, and setters even when
+ * frozen.
+ * @type {WeakMap<object, number>}
+ */
+const audioOutputCloseCounts = new WeakMap();
+
+/**
+ * Counts _initializeAudioContext() attempts per LiveAudioOutputManager so a
+ * nested initialization supersedes an outer one cleanly.
+ * @type {WeakMap<object, number>}
+ */
+const audioOutputInitCounts = new WeakMap();
+
+/**
+ * Tracks active _initializeAudioContext() runs per manager so close() and
+ * processorFailed() mark closed contexts and disconnected worklet nodes and
+ * rollback never double-closes or double-disconnects.
+ * @type {WeakMap<object, Set<{ audioContext: unknown, closed: boolean, workletNode: unknown, nodeReleased: boolean }>>}
+ */
+const activeAudioOutputInits = new WeakMap();
+
+/**
+ * @param {object} manager
+ * @param {{ audioContext: unknown, closed: boolean, workletNode: unknown, nodeReleased: boolean }} record
+ */
+function registerAudioOutputInit(manager, record) {
+    let set = activeAudioOutputInits.get(manager);
+    if (!set) {
+        set = new Set();
+        activeAudioOutputInits.set(manager, set);
+    }
+    set.add(record);
+}
+
+/**
+ * @param {object} manager
+ * @param {{ audioContext: unknown, closed: boolean, workletNode: unknown, nodeReleased: boolean }} record
+ */
+function unregisterAudioOutputInit(manager, record) {
+    const set = activeAudioOutputInits.get(manager);
+    if (!set) return;
+    set.delete(record);
+    if (set.size === 0) {
+        activeAudioOutputInits.delete(manager);
+    }
+}
+
+/**
+ * @param {object} manager
+ * @param {unknown} audioContext
+ */
+function markAudioOutputContextClosed(manager, audioContext) {
+    if (!audioContext) return;
+    const set = activeAudioOutputInits.get(manager);
+    if (!set) return;
+    for (const rec of set) {
+        if (rec.audioContext === audioContext) {
+            rec.closed = true;
+        }
+    }
+}
+
+/**
+ * @param {object} manager
+ * @param {unknown} workletNode
+ */
+function markAudioOutputWorkletReleased(manager, workletNode) {
+    if (!workletNode) return;
+    const set = activeAudioOutputInits.get(manager);
+    if (!set) return;
+    for (const rec of set) {
+        if (rec.workletNode === workletNode) {
+            rec.nodeReleased = true;
+        }
+    }
+}
+
+/**
+ * Runs a LiveAudioOutputManager cleanup or recovery helper in isolation,
+ * falling back to the prototype method if the property getter throws, is not a
+ * function, or throws during execution (without double-running when the
+ * prototype itself ran).
  * @param {LiveAudioOutputManager} manager
  * @param {"close" | "resumeContext" | "_resumeAudioContext" | "reportFailure" | "backOff"} methodName
  * @param {...any} args
  */
 function runAudioOutputMethod(manager, methodName, ...args) {
     const fallback = /** @type {(...a: any[]) => any} */ (LiveAudioOutputManager.prototype[methodName]);
+    const beforeCloseCount = methodName === "close" ? audioOutputCloseCounts.get(manager) || 0 : 0;
     /** @type {unknown} */
     let called = null;
     try {
@@ -482,6 +563,9 @@ function runAudioOutputMethod(manager, methodName, ...args) {
         }
         called = method;
         /** @type {(...a: any[]) => any} */ (method).apply(manager, args);
+        if (methodName === "close" && (audioOutputCloseCounts.get(manager) || 0) === beforeCloseCount) {
+            audioOutputCloseCounts.set(manager, beforeCloseCount + 1);
+        }
     } catch {
         if (called !== fallback && typeof fallback === "function") {
             try {
@@ -657,6 +741,7 @@ class LiveAudioOutputManager {
      * @param {AudioWorkletNode | null} [cachedWorkletNode] - Already-read this.workletNode, if available.
      */
     close(cachedAudioContext, cachedWorkletNode) {
+        audioOutputCloseCounts.set(this, (audioOutputCloseCounts.get(this) || 0) + 1);
         writeTeardownField(() => {
             this.generation++;
         });
@@ -692,6 +777,7 @@ class LiveAudioOutputManager {
             this.crashReported = false;
         });
         if (workletNode) {
+            markAudioOutputWorkletReleased(this, workletNode);
             try {
                 workletNode.onprocessorerror = null;
             } catch (error) {
@@ -717,6 +803,7 @@ class LiveAudioOutputManager {
                 console.error("Error disconnecting audio output node:", error);
             }
         }
+        markAudioOutputContextClosed(this, audioContext);
         try {
             this._closeAudioContext(audioContext);
         } catch {
@@ -726,6 +813,7 @@ class LiveAudioOutputManager {
 
     /** @param {AudioContext | null} audioContext */
     _closeAudioContext(audioContext) {
+        markAudioOutputContextClosed(this, audioContext);
         closeAudioContext(audioContext, "Error closing audio output context:");
     }
 
@@ -755,6 +843,7 @@ class LiveAudioOutputManager {
                 workletNode = null;
             } else {
                 if (readTeardownField(() => this.failed)) {
+                    audioOutputCloseCounts.set(this, (audioOutputCloseCounts.get(this) || 0) + 1);
                     writeTeardownField(() => {
                         this.generation++;
                     });
@@ -894,6 +983,19 @@ class LiveAudioOutputManager {
                 return { ready: existingFailed, audioContext: null };
             }
         }
+        const initGen = (audioOutputInitCounts.get(this) || 0) + 1;
+        audioOutputInitCounts.set(this, initGen);
+        const closeBefore = audioOutputCloseCounts.get(this) || 0;
+        let aborted = false;
+        const isReplaced = () => (audioOutputInitCounts.get(this) || 0) !== initGen;
+        const isSuperseded = () =>
+            aborted || (audioOutputCloseCounts.get(this) || 0) !== closeBefore || isReplaced();
+        const rejectedSuperseded = () => {
+            const rejected = Promise.reject(new Error("Audio player initialization superseded"));
+            rejected.catch(() => {});
+            return rejected;
+        };
+
         const existingWorkletNode = hasCachedWorkletNode
             ? staleWorkletNode || null
             : readTeardownField(() => this.workletNode);
@@ -925,7 +1027,13 @@ class LiveAudioOutputManager {
                 }
             }
         }
+        if (isSuperseded()) {
+            return { ready: rejectedSuperseded(), audioContext: null };
+        }
         const generation = this.generation;
+        if (isSuperseded()) {
+            return { ready: rejectedSuperseded(), audioContext: null };
+        }
         let audioContext;
         try {
             const AudioContextCtor = getAudioContextConstructor();
@@ -940,19 +1048,42 @@ class LiveAudioOutputManager {
             console.error("Could not create the audio player:", error);
             const failed = Promise.reject(error);
             failed.catch(() => {});
-            runAudioOutputMethod(this, "backOff", failed);
+            if (!isSuperseded()) {
+                runAudioOutputMethod(this, "backOff", failed);
+            }
             return { ready: failed, audioContext: null };
         }
+        const initRecord = {
+            audioContext,
+            closed: false,
+            /** @type {unknown} */
+            workletNode: null,
+            nodeReleased: false,
+        };
+        registerAudioOutputInit(this, initRecord);
         let contextClosed = false;
         const closeOnce = () => {
-            if (contextClosed) return;
+            if (contextClosed || initRecord.closed) return;
             contextClosed = true;
+            initRecord.closed = true;
             try {
                 this._closeAudioContext(audioContext);
             } catch {
                 closeAudioContext(audioContext, "Error closing audio output context:");
             }
         };
+        /** @param {AudioWorkletNode | null | undefined} node */
+        const releaseNodeOnce = (node) => {
+            if (!node || initRecord.nodeReleased) return;
+            initRecord.nodeReleased = true;
+            releaseAudioWorkletNode(node);
+        };
+        if (isSuperseded()) {
+            aborted = true;
+            closeOnce();
+            unregisterAudioOutputInit(this, initRecord);
+            return { ready: rejectedSuperseded(), audioContext: null };
+        }
         // Browsers leave out audioWorklet on insecure pages (plain http from
         // another machine); reject like a failed load rather than throw.
         let loaded;
@@ -969,19 +1100,37 @@ class LiveAudioOutputManager {
             }
         } catch (error) {
             console.error("Could not load the audio player:", error);
+            const wasSuperseded = isSuperseded();
+            aborted = true;
             closeOnce();
+            unregisterAudioOutputInit(this, initRecord);
             const failed = Promise.reject(error);
             failed.catch(() => {});
-            runAudioOutputMethod(this, "backOff", failed);
+            if (!wasSuperseded) {
+                runAudioOutputMethod(this, "backOff", failed);
+            }
             return { ready: failed, audioContext: null };
         }
-        let aborted = false;
+        if (isSuperseded()) {
+            aborted = true;
+            loaded.catch(() => {});
+            closeOnce();
+            unregisterAudioOutputInit(this, initRecord);
+            return { ready: rejectedSuperseded(), audioContext: null };
+        }
         const ready = loaded.then(() => {
-            if (aborted || this.generation !== generation) {
+            if (isSuperseded() || this.generation !== generation) {
+                aborted = true;
                 closeOnce();
                 throw new Error("Audio player initialization superseded");
             }
-            if (readAudioContextState(audioContext) === "closed") {
+            const contextState = readAudioContextState(audioContext);
+            if (isSuperseded() || this.generation !== generation) {
+                aborted = true;
+                closeOnce();
+                throw new Error("Audio player initialization superseded");
+            }
+            if (contextState === "closed") {
                 aborted = true;
                 try {
                     this.generation++;
@@ -1007,8 +1156,16 @@ class LiveAudioOutputManager {
             const workletNode = new AudioWorkletNodeCtor(audioContext, "pcm-processor", {
                 outputChannelCount: [1],
             });
+            initRecord.workletNode = workletNode;
             let workletNodeAttempted = false;
+            const checkCurrent = () => {
+                if (isSuperseded() || this.generation !== generation) {
+                    aborted = true;
+                    throw new Error("Audio player initialization superseded");
+                }
+            };
             try {
+                checkCurrent();
                 workletNode.onprocessorerror = (event) => {
                     const fallback = LiveAudioOutputManager.prototype.processorFailed;
                     /** @type {unknown} */
@@ -1030,20 +1187,29 @@ class LiveAudioOutputManager {
                         }
                     }
                 };
+                checkCurrent();
                 workletNode.connect(audioContext.destination);
+                checkCurrent();
                 workletNodeAttempted = true;
                 this.workletNode = workletNode;
+                checkCurrent();
                 const startedAt = readMediaPerformanceNow();
+                checkCurrent();
                 this.startedAt = Number.isFinite(startedAt) ? startedAt : NaN;
+                checkCurrent();
                 this.failed = null;
+                checkCurrent();
                 this.retryDelayMs = 0;
+                checkCurrent();
             } catch (error) {
                 if (workletNodeAttempted) {
-                    let sameGeneration = true;
-                    try {
-                        sameGeneration = this.generation === generation;
-                    } catch {
-                        // Best effort: getter threw, so treat this attempt as still current.
+                    let sameGeneration = !isSuperseded();
+                    if (sameGeneration) {
+                        try {
+                            sameGeneration = this.generation === generation;
+                        } catch {
+                            // Best effort: getter threw, so treat this attempt as still current unless replaced.
+                        }
                     }
                     let clearWorkletNode = sameGeneration;
                     try {
@@ -1057,14 +1223,15 @@ class LiveAudioOutputManager {
                         });
                     }
                 }
-                releaseAudioWorkletNode(workletNode);
+                releaseNodeOnce(workletNode);
                 throw error;
             }
+            unregisterAudioOutputInit(this, initRecord);
             return workletNode;
         });
         ready.catch((error) => {
             try {
-                if (aborted) return;
+                if (isSuperseded()) return;
                 let currentGeneration;
                 try {
                     currentGeneration = this.generation;
@@ -1125,23 +1292,19 @@ class LiveAudioOutputManager {
                 runAudioOutputMethod(this, "backOff", ready);
             } finally {
                 closeOnce();
+                unregisterAudioOutputInit(this, initRecord);
             }
         });
         let audioContextAttempted = false;
         let readyAttempted = false;
-        try {
-            audioContextAttempted = true;
-            this.audioContext = audioContext;
-            readyAttempted = true;
-            this.ready = ready;
-        } catch (error) {
+        const rollbackSyncSetup = () => {
             aborted = true;
             if (audioContextAttempted) {
-                let clearAudioContext = true;
+                let clearAudioContext = !isReplaced();
                 try {
                     clearAudioContext = this.audioContext === audioContext;
                 } catch {
-                    // Best effort: getter threw after assignment, so clear below.
+                    // Best effort: getter threw after assignment, so clear unless replaced.
                 }
                 if (clearAudioContext) {
                     writeTeardownField(() => {
@@ -1150,11 +1313,11 @@ class LiveAudioOutputManager {
                 }
             }
             if (readyAttempted) {
-                let clearReady = true;
+                let clearReady = !isReplaced();
                 try {
                     clearReady = this.ready === ready;
                 } catch {
-                    // Best effort: getter threw after assignment, so clear below.
+                    // Best effort: getter threw after assignment, so clear unless replaced.
                 }
                 if (clearReady) {
                     writeTeardownField(() => {
@@ -1163,6 +1326,23 @@ class LiveAudioOutputManager {
                 }
             }
             closeOnce();
+            unregisterAudioOutputInit(this, initRecord);
+        };
+        try {
+            audioContextAttempted = true;
+            this.audioContext = audioContext;
+            if (isSuperseded()) {
+                rollbackSyncSetup();
+                return { ready: rejectedSuperseded(), audioContext: null };
+            }
+            readyAttempted = true;
+            this.ready = ready;
+            if (isSuperseded()) {
+                rollbackSyncSetup();
+                return { ready: rejectedSuperseded(), audioContext: null };
+            }
+        } catch (error) {
+            rollbackSyncSetup();
             throw error;
         }
         return { ready, audioContext };
@@ -1187,6 +1367,7 @@ class LiveAudioOutputManager {
             return;
         }
         if (currentWorkletNode !== workletNode) return; // Already replaced.
+        audioOutputCloseCounts.set(this, (audioOutputCloseCounts.get(this) || 0) + 1);
         console.error("The audio player stopped:", event);
         writeTeardownField(() => {
             this.generation++;
@@ -1201,7 +1382,9 @@ class LiveAudioOutputManager {
         writeTeardownField(() => {
             this.workletNode = null;
         });
+        markAudioOutputWorkletReleased(this, workletNode);
         disconnectAudioWorkletNode(workletNode);
+        markAudioOutputContextClosed(this, audioContext);
         try {
             this._closeAudioContext(audioContext);
         } catch {
@@ -3752,6 +3935,51 @@ function getMediaSourceClass() {
 }
 
 /**
+ * Counts resetPlayer() runs per LiveVideoOutputManager so initMediaSource()
+ * and its sourceopen / playVideoElement callbacks detect re-entrant resets
+ * across synchronous DOM/MSE/URL callbacks even on frozen instances.
+ * @type {WeakMap<object, number>}
+ */
+const videoOutputResetCounts = new WeakMap();
+
+/**
+ * Counts initMediaSource() entries per LiveVideoOutputManager so a nested
+ * initMediaSource() supersedes an outer call cleanly.
+ * @type {WeakMap<object, number>}
+ */
+const videoOutputInitCounts = new WeakMap();
+
+/**
+ * Tracks active initMediaSource() invocations so rollback knows whether
+ * resetPlayer() or a nested initMediaSource() already revoked objectUrl.
+ * @type {Array<{ manager: LiveVideoOutputManager, objectUrl: string, revoked: boolean }>}
+ */
+const activeVideoOutputInits = [];
+
+/**
+ * @param {LiveVideoOutputManager} manager
+ * @param {string | null | undefined} url
+ */
+function markRevokedVideoObjectUrl(manager, url) {
+    if (!url) return;
+    for (let i = activeVideoOutputInits.length - 1; i >= 0; i--) {
+        if (activeVideoOutputInits[i].manager === manager && activeVideoOutputInits[i].objectUrl === url) {
+            activeVideoOutputInits[i].revoked = true;
+        }
+    }
+}
+
+/**
+ * @param {{ manager: LiveVideoOutputManager, objectUrl: string, revoked: boolean }} record
+ */
+function removeActiveVideoInit(record) {
+    const idx = activeVideoOutputInits.lastIndexOf(record);
+    if (idx !== -1) {
+        activeVideoOutputInits.splice(idx, 1);
+    }
+}
+
+/**
  * Runs a LiveVideoOutputManager failure or teardown helper in isolation,
  * falling back to the prototype method if the property getter throws, is not a
  * function, or throws during execution (without double-running when the
@@ -3855,11 +4083,19 @@ class LiveVideoOutputManager {
 
     /** Starts a new stream. Each connection sends its own MP4 init segment. */
     initMediaSource() {
+        const initGen = (videoOutputInitCounts.get(this) || 0) + 1;
+        videoOutputInitCounts.set(this, initGen);
+        const resetBefore = videoOutputResetCounts.get(this) || 0;
+        const isReplaced = () => (videoOutputInitCounts.get(this) || 0) !== initGen;
+        const isSuperseded = () =>
+            (videoOutputResetCounts.get(this) || 0) !== resetBefore || isReplaced();
+
         // Chunks of the previous stream can't be appended to the new one, and
         // can't share a file with it either.
         runVideoOutputMethod(this, "finishRecording", {
             errorLabel: "Error finishing avatar video recording:",
         });
+        if (isSuperseded()) return;
         writeTeardownField(() => {
             this.chunkQueue = [];
         });
@@ -3889,7 +4125,9 @@ class LiveVideoOutputManager {
 
         const video = getAvatarVideoElement();
         clearMatchingVideoSrc(video, previousObjectUrl, false, "initMediaSource");
+        markRevokedVideoObjectUrl(this, previousObjectUrl);
         revokeObjectUrl(previousObjectUrl);
+        if (isSuperseded()) return;
         if (!video) {
             runVideoOutputMethod(this, "failPlayback", {
                 args: ["video_player element not found for LiveVideoOutputManager", null],
@@ -3898,7 +4136,9 @@ class LiveVideoOutputManager {
         }
 
         const MediaSourceClass = getMediaSourceClass();
+        if (isSuperseded()) return;
         const codec = this.codec;
+        if (isSuperseded()) return;
         let codecSupported = false;
         if (MediaSourceClass) {
             try {
@@ -3910,6 +4150,7 @@ class LiveVideoOutputManager {
                 console.warn("MediaSource.isTypeSupported warning:", e);
             }
         }
+        if (isSuperseded()) return;
         if (!MediaSourceClass || !codecSupported) {
             runVideoOutputMethod(this, "markUnplayable", {
                 args: [`Media Source Extensions can't play ${codec}`],
@@ -3918,17 +4159,68 @@ class LiveVideoOutputManager {
         }
 
         const mediaSource = new MediaSourceClass();
+        if (isSuperseded()) return;
         const objectUrl = URL.createObjectURL(mediaSource);
+        const initRecord = { manager: this, objectUrl, revoked: false };
+        activeVideoOutputInits.push(initRecord);
         let mediaSourceAttempted = false;
         let objectUrlAttempted = false;
         let videoSrcAttempted = false;
         let videoSrcAssigned = false;
+        const rollbackInit = () => {
+            if (mediaSourceAttempted) {
+                let clearMediaSource = !isReplaced();
+                try {
+                    clearMediaSource = this.mediaSource === mediaSource;
+                } catch {
+                    // Best effort: getter threw after assignment, so clear unless replaced.
+                }
+                if (clearMediaSource) {
+                    writeTeardownField(() => {
+                        this.mediaSource = null;
+                    });
+                }
+            }
+            if (objectUrlAttempted) {
+                let clearObjectUrl = !isReplaced();
+                try {
+                    clearObjectUrl = this.objectUrl === objectUrl;
+                } catch {
+                    // Best effort: getter threw after assignment, so clear unless replaced.
+                }
+                if (clearObjectUrl) {
+                    writeTeardownField(() => {
+                        this.objectUrl = null;
+                    });
+                }
+            }
+            if (videoSrcAttempted) {
+                clearMatchingVideoSrc(video, objectUrl, videoSrcAssigned && !isReplaced(), "initMediaSource");
+            }
+            if (!initRecord.revoked) {
+                initRecord.revoked = true;
+                revokeObjectUrl(objectUrl);
+            }
+        };
         try {
+            if (isSuperseded()) {
+                rollbackInit();
+                return;
+            }
             mediaSourceAttempted = true;
             this.mediaSource = mediaSource;
+            if (isSuperseded()) {
+                rollbackInit();
+                return;
+            }
             objectUrlAttempted = true;
             this.objectUrl = objectUrl;
+            if (isSuperseded()) {
+                rollbackInit();
+                return;
+            }
             mediaSource.addEventListener('sourceopen', () => {
+                if (isSuperseded()) return;
                 try {
                     if (
                         this.mediaSource !== mediaSource ||
@@ -3942,14 +4234,37 @@ class LiveVideoOutputManager {
                     console.warn("sourceopen state check warning:", e);
                     return;
                 }
+                if (isSuperseded()) return;
                 /** @type {SourceBuffer | null} */
                 let sourceBuffer = null;
                 let sourceBufferAttempted = false;
                 let initializedAttempted = false;
+                const rollbackSourceOpen = () => {
+                    if (sourceBufferAttempted && sourceBuffer) {
+                        let clearSourceBuffer = !isReplaced();
+                        try {
+                            clearSourceBuffer = this.sourceBuffer === sourceBuffer;
+                        } catch {
+                            // Best effort: getter threw after assignment, so clear unless replaced.
+                        }
+                        if (clearSourceBuffer) {
+                            writeTeardownField(() => {
+                                this.sourceBuffer = null;
+                            });
+                        }
+                    }
+                    if (initializedAttempted && !isReplaced()) {
+                        writeTeardownField(() => {
+                            this.initialized = false;
+                        });
+                    }
+                };
                 try {
                     sourceBuffer = mediaSource.addSourceBuffer(codec);
+                    if (isSuperseded()) return;
                     const attachedSourceBuffer = sourceBuffer;
                     attachedSourceBuffer.addEventListener('updateend', () => {
+                        if (isSuperseded()) return;
                         if (readTeardownField(() => this.sourceBuffer) !== attachedSourceBuffer) return;
                         try {
                             this.processQueue();
@@ -3957,17 +4272,28 @@ class LiveVideoOutputManager {
                             console.warn("updateend processQueue warning:", e);
                         }
                     });
+                    if (isSuperseded()) return;
                     sourceBufferAttempted = true;
                     this.sourceBuffer = attachedSourceBuffer;
+                    if (isSuperseded()) {
+                        rollbackSourceOpen();
+                        return;
+                    }
                     initializedAttempted = true;
                     this.initialized = true;
+                    if (isSuperseded()) {
+                        rollbackSourceOpen();
+                        return;
+                    }
                     this.processQueue();
                 } catch (e) {
-                    let sameMediaSource = true;
-                    try {
-                        sameMediaSource = this.mediaSource === mediaSource;
-                    } catch {
-                        // Best effort: getter threw, so treat this stream as still current.
+                    let sameMediaSource = !isSuperseded();
+                    if (sameMediaSource) {
+                        try {
+                            sameMediaSource = this.mediaSource === mediaSource;
+                        } catch {
+                            // Best effort: getter threw, so treat this stream as still current.
+                        }
                     }
                     if (sourceBufferAttempted && sourceBuffer) {
                         let clearSourceBuffer = sameMediaSource;
@@ -3993,7 +4319,15 @@ class LiveVideoOutputManager {
                     }
                 }
             });
+            if (isSuperseded()) {
+                rollbackInit();
+                return;
+            }
             mediaSource.addEventListener('error', e => console.error('MediaSource error', e));
+            if (isSuperseded()) {
+                rollbackInit();
+                return;
+            }
 
             try {
                 const style = video.style;
@@ -4001,44 +4335,31 @@ class LiveVideoOutputManager {
             } catch (e) {
                 console.warn("initMediaSource video style warning:", e);
             }
+            if (isSuperseded()) {
+                rollbackInit();
+                return;
+            }
             videoSrcAttempted = true;
             video.src = objectUrl;
             videoSrcAssigned = true;
+            if (isSuperseded()) {
+                rollbackInit();
+                return;
+            }
             this.attachVideoListeners(video);
+            if (isSuperseded()) {
+                rollbackInit();
+                return;
+            }
         } catch (e) {
-            if (mediaSourceAttempted) {
-                let clearMediaSource = true;
-                try {
-                    clearMediaSource = this.mediaSource === mediaSource;
-                } catch {
-                    // Best effort: getter threw after assignment, so clear below.
-                }
-                if (clearMediaSource) {
-                    writeTeardownField(() => {
-                        this.mediaSource = null;
-                    });
-                }
-            }
-            if (objectUrlAttempted) {
-                let clearObjectUrl = true;
-                try {
-                    clearObjectUrl = this.objectUrl === objectUrl;
-                } catch {
-                    // Best effort: getter threw after assignment, so clear below.
-                }
-                if (clearObjectUrl) {
-                    writeTeardownField(() => {
-                        this.objectUrl = null;
-                    });
-                }
-            }
-            if (videoSrcAttempted) {
-                clearMatchingVideoSrc(video, objectUrl, videoSrcAssigned, "initMediaSource");
-            }
-            revokeObjectUrl(objectUrl);
+            rollbackInit();
             throw e;
+        } finally {
+            removeActiveVideoInit(initRecord);
         }
+        if (isSuperseded()) return;
         playVideoElement(video, (err) => {
+            if (isSuperseded()) return;
             try {
                 if (this.mediaSource !== mediaSource || this.playbackFailed) return;
             } catch (readErr) {
@@ -4721,6 +5042,7 @@ class LiveVideoOutputManager {
     }
 
     resetPlayer() {
+        videoOutputResetCounts.set(this, (videoOutputResetCounts.get(this) || 0) + 1);
         const mediaSource = readTeardownField(() => this.mediaSource);
         const sourceBuffer = readTeardownField(() => this.sourceBuffer);
         const objectUrl = readTeardownField(() => this.objectUrl);
@@ -4780,6 +5102,7 @@ class LiveVideoOutputManager {
             // A WebRTC stream is on srcObject, which the WebRTC manager clears.
             clearMatchingVideoSrc(video, objectUrl, false, "resetPlayer");
         }
+        markRevokedVideoObjectUrl(this, objectUrl);
         revokeObjectUrl(objectUrl);
         // Derived from the ended stream's stalls; the next one starts fresh.
         const recommendedBitrateElement = getDocumentElementById("recommended-video-bitrate");
