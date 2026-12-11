@@ -29841,3 +29841,416 @@ test("startCameraCapture() and startScreenCapture() re-check session and videoAt
         assert.equal(attachCalls, 0, "screen.stream getter endSession skips attachVideoStream()");
     }
 });
+
+test("setAvatarImage(), useSampleAvatar(), and useStockAvatar() re-check avatarAttempt ownership across re-entrant callbacks", async () => {
+    class InstantPngReader {
+        readAsDataURL() {
+            this.result = "data:image/png;base64,AAAA";
+            queueMicrotask(() => this.onload?.());
+        }
+    }
+
+    // 1. setAvatarImage(): re-entrant useStockAvatar() inside AppState.customAvatar setter or #avatarName setter
+    //    must not overwrite #avatarName or unhide #avatarStockLink.
+    {
+        const { context, element } = loadApp({ FileReader: InstantPngReader });
+        element("avatarName").textContent = "Avatar: Piper (stock)";
+        element("avatarStockLink").hidden = true;
+        let customAvatarVal = context.AppState.customAvatar;
+        let triggered = false;
+        Object.defineProperty(context.AppState, "customAvatar", {
+            configurable: true,
+            get() {
+                return customAvatarVal;
+            },
+            set(v) {
+                customAvatarVal = v;
+                if (!triggered && v && v.image) {
+                    triggered = true;
+                    context.useStockAvatar();
+                }
+            },
+        });
+        await context.handleAvatarFileInputChange({
+            target: { files: [{ name: "a.png", type: "image/png", size: 4 }], value: "a.png" },
+        });
+        assert.equal(context.AppState.customAvatar.image, "");
+        assert.equal(element("avatarName").textContent, "Avatar: Piper (stock)");
+        assert.equal(element("avatarStockLink").hidden, true);
+    }
+    {
+        const { context, element } = loadApp({ FileReader: InstantPngReader });
+        const avatarNameEl = element("avatarName");
+        element("avatarStockLink").hidden = true;
+        let nameVal = "Avatar: Piper (stock)";
+        let triggered = false;
+        Object.defineProperty(avatarNameEl, "textContent", {
+            configurable: true,
+            get() {
+                return nameVal;
+            },
+            set(v) {
+                nameVal = v;
+                if (!triggered && v === "Avatar: b.png") {
+                    triggered = true;
+                    context.useStockAvatar();
+                }
+            },
+        });
+        await context.handleAvatarFileInputChange({
+            target: { files: [{ name: "b.png", type: "image/png", size: 4 }], value: "b.png" },
+        });
+        assert.equal(element("avatarName").textContent, "Avatar: Piper (stock)");
+        assert.equal(element("avatarStockLink").hidden, true);
+    }
+
+    // 2. setAvatarImage(): supersession inside blob.size getter skips FileReader entirely.
+    {
+        let readerCalls = 0;
+        class CountingReader {
+            readAsDataURL() {
+                readerCalls++;
+                this.result = "data:image/png;base64,AAAA";
+                queueMicrotask(() => this.onload?.());
+            }
+        }
+        const { context } = loadApp({ FileReader: CountingReader });
+        const file = {
+            name: "pre-stale.png",
+            type: "image/png",
+            get size() {
+                context.useStockAvatar();
+                return 4;
+            },
+        };
+        await context.handleAvatarFileInputChange({ target: { files: [file], value: "pre-stale.png" } });
+        assert.equal(readerCalls, 0);
+    }
+
+    // 3. useSampleAvatar(): direct AppState.avatarAttempt++ during fetch skips response.blob(), and
+    //    supersession during response.blob() skips setAvatarImage() (even when response.blob() resolves null).
+    {
+        let blobCalls = 0;
+        const { context, element } = loadApp({
+            FileReader: InstantPngReader,
+            fetch: async () => {
+                context.AppState.avatarAttempt++;
+                return {
+                    ok: true,
+                    async blob() {
+                        blobCalls++;
+                        return { type: "image/png", size: 4 };
+                    },
+                };
+            },
+        });
+        const dialogs = recordDialogs(context);
+        element("avatarName").textContent = "Avatar: Piper (stock)";
+        await context.useSampleAvatar();
+        assert.equal(blobCalls, 0);
+        assert.equal(element("avatarName").textContent, "Avatar: Piper (stock)");
+        assert.deepEqual(dialogs, []);
+    }
+    {
+        let readerCalls = 0;
+        class CountingReader {
+            readAsDataURL() {
+                readerCalls++;
+            }
+        }
+        const { context, element } = loadApp({
+            FileReader: CountingReader,
+            fetch: async () => ({
+                ok: true,
+                async blob() {
+                    context.useStockAvatar();
+                    return null;
+                },
+            }),
+        });
+        const dialogs = recordDialogs(context);
+        element("avatarName").textContent = "Avatar: old.png";
+        element("avatarStockLink").hidden = false;
+        await context.useSampleAvatar();
+        assert.equal(readerCalls, 0);
+        assert.equal(element("avatarName").textContent, "Avatar: Piper (stock)");
+        assert.equal(element("avatarStockLink").hidden, true);
+        assert.deepEqual(dialogs, []);
+    }
+
+    // 4. useStockAvatar(): re-entrant avatar choice inside customAvatar setter preserves newer avatar UI.
+    {
+        const { context, element } = loadApp();
+        let customAvatarVal = { image: "OLD", mimeType: "image/png" };
+        let triggered = false;
+        Object.defineProperty(context.AppState, "customAvatar", {
+            configurable: true,
+            get() {
+                return customAvatarVal;
+            },
+            set(v) {
+                customAvatarVal = v;
+                if (!triggered && v && v.image === "") {
+                    triggered = true;
+                    context.AppState.avatarAttempt++;
+                    element("avatarName").textContent = "Avatar: newer.png";
+                    element("avatarStockLink").hidden = false;
+                }
+            },
+        });
+        context.useStockAvatar();
+        assert.equal(element("avatarName").textContent, "Avatar: newer.png");
+        assert.equal(element("avatarStockLink").hidden, false);
+    }
+});
+
+test("handleAudioFileInputChange(), addBrandedVoice(), handleFcFileInputChange(), and removeFunctionDeclarations() re-check attempt ownership across re-entrant callbacks", async () => {
+    // 1. handleAudioFileInputChange() + addBrandedVoice(): re-entrant voice change inside dropdown.value setter
+    //    (direct AppState.voiceAttempt++ or re-entrant addBrandedVoice) skips stale selectBrandedVoice(), #fileName, and modal.
+    {
+        const { context, element } = loadApp();
+        const dialogs = recordDialogs(context);
+        context.toVoiceSample = async () => ({ base64: "T0xE", durationS: 12 });
+        const dd = element("voice-dropdown");
+        let ddVal = "";
+        let triggered = false;
+        Object.defineProperty(dd, "value", {
+            configurable: true,
+            get() {
+                return ddVal;
+            },
+            set(v) {
+                ddVal = v;
+                if (!triggered && v) {
+                    triggered = true;
+                    context.AppState.voiceAttempt++;
+                    context.AppState.customVoiceBase64 = "TkVX";
+                    element("fileName").textContent = "File: newer.wav";
+                }
+            },
+        });
+        await context.handleAudioFileInputChange({
+            target: {
+                files: [{ name: "old.wav", size: 100, arrayBuffer: async () => new ArrayBuffer(10) }],
+                value: "old.wav",
+            },
+        });
+        assert.equal(context.AppState.customVoiceBase64, "TkVX");
+        assert.equal(element("fileName").textContent, "File: newer.wav");
+        assert.deepEqual(dialogs, []);
+    }
+    {
+        const { context, element } = loadApp();
+        const dialogs = recordDialogs(context);
+        context.toVoiceSample = async () => ({ base64: "T0xE", durationS: 12 });
+        let customVoiceVal = "";
+        let triggered = false;
+        Object.defineProperty(context.AppState, "customVoiceBase64", {
+            configurable: true,
+            get() {
+                return customVoiceVal;
+            },
+            set(v) {
+                customVoiceVal = v;
+                if (!triggered && v === "T0xE") {
+                    triggered = true;
+                    context.addBrandedVoice("inner.wav", "SU5ORVI=");
+                    element("fileName").textContent = "File: inner.wav";
+                }
+            },
+        });
+        await context.handleAudioFileInputChange({
+            target: {
+                files: [{ name: "outer.wav", size: 100, arrayBuffer: async () => new ArrayBuffer(10) }],
+                value: "outer.wav",
+            },
+        });
+        assert.equal(context.AppState.customVoiceBase64, "SU5ORVI=");
+        assert.equal(element("fileName").textContent, "File: inner.wav");
+        assert.deepEqual(dialogs, []);
+    }
+
+    // 2. handleAudioFileInputChange(): supersession during file.arrayBuffer() skips toVoiceSample(),
+    //    and a frozen AppState mid-decode without supersession still updates #fileName and shows modal.
+    {
+        let decodeCalls = 0;
+        const { context } = loadApp();
+        context.toVoiceSample = async () => {
+            decodeCalls++;
+            return { base64: "AAAA", durationS: 12 };
+        };
+        await context.handleAudioFileInputChange({
+            target: {
+                files: [
+                    {
+                        name: "stale.wav",
+                        size: 16,
+                        arrayBuffer: async () => {
+                            context.AppState.voiceAttempt++;
+                            return new ArrayBuffer(16);
+                        },
+                    },
+                ],
+                value: "stale.wav",
+            },
+        });
+        assert.equal(decodeCalls, 0);
+    }
+    {
+        const { context, element } = loadApp();
+        const dialogs = recordDialogs(context);
+        element("fileName").textContent = "";
+        context.toVoiceSample = async () => {
+            Object.freeze(context.AppState);
+            return { base64: "RlJPWkVO", durationS: 12 };
+        };
+        await context.handleAudioFileInputChange({
+            target: {
+                files: [{ name: "frozen.wav", size: 16, arrayBuffer: async () => new ArrayBuffer(16) }],
+                value: "frozen.wav",
+            },
+        });
+        assert.equal(element("fileName").textContent, "File: frozen.wav (12.0 s)");
+        assert.equal(dialogs.length, 1);
+        assert.match(dialogs[0], /Branded voice "frozen\.wav" is selected/);
+    }
+
+    // 3. handleFcFileInputChange(): re-entrant removeFunctionDeclarations() inside declaration getter,
+    //    AppState.functionCallDefinition setter, or #fcFileName setter skips stale state/UI/modal updates.
+    const fcGlobals = {
+        GeminiLiveAPI: class extends FakeGeminiLiveAPI {
+            static toFunctionDeclarations(json) {
+                return Array.isArray(json) ? json : [json];
+            }
+        },
+    };
+    {
+        const { context, element } = loadApp(fcGlobals);
+        const dialogs = recordDialogs(context);
+        element("fcFileName").textContent = "File: prior.json (old)";
+        element("fcRemove").hidden = false;
+        let fcVal = context.AppState.functionCallDefinition;
+        let triggered = false;
+        Object.defineProperty(context.AppState, "functionCallDefinition", {
+            configurable: true,
+            get() {
+                return fcVal;
+            },
+            set(v) {
+                fcVal = v;
+                if (!triggered && Array.isArray(v)) {
+                    triggered = true;
+                    context.removeFunctionDeclarations();
+                }
+            },
+        });
+        await context.handleFcFileInputChange({
+            target: {
+                files: [{ name: "tools.json", size: 20, text: async () => JSON.stringify([{ name: "fn1" }]) }],
+                value: "tools.json",
+            },
+        });
+        assert.equal(triggered, true);
+        assert.equal(context.AppState.functionCallDefinition, null);
+        assert.equal(element("fcFileName").textContent, "");
+        assert.equal(element("fcRemove").hidden, true);
+        assert.deepEqual(dialogs, []);
+    }
+    {
+        const { context, element } = loadApp({
+            GeminiLiveAPI: class extends FakeGeminiLiveAPI {
+                static toFunctionDeclarations(parsed) {
+                    return parsed.map((item) => ({
+                        get name() {
+                            context.removeFunctionDeclarations();
+                            return item.name;
+                        },
+                    }));
+                }
+            },
+        });
+        const dialogs = recordDialogs(context);
+        element("fcFileName").textContent = "File: prior.json (old)";
+        element("fcRemove").hidden = false;
+        let fcSetCalls = 0;
+        let fcVal = null;
+        Object.defineProperty(context.AppState, "functionCallDefinition", {
+            configurable: true,
+            get() {
+                return fcVal;
+            },
+            set(v) {
+                if (v !== null) fcSetCalls++;
+                fcVal = v;
+            },
+        });
+        await context.handleFcFileInputChange({
+            target: {
+                files: [{ name: "tools.json", size: 20, text: async () => JSON.stringify([{ name: "fn1" }]) }],
+                value: "tools.json",
+            },
+        });
+        assert.equal(fcSetCalls, 0);
+        assert.equal(element("fcFileName").textContent, "");
+        assert.equal(element("fcRemove").hidden, true);
+        assert.deepEqual(dialogs, []);
+    }
+    {
+        const { context, element } = loadApp(fcGlobals);
+        const dialogs = recordDialogs(context);
+        const fcNameEl = element("fcFileName");
+        element("fcRemove").hidden = false;
+        let nameVal = "";
+        let triggered = false;
+        Object.defineProperty(fcNameEl, "textContent", {
+            configurable: true,
+            get() {
+                return nameVal;
+            },
+            set(v) {
+                nameVal = v;
+                if (!triggered && v.startsWith("File:")) {
+                    triggered = true;
+                    context.removeFunctionDeclarations();
+                }
+            },
+        });
+        await context.handleFcFileInputChange({
+            target: {
+                files: [{ name: "tools.json", size: 20, text: async () => JSON.stringify([{ name: "fn1" }]) }],
+                value: "tools.json",
+            },
+        });
+        assert.equal(triggered, true);
+        assert.equal(element("fcFileName").textContent, "");
+        assert.equal(element("fcRemove").hidden, true);
+        assert.deepEqual(dialogs, []);
+    }
+
+    // 4. removeFunctionDeclarations(): re-entrant FC selection inside functionCallDefinition setter preserves newer UI.
+    {
+        const { context, element } = loadApp();
+        element("fcFileName").textContent = "File: old.json (old)";
+        element("fcRemove").hidden = false;
+        let fcVal = [{ name: "old" }];
+        let triggered = false;
+        Object.defineProperty(context.AppState, "functionCallDefinition", {
+            configurable: true,
+            get() {
+                return fcVal;
+            },
+            set(v) {
+                fcVal = v;
+                if (!triggered && v === null) {
+                    triggered = true;
+                    context.AppState.fcAttempt++;
+                    element("fcFileName").textContent = "File: newer.json (fn2)";
+                    element("fcRemove").hidden = false;
+                }
+            },
+        });
+        context.removeFunctionDeclarations();
+        assert.equal(element("fcFileName").textContent, "File: newer.json (fn2)");
+        assert.equal(element("fcRemove").hidden, false);
+    }
+});

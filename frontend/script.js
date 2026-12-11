@@ -277,6 +277,18 @@ const AppStateAttemptCounts = {
     recordingAttempt: 0,
 };
 
+/** @type {Record<AttemptKey, { count: number, attempt: number | undefined } | null>} */
+const AppStateAttemptLastBumped = {
+    micAttempt: null,
+    videoAttempt: null,
+    turnAttempt: null,
+    avatarAttempt: null,
+    voiceAttempt: null,
+    fcAttempt: null,
+    deviceListAttempt: null,
+    recordingAttempt: null,
+};
+
 // --- Manager Callbacks ---
 function initApplicationManagers() {
     const api = AppState.geminiLiveApi;
@@ -1606,7 +1618,11 @@ function addBrandedVoice(name, base64) {
         console.error("Could not add branded voice option:", error);
         return false;
     }
-    bumpAttempt("voiceAttempt", "bump voiceAttempt"); // Supersedes voice files still being read.
+    const bumped = bumpAttempt("voiceAttempt", "bump voiceAttempt"); // Supersedes voice files still being read.
+    const isVoiceSelectionSuperseded = () =>
+        bumped.attempt !== undefined
+            ? isAttemptSuperseded("voiceAttempt", bumped.attempt, bumped.count)
+            : AppStateAttemptCounts.voiceAttempt !== bumped.count;
     BrandedVoices.set(id, typeof base64 === "string" ? base64 : "");
     let selectedId = id;
     try {
@@ -1616,7 +1632,9 @@ function addBrandedVoice(name, base64) {
         const currentValue = readProp(dropdown, "value");
         selectedId = typeof currentValue === "string" ? currentValue : "";
     }
-    selectBrandedVoice(selectedId);
+    if (!isVoiceSelectionSuperseded()) {
+        selectBrandedVoice(selectedId);
+    }
     return true;
 }
 
@@ -1643,13 +1661,16 @@ async function setAvatarImage(blob, name, attempt, attemptCount = AppStateAttemp
         kind: "image",
         formatLimit: formatMegabytes,
     });
+    if (isAttemptStale("avatarAttempt", attempt, attemptCount)) return;
     const base64 = await blobToBase64(blob);
     if (isAttemptStale("avatarAttempt", attempt, attemptCount)) return;
     if (!base64) {
         throw new Error("the image is empty.");
     }
     setAppState("customAvatar", { image: base64, mimeType });
+    if (isAttemptSuperseded("avatarAttempt", attempt, attemptCount)) return;
     AppUI.setText("avatarName", `Avatar: ${name}`);
+    if (isAttemptSuperseded("avatarAttempt", attempt, attemptCount)) return;
     AppUI.setHidden("avatarStockLink", false);
 }
 
@@ -1718,9 +1739,12 @@ async function useSampleAvatar() {
         ({ attempt, count: attemptCount } = nextAttempt("avatarAttempt"));
         hasAttempt = true;
         const response = await fetch("/frontend/assets/avatar_image.png");
-        if (AppStateAttemptCounts.avatarAttempt !== attemptCount) return;
+        if (isAttemptSuperseded("avatarAttempt", attempt, attemptCount)) return;
         if (!response.ok) throw new Error(`HTTP ${response.status}`);
-        await setAvatarImage(await response.blob(), "sample image", attempt, attemptCount);
+        if (isAttemptSuperseded("avatarAttempt", attempt, attemptCount)) return;
+        const blob = await response.blob();
+        if (isAttemptStale("avatarAttempt", attempt, attemptCount)) return;
+        await setAvatarImage(blob, "sample image", attempt, attemptCount);
     } catch (error) {
         if (hasAttempt && isAttemptSuperseded("avatarAttempt", attempt, attemptCount)) return;
         AppUI.showModal(`Could not load the sample avatar image: ${errorReason(error)}`);
@@ -1728,9 +1752,15 @@ async function useSampleAvatar() {
 }
 
 function useStockAvatar() {
-    bumpAttempt("avatarAttempt", "bump avatarAttempt");
+    const bumped = bumpAttempt("avatarAttempt", "bump avatarAttempt");
+    const isSuperseded = () =>
+        bumped.attempt !== undefined
+            ? isAttemptSuperseded("avatarAttempt", bumped.attempt, bumped.count)
+            : AppStateAttemptCounts.avatarAttempt !== bumped.count;
     writeAppStateWithFallback("customAvatar", { image: "", mimeType: "image/png" }, "clear customAvatar");
+    if (isSuperseded()) return;
     AppUI.setText("avatarName", "Avatar: Piper (stock)");
+    if (isSuperseded()) return;
     AppUI.setHidden("avatarStockLink", true);
 }
 
@@ -1750,12 +1780,28 @@ async function handleAudioFileInputChange(event) {
             kind: "file",
             formatLimit: formatMegabytes,
         });
-        const { base64, durationS } = await toVoiceSample(await file.arrayBuffer());
         if (isAttemptStale("voiceAttempt", attempt, attemptCount)) return;
+        const buffer = await file.arrayBuffer();
+        if (isAttemptStale("voiceAttempt", attempt, attemptCount)) return;
+        const { base64, durationS } = await toVoiceSample(buffer);
+        if (isAttemptStale("voiceAttempt", attempt, attemptCount)) return;
+        const expectedVoiceCount = attemptCount + 1;
         if (!addBrandedVoice(fileName, base64)) {
             throw new Error("the voice menu is unavailable.");
         }
+        const voiceBump = AppStateAttemptLastBumped.voiceAttempt;
+        const postAttempt = voiceBump && voiceBump.count === expectedVoiceCount ? voiceBump.attempt : undefined;
+        const isVoiceUploadSuperseded = () => {
+            if (AppStateAttemptCounts.voiceAttempt !== expectedVoiceCount) return true;
+            if (postAttempt !== undefined) {
+                if (postAttempt !== attempt + 1) return true;
+                return isAttemptSuperseded("voiceAttempt", postAttempt, expectedVoiceCount);
+            }
+            return false;
+        };
+        if (isVoiceUploadSuperseded()) return;
         AppUI.setText("fileName", `File: ${fileName} (${durationS.toFixed(1)} s)`);
+        if (isVoiceUploadSuperseded()) return;
         AppUI.showModal(
             durationS < MIN_VOICE_SAMPLE_S
                 ? `"${fileName}" is ${durationS.toFixed(1)} s long. It is selected, but a ` +
@@ -1786,6 +1832,7 @@ async function handleFcFileInputChange(event) {
             formatLimit: formatKilobytes,
             allowEmpty: true,
         });
+        if (isAttemptStale("fcAttempt", attempt, attemptCount)) return;
         // Rejects if the file was moved or changed since it was picked. The
         // browsers' messages ("The operation was aborted.") don't say that.
         const text = await file.text().catch((error) => {
@@ -1825,10 +1872,14 @@ async function handleFcFileInputChange(event) {
         if (declarations.length === 0 || hasUnnamed) {
             throw new Error("expected a list of function declarations, each with a non-empty name");
         }
+        if (isAttemptStale("fcAttempt", attempt, attemptCount)) return;
         setAppState("functionCallDefinition", declarations);
+        if (isAttemptSuperseded("fcAttempt", attempt, attemptCount)) return;
         const names = declarationNames.join(", ");
         AppUI.setText("fcFileName", `File: ${fileName} (${names})`);
+        if (isAttemptSuperseded("fcAttempt", attempt, attemptCount)) return;
         AppUI.setHidden("fcRemove", false);
+        if (isAttemptSuperseded("fcAttempt", attempt, attemptCount)) return;
         AppUI.showModal(
             `Loaded ${declarations.length} function declaration(s) from "${fileName}". ` +
             "They apply from the next connection."
@@ -1840,9 +1891,15 @@ async function handleFcFileInputChange(event) {
 }
 
 function removeFunctionDeclarations() {
-    bumpAttempt("fcAttempt", "bump fcAttempt");
+    const bumped = bumpAttempt("fcAttempt", "bump fcAttempt");
+    const isSuperseded = () =>
+        bumped.attempt !== undefined
+            ? isAttemptSuperseded("fcAttempt", bumped.attempt, bumped.count)
+            : AppStateAttemptCounts.fcAttempt !== bumped.count;
     writeAppStateWithFallback("functionCallDefinition", null, "clear functionCallDefinition");
+    if (isSuperseded()) return;
     AppUI.setText("fcFileName", "");
+    if (isSuperseded()) return;
     AppUI.setHidden("fcRemove", true);
 }
 
@@ -3723,13 +3780,21 @@ function nextAttempt(key) {
  * best-effort strict increment of `AppState[key]` inside `runCleanupStep`.
  * @param {AttemptKey} key
  * @param {string} [label]
+ * @returns {{ count: number, attempt: number | undefined }}
  */
 function bumpAttempt(key, label = `bump ${key}`) {
-    AppStateAttemptCounts[key] += 1;
+    const count = ++AppStateAttemptCounts[key];
+    /** @type {number | undefined} */
+    let attempt;
     runCleanupStep(label, () => {
         "use strict";
-        AppState[key]++;
+        const next = AppState[key] + 1;
+        AppState[key] = next;
+        attempt = next;
     });
+    const record = { count, attempt };
+    AppStateAttemptLastBumped[key] = record;
+    return record;
 }
 
 /**
