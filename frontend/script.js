@@ -261,6 +261,22 @@ const AppStateFallback = {
     preferredTransport: { active: false, value: null },
 };
 
+/** @typedef {"micAttempt" | "videoAttempt" | "turnAttempt" | "avatarAttempt" | "voiceAttempt" | "fcAttempt" | "deviceListAttempt" | "recordingAttempt"} AttemptKey */
+
+// Private monotonic counters advanced alongside AppState[key] in nextAttempt()
+// and bumpAttempt(), so supersession is still detected when AppState is frozen
+// or an attempt property is non-writable / throws on write.
+const AppStateAttemptCounts = {
+    micAttempt: 0,
+    videoAttempt: 0,
+    turnAttempt: 0,
+    avatarAttempt: 0,
+    voiceAttempt: 0,
+    fcAttempt: 0,
+    deviceListAttempt: 0,
+    recordingAttempt: 0,
+};
+
 // --- Manager Callbacks ---
 function initApplicationManagers() {
     const api = AppState.geminiLiveApi;
@@ -1020,9 +1036,7 @@ function initDOMEventListeners() {
     const voiceDropdown = AppUI.getElement("voice-dropdown");
     if (voiceDropdown) {
         addElementListener(voiceDropdown, "change", () => {
-            runCleanupStep("bump voiceAttempt", () => {
-                AppState.voiceAttempt++; // A voice file still being read doesn't replace this choice.
-            });
+            bumpAttempt("voiceAttempt", "bump voiceAttempt"); // A voice file still being read doesn't replace this choice.
             selectBrandedVoice();
         });
     }
@@ -1592,9 +1606,7 @@ function addBrandedVoice(name, base64) {
         console.error("Could not add branded voice option:", error);
         return false;
     }
-    runCleanupStep("bump voiceAttempt", () => {
-        AppState.voiceAttempt++; // Supersedes voice files still being read.
-    });
+    bumpAttempt("voiceAttempt", "bump voiceAttempt"); // Supersedes voice files still being read.
     BrandedVoices.set(id, typeof base64 === "string" ? base64 : "");
     let selectedId = id;
     try {
@@ -1617,7 +1629,7 @@ function selectBrandedVoice(selectedValue) {
 
 // --- Custom avatar image ---
 /** Sets the avatar image, unless a later avatar choice than `attempt` was made meanwhile. */
-async function setAvatarImage(blob, name, attempt) {
+async function setAvatarImage(blob, name, attempt, attemptCount = AppStateAttemptCounts.avatarAttempt) {
     if (!blob || typeof blob !== "object") {
         throw new Error("use a PNG, JPEG or WebP image.");
     }
@@ -1632,7 +1644,7 @@ async function setAvatarImage(blob, name, attempt) {
         formatLimit: formatMegabytes,
     });
     const base64 = await blobToBase64(blob);
-    if (attempt !== AppState.avatarAttempt) return;
+    if (isAttemptStale("avatarAttempt", attempt, attemptCount)) return;
     if (!base64) {
         throw new Error("the image is empty.");
     }
@@ -1686,36 +1698,37 @@ async function handleAvatarFileInputChange(event) {
     if (!file) return;
     const fileName = safeFileName(file);
     let attempt = 0;
+    let attemptCount = 0;
     let hasAttempt = false;
     try {
-        attempt = nextAttempt("avatarAttempt");
+        ({ attempt, count: attemptCount } = nextAttempt("avatarAttempt"));
         hasAttempt = true;
-        await setAvatarImage(file, fileName, attempt);
+        await setAvatarImage(file, fileName, attempt, attemptCount);
     } catch (error) {
-        if (hasAttempt && isAttemptSuperseded("avatarAttempt", attempt)) return;
+        if (hasAttempt && isAttemptSuperseded("avatarAttempt", attempt, attemptCount)) return;
         AppUI.showModal(`Could not use "${fileName}" as the avatar: ${errorReason(error)}`);
     }
 }
 
 async function useSampleAvatar() {
     let attempt = 0;
+    let attemptCount = 0;
     let hasAttempt = false;
     try {
-        attempt = nextAttempt("avatarAttempt");
+        ({ attempt, count: attemptCount } = nextAttempt("avatarAttempt"));
         hasAttempt = true;
         const response = await fetch("/frontend/assets/avatar_image.png");
+        if (AppStateAttemptCounts.avatarAttempt !== attemptCount) return;
         if (!response.ok) throw new Error(`HTTP ${response.status}`);
-        await setAvatarImage(await response.blob(), "sample image", attempt);
+        await setAvatarImage(await response.blob(), "sample image", attempt, attemptCount);
     } catch (error) {
-        if (hasAttempt && isAttemptSuperseded("avatarAttempt", attempt)) return;
+        if (hasAttempt && isAttemptSuperseded("avatarAttempt", attempt, attemptCount)) return;
         AppUI.showModal(`Could not load the sample avatar image: ${errorReason(error)}`);
     }
 }
 
 function useStockAvatar() {
-    runCleanupStep("bump avatarAttempt", () => {
-        AppState.avatarAttempt++;
-    });
+    bumpAttempt("avatarAttempt", "bump avatarAttempt");
     writeAppStateWithFallback("customAvatar", { image: "", mimeType: "image/png" }, "clear customAvatar");
     AppUI.setText("avatarName", "Avatar: Piper (stock)");
     AppUI.setHidden("avatarStockLink", true);
@@ -1726,10 +1739,11 @@ async function handleAudioFileInputChange(event) {
     if (!file) return;
     const fileName = safeFileName(file);
     let attempt = 0;
+    let attemptCount = 0;
     let hasAttempt = false;
 
     try {
-        attempt = nextAttempt("voiceAttempt");
+        ({ attempt, count: attemptCount } = nextAttempt("voiceAttempt"));
         hasAttempt = true;
         validateUploadSize(file.size, {
             maxBytes: MAX_VOICE_FILE_BYTES,
@@ -1737,7 +1751,7 @@ async function handleAudioFileInputChange(event) {
             formatLimit: formatMegabytes,
         });
         const { base64, durationS } = await toVoiceSample(await file.arrayBuffer());
-        if (attempt !== AppState.voiceAttempt) return;
+        if (isAttemptStale("voiceAttempt", attempt, attemptCount)) return;
         if (!addBrandedVoice(fileName, base64)) {
             throw new Error("the voice menu is unavailable.");
         }
@@ -1750,7 +1764,7 @@ async function handleAudioFileInputChange(event) {
         );
     } catch (error) {
         console.error("Could not read voice sample:", error);
-        if (hasAttempt && isAttemptSuperseded("voiceAttempt", attempt)) return;
+        if (hasAttempt && isAttemptSuperseded("voiceAttempt", attempt, attemptCount)) return;
         AppUI.showModal(`Could not use "${fileName}" as a voice sample: ${errorReason(error)}`);
     }
 }
@@ -1760,10 +1774,11 @@ async function handleFcFileInputChange(event) {
     if (!file) return;
     const fileName = safeFileName(file);
     let attempt = 0;
+    let attemptCount = 0;
     let hasAttempt = false;
 
     try {
-        attempt = nextAttempt("fcAttempt");
+        ({ attempt, count: attemptCount } = nextAttempt("fcAttempt"));
         hasAttempt = true;
         validateUploadSize(file.size, {
             maxBytes: MAX_FC_FILE_BYTES,
@@ -1776,7 +1791,7 @@ async function handleFcFileInputChange(event) {
         const text = await file.text().catch((error) => {
             throw new Error(`the file can't be read (${errorReason(error)})`);
         });
-        if (attempt !== AppState.fcAttempt) return;
+        if (isAttemptStale("fcAttempt", attempt, attemptCount)) return;
         const rawDeclarations = GeminiLiveAPI.toFunctionDeclarations(JSON.parse(text));
         /** @type {Record<string, unknown>[]} */
         const declarations = [];
@@ -1819,15 +1834,13 @@ async function handleFcFileInputChange(event) {
             "They apply from the next connection."
         );
     } catch (error) {
-        if (hasAttempt && isAttemptSuperseded("fcAttempt", attempt)) return;
+        if (hasAttempt && isAttemptSuperseded("fcAttempt", attempt, attemptCount)) return;
         AppUI.showModal(`Could not use "${fileName}": ${errorReason(error)}`);
     }
 }
 
 function removeFunctionDeclarations() {
-    runCleanupStep("bump fcAttempt", () => {
-        AppState.fcAttempt++;
-    });
+    bumpAttempt("fcAttempt", "bump fcAttempt");
     writeAppStateWithFallback("functionCallDefinition", null, "clear functionCallDefinition");
     AppUI.setText("fcFileName", "");
     AppUI.setHidden("fcRemove", true);
@@ -3425,9 +3438,10 @@ function deviceErrorReason(err) {
 
 async function startAudioInput() {
     let attempt = 0;
+    let attemptCount = 0;
     let hasAttempt = false;
     try {
-        attempt = nextAttempt("micAttempt");
+        ({ attempt, count: attemptCount } = nextAttempt("micAttempt"));
         hasAttempt = true;
         if (!isMicOn()) {
             stopAudioInput();
@@ -3463,11 +3477,11 @@ async function startAudioInput() {
                     recordChunk.call(currentAudioInput);
                 }
             });
-            if (attempt !== AppState.micAttempt) return false;
+            if (isAttemptStale("micAttempt", attempt, attemptCount)) return false;
             currentAudioInput.deviceId = deviceId;
             await updateAudioInterval.call(currentAudioInput, AppUI.getValue("audioInterval"));
         }
-        if (attempt !== AppState.micAttempt) return false;
+        if (isAttemptStale("micAttempt", attempt, attemptCount)) return false;
         if (!isMicOn()) {
             stopAudioInput();
             runCleanupStep("showMicState", () => showMicState(false));
@@ -3486,7 +3500,7 @@ async function startAudioInput() {
         refreshDeviceListsSafely();
         return true;
     } catch (err) {
-        if (hasAttempt && isAttemptSuperseded("micAttempt", attempt)) return false;
+        if (hasAttempt && isAttemptSuperseded("micAttempt", attempt, attemptCount)) return false;
         console.error("Failed to start microphone:", err);
         // E.g. switching to another mic mid-turn: like turning the mic off,
         // this ends the turn, or it stays open with nothing being sent.
@@ -3607,28 +3621,69 @@ function clearOwnedAppStateField(key, expectedValue, canClearOnReadError) {
 }
 
 /**
- * Increments a numeric attempt counter on `AppState` in strict mode so a frozen
- * `AppState` or read-only property throws instead of silently failing and
- * making the new attempt look superseded on the next comparison.
- * @param {"micAttempt" | "videoAttempt" | "turnAttempt" | "avatarAttempt" | "voiceAttempt" | "fcAttempt" | "deviceListAttempt" | "recordingAttempt"} key
- * @returns {number}
+ * Claims a new attempt by incrementing `AppState[key]` in strict mode so a
+ * frozen `AppState` or read-only property throws instead of silently failing
+ * and making the new attempt look superseded on the next comparison.
+ * Also advances the private fallback counter in `AppStateAttemptCounts` before
+ * reading/writing `AppState[key]` so re-entrant `bumpAttempt()` calls inside a
+ * custom accessor are detected as supersession.
+ * @param {AttemptKey} key
+ * @returns {{ attempt: number, count: number }}
  */
 function nextAttempt(key) {
     "use strict";
+    const count = ++AppStateAttemptCounts[key];
     const next = AppState[key] + 1;
     AppState[key] = next;
-    return next;
+    return { attempt: next, count };
 }
 
 /**
- * Returns `true` when `AppState[key]` is readable and differs from `attempt`.
- * Treats an unreadable getter as still current (`false`) so cleanup and error
- * reporting still run instead of throwing or leaving live streams unstopped.
- * @param {"micAttempt" | "videoAttempt" | "turnAttempt" | "avatarAttempt" | "voiceAttempt" | "fcAttempt" | "deviceListAttempt" | "recordingAttempt"} key
+ * Advances the private monotonic supersession counter for `key` and makes a
+ * best-effort strict increment of `AppState[key]` inside `runCleanupStep`.
+ * @param {AttemptKey} key
+ * @param {string} [label]
+ */
+function bumpAttempt(key, label = `bump ${key}`) {
+    AppStateAttemptCounts[key] += 1;
+    runCleanupStep(label, () => {
+        "use strict";
+        AppState[key]++;
+    });
+}
+
+/**
+ * Returns `true` when `key` has been superseded via `AppStateAttemptCounts`
+ * (e.g. a `bumpAttempt()` while `AppState` is frozen) or via `AppState[key]`.
+ * Lets throwing `AppState[key]` getters propagate so `try` blocks roll back and
+ * report errors cleanly.
+ * @param {AttemptKey} key
  * @param {number} attempt
+ * @param {number} [attemptCount]
  * @returns {boolean}
  */
-function isAttemptSuperseded(key, attempt) {
+function isAttemptStale(key, attempt, attemptCount) {
+    if (attemptCount !== undefined && AppStateAttemptCounts[key] !== attemptCount) {
+        return true;
+    }
+    return AppState[key] !== attempt;
+}
+
+/**
+ * Returns `true` when `key` has been superseded via `AppStateAttemptCounts`
+ * or when `AppState[key]` is readable and differs from `attempt`.
+ * Treats an unreadable getter (with no fallback supersession) as still
+ * current (`false`) so cleanup and error reporting still run instead of
+ * throwing or leaving live streams unstopped.
+ * @param {AttemptKey} key
+ * @param {number} attempt
+ * @param {number} [attemptCount]
+ * @returns {boolean}
+ */
+function isAttemptSuperseded(key, attempt, attemptCount) {
+    if (attemptCount !== undefined && AppStateAttemptCounts[key] !== attemptCount) {
+        return true;
+    }
     try {
         return AppState[key] !== attempt;
     } catch (error) {
@@ -3680,9 +3735,7 @@ function stopAudioInput(api) {
     const currentApi = /** @type {GeminiLiveAPI | null | undefined} */ (
         arguments.length > 0 ? api : readProp(AppState, "geminiLiveApi")
     );
-    runCleanupStep("increment micAttempt", () => {
-        AppState.micAttempt++;
-    });
+    bumpAttempt("micAttempt", "increment micAttempt");
     // A "Start speaking" waiting on this mic no longer owns a turn.
     runCleanupStep("cancelTurnStart", () => cancelTurnStart());
     runCleanupStep("endAudioStream", () => endAudioStream(currentApi));
@@ -3749,9 +3802,7 @@ function setUserTurnActive(active) {
 }
 
 function cancelTurnStart() {
-    runCleanupStep("increment turnAttempt", () => {
-        AppState.turnAttempt++;
-    });
+    bumpAttempt("turnAttempt", "increment turnAttempt");
     writeAppStateWithFallback("turnStarting", false, "clear turnStarting");
 }
 
@@ -3767,6 +3818,7 @@ async function turnBtnClick() {
         return;
     }
     let attempt = 0;
+    let attemptCount = 0;
     let hasAttempt = false;
     /** @type {GeminiLiveAPI | null | undefined} */
     let activeApi = initialApi;
@@ -3774,7 +3826,7 @@ async function turnBtnClick() {
     let sendVoiceActivityMessage = null;
     let activityStarted = false;
     try {
-        attempt = nextAttempt("turnAttempt");
+        ({ attempt, count: attemptCount } = nextAttempt("turnAttempt"));
         hasAttempt = true;
         setAppState("turnStarting", true);
         if (!isMicOn()) {
@@ -3782,7 +3834,7 @@ async function turnBtnClick() {
             const started = await startAudioInput();
             // The session ended, resumed, or the mic was stopped/switched during
             // the permission prompt; this click no longer owns the turn.
-            if (!started || attempt !== AppState.turnAttempt) return;
+            if (!started || isAttemptStale("turnAttempt", attempt, attemptCount)) return;
             // The session may have started resuming during the permission prompt.
             activeApi = /** @type {GeminiLiveAPI | null | undefined} */ (readProp(AppState, "geminiLiveApi"));
         }
@@ -3796,7 +3848,7 @@ async function turnBtnClick() {
                 recordChunk.call(audioInput);
             }
         });
-        if (attempt !== AppState.turnAttempt) return;
+        if (isAttemptStale("turnAttempt", attempt, attemptCount)) return;
         let sent = false;
         if (activeApi) {
             const sendFn = activeApi.sendVoiceActivityMessage;
@@ -3806,7 +3858,7 @@ async function turnBtnClick() {
             }
         }
         if (sent) activityStarted = true;
-        if (attempt !== AppState.turnAttempt) return;
+        if (isAttemptStale("turnAttempt", attempt, attemptCount)) return;
         if (!sent) {
             AppUI.showModal(notReadyMessage("speaking"));
             return;
@@ -3816,7 +3868,7 @@ async function turnBtnClick() {
         AppUI.setText("turnBtn", "Done speaking");
         markUserSpeechStart(); // Also over the model; the server's echo may lag.
     } catch (err) {
-        if (hasAttempt && isAttemptSuperseded("turnAttempt", attempt)) return;
+        if (hasAttempt && isAttemptSuperseded("turnAttempt", attempt, attemptCount)) return;
         if (activityStarted) {
             runCleanupStep("rollback activity_start on turn start failure", () => {
                 if (activeApi && typeof sendVoiceActivityMessage === "function") {
@@ -3828,7 +3880,7 @@ async function turnBtnClick() {
         console.error("Failed to start speaking turn:", err);
         AppUI.showModal(`Could not start speaking: ${errorReason(err)}`);
     } finally {
-        if (hasAttempt && !isAttemptSuperseded("turnAttempt", attempt)) {
+        if (hasAttempt && !isAttemptSuperseded("turnAttempt", attempt, attemptCount)) {
             writeAppStateWithFallback("turnStarting", false, "clear turnStarting");
         }
     }
@@ -3880,12 +3932,13 @@ function showIntervalUsed(field, limits) {
 
 async function startCameraCapture() {
     let attempt = 0;
+    let attemptCount = 0;
     let hasAttempt = false;
     /** @type {LiveVideoManager | null | undefined} */
     let camera;
     let cameraRead = false;
     try {
-        attempt = nextAttempt("videoAttempt");
+        ({ attempt, count: attemptCount } = nextAttempt("videoAttempt"));
         hasAttempt = true;
         setAppState("videoOwner", "camera");
         runCleanupStep("liveScreenManager.stopCapture", () => {
@@ -3903,7 +3956,7 @@ async function startCameraCapture() {
                 stopWebcam.call(camera);
             }
         });
-        if (attempt !== AppState.videoAttempt) return;
+        if (isAttemptStale("videoAttempt", attempt, attemptCount)) return;
         const startWebcam = camera?.startWebcam;
         if (!camera || typeof startWebcam !== "function") {
             throw new Error("Camera manager is not available");
@@ -3912,7 +3965,7 @@ async function startCameraCapture() {
         camera.intervalMs = videoIntervalMs();
         // WebRTC sends the camera track itself; WebSocket sends JPEG frames.
         const started = await startWebcam.call(camera, { sendFrames: !webRtcManagerIfActive() });
-        if (attempt !== AppState.videoAttempt) return;
+        if (isAttemptStale("videoAttempt", attempt, attemptCount)) return;
         if (started === false) {
             writeAppStateWithFallback("videoOwner", null, "clear videoOwner");
             runCleanupStep("showCameraState", () => showCameraState(false));
@@ -3930,14 +3983,14 @@ async function startCameraCapture() {
         const webRtcManager = webRtcManagerIfActive();
         if (webRtcManager) {
             await webRtcManager.attachVideoStream(camera.stream);
-            if (attempt !== AppState.videoAttempt) return;
+            if (isAttemptStale("videoAttempt", attempt, attemptCount)) return;
             sendFramesIfWebSocket(camera);
         } else {
             sendFramesIfWebSocket(camera, null);
         }
         refreshDeviceListsSafely();
     } catch (err) {
-        if (hasAttempt && isAttemptSuperseded("videoAttempt", attempt)) return;
+        if (hasAttempt && isAttemptSuperseded("videoAttempt", attempt, attemptCount)) return;
         writeAppStateWithFallback("videoOwner", null, "clear videoOwner");
         console.error("Failed to start camera:", err);
         runCleanupStep("camera.stopWebcam", () => {
@@ -3984,11 +4037,12 @@ async function startScreenCapture() {
         return;
     }
     let attempt = 0;
+    let attemptCount = 0;
     let hasAttempt = false;
     try {
         // Claim video ownership only after the user picks a screen, so cancelling
         // the picker doesn't invalidate a camera start already in flight.
-        attempt = nextAttempt("videoAttempt");
+        ({ attempt, count: attemptCount } = nextAttempt("videoAttempt"));
         hasAttempt = true;
         setAppState("videoOwner", "screen");
         // The camera and the screen share the preview, so only one runs at a time.
@@ -4000,19 +4054,19 @@ async function startScreenCapture() {
             }
         });
         runCleanupStep("showCameraState", () => showCameraState(false));
-        if (attempt !== AppState.videoAttempt) return;
+        if (isAttemptStale("videoAttempt", attempt, attemptCount)) return;
         // Re-check after the picker: media may have fallen back to WebSocket while
         // it was open, so don't attach to a closed manager.
         const webRtcManager = webRtcManagerIfActive();
         if (webRtcManager) {
             await webRtcManager.attachVideoStream(screen.stream);
-            if (attempt !== AppState.videoAttempt) return;
+            if (isAttemptStale("videoAttempt", attempt, attemptCount)) return;
             sendFramesIfWebSocket(screen);
         } else {
             sendFramesIfWebSocket(screen, null);
         }
     } catch (err) {
-        if (hasAttempt && isAttemptSuperseded("videoAttempt", attempt)) return;
+        if (hasAttempt && isAttemptSuperseded("videoAttempt", attempt, attemptCount)) return;
         writeAppStateWithFallback("videoOwner", null, "clear videoOwner");
         console.error("Failed to attach screen share:", err);
         runCleanupStep("screen.stopCapture", () => {
@@ -4060,9 +4114,7 @@ function stopSendingVideoTrack(track, source) {
     // ownership: an already-ended screen pick before startScreenCapture()
     // claims videoAttempt must not cancel a camera start in flight.
     if (!source || readAppStateWithFallback("videoOwner", null) === source) {
-        runCleanupStep("increment videoAttempt", () => {
-            AppState.videoAttempt++;
-        });
+        bumpAttempt("videoAttempt", "increment videoAttempt");
         writeAppStateWithFallback("videoOwner", null, "clear videoOwner");
     }
     runCleanupStep("webRtcManager.detachVideoStream", () => {
@@ -4078,9 +4130,7 @@ function stopSendingVideoTrack(track, source) {
 }
 
 function cameraBtnClick() {
-    runCleanupStep("increment videoAttempt", () => {
-        AppState.videoAttempt++;
-    });
+    bumpAttempt("videoAttempt", "increment videoAttempt");
     writeAppStateWithFallback("videoOwner", null, "clear videoOwner");
     runCleanupStep("webRtcManager.detachVideoStream", () => {
         const webRtcManager = webRtcManagerIfActive();
@@ -4279,9 +4329,10 @@ async function refreshDeviceLists() {
     // Plugging in a headset fires several device changes; a slow enumeration
     // from an earlier one must not replace the list a later one read.
     let attempt = 0;
+    let attemptCount = 0;
     let hasAttempt = false;
     try {
-        attempt = nextAttempt("deviceListAttempt");
+        ({ attempt, count: attemptCount } = nextAttempt("deviceListAttempt"));
         hasAttempt = true;
     } catch (error) {
         console.error("Failed to track device list refresh attempt:", error);
@@ -4290,7 +4341,7 @@ async function refreshDeviceLists() {
         getAvailableDevices("videoinput", "Camera"),
         getAvailableDevices("audioinput", "Microphone"),
     ]);
-    if (hasAttempt && isAttemptSuperseded("deviceListAttempt", attempt)) return;
+    if (hasAttempt && isAttemptSuperseded("deviceListAttempt", attempt, attemptCount)) return;
     runCleanupStep("setMaterialSelect(cameraSource)", () => {
         setMaterialSelect(cameras, AppUI.getElement("cameraSource"));
     });
@@ -4623,9 +4674,7 @@ function resetSessionResources(api) {
     const hasApi = arguments.length > 0;
     runCleanupStep("abortPendingFunctionCalls", () => abortPendingFunctionCalls("disconnected"));
     runCleanupStep("stopAudioInput", () => (hasApi ? stopAudioInput(api) : stopAudioInput()));
-    runCleanupStep("increment videoAttempt", () => {
-        AppState.videoAttempt++;
-    });
+    bumpAttempt("videoAttempt", "increment videoAttempt");
     writeAppStateWithFallback("videoOwner", null, "clear videoOwner");
     runCleanupStep("liveVideoManager.stopWebcam", () => {
         const videoManager = AppState.liveVideoManager;
@@ -5022,9 +5071,7 @@ function cleanupActiveRecording(recorder, cleanupHook) {
 /** Abandons any voice recording in progress or still waiting for the microphone. */
 function abandonActiveRecording() {
     recordingAbandonCount += 1;
-    runCleanupStep("bump recordingAttempt", () => {
-        AppState.recordingAttempt++;
-    });
+    bumpAttempt("recordingAttempt", "bump recordingAttempt");
     writeAppStateWithFallback("isRecording", false, "clear isRecording");
     const cancel = /** @type {(() => void) | null | undefined} */ (readProp(AppState, "cancelRecording"));
     runCleanupStep("clear cancelRecording", () => {
@@ -5217,6 +5264,7 @@ async function handleRecordClick() {
         };
         // A second click while the first waits for the microphone supersedes it.
         let attempt = 0;
+        let attemptCount = 0;
         let hasAttempt = false;
         let abandonCountAtStart = recordingAbandonCount;
         const isTakeSuperseded = () =>
@@ -5224,7 +5272,7 @@ async function handleRecordClick() {
             recordingAbandonCount !== abandonCountAtStart ||
             (takeToken !== 0 && !isCurrentTake()) ||
             (modalWasOpen && !isModalOpen()) ||
-            isAttemptSuperseded("recordingAttempt", attempt);
+            isAttemptSuperseded("recordingAttempt", attempt, attemptCount);
         const clearOwnedRecordingFields = () => {
             if (cancelRecordingAttempted) {
                 clearOwnedAppStateField("cancelRecording", cancel, isCurrentTake);
@@ -5257,11 +5305,11 @@ async function handleRecordClick() {
             clearLimitTimer();
         };
         try {
-            attempt = nextAttempt("recordingAttempt");
+            ({ attempt, count: attemptCount } = nextAttempt("recordingAttempt"));
             hasAttempt = true;
             abandonCountAtStart = recordingAbandonCount;
             stream = await navigator.mediaDevices.getUserMedia({ audio: true });
-            if (attempt !== AppState.recordingAttempt) {
+            if (isAttemptStale("recordingAttempt", attempt, attemptCount)) {
                 // The dialog was closed, or Record clicked again, meanwhile.
                 stopStreamTracks(stream, "voice recording");
                 return;
@@ -5295,7 +5343,7 @@ async function handleRecordClick() {
                 if (
                     cancelled ||
                     recordingAbandonCount !== abandonCountAtStart ||
-                    isAttemptSuperseded("recordingAttempt", attempt) ||
+                    isAttemptSuperseded("recordingAttempt", attempt, attemptCount) ||
                     !readAppStateWithFallback("isRecording", false)
                 ) {
                     return;
@@ -5362,7 +5410,8 @@ async function handleRecordClick() {
                 // abandons it, and the dialog may since hold a newer recording,
                 // which the closeModal()/resetRecordButton() below would stop or overwrite.
                 const abandoned = () =>
-                    recordingAbandonCount !== abandonCountAtStart || isAttemptSuperseded("recordingAttempt", attempt);
+                    recordingAbandonCount !== abandonCountAtStart ||
+                    isAttemptSuperseded("recordingAttempt", attempt, attemptCount);
                 if (cancelled || abandoned()) {
                     chunks.length = 0;
                     return;
@@ -5478,7 +5527,7 @@ async function handleRecordClick() {
                 (recordingAbandonCount !== abandonCountAtStart ||
                     (takeToken !== 0 && !isCurrentTake()) ||
                     (modalWasOpen && !isModalOpen()) ||
-                    isAttemptSuperseded("recordingAttempt", attempt));
+                    isAttemptSuperseded("recordingAttempt", attempt, attemptCount));
             if (hasAttempt && !superseded) {
                 writeAppStateWithFallback("isRecording", false, "clear isRecording");
             }
@@ -5540,9 +5589,7 @@ function stopRecording() {
     if (shouldReport) {
         console.error("Could not stop the reference voice recording:", error);
     }
-    runCleanupStep("bump recordingAttempt", () => {
-        AppState.recordingAttempt++;
-    });
+    bumpAttempt("recordingAttempt", "bump recordingAttempt");
     writeAppStateWithFallback("isRecording", false, "clear isRecording");
     if (hasStopError) {
         cleanupActiveRecording(recorder);

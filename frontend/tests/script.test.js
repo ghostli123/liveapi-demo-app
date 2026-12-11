@@ -27834,3 +27834,482 @@ test("simulateFunctionResponse() re-checks cancellation and abort state across r
     }
     assert.deepEqual(unhandled, []);
 });
+
+test("bumpAttempt() fallback counters supersede in-flight startAudioInput(), startCameraCapture(), startScreenCapture(), and turnBtnClick() when AppState is frozen", async () => {
+    const unhandled = [];
+    const onUnhandled = (reason) => unhandled.push(reason);
+    process.on("unhandledRejection", onUnhandled);
+    try {
+        // 1. startAudioInput() (WebSocket + WebRTC): freezing AppState and calling stopAudioInput()
+        //    mid-prompt supersedes both resolve (returns false, no MicLevelMeter) and reject (no stale modal).
+        for (const transport of ["websocket", "webrtc"]) {
+            for (const outcome of ["resolve", "reject"]) {
+                let meterStarted = 0;
+                const { context } = loadSession();
+                const dialogs = recordDialogs(context);
+                context.showMicState(true);
+                context.AppState.geminiLiveApi.transportMode = transport;
+                context.AppState.geminiLiveApi.isSetupComplete = true;
+                context.AppState.micLevelMeter = {
+                    start() {
+                        meterStarted++;
+                    },
+                    stop() {},
+                };
+                const prompt = Promise.withResolvers();
+                if (transport === "webrtc") {
+                    context.AppState.geminiLiveApi.webRtcManager = {
+                        closed: false,
+                        micStream: { id: "rtc-mic" },
+                        startMicrophone() {
+                            return prompt.promise;
+                        },
+                        stopMicrophone() {},
+                    };
+                } else {
+                    context.AppState.liveAudioInputManager = {
+                        processor: {},
+                        stream: { id: "ws-mic" },
+                        recordChunk() {},
+                        updateAudioInterval() {
+                            return prompt.promise;
+                        },
+                        disconnectMicrophone() {},
+                    };
+                }
+
+                const pending = context.startAudioInput();
+                Object.freeze(context.AppState);
+                context.stopAudioInput();
+                if (outcome === "resolve") {
+                    prompt.resolve();
+                } else {
+                    prompt.reject(new Error("late mic denial"));
+                }
+
+                const okMic = await pending;
+                assert.equal(okMic, false, `${transport}/${outcome}: superseded startAudioInput returns false`);
+                assert.equal(meterStarted, 0, `${transport}/${outcome}: MicLevelMeter must not start`);
+                assert.deepEqual(dialogs, [], `${transport}/${outcome}: no stale error modal`);
+            }
+        }
+
+        // 1b. startAudioInput(): re-entrant stopAudioInput() inside recordChunk() on frozen AppState skips updateAudioInterval().
+        {
+            let updateCalls = 0;
+            const { context } = loadSession();
+            context.showMicState(true);
+            context.AppState.geminiLiveApi.transportMode = "websocket";
+            context.AppState.liveAudioInputManager = {
+                recordChunk() {
+                    Object.freeze(context.AppState);
+                    context.stopAudioInput();
+                },
+                async updateAudioInterval() {
+                    updateCalls++;
+                },
+                disconnectMicrophone() {},
+            };
+            const ok = await context.startAudioInput();
+            assert.equal(ok, false);
+            assert.equal(updateCalls, 0);
+        }
+
+        // 2. startCameraCapture(): freezing AppState and calling stopSendingVideoTrack(), cameraBtnClick(),
+        //    or resetSessionResources() mid-startWebcam supersedes resolve (skips attachVideoStream/sendFrames)
+        //    and reject (no stale error dialog).
+        for (const teardown of ["stopSendingVideoTrack", "cameraBtnClick", "resetSessionResources"]) {
+            for (const outcome of ["resolve", "reject"]) {
+                let attached = 0;
+                let framesStarted = 0;
+                const { context } = loadSession();
+                const dialogs = recordDialogs(context);
+                context.AppState.geminiLiveApi.transportMode = "webrtc";
+                context.AppState.geminiLiveApi.webRtcManager = {
+                    closed: false,
+                    async attachVideoStream() {
+                        attached++;
+                    },
+                    detachVideoStream() {},
+                };
+                const prompt = Promise.withResolvers();
+                context.AppState.liveVideoManager = {
+                    stream: { id: "cam-stream" },
+                    stopWebcam() {},
+                    startWebcam() {
+                        return prompt.promise;
+                    },
+                    startSendingFrames() {
+                        framesStarted++;
+                    },
+                };
+
+                const pending = context.startCameraCapture();
+                Object.freeze(context.AppState);
+                if (teardown === "stopSendingVideoTrack") {
+                    context.stopSendingVideoTrack({ readyState: "ended" }, "camera");
+                } else if (teardown === "cameraBtnClick") {
+                    context.cameraBtnClick();
+                } else {
+                    context.resetSessionResources();
+                }
+
+                if (outcome === "resolve") {
+                    prompt.resolve(true);
+                } else {
+                    prompt.reject(new Error("late camera error"));
+                }
+                await assert.doesNotReject(() => pending);
+                assert.equal(attached, 0, `${teardown}/${outcome}: must not call attachVideoStream`);
+                assert.equal(framesStarted, 0, `${teardown}/${outcome}: must not start sending frames`);
+                assert.deepEqual(dialogs, [], `${teardown}/${outcome}: no stale error modal`);
+            }
+        }
+
+        // 3. startScreenCapture(): freezing AppState and calling stopSendingVideoTrack() during attachVideoStream()
+        //    suppresses both post-attach sendFrames and catch cleanup/modal.
+        for (const outcome of ["resolve", "reject"]) {
+            let framesStarted = 0;
+            let screenStopped = 0;
+            const { context } = loadSession();
+            const dialogs = recordDialogs(context);
+            context.AppState.geminiLiveApi.transportMode = "webrtc";
+            const attachPrompt = Promise.withResolvers();
+            context.AppState.geminiLiveApi.webRtcManager = {
+                closed: false,
+                attachVideoStream() {
+                    return attachPrompt.promise;
+                },
+                detachVideoStream() {},
+            };
+            context.AppState.liveScreenManager = {
+                stream: { id: "screen-stream" },
+                async startCapture() {
+                    return true;
+                },
+                stopCapture() {
+                    screenStopped++;
+                },
+                startSendingFrames() {
+                    framesStarted++;
+                },
+            };
+
+            const pending = context.startScreenCapture();
+            await new Promise((resolve) => setImmediate(resolve));
+            Object.freeze(context.AppState);
+            context.stopSendingVideoTrack({ readyState: "ended" }, "screen");
+            if (outcome === "resolve") {
+                attachPrompt.resolve();
+            } else {
+                attachPrompt.reject(new Error("late attach error"));
+            }
+            await assert.doesNotReject(() => pending);
+            assert.equal(framesStarted, 0, `screen/${outcome}: no frames started`);
+            assert.equal(screenStopped, 0, `screen/${outcome}: superseded catch must not stop newer screen`);
+            assert.deepEqual(dialogs, [], `screen/${outcome}: no stale modal`);
+        }
+
+        // 4. turnBtnClick(): freezing AppState and calling cancelTurnStart() during startAudioInput(),
+        //    recordChunk(), or sendVoiceActivityMessage(true) suppresses activity_start and stale modals.
+        for (const phase of ["duringMicStart", "duringRecordChunk", "duringSendResolve", "duringSendThrow"]) {
+            const sent = [];
+            const { context, element } = loadSession();
+            const dialogs = recordDialogs(context);
+            context.AppState.geminiLiveApi.isSetupComplete = true;
+            context.AppState.geminiLiveApi.transportMode = "websocket";
+            context.AppState.geminiLiveApi.sendVoiceActivityMessage = (active) => {
+                sent.push(active);
+                if (phase === "duringSendResolve" || phase === "duringSendThrow") {
+                    Object.freeze(context.AppState);
+                    context.cancelTurnStart();
+                }
+                if (phase === "duringSendThrow") {
+                    throw new Error("superseded send boom");
+                }
+                return true;
+            };
+            const micPrompt = Promise.withResolvers();
+            context.AppState.liveAudioInputManager = {
+                recordChunk() {
+                    if (phase === "duringRecordChunk") {
+                        Object.freeze(context.AppState);
+                        context.cancelTurnStart();
+                    }
+                },
+                updateAudioInterval() {
+                    return micPrompt.promise;
+                },
+                disconnectMicrophone() {},
+            };
+            context.showMicState(phase !== "duringMicStart");
+            element("turnBtn").textContent = "Start speaking";
+
+            const pending = context.turnBtnClick();
+            if (phase === "duringMicStart") {
+                Object.freeze(context.AppState);
+                context.cancelTurnStart();
+                micPrompt.resolve();
+            }
+            await assert.doesNotReject(() => pending);
+            if (phase === "duringMicStart" || phase === "duringRecordChunk") {
+                assert.deepEqual(sent, [], `${phase}: must not send activity_start`);
+            } else {
+                assert.deepEqual(sent, [true], `${phase}: must not send rollback activity_end`);
+            }
+            assert.equal(element("turnBtn").textContent, "Start speaking", `${phase}: #turnBtn unchanged`);
+            assert.deepEqual(dialogs, [], `${phase}: no stale 'Could not start speaking' modal`);
+        }
+    } finally {
+        process.off("unhandledRejection", onUnhandled);
+    }
+    assert.deepEqual(unhandled, []);
+});
+
+test("bumpAttempt() fallback counters supersede in-flight upload, device-list, and recording handlers when AppState is frozen", async () => {
+    const unhandled = [];
+    const onUnhandled = (reason) => unhandled.push(reason);
+    process.on("unhandledRejection", onUnhandled);
+    try {
+        // 1. handleAvatarFileInputChange() and useSampleAvatar(): freezing AppState mid-read and calling
+        //    useStockAvatar() drops both resolved and rejected reads without touching DOM or showing modals.
+        for (const outcome of ["resolve", "reject"]) {
+            let triggerReader;
+            const { context, element } = loadApp({
+                FileReader: class {
+                    readAsDataURL() {
+                        triggerReader = () => {
+                            if (outcome === "resolve") {
+                                this.result = "data:image/png;base64,AAAA";
+                                if (this.onload) this.onload();
+                            } else {
+                                this.error = new Error("read aborted");
+                                if (this.onerror) this.onerror();
+                            }
+                        };
+                    }
+                },
+            });
+            const dialogs = recordDialogs(context);
+            const avatarFile = { name: "face.png", type: "image/png", size: 4 };
+            const pending = context.handleAvatarFileInputChange({
+                target: { value: "face.png", files: [avatarFile] },
+            });
+            Object.freeze(context.AppState);
+            context.useStockAvatar();
+            triggerReader();
+            await assert.doesNotReject(() => pending);
+            assert.equal(element("avatarName").textContent, "Avatar: Piper (stock)", `avatar/${outcome}`);
+            assert.equal(element("avatarStockLink").hidden, true, `avatar/${outcome}`);
+            assert.deepEqual(dialogs, [], `avatar/${outcome}: no spurious error modal`);
+        }
+
+        // 1b. useSampleAvatar() with fetch settling after frozen AppState + useStockAvatar().
+        for (const outcome of ["ok", "httpError", "networkError"]) {
+            const fetchDeferred = Promise.withResolvers();
+            let blobCalls = 0;
+            const { context, element } = loadApp({
+                fetch: () => fetchDeferred.promise,
+            });
+            const dialogs = recordDialogs(context);
+            const pending = context.useSampleAvatar();
+            Object.freeze(context.AppState);
+            context.useStockAvatar();
+            if (outcome === "ok") {
+                fetchDeferred.resolve({
+                    ok: true,
+                    async blob() {
+                        blobCalls++;
+                        return { type: "image/png", size: 4 };
+                    },
+                });
+            } else if (outcome === "httpError") {
+                fetchDeferred.resolve({ ok: false, status: 500 });
+            } else {
+                fetchDeferred.reject(new Error("offline"));
+            }
+            await assert.doesNotReject(() => pending);
+            assert.equal(blobCalls, 0, `sample/${outcome}: blob skipped when superseded`);
+            assert.equal(element("avatarName").textContent, "Avatar: Piper (stock)", `sample/${outcome}`);
+            assert.deepEqual(dialogs, [], `sample/${outcome}: no spurious modal`);
+        }
+
+        // 2. handleFcFileInputChange(): freezing AppState mid-read and calling removeFunctionDeclarations()
+        //    drops both resolved and rejected reads without touching DOM or showing modals.
+        for (const outcome of ["resolve", "reject"]) {
+            const textDeferred = Promise.withResolvers();
+            const { context, element } = loadApp();
+            const dialogs = recordDialogs(context);
+            const file = {
+                name: "tools.json",
+                size: 18,
+                text: () => textDeferred.promise,
+            };
+            const pending = context.handleFcFileInputChange({
+                target: { value: "tools.json", files: [file] },
+            });
+            Object.freeze(context.AppState);
+            context.removeFunctionDeclarations();
+            if (outcome === "resolve") {
+                textDeferred.resolve('[{"name":"ping"}]');
+            } else {
+                textDeferred.reject(new Error("file moved"));
+            }
+            await assert.doesNotReject(() => pending);
+            assert.equal(element("fcFileName").textContent, "", `fc/${outcome}`);
+            assert.equal(element("fcRemove").hidden, true, `fc/${outcome}`);
+            assert.deepEqual(dialogs, [], `fc/${outcome}: no spurious modal`);
+        }
+
+        // 3. handleAudioFileInputChange(): freezing AppState mid-read and superseding via either
+        //    #voice-dropdown change or addBrandedVoice() drops both resolved and rejected reads.
+        for (const superseder of ["dropdownChange", "addBrandedVoice"]) {
+            for (const outcome of ["resolve", "reject"]) {
+                const audioDeferred = Promise.withResolvers();
+                const { context, element } = loadApp({
+                    OfflineAudioContext: class {
+                        constructor() {
+                            this.destination = {};
+                        }
+                        async decodeAudioData() {
+                            return { duration: 12, numberOfChannels: 1, sampleRate: 16000, length: 16000 };
+                        }
+                        createBufferSource() {
+                            return { connect() {}, start() {} };
+                        }
+                        async startRendering() {
+                            return {
+                                numberOfChannels: 1,
+                                sampleRate: 16000,
+                                length: 1600,
+                                duration: 12,
+                                getChannelData() {
+                                    return new Float32Array(1600);
+                                },
+                            };
+                        }
+                    },
+                });
+                const dialogs = recordDialogs(context);
+                context.initDOMEventListeners();
+                const dropdown = element("voice-dropdown");
+                context.BrandedVoices.set("existing", "RVhJU1Q=");
+                dropdown.value = "existing";
+                element("fileName").textContent = "keep";
+
+                const voiceFile = {
+                    name: "late.wav",
+                    size: 16,
+                    arrayBuffer: () => audioDeferred.promise,
+                };
+                const pending = context.handleAudioFileInputChange({
+                    target: { value: "late.wav", files: [voiceFile] },
+                });
+                Object.freeze(context.AppState);
+                if (superseder === "dropdownChange") {
+                    dropdown.listeners.change[0]();
+                } else {
+                    assert.equal(context.addBrandedVoice("ManualVoice", "TUFO"), true);
+                }
+                const voicesBeforeSettle = context.BrandedVoices.size;
+                if (outcome === "resolve") {
+                    audioDeferred.resolve(new ArrayBuffer(16));
+                } else {
+                    audioDeferred.reject(new Error("decode fail"));
+                }
+                await assert.doesNotReject(() => pending);
+                assert.equal(context.BrandedVoices.size, voicesBeforeSettle, `${superseder}/${outcome}: no late voice added`);
+                assert.equal(element("fileName").textContent, "keep", `${superseder}/${outcome}: #fileName unchanged`);
+                assert.deepEqual(dialogs, [], `${superseder}/${outcome}: no spurious modal`);
+            }
+        }
+
+        // 4. refreshDeviceLists(): earlier refresh superseded by a newer refresh after AppState freezes
+        //    does not overwrite the newer device lists.
+        {
+            const firstEnum = Promise.withResolvers();
+            const secondEnum = Promise.withResolvers();
+            let callIndex = 0;
+            const { context, element } = loadApp({
+                navigator: {
+                    mediaDevices: {
+                        enumerateDevices() {
+                            const idx = callIndex++;
+                            return idx < 2 ? firstEnum.promise : secondEnum.promise;
+                        },
+                    },
+                },
+                requestAnimationFrame: (cb) => {
+                    cb();
+                    return 1;
+                },
+            });
+            const trackSelect = (id) => {
+                const select = element(id);
+                select.children = [];
+                select.replaceChildren = () => {
+                    select.children = [];
+                };
+                select.appendChild = (option) => select.children.push(option.value);
+                return () => select.children;
+            };
+            const camValues = trackSelect("cameraSource");
+            const micValues = trackSelect("audioSource");
+            const refresh1 = context.refreshDeviceLists();
+            Object.freeze(context.AppState);
+            const refresh2 = context.refreshDeviceLists();
+            secondEnum.resolve([
+                { kind: "videoinput", deviceId: "cam-new", label: "New Cam" },
+                { kind: "audioinput", deviceId: "mic-new", label: "New Mic" },
+            ]);
+            await refresh2;
+            firstEnum.resolve([
+                { kind: "videoinput", deviceId: "cam-old", label: "Old Cam" },
+                { kind: "audioinput", deviceId: "mic-old", label: "Old Mic" },
+            ]);
+            await refresh1;
+            assert.deepEqual(camValues(), ["cam-new"]);
+            assert.deepEqual(micValues(), ["mic-new"]);
+        }
+
+        // 5. handleRecordClick() + frozen AppState + failing stopRecording(): bumpAttempt("recordingAttempt")
+        //    supersedes late limitTimer and recorder.onstop callbacks from the failed-to-stop take.
+        {
+            const devices = fakeRecordingDevices();
+            const { context, element } = loadApp(devices.globals);
+            const dialogs = recordDialogs(context);
+            context.openModal();
+            element("newVoiceName").value = "FrozenStopVoice";
+
+            const click = context.handleRecordClick();
+            devices.prompts[0].grant();
+            await click;
+            assert.equal(devices.recorders.length, 1);
+            assert.equal(devices.timers.length, 1);
+
+            const rec = devices.recorders[0];
+            rec.stop = () => {
+                throw new Error("stop boom");
+            };
+            Object.freeze(context.AppState);
+            context.stopRecording();
+            assert.equal(dialogs.length, 1);
+            assert.match(dialogs[0], /^Could not stop recording: stop boom$/);
+
+            // Now fire the late limitTimer and late recorder.onstop: both must be ignored cleanly.
+            let stopCallsAfterFail = 0;
+            rec.stop = () => {
+                stopCallsAfterFail++;
+            };
+            devices.timers[0].callback();
+            assert.equal(stopCallsAfterFail, 0, "late limitTimer must not call stopRecording");
+            const voicesBefore = context.BrandedVoices.size;
+            await assert.doesNotReject(() => rec.onstop());
+            assert.equal(context.BrandedVoices.size, voicesBefore, "late onstop must not register voice");
+            assert.equal(dialogs.length, 1, "late onstop must not show another modal");
+        }
+    } finally {
+        process.off("unhandledRejection", onUnhandled);
+    }
+    assert.deepEqual(unhandled, []);
+});
