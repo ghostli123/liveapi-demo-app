@@ -1944,6 +1944,22 @@ function readProp(obj, key, fallback = undefined) {
 }
 
 /**
+ * Reads a property on `obj`, distinguishing a readable `undefined` value
+ * (`{ ok: true, value: undefined }`) from a throwing getter (`{ ok: false, value: undefined }`).
+ * @param {unknown} obj
+ * @param {string} key
+ * @returns {{ ok: boolean, value: unknown }}
+ */
+function tryReadProp(obj, key) {
+    if (obj == null) return { ok: true, value: undefined };
+    try {
+        return { ok: true, value: /** @type {Record<string, unknown>} */ (obj)[key] };
+    } catch {
+        return { ok: false, value: undefined };
+    }
+}
+
+/**
  * Reads a string property and returns it trimmed, or "" if missing/non-string/throwing.
  * @param {unknown} obj
  * @param {string} key
@@ -4329,7 +4345,7 @@ async function refreshDeviceLists() {
     // Plugging in a headset fires several device changes; a slow enumeration
     // from an earlier one must not replace the list a later one read.
     let attempt = 0;
-    let attemptCount = 0;
+    let attemptCount = AppStateAttemptCounts.deviceListAttempt + 1;
     let hasAttempt = false;
     try {
         ({ attempt, count: attemptCount } = nextAttempt("deviceListAttempt"));
@@ -4341,7 +4357,12 @@ async function refreshDeviceLists() {
         getAvailableDevices("videoinput", "Camera"),
         getAvailableDevices("audioinput", "Microphone"),
     ]);
-    if (hasAttempt && isAttemptSuperseded("deviceListAttempt", attempt, attemptCount)) return;
+    if (
+        AppStateAttemptCounts.deviceListAttempt !== attemptCount ||
+        (hasAttempt && isAttemptSuperseded("deviceListAttempt", attempt, attemptCount))
+    ) {
+        return;
+    }
     runCleanupStep("setMaterialSelect(cameraSource)", () => {
         setMaterialSelect(cameras, AppUI.getElement("cameraSource"));
     });
@@ -5021,6 +5042,9 @@ let recordingTakeToken = 0;
 // handleRecordClick() detects synchronous cancellation even if AppState is
 // frozen or recordingAttempt cannot be updated.
 let recordingAbandonCount = 0;
+// Monotonic counter advanced whenever stopRecording() transitions a take, so
+// handleRecordClick() detects a synchronous stopRecording() during setup.
+let recordingStopCount = 0;
 
 /**
  * Runs the active take's cleanup hook (stopping its stream, clearing its limit
@@ -5028,16 +5052,38 @@ let recordingAbandonCount = 0;
  * recorder's stream directly if no hook is installed or the hook throws.
  * @param {MediaRecorder | null | undefined} recorder
  * @param {(() => void) | null | undefined} [cleanupHook]
+ * @param {{
+ *   isSameTake?: () => boolean,
+ *   cleanupAlreadyCleared?: boolean,
+ *   cleanupUnreadable?: boolean,
+ *   recorderWasEmpty?: boolean,
+ *   cancelAlreadyCleared?: boolean,
+ *   hasExpectedCancel?: boolean,
+ *   expectedCancel?: (() => void) | null,
+ * }=} [options]
  */
-function cleanupActiveRecording(recorder, cleanupHook) {
+function cleanupActiveRecording(recorder, cleanupHook, options) {
     const takeTokenAtStart = recordingTakeToken;
-    const isSameTake = () => recordingTakeToken === takeTokenAtStart;
-    const cleanup = /** @type {(() => void) | null | undefined} */ (
-        arguments.length >= 2 ? cleanupHook : readProp(AppState, "cleanupRecording")
-    );
-    runCleanupStep("clear cleanupRecording", () => {
-        AppState.cleanupRecording = null;
-    });
+    const isSameTake =
+        options && typeof options.isSameTake === "function"
+            ? options.isSameTake
+            : () => recordingTakeToken === takeTokenAtStart;
+    const hasExplicitCleanup = arguments.length >= 2;
+    const cleanupRead = hasExplicitCleanup
+        ? { ok: true, value: cleanupHook }
+        : tryReadProp(AppState, "cleanupRecording");
+    const cleanup = /** @type {(() => void) | null | undefined} */ (cleanupRead.value);
+    if (!options?.cleanupAlreadyCleared) {
+        if (typeof cleanup === "function") {
+            clearOwnedAppStateField("cleanupRecording", cleanup, isSameTake);
+        } else if ((!cleanupRead.ok || options?.cleanupUnreadable) && isSameTake()) {
+            runCleanupStep("clear cleanupRecording", () => {
+                AppState.cleanupRecording = null;
+            });
+        } else if (cleanup !== null && cleanup !== undefined) {
+            clearOwnedAppStateField("cleanupRecording", /** @type {(() => void) | null} */ (cleanup), isSameTake);
+        }
+    }
     let cleaned = false;
     if (typeof cleanup === "function") {
         try {
@@ -5052,43 +5098,90 @@ function cleanupActiveRecording(recorder, cleanupHook) {
             stopStreamTracks(recorderStream(recorder), "voice recording")
         );
     }
+    let recorderReplaced = false;
     if (!recorder) {
-        if (isSameTake()) {
+        if (!isSameTake()) {
+            recorderReplaced = true;
+        } else if (options?.recorderWasEmpty) {
+            const currentRecorderRead = tryReadProp(AppState, "mediaRecorder");
+            if (currentRecorderRead.ok && currentRecorderRead.value != null) {
+                recorderReplaced = true;
+            }
+        } else {
             runCleanupStep("clear mediaRecorder", () => {
                 AppState.mediaRecorder = null;
             });
         }
     } else {
-        clearOwnedAppStateField("mediaRecorder", recorder, isSameTake);
+        const currentRecorderRead = tryReadProp(AppState, "mediaRecorder");
+        if (currentRecorderRead.ok && currentRecorderRead.value != null && currentRecorderRead.value !== recorder) {
+            recorderReplaced = true;
+        } else if (
+            (currentRecorderRead.ok && currentRecorderRead.value === recorder) ||
+            (!currentRecorderRead.ok && isSameTake())
+        ) {
+            runCleanupStep("clear mediaRecorder", () => {
+                AppState.mediaRecorder = null;
+            });
+        }
     }
-    if (isSameTake()) {
-        runCleanupStep("clear cancelRecording", () => {
-            AppState.cancelRecording = null;
-        });
+    if (!options?.cancelAlreadyCleared && isSameTake() && !recorderReplaced) {
+        if (options?.hasExpectedCancel) {
+            clearOwnedAppStateField("cancelRecording", options.expectedCancel ?? null, isSameTake);
+        } else {
+            runCleanupStep("clear cancelRecording", () => {
+                AppState.cancelRecording = null;
+            });
+        }
     }
 }
 
 /** Abandons any voice recording in progress or still waiting for the microphone. */
 function abandonActiveRecording() {
     recordingAbandonCount += 1;
+    const takeTokenAtStart = recordingTakeToken;
+    const abandonCountAtStart = recordingAbandonCount;
     bumpAttempt("recordingAttempt", "bump recordingAttempt");
+    const attemptCountAtStart = AppStateAttemptCounts.recordingAttempt;
+    const attemptReadAtStart = tryReadProp(AppState, "recordingAttempt");
+    const isSameTake = () =>
+        recordingTakeToken === takeTokenAtStart &&
+        recordingAbandonCount === abandonCountAtStart &&
+        AppStateAttemptCounts.recordingAttempt === attemptCountAtStart &&
+        (!attemptReadAtStart.ok ||
+            readProp(AppState, "recordingAttempt", attemptReadAtStart.value) === attemptReadAtStart.value);
     writeAppStateWithFallback("isRecording", false, "clear isRecording");
     const cancel = /** @type {(() => void) | null | undefined} */ (readProp(AppState, "cancelRecording"));
     runCleanupStep("clear cancelRecording", () => {
         AppState.cancelRecording = null;
     });
     if (typeof cancel === "function") {
+        const recorderReadBeforeCancel = tryReadProp(AppState, "mediaRecorder");
+        const cleanupReadBeforeCancel = tryReadProp(AppState, "cleanupRecording");
         try {
             cancel();
         } catch (error) {
             console.error("Failed to cancel voice recording:", error);
-            cleanupActiveRecording(
-                /** @type {MediaRecorder | null | undefined} */ (readProp(AppState, "mediaRecorder"))
-            );
+            const recorder = /** @type {MediaRecorder | null | undefined} */ (recorderReadBeforeCancel.value);
+            const cleanup = /** @type {(() => void) | null | undefined} */ (cleanupReadBeforeCancel.value);
+            cleanupActiveRecording(recorder, cleanup, {
+                isSameTake: isSameTake() ? isSameTake : () => false,
+                cleanupUnreadable: !cleanupReadBeforeCancel.ok,
+                recorderWasEmpty: recorderReadBeforeCancel.ok && recorder == null,
+                cancelAlreadyCleared: true,
+            });
         }
     } else {
-        const recorder = /** @type {MediaRecorder | null | undefined} */ (readProp(AppState, "mediaRecorder"));
-        const cleanup = /** @type {(() => void) | null | undefined} */ (readProp(AppState, "cleanupRecording"));
+        const recorderRead = tryReadProp(AppState, "mediaRecorder");
+        const recorder = /** @type {MediaRecorder | null | undefined} */ (recorderRead.value);
+        const cleanupRead = tryReadProp(AppState, "cleanupRecording");
+        const cleanup = /** @type {(() => void) | null | undefined} */ (cleanupRead.value);
+        const cleanupAlreadyCleared = !cleanupRead.ok || cleanup != null;
+        if (cleanupAlreadyCleared) {
+            runCleanupStep("clear cleanupRecording", () => {
+                AppState.cleanupRecording = null;
+            });
+        }
         if (recorder) {
             try {
                 const stop = recorder.stop;
@@ -5099,8 +5192,13 @@ function abandonActiveRecording() {
                 console.error("Could not stop voice recording during cancel:", error);
             }
         }
-        if (recorder !== null || cleanup !== null) {
-            cleanupActiveRecording(recorder, cleanup);
+        if (!recorderRead.ok || recorder != null || !cleanupRead.ok || cleanup != null) {
+            cleanupActiveRecording(recorder, cleanup, {
+                isSameTake,
+                cleanupAlreadyCleared,
+                recorderWasEmpty: recorderRead.ok && recorder == null,
+                cancelAlreadyCleared: true,
+            });
         }
     }
 }
@@ -5464,23 +5562,34 @@ async function handleRecordClick() {
                 abortSupersededTake();
                 return;
             }
+            const stopCountAtStart = recordingStopCount;
+            const isTakeStillRecording = () => {
+                if (recordingStopCount !== stopCountAtStart) return false;
+                if (AppStateFallback.isRecording.active) return Boolean(AppStateFallback.isRecording.value);
+                const stateRead = tryReadProp(AppState, "isRecording");
+                return !stateRead.ok || Boolean(stateRead.value);
+            };
             recorder.start();
             recorderStarted = true;
+            if (recordingStopCount !== stopCountAtStart) return;
             if (isTakeSuperseded() || cleanedUp) {
                 abortSupersededTake();
                 return;
             }
             const startedAt = readPerformanceNow();
+            if (recordingStopCount !== stopCountAtStart) return;
             if (isTakeSuperseded() || cleanedUp) {
                 abortSupersededTake();
                 return;
             }
             setAppState("recordingStartTime", startedAt);
+            if (recordingStopCount !== stopCountAtStart) return;
             if (isTakeSuperseded() || cleanedUp) {
                 abortSupersededTake();
                 return;
             }
             setAppState("isRecording", true);
+            if (recordingStopCount !== stopCountAtStart) return;
             if (isTakeSuperseded() || cleanedUp) {
                 if (isCurrentTake()) {
                     writeAppStateWithFallback("isRecording", false, "clear isRecording");
@@ -5488,8 +5597,10 @@ async function handleRecordClick() {
                 abortSupersededTake();
                 return;
             }
+            if (!isTakeStillRecording()) return;
 
             AppUI.setButtonWithIcon("recordButton", "stop", "Stop Recording");
+            if (recordingStopCount !== stopCountAtStart) return;
             if (isTakeSuperseded() || cleanedUp) {
                 if (isCurrentTake()) {
                     writeAppStateWithFallback("isRecording", false, "clear isRecording");
@@ -5497,6 +5608,7 @@ async function handleRecordClick() {
                 abortSupersededTake();
                 return;
             }
+            if (!isTakeStillRecording()) return;
             AppUI.setText(
                 "recordStatus",
                 `Recording... (Please speak for at least 10 seconds; it stops at ${formatMinutes(MAX_VOICE_SAMPLE_S)})`
@@ -5544,6 +5656,17 @@ async function handleRecordClick() {
 
 /** Stops the voice recording in progress; its onstop handler processes it. */
 function stopRecording() {
+    const takeTokenAtStart = recordingTakeToken;
+    const abandonCountAtStart = recordingAbandonCount;
+    const attemptCountAtStart = AppStateAttemptCounts.recordingAttempt;
+    const attemptReadAtStart = tryReadProp(AppState, "recordingAttempt");
+    const isSameTake = () =>
+        recordingTakeToken === takeTokenAtStart &&
+        recordingAbandonCount === abandonCountAtStart &&
+        AppStateAttemptCounts.recordingAttempt === attemptCountAtStart &&
+        (!attemptReadAtStart.ok ||
+            readProp(AppState, "recordingAttempt", attemptReadAtStart.value) === attemptReadAtStart.value);
+
     /** @type {MediaRecorder | null | undefined} */
     let recorder = null;
     /** @type {unknown} */
@@ -5555,11 +5678,24 @@ function stopRecording() {
         stopError = error;
         hasStopError = true;
     }
+
+    const cleanupReadBeforeStop =
+        !hasStopError && recorder ? tryReadProp(AppState, "cleanupRecording") : null;
+    const cancelReadBeforeStop =
+        !hasStopError && recorder ? tryReadProp(AppState, "cancelRecording") : null;
+
     let stopped = false;
+    let clearedIsRecording = false;
     if (!hasStopError && recorder) {
         try {
             const stop = recorder.stop;
             if (typeof stop === "function") {
+                // Clear isRecording before invoking recorder.stop() so a custom/mock
+                // MediaRecorder firing onstop synchronously does not misclassify
+                // this intentional stop as an unplugged microphone.
+                recordingStopCount += 1;
+                writeAppStateWithFallback("isRecording", false, "clear isRecording");
+                clearedIsRecording = true;
                 stop.call(recorder);
                 stopped = true;
             } else {
@@ -5571,30 +5707,68 @@ function stopRecording() {
             hasStopError = true;
         }
     }
+    const isRecorderReplaced = () => {
+        if (!recorder) return false;
+        const current = tryReadProp(AppState, "mediaRecorder");
+        return current.ok && current.value != null && current.value !== recorder;
+    };
     if (stopped) {
-        showRecordingProcessing();
+        if (!isSameTake() || isRecorderReplaced()) return;
+        showRecordingProcessing(true);
         return;
     }
 
-    const cleanup = hasStopError
-        ? undefined
-        : /** @type {(() => void) | null | undefined} */ (readProp(AppState, "cleanupRecording"));
+    if (!isSameTake() || (hasStopError && isRecorderReplaced())) {
+        if (recorder && hasStopError) {
+            const staleCleanup =
+                cleanupReadBeforeStop && cleanupReadBeforeStop.ok
+                    ? /** @type {(() => void) | null | undefined} */ (cleanupReadBeforeStop.value)
+                    : null;
+            cleanupActiveRecording(recorder, staleCleanup, {
+                isSameTake: () => false,
+                cancelAlreadyCleared: true,
+            });
+        }
+        return;
+    }
+
+    const cleanupRead = cleanupReadBeforeStop ?? tryReadProp(AppState, "cleanupRecording");
+    const cleanup = /** @type {(() => void) | null | undefined} */ (cleanupRead.value);
+    const cancelRead = cancelReadBeforeStop ?? tryReadProp(AppState, "cancelRecording");
     const hadActiveTake =
         !hasStopError &&
         (Boolean(readAppStateWithFallback("isRecording", false)) ||
-            cleanup !== null ||
-            readProp(AppState, "cancelRecording") !== null);
+            !cleanupRead.ok ||
+            cleanup != null ||
+            !cancelRead.ok ||
+            cancelRead.value != null);
     const shouldReport = hasStopError || hadActiveTake;
     const error = hasStopError ? stopError : new Error("recorder is unavailable.");
     if (shouldReport) {
         console.error("Could not stop the reference voice recording:", error);
     }
+    recordingStopCount += 1;
     bumpAttempt("recordingAttempt", "bump recordingAttempt");
-    writeAppStateWithFallback("isRecording", false, "clear isRecording");
-    if (hasStopError) {
-        cleanupActiveRecording(recorder);
-    } else if (hadActiveTake) {
-        cleanupActiveRecording(recorder, cleanup);
+    const attemptCountAfterBump = AppStateAttemptCounts.recordingAttempt;
+    const attemptReadAfterBump = tryReadProp(AppState, "recordingAttempt");
+    const isSameTakeAfterBump = () =>
+        recordingTakeToken === takeTokenAtStart &&
+        recordingAbandonCount === abandonCountAtStart &&
+        AppStateAttemptCounts.recordingAttempt === attemptCountAfterBump &&
+        (!attemptReadAfterBump.ok ||
+            readProp(AppState, "recordingAttempt", attemptReadAfterBump.value) === attemptReadAfterBump.value);
+    if (!clearedIsRecording || readAppStateWithFallback("isRecording", false)) {
+        writeAppStateWithFallback("isRecording", false, "clear isRecording");
+    }
+    if (hasStopError || hadActiveTake) {
+        cleanupActiveRecording(recorder, cleanup, {
+            isSameTake: isSameTakeAfterBump,
+            cleanupUnreadable: !cleanupRead.ok,
+            hasExpectedCancel: cancelRead.ok,
+            expectedCancel: cancelRead.ok
+                ? /** @type {(() => void) | null} */ (cancelRead.value ?? null)
+                : undefined,
+        });
     }
     resetRecordButton();
     if (shouldReport) {
@@ -5602,9 +5776,14 @@ function stopRecording() {
     }
 }
 
-/** The take is over; its onstop handler is processing it. */
-function showRecordingProcessing() {
-    writeAppStateWithFallback("isRecording", false, "clear isRecording");
+/**
+ * The take is over; its onstop handler is processing it.
+ * @param {boolean} [skipClearIsRecording=false]
+ */
+function showRecordingProcessing(skipClearIsRecording = false) {
+    if (!skipClearIsRecording) {
+        writeAppStateWithFallback("isRecording", false, "clear isRecording");
+    }
     runCleanupStep("disable recordButton", () => AppUI.setDisabled("recordButton", true));
     runCleanupStep("set processing recordStatus", () => AppUI.setText("recordStatus", "Processing recorded sample..."));
     runCleanupStep("show processingSpinner", () => AppUI.setHidden("processingSpinner", false));

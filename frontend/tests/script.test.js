@@ -28313,3 +28313,324 @@ test("bumpAttempt() fallback counters supersede in-flight upload, device-list, a
     }
     assert.deepEqual(unhandled, []);
 });
+
+test("cleanupActiveRecording(), abandonActiveRecording(), and stopRecording() preserve replacement takes and handle idle undefined slots", async () => {
+    const unhandled = [];
+    const onUnhandled = (err) => unhandled.push(err);
+    process.on("unhandledRejection", onUnhandled);
+    try {
+        // 1a. abandonActiveRecording() with null cancelRecording: recorder.stop() installing a replacement take
+        //     must keep the replacement mediaRecorder, cleanupRecording, and cancelRecording while releasing take 1.
+        {
+            const devices = fakeRecordingDevices({ deferStop: true });
+            const { context, element } = loadApp(devices.globals);
+            context.openModal();
+            element("newVoiceName").value = "AbandonReplaceTake1";
+            const p1 = context.handleRecordClick();
+            devices.prompts[0].grant();
+            await p1;
+
+            const rec1 = devices.recorders[0];
+            context.AppState.cancelRecording = null;
+            const replacementRecorder = { stop() {} };
+            const replacementCancel = () => {};
+            const replacementCleanup = () => {};
+            rec1.stop = () => {
+                context.AppState.mediaRecorder = replacementRecorder;
+                context.AppState.cleanupRecording = replacementCleanup;
+                context.AppState.cancelRecording = replacementCancel;
+            };
+
+            assert.doesNotThrow(() => context.abandonActiveRecording());
+            assert.equal(devices.prompts[0].track.stopped, true, "take 1 mic track stopped");
+            assert.equal(devices.timers[0].cleared, true, "take 1 limitTimer cleared");
+            assert.equal(context.AppState.mediaRecorder, replacementRecorder);
+            assert.equal(context.AppState.cleanupRecording, replacementCleanup);
+            assert.equal(context.AppState.cancelRecording, replacementCancel);
+        }
+
+        // 1b. abandonActiveRecording() with throwing cancel() that installs a replacement take preserves replacement.
+        {
+            const devices = fakeRecordingDevices({ deferStop: true });
+            const { context, element } = loadApp(devices.globals);
+            context.openModal();
+            element("newVoiceName").value = "CancelThrowReplace";
+            const p1 = context.handleRecordClick();
+            devices.prompts[0].grant();
+            await p1;
+
+            let replacementCleaned = false;
+            const replacementRecorder = { stop() {} };
+            const replacementCancel = () => {};
+            const replacementCleanup = () => {
+                replacementCleaned = true;
+            };
+            context.AppState.cancelRecording = () => {
+                context.AppState.mediaRecorder = replacementRecorder;
+                context.AppState.cleanupRecording = replacementCleanup;
+                context.AppState.cancelRecording = replacementCancel;
+                throw new Error("cancel throw after replacement");
+            };
+
+            assert.doesNotThrow(() => context.abandonActiveRecording());
+            assert.equal(devices.prompts[0].track.stopped, true, "take 1 mic track stopped");
+            assert.equal(devices.timers[0].cleared, true, "take 1 limitTimer cleared");
+            assert.equal(replacementCleaned, false, "replacement cleanup must not be invoked");
+            assert.equal(context.AppState.mediaRecorder, replacementRecorder);
+            assert.equal(context.AppState.cleanupRecording, replacementCleanup);
+            assert.equal(context.AppState.cancelRecording, replacementCancel);
+        }
+
+        // 1c. stopRecording() when recorder.stop() installs a replacement take and throws (or returns) must not
+        //     tear down the replacement take, clear isRecording, reset UI, or show a stale modal.
+        for (const shouldThrow of [true, false]) {
+            const devices = fakeRecordingDevices({ deferStop: true });
+            const { context, element } = loadApp(devices.globals);
+            const dialogs = recordDialogs(context);
+            context.openModal();
+            element("newVoiceName").value = `StopReplace-${shouldThrow}`;
+            const p1 = context.handleRecordClick();
+            devices.prompts[0].grant();
+            await p1;
+
+            const rec1 = devices.recorders[0];
+            let replacementCleaned = false;
+            const replacementRecorder = { stop() {} };
+            const replacementCancel = () => {};
+            const replacementCleanup = () => {
+                replacementCleaned = true;
+            };
+            rec1.stop = () => {
+                context.AppState.recordingAttempt++;
+                context.AppState.isRecording = true;
+                context.AppState.mediaRecorder = replacementRecorder;
+                context.AppState.cleanupRecording = replacementCleanup;
+                context.AppState.cancelRecording = replacementCancel;
+                if (shouldThrow) throw new Error("stale recorder1 stop boom");
+            };
+
+            assert.doesNotThrow(() => context.stopRecording());
+            assert.equal(replacementCleaned, false, `throw=${shouldThrow}: replacement cleanup preserved`);
+            assert.equal(context.AppState.isRecording, true, `throw=${shouldThrow}: replacement isRecording preserved`);
+            assert.equal(context.AppState.mediaRecorder, replacementRecorder);
+            assert.equal(context.AppState.cleanupRecording, replacementCleanup);
+            assert.equal(context.AppState.cancelRecording, replacementCancel);
+            assert.equal(dialogs.length, 0, `throw=${shouldThrow}: no stale error modal`);
+            if (shouldThrow) {
+                assert.equal(devices.prompts[0].track.stopped, true, "stale take 1 mic track released");
+                assert.equal(devices.timers[0].cleared, true, "stale take 1 limitTimer cleared");
+                assert.equal(element("recordButton").disabled, false, "UI not forced into Processing...");
+            }
+        }
+
+        // 1d. Direct cleanupActiveRecording(oldRec, null) preserves replacement cleanupRecording and cancelRecording.
+        {
+            const { context } = loadApp();
+            let oldTrackStopped = 0;
+            const oldRec = { stream: { getTracks: () => [{ stop() { oldTrackStopped++; } }] } };
+            const repRec = { stop() {} };
+            const repCleanup = () => {};
+            const repCancel = () => {};
+            context.AppState.mediaRecorder = repRec;
+            context.AppState.cleanupRecording = repCleanup;
+            context.AppState.cancelRecording = repCancel;
+
+            assert.doesNotThrow(() => context.cleanupActiveRecording(oldRec, null));
+            assert.equal(oldTrackStopped, 1);
+            assert.equal(context.AppState.mediaRecorder, repRec);
+            assert.equal(context.AppState.cleanupRecording, repCleanup);
+            assert.equal(context.AppState.cancelRecording, repCancel);
+        }
+
+        // 1e. stopRecording() when idle with undefined cleanupRecording/cancelRecording stays quiet,
+        //     while throwing getters on those slots still recover and report recorder unavailable.
+        {
+            const { context, element } = loadApp();
+            const dialogs = recordDialogs(context);
+            context.AppState.isRecording = false;
+            context.AppState.mediaRecorder = null;
+            delete context.AppState.cleanupRecording;
+            delete context.AppState.cancelRecording;
+            element("recordButton").disabled = true;
+            element("processingSpinner").hidden = false;
+
+            assert.doesNotThrow(() => context.stopRecording());
+            assert.equal(dialogs.length, 0, "idle undefined slots must not show unavailable-recorder dialog");
+            assert.equal(element("recordButton").disabled, false);
+            assert.equal(element("processingSpinner").hidden, true);
+        }
+        for (const throwingKey of ["cleanupRecording", "cancelRecording"]) {
+            const { context } = loadApp();
+            const dialogs = recordDialogs(context);
+            context.AppState.isRecording = false;
+            context.AppState.mediaRecorder = null;
+            Object.defineProperty(context.AppState, throwingKey, {
+                configurable: true,
+                get() {
+                    throw new Error(`${throwingKey} get boom`);
+                },
+                set() {},
+            });
+
+            assert.doesNotThrow(() => context.stopRecording());
+            assert.equal(dialogs.length, 1, `${throwingKey} throwing getter still reports stop error`);
+            assert.equal(dialogs[0], "Could not stop recording: recorder is unavailable.");
+        }
+    } finally {
+        process.off("unhandledRejection", onUnhandled);
+    }
+    assert.deepEqual(unhandled, []);
+});
+
+test("stopRecording() synchronous onstop, handleRecordClick() synchronous stopRecording(), and frozen refreshDeviceLists() preserve ownership", async () => {
+    const unhandled = [];
+    const onUnhandled = (err) => unhandled.push(err);
+    process.on("unhandledRejection", onUnhandled);
+    try {
+        // 2a. Custom MediaRecorder firing onstop synchronously inside stop() must not be misclassified
+        //     as an unplugged microphone (on normal or frozen AppState).
+        for (const freezeState of [false, true]) {
+            const devices = fakeRecordingDevices({ deferStop: true });
+            const { context, element } = loadApp({
+                ...devices.globals,
+                Blob,
+                FileReader: FakeFileReader,
+                OfflineAudioContext: fakeOfflineAudioContext(12),
+            });
+            const dialogs = recordDialogs(context);
+            context.openModal();
+            element("newVoiceName").value = `SyncOnStop-${freezeState}`;
+            const p = context.handleRecordClick();
+            devices.prompts[0].grant();
+            await p;
+
+            const rec = devices.recorders[0];
+            rec.ondataavailable({ data: new Blob([new Uint8Array([1, 2, 3, 4])], { type: "audio/webm" }) });
+            let onstopPromise = null;
+            rec.stop = function () {
+                this.state = "inactive";
+                if (typeof this.onstop === "function") {
+                    onstopPromise = this.onstop();
+                }
+            };
+            if (freezeState) Object.freeze(context.AppState);
+
+            assert.doesNotThrow(() => context.stopRecording());
+            assert.ok(onstopPromise, `freeze=${freezeState}: synchronous onstop ran`);
+            await assert.doesNotReject(() => onstopPromise);
+            assert.equal(dialogs.length, 1, `freeze=${freezeState}: saved voice modal shown`);
+            assert.doesNotMatch(
+                dialogs[0],
+                /microphone stopped|unplugged/i,
+                `freeze=${freezeState}: intentional stop must not report unplugged mic`
+            );
+            assert.match(dialogs[0], /New branded voice "SyncOnStop-/);
+            assert.equal(context.BrandedVoices.size, 1);
+        }
+
+        // 2b. Synchronous stopRecording() inside AppState.isRecording setter keeps Processing... UI
+        //     and lets the take's onstop finish saving the voice without being cancelled.
+        {
+            const devices = fakeRecordingDevices({ deferStop: true });
+            const { context, element } = loadApp({
+                ...devices.globals,
+                Blob,
+                FileReader: FakeFileReader,
+                OfflineAudioContext: fakeOfflineAudioContext(12),
+            });
+            const dialogs = recordDialogs(context);
+            context.openModal();
+            element("newVoiceName").value = "ReentrantStopDuringStart";
+
+            let recordingVal = false;
+            let triggeredStop = false;
+            Object.defineProperty(context.AppState, "isRecording", {
+                configurable: true,
+                get() {
+                    return recordingVal;
+                },
+                set(value) {
+                    recordingVal = value;
+                    if (value === true && !triggeredStop) {
+                        triggeredStop = true;
+                        context.stopRecording();
+                    }
+                },
+            });
+
+            const p = context.handleRecordClick();
+            devices.prompts[0].grant();
+            await p;
+
+            assert.equal(element("recordStatus").textContent, "Processing recorded sample...");
+            assert.equal(element("recordButton").disabled, true);
+            assert.equal(element("processingSpinner").hidden, false);
+            assert.equal(context.AppState.isRecording, false);
+
+            // Completing onstop still saves the voice (handleRecordClick did not cancel it).
+            devices.recorders[0].ondataavailable({
+                data: new Blob([new Uint8Array([1, 2, 3, 4])], { type: "audio/webm" }),
+            });
+            await assert.doesNotReject(() => devices.recorders[0].finishStop());
+            assert.equal(context.BrandedVoices.size, 1);
+            assert.equal(dialogs.length, 1);
+            assert.match(dialogs[0], /New branded voice "ReentrantStopDuringStart"/);
+        }
+
+        // 2c. refreshDeviceLists() started while AppState is already frozen preserves supersession
+        //     via AppStateAttemptCounts so a slower earlier enumeration never overwrites a newer one.
+        {
+            const firstEnum = Promise.withResolvers();
+            const secondEnum = Promise.withResolvers();
+            let callIndex = 0;
+            const { context, element } = loadApp({
+                navigator: {
+                    mediaDevices: {
+                        enumerateDevices() {
+                            const idx = callIndex++;
+                            return idx < 2 ? firstEnum.promise : secondEnum.promise;
+                        },
+                    },
+                },
+                requestAnimationFrame: (cb) => {
+                    cb();
+                    return 1;
+                },
+            });
+            const trackSelect = (id) => {
+                const select = element(id);
+                select.children = [];
+                select.replaceChildren = () => {
+                    select.children = [];
+                };
+                select.appendChild = (option) => select.children.push(option.value);
+                return () => select.children;
+            };
+            const camValues = trackSelect("cameraSource");
+            const micValues = trackSelect("audioSource");
+
+            Object.freeze(context.AppState);
+            const refresh1 = context.refreshDeviceLists();
+            const refresh2 = context.refreshDeviceLists();
+
+            secondEnum.resolve([
+                { kind: "videoinput", deviceId: "cam-new", label: "New Cam" },
+                { kind: "audioinput", deviceId: "mic-new", label: "New Mic" },
+            ]);
+            await refresh2;
+            assert.deepEqual(camValues(), ["cam-new"]);
+            assert.deepEqual(micValues(), ["mic-new"]);
+
+            firstEnum.resolve([
+                { kind: "videoinput", deviceId: "cam-old", label: "Old Cam" },
+                { kind: "audioinput", deviceId: "mic-old", label: "Old Mic" },
+            ]);
+            await refresh1;
+            assert.deepEqual(camValues(), ["cam-new"]);
+            assert.deepEqual(micValues(), ["mic-new"]);
+        }
+    } finally {
+        process.off("unhandledRejection", onUnhandled);
+    }
+    assert.deepEqual(unhandled, []);
+});
