@@ -2242,6 +2242,69 @@ const LatencyState = {
     speechOverModel: false,
 };
 
+// Private fallback values used when LatencyState is frozen or a field is
+// non-writable / throws on write, so response-latency transitions stay accurate
+// while remaining synchronized whenever LatencyState accepts writes again.
+const LatencyStateFallback = {
+    turnEndedAt: { active: false, value: /** @type {number | null} */ (null) },
+    source: { active: false, value: "" },
+    responding: { active: false, value: false },
+    speechOverModel: { active: false, value: false },
+};
+
+/**
+ * Writes a `LatencyState` field in strict mode so frozen or non-writable
+ * properties throw instead of silently dropping the update, and clears any
+ * active private fallback entry on success.
+ * @template {keyof typeof LatencyState} K
+ * @param {K} key
+ * @param {(typeof LatencyState)[K]} value
+ */
+function setLatencyState(key, value) {
+    "use strict";
+    LatencyState[key] = value;
+    LatencyStateFallback[key].active = false;
+}
+
+/**
+ * Writes a `LatencyState` field in strict mode, storing the value in
+ * `LatencyStateFallback` if `LatencyState` is frozen, non-writable, or throws
+ * on write.
+ * @template {keyof typeof LatencyState} K
+ * @param {K} key
+ * @param {(typeof LatencyState)[K]} value
+ * @param {string} label - Short step name for error logs.
+ * @returns {boolean} True when the write succeeded on `LatencyState`.
+ */
+function writeLatencyState(key, value, label) {
+    try {
+        setLatencyState(key, value);
+        return true;
+    } catch (error) {
+        console.error(`Cleanup step failed (${label}):`, error);
+        const entry = /** @type {{ active: boolean, value: unknown }} */ (LatencyStateFallback[key]);
+        entry.active = true;
+        entry.value = value;
+        return false;
+    }
+}
+
+/**
+ * Reads a `LatencyState` field, preferring `LatencyStateFallback` when the most
+ * recent write to `LatencyState[key]` failed.
+ * @template {keyof typeof LatencyState} K
+ * @param {K} key
+ * @param {(typeof LatencyState)[K]} defaultValue
+ * @returns {(typeof LatencyState)[K]}
+ */
+function readLatencyState(key, defaultValue) {
+    const entry = LatencyStateFallback[key];
+    if (entry.active) {
+        return /** @type {(typeof LatencyState)[K]} */ (entry.value);
+    }
+    return /** @type {(typeof LatencyState)[K]} */ (readProp(LatencyState, key, defaultValue));
+}
+
 // How exact each turn end is. A less exact one doesn't move a turn end already
 // recorded: transcripts trail the end of speech, and with manual activity the
 // server echoes ACTIVITY_END ~200 ms after the Done speaking click.
@@ -2289,72 +2352,54 @@ function markUserTurnEnd(source, options) {
             force = false;
         }
     }
-    const responding = Boolean(readProp(LatencyState, "responding"));
+    const responding = Boolean(readLatencyState("responding", false));
     if (responding) {
         if (force) {
-            runCleanupStep("set LatencyState.speechOverModel", () => {
-                LatencyState.speechOverModel = true;
-            });
-        } else if (!readProp(LatencyState, "speechOverModel")) {
+            writeLatencyState("speechOverModel", true, "set LatencyState.speechOverModel");
+        } else if (!readLatencyState("speechOverModel", false)) {
             return;
         }
     }
     if (!force) {
         const incomingRank = TURN_END_RANK[source];
-        const currentSource = readProp(LatencyState, "source");
+        const currentSource = readLatencyState("source", "");
         const currentRank =
             typeof currentSource === "string" && Object.hasOwn(TURN_END_RANK, currentSource)
                 ? TURN_END_RANK[currentSource]
                 : -1;
-        if (incomingRank < currentRank && readProp(LatencyState, "turnEndedAt", null) !== null) {
+        if (incomingRank < currentRank && readLatencyState("turnEndedAt", null) !== null) {
             return;
         }
     }
     const now = readPerformanceNow();
     if (!Number.isFinite(now)) {
-        runCleanupStep("clear LatencyState.turnEndedAt", () => {
-            LatencyState.turnEndedAt = null;
-        });
+        writeLatencyState("turnEndedAt", null, "clear LatencyState.turnEndedAt");
         return;
     }
-    runCleanupStep("set LatencyState.turnEndedAt", () => {
-        LatencyState.turnEndedAt = now;
-    });
-    runCleanupStep("set LatencyState.source", () => {
-        LatencyState.source = source;
-    });
+    writeLatencyState("turnEndedAt", now, "set LatencyState.turnEndedAt");
+    writeLatencyState("source", source, "set LatencyState.source");
 }
 
 /** The user (re)started speaking, so their turn hasn't ended yet. */
 function markUserSpeechStart() {
-    runCleanupStep("clear LatencyState.turnEndedAt", () => {
-        LatencyState.turnEndedAt = null;
-    });
-    if (readProp(LatencyState, "responding")) {
-        runCleanupStep("set LatencyState.speechOverModel", () => {
-            LatencyState.speechOverModel = true;
-        });
+    writeLatencyState("turnEndedAt", null, "clear LatencyState.turnEndedAt");
+    if (readLatencyState("responding", false)) {
+        writeLatencyState("speechOverModel", true, "set LatencyState.speechOverModel");
     }
 }
 
 /** The model's first response in a turn; `what` names it if not audio/text. */
 function markModelResponse(what = "") {
-    if (readProp(LatencyState, "responding")) return; // A later part of the same response.
-    runCleanupStep("set LatencyState.responding", () => {
-        LatencyState.responding = true;
-    });
-    runCleanupStep("clear LatencyState.speechOverModel", () => {
-        LatencyState.speechOverModel = false;
-    });
-    const turnEndedAt = readProp(LatencyState, "turnEndedAt", null);
+    if (readLatencyState("responding", false)) return; // A later part of the same response.
+    writeLatencyState("responding", true, "set LatencyState.responding");
+    writeLatencyState("speechOverModel", false, "clear LatencyState.speechOverModel");
+    const turnEndedAt = readLatencyState("turnEndedAt", null);
     if (turnEndedAt === null) return;
-    runCleanupStep("clear LatencyState.turnEndedAt", () => {
-        LatencyState.turnEndedAt = null;
-    });
+    writeLatencyState("turnEndedAt", null, "clear LatencyState.turnEndedAt");
     const now = readPerformanceNow();
     const elapsedMs = typeof turnEndedAt === "number" ? now - turnEndedAt : NaN;
     const ms = Number.isFinite(elapsedMs) ? Math.max(0, Math.round(elapsedMs)) : 0;
-    const rawSource = readProp(LatencyState, "source");
+    const rawSource = readLatencyState("source", "");
     const source = typeof rawSource === "string" ? rawSource : "";
     const after = Object.hasOwn(TURN_END_LABELS, source) ? TURN_END_LABELS[source] : "";
     const whatText = typeof what === "string" ? what : "";
@@ -2365,15 +2410,9 @@ function markModelResponse(what = "") {
 }
 
 function resetLatencyTurn() {
-    runCleanupStep("clear LatencyState.turnEndedAt", () => {
-        LatencyState.turnEndedAt = null;
-    });
-    runCleanupStep("clear LatencyState.responding", () => {
-        LatencyState.responding = false;
-    });
-    runCleanupStep("clear LatencyState.speechOverModel", () => {
-        LatencyState.speechOverModel = false;
-    });
+    writeLatencyState("turnEndedAt", null, "clear LatencyState.turnEndedAt");
+    writeLatencyState("responding", false, "clear LatencyState.responding");
+    writeLatencyState("speechOverModel", false, "clear LatencyState.speechOverModel");
 }
 
 /**
@@ -2382,17 +2421,11 @@ function resetLatencyTurn() {
  * interruption off, or when ACTIVITY_END arrives before INTERRUPT.
  */
 function endModelResponse() {
-    if (!readProp(LatencyState, "speechOverModel")) {
-        runCleanupStep("clear LatencyState.turnEndedAt", () => {
-            LatencyState.turnEndedAt = null;
-        });
+    if (!readLatencyState("speechOverModel", false)) {
+        writeLatencyState("turnEndedAt", null, "clear LatencyState.turnEndedAt");
     }
-    runCleanupStep("clear LatencyState.responding", () => {
-        LatencyState.responding = false;
-    });
-    runCleanupStep("clear LatencyState.speechOverModel", () => {
-        LatencyState.speechOverModel = false;
-    });
+    writeLatencyState("responding", false, "clear LatencyState.responding");
+    writeLatencyState("speechOverModel", false, "clear LatencyState.speechOverModel");
 }
 
 // --- Connection age ---

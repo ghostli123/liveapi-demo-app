@@ -23217,7 +23217,12 @@ test("latency helpers isolate throwing LatencyState accessors, frozen LatencySta
                 assert.equal(context.LatencyState.source, "text");
                 assert.equal(context.LatencyState.responding, false);
                 assert.equal(context.LatencyState.speechOverModel, false);
-                assert.ok(element("response-latency").textContent.includes("500 ms"));
+                // markUserSpeechStart() cleared fallback turnEndedAt before markModelResponse(),
+                // so the stale getter value (2000) does not produce a stale 500 ms reading.
+                assert.equal(element("response-latency").textContent, undefined);
+                context.markUserTurnEnd("text", { force: true });
+                context.markModelResponse("audio");
+                assert.equal(element("response-latency").textContent, "0 ms after text (to audio)");
             }
             if (mode === "setter") {
                 assert.ok(errors.some((line) => line.includes(`LatencyState.${key}`)));
@@ -26209,5 +26214,169 @@ test("appendTranscript() and closeTranscriptLine() maintain fallback tracking wh
         );
         context.closeTranscriptLine("output");
         assert.equal(context.ChatState.transcriptLines.output, null);
+    }
+});
+
+test("latency helpers maintain fallback tracking when LatencyState is frozen or unwritable", () => {
+    // 1. Frozen initially: markUserTurnEnd() + markModelResponse() tracks latency accurately
+    //    and subsequent chunks in the same turn do not overwrite #response-latency.
+    {
+        let nowMs = 1000;
+        const { context, element } = loadApp({
+            performance: { now: () => nowMs },
+        });
+        element("response-latency").textContent = "—";
+        Object.freeze(context.LatencyState);
+
+        context.markUserTurnEnd("text", { force: true });
+        nowMs = 1050;
+        context.markModelResponse();
+        assert.equal(element("response-latency").textContent, "50 ms after text");
+
+        nowMs = 1900;
+        context.markModelResponse();
+        assert.equal(element("response-latency").textContent, "50 ms after text");
+    }
+
+    // 2. Frozen after markUserTurnEnd() with responding: false: markModelResponse() sets fallback
+    //    responding = true and clears turnEndedAt so later chunks do not overwrite with growing times.
+    {
+        let nowMs = 1000;
+        const { context, element } = loadApp({
+            performance: { now: () => nowMs },
+        });
+        context.markUserTurnEnd("text", { force: true });
+        assert.equal(context.LatencyState.turnEndedAt, 1000);
+        assert.equal(context.LatencyState.responding, false);
+
+        Object.freeze(context.LatencyState);
+        nowMs = 1050;
+        context.markModelResponse();
+        assert.equal(element("response-latency").textContent, "50 ms after text");
+
+        nowMs = 1900;
+        context.markModelResponse();
+        assert.equal(element("response-latency").textContent, "50 ms after text");
+    }
+
+    // 3. Frozen while responding: true: both endModelResponse() and resetLatencyTurn() clear fallback
+    //    responding so subsequent turns update #response-latency.
+    for (const finishFn of ["endModelResponse", "resetLatencyTurn"]) {
+        let nowMs = 2000;
+        const { context, element } = loadApp({
+            performance: { now: () => nowMs },
+        });
+        context.markUserTurnEnd("text", { force: true });
+        nowMs = 2100;
+        context.markModelResponse();
+        assert.equal(element("response-latency").textContent, "100 ms after text");
+        assert.equal(context.LatencyState.responding, true);
+
+        Object.freeze(context.LatencyState);
+        context[finishFn]();
+
+        nowMs = 3000;
+        context.markUserTurnEnd("text", { force: true });
+        nowMs = 3200;
+        context.markModelResponse();
+        assert.equal(element("response-latency").textContent, "200 ms after text", finishFn);
+    }
+
+    // 4. Rank ordering, markUserSpeechStart(), speech/text over model, and non-finite clock clearing
+    //    all work via fallback when LatencyState is frozen.
+    {
+        let nowMs = 1000;
+        const { context, element } = loadApp({
+            performance: { now: () => nowMs },
+        });
+        element("response-latency").textContent = "—";
+        Object.freeze(context.LatencyState);
+
+        // Higher-rank end of speech is not overwritten by lower-rank trailing speech transcript.
+        context.markUserTurnEnd("end of speech");
+        nowMs = 1200;
+        context.markUserTurnEnd("speech");
+        nowMs = 1300;
+        context.markModelResponse();
+        assert.equal(element("response-latency").textContent, "300 ms after end of speech");
+
+        // Speech over the model while responding is preserved across endModelResponse() for the next answer.
+        nowMs = 1500;
+        context.markUserSpeechStart();
+        nowMs = 2000;
+        context.markUserTurnEnd("end of speech");
+        context.endModelResponse();
+        nowMs = 2150;
+        context.markModelResponse();
+        assert.equal(element("response-latency").textContent, "150 ms after end of speech");
+
+        // Text forced over the model is likewise preserved across endModelResponse().
+        nowMs = 2500;
+        context.markUserTurnEnd("text", { force: true });
+        context.endModelResponse();
+        nowMs = 2620;
+        context.markModelResponse();
+        assert.equal(element("response-latency").textContent, "120 ms after text");
+
+        // Non-finite clock clears fallback turnEndedAt instead of reporting stale elapsed time.
+        context.endModelResponse();
+        nowMs = 3000;
+        context.markUserTurnEnd("text", { force: true });
+        nowMs = Number.NaN;
+        context.markUserTurnEnd("text", { force: true });
+        nowMs = 3500;
+        context.markModelResponse();
+        assert.equal(element("response-latency").textContent, "120 ms after text");
+    }
+
+    // 5. Non-writable configurable fields use fallback while blocked and re-synchronize once writable again.
+    {
+        let nowMs = 500;
+        const { context, element } = loadApp({
+            performance: { now: () => nowMs },
+        });
+        for (const key of ["turnEndedAt", "source", "responding", "speechOverModel"]) {
+            Object.defineProperty(context.LatencyState, key, {
+                configurable: true,
+                writable: false,
+                value: context.LatencyState[key],
+            });
+        }
+
+        context.markUserTurnEnd("end of turn");
+        nowMs = 580;
+        context.markModelResponse("audio");
+        assert.equal(element("response-latency").textContent, "80 ms after Done speaking (to audio)");
+        assert.equal(context.LatencyState.responding, false);
+
+        // Make all fields writable again: next transitions update LatencyState directly and clear fallback.
+        for (const [key, val] of [
+            ["turnEndedAt", null],
+            ["source", ""],
+            ["responding", false],
+            ["speechOverModel", false],
+        ]) {
+            Object.defineProperty(context.LatencyState, key, {
+                configurable: true,
+                writable: true,
+                value: val,
+            });
+        }
+        context.endModelResponse();
+        assert.equal(context.LatencyState.responding, false);
+        assert.equal(context.LatencyState.turnEndedAt, null);
+
+        nowMs = 1000;
+        context.markUserTurnEnd("text", { force: true });
+        assert.equal(context.LatencyState.turnEndedAt, 1000);
+        assert.equal(context.LatencyState.source, "text");
+
+        // Direct external mutations on LatencyState are visible again once fallback is inactive.
+        context.LatencyState.turnEndedAt = 900;
+        nowMs = 1025;
+        context.markModelResponse();
+        assert.equal(element("response-latency").textContent, "125 ms after text");
+        assert.equal(context.LatencyState.responding, true);
+        assert.equal(context.LatencyState.turnEndedAt, null);
     }
 });
