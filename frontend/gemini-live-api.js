@@ -3907,7 +3907,9 @@ class GeminiLiveAPI {
                 }
             }
             if (hasTimeout && !callerAborted) {
-                timer = setTimeout(() => {
+                let timerFired = false;
+                const armedTimer = setTimeout(() => {
+                    timerFired = true;
                     timer = null;
                     if (!callerAborted) {
                         timedOut = true;
@@ -3918,6 +3920,18 @@ class GeminiLiveAPI {
                         }
                     }
                 }, effectiveTimeoutMs);
+                if (!callerAborted && isSignalAborted(signal)) {
+                    forwardAbort();
+                }
+                if (callerAborted) {
+                    if (!timerFired) {
+                        timer = armedTimer;
+                        clearTimer();
+                    }
+                    removeAbortListener();
+                } else if (!timerFired) {
+                    timer = armedTimer;
+                }
             }
             if (hasAbortError) {
                 throw abortError;

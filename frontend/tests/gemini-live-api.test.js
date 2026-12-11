@@ -20001,3 +20001,262 @@ test("resume() re-checks cancellation and replacement ownership across oldWebSoc
         assert.equal(sockets.length, 1); // No new WebSocket opened.
     }
 });
+
+test("sendPostRequest() re-checks caller abort and synchronous timeout across setTimeout() without leaking or double-clearing timers", async () => {
+    const unhandled = [];
+    const onUnhandled = (reason) => unhandled.push(reason);
+    process.on("unhandledRejection", onUnhandled);
+    try {
+        // 1. Signal aborts synchronously inside setTimeout() (including timer ID 0):
+        //    timer is cleared immediately once before fetchJson(), abort listener is detached once,
+        //    and finally does not double-clear or double-remove.
+        for (const timerId of [0, 42]) {
+            const activeTimers = new Map();
+            const cleared = [];
+            let listenerAdded = 0;
+            let listenerRemoved = 0;
+            let timersDuringFetch = -1;
+            let removedDuringFetch = -1;
+            let signalAbortedDuringFetch = false;
+            let abortListener = null;
+
+            const { GeminiLiveAPI: API } = loadScript("gemini-live-api.js", ["GeminiLiveAPI"], {
+                setTimeout: (fn, ms) => {
+                    activeTimers.set(timerId, { fn, ms });
+                    // Caller aborts synchronously before setTimeout() returns timerId.
+                    customSignal.aborted = true;
+                    customSignal.reason = "aborted during setTimeout";
+                    if (abortListener) abortListener();
+                    return timerId;
+                },
+                clearTimeout: (id) => {
+                    cleared.push(id);
+                    activeTimers.delete(id);
+                },
+            });
+
+            const customSignal = {
+                aborted: false,
+                reason: undefined,
+                addEventListener(event, fn) {
+                    if (event === "abort") {
+                        listenerAdded++;
+                        abortListener = fn;
+                    }
+                },
+                removeEventListener(event, fn) {
+                    if (event === "abort" && fn === abortListener) {
+                        listenerRemoved++;
+                        abortListener = null;
+                    }
+                },
+            };
+
+            const api = new API("ws://x/ws", "/api/control", "/api/post_endpoint");
+            let resolveFetch;
+            api.fetchJson = (_url, _data, sig) => {
+                timersDuringFetch = activeTimers.size;
+                removedDuringFetch = listenerRemoved;
+                signalAbortedDuringFetch = Boolean(sig && sig.aborted);
+                return new Promise((res) => {
+                    resolveFetch = res;
+                });
+            };
+
+            const req = api.sendPostRequest("/api/control", { a: 1 }, { signal: customSignal, timeoutMs: 5000 });
+            await new Promise((r) => setImmediate(r));
+            assert.equal(listenerAdded, 1, `timerId=${timerId}`);
+            assert.equal(timersDuringFetch, 0, `timerId=${timerId}: timer must be cleared before fetchJson()`);
+            assert.equal(removedDuringFetch, 1, `timerId=${timerId}: abort listener must be detached before fetchJson()`);
+            assert.equal(signalAbortedDuringFetch, true, `timerId=${timerId}`);
+            assert.equal(activeTimers.size, 0, `timerId=${timerId}`);
+            assert.deepEqual(cleared, [timerId], `timerId=${timerId}`);
+
+            resolveFetch({ ok: true });
+            assert.deepEqual(plain(await req), { ok: true });
+            assert.deepEqual(cleared, [timerId], `timerId=${timerId}: finally must not double-clear`);
+            assert.equal(listenerRemoved, 1, `timerId=${timerId}: finally must not double-remove`);
+        }
+
+        // 2. Non-EventTarget signal flips aborted=true synchronously inside setTimeout() without firing a listener:
+        //    sendPostRequest() forwards signal.reason, clears the timer immediately once, and rejects with reason.
+        {
+            const activeTimers = new Map();
+            const cleared = [];
+            const plainSignal = { aborted: false, reason: "manual-stop" };
+            let timersDuringFetch = -1;
+            let seenSignal = null;
+
+            const { GeminiLiveAPI: API } = loadScript("gemini-live-api.js", ["GeminiLiveAPI"], {
+                setTimeout: (fn, ms) => {
+                    activeTimers.set(9, { fn, ms });
+                    plainSignal.aborted = true;
+                    return 9;
+                },
+                clearTimeout: (id) => {
+                    cleared.push(id);
+                    activeTimers.delete(id);
+                },
+            });
+
+            const api = new API("ws://x/ws", "/api/control", "/api/post_endpoint");
+            api.fetchJson = async (_url, _data, sig) => {
+                timersDuringFetch = activeTimers.size;
+                seenSignal = sig;
+                throw sig.reason;
+            };
+
+            await assert.rejects(
+                () => api.sendPostRequest("/api/control", { a: 1 }, { signal: plainSignal, timeoutMs: 5000 }),
+                (err) => err === "manual-stop"
+            );
+            assert.equal(timersDuringFetch, 0);
+            assert.equal(seenSignal.aborted, true);
+            assert.equal(seenSignal.reason, "manual-stop");
+            assert.deepEqual(cleared, [9]);
+        }
+
+        // 3. Throwing clearTimeout() during immediate post-setTimeout() abort cleanup still detaches listener
+        //    and lets fetchJson() reject with the caller abort error (not timeout).
+        {
+            const cleared = [];
+            let removed = 0;
+            let abortListener = null;
+            const sig = {
+                aborted: false,
+                reason: "caller-stop",
+                addEventListener(_ev, fn) {
+                    abortListener = fn;
+                },
+                removeEventListener() {
+                    removed++;
+                },
+            };
+            const { GeminiLiveAPI: API } = loadScript("gemini-live-api.js", ["GeminiLiveAPI"], {
+                setTimeout: () => {
+                    sig.aborted = true;
+                    if (abortListener) abortListener();
+                    return 13;
+                },
+                clearTimeout: (id) => {
+                    cleared.push(id);
+                    throw new Error("clearTimeout boom");
+                },
+            });
+            const api = new API("ws://x/ws", "/api/control", "/api/post_endpoint");
+            let removedBeforeFetch = 0;
+            api.fetchJson = async (_url, _data, bridgeSig) => {
+                removedBeforeFetch = removed;
+                throw bridgeSig.reason;
+            };
+
+            await assert.rejects(
+                () => api.sendPostRequest("/api/control", { a: 1 }, { signal: sig, timeoutMs: 5000 }),
+                (err) => err === "caller-stop"
+            );
+            assert.deepEqual(cleared, [13]);
+            assert.equal(removedBeforeFetch, 1);
+            assert.equal(removed, 1);
+        }
+
+        // 4. Synchronous abort inside setTimeout() where controller.abort() throws (hasAbortError):
+        //    clears the returned timer once, detaches the listener, skips fetchJson(), and rethrows abortError.
+        {
+            const cleared = [];
+            let removed = 0;
+            let fetchCalls = 0;
+            let abortListener = null;
+            const sig = {
+                aborted: false,
+                reason: "stop",
+                addEventListener(_ev, fn) {
+                    abortListener = fn;
+                },
+                removeEventListener() {
+                    removed++;
+                },
+            };
+            const abortBoom = new Error("controller abort boom");
+            class ThrowingAbortController {
+                constructor() {
+                    this.signal = { aborted: false, reason: undefined };
+                }
+                abort() {
+                    throw abortBoom;
+                }
+            }
+            const { GeminiLiveAPI: API } = loadScript("gemini-live-api.js", ["GeminiLiveAPI"], {
+                AbortController: ThrowingAbortController,
+                setTimeout: () => {
+                    sig.aborted = true;
+                    if (abortListener) abortListener();
+                    return 17;
+                },
+                clearTimeout: (id) => cleared.push(id),
+            });
+            const api = new API("ws://x/ws", "/api/control", "/api/post_endpoint");
+            api.fetchJson = async () => {
+                fetchCalls++;
+                return { ok: true };
+            };
+
+            await assert.rejects(
+                () => api.sendPostRequest("/api/control", { a: 1 }, { signal: sig, timeoutMs: 5000 }),
+                (err) => err === abortBoom
+            );
+            assert.equal(fetchCalls, 0);
+            assert.deepEqual(cleared, [17]);
+            assert.equal(removed, 1);
+        }
+
+        // 5. Synchronous timeout callback inside setTimeout() (no caller abort):
+        //    sets timedOut, aborts bridge controller, does not redundantly clear the already-fired timer,
+        //    and throws the timeout error; if caller aborted before the sync callback, caller abort wins.
+        {
+            const cleared = [];
+            const { GeminiLiveAPI: API } = loadScript("gemini-live-api.js", ["GeminiLiveAPI"], {
+                setTimeout: (fn) => {
+                    fn();
+                    return 21;
+                },
+                clearTimeout: (id) => cleared.push(id),
+            });
+            const api = new API("ws://x/ws", "/api/control", "/api/post_endpoint");
+            api.fetchJson = async (_url, _data, sig) => {
+                assert.equal(sig.aborted, true);
+                throw new Error("aborted");
+            };
+            await assert.rejects(
+                () => api.sendPostRequest("/api/control", { a: 1 }, { timeoutMs: 5000 }),
+                (err) => err.timeout === true && /within 5 s/.test(err.message)
+            );
+            assert.deepEqual(cleared, []);
+
+            // Caller aborts first inside setTimeout(), then callback fires synchronously: caller abort wins.
+            const ac = new AbortController();
+            const cleared2 = [];
+            const { GeminiLiveAPI: API2 } = loadScript("gemini-live-api.js", ["GeminiLiveAPI"], {
+                setTimeout: (fn) => {
+                    ac.abort("caller-won");
+                    fn();
+                    return 22;
+                },
+                clearTimeout: (id) => cleared2.push(id),
+            });
+            const api2 = new API2("ws://x/ws", "/api/control", "/api/post_endpoint");
+            api2.fetchJson = async (_url, _data, sig) => {
+                assert.equal(sig.aborted, true);
+                assert.equal(sig.reason, "caller-won");
+                throw sig.reason;
+            };
+            await assert.rejects(
+                () => api2.sendPostRequest("/api/control", { a: 1 }, { signal: ac.signal, timeoutMs: 5000 }),
+                (err) => err === "caller-won" && err.timeout !== true
+            );
+            assert.deepEqual(cleared2, []);
+        }
+    } finally {
+        process.off("unhandledRejection", onUnhandled);
+    }
+    assert.deepEqual(unhandled, []);
+});

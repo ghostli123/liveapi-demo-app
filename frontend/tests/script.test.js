@@ -14127,8 +14127,9 @@ test("stopConnectionTimer(), simulateFunctionResponse(), and handleRecordClick()
         posts[2].reject(new Error("sim failed"));
         assert.deepEqual(JSON.parse(JSON.stringify(await p2)), { error: "sim failed" });
 
-        const c3 = { controller: new AbortController(), cancelled: true };
+        const c3 = { controller: new AbortController(), cancelled: false };
         const p3 = context.simulateFunctionResponse({ id: "f3", name: "fn3", args: {} }, "s-timer", ws, c3);
+        c3.cancelled = true;
         posts[3].reject(new Error("cancelled"));
         assert.equal(await p3, null);
         assert.deepEqual(clearedTimeouts, [0, 1, 2, 3]);
@@ -27582,4 +27583,254 @@ test("handleRecordClick() re-checks ownership across re-entrant closeModal(), ab
         assert.deepEqual([...rig.activeTimers.keys()], []);
         assert.equal(context.AppState.isRecording, false);
     }
+});
+
+test("simulateFunctionResponse() re-checks cancellation and abort state across re-entrant setTimeout() and getter callbacks", async () => {
+    const unhandled = [];
+    const onUnhandled = (reason) => unhandled.push(reason);
+    process.on("unhandledRejection", onUnhandled);
+    try {
+        // 1. setTimeout() synchronously calls cancelFunctionCalls() for call 1 (returning timer ID 0):
+        //    call 1 skips sendPostRequest, clears timer 0 once, posts no error, and call 2 still completes.
+        {
+            const cleared = [];
+            let timeoutCalls = 0;
+            const { context, api, posts, chat } = loadFunctionCalls();
+            context.globalThis.setTimeout = () => {
+                const id = timeoutCalls++;
+                if (id === 0) {
+                    context.cancelFunctionCalls(["c1"]);
+                }
+                return id;
+            };
+            context.globalThis.clearTimeout = (id) => cleared.push(id);
+
+            const batch = context.handleFunctionCallRequest([
+                { id: "c1", name: "first_fn", args: { a: 1 } },
+                { id: "c2", name: "second_fn", args: { b: 2 } },
+            ]);
+            await settle();
+            assert.equal(posts.length, 1);
+            assert.equal(posts[0].name, "second_fn");
+            posts[0].resolve({ ok: 2 });
+            await assert.doesNotReject(() => batch);
+
+            assert.deepEqual(cleared, [0, 1]);
+            assert.equal(context.pendingFunctionCalls.size, 0);
+            assert.equal(context.activeFunctionCalls.size, 0);
+            assert.deepEqual(JSON.parse(JSON.stringify(api.sent)), [
+                {
+                    toolResponse: {
+                        functionResponses: [{ id: "c2", name: "second_fn", response: { result: { ok: 2 } } }],
+                    },
+                },
+            ]);
+            assert.ok(!chat.some((line) => line.includes("Function first_fn failed:")));
+        }
+
+        // 2. setTimeout() synchronously calls abortPendingFunctionCalls() or endSession() (both in a batch
+        //    and in a direct simulateFunctionResponse() call whose controller isn't registered in activeFunctionCalls):
+        //    skips sendPostRequest, clears timer once, and sends no toolResponse or chat error.
+        for (const mode of ["abortPending", "endSession", "directEndSession"]) {
+            const cleared = [];
+            let timerId = 10;
+            const { context, api, posts, chat } = loadFunctionCalls();
+            context.globalThis.setTimeout = () => {
+                const id = timerId++;
+                if (mode === "abortPending") {
+                    context.abortPendingFunctionCalls("disconnected");
+                } else {
+                    context.endSession();
+                }
+                return id;
+            };
+            context.globalThis.clearTimeout = (id) => cleared.push(id);
+
+            if (mode === "directEndSession") {
+                const res = await context.simulateFunctionResponse(
+                    { id: "d1", name: "direct_fn", args: {} },
+                    api.sessionId,
+                    api.webSocket,
+                    { controller: new context.AbortController(), cancelled: false }
+                );
+                assert.equal(res, null, mode);
+            } else {
+                await assert.doesNotReject(() =>
+                    context.handleFunctionCallRequest([
+                        { id: "b1", name: "batch_fn_1", args: {} },
+                        { id: "b2", name: "batch_fn_2", args: {} },
+                    ])
+                );
+                assert.equal(api.sent.length, 0, mode);
+            }
+            assert.equal(posts.length, 0, mode);
+            assert.deepEqual(cleared, [10], mode);
+            assert.ok(!chat.some((line) => line.includes("failed:")), mode);
+        }
+
+        // 3. Re-entrant cancelFunctionCalls() / endSession() inside api.sendPostRequest, api.frUrl,
+        //    funcCall.name, or funcCall.args getters skips sendPostRequest and clears the timer once.
+        for (const phase of ["sendPostRequest", "frUrl", "name", "args"]) {
+            const cleared = [];
+            const { context, api, posts, chat } = loadFunctionCalls();
+            context.globalThis.setTimeout = () => 7;
+            context.globalThis.clearTimeout = (id) => cleared.push(id);
+            const origSendPost = api.sendPostRequest;
+            const origFrUrl = api.frUrl;
+            let triggered = false;
+            const triggerCancel = () => {
+                if (!triggered) {
+                    triggered = true;
+                    context.cancelFunctionCalls(["g1"]);
+                }
+            };
+            if (phase === "sendPostRequest") {
+                Object.defineProperty(api, "sendPostRequest", {
+                    configurable: true,
+                    get() {
+                        triggerCancel();
+                        return undefined; // Cancelled takes precedence over missing-client error.
+                    },
+                });
+            } else if (phase === "frUrl") {
+                Object.defineProperty(api, "frUrl", {
+                    configurable: true,
+                    get() {
+                        triggerCancel();
+                        return origFrUrl;
+                    },
+                });
+            }
+            const call = { controller: new context.AbortController(), cancelled: false };
+            const funcCall = {
+                id: "g1",
+                get name() {
+                    if (phase === "name") triggerCancel();
+                    return "getter_fn";
+                },
+                get args() {
+                    if (phase === "args") triggerCancel();
+                    return { k: 1 };
+                },
+            };
+            const pendingSet = new Set([call]);
+            context.pendingFunctionCalls.set("g1", pendingSet);
+            try {
+                const res = await context.simulateFunctionResponse(funcCall, api.sessionId, api.webSocket, call);
+                assert.equal(res, null, phase);
+            } finally {
+                context.pendingFunctionCalls.delete("g1");
+                if (phase === "sendPostRequest") {
+                    Object.defineProperty(api, "sendPostRequest", {
+                        configurable: true,
+                        writable: true,
+                        value: origSendPost,
+                    });
+                }
+            }
+            assert.equal(posts.length, 0, phase);
+            assert.deepEqual(cleared, [7], phase);
+            assert.ok(!chat.some((line) => line.includes("failed:")), phase);
+        }
+
+        // 4. Synchronous timeout inside setTimeout() skips sendPostRequest, reports the timeout error,
+        //    and clears the returned timer; a stale timer callback after cancellation does not abort with "timeout".
+        {
+            const cleared = [];
+            const { context, api, posts, chat } = loadFunctionCalls();
+            context.globalThis.setTimeout = (cb) => {
+                cb();
+                return 21;
+            };
+            context.globalThis.clearTimeout = (id) => cleared.push(id);
+
+            const res = await context.simulateFunctionResponse(
+                { id: "t1", name: "sync_timeout", args: {} },
+                api.sessionId,
+                api.webSocket,
+                { controller: new context.AbortController(), cancelled: false }
+            );
+            assert.equal(posts.length, 0);
+            assert.deepEqual(cleared, [21]);
+            assert.deepEqual(JSON.parse(JSON.stringify(res)), {
+                error: "the simulator didn't answer within 30 s",
+            });
+            assert.ok(chat.some((line) => line.includes("Function sync_timeout failed: the simulator didn't answer within 30 s")));
+
+            // Stale timer callback after call.cancelled = true does not call controller.abort("timeout").
+            let savedCb = null;
+            let abortCalls = 0;
+            const customCtrl = {
+                signal: { aborted: false, reason: undefined },
+                abort() {
+                    abortCalls++;
+                },
+            };
+            const cancelledCall = { controller: customCtrl, cancelled: false };
+            context.globalThis.setTimeout = (cb) => {
+                savedCb = cb;
+                cancelledCall.cancelled = true;
+                return 22;
+            };
+            const res2 = await context.simulateFunctionResponse(
+                { id: "t2", name: "stale_cb", args: {} },
+                api.sessionId,
+                api.webSocket,
+                cancelledCall
+            );
+            assert.equal(res2, null);
+            assert.equal(typeof savedCb, "function");
+            savedCb();
+            assert.equal(abortCalls, 0);
+        }
+
+        // 5. controller.signal getter cancelling synchronously skips setTimeout and sendPostRequest;
+        //    a sendPostRequest that cancels and still resolves returns null without sending a response.
+        {
+            let setTimeoutCalls = 0;
+            const { context, api, posts } = loadFunctionCalls();
+            context.globalThis.setTimeout = () => {
+                setTimeoutCalls++;
+                return 31;
+            };
+            const realCtrl = new context.AbortController();
+            const sigCall = {
+                cancelled: false,
+                controller: {
+                    get signal() {
+                        sigCall.cancelled = true;
+                        return realCtrl.signal;
+                    },
+                    abort: (r) => realCtrl.abort(r),
+                },
+            };
+            const sigRes = await context.simulateFunctionResponse(
+                { id: "s1", name: "sig_cancel", args: {} },
+                api.sessionId,
+                api.webSocket,
+                sigCall
+            );
+            assert.equal(sigRes, null);
+            assert.equal(setTimeoutCalls, 0);
+            assert.equal(posts.length, 0);
+
+            const { context: ctx2, api: api2 } = loadFunctionCalls();
+            api2.sendPostRequest = async () => {
+                ctx2.cancelFunctionCalls(["r1"]);
+                return { stale: true };
+            };
+            const resolveCall = { controller: new ctx2.AbortController(), cancelled: false };
+            ctx2.pendingFunctionCalls.set("r1", new Set([resolveCall]));
+            const resAfterCancel = await ctx2.simulateFunctionResponse(
+                { id: "r1", name: "resolve_after_cancel", args: {} },
+                api2.sessionId,
+                api2.webSocket,
+                resolveCall
+            );
+            assert.equal(resAfterCancel, null);
+        }
+    } finally {
+        process.off("unhandledRejection", onUnhandled);
+    }
+    assert.deepEqual(unhandled, []);
 });

@@ -2706,44 +2706,81 @@ async function simulateFunctionResponse(funcCall, sessionId, webSocket, call) {
     if (!api || !funcCall || !call) return null;
     const controller = /** @type {AbortController | null | undefined} */ (readProp(call, "controller"));
     if (!controller) return null;
+    const startAbortCount = abortFunctionCallsCount;
+    const startEndCount = endSessionCount;
     /** @type {number | null} */
     let timer = null;
     let signal;
+    const readCancelState = (activeSignal) => {
+        const reason = readProp(activeSignal, "reason");
+        const cancelled = Boolean(
+            abortFunctionCallsCount !== startAbortCount ||
+                endSessionCount !== startEndCount ||
+                readProp(call, "cancelled") ||
+                reason === "cancelled" ||
+                reason === "disconnected" ||
+                reason === "replaced"
+        );
+        return { cancelled, reason };
+    };
+    const checkAbortedOrCancelled = (activeSignal) => {
+        const state = readCancelState(activeSignal);
+        if (state.cancelled) return true;
+        if (readProp(activeSignal, "aborted")) {
+            throw state.reason ?? new Error("Function call aborted");
+        }
+        return false;
+    };
     try {
+        signal = controller.signal;
+        if (checkAbortedOrCancelled(signal)) {
+            return null;
+        }
         timer = setTimeout(() => {
+            if (readCancelState(signal).cancelled) {
+                return;
+            }
             try {
                 controller.abort("timeout");
             } catch (error) {
                 console.error(`Failed to abort timed-out function call "${readProp(funcCall, "name")}":`, error);
             }
         }, FUNCTION_RESPONSE_TIMEOUT_MS);
+        if (checkAbortedOrCancelled(signal)) {
+            return null;
+        }
         const sendPostRequest = api.sendPostRequest;
+        if (checkAbortedOrCancelled(signal)) {
+            return null;
+        }
         if (typeof sendPostRequest !== "function") {
             throw new Error("Function simulator client is unavailable");
         }
-        signal = controller.signal;
-        return {
-            result: await sendPostRequest.call(
-                api,
-                api.frUrl,
-                {
-                    objective: "fr_generate",
-                    session_id: sessionId,
-                    functionName: funcCall.name,
-                    functionArgs: funcCall.args,
-                },
-                { signal }
-            ),
-        };
+        const frUrl = api.frUrl;
+        const functionName = funcCall.name;
+        const functionArgs = funcCall.args;
+        if (checkAbortedOrCancelled(signal)) {
+            return null;
+        }
+        const result = await sendPostRequest.call(
+            api,
+            frUrl,
+            {
+                objective: "fr_generate",
+                session_id: sessionId,
+                functionName,
+                functionArgs,
+            },
+            { signal }
+        );
+        if (readCancelState(signal).cancelled) {
+            return null;
+        }
+        return { result };
     } catch (error) {
         const activeSignal = signal ?? readProp(controller, "signal");
-        const reason = readProp(activeSignal, "reason");
-        if (
-            readProp(call, "cancelled") ||
-            reason === "cancelled" ||
-            reason === "disconnected" ||
-            reason === "replaced"
-        ) {
+        const { cancelled, reason } = readCancelState(activeSignal);
+        if (cancelled) {
             return null;
         }
         const message =
