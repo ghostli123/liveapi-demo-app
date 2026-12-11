@@ -37372,3 +37372,458 @@ test("LiveAudioOutputManager.playAudioChunk() and clear() re-check close, resume
         process.off("unhandledRejection", onUnhandled);
     }
 });
+
+test("LiveAudioOutputManager._initializeAudioContext() stale teardown and onprocessorerror re-check lifecycle ownership", async () => {
+    const unhandled = [];
+    const onUnhandled = (err) => unhandled.push(err);
+    process.on("unhandledRejection", onUnhandled);
+    try {
+        const makeEnv = ({ pendingAddModule = true } = {}) => {
+            let ctxSeq = 0;
+            const createdContexts = [];
+            const createdNodes = [];
+            const g = loadScript("live-media-manager.js", ["LiveAudioOutputManager"], {
+                AudioContext: class {
+                    constructor() {
+                        this.id = ++ctxSeq;
+                        this.state = "running";
+                        this.destination = {};
+                        this.closeCalls = 0;
+                        this.audioWorklet = {
+                            addModule: () => (pendingAddModule ? new Promise(() => {}) : Promise.resolve()),
+                        };
+                        createdContexts.push(this);
+                    }
+                    close() {
+                        this.closeCalls++;
+                        this.state = "closing";
+                        return Promise.resolve();
+                    }
+                },
+                AudioWorkletNode: class {
+                    constructor() {
+                        this.port = { onmessage: null, postMessage() {} };
+                        this.disconnected = false;
+                        createdNodes.push(this);
+                    }
+                    connect() {}
+                    disconnect() {
+                        this.disconnected = true;
+                    }
+                },
+                console: { log() {}, warn() {}, error() {} },
+            });
+            const mgr = new g.LiveAudioOutputManager();
+            return { mgr, createdContexts, createdNodes };
+        };
+
+        // 1. Re-entrant resume() inside stale workletNode.disconnect() preserves replacement audioContext/ready
+        //    and closes oldCtx (with async "closing" state) only once.
+        {
+            const { mgr, createdContexts } = makeEnv();
+            let oldCtxCloseCount = 0;
+            const oldCtx = {
+                state: "running",
+                close() {
+                    oldCtxCloseCount++;
+                    this.state = "closing";
+                    return Promise.resolve();
+                },
+            };
+            mgr.audioContext = oldCtx;
+            mgr.ready = null;
+            mgr.workletNode = {
+                port: { postMessage() {} },
+                disconnect() {
+                    mgr.resume();
+                },
+            };
+
+            const result = mgr._initializeAudioContext();
+            assert.equal(createdContexts.length, 1);
+            assert.equal(mgr.audioContext, createdContexts[0]);
+            assert.notEqual(mgr.ready, null);
+            assert.equal(oldCtxCloseCount, 1);
+            await assert.rejects(() => result.ready, /superseded/);
+        }
+
+        // 2. Re-entrant resume() inside this.workletNode getter aborts before touching replacement state.
+        {
+            const { mgr, createdContexts } = makeEnv();
+            let triggered = false;
+            let storedNode = null;
+            Object.defineProperty(mgr, "workletNode", {
+                configurable: true,
+                get() {
+                    if (!triggered) {
+                        triggered = true;
+                        mgr.resume();
+                    }
+                    return storedNode;
+                },
+                set(v) {
+                    storedNode = v;
+                },
+            });
+
+            const result = mgr._initializeAudioContext();
+            assert.equal(createdContexts.length, 1);
+            assert.equal(mgr.audioContext, createdContexts[0]);
+            await assert.rejects(() => result.ready, /superseded/);
+        }
+
+        // 3. Re-entrant close() during stale workletNode.disconnect() when audioContext was temporarily hidden
+        //    from close() still closes oldCtx once without wiping a replacement or building a new AudioContext.
+        {
+            const { mgr, createdContexts } = makeEnv();
+            let oldCtxCloseCount = 0;
+            const oldCtx = {
+                state: "running",
+                close() {
+                    oldCtxCloseCount++;
+                    this.state = "closed";
+                    return Promise.resolve();
+                },
+            };
+            mgr.audioContext = oldCtx;
+            mgr.ready = null;
+            mgr.workletNode = {
+                port: { postMessage() {} },
+                disconnect() {
+                    // Close with explicit null audioContext so close() bumps count without closing oldCtx.
+                    mgr.close(null, null);
+                },
+            };
+            const result = mgr._initializeAudioContext();
+            assert.equal(createdContexts.length, 0);
+            assert.equal(mgr.audioContext, null);
+            assert.equal(oldCtxCloseCount, 1);
+            await assert.rejects(() => result.ready, /superseded/);
+        }
+
+        // 4. workletNode.onprocessorerror does not fall back to prototype.processorFailed when an overriding
+        //    processorFailed calls resume() (without close()) and throws.
+        {
+            const { mgr, createdNodes } = makeEnv({ pendingAddModule: false });
+            const errors = [];
+            mgr.onPlayerError = (msg) => errors.push(msg);
+            const node = await mgr.initializeAudioContext();
+            assert.equal(createdNodes.length, 1);
+            mgr.processorFailed = function () {
+                this.resume();
+                throw new Error("override boom after resume");
+            };
+            node.onprocessorerror({ type: "processorerror" });
+            assert.equal(node.disconnected, false);
+            assert.equal(mgr.workletNode, node);
+            assert.deepEqual(errors, []);
+        }
+
+        // 5. workletNode.onprocessorerror still falls back to prototype.processorFailed when an override throws
+        //    without changing close/resume/init/crash lifecycle counters.
+        {
+            const { mgr } = makeEnv({ pendingAddModule: false });
+            const errors = [];
+            mgr.onPlayerError = (msg) => errors.push(msg);
+            const node = await mgr.initializeAudioContext();
+            mgr.processorFailed = () => {
+                throw new Error("plain override boom");
+            };
+            node.onprocessorerror({ type: "processorerror" });
+            assert.equal(node.disconnected, true);
+            assert.equal(mgr.workletNode, null);
+            assert.equal(errors.length, 1);
+        }
+
+        await new Promise((r) => setTimeout(r, 0));
+        assert.deepEqual(unhandled, []);
+    } finally {
+        process.off("unhandledRejection", onUnhandled);
+    }
+});
+
+test("LiveAudioInputManager.connectMicrophone() frozen pre-wiring checks and G3RtcWebRtcManager stats polling / completeSession() ownership", async () => {
+    const unhandled = [];
+    const onUnhandled = (err) => unhandled.push(err);
+    process.on("unhandledRejection", onUnhandled);
+    try {
+        const makeAudioTrack = () => ({
+            kind: "audio",
+            readyState: "live",
+            stop() {
+                this.readyState = "ended";
+            },
+            addEventListener() {},
+        });
+        const makeStream = (track) => ({
+            getTracks: () => [track],
+            getAudioTracks: () => [track],
+        });
+
+        // 1. LiveAudioInputManager.connectMicrophone(): disconnectMicrophone() during getUserMedia() on
+        //    non-writable generation (resolve) and frozen instance (reject) settles cleanly and stops tracks.
+        {
+            const d1 = Promise.withResolvers();
+            const d2 = Promise.withResolvers();
+            let gumCalls = 0;
+            const closedContexts = [];
+            const g = loadScript("live-media-manager.js", ["LiveAudioInputManager"], {
+                AudioContext: class {
+                    constructor() {
+                        this.state = "running";
+                        this.audioWorklet = { addModule: async () => {} };
+                    }
+                    close() {
+                        closedContexts.push(this);
+                        this.state = "closed";
+                        return Promise.resolve();
+                    }
+                },
+                navigator: {
+                    mediaDevices: {
+                        getUserMedia: () => (++gumCalls === 1 ? d1.promise : d2.promise),
+                    },
+                },
+                console: { log() {}, warn() {}, error() {} },
+            });
+
+            const mic1 = new g.LiveAudioInputManager();
+            Object.defineProperty(mic1, "generation", { configurable: true, writable: false, value: 0 });
+            const p1 = mic1.connectMicrophone();
+            mic1.disconnectMicrophone();
+            const track1 = makeAudioTrack();
+            d1.resolve(makeStream(track1));
+            await assert.doesNotReject(() => p1);
+            assert.equal(track1.readyState, "ended");
+
+            const mic2 = new g.LiveAudioInputManager();
+            const p2 = mic2.connectMicrophone();
+            Object.freeze(mic2);
+            mic2.disconnectMicrophone();
+            d2.reject(new Error("NotAllowedError"));
+            await assert.doesNotReject(() => p2);
+            assert.equal(closedContexts.length, 2);
+        }
+
+        // 2. LiveAudioInputManager.connectMicrophone(): disconnectMicrophone() during addModule() on
+        //    non-writable generation (both resolve and reject) settles cleanly and stops tracks.
+        for (const outcome of ["resolve", "reject"]) {
+            const modStarted = Promise.withResolvers();
+            const modDeferred = Promise.withResolvers();
+            const track = makeAudioTrack();
+            const g = loadScript("live-media-manager.js", ["LiveAudioInputManager"], {
+                AudioContext: class {
+                    constructor() {
+                        this.state = "running";
+                        this.audioWorklet = {
+                            addModule: () => {
+                                modStarted.resolve();
+                                return modDeferred.promise;
+                            },
+                        };
+                    }
+                    close() {
+                        this.state = "closed";
+                        return Promise.resolve();
+                    }
+                },
+                navigator: {
+                    mediaDevices: {
+                        getUserMedia: async () => makeStream(track),
+                    },
+                },
+                console: { log() {}, warn() {}, error() {} },
+            });
+            const mic = new g.LiveAudioInputManager();
+            Object.defineProperty(mic, "generation", { configurable: true, writable: false, value: 0 });
+            const p = mic.connectMicrophone();
+            await modStarted.promise;
+            mic.disconnectMicrophone();
+            if (outcome === "resolve") {
+                modDeferred.resolve();
+            } else {
+                modDeferred.reject(new Error("addModule fail after disconnect"));
+            }
+            await assert.doesNotReject(() => p, `addModule outcome=${outcome}`);
+            assert.equal(track.readyState, "ended", `addModule outcome=${outcome}`);
+        }
+
+        // 3. Re-entrant disconnectMicrophone() inside this.deviceId getter returns cleanly without calling getUserMedia().
+        {
+            let gumCalls = 0;
+            const closedContexts = [];
+            const g = loadScript("live-media-manager.js", ["LiveAudioInputManager"], {
+                AudioContext: class {
+                    constructor() {
+                        this.state = "running";
+                        this.audioWorklet = { addModule: async () => {} };
+                    }
+                    close() {
+                        closedContexts.push(this);
+                        this.state = "closed";
+                        return Promise.resolve();
+                    }
+                },
+                navigator: {
+                    mediaDevices: {
+                        getUserMedia: async () => {
+                            gumCalls++;
+                            return makeStream(makeAudioTrack());
+                        },
+                    },
+                },
+                console: { log() {}, warn() {}, error() {} },
+            });
+            const mic = new g.LiveAudioInputManager();
+            Object.defineProperty(mic, "deviceId", {
+                configurable: true,
+                get() {
+                    mic.disconnectMicrophone();
+                    return "dev-1";
+                },
+            });
+            await assert.doesNotReject(() => mic.connectMicrophone());
+            assert.equal(gumCalls, 0);
+            assert.equal(closedContexts.length, 1);
+        }
+
+        // 4. G3RtcWebRtcManager.startStatsPolling() tick aborts before writing stale counters or DOM
+        //    after re-entrant close() inside getElementById("download-speed") or counter accessors.
+        for (const trigger of ["getElementById", "downloadSetter", "lastBytesReceived"]) {
+            let tickFn = null;
+            const dom = {
+                "download-speed": { textContent: "0" },
+                "upload-speed": { textContent: "0" },
+                "webrtc-fps": { textContent: "--" },
+                "webrtc-packet-loss": { textContent: "0" },
+            };
+            let rtc;
+            const g = loadScript("live-media-manager.js", ["G3RtcWebRtcManager"], {
+                setInterval: (fn) => {
+                    tickFn = fn;
+                    return 1;
+                },
+                clearInterval() {},
+                performance: { now: () => 5000 },
+                document: {
+                    getElementById: (id) => {
+                        if (trigger === "getElementById" && id === "download-speed" && rtc && rtc.pc) {
+                            rtc.close();
+                        }
+                        return dom[id] || null;
+                    },
+                },
+                console: { log() {}, warn() {}, error() {} },
+            });
+            if (trigger === "downloadSetter") {
+                let storedText = "0";
+                Object.defineProperty(dom["download-speed"], "textContent", {
+                    configurable: true,
+                    get() {
+                        return storedText;
+                    },
+                    set(v) {
+                        storedText = v;
+                        if (rtc && rtc.pc) rtc.close();
+                    },
+                });
+            }
+            rtc = new g.G3RtcWebRtcManager(null);
+            rtc.pc = {
+                getStats: async () =>
+                    new Map([
+                        [
+                            "in",
+                            {
+                                type: "inbound-rtp",
+                                kind: "video",
+                                bytesReceived: 2048,
+                                packetsLost: 7,
+                                framesPerSecond: 30,
+                            },
+                        ],
+                        ["out", { type: "outbound-rtp", bytesSent: 1024 }],
+                    ]),
+                close() {},
+            };
+            rtc.startStatsPolling();
+            if (trigger === "lastBytesReceived") {
+                let stored = 0;
+                Object.defineProperty(rtc, "lastBytesReceived", {
+                    configurable: true,
+                    get() {
+                        rtc.close();
+                        return stored;
+                    },
+                    set(v) {
+                        stored = v;
+                    },
+                });
+            }
+            await tickFn();
+            assert.equal(dom["webrtc-fps"].textContent, "--", `${trigger}: #webrtc-fps must stay reset`);
+            assert.equal(dom["webrtc-packet-loss"].textContent, "0", `${trigger}: #webrtc-packet-loss must stay reset`);
+            if (trigger === "getElementById" || trigger === "lastBytesReceived") {
+                assert.equal(dom["download-speed"].textContent, "0", `${trigger}: #download-speed must not be written`);
+            }
+            assert.equal(dom["upload-speed"].textContent, "0", `${trigger}: #upload-speed must not be written`);
+        }
+
+        // 5. G3RtcWebRtcManager.completeSession() preserves a replacement pc's live statsInterval when pc is
+        //    swapped and startStatsPolling() is started without close() before hasConnected throws or setTimeout runs.
+        for (const phase of ["hasConnectedThrow", "setTimeoutSwap"]) {
+            const activeIntervals = new Set();
+            let nextIntId = 1;
+            const pc1 = { connectionState: "connecting", setRemoteDescription: async () => {} };
+            const pc2 = { connectionState: "connected", setRemoteDescription: async () => {} };
+            let rtc;
+            const g = loadScript("live-media-manager.js", ["G3RtcWebRtcManager"], {
+                setInterval: () => {
+                    const id = nextIntId++;
+                    activeIntervals.add(id);
+                    return id;
+                },
+                clearInterval: (id) => {
+                    activeIntervals.delete(id);
+                },
+                setTimeout: () => {
+                    if (phase === "setTimeoutSwap") {
+                        rtc.pc = pc2;
+                        rtc.startStatsPolling();
+                    }
+                    return 99;
+                },
+                clearTimeout() {},
+                document: { getElementById: () => null },
+                console: { log() {}, warn() {}, error() {} },
+            });
+            rtc = new g.G3RtcWebRtcManager(null);
+            rtc.pc = pc1;
+            if (phase === "hasConnectedThrow") {
+                let reads = 0;
+                Object.defineProperty(rtc, "hasConnected", {
+                    configurable: true,
+                    get() {
+                        reads++;
+                        if (reads === 1) {
+                            rtc.pc = pc2;
+                            rtc.startStatsPolling();
+                            throw new Error("hasConnected boom after replacement");
+                        }
+                        return true;
+                    },
+                });
+                await assert.rejects(() => rtc.completeSession("v=0\r\n"), /hasConnected boom/);
+            } else {
+                await assert.doesNotReject(() => rtc.completeSession("v=0\r\n"));
+            }
+            assert.equal(activeIntervals.size, 1, `${phase}: replacement pc2 statsInterval must remain active`);
+            assert.equal(rtc.statsInterval, 2, `${phase}: rtc.statsInterval must still point to pc2's interval`);
+        }
+
+        await new Promise((r) => setTimeout(r, 0));
+        assert.deepEqual(unhandled, []);
+    } finally {
+        process.off("unhandledRejection", onUnhandled);
+    }
+});

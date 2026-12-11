@@ -1293,32 +1293,69 @@ class LiveAudioOutputManager {
         const existingWorkletNode = hasCachedWorkletNode
             ? staleWorkletNode || null
             : readTeardownField(() => this.workletNode);
-        if (existingWorkletNode) {
-            writeTeardownField(() => {
-                this.workletNode = null;
-            });
-            if (currentAudioContext && readAudioContextState(currentAudioContext) !== "closed") {
-                try {
-                    const port = existingWorkletNode.port;
-                    const postMessage = port ? /** @type {unknown} */ (port.postMessage) : null;
-                    if (typeof postMessage === "function") {
-                        postMessage.call(port, "clear");
-                    }
-                } catch {
-                    // Best effort; the stale worklet node is disconnected below.
-                }
-            }
-            releaseAudioWorkletNode(existingWorkletNode);
+        if (isSuperseded()) {
+            return { ready: rejectedSuperseded(), audioContext: null };
         }
-        if (currentAudioContext) {
+        if (existingWorkletNode || currentAudioContext) {
+            const staleRecord = {
+                audioContext: currentAudioContext,
+                closed: false,
+                workletNode: existingWorkletNode,
+                nodeReleased: false,
+            };
+            const shouldReleaseWorklet =
+                Boolean(existingWorkletNode) && !isAudioOutputWorkletReleased(this, existingWorkletNode);
+            if (shouldReleaseWorklet) {
+                staleRecord.nodeReleased = true;
+                markAudioOutputWorkletReleased(this, existingWorkletNode);
+            }
+            registerAudioOutputInit(this, staleRecord);
             try {
-                this.audioContext = null;
-            } finally {
-                try {
-                    this._closeAudioContext(currentAudioContext);
-                } catch {
-                    closeAudioContext(currentAudioContext, "Error closing audio output context:");
+                if (existingWorkletNode) {
+                    writeTeardownField(() => {
+                        this.workletNode = null;
+                    });
+                    if (shouldReleaseWorklet) {
+                        if (currentAudioContext && readAudioContextState(currentAudioContext) !== "closed") {
+                            try {
+                                const port = existingWorkletNode.port;
+                                const postMessage = port ? /** @type {unknown} */ (port.postMessage) : null;
+                                if (typeof postMessage === "function") {
+                                    postMessage.call(port, "clear");
+                                }
+                            } catch {
+                                // Best effort; the stale worklet node is disconnected below.
+                            }
+                        }
+                        releaseAudioWorkletNode(existingWorkletNode);
+                    }
                 }
+                if (currentAudioContext) {
+                    const closeStaleContext = () => {
+                        if (staleRecord.closed || isAudioOutputContextClosed(this, currentAudioContext)) {
+                            return;
+                        }
+                        staleRecord.closed = true;
+                        markAudioOutputContextClosed(this, currentAudioContext);
+                        try {
+                            this._closeAudioContext(currentAudioContext);
+                        } catch {
+                            closeAudioContext(currentAudioContext, "Error closing audio output context:");
+                        }
+                    };
+                    if (isSuperseded()) {
+                        clearOwnedMediaField(this, "audioContext", currentAudioContext, () => false);
+                        closeStaleContext();
+                        return { ready: rejectedSuperseded(), audioContext: null };
+                    }
+                    try {
+                        this.audioContext = null;
+                    } finally {
+                        closeStaleContext();
+                    }
+                }
+            } finally {
+                unregisterAudioOutputInit(this, staleRecord);
             }
         }
         if (isSuperseded()) {
@@ -1463,6 +1500,9 @@ class LiveAudioOutputManager {
                 workletNode.onprocessorerror = (event) => {
                     const fallback = LiveAudioOutputManager.prototype.processorFailed;
                     const beforeCloseCount = audioOutputCloseCounts.get(this) || 0;
+                    const beforeResumeCount = audioOutputResumeCounts.get(this) || 0;
+                    const beforeInitCount = audioOutputInitCounts.get(this) || 0;
+                    const beforeCrashCount = audioOutputCrashCounts.get(this) || 0;
                     /** @type {unknown} */
                     let called = null;
                     try {
@@ -1473,11 +1513,12 @@ class LiveAudioOutputManager {
                         called = handler;
                         handler.call(this, workletNode, event);
                     } catch {
-                        if (
-                            (audioOutputCloseCounts.get(this) || 0) === beforeCloseCount &&
-                            called !== fallback &&
-                            typeof fallback === "function"
-                        ) {
+                        const lifecycleChanged =
+                            (audioOutputCloseCounts.get(this) || 0) !== beforeCloseCount ||
+                            (audioOutputResumeCounts.get(this) || 0) !== beforeResumeCount ||
+                            (audioOutputInitCounts.get(this) || 0) !== beforeInitCount ||
+                            (audioOutputCrashCounts.get(this) || 0) !== beforeCrashCount;
+                        if (!lifecycleChanged && called !== fallback && typeof fallback === "function") {
                             try {
                                 fallback.call(this, workletNode, event);
                             } catch {
@@ -2274,7 +2315,9 @@ class LiveAudioInputManager {
         // connect still in flight.
         runAudioInputMethod(this, "disconnectMicrophone");
         const disconnectCount = audioInputDisconnectCounts.get(this) || 0;
+        const isDisconnected = () => (audioInputDisconnectCounts.get(this) || 0) !== disconnectCount;
         const generation = this.generation;
+        if (isDisconnected()) return;
         /** @returns {{ ok: true, value: number } | { ok: false, error: unknown }} */
         const readGeneration = () => {
             try {
@@ -2479,7 +2522,7 @@ class LiveAudioInputManager {
             audioContextAttempted = true;
             this.audioContext = audioContext;
         } catch (error) {
-            const disconnectedSince = (audioInputDisconnectCounts.get(this) || 0) !== disconnectCount;
+            const disconnectedSince = isDisconnected();
             const ctxState = readOwnedFieldState(() => this.audioContext, audioContext);
             releaseLocalResources(audioContext, null, {
                 clearAudioContextField: ctxState === "match" || (ctxState === "unreadable" && !disconnectedSince),
@@ -2487,6 +2530,15 @@ class LiveAudioInputManager {
                 audioContextState: ctxState,
             });
             throw error;
+        }
+        if (isDisconnected()) {
+            const ctxState = readOwnedFieldState(() => this.audioContext, audioContext);
+            releaseLocalResources(audioContext, null, {
+                clearAudioContextField: ctxState === "match",
+                clearStreamField: false,
+                audioContextState: ctxState,
+            });
+            return;
         }
 
         let constraints = {
@@ -2498,12 +2550,21 @@ class LiveAudioInputManager {
 
         try {
             const deviceId = this.deviceId;
+            if (isDisconnected()) {
+                const ctxState = readOwnedFieldState(() => this.audioContext, audioContext);
+                releaseLocalResources(audioContext, null, {
+                    clearAudioContextField: ctxState === "match",
+                    clearStreamField: false,
+                    audioContextState: ctxState,
+                });
+                return;
+            }
             if (deviceId) {
                 constraints.audio.deviceId = { exact: deviceId };
             }
             stream = await navigator.mediaDevices.getUserMedia(constraints);
         } catch (error) {
-            const disconnectedSince = (audioInputDisconnectCounts.get(this) || 0) !== disconnectCount;
+            const disconnectedSince = isDisconnected();
             const ctxState = readOwnedFieldState(() => this.audioContext, audioContext);
             releaseLocalResources(audioContext, null, {
                 clearAudioContextField: ctxState === "match" || (ctxState === "unreadable" && !disconnectedSince),
@@ -2512,23 +2573,34 @@ class LiveAudioInputManager {
             });
             // A refusal for a connect that was superseded while the prompt was
             // open isn't reported: the caller would turn off the newer mic.
+            if (disconnectedSince) return;
             const gen = readGeneration();
             if (gen.ok && generation !== gen.value) return;
             throw error;
         }
+        if (isDisconnected()) {
+            const ctxState = readOwnedFieldState(() => this.audioContext, audioContext);
+            releaseLocalResources(audioContext, stream, {
+                clearAudioContextField: ctxState === "match",
+                clearStreamField: false,
+                audioContextState: ctxState,
+            });
+            return;
+        }
         const genAfterMic = readGeneration();
         if (!genAfterMic.ok) {
-            const disconnectedSince = (audioInputDisconnectCounts.get(this) || 0) !== disconnectCount;
+            const disconnectedSince = isDisconnected();
             const ctxState = readOwnedFieldState(() => this.audioContext, audioContext);
             releaseLocalResources(audioContext, stream, {
                 clearAudioContextField: ctxState === "match" || (ctxState === "unreadable" && !disconnectedSince),
                 clearStreamField: false,
                 audioContextState: ctxState,
             });
+            if (disconnectedSince) return;
             throw genAfterMic.error;
         }
-        if (generation !== genAfterMic.value) {
-            const disconnectedSince = (audioInputDisconnectCounts.get(this) || 0) !== disconnectCount;
+        if (generation !== genAfterMic.value || isDisconnected()) {
+            const disconnectedSince = isDisconnected();
             const ctxState = readOwnedFieldState(() => this.audioContext, audioContext);
             releaseLocalResources(audioContext, stream, {
                 clearAudioContextField: ctxState === "match" || (ctxState === "unreadable" && !disconnectedSince),
@@ -2543,7 +2615,7 @@ class LiveAudioInputManager {
             streamAttempted = true;
             this.stream = stream;
         } catch (error) {
-            const disconnectedSince = (audioInputDisconnectCounts.get(this) || 0) !== disconnectCount;
+            const disconnectedSince = isDisconnected();
             const ctxState = readOwnedFieldState(() => this.audioContext, audioContext);
             const streamState = readOwnedFieldState(() => this.stream, stream);
             const peerReplaced = ctxState === "replaced" || streamState === "replaced";
@@ -2557,16 +2629,28 @@ class LiveAudioInputManager {
             });
             throw error;
         }
+        if (isDisconnected()) {
+            releaseIfStillOwned();
+            return;
+        }
         const genAfterStream = readGeneration();
         if (!genAfterStream.ok) {
+            if (isDisconnected()) {
+                releaseIfStillOwned();
+                return;
+            }
             cleanupOnFailure(false);
             throw genAfterStream.error;
         }
-        if (generation !== genAfterStream.value) {
+        if (generation !== genAfterStream.value || isDisconnected()) {
             releaseIfStillOwned();
             return;
         }
         if (readAudioContextState(audioContext) === "closed") {
+            if (isDisconnected()) {
+                releaseIfStillOwned();
+                return;
+            }
             cleanupOnFailure(true);
             throw new Error("Audio context closed during initialization");
         }
@@ -2580,9 +2664,13 @@ class LiveAudioInputManager {
             );
         } catch (error) {
             const gen = readGeneration();
-            if (!gen.ok || generation === gen.value) cleanupOnFailure(gen.ok);
+            if ((!gen.ok || generation === gen.value) && !isDisconnected()) cleanupOnFailure(gen.ok);
             else releaseIfStillOwned();
             throw error;
+        }
+        if (isDisconnected()) {
+            releaseIfStillOwned();
+            return;
         }
         if (endedBeforeAttach) {
             cleanupOnFailure(true);
@@ -2594,6 +2682,10 @@ class LiveAudioInputManager {
         } catch (error) {
             // Superseded: disconnectMicrophone() already released both, and
             // the fields may hold a newer connect's stream.
+            if (isDisconnected()) {
+                releaseIfStillOwned();
+                return;
+            }
             const gen = readGeneration();
             if (gen.ok && generation !== gen.value) {
                 releaseIfStillOwned();
@@ -2602,16 +2694,28 @@ class LiveAudioInputManager {
             cleanupOnFailure(gen.ok);
             throw error;
         }
+        if (isDisconnected()) {
+            releaseIfStillOwned();
+            return;
+        }
         const genAfterModule = readGeneration();
         if (!genAfterModule.ok) {
+            if (isDisconnected()) {
+                releaseIfStillOwned();
+                return;
+            }
             cleanupOnFailure(false);
             throw genAfterModule.error;
         }
-        if (generation !== genAfterModule.value) {
+        if (generation !== genAfterModule.value || isDisconnected()) {
             releaseIfStillOwned();
             return;
         }
         if (readAudioContextState(audioContext) === "closed") {
+            if (isDisconnected()) {
+                releaseIfStillOwned();
+                return;
+            }
             cleanupOnFailure(true);
             throw new Error("Audio context closed during initialization");
         }
@@ -2625,9 +2729,13 @@ class LiveAudioInputManager {
             endedDuringLoad = audioTracks.some((track) => readTrackReadyState(track) === "ended");
         } catch (error) {
             const gen = readGeneration();
-            if (!gen.ok || generation === gen.value) cleanupOnFailure(gen.ok);
+            if ((!gen.ok || generation === gen.value) && !isDisconnected()) cleanupOnFailure(gen.ok);
             else releaseIfStillOwned();
             throw error;
+        }
+        if (isDisconnected()) {
+            releaseIfStillOwned();
+            return;
         }
         if (endedDuringLoad) {
             cleanupOnFailure(true);
@@ -5724,6 +5832,13 @@ const g3RtcStatsStopCounts = new WeakMap();
 const g3RtcStatsStartCounts = new WeakMap();
 
 /**
+ * Tracks the RTCPeerConnection observed when startStatsPolling() began so
+ * completeSession() cleanup never stops a replacement pc's live stats polling.
+ * @type {WeakMap<object, { hasPc: boolean, pc: RTCPeerConnection | null }>}
+ */
+const g3RtcStatsOwnerPcs = new WeakMap();
+
+/**
  * Counts clearConnectTimer() runs per G3RtcWebRtcManager so completeSession()
  * can detect re-entrant clearConnectTimer() calls across setTimeout() and
  * connectTimer setter callbacks.
@@ -6599,6 +6714,7 @@ class G3RtcWebRtcManager {
         // the connection already connected or ended during setRemoteDescription.
         runWebRtcTeardownMethod(this, "clearConnectTimer");
         if ((g3RtcCloseCounts.get(this) || 0) !== closeCount || this.pc !== pc) return;
+        const statsStartCountBeforeStart = g3RtcStatsStartCounts.get(this) || 0;
         try {
             const startStatsPolling = this.startStatsPolling;
             if (typeof startStatsPolling === "function") {
@@ -6608,7 +6724,21 @@ class G3RtcWebRtcManager {
             console.warn("[WebRTC] Could not start stats polling:", error);
         }
 
-        const shouldStopOwnedStats = () => (g3RtcCloseCounts.get(this) || 0) === closeCount;
+        const statsStartCountAfterStart = g3RtcStatsStartCounts.get(this) || 0;
+        const statsStopCountAfterStart = g3RtcStatsStopCounts.get(this) || 0;
+        const statsStartedByBuiltIn = statsStartCountAfterStart !== statsStartCountBeforeStart;
+        const shouldStopOwnedStats = () => {
+            if (
+                (g3RtcCloseCounts.get(this) || 0) !== closeCount ||
+                (g3RtcStatsStartCounts.get(this) || 0) !== statsStartCountAfterStart ||
+                (g3RtcStatsStopCounts.get(this) || 0) !== statsStopCountAfterStart
+            ) {
+                return false;
+            }
+            if (!statsStartedByBuiltIn) return true;
+            const owner = g3RtcStatsOwnerPcs.get(this);
+            return !owner || !owner.hasPc || owner.pc === pc;
+        };
 
         try {
             if ((g3RtcCloseCounts.get(this) || 0) !== closeCount || this.pc !== pc) {
@@ -6732,7 +6862,7 @@ class G3RtcWebRtcManager {
                         if (!armRecord.clearedTimers.has(timer)) {
                             clearTimeoutQuietly(timer);
                         }
-                        if ((g3RtcCloseCounts.get(this) || 0) === closeCount && !pcStillMatches()) {
+                        if (shouldStopOwnedStats() && !pcStillMatches()) {
                             runWebRtcTeardownMethod(this, "stopStatsPolling");
                         }
                         return;
@@ -6746,7 +6876,7 @@ class G3RtcWebRtcManager {
                     }
                     if (!isStillOwned()) {
                         rollbackConnectTimer(timer);
-                        if ((g3RtcCloseCounts.get(this) || 0) === closeCount && !pcStillMatches()) {
+                        if (shouldStopOwnedStats() && !pcStillMatches()) {
                             runWebRtcTeardownMethod(this, "stopStatsPolling");
                         }
                     }
@@ -7348,6 +7478,7 @@ class G3RtcWebRtcManager {
         } catch {
             // Direct callers may install a throwing pc getter; rely on lifecycle counters.
         }
+        g3RtcStatsOwnerPcs.set(this, { hasPc: hasInitialPc, pc: initialPc });
         const isPcChanged = () => {
             if (!hasInitialPc || !initialPc) return false;
             try {
@@ -7416,7 +7547,8 @@ class G3RtcWebRtcManager {
                         const stats = await pc.getStats();
                         // Chrome still delivers stats after close(); a newer session
                         // reset the counters, and a closed one shows nothing.
-                        if (disarmed || !isPollOwned() || this.pc !== pc) return;
+                        const isTickCurrent = () => !disarmed && isPollOwned() && this.pc === pc;
+                        if (!isTickCurrent()) return;
                         let bytesReceived = 0;
                         let hasBytesReceived = false;
                         let bytesSent = 0;
@@ -7471,9 +7603,11 @@ class G3RtcWebRtcManager {
                             });
                         }
 
+                        if (!isTickCurrent()) return;
                         const nowMs = readMediaPerformanceNow();
-                        if (disarmed || !isPollOwned() || this.pc !== pc) return;
+                        if (!isTickCurrent()) return;
                         const lastStatsTimeMs = this.lastStatsTimeMs;
+                        if (!isTickCurrent()) return;
                         const hasFiniteClock =
                             Number.isFinite(nowMs) &&
                             typeof lastStatsTimeMs === "number" &&
@@ -7489,43 +7623,59 @@ class G3RtcWebRtcManager {
                         let downKbps = 0;
                         if (hasBytesReceived && Number.isFinite(bytesReceived)) {
                             if (hasFiniteClock) {
+                                const prevBytesReceived = this.lastBytesReceived;
+                                if (!isTickCurrent()) return;
                                 const candidate =
-                                    Math.max(0, bytesReceived - this.lastBytesReceived) /
+                                    Math.max(0, bytesReceived - prevBytesReceived) /
                                     1024 /
                                     elapsedSec;
                                 if (Number.isFinite(candidate)) downKbps = candidate;
                                 this.lastBytesReceived = bytesReceived;
+                                if (!isTickCurrent()) return;
                             } else if (Number.isFinite(nowMs)) {
                                 this.lastBytesReceived = bytesReceived;
+                                if (!isTickCurrent()) return;
                             }
                         }
 
                         let upKbps = 0;
                         if (hasBytesSent && Number.isFinite(bytesSent)) {
                             if (hasFiniteClock) {
+                                const prevBytesSent = this.lastBytesSent;
+                                if (!isTickCurrent()) return;
                                 const candidate =
-                                    Math.max(0, bytesSent - this.lastBytesSent) /
+                                    Math.max(0, bytesSent - prevBytesSent) /
                                     1024 /
                                     elapsedSec;
                                 if (Number.isFinite(candidate)) upKbps = candidate;
                                 this.lastBytesSent = bytesSent;
+                                if (!isTickCurrent()) return;
                             } else if (Number.isFinite(nowMs)) {
                                 this.lastBytesSent = bytesSent;
+                                if (!isTickCurrent()) return;
                             }
                         }
 
                         if (!Number.isFinite(packetsLost)) packetsLost = 0;
-                        if (Number.isFinite(nowMs)) this.lastStatsTimeMs = nowMs;
+                        if (Number.isFinite(nowMs)) {
+                            this.lastStatsTimeMs = nowMs;
+                            if (!isTickCurrent()) return;
+                        }
 
-                        G3RtcWebRtcManager._setElementText("download-speed", downKbps.toFixed(2));
-                        G3RtcWebRtcManager._setElementText("upload-speed", upKbps.toFixed(2));
+                        G3RtcWebRtcManager._setElementText("download-speed", downKbps.toFixed(2), isTickCurrent);
+                        if (!isTickCurrent()) return;
+                        G3RtcWebRtcManager._setElementText("upload-speed", upKbps.toFixed(2), isTickCurrent);
+                        if (!isTickCurrent()) return;
                         G3RtcWebRtcManager._setElementText(
                             "webrtc-fps",
-                            framesPerSecond !== null ? framesPerSecond.toFixed(1) : "--"
+                            framesPerSecond !== null ? framesPerSecond.toFixed(1) : "--",
+                            isTickCurrent
                         );
+                        if (!isTickCurrent()) return;
                         G3RtcWebRtcManager._setElementText(
                             "webrtc-packet-loss",
-                            String(packetsLost)
+                            String(packetsLost),
+                            isTickCurrent
                         );
                     } catch (err) {
                         console.warn("[WebRTC] stats polling error:", err);
@@ -7783,10 +7933,14 @@ class G3RtcWebRtcManager {
      * Sets a metrics element's textContent when available without throwing on DOM errors.
      * @param {string} id
      * @param {string} text
+     * @param {(() => boolean) | undefined} [shouldWrite]
      */
-    static _setElementText(id, text) {
+    static _setElementText(id, text, shouldWrite) {
         try {
             const el = G3RtcWebRtcManager._getElementById(id);
+            if (typeof shouldWrite === "function" && !shouldWrite()) {
+                return;
+            }
             if (el) {
                 el.textContent = text;
             }
