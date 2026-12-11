@@ -37827,3 +37827,448 @@ test("LiveAudioInputManager.connectMicrophone() frozen pre-wiring checks and G3R
         process.off("unhandledRejection", onUnhandled);
     }
 });
+
+test("LiveAudioInputManager port.onmessage, recordChunk, and callbacks honor disconnectMicrophone ownership across re-entrant and frozen paths", async () => {
+    const unhandled = [];
+    const onUnhandled = (err) => unhandled.push(err);
+    process.on("unhandledRejection", onUnhandled);
+    try {
+        const makeEnv = (extra = {}) => {
+            const createdProcessors = [];
+            const intervals = new Map();
+            let nextIntervalId = 1;
+            const trackListeners = new Map();
+            const g = loadScript("live-media-manager.js", ["LiveAudioInputManager"], {
+                AudioContext: class FakeAudioContext {
+                    constructor() {
+                        this.state = "running";
+                        this.audioWorklet = { addModule: async () => {} };
+                    }
+                    createMediaStreamSource() {
+                        return { connect() {} };
+                    }
+                    close() {
+                        this.state = "closed";
+                        return Promise.resolve();
+                    }
+                },
+                AudioWorkletNode: class FakeAudioWorkletNode {
+                    constructor() {
+                        this.port = { onmessage: null };
+                        this.onprocessorerror = null;
+                        createdProcessors.push(this);
+                    }
+                    disconnect() {}
+                },
+                navigator: {
+                    mediaDevices: {
+                        getUserMedia: async () => {
+                            const track = {
+                                readyState: "live",
+                                stop() {
+                                    this.readyState = "ended";
+                                },
+                                addEventListener(type, fn) {
+                                    if (!trackListeners.has(type)) trackListeners.set(type, []);
+                                    trackListeners.get(type).push(fn);
+                                },
+                            };
+                            return { getAudioTracks: () => [track], getTracks: () => [track] };
+                        },
+                    },
+                },
+                setInterval: (fn) => {
+                    const id = nextIntervalId++;
+                    intervals.set(id, fn);
+                    return id;
+                },
+                clearInterval: (id) => {
+                    intervals.delete(id);
+                },
+                btoa: extra.btoa || ((s) => Buffer.from(s, "binary").toString("base64")),
+                console: { log() {}, warn() {}, error: extra.onError || (() => {}) },
+            });
+            return { g, createdProcessors, intervals, trackListeners };
+        };
+
+        // 1. Frozen manager after disconnectMicrophone(): late port.onmessage, onprocessorerror,
+        //    onTrackEnded, and interval tick must all be ignored.
+        {
+            const { g, createdProcessors, intervals, trackListeners } = makeEnv();
+            const mgr = new g.LiveAudioInputManager();
+            mgr.intervalMs = 20; // maxBufferedSamples = 640
+            let failedCalls = 0;
+            let endedCalls = 0;
+            const sent = [];
+            mgr.onMicrophoneFailed = () => failedCalls++;
+            mgr.onMicrophoneEnded = () => endedCalls++;
+            mgr.onNewAudioRecordingChunk = (b64) => sent.push(b64);
+            await mgr.connectMicrophone();
+            const proc = createdProcessors[0];
+            const savedOnMessage = proc.port.onmessage;
+            const savedOnError = proc.onprocessorerror;
+            const savedTick = intervals.get(mgr.interval);
+            Object.freeze(mgr);
+            mgr.disconnectMicrophone();
+
+            savedOnMessage({ data: new Int16Array([1, 2, 3]) });
+            assert.equal(mgr.pcmData.length, 0, "frozen manager must ignore late queued port.onmessage");
+            savedOnMessage({ data: new Int16Array(700).fill(42) });
+            assert.equal(mgr.pcmData.length, 0, "frozen manager must not buffer large late port.onmessage");
+            assert.equal(sent.length, 0, "frozen manager must not trigger recordChunk on late port.onmessage");
+
+            savedOnError({ message: "late crash" });
+            assert.equal(failedCalls, 0, "frozen manager must ignore late onprocessorerror");
+
+            for (const fn of trackListeners.get("ended") || []) fn();
+            assert.equal(endedCalls, 0, "frozen manager must ignore late onTrackEnded");
+
+            mgr.pcmData.push(100, 200);
+            savedTick();
+            assert.equal(sent.length, 0, "frozen manager must ignore late interval tick");
+        }
+
+        // 2. Re-entrant disconnectMicrophone() inside port.onmessage (samples[0], samples.length,
+        //    this.pcmData getter, and this.recordChunk getter) aborts cleanly without pushing or flushing.
+        for (const trigger of ["samples[0]", "samples.length", "pcmDataGetter", "recordChunkGetter"]) {
+            const { g, createdProcessors } = makeEnv();
+            const mgr = new g.LiveAudioInputManager();
+            mgr.intervalMs = 20; // maxBufferedSamples = 640
+            let recordCalls = 0;
+            if (trigger === "recordChunkGetter") {
+                Object.defineProperty(mgr, "recordChunk", {
+                    configurable: true,
+                    get() {
+                        mgr.disconnectMicrophone();
+                        return () => {
+                            recordCalls++;
+                        };
+                    },
+                });
+            } else {
+                mgr.recordChunk = () => {
+                    recordCalls++;
+                };
+            }
+            await mgr.connectMicrophone();
+            const proc = createdProcessors[0];
+            const savedOnMessage = proc.port.onmessage;
+
+            if (trigger === "samples[0]") {
+                mgr.pcmData = new Array(640).fill(1);
+                const samples = {
+                    length: 1,
+                    get 0() {
+                        mgr.disconnectMicrophone();
+                        return 99;
+                    },
+                };
+                savedOnMessage({ data: samples });
+            } else if (trigger === "samples.length") {
+                const samples = {
+                    get length() {
+                        mgr.disconnectMicrophone();
+                        return 700;
+                    },
+                };
+                savedOnMessage({ data: samples });
+            } else if (trigger === "pcmDataGetter") {
+                let backing = new Array(640).fill(1);
+                Object.defineProperty(mgr, "pcmData", {
+                    configurable: true,
+                    get() {
+                        mgr.disconnectMicrophone();
+                        return backing;
+                    },
+                    set(v) {
+                        backing = v;
+                    },
+                });
+                savedOnMessage({ data: new Int16Array([7, 8]) });
+            } else {
+                mgr.pcmData = new Array(640).fill(1);
+                savedOnMessage({ data: new Int16Array([5]) });
+            }
+            assert.equal(recordCalls, 0, `${trigger}: re-entrant disconnect must abort backstop recordChunk`);
+            assert.equal(mgr.pcmData.length, 0, `${trigger}: pcmData must stay cleared after disconnect`);
+        }
+
+        // 3. Re-entrant disconnectMicrophone() inside recordChunk() (pcmData getter/setter, sample getter,
+        //    btoa, newAudioRecording getter, onNewAudioRecordingChunk getter) aborts before delivering stale audio.
+        for (const trigger of [
+            "pcmDataGetter",
+            "pcmDataSetter",
+            "sampleGetter",
+            "btoa",
+            "newAudioRecordingGetter",
+            "onNewAudioRecordingChunkGetter",
+        ]) {
+            let mgr;
+            const sent = [];
+            const { g } = makeEnv({
+                btoa: (s) => {
+                    if (trigger === "btoa") mgr.disconnectMicrophone();
+                    return Buffer.from(s, "binary").toString("base64");
+                },
+            });
+            mgr = new g.LiveAudioInputManager();
+            mgr.onNewAudioRecordingChunk = (b64) => sent.push(b64);
+
+            if (trigger === "pcmDataGetter") {
+                let backing = [1234];
+                Object.defineProperty(mgr, "pcmData", {
+                    configurable: true,
+                    get() {
+                        mgr.disconnectMicrophone();
+                        return backing;
+                    },
+                    set(v) {
+                        backing = v;
+                    },
+                });
+            } else if (trigger === "pcmDataSetter") {
+                let backing = [1234];
+                let setCalls = 0;
+                Object.defineProperty(mgr, "pcmData", {
+                    configurable: true,
+                    get() {
+                        return backing;
+                    },
+                    set(v) {
+                        backing = v;
+                        setCalls++;
+                        if (setCalls === 1) mgr.disconnectMicrophone();
+                    },
+                });
+            } else if (trigger === "sampleGetter") {
+                const hostile = [0];
+                Object.defineProperty(hostile, 0, {
+                    configurable: true,
+                    enumerable: true,
+                    get() {
+                        mgr.disconnectMicrophone();
+                        return 1234;
+                    },
+                });
+                mgr.pcmData = hostile;
+            } else if (trigger === "newAudioRecordingGetter") {
+                mgr.pcmData = [1234];
+                Object.defineProperty(mgr, "newAudioRecording", {
+                    configurable: true,
+                    get() {
+                        mgr.disconnectMicrophone();
+                        return (b64) => sent.push(b64);
+                    },
+                });
+            } else if (trigger === "onNewAudioRecordingChunkGetter") {
+                mgr.pcmData = [1234];
+                Object.defineProperty(mgr, "onNewAudioRecordingChunk", {
+                    configurable: true,
+                    get() {
+                        mgr.disconnectMicrophone();
+                        return (b64) => sent.push(b64);
+                    },
+                });
+            } else {
+                mgr.pcmData = [1234];
+            }
+
+            mgr.recordChunk();
+            assert.deepEqual(sent, [], `${trigger}: stale audio must not be delivered after re-entrant disconnect`);
+        }
+
+        // 4. Healthy path still delivers buffered audio and allows onNewAudioRecordingChunk to disconnect.
+        {
+            const { g, createdProcessors } = makeEnv();
+            const mgr = new g.LiveAudioInputManager();
+            mgr.intervalMs = 20;
+            const sent = [];
+            mgr.onNewAudioRecordingChunk = (b64) => {
+                sent.push(b64);
+                mgr.disconnectMicrophone();
+            };
+            await mgr.connectMicrophone();
+            createdProcessors[0].port.onmessage({ data: new Int16Array(640).fill(100) });
+            assert.equal(sent.length, 1, "healthy backstop flush must still deliver audio");
+        }
+
+        await new Promise((r) => setTimeout(r, 0));
+        assert.deepEqual(unhandled, []);
+    } finally {
+        process.off("unhandledRejection", onUnhandled);
+    }
+});
+
+test("LiveFrameSource captureFrameB64, newFrame, and frame interval honor detach and re-attach ownership across re-entrant and frozen paths", async () => {
+    const unhandled = [];
+    const onUnhandled = (err) => unhandled.push(err);
+    process.on("unhandledRejection", onUnhandled);
+    try {
+        const makeEnv = (onError = () => {}) => {
+            const intervals = new Map();
+            let nextId = 1;
+            const g = loadScript("live-media-manager.js", ["LiveVideoManager", "LiveScreenManager"], {
+                setInterval: (fn) => {
+                    const id = nextId++;
+                    intervals.set(id, fn);
+                    return id;
+                },
+                clearInterval: (id) => {
+                    intervals.delete(id);
+                },
+                console: { log() {}, warn() {}, error: onError },
+            });
+            return { g, intervals };
+        };
+
+        const makeStream = () => {
+            const track = {
+                readyState: "live",
+                stop() {
+                    this.readyState = "ended";
+                },
+                addEventListener() {},
+            };
+            return { getVideoTracks: () => [track], getTracks: () => [track] };
+        };
+
+        // 1. Frozen LiveVideoManager after stopWebcam(): late interval tick must not call newFrame / onNewFrame.
+        {
+            const { g, intervals } = makeEnv();
+            const video = { videoWidth: 320, videoHeight: 240, srcObject: null };
+            const canvas = {
+                width: 0,
+                height: 0,
+                getContext: () => ({ drawImage() {} }),
+                toDataURL: () => "data:image/jpeg;base64,QUFB",
+            };
+            const cam = new g.LiveVideoManager(video, canvas);
+            const frames = [];
+            cam.onNewFrame = (b64) => frames.push(b64);
+            cam._attach(makeStream(), true);
+            const savedTick = intervals.get(cam.interval);
+            Object.freeze(cam);
+            cam.stopWebcam();
+            savedTick();
+            assert.deepEqual(frames, [], "frozen LiveFrameSource must ignore late interval tick after detach");
+        }
+
+        // 2. Re-entrant _detach() or replacement _attach() inside captureFrameB64() aborts before returning stale JPEG.
+        for (const mode of ["detach", "reattach"]) {
+            for (const trigger of ["videoWidth", "drawImage", "toDataURL", "toDataURLThrow"]) {
+                const errors = [];
+                const { g } = makeEnv((...args) => errors.push(args));
+                const frames = [];
+                let cam;
+                const mutate = () => {
+                    if (mode === "detach") {
+                        cam.stopWebcam();
+                    } else {
+                        cam._attach(makeStream(), false);
+                    }
+                };
+                const video = {
+                    srcObject: null,
+                    get videoWidth() {
+                        if (trigger === "videoWidth") mutate();
+                        return 320;
+                    },
+                    videoHeight: 240,
+                };
+                const ctx = {
+                    drawImage() {
+                        if (trigger === "drawImage") mutate();
+                    },
+                };
+                const canvas = {
+                    width: 0,
+                    height: 0,
+                    getContext: () => ctx,
+                    toDataURL() {
+                        if (trigger === "toDataURL") mutate();
+                        if (trigger === "toDataURLThrow") {
+                            mutate();
+                            throw new Error("stale toDataURL boom");
+                        }
+                        return "data:image/jpeg;base64,QUFB";
+                    },
+                };
+                cam = new g.LiveVideoManager(video, canvas);
+                cam.onNewFrame = (b64) => frames.push(b64);
+                cam._attach(makeStream(), false);
+
+                assert.equal(cam.captureFrameB64(), "", `${mode}/${trigger}: captureFrameB64 must return empty string`);
+                assert.deepEqual(errors, [], `${mode}/${trigger}: must not log stale error after ${mode}`);
+                // Re-attach for newFrame() test too.
+                cam._attach(makeStream(), false);
+                cam.newFrame();
+                assert.deepEqual(frames, [], `${mode}/${trigger}: newFrame must not emit stale frame`);
+            }
+        }
+
+        // 3. Re-entrant _detach() inside captureFrameB64 override, onNewFrame getter, or rejected thenable return.
+        for (const trigger of ["captureOverride", "captureOverrideReject", "onNewFrameGetter"]) {
+            const errors = [];
+            const { g } = makeEnv((...args) => errors.push(args));
+            const frames = [];
+            const video = { videoWidth: 320, videoHeight: 240, srcObject: null };
+            const canvas = {
+                width: 0,
+                height: 0,
+                getContext: () => ({ drawImage() {} }),
+                toDataURL: () => "data:image/jpeg;base64,QUFB",
+            };
+            const screen = new g.LiveScreenManager(video, canvas);
+            screen._attach(makeStream(), false);
+            if (trigger === "captureOverride") {
+                screen.onNewFrame = (b64) => frames.push(b64);
+                screen.captureFrameB64 = () => {
+                    screen.stopCapture();
+                    return "QUFB";
+                };
+            } else if (trigger === "captureOverrideReject") {
+                screen.onNewFrame = (b64) => frames.push(b64);
+                screen.captureFrameB64 = () => {
+                    screen.stopCapture();
+                    return Promise.reject(new Error("late async capture boom"));
+                };
+            } else {
+                Object.defineProperty(screen, "onNewFrame", {
+                    configurable: true,
+                    get() {
+                        screen.stopCapture();
+                        return (b64) => frames.push(b64);
+                    },
+                });
+            }
+            screen.newFrame();
+            await new Promise((r) => setTimeout(r, 0));
+            assert.deepEqual(frames, [], `${trigger}: stale frame must not reach onNewFrame`);
+            assert.deepEqual(errors, [], `${trigger}: stale capture error must be suppressed`);
+        }
+
+        // 4. Healthy captureFrameB64() and newFrame() still emit frames.
+        {
+            const { g } = makeEnv();
+            const frames = [];
+            const video = { videoWidth: 320, videoHeight: 240, srcObject: null };
+            const canvas = {
+                width: 0,
+                height: 0,
+                getContext: () => ({ drawImage() {} }),
+                toDataURL: () => "data:image/jpeg;base64,QUFB",
+            };
+            const cam = new g.LiveVideoManager(video, canvas);
+            cam.onNewFrame = (b64) => frames.push(b64);
+            cam._attach(makeStream(), false);
+            cam.newFrame();
+            assert.deepEqual(frames, ["QUFB"]);
+            cam.stopWebcam();
+        }
+
+        await new Promise((r) => setTimeout(r, 0));
+        assert.deepEqual(unhandled, []);
+    } finally {
+        process.off("unhandledRejection", onUnhandled);
+    }
+});

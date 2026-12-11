@@ -2773,9 +2773,11 @@ class LiveAudioInputManager {
             // A worklet that throws is stopped by the browser and sends nothing
             // more, with the mic still on.
             processor.onprocessorerror = (event) => {
-                if (readTeardownField(() => this.processor) !== processor) return;
+                if (isDisconnected() || readTeardownField(() => this.processor) !== processor || isDisconnected()) {
+                    return;
+                }
                 console.error("The microphone's audio processor stopped:", event);
-                invokeMediaCallback(this, "onMicrophoneFailed");
+                invokeMediaCallbackIf(this, "onMicrophoneFailed", () => !isDisconnected());
             };
 
             // Listen for messages (the PCM data) from the worklet. These keep
@@ -2783,44 +2785,61 @@ class LiveAudioInputManager {
             // (Chrome: to once a second, once a minute after 5 minutes hidden), so
             // audio the timer hasn't sent within two intervals is sent from here.
             processor.port.onmessage = (event) => {
-                if (readTeardownField(() => this.processor) !== processor) return;
+                if (isDisconnected() || readTeardownField(() => this.processor) !== processor || isDisconnected()) {
+                    return;
+                }
                 let samples;
                 let length;
                 let pcmData;
                 try {
                     samples = event && event.data;
-                    if (!samples || typeof samples !== "object") return;
+                    if (isDisconnected() || !samples || typeof samples !== "object") return;
                     length = samples.length;
-                    if (!Number.isFinite(length) || length <= 0) return;
+                    if (isDisconnected() || !Number.isFinite(length) || length <= 0) return;
                     pcmData = this.pcmData;
-                    if (!isArrayValue(pcmData) || readArrayLength(pcmData) === null) {
+                    if (isDisconnected()) return;
+                    const pcmLen = isArrayValue(pcmData) ? readArrayLength(pcmData) : null;
+                    if (isDisconnected()) return;
+                    if (pcmLen === null) {
                         pcmData = [];
                         this.pcmData = pcmData;
+                        if (isDisconnected()) return;
                     }
                     for (let i = 0; i < length; i++) {
                         const sample = samples[i];
+                        if (isDisconnected()) return;
                         try {
                             pcmData.push(sample);
                         } catch {
+                            if (isDisconnected()) return;
                             const priorLen = readArrayLength(pcmData);
+                            if (isDisconnected()) return;
                             pcmData = priorLen === null ? [sample] : [...copyArrayItems(pcmData, priorLen), sample];
+                            if (isDisconnected()) return;
                             this.pcmData = pcmData;
                         }
+                        if (isDisconnected()) return;
                     }
                 } catch (error) {
+                    if (isDisconnected()) return;
                     console.warn("Ignoring unreadable microphone audio chunk:", error);
                     return;
                 }
+                if (isDisconnected()) return;
                 try {
                     const bufferedLength = readArrayLength(pcmData);
+                    if (isDisconnected()) return;
                     if (bufferedLength === null) {
                         this.pcmData = [];
                         return;
                     }
                     if (bufferedLength >= maxBufferedSamples) {
-                        this.recordChunk();
+                        const recordChunk = this.recordChunk;
+                        if (isDisconnected()) return;
+                        recordChunk.call(this);
                     }
                 } catch (error) {
+                    if (isDisconnected()) return;
                     console.error("Error sending buffered microphone audio chunk:", error);
                 }
             };
@@ -2829,8 +2848,8 @@ class LiveAudioInputManager {
             source.connect(processor);
 
             onTrackEnded(audioTracks, () => {
-                if (readTeardownField(() => this.stream) === stream) {
-                    invokeMediaCallback(this, "onMicrophoneEnded");
+                if (!isDisconnected() && readTeardownField(() => this.stream) === stream && !isDisconnected()) {
+                    invokeMediaCallbackIf(this, "onMicrophoneEnded", () => !isDisconnected());
                 }
             });
 
@@ -2875,7 +2894,8 @@ class LiveAudioInputManager {
             };
 
             const interval = setInterval(() => {
-                invokeMediaCallback(this, "recordChunk");
+                if (isDisconnected()) return;
+                invokeMediaCallbackIf(this, "recordChunk", () => !isDisconnected());
             }, intervalMs);
 
             const genAfterSetInterval = readGeneration();
@@ -2927,11 +2947,20 @@ class LiveAudioInputManager {
     }
 
     newAudioRecording(b64AudioData) {
-        invokeMediaCallback(this, "onNewAudioRecordingChunk", b64AudioData);
+        const disconnectCount = audioInputDisconnectCounts.get(this) || 0;
+        invokeMediaCallbackIf(
+            this,
+            "onNewAudioRecordingChunk",
+            () => (audioInputDisconnectCounts.get(this) || 0) === disconnectCount,
+            b64AudioData
+        );
     }
 
     recordChunk() {
+        const disconnectCount = audioInputDisconnectCounts.get(this) || 0;
+        const isDisconnected = () => (audioInputDisconnectCounts.get(this) || 0) !== disconnectCount;
         const pcmData = readTeardownField(() => this.pcmData);
+        if (isDisconnected()) return;
         if (!pcmData || !isArrayValue(pcmData)) {
             writeTeardownField(() => {
                 this.pcmData = [];
@@ -2939,6 +2968,7 @@ class LiveAudioInputManager {
             return;
         }
         const length = readArrayLength(pcmData);
+        if (isDisconnected()) return;
         if (length === null) {
             writeTeardownField(() => {
                 this.pcmData = [];
@@ -2951,12 +2981,13 @@ class LiveAudioInputManager {
             this.pcmData = [];
             cleared = true;
         });
+        if (isDisconnected()) return;
         /** @type {ArrayBuffer} */
         let buffer;
         try {
             buffer = new ArrayBuffer(length * 2);
         } catch (error) {
-            if (!cleared) {
+            if (!cleared && !isDisconnected()) {
                 writeTeardownField(() => {
                     pcmData.length = 0;
                 });
@@ -2964,21 +2995,27 @@ class LiveAudioInputManager {
             console.error("Error allocating microphone audio buffer:", error);
             return;
         }
+        if (isDisconnected()) return;
         const view = new DataView(buffer);
         for (let i = 0; i < length; i++) {
             try {
                 if (i in pcmData) {
-                    view.setInt16(i * 2, pcmData[i], true);
+                    if (isDisconnected()) return;
+                    const sample = pcmData[i];
+                    if (isDisconnected()) return;
+                    view.setInt16(i * 2, sample, true);
                 }
             } catch {
                 // Leave unreadable sample slot as silence (0).
             }
+            if (isDisconnected()) return;
         }
-        if (!cleared) {
+        if (!cleared && !isDisconnected()) {
             writeTeardownField(() => {
                 pcmData.length = 0;
             });
         }
+        if (isDisconnected()) return;
 
         const uint8Array = new Uint8Array(buffer);
         let binaryString = "";
@@ -2989,7 +3026,8 @@ class LiveAudioInputManager {
         }
 
         const base64 = encodeBinaryStringToBase64(binaryString);
-        invokeMediaCallback(this, "newAudioRecording", base64);
+        if (isDisconnected()) return;
+        invokeMediaCallbackIf(this, "newAudioRecording", () => !isDisconnected(), base64);
     }
 
     /**
@@ -3935,7 +3973,8 @@ class LiveFrameSource {
         };
         try {
             const nextInterval = setInterval(() => {
-                invokeMediaCallback(this, "newFrame");
+                if (!isOwned()) return;
+                invokeMediaCallbackIf(this, "newFrame", isOwned);
             }, intervalMs);
             if (!isOwned()) {
                 clearIntervalQuietly(nextInterval);
@@ -4015,16 +4054,26 @@ class LiveFrameSource {
 
     /** @returns {string} A base64 JPEG of the current frame, or "" if none. */
     captureFrameB64() {
+        const detachCount = frameSourceDetachCounts.get(this) || 0;
+        const attachCount = frameSourceAttachCounts.get(this) || 0;
+        const isSuperseded = () =>
+            (frameSourceDetachCounts.get(this) || 0) !== detachCount ||
+            (frameSourceAttachCounts.get(this) || 0) !== attachCount;
         try {
             const video = this.previewVideoElement;
+            if (isSuperseded()) return "";
             const canvas = this.previewCanvasElement;
+            if (isSuperseded()) return "";
             const ctx = this.ctx;
-            if (!this.stream || !ctx || !canvas || !video) {
+            if (isSuperseded()) return "";
+            if (!this.stream || isSuperseded() || !ctx || !canvas || !video) {
                 return "";
             }
             const videoWidth = video.videoWidth;
+            if (isSuperseded()) return "";
             const videoHeight = video.videoHeight;
             if (
+                isSuperseded() ||
                 !Number.isFinite(videoWidth) ||
                 videoWidth <= 0 ||
                 !Number.isFinite(videoHeight) ||
@@ -4033,11 +4082,11 @@ class LiveFrameSource {
                 return "";
             }
             const drawImage = ctx.drawImage;
-            if (typeof drawImage !== "function") {
+            if (isSuperseded() || typeof drawImage !== "function") {
                 return "";
             }
             const toDataURL = canvas.toDataURL;
-            if (typeof toDataURL !== "function") {
+            if (isSuperseded() || typeof toDataURL !== "function") {
                 return "";
             }
 
@@ -4045,31 +4094,41 @@ class LiveFrameSource {
             const width = Math.max(1, Math.round(videoWidth * scale));
             const height = Math.max(1, Math.round(videoHeight * scale));
             canvas.width = width;
+            if (isSuperseded()) return "";
             canvas.height = height;
+            if (isSuperseded()) return "";
             drawImage.call(ctx, video, 0, 0, width, height);
+            if (isSuperseded()) return "";
             const dataUrl = toDataURL.call(canvas, "image/jpeg", FRAME_JPEG_QUALITY);
-            if (typeof dataUrl !== "string") return "";
+            if (isSuperseded() || typeof dataUrl !== "string") return "";
             const comma = dataUrl.indexOf(",");
             return comma === -1 ? "" : dataUrl.slice(comma + 1).trim();
         } catch (error) {
+            if (isSuperseded()) return "";
             console.error("Error capturing video frame:", error);
             return "";
         }
     }
 
     newFrame() {
+        const detachCount = frameSourceDetachCounts.get(this) || 0;
+        const attachCount = frameSourceAttachCounts.get(this) || 0;
+        const isSuperseded = () =>
+            (frameSourceDetachCounts.get(this) || 0) !== detachCount ||
+            (frameSourceAttachCounts.get(this) || 0) !== attachCount;
         let frameData;
         try {
             const captureFrame = this.captureFrameB64;
-            if (typeof captureFrame !== "function") return;
+            if (isSuperseded() || typeof captureFrame !== "function") return;
             frameData = captureFrame.call(this);
         } catch (error) {
+            if (isSuperseded()) return;
             console.error("Error capturing video frame:", error);
             return;
         }
         if (typeof frameData === "string") {
-            if (frameData) {
-                invokeMediaCallback(this, "onNewFrame", frameData);
+            if (!isSuperseded() && frameData) {
+                invokeMediaCallbackIf(this, "onNewFrame", () => !isSuperseded(), frameData);
             }
             return;
         }
@@ -4078,10 +4137,12 @@ class LiveFrameSource {
                 const then = /** @type {{then?: unknown}} */ (frameData).then;
                 if (typeof then === "function") {
                     then.call(frameData, undefined, (error) => {
+                        if (isSuperseded()) return;
                         console.error("Error capturing video frame:", error);
                     });
                 }
             } catch (error) {
+                if (isSuperseded()) return;
                 console.error("Error capturing video frame:", error);
             }
         }
@@ -4326,6 +4387,41 @@ function invokeMediaCallback(receiver, propertyName, ...args) {
             }
         }
     } catch (error) {
+        logOnce(error);
+    }
+}
+
+/**
+ * Like `invokeMediaCallback()`, but aborts before invoking the callback if
+ * `shouldRun()` becomes false before or while reading `receiver[propertyName]`.
+ * @param {object} receiver
+ * @param {string} propertyName
+ * @param {() => boolean} shouldRun
+ * @param {...*} args
+ */
+function invokeMediaCallbackIf(receiver, propertyName, shouldRun, ...args) {
+    if (!shouldRun()) return;
+    let handled = false;
+    /** @param {unknown} error */
+    const logOnce = (error) => {
+        if (handled) return;
+        handled = true;
+        console.error(`Error in ${propertyName} callback:`, error);
+    };
+    let invoked = false;
+    try {
+        const callback = /** @type {Record<string, unknown>} */ (receiver)[propertyName];
+        if (!shouldRun() || typeof callback !== "function") return;
+        invoked = true;
+        const result = callback.apply(receiver, args);
+        if (result && (typeof result === "object" || typeof result === "function")) {
+            const then = /** @type {{then?: unknown}} */ (result).then;
+            if (typeof then === "function") {
+                then.call(result, undefined, logOnce);
+            }
+        }
+    } catch (error) {
+        if (!invoked && !shouldRun()) return;
         logOnce(error);
     }
 }
