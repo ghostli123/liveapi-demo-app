@@ -2077,6 +2077,7 @@ function isWebRtcTransport(api) {
 
 function handleReceiveResponse(messageResponse) {
     if (!messageResponse || typeof messageResponse !== "object") return;
+    const sessionAtStart = endSessionCount;
     let messageType;
     try {
         messageType = messageResponse.type;
@@ -2086,6 +2087,7 @@ function handleReceiveResponse(messageResponse) {
     }
     switch (messageType) {
         case "SETUP COMPLETE": {
+            if (endSessionCount !== sessionAtStart) break;
             const api = /** @type {GeminiLiveAPI | null | undefined} */ (readProp(AppState, "geminiLiveApi"));
             const transport = isWebRtcTransport(api) ? "WebRTC" : "WebSocket";
             // The server's session ID finds this session in server-side logs.
@@ -2094,10 +2096,13 @@ function handleReceiveResponse(messageResponse) {
             const resolvedModel = readTrimmedString(api, "resolvedModel");
             const model = resolvedModel || readTrimmedString(api, "model") || "unknown model";
             const endPoint = readTrimmedString(api, "endPoint") || "unknown endpoint";
+            if (endSessionCount !== sessionAtStart) break;
             runCleanupStep("report setup complete in chat", () =>
                 newSystemMessage(`Setup complete: ${model} on ${endPoint} over ${transport}${session}.`)
             );
+            if (endSessionCount !== sessionAtStart) break;
             AppUI.setText("server-session-id", sessionId || "--");
+            if (endSessionCount !== sessionAtStart) break;
             startConnectionTimer();
             break;
         }
@@ -3560,24 +3565,58 @@ function deviceErrorReason(err) {
 }
 
 async function startAudioInput() {
+    const sessionAtStart = endSessionCount;
+    const initialMicCount = AppStateAttemptCounts.micAttempt;
     let attempt = 0;
     let attemptCount = 0;
     let hasAttempt = false;
+    const isStale = () =>
+        endSessionCount !== sessionAtStart || isAttemptStale("micAttempt", attempt, attemptCount);
+    const isSuperseded = () =>
+        endSessionCount !== sessionAtStart ||
+        (hasAttempt
+            ? isAttemptSuperseded("micAttempt", attempt, attemptCount)
+            : AppStateAttemptCounts.micAttempt !== initialMicCount + 1);
+    const stopOwnedMic = () => {
+        const expectedMicCount = AppStateAttemptCounts.micAttempt + 1;
+        stopAudioInput();
+        const micBump = AppStateAttemptLastBumped.micAttempt;
+        const postAttempt = micBump && micBump.count === expectedMicCount ? micBump.attempt : undefined;
+        return () => {
+            if (endSessionCount !== sessionAtStart || AppStateAttemptCounts.micAttempt !== expectedMicCount) {
+                return false;
+            }
+            if (postAttempt !== undefined) {
+                if (hasAttempt && postAttempt !== attempt + 1) return false;
+                return !isAttemptSuperseded("micAttempt", postAttempt, expectedMicCount);
+            }
+            return true;
+        };
+    };
     try {
         ({ attempt, count: attemptCount } = nextAttempt("micAttempt"));
         hasAttempt = true;
+        if (isStale()) return false;
         if (!isMicOn()) {
-            stopAudioInput();
-            runCleanupStep("showMicState", () => showMicState(false));
+            if (!isStale()) {
+                const isPostStopOwned = stopOwnedMic();
+                if (isPostStopOwned()) {
+                    runCleanupStep("showMicState", () => showMicState(false));
+                }
+            }
             return false;
         }
+        if (isStale()) return false;
         const deviceId = AppUI.getValue("audioSource") || null;
+        if (isStale()) return false;
         const initialApi = /** @type {GeminiLiveAPI | null | undefined} */ (readProp(AppState, "geminiLiveApi"));
         const webRtcManager = webRtcManagerIfActive(initialApi);
+        if (isStale()) return false;
         /** @type {LiveAudioInputManager | null} */
         let audioInput = null;
         if (webRtcManager) {
             const startMicrophone = webRtcManager.startMicrophone;
+            if (isStale()) return false;
             if (typeof startMicrophone !== "function") {
                 throw new Error("Microphone input is not available");
             }
@@ -3586,51 +3625,71 @@ async function startAudioInput() {
             const currentAudioInput = AppState.liveAudioInputManager;
             audioInput = currentAudioInput;
             const updateAudioInterval = currentAudioInput?.updateAudioInterval;
+            if (isStale()) return false;
             if (!currentAudioInput || typeof updateAudioInterval !== "function") {
                 throw new Error("Microphone input is not available");
             }
             // Switching mics: keep the open WebSocket stream marked active
             // across disconnectMicrophone() and send what the old mic captured.
             if (readProp(currentAudioInput, "processor") && readProp(initialApi, "isSetupComplete")) {
+                if (isStale()) return false;
                 writeAppStateWithFallback("wsAudioStreamActive", true, "set wsAudioStreamActive");
             }
+            if (isStale()) return false;
             runCleanupStep("startAudioInput recordChunk", () => {
                 const recordChunk = currentAudioInput.recordChunk;
                 if (typeof recordChunk === "function") {
                     recordChunk.call(currentAudioInput);
                 }
             });
-            if (isAttemptStale("micAttempt", attempt, attemptCount)) return false;
+            if (isStale()) return false;
             currentAudioInput.deviceId = deviceId;
-            await updateAudioInterval.call(currentAudioInput, AppUI.getValue("audioInterval"));
+            if (isStale()) return false;
+            const audioInterval = AppUI.getValue("audioInterval");
+            if (isStale()) return false;
+            await updateAudioInterval.call(currentAudioInput, audioInterval);
         }
-        if (isAttemptStale("micAttempt", attempt, attemptCount)) return false;
+        if (isStale()) return false;
         if (!isMicOn()) {
-            stopAudioInput();
-            runCleanupStep("showMicState", () => showMicState(false));
+            if (!isStale()) {
+                const isPostStopOwned = stopOwnedMic();
+                if (isPostStopOwned()) {
+                    runCleanupStep("showMicState", () => showMicState(false));
+                }
+            }
             return false;
         }
+        if (isStale()) return false;
         if (
             !webRtcManager &&
             readProp(audioInput, "processor") &&
             readProp(readProp(AppState, "geminiLiveApi"), "isSetupComplete")
         ) {
+            if (isStale()) return false;
             writeAppStateWithFallback("wsAudioStreamActive", true, "set wsAudioStreamActive");
         }
+        if (isStale()) return false;
         const stream = webRtcManager ? readProp(webRtcManager, "micStream") : readProp(audioInput, "stream");
+        if (isStale()) return false;
         startMicLevelMeter(stream);
+        if (isStale()) return false;
         // Device names are only visible once the user has granted access.
         refreshDeviceListsSafely();
-        return true;
+        return !isSuperseded();
     } catch (err) {
-        if (hasAttempt && isAttemptSuperseded("micAttempt", attempt, attemptCount)) return false;
+        if (isSuperseded()) return false;
         console.error("Failed to start microphone:", err);
         // E.g. switching to another mic mid-turn: like turning the mic off,
         // this ends the turn, or it stays open with nothing being sent.
         runCleanupStep("endUserTurn", () => endUserTurn());
-        stopAudioInput();
+        if (isSuperseded()) return false;
+        const isPostStopOwned = stopOwnedMic();
+        if (!isPostStopOwned()) return false;
         runCleanupStep("showMicState", () => showMicState(false));
-        AppUI.showModal(`Could not start the microphone: ${deviceErrorReason(err)}`);
+        if (!isPostStopOwned()) return false;
+        const reason = deviceErrorReason(err);
+        if (!isPostStopOwned()) return false;
+        AppUI.showModal(`Could not start the microphone: ${reason}`);
         return false;
     }
 }
@@ -4606,6 +4665,7 @@ const CONNECTION_ANNOUNCEMENTS = {
     connected: "Connected",
 };
 let lastConnectionAnnouncement = "";
+let appStatusGeneration = 0;
 
 /**
  * Puts a connection change in the status live region for screen readers.
@@ -4622,35 +4682,53 @@ function announceConnectionStatus(status) {
 }
 
 function setAppStatus(status) {
+    const statusGen = ++appStatusGeneration;
+    const sessionAtStart = endSessionCount;
+    const isCurrentStatus = () => appStatusGeneration === statusGen && endSessionCount === sessionAtStart;
     announceConnectionStatus(status);
+    if (!isCurrentStatus()) return;
     AppUI.setHidden("disconnected", true);
+    if (!isCurrentStatus()) return;
     AppUI.setHidden("connecting", true);
+    if (!isCurrentStatus()) return;
     AppUI.setHidden("connected", true);
+    if (!isCurrentStatus()) return;
     AppUI.setHidden("speaking", true);
+    if (!isCurrentStatus()) return;
 
     switch (status) {
         case "disconnected": {
             AppUI.setHidden("disconnected", false);
+            if (!isCurrentStatus()) return;
             AppUI.setDisabled("connectBtn", false);
+            if (!isCurrentStatus()) return;
             AppUI.setDisabled("disconnectBtn", true);
+            if (!isCurrentStatus()) return;
 
             const videoOutputManager = /** @type {LiveVideoOutputManager | null | undefined} */ (
                 readProp(AppState, "liveVideoOutputManager")
             );
+            if (!isCurrentStatus()) return;
             if (videoOutputManager) {
                 try {
                     const getRecordings = videoOutputManager.getRecordings;
+                    if (!isCurrentStatus()) return;
                     const recordings =
                         typeof getRecordings === "function" ? getRecordings.call(videoOutputManager) : [];
+                    if (!isCurrentStatus()) return;
                     const stamp = Date.now();
                     const recordingCount = isArrayValue(recordings) ? arrayLength(recordings) : 0;
+                    if (!isCurrentStatus()) return;
                     if (recordingCount === 1) {
-                        downloadBlob(recordings[0], `received_video_${stamp}.mp4`);
+                        const firstRecording = recordings[0];
+                        if (!isCurrentStatus()) return;
+                        downloadBlob(firstRecording, `received_video_${stamp}.mp4`);
                     } else if (recordingCount > 1) {
                         const doc = globalThis.document ?? null;
                         const createElement = doc ? doc.createElement : null;
                         const urlApi = globalThis.URL ?? null;
                         const createObjectURL = urlApi ? urlApi.createObjectURL : null;
+                        if (!isCurrentStatus()) return;
                         if (
                             doc &&
                             typeof createElement === "function" &&
@@ -4662,14 +4740,31 @@ function setAppStatus(status) {
                             // Not newSystemMessage: collapsing into an earlier such
                             // line would replace its text, links included.
                             const line = addMessageToChat("Saved avatar video:", "system", { doc, createElement });
+                            if (!isCurrentStatus()) return;
                             const appendToLine = line ? line.append : null;
+                            if (!isCurrentStatus()) return;
                             if (line && typeof appendToLine === "function") {
                                 /** @type {((url: string) => void) | null | undefined} */
                                 let revokeObjectURL;
+                                const revokeUrl = (/** @type {string | null} */ blobUrl) => {
+                                    if (!blobUrl) return;
+                                    try {
+                                        if (revokeObjectURL === undefined) {
+                                            const revokeFn = urlApi.revokeObjectURL;
+                                            revokeObjectURL = typeof revokeFn === "function" ? revokeFn : null;
+                                        }
+                                        if (revokeObjectURL) {
+                                            revokeObjectURL.call(urlApi, blobUrl);
+                                        }
+                                    } catch {
+                                        // Ignore revocation errors during cleanup.
+                                    }
+                                };
                                 /** @type {unknown} */
                                 let savedLinks = null;
                                 let savedLinksLoaded = false;
                                 for (let i = 0; i < recordingCount; i++) {
+                                    if (!isCurrentStatus()) break;
                                     /** @type {string | null} */
                                     let url = null;
                                     let appended = false;
@@ -4677,13 +4772,36 @@ function setAppStatus(status) {
                                         const link = /** @type {HTMLAnchorElement | null} */ (
                                             createElement.call(doc, "a")
                                         );
+                                        if (!isCurrentStatus()) break;
                                         if (!link) continue;
-                                        url = createObjectURL.call(urlApi, recordings[i]);
+                                        const chunk = recordings[i];
+                                        if (!isCurrentStatus()) break;
+                                        url = createObjectURL.call(urlApi, chunk);
+                                        if (!isCurrentStatus()) {
+                                            revokeUrl(url);
+                                            break;
+                                        }
                                         link.href = url;
                                         link.download = `received_video_${stamp}_part${i + 1}.mp4`;
                                         link.textContent = `part ${i + 1}`;
+                                        if (!isCurrentStatus()) {
+                                            revokeUrl(url);
+                                            break;
+                                        }
                                         appendToLine.call(line, " ", link);
                                         appended = true;
+                                        if (!isCurrentStatus()) {
+                                            revokeUrl(url);
+                                            try {
+                                                const removeAttribute = link.removeAttribute;
+                                                if (typeof removeAttribute === "function") {
+                                                    removeAttribute.call(link, "href");
+                                                }
+                                            } catch {
+                                                // Ignore link cleanup errors after supersession.
+                                            }
+                                            break;
+                                        }
                                         try {
                                             if (!savedLinksLoaded) {
                                                 savedLinksLoaded = true;
@@ -4730,18 +4848,7 @@ function setAppStatus(status) {
                                         }
                                     } catch (error) {
                                         if (url && !appended) {
-                                            try {
-                                                if (revokeObjectURL === undefined) {
-                                                    const revokeFn = urlApi.revokeObjectURL;
-                                                    revokeObjectURL =
-                                                        typeof revokeFn === "function" ? revokeFn : null;
-                                                }
-                                                if (revokeObjectURL) {
-                                                    revokeObjectURL.call(urlApi, url);
-                                                }
-                                            } catch {
-                                                // Ignore revocation errors during cleanup.
-                                            }
+                                            revokeUrl(url);
                                         }
                                         console.error("Failed to save avatar video:", error);
                                     }
@@ -4752,13 +4859,15 @@ function setAppStatus(status) {
                 } catch (error) {
                     console.error("Failed to save avatar video:", error);
                 } finally {
-                    try {
-                        const clearRecordedChunks = videoOutputManager.clearRecordedChunks;
-                        if (typeof clearRecordedChunks === "function") {
-                            clearRecordedChunks.call(videoOutputManager);
+                    if (isCurrentStatus()) {
+                        try {
+                            const clearRecordedChunks = videoOutputManager.clearRecordedChunks;
+                            if (isCurrentStatus() && typeof clearRecordedChunks === "function") {
+                                clearRecordedChunks.call(videoOutputManager);
+                            }
+                        } catch (error) {
+                            console.error("Failed to clear recorded video chunks:", error);
                         }
-                    } catch (error) {
-                        console.error("Failed to clear recorded video chunks:", error);
                     }
                 }
             }
@@ -4766,13 +4875,17 @@ function setAppStatus(status) {
         }
         case "connecting":
             AppUI.setHidden("connecting", false);
+            if (!isCurrentStatus()) return;
             AppUI.setDisabled("connectBtn", true);
+            if (!isCurrentStatus()) return;
             // Disconnect cancels a connect that is taking too long.
             AppUI.setDisabled("disconnectBtn", false);
             break;
         case "connected":
             AppUI.setHidden("connected", false);
+            if (!isCurrentStatus()) return;
             AppUI.setDisabled("connectBtn", true);
+            if (!isCurrentStatus()) return;
             AppUI.setDisabled("disconnectBtn", false);
             break;
         case "speaking":

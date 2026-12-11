@@ -30650,3 +30650,449 @@ test("handleRecordClick() recorder.onstop suppresses cancelled takes across arra
         assert.deepEqual(dialogs, []);
     }
 });
+
+test("startAudioInput() re-checks session and micAttempt ownership across re-entrant setters, callbacks, and catch cleanup", async () => {
+    // 1. Re-entrant stopAudioInput() inside currentAudioInput.deviceId setter skips updateAudioInterval().
+    {
+        const { context } = loadSession();
+        let updateCalls = 0;
+        context.showMicState(true);
+        context.AppState.geminiLiveApi.transportMode = "websocket";
+        context.AppState.geminiLiveApi.isSetupComplete = true;
+        const audioInput = {
+            processor: null,
+            stream: null,
+            recordChunk() {},
+            disconnectMicrophone() {},
+            async updateAudioInterval() {
+                updateCalls++;
+            },
+        };
+        Object.defineProperty(audioInput, "deviceId", {
+            configurable: true,
+            get() {
+                return null;
+            },
+            set() {
+                context.stopAudioInput();
+                context.showMicState(false);
+            },
+        });
+        context.AppState.liveAudioInputManager = audioInput;
+
+        const ok = await context.startAudioInput();
+        assert.equal(ok, false);
+        assert.equal(updateCalls, 0);
+    }
+
+    // 2. Re-entrant endSession() inside #audioInterval getter or webRtcManager.startMicrophone getter skips starting mic.
+    {
+        const { context, element } = loadSession();
+        let updateCalls = 0;
+        context.showMicState(true);
+        context.AppState.geminiLiveApi.transportMode = "websocket";
+        context.AppState.geminiLiveApi.isSetupComplete = true;
+        context.AppState.liveAudioInputManager = {
+            deviceId: null,
+            recordChunk() {},
+            disconnectMicrophone() {},
+            async updateAudioInterval() {
+                updateCalls++;
+            },
+        };
+        let fired = false;
+        Object.defineProperty(element("audioInterval"), "value", {
+            configurable: true,
+            get() {
+                if (!fired) {
+                    fired = true;
+                    context.endSession();
+                }
+                return "250";
+            },
+            set() {},
+        });
+        assert.equal(await context.startAudioInput(), false);
+        assert.equal(fired, true);
+        assert.equal(updateCalls, 0);
+
+        const rtcApp = loadSession();
+        let rtcStartCalls = 0;
+        rtcApp.context.showMicState(true);
+        rtcApp.context.AppState.geminiLiveApi.transportMode = "webrtc";
+        rtcApp.context.AppState.geminiLiveApi.webRtcManager = {
+            stopMicrophone() {},
+            get startMicrophone() {
+                rtcApp.context.endSession();
+                return async () => {
+                    rtcStartCalls++;
+                };
+            },
+        };
+        assert.equal(await rtcApp.context.startAudioInput(), false);
+        assert.equal(rtcStartCalls, 0);
+    }
+
+    // 3. Catch path: re-entrant stopAudioInput() inside endUserTurn() skips duplicate stopAudioInput(), showMicState(false), and stale modal.
+    {
+        const { context, element } = loadSession();
+        const dialogs = recordDialogs(context);
+        let disconnectCalls = 0;
+        context.showMicState(true);
+        context.AppState.geminiLiveApi.transportMode = "websocket";
+        context.AppState.geminiLiveApi.isSetupComplete = true;
+        context.AppState.userTurnActive = true;
+        context.AppState.geminiLiveApi.sendVoiceActivityMessage = () => {
+            context.stopAudioInput();
+            context.showMicState(true); // Simulate replacement mic already toggled back on.
+            return true;
+        };
+        context.AppState.liveAudioInputManager = {
+            deviceId: null,
+            disconnectMicrophone() {
+                disconnectCalls++;
+            },
+            async updateAudioInterval() {
+                throw new Error("old mic boom");
+            },
+        };
+
+        assert.equal(await context.startAudioInput(), false);
+        assert.equal(disconnectCalls, 1, "only the re-entrant stopAudioInput() disconnected");
+        assert.equal(element("micBtn").hidden, false, "replacement mic state preserved");
+        assert.deepEqual(dialogs, []);
+    }
+
+    // 4. Catch path: replacement mic start (direct AppState.micAttempt++ or frozen-AppState stopAudioInput()) inside disconnectMicrophone()
+    //    preserves replacement mic state and suppresses the stale error modal.
+    for (const mode of ["directAttemptBump", "frozenReentry"]) {
+        const { context, element } = loadSession();
+        const dialogs = recordDialogs(context);
+        let attemptNo = 0;
+        context.showMicState(true);
+        context.AppState.geminiLiveApi.transportMode = "websocket";
+        context.AppState.geminiLiveApi.isSetupComplete = true;
+        context.AppState.liveAudioInputManager = {
+            deviceId: null,
+            disconnectMicrophone() {
+                if (attemptNo === 1) {
+                    attemptNo = 2;
+                    if (mode === "directAttemptBump") {
+                        context.AppState.micAttempt++;
+                    } else {
+                        context.stopAudioInput();
+                    }
+                    context.showMicState(true);
+                }
+            },
+            async updateAudioInterval() {
+                attemptNo = 1;
+                if (mode === "frozenReentry") {
+                    Object.freeze(context.AppState);
+                }
+                throw new Error("old mic boom");
+            },
+        };
+
+        assert.equal(await context.startAudioInput(), false, mode);
+        assert.equal(element("micBtn").hidden, false, `${mode}: replacement mic UI preserved`);
+        assert.deepEqual(dialogs, [], `${mode}: stale error modal suppressed`);
+    }
+
+    // 5. Catch path: re-entrant mic start inside showMicState(false) or err.message getter suppresses stale error modal.
+    for (const trigger of ["showMicState", "errorMessage"]) {
+        const { context, element } = loadSession();
+        const dialogs = recordDialogs(context);
+        let triggered = false;
+        context.showMicState(true);
+        context.AppState.geminiLiveApi.transportMode = "websocket";
+        context.AppState.liveAudioInputManager = {
+            deviceId: null,
+            disconnectMicrophone() {},
+            async updateAudioInterval() {
+                const err = new Error("initial");
+                if (trigger === "errorMessage") {
+                    Object.defineProperty(err, "message", {
+                        configurable: true,
+                        get() {
+                            if (!triggered) {
+                                triggered = true;
+                                context.AppState.micAttempt++;
+                                context.showMicState(true);
+                            }
+                            return "stale boom";
+                        },
+                    });
+                }
+                throw err;
+            },
+        };
+        if (trigger === "showMicState") {
+            let hiddenVal = false;
+            Object.defineProperty(element("micBtn"), "hidden", {
+                configurable: true,
+                get() {
+                    return hiddenVal;
+                },
+                set(v) {
+                    hiddenVal = v;
+                    if (v === true && !triggered) {
+                        triggered = true;
+                        context.AppState.micAttempt++;
+                        hiddenVal = false;
+                    }
+                },
+            });
+        }
+
+        assert.equal(await context.startAudioInput(), false, trigger);
+        assert.equal(triggered, true, `${trigger}: re-entrant trigger ran`);
+        assert.equal(element("micBtn").hidden, false, `${trigger}: replacement mic stays on`);
+        assert.deepEqual(dialogs, [], `${trigger}: stale modal suppressed`);
+    }
+
+    // 6. !isMicOn() early exit: re-entrant replacement mic start inside stopAudioInput() skips trailing showMicState(false).
+    {
+        const { context, element } = loadSession();
+        let restarted = false;
+        context.showMicState(false);
+        context.AppState.geminiLiveApi.transportMode = "websocket";
+        context.AppState.liveAudioInputManager = {
+            disconnectMicrophone() {
+                if (!restarted) {
+                    restarted = true;
+                    context.AppState.micAttempt++;
+                    context.showMicState(true);
+                }
+            },
+        };
+        assert.equal(await context.startAudioInput(), false);
+        assert.equal(restarted, true);
+        assert.equal(element("micBtn").hidden, false);
+        assert.equal(element("micOffBtn").hidden, true);
+    }
+});
+
+test('setAppStatus() and handleReceiveResponse("SETUP COMPLETE") re-check status and session ownership across re-entrant callbacks', () => {
+    // 1. setAppStatus(): re-entrant setAppStatus("connected") inside announceConnectionStatus() is preserved.
+    {
+        const { context, element } = loadSession();
+        let fired = false;
+        const announcer = element("connection-announcer");
+        let announced = "";
+        Object.defineProperty(announcer, "textContent", {
+            configurable: true,
+            get() {
+                return announced;
+            },
+            set(v) {
+                announced = v;
+                if (!fired) {
+                    fired = true;
+                    context.setAppStatus("connected");
+                }
+            },
+        });
+        context.setAppStatus("disconnected");
+        assert.equal(fired, true);
+        assert.equal(element("disconnected").hidden, true);
+        assert.equal(element("connected").hidden, false);
+        assert.equal(element("connectBtn").disabled, true);
+        assert.equal(element("disconnectBtn").disabled, false);
+        assert.equal(announced, "Connected");
+    }
+
+    // 2. setAppStatus("disconnected"): re-entrant setAppStatus("connected") inside videoOutputManager.getRecordings()
+    //    skips saving old links and skips clearRecordedChunks() on the new session.
+    {
+        const { context, element } = loadSession();
+        let clearCalls = 0;
+        context.AppState.liveVideoOutputManager = {
+            getRecordings() {
+                context.setAppStatus("connected");
+                return [{ part: 1 }, { part: 2 }];
+            },
+            clearRecordedChunks() {
+                clearCalls++;
+            },
+        };
+        context.setAppStatus("disconnected");
+        assert.equal(clearCalls, 0);
+        assert.equal(context.ChatState.savedVideoLinks.length, 0);
+        assert.equal(element("connected").hidden, false);
+        assert.equal(element("disconnected").hidden, true);
+    }
+
+    // 3. setAppStatus("disconnected"): re-entrant setAppStatus("connected") inside multi-part createObjectURL()
+    //    and line.append() revokes superseded blob URLs, stops appending links, leaves savedVideoLinks empty, and skips clearRecordedChunks().
+    for (const hook of ["createObjectURL", "appendToLine"]) {
+        const created = [];
+        const revoked = [];
+        let clearCalls = 0;
+        let fired = false;
+        let appRef = null;
+        const app = loadApp({
+            URL: {
+                createObjectURL() {
+                    const url = `blob:part-${created.length + 1}`;
+                    created.push(url);
+                    if (hook === "createObjectURL" && !fired) {
+                        fired = true;
+                        appRef.context.setAppStatus("connected");
+                    }
+                    return url;
+                },
+                revokeObjectURL(url) {
+                    revoked.push(url);
+                },
+            },
+        });
+        appRef = app;
+        const origCreateElement = app.document.createElement;
+        const removedAttrs = [];
+        app.document.createElement = (tag) => {
+            const node = origCreateElement(tag);
+            node.children = [];
+            node.removeAttribute = (name) => {
+                removedAttrs.push([tag, name]);
+                delete node[name];
+            };
+            node.append = (...args) => {
+                node.children.push(...args);
+                if (hook === "appendToLine" && !fired) {
+                    fired = true;
+                    app.context.setAppStatus("connected");
+                }
+            };
+            return node;
+        };
+        app.context.AppState.liveVideoOutputManager = {
+            getRecordings() {
+                return [{ part: 1 }, { part: 2 }];
+            },
+            clearRecordedChunks() {
+                clearCalls++;
+            },
+        };
+        app.context.setAppStatus("disconnected");
+        assert.equal(fired, true, hook);
+        assert.equal(created.length, 1, `${hook}: loop stopped after supersession`);
+        assert.deepEqual(revoked, ["blob:part-1"], `${hook}: superseded blob URL revoked`);
+        if (hook === "appendToLine") {
+            assert.deepEqual(removedAttrs, [["a", "href"]], `${hook}: appended stale link neutralized`);
+        }
+        assert.equal(clearCalls, 0, `${hook}: clearRecordedChunks skipped on replacement session`);
+        assert.equal(app.context.ChatState.savedVideoLinks.length, 0, `${hook}: no stale links tracked`);
+        assert.equal(app.element("connected").hidden, false, `${hook}: connected status preserved`);
+    }
+
+    // 4. setAppStatus("connecting"): re-entrant setAppStatus("disconnected") inside #connecting.hidden setter is preserved.
+    {
+        const { context, element } = loadSession();
+        let hiddenVal = true;
+        let fired = false;
+        Object.defineProperty(element("connecting"), "hidden", {
+            configurable: true,
+            get() {
+                return hiddenVal;
+            },
+            set(v) {
+                hiddenVal = v;
+                if (v === false && !fired) {
+                    fired = true;
+                    context.setAppStatus("disconnected");
+                }
+            },
+        });
+        context.setAppStatus("connecting");
+        assert.equal(fired, true);
+        assert.equal(element("disconnected").hidden, false);
+        assert.equal(element("connecting").hidden, true);
+        assert.equal(element("connectBtn").disabled, false);
+        assert.equal(element("disconnectBtn").disabled, true);
+    }
+
+    // 5. handleReceiveResponse("SETUP COMPLETE"): re-entrant endSession() inside newSystemMessage(),
+    //    #server-session-id setter, or messageResponse.sessionId getter skips stale session ID writes and connectionTimer.
+    {
+        let timerCalls = 0;
+        const { context, element } = loadApp({
+            setInterval: () => {
+                timerCalls++;
+                return 99;
+            },
+            clearInterval() {},
+        });
+        context.AppState.geminiLiveApi = { transportMode: "websocket", model: "m", endPoint: "e", disconnect() {} };
+        const chat = element("text-chat");
+        const origAppendChild = chat.appendChild;
+        let ended = false;
+        chat.appendChild = (node) => {
+            origAppendChild.call(chat, node);
+            if (!ended) {
+                ended = true;
+                context.endSession();
+            }
+            return node;
+        };
+        context.handleReceiveResponse({ type: "SETUP COMPLETE", sessionId: "sess-123" });
+        assert.equal(ended, true);
+        assert.notEqual(element("server-session-id").textContent, "sess-123");
+        assert.equal(timerCalls, 0);
+    }
+    {
+        let timerCalls = 0;
+        const { context, element } = loadApp({
+            setInterval: () => {
+                timerCalls++;
+                return 99;
+            },
+            clearInterval() {},
+        });
+        context.AppState.geminiLiveApi = { transportMode: "websocket", model: "m", endPoint: "e", disconnect() {} };
+        let sessionIdText = "";
+        let ended = false;
+        Object.defineProperty(element("server-session-id"), "textContent", {
+            configurable: true,
+            get() {
+                return sessionIdText;
+            },
+            set(v) {
+                sessionIdText = v;
+                if (v === "sess-456" && !ended) {
+                    ended = true;
+                    context.endSession();
+                }
+            },
+        });
+        context.handleReceiveResponse({ type: "SETUP COMPLETE", sessionId: "sess-456" });
+        assert.equal(ended, true);
+        assert.equal(timerCalls, 0);
+    }
+    {
+        let timerCalls = 0;
+        const { context, element } = loadApp({
+            setInterval: () => {
+                timerCalls++;
+                return 99;
+            },
+            clearInterval() {},
+        });
+        context.AppState.geminiLiveApi = { transportMode: "websocket", model: "m", endPoint: "e", disconnect() {} };
+        const chat = element("text-chat");
+        let chatAppends = 0;
+        chat.appendChild = () => {
+            chatAppends++;
+        };
+        context.handleReceiveResponse({
+            type: "SETUP COMPLETE",
+            get sessionId() {
+                context.endSession();
+                return "sess-789";
+            },
+        });
+        assert.equal(chatAppends, 0);
+        assert.notEqual(element("server-session-id").textContent, "sess-789");
+        assert.equal(timerCalls, 0);
+    }
+});
