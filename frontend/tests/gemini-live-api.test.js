@@ -19538,3 +19538,466 @@ test("updateBandwidthUsage() re-checks ownership across re-entrant stop, disconn
         assert.equal(h.api.bytesIn, 2048);
     }
 });
+
+test("prepare() re-checks cancellation and replacement ownership across re-entrant callbacks", async () => {
+    const makeHarness = () => {
+        const createdControllers = [];
+        class TrackingAbortController extends AbortController {
+            constructor() {
+                super();
+                this.abortCalls = 0;
+                createdControllers.push(this);
+            }
+            abort(...args) {
+                this.abortCalls++;
+                return super.abort(...args);
+            }
+        }
+        const ctx = loadScript("gemini-live-api.js", ["GeminiLiveAPI"], {
+            AbortController: TrackingAbortController,
+            document: { getElementById: () => null },
+        });
+        const api = new ctx.GeminiLiveAPI("ws://x/ws", "/api/control", "/api/post_endpoint");
+        const errors = [];
+        const abandoned = [];
+        api.onErrorMessage = (msg) => errors.push(msg);
+        api.abandonSession = (id) => abandoned.push(id);
+        return { ctx, api, errors, abandoned, createdControllers };
+    };
+
+    // 1a. Re-entrant cancelPrepare() inside previousController's abort listener skips initBackendService(),
+    //     avoids mutating location/endPoint or reporting "cancelled", and does not double-abort nextController.
+    {
+        const { api, errors, createdControllers } = makeHarness();
+        const prev = new AbortController();
+        prev.signal.addEventListener("abort", () => {
+            api.cancelPrepare();
+        });
+        api.prepareController = prev;
+        api.model = "gemini-3.5-live-early-exp";
+        api.setApiHost("prod-us-rep");
+        const locBefore = api.location;
+        const endPointBefore = api.endPoint;
+        let initCalls = 0;
+        const origInit = api.initBackendService.bind(api);
+        api.initBackendService = async (...args) => {
+            initCalls++;
+            return origInit(...args);
+        };
+        const ok = await api.prepare();
+        assert.equal(ok, false);
+        assert.equal(initCalls, 0);
+        assert.equal(api.location, locBefore);
+        assert.equal(api.endPoint, endPointBefore);
+        assert.deepEqual(errors, []);
+        assert.equal(api.prepareController, null);
+        assert.equal(createdControllers.length, 1);
+        assert.equal(createdControllers[0].abortCalls, 1);
+        assert.equal(createdControllers[0].signal.aborted, true);
+    }
+
+    // 1b. Re-entrant disconnect() inside sessionId getter on non-writable connectAttempt aborts
+    //     nextController once, leaves prepareController untouched, and skips initBackendService().
+    {
+        const { api, errors, createdControllers } = makeHarness();
+        let reads = 0;
+        Object.defineProperty(api, "sessionId", {
+            configurable: true,
+            get() {
+                reads++;
+                if (reads === 1) {
+                    api.disconnect();
+                }
+                return "s-frozen";
+            },
+        });
+        Object.defineProperty(api, "connectAttempt", {
+            configurable: true,
+            value: 0,
+            writable: false,
+        });
+        let controllerSets = 0;
+        Object.defineProperty(api, "prepareController", {
+            configurable: true,
+            get() {
+                return null;
+            },
+            set() {
+                controllerSets++;
+            },
+        });
+        let initCalls = 0;
+        api.initBackendService = async () => {
+            initCalls++;
+            return { project_id: "p", idle_timeout_s: 0 };
+        };
+        const ok = await api.prepare(0);
+        assert.equal(ok, false);
+        assert.equal(initCalls, 0);
+        assert.equal(controllerSets, 1); // Only disconnect()->cancelPrepare() cleared it; prepare() never wrote it.
+        assert.deepEqual(errors, []);
+        assert.equal(createdControllers.length, 1);
+        assert.equal(createdControllers[0].abortCalls, 1);
+    }
+
+    // 1c. Re-entrant cancelPrepare() / disconnect() inside prepareController setter (before-store,
+    //     after-store, and store-then-throw) aborts each controller once, clears owned slot, and returns false.
+    for (const mode of ["before-store", "after-store", "store-then-throw"]) {
+        const { api, errors, createdControllers } = makeHarness();
+        let prevAborts = 0;
+        let stored = { abort: () => prevAborts++ };
+        let triggered = false;
+        Object.defineProperty(api, "prepareController", {
+            configurable: true,
+            get: () => stored,
+            set(value) {
+                if (!triggered && value !== null) {
+                    triggered = true;
+                    if (mode === "before-store") {
+                        api.cancelPrepare();
+                        stored = value;
+                    } else if (mode === "after-store") {
+                        stored = value;
+                        api.cancelPrepare();
+                    } else {
+                        stored = value;
+                        api.disconnect();
+                        throw new Error("prepareController setter boom");
+                    }
+                    return;
+                }
+                stored = value;
+            },
+        });
+        let initCalls = 0;
+        api.initBackendService = async () => {
+            initCalls++;
+            return { project_id: "p", idle_timeout_s: 0 };
+        };
+        const ok = await api.prepare();
+        assert.equal(ok, false, mode);
+        assert.equal(initCalls, 0, mode);
+        assert.equal(stored, null, mode);
+        assert.equal(prevAborts, 1, `${mode}: previousController aborted once`);
+        assert.equal(createdControllers.length, 1, mode);
+        assert.equal(createdControllers[0].abortCalls, 1, `${mode}: nextController aborted once`);
+        assert.deepEqual(errors, [], mode);
+    }
+
+    // 1d. Re-entrant nested prepare() inside previousController abort listener preserves the inner
+    //     replacement prepareController for both readable and throwing prepareController getters.
+    for (const getterThrows of [false, true]) {
+        const { api, errors, createdControllers } = makeHarness();
+        const innerDeferred = Promise.withResolvers();
+        let nestedPromise = null;
+        let stored = null;
+        let throwOnGet = false;
+        const prev = new AbortController();
+        prev.signal.addEventListener("abort", () => {
+            if (!nestedPromise) {
+                if (getterThrows) throwOnGet = true;
+                nestedPromise = api.prepare();
+            }
+        });
+        stored = prev;
+        Object.defineProperty(api, "prepareController", {
+            configurable: true,
+            get() {
+                if (throwOnGet) throw new Error("prepareController getter boom");
+                return stored;
+            },
+            set(value) {
+                stored = value;
+            },
+        });
+        let initCalls = 0;
+        api.initBackendService = async () => {
+            initCalls++;
+            return innerDeferred.promise;
+        };
+        api.setupFuncDeclarationToService = async () => {};
+
+        const outerOk = await api.prepare();
+        assert.equal(outerOk, false, `getterThrows=${getterThrows}`);
+        assert.equal(initCalls, 1, `getterThrows=${getterThrows}`);
+        assert.equal(createdControllers.length, 2, `getterThrows=${getterThrows}`);
+        assert.equal(createdControllers[0].abortCalls, 1, `getterThrows=${getterThrows}: outer aborted once`);
+        assert.equal(createdControllers[1].abortCalls, 0, `getterThrows=${getterThrows}: inner still active`);
+        assert.equal(stored, createdControllers[1], `getterThrows=${getterThrows}: inner slot preserved`);
+        assert.deepEqual(errors, [], `getterThrows=${getterThrows}`);
+
+        innerDeferred.resolve({ project_id: "p-inner", idle_timeout_s: 0 });
+        assert.equal(await nestedPromise, true, `getterThrows=${getterThrows}`);
+        assert.equal(stored, null, `getterThrows=${getterThrows}`);
+    }
+
+    // 1e. Re-entrant cancelPrepare() inside setProjectId() or idleTimeoutMs setter after initBackendService()
+    //     abandons the created session, skips setupFuncDeclarationToService(), and returns false.
+    for (const hook of ["setProjectId", "idleTimeoutMs"]) {
+        const { api, errors, abandoned } = makeHarness();
+        api.sessionId = `s-post-init-${hook}`;
+        api.initBackendService = async () => ({ project_id: "p-new", idle_timeout_s: 30 });
+        let fcCalls = 0;
+        api.setupFuncDeclarationToService = async () => {
+            fcCalls++;
+        };
+        if (hook === "setProjectId") {
+            api.setProjectId = () => {
+                api.cancelPrepare();
+            };
+        } else {
+            let val = 0;
+            Object.defineProperty(api, "idleTimeoutMs", {
+                configurable: true,
+                get: () => val,
+                set(v) {
+                    val = v;
+                    api.cancelPrepare();
+                },
+            });
+        }
+        const ok = await api.prepare();
+        assert.equal(ok, false, hook);
+        assert.equal(fcCalls, 0, hook);
+        assert.deepEqual(abandoned, [`s-post-init-${hook}`], hook);
+        assert.deepEqual(errors, [], hook);
+    }
+});
+
+test("resume() re-checks cancellation and replacement ownership across oldWebSocket.close() and cancelResumeClose callbacks", async () => {
+    const makeHarness = () => {
+        const sockets = [];
+        class FakeWebSocket {
+            static CONNECTING = 0;
+            static OPEN = 1;
+            static CLOSING = 2;
+            static CLOSED = 3;
+            constructor(url) {
+                this.url = String(url);
+                this.readyState = FakeWebSocket.OPEN;
+                this.onopen = null;
+                this.onmessage = null;
+                this.onclose = null;
+                this.onerror = null;
+                this.closedWith = [];
+                sockets.push(this);
+            }
+            close(code) {
+                this.closedWith.push(code);
+            }
+            send() {}
+        }
+        const ctx = loadScript("gemini-live-api.js", ["GeminiLiveAPI"], {
+            WebSocket: FakeWebSocket,
+            AbortController,
+            setTimeout: () => 1,
+            clearTimeout: () => {},
+            setInterval: () => 1,
+            clearInterval: () => {},
+            document: { getElementById: () => null },
+        });
+        const api = new ctx.GeminiLiveAPI("ws://x/ws", "/api/control", "/api/post_endpoint");
+        const errors = [];
+        const abandoned = [];
+        api.onErrorMessage = (msg) => errors.push(msg);
+        api.abandonSession = (id) => abandoned.push(id);
+        return { ctx, api, FakeWebSocket, sockets, errors, abandoned };
+    };
+
+    // 2a. Re-entrant disconnect() or cancelPrepare() inside oldWebSocket.close() settles resume()
+    //     immediately without hanging, leaves cancelResumeClose null, and skips prepare().
+    for (const action of ["disconnect", "cancelPrepare", "disconnect-nonwritable-attempt"]) {
+        const { api, FakeWebSocket, errors } = makeHarness();
+        let prepareCalls = 0;
+        api.prepare = async () => {
+            prepareCalls++;
+            return true;
+        };
+        let attemptVal = 0;
+        let lockAttempt = false;
+        if (action === "disconnect-nonwritable-attempt") {
+            Object.defineProperty(api, "connectAttempt", {
+                configurable: true,
+                get: () => attemptVal,
+                set(v) {
+                    if (lockAttempt) throw new TypeError("connectAttempt read-only");
+                    attemptVal = v;
+                },
+            });
+        }
+        const oldWs = {
+            readyState: FakeWebSocket.OPEN,
+            onopen: null,
+            onmessage: null,
+            onclose: null,
+            onerror: null,
+            close() {
+                if (action === "cancelPrepare") {
+                    api.cancelPrepare();
+                } else {
+                    if (action === "disconnect-nonwritable-attempt") lockAttempt = true;
+                    api.disconnect();
+                }
+            },
+        };
+        api.webSocket = oldWs;
+
+        let settled = false;
+        const p = api.resume("h-1").then(() => {
+            settled = true;
+        });
+        await p;
+        assert.equal(settled, true, action);
+        assert.equal(prepareCalls, 0, action);
+        assert.equal(api.cancelResumeClose, null, action);
+        assert.deepEqual(errors, [], action);
+    }
+
+    // 2b. Re-entrant disconnect() / cancelPrepare() inside cancelResumeClose setter (before-store,
+    //     after-store, and store-then-throw) settles immediately, clears owned slot, and skips prepare().
+    for (const mode of ["before-store", "after-store", "store-then-throw"]) {
+        const { api, FakeWebSocket, errors } = makeHarness();
+        const oldWs = new FakeWebSocket("ws://x/ws?session_id=old-setter");
+        api.webSocket = oldWs;
+        let prepareCalls = 0;
+        api.prepare = async () => {
+            prepareCalls++;
+            return true;
+        };
+        let stored = null;
+        let triggered = false;
+        Object.defineProperty(api, "cancelResumeClose", {
+            configurable: true,
+            get: () => stored,
+            set(value) {
+                if (!triggered && typeof value === "function") {
+                    triggered = true;
+                    if (mode === "before-store") {
+                        api.disconnect();
+                        stored = value;
+                    } else if (mode === "after-store") {
+                        stored = value;
+                        api.cancelPrepare();
+                    } else {
+                        stored = value;
+                        api.disconnect();
+                        throw new Error("cancelResumeClose setter boom");
+                    }
+                    return;
+                }
+                stored = value;
+            },
+        });
+        await api.resume("h-setter");
+        assert.equal(prepareCalls, 0, mode);
+        assert.equal(stored, null, mode);
+        assert.deepEqual(errors, [], mode);
+    }
+
+    // 2c. Re-entrant nested resume() inside oldWebSocket.close() or cancelResumeClose setter
+    //     resolves outer resume() without calling outer prepare() and preserves inner cancelResumeClose
+    //     (for both readable and throwing cancelResumeClose getters).
+    for (const getterThrows of [false, true]) {
+        const { api, FakeWebSocket, errors } = makeHarness();
+        const innerPrepare = Promise.withResolvers();
+        const outerWs = new FakeWebSocket("ws://x/ws?session_id=outer-ws");
+        const innerWs = new FakeWebSocket("ws://x/ws?session_id=inner-ws");
+        api.webSocket = outerWs;
+        let prepareAttempts = [];
+        api.prepare = (attempt) => {
+            prepareAttempts.push(attempt);
+            return innerPrepare.promise;
+        };
+        let stored = null;
+        let nested = null;
+        let triggered = false;
+        let throwOnGet = false;
+        Object.defineProperty(api, "cancelResumeClose", {
+            configurable: true,
+            get() {
+                if (throwOnGet) throw new Error("cancelResumeClose getter boom");
+                return stored;
+            },
+            set(value) {
+                if (!triggered && typeof value === "function") {
+                    triggered = true;
+                    if (getterThrows) throwOnGet = true;
+                    api.webSocket = innerWs;
+                    nested = api.resume("h-inner");
+                    return;
+                }
+                stored = value;
+            },
+        });
+
+        await api.resume("h-outer");
+        assert.equal(prepareAttempts.length, 1, `getterThrows=${getterThrows}: only inner prepare() ran`);
+        assert.equal(typeof stored, "function", `getterThrows=${getterThrows}: inner cancelResumeClose preserved`);
+        assert.deepEqual(errors, [], `getterThrows=${getterThrows}`);
+
+        // Close innerWs and complete inner resume cleanly.
+        innerWs.readyState = FakeWebSocket.CLOSED;
+        innerWs.onclose();
+        innerPrepare.resolve(false);
+        await nested;
+        assert.equal(stored, null, `getterThrows=${getterThrows}`);
+    }
+
+    // 2d. Synchronous oldWebSocket.onclose firing inside cancelResumeClose setter clears the slot
+    //     immediately while still completing resume().
+    {
+        const { api, FakeWebSocket, sockets } = makeHarness();
+        const oldWs = new FakeWebSocket("ws://x/ws?session_id=sync-onclose");
+        api.webSocket = oldWs;
+        let stored = null;
+        let triggered = false;
+        let slotDuringPrepare = "unset";
+        Object.defineProperty(api, "cancelResumeClose", {
+            configurable: true,
+            get: () => stored,
+            set(value) {
+                if (!triggered && typeof value === "function") {
+                    triggered = true;
+                    oldWs.readyState = FakeWebSocket.CLOSED;
+                    oldWs.onclose();
+                }
+                stored = value;
+            },
+        });
+        api.prepare = async () => {
+            slotDuringPrepare = stored;
+            return true;
+        };
+        await api.resume("h-sync-onclose");
+        assert.equal(slotDuringPrepare, null);
+        assert.equal(stored, null);
+        assert.equal(sockets.length, 2);
+    }
+
+    // 2e. Disconnect with non-writable connectAttempt while oldWebSocket is still closing after
+    //     prepare() resolved true abandons the newly prepared session instead of opening a socket.
+    {
+        const { api, FakeWebSocket, sockets, abandoned } = makeHarness();
+        const oldWs = new FakeWebSocket("ws://x/ws?session_id=old-post-prep");
+        api.webSocket = oldWs;
+        let attemptVal = 0;
+        let lockAttempt = false;
+        Object.defineProperty(api, "connectAttempt", {
+            configurable: true,
+            get: () => attemptVal,
+            set(v) {
+                if (lockAttempt) throw new TypeError("connectAttempt read-only");
+                attemptVal = v;
+            },
+        });
+        api.prepare = async () => {
+            lockAttempt = true;
+            queueMicrotask(() => api.disconnect());
+            return true;
+        };
+        await api.resume("h-post-prep");
+        assert.equal(abandoned.length, 1);
+        assert.equal(abandoned[0], api.sessionId);
+        assert.equal(sockets.length, 1); // No new WebSocket opened.
+    }
+});

@@ -668,6 +668,7 @@ function invokeApiCallback(receiver, propertyName, ...args) {
  */
 function abortControllerSafely(controller) {
     if (!controller || typeof controller !== "object") return;
+    markAbortedPrepareController(controller);
     try {
         const abort = /** @type {{abort?: unknown}} */ (controller).abort;
         if (typeof abort === "function") {
@@ -940,11 +941,32 @@ const bandwidthStopCounts = new WeakMap();
 const bandwidthArmCounts = new WeakMap();
 
 /**
+ * Counts `cancelPrepare()` runs per instance so active `prepare()` and
+ * `resume()` calls detect re-entrant cancellation even on frozen instances.
+ * @type {WeakMap<object, number>}
+ */
+const cancelPrepareCounts = new WeakMap();
+
+/**
+ * Counts `prepare()` invocations per instance so an outer `prepare()` detects
+ * a nested `prepare()` replacement across re-entrant callbacks.
+ * @type {WeakMap<object, number>}
+ */
+const prepareAttemptCounts = new WeakMap();
+
+/**
  * Tracks active `setupWebSocketToService()` invocations so rollback knows
  * whether teardown already closed the socket or cancelled `setupTimer`.
  * @type {Array<{ api: unknown, webSocket: unknown, closed: boolean, cancelledTimers: Set<unknown> }>}
  */
 const activeSetupWsRecords = [];
+
+/**
+ * Tracks active `prepare()` invocations so rollback knows whether
+ * `cancelPrepare()` or a replacement `prepare()` already aborted a controller.
+ * @type {Array<{ api: unknown, abortedControllers: Set<unknown> }>}
+ */
+const activePrepareRecords = [];
 
 /**
  * Tracks active `startIdleTimer()` arming calls so rollback knows whether
@@ -1010,11 +1032,21 @@ function markClosedSetupWebSocket(api, webSocket) {
     }
 }
 
+/**
+ * @param {unknown} controller
+ */
+function markAbortedPrepareController(controller) {
+    for (let i = activePrepareRecords.length - 1; i >= 0; i--) {
+        activePrepareRecords[i].abortedControllers.add(controller);
+    }
+}
+
 /** @type {Partial<Record<string, WeakMap<object, number>>>} */
 const GEMINI_TEARDOWN_COUNTER_MAPS = {
     clearSetupTimer: setupTimerClearCounts,
     clearIdleTimer: idleTimerClearCounts,
     stopUpdateBandwidthUsage: bandwidthStopCounts,
+    cancelPrepare: cancelPrepareCounts,
     _teardownSession: sessionTeardownCounts,
     _teardownSessionQuietly: sessionTeardownCounts,
     disconnect: sessionTeardownCounts,
@@ -1440,6 +1472,11 @@ class GeminiLiveAPI {
         // (which would end the next attempt's session) nor touch its state.
         let targetAttempt = attempt;
         let hasAttempt = attempt !== undefined;
+        const cancelBefore = getApiCounter(cancelPrepareCounts, this);
+        const teardownBefore = getApiCounter(sessionTeardownCounts, this);
+        const prepareToken = bumpApiCounter(prepareAttemptCounts, this);
+        const prepareRecord = { api: this, abortedControllers: new Set() };
+        activePrepareRecords.push(prepareRecord);
         const readConnectAttempt = () => {
             try {
                 return { ok: true, value: this.connectAttempt };
@@ -1447,22 +1484,54 @@ class GeminiLiveAPI {
                 return { ok: false, value: undefined };
             }
         };
+        const isCancelledByCounter = () =>
+            getApiCounter(cancelPrepareCounts, this) !== cancelBefore ||
+            getApiCounter(sessionTeardownCounts, this) !== teardownBefore ||
+            getApiCounter(prepareAttemptCounts, this) !== prepareToken;
         const isCurrent = () => {
-            if (!hasAttempt) return false;
+            if (!hasAttempt || isCancelledByCounter()) return false;
             const current = readConnectAttempt();
             return current.ok && current.value === targetAttempt;
         };
         const isSuperseded = () => {
+            if (isCancelledByCounter()) return true;
             if (!hasAttempt) return false;
             const current = readConnectAttempt();
             return current.ok && current.value !== targetAttempt;
         };
         /** @type {AbortController | null} */
         let controller = null;
+        /** @type {AbortSignal | null} */
+        let signal = null;
         let prepareControllerAttempted = false;
         /** @type {string} */
         let sessionId = "";
         let created = false;
+        const abortNextController = () => {
+            if (controller === null || prepareRecord.abortedControllers.has(controller)) {
+                return;
+            }
+            if (signal !== null && readErrorProp(signal, "aborted") === true) {
+                prepareRecord.abortedControllers.add(controller);
+                return;
+            }
+            abortControllerSafely(controller);
+        };
+        /**
+         * @param {unknown} previousController
+         * @returns {boolean} Whether `abortControllerSafely()` was invoked.
+         */
+        const abortPreviousIfNotAborted = (previousController) => {
+            if (
+                !previousController ||
+                typeof previousController !== "object" ||
+                prepareRecord.abortedControllers.has(previousController)
+            ) {
+                return false;
+            }
+            abortControllerSafely(previousController);
+            return true;
+        };
         try {
             if (!hasAttempt) {
                 targetAttempt = this.connectAttempt;
@@ -1470,25 +1539,40 @@ class GeminiLiveAPI {
             }
             const nextController = new AbortController();
             controller = nextController;
-            const { signal } = nextController;
+            signal = nextController.signal;
             sessionId = this.sessionId;
-            if (isCurrent()) {
+            const currentAttempt = hasAttempt ? readConnectAttempt() : { ok: false, value: undefined };
+            if (isCancelledByCounter() || (currentAttempt.ok && currentAttempt.value !== targetAttempt)) {
+                abortNextController();
+                return false;
+            }
+            if (currentAttempt.ok && currentAttempt.value === targetAttempt) {
                 const previousController = readErrorProp(this, "prepareController");
+                if (isCancelledByCounter()) {
+                    abortNextController();
+                    return false;
+                }
                 try {
                     prepareControllerAttempted = true;
                     this.prepareController = nextController;
                 } catch (error) {
-                    abortControllerSafely(previousController);
+                    abortPreviousIfNotAborted(previousController);
+                    abortNextController();
                     throw error;
                 }
-                abortControllerSafely(previousController);
+                const abortedPrevious = abortPreviousIfNotAborted(previousController);
+                if (isCancelledByCounter() || (abortedPrevious && isSuperseded())) {
+                    abortNextController();
+                    return false;
+                }
             } else {
-                nextController.abort();
+                abortNextController();
             }
             console.log("prepare(): Initializing backend service...");
             const control = await this.initBackendService(sessionId, isCurrent, signal);
             created = true;
             if (!isCurrent()) {
+                abortNextController();
                 runGeminiTeardownMethod(this, "abandonSession", sessionId);
                 return false;
             }
@@ -1498,6 +1582,11 @@ class GeminiLiveAPI {
                 this.setProjectId(projectId);
             }
             this.idleTimeoutMs = parseIdleTimeoutMs(readErrorProp(controlObj, "idle_timeout_s"));
+            if (isCancelledByCounter()) {
+                abortNextController();
+                runGeminiTeardownMethod(this, "abandonSession", sessionId);
+                return false;
+            }
 
             console.log("prepare(): Setting up function declarations...");
             await this.setupFuncDeclarationToService(sessionId, signal);
@@ -1506,17 +1595,28 @@ class GeminiLiveAPI {
                 runGeminiTeardownMethod(this, "abandonSession", sessionId);
             }
             if (isSuperseded()) {
+                abortNextController();
                 return false;
             }
             runGeminiTeardownMethod(this, "_teardownSessionQuietly", { abandonConnecting: false });
             runGeminiTeardownMethod(this, "_reportError", formatErrorReason(error));
             throw error;
         } finally {
+            removeActiveRecord(activePrepareRecords, prepareRecord);
             if (prepareControllerAttempted && controller !== null) {
-                clearOwnedApiField(this, "prepareController", controller);
+                if (getApiCounter(prepareAttemptCounts, this) === prepareToken) {
+                    clearOwnedApiField(this, "prepareController", controller);
+                } else if (readErrorProp(this, "prepareController") === controller) {
+                    try {
+                        this.prepareController = null;
+                    } catch {
+                        // Best effort; never mask results or errors.
+                    }
+                }
             }
         }
         if (!isCurrent()) {
+            abortNextController();
             runGeminiTeardownMethod(this, "abandonSession", sessionId);
             return false;
         }
@@ -1556,6 +1656,7 @@ class GeminiLiveAPI {
 
     /** Aborts any in-flight prepare() POST or retry backoff. */
     cancelPrepare() {
+        bumpApiCounter(cancelPrepareCounts, this);
         const controller = readErrorProp(this, "prepareController");
         try {
             this.prepareController = null;
@@ -2052,21 +2153,50 @@ class GeminiLiveAPI {
             );
             throw error;
         }
+        const cancelBeforeClose = getApiCounter(cancelPrepareCounts, this);
+        const teardownBeforeClose = getApiCounter(sessionTeardownCounts, this);
+        const setupWsBeforeClose = getApiCounter(setupWsAttemptCounts, this);
+        const isResumeCancelled = () => {
+            if (
+                getApiCounter(cancelPrepareCounts, this) !== cancelBeforeClose ||
+                getApiCounter(sessionTeardownCounts, this) !== teardownBeforeClose ||
+                getApiCounter(setupWsAttemptCounts, this) !== setupWsBeforeClose
+            ) {
+                return true;
+            }
+            const currentAttempt = readErrorProp(this, "connectAttempt");
+            return currentAttempt !== undefined && currentAttempt !== attempt;
+        };
         abandonOldIfConnecting();
         let finishClose = () => {};
         let closeSettled = !oldWebSocket;
         let cancelResumeCloseAttempted = false;
+        let assigningCancelResumeClose = false;
+        const clearOwnedCancelResumeClose = () => {
+            if (!cancelResumeCloseAttempted || assigningCancelResumeClose) return;
+            if (getApiCounter(setupWsAttemptCounts, this) === setupWsBeforeClose) {
+                if (clearOwnedApiField(this, "cancelResumeClose", finishClose)) {
+                    cancelResumeCloseAttempted = false;
+                }
+                return;
+            }
+            if (readErrorProp(this, "cancelResumeClose") === finishClose) {
+                try {
+                    this.cancelResumeClose = null;
+                    cancelResumeCloseAttempted = false;
+                } catch {
+                    // Best effort; never mask results or errors.
+                }
+            } else {
+                cancelResumeCloseAttempted = false;
+            }
+        };
         const closed = oldWebSocket
             ? /** @type {Promise<void>} */ (new Promise((resolve) => {
                 finishClose = resolve;
                 const done = () => {
                     closeSettled = true;
-                    if (
-                        cancelResumeCloseAttempted &&
-                        clearOwnedApiField(this, "cancelResumeClose", finishClose)
-                    ) {
-                        cancelResumeCloseAttempted = false;
-                    }
+                    clearOwnedCancelResumeClose();
                     resolve();
                 };
                 let closeListenerBound = false;
@@ -2115,12 +2245,27 @@ class GeminiLiveAPI {
                 }
             }))
             : Promise.resolve();
+        if (isResumeCancelled()) {
+            finishClose();
+            return;
+        }
         if (!closeSettled) {
+            assigningCancelResumeClose = true;
             try {
                 cancelResumeCloseAttempted = true;
                 this.cancelResumeClose = finishClose;
             } catch {
                 // Best effort; resume still awaits close and prepare.
+            } finally {
+                assigningCancelResumeClose = false;
+            }
+            if (isResumeCancelled()) {
+                clearOwnedCancelResumeClose();
+                finishClose();
+                return;
+            }
+            if (closeSettled) {
+                clearOwnedCancelResumeClose();
             }
         }
         // Close the old connection while the backend prepares the new session.
@@ -2131,12 +2276,10 @@ class GeminiLiveAPI {
         try {
             [, ready] = await Promise.all([closed, this.prepare(attempt)]);
         } finally {
-            if (cancelResumeCloseAttempted) {
-                clearOwnedApiField(this, "cancelResumeClose", finishClose);
-            }
+            clearOwnedCancelResumeClose();
         }
         if (!ready) return; // Cancelled by disconnect().
-        if (attempt !== readErrorProp(this, "connectAttempt")) {
+        if (isResumeCancelled() || attempt !== readErrorProp(this, "connectAttempt")) {
             // Cancelled while the old connection was still closing.
             runGeminiTeardownMethod(this, "abandonSession", sessionId);
             return;
