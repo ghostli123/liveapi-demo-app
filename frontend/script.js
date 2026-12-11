@@ -2562,8 +2562,9 @@ async function handleSessionResumptionReconnect() {
     if (!api) return;
 
     const sessionAtStart = endSessionCount;
+    const attempt = ++resumeAttempt;
     const isSessionUnended = () => {
-        if (endSessionCount !== sessionAtStart) return false;
+        if (endSessionCount !== sessionAtStart || attempt !== resumeAttempt) return false;
         try {
             return AppState.geminiLiveApi === api;
         } catch {
@@ -2571,45 +2572,70 @@ async function handleSessionResumptionReconnect() {
             return true;
         }
     };
+    const reportResumeFailure = (/** @type {string} */ message) => {
+        if (!isSessionUnended()) return;
+        endSession();
+        if (endSessionCount !== sessionAtStart + 1 || attempt !== resumeAttempt) return;
+        runCleanupStep("report resume error in chat", () => newErrorMessage(message));
+        if (endSessionCount !== sessionAtStart + 1 || attempt !== resumeAttempt) return;
+        AppUI.showModal(message);
+    };
     let resumeFn;
     let resumptionHandle;
     try {
         abortPendingFunctionCalls("replaced");
+        if (!isSessionUnended()) return;
         setAppStatus("connecting");
+        if (!isSessionUnended()) return;
         // The age is the old connection's, which is being dropped; the new one's
         // starts at its SETUP COMPLETE.
         stopConnectionTimer();
+        if (!isSessionUnended()) return;
         AppUI.setText("connection-age", "--");
+        if (!isSessionUnended()) return;
         closeTranscriptLine("input");
+        if (!isSessionUnended()) return;
         closeTranscriptLine("output");
+        if (!isSessionUnended()) return;
         setUserTurnActive(false); // The new session never saw activity_start.
+        if (!isSessionUnended()) return;
         cancelTurnStart(); // A "Start speaking" waiting on the mic belongs to the old connection.
+        if (!isSessionUnended()) return;
         // The new connection has no audio stream yet.
         writeAppStateWithFallback("wsAudioStreamActive", false, "clear wsAudioStreamActive");
+        if (!isSessionUnended()) return;
         showHearingUser(false); // Nor the speech: its ACTIVITY_END won't come.
+        if (!isSessionUnended()) return;
         resetLatencyTurn();
+        if (!isSessionUnended()) return;
         if (api.transportMode !== "webrtc") {
+            if (!isSessionUnended()) return;
             const videoOutput = /** @type {LiveVideoOutputManager | null | undefined} */ (
                 readProp(AppState, "liveVideoOutputManager")
             );
+            if (!isSessionUnended()) return;
             const initMediaSource = videoOutput?.initMediaSource;
+            if (!isSessionUnended()) return;
             if (typeof initMediaSource === "function") {
                 // The new connection streams a new MP4, which needs a fresh MediaSource.
                 initMediaSource.call(videoOutput);
             }
         }
+        if (!isSessionUnended()) return;
         resumeFn = api.resume;
+        if (!isSessionUnended()) return;
         if (typeof resumeFn !== "function") {
             throw new Error("Live API client cannot resume");
         }
         resumptionHandle = api.latestResumptionHandle;
+        if (!isSessionUnended()) return;
     } catch (error) {
         console.error("Session resumption setup failed:", error);
         const message = `Could not resume the session: ${errorReason(error)}`;
         if (isSessionUnended()) {
             try {
                 const onErrorMessage = api.onErrorMessage;
-                if (typeof onErrorMessage === "function") {
+                if (isSessionUnended() && typeof onErrorMessage === "function") {
                     const result = /** @type {unknown} */ (onErrorMessage.call(api, message));
                     if (result && (typeof result === "object" || typeof result === "function")) {
                         const then = /** @type {{then?: unknown}} */ (result).then;
@@ -2623,11 +2649,7 @@ async function handleSessionResumptionReconnect() {
             } catch (callbackError) {
                 console.error("Session resumption error callback failed:", callbackError);
             }
-            if (isSessionUnended()) {
-                endSession();
-                runCleanupStep("report resume error in chat", () => newErrorMessage(message));
-                AppUI.showModal(message);
-            }
+            reportResumeFailure(message);
         }
         return;
     }
@@ -2642,9 +2664,7 @@ async function handleSessionResumptionReconnect() {
         console.error("Session resumption failed: ", error);
         if (isSessionUnended()) {
             const message = `Could not resume the session: ${errorReason(error)}`;
-            endSession();
-            runCleanupStep("report resume error in chat", () => newErrorMessage(message));
-            AppUI.showModal(message);
+            reportResumeFailure(message);
         }
     }
 }
@@ -2670,6 +2690,7 @@ const activeFunctionCalls = new Set();
 let endSessionCount = 0;
 let abortFunctionCallsCount = 0;
 let connectAttempt = 0;
+let resumeAttempt = 0;
 
 /** Aborts every in-flight function-simulator request for the current session. */
 function abortPendingFunctionCalls(reason) {
@@ -2817,16 +2838,26 @@ async function simulateFunctionResponse(funcCall, sessionId, webSocket, call) {
                 ? `the simulator didn't answer within ${FUNCTION_RESPONSE_TIMEOUT_MS / 1000} s`
                 : errorReason(error);
         const funcName = readProp(funcCall, "name");
+        if (abortFunctionCallsCount !== startAbortCount || endSessionCount !== startEndCount) {
+            return null;
+        }
         console.error(`Simulating ${funcName} failed:`, error);
         // After a disconnect or reconnect the old session is gone; that isn't the function's fault.
         const currentApi = /** @type {GeminiLiveAPI | null | undefined} */ (readProp(AppState, "geminiLiveApi"));
         let sameSession = false;
         if (currentApi && currentApi === api) {
             try {
-                sameSession = currentApi.webSocket === webSocket && currentApi.sessionId === sessionId;
+                sameSession =
+                    currentApi.webSocket === webSocket &&
+                    currentApi.sessionId === sessionId &&
+                    abortFunctionCallsCount === startAbortCount &&
+                    endSessionCount === startEndCount;
             } catch (sessionError) {
                 console.error("Failed to verify function call session state:", sessionError);
             }
+        }
+        if (abortFunctionCallsCount !== startAbortCount || endSessionCount !== startEndCount) {
+            return null;
         }
         if (sameSession) {
             runCleanupStep("report function error in chat", () =>
@@ -2848,43 +2879,52 @@ async function simulateFunctionResponse(funcCall, sessionId, webSocket, call) {
 
 async function handleFunctionCallRequest(functionCalls) {
     if (!isArrayValue(functionCalls)) return;
+    const endCount = endSessionCount;
+    const abortCount = abortFunctionCallsCount;
+    const isBatchActive = () => endSessionCount === endCount && abortFunctionCallsCount === abortCount;
     /** @type {{name: string, id: string | undefined, args: unknown}[]} */
     const validCalls = [];
     const callCount = arrayLength(functionCalls);
     for (let i = 0; i < callCount; i++) {
+        if (!isBatchActive()) return;
         let name;
         let id;
         let args;
         try {
             const rawCall = functionCalls[i];
+            if (!isBatchActive()) return;
             if (!rawCall || typeof rawCall !== "object" || isArrayValue(rawCall)) continue;
             const rawName = rawCall.name;
+            if (!isBatchActive()) return;
             if (typeof rawName !== "string" || rawName.trim().length === 0) continue;
             name = rawName;
             const rawId = rawCall.id;
+            if (!isBatchActive()) return;
             id = typeof rawId === "string" ? rawId : undefined;
             args = rawCall.args;
+            if (!isBatchActive()) return;
         } catch (error) {
             console.error("Skipping malformed function call entry:", error);
+            if (!isBatchActive()) return;
             continue;
         }
         validCalls.push({ name, id, args });
     }
-    if (!validCalls.length) return;
+    if (!validCalls.length || !isBatchActive()) return;
     const api = /** @type {GeminiLiveAPI | null | undefined} */ (readProp(AppState, "geminiLiveApi"));
-    if (!api) return;
+    if (!api || !isBatchActive()) return;
     console.log("Function call requested: ", validCalls);
     let webSocket;
     let sessionId;
     try {
         webSocket = api.webSocket;
+        if (!isBatchActive()) return;
         sessionId = api.sessionId;
     } catch (error) {
         console.error("Failed to read session metadata for function call:", error);
         return;
     }
-    const endCount = endSessionCount;
-    const abortCount = abortFunctionCallsCount;
+    if (!isBatchActive()) return;
     /** @type {PendingFunctionCall[]} */
     const calls = [];
 
@@ -2893,19 +2933,23 @@ async function handleFunctionCallRequest(functionCalls) {
         readProp(api, "toolBehavior") === "NON_BLOCKING"
             ? readProp(api, "fcScheduling") || "WHEN_IDLE"
             : null;
+    if (!isBatchActive()) return;
     // Sequential, since the simulator is one chat session per connection.
     const responses = [];
     try {
         for (const funcCall of validCalls) {
+            if (!isBatchActive()) break;
             let argsText;
             try {
                 argsText = JSON.stringify(funcCall.args || {});
             } catch {
                 argsText = "{}";
             }
+            if (!isBatchActive()) break;
             runCleanupStep("report function call in chat", () =>
                 newSystemMessage(`Function call: ${funcCall.name}(${argsText})`)
             );
+            if (!isBatchActive()) break;
             /** @type {AbortController | null} */
             let controller = null;
             let hasControllerError = false;
@@ -2917,6 +2961,7 @@ async function handleFunctionCallRequest(functionCalls) {
                 hasControllerError = true;
                 controllerError = error;
             }
+            if (!isBatchActive()) break;
             /** @type {PendingFunctionCall} */
             const call = { controller, cancelled: false, hasControllerError, controllerError };
             calls.push(call);
@@ -2933,34 +2978,38 @@ async function handleFunctionCallRequest(functionCalls) {
             }
         }
         for (const [i, funcCall] of validCalls.entries()) {
+            if (!isBatchActive()) break;
             let stillSameSocket = false;
             if (readProp(AppState, "geminiLiveApi") === api) {
                 try {
-                    stillSameSocket = api.webSocket === webSocket;
+                    stillSameSocket = api.webSocket === webSocket && isBatchActive();
                 } catch (error) {
                     console.error("Failed to check function call connection state:", error);
                 }
             }
             if (!stillSameSocket) break;
             if (
-                abortFunctionCallsCount !== abortCount ||
                 calls[i].cancelled ||
                 readProp(readProp(calls[i].controller, "signal"), "aborted")
             ) {
                 continue; // Cancelled before it started.
             }
+            if (!isBatchActive()) break;
             /** @type {{result?: unknown, error?: string, scheduling?: unknown} | null} */
             let response;
             if (calls[i].hasControllerError) {
                 const message = errorReason(calls[i].controllerError);
+                if (!isBatchActive()) break;
                 console.error(`Simulating ${funcCall.name} failed:`, calls[i].controllerError);
                 runCleanupStep("report function error in chat", () =>
                     newErrorMessage(`Function ${funcCall.name} failed: ${message}`)
                 );
+                if (!isBatchActive()) break;
                 response = { error: message };
             } else {
                 response = await simulateFunctionResponse(funcCall, sessionId, webSocket, calls[i]);
             }
+            if (!isBatchActive()) break;
             if (!response) continue;
             if (schedulingVal) response.scheduling = schedulingVal;
             const id = typeof funcCall.id === "string" ? funcCall.id : undefined;
@@ -2989,9 +3038,9 @@ async function handleFunctionCallRequest(functionCalls) {
         .map(({ item }) => item);
     const currentApi = /** @type {GeminiLiveAPI | null | undefined} */ (readProp(AppState, "geminiLiveApi"));
     let sameConnection = false;
-    if (currentApi && currentApi === api) {
+    if (isBatchActive() && currentApi && currentApi === api) {
         try {
-            sameConnection = currentApi.webSocket === webSocket;
+            sameConnection = currentApi.webSocket === webSocket && isBatchActive();
         } catch (error) {
             console.error("Failed to verify function call connection before sending response:", error);
         }
@@ -3003,7 +3052,7 @@ async function handleFunctionCallRequest(functionCalls) {
         const allCancelled = calls.every((c) => c.cancelled);
         if (!disconnected && !allCancelled) {
             console.warn("Dropping responses to calls from a previous connection.");
-            if (AppUI.isHidden("disconnected")) {
+            if (AppUI.isHidden("disconnected") && endSessionCount === endCount) {
                 runCleanupStep("report dropped function calls in chat", () =>
                     newSystemMessage(
                         "The connection was replaced while function calls were running, so their " +
@@ -3017,7 +3066,7 @@ async function handleFunctionCallRequest(functionCalls) {
     if (!functionResponses.length) return; // All cancelled.
     try {
         const sendMessage = currentApi.sendMessage;
-        if (typeof sendMessage === "function") {
+        if (isBatchActive() && typeof sendMessage === "function") {
             sendMessage.call(currentApi, { toolResponse: { functionResponses } });
         }
     } catch (error) {

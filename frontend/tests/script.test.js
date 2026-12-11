@@ -29013,3 +29013,375 @@ test("endSession() and resetSessionResources() re-check session ownership across
         assert.equal(element("disconnected").hidden, true);
     }
 });
+
+test("handleSessionResumptionReconnect() re-checks session and resume ownership across re-entrant callbacks", async () => {
+    // 1a. Re-entrant endSession() inside setAppStatus("connecting") skips initMediaSource() and api.resume().
+    {
+        const { context, element } = loadSession();
+        const api = context.AppState.geminiLiveApi;
+        api.transportMode = "websocket";
+        api.latestResumptionHandle = "h-status";
+        let initCalls = 0;
+        let resumeCalls = 0;
+        let endedOnce = false;
+        context.AppState.liveVideoOutputManager.initMediaSource = () => {
+            initCalls++;
+        };
+        api.resume = async () => {
+            resumeCalls++;
+        };
+        const connectingEl = element("connecting");
+        let connectingHidden = true;
+        Object.defineProperty(connectingEl, "hidden", {
+            configurable: true,
+            get() {
+                return connectingHidden;
+            },
+            set(val) {
+                connectingHidden = val;
+                if (!endedOnce && val === false) {
+                    endedOnce = true;
+                    context.endSession();
+                }
+            },
+        });
+
+        await context.handleSessionResumptionReconnect();
+        assert.equal(initCalls, 0);
+        assert.equal(resumeCalls, 0);
+        assert.equal(element("disconnected").hidden, false);
+    }
+
+    // 1b. Re-entrant endSession() inside liveVideoOutputManager.initMediaSource() skips api.resume().
+    {
+        const { context, element } = loadSession();
+        const api = context.AppState.geminiLiveApi;
+        api.transportMode = "websocket";
+        api.latestResumptionHandle = "h-mse";
+        let resumeCalls = 0;
+        api.resume = async () => {
+            resumeCalls++;
+        };
+        context.AppState.liveVideoOutputManager.initMediaSource = () => {
+            context.endSession();
+        };
+
+        await context.handleSessionResumptionReconnect();
+        assert.equal(resumeCalls, 0);
+        assert.equal(element("disconnected").hidden, false);
+    }
+
+    // 1c. Re-entrant endSession() inside api.latestResumptionHandle getter skips api.resume().
+    {
+        const { context, element } = loadSession();
+        const api = context.AppState.geminiLiveApi;
+        api.transportMode = "websocket";
+        let resumeCalls = 0;
+        let endedOnce = false;
+        api.resume = async () => {
+            resumeCalls++;
+        };
+        Object.defineProperty(api, "latestResumptionHandle", {
+            configurable: true,
+            get() {
+                if (!endedOnce) {
+                    endedOnce = true;
+                    context.endSession();
+                }
+                return "h-stale";
+            },
+            set() {},
+        });
+
+        await context.handleSessionResumptionReconnect();
+        assert.equal(resumeCalls, 0);
+        assert.equal(element("disconnected").hidden, false);
+    }
+
+    // 1d. Re-entrant nested handleSessionResumptionReconnect() supersedes the outer call, and a
+    //     late rejection from an older resume() does not tear down or show a modal over the newer resume.
+    {
+        const { context, element } = loadSession();
+        const api = context.AppState.geminiLiveApi;
+        api.transportMode = "websocket";
+        let handleSeq = 0;
+        Object.defineProperty(api, "latestResumptionHandle", {
+            configurable: true,
+            get() {
+                return `h-${++handleSeq}`;
+            },
+            set() {},
+        });
+        let reentered = false;
+        const resumedHandles = [];
+        context.AppState.liveVideoOutputManager.initMediaSource = () => {
+            if (!reentered) {
+                reentered = true;
+                context.handleSessionResumptionReconnect();
+            }
+        };
+        api.resume = async (handle) => {
+            resumedHandles.push(handle);
+        };
+
+        await context.handleSessionResumptionReconnect();
+        assert.deepEqual(resumedHandles, ["h-1"]);
+
+        // Overlapping async resume(): older rejection after a newer reconnect must not endSession or show a modal.
+        let rejectFirst;
+        let resolveSecond;
+        let callIdx = 0;
+        const shownModals = [];
+        element("dialog").show = () => {
+            shownModals.push(element("dialogMessage").textContent);
+        };
+        context.AppState.liveVideoOutputManager.initMediaSource = () => {};
+        api.resume = () => {
+            callIdx++;
+            if (callIdx === 1) {
+                return new Promise((_, reject) => {
+                    rejectFirst = reject;
+                });
+            }
+            return new Promise((resolve) => {
+                resolveSecond = resolve;
+            });
+        };
+
+        const first = context.handleSessionResumptionReconnect();
+        const second = context.handleSessionResumptionReconnect();
+        rejectFirst(new Error("old resume boom"));
+        await first;
+        assert.equal(element("disconnected").hidden, true);
+        assert.deepEqual(shownModals, []);
+        resolveSecond();
+        await second;
+    }
+
+    // 1e. Re-entrant connectBtnClick() inside endSession() during a resume failure skips stale chat/modal writes.
+    {
+        const { context, element } = loadApp({
+            getAvatarVideoElement: () => null,
+            GeminiLiveAPI: class extends FakeGeminiLiveAPI {
+                constructor(...args) {
+                    super(...args);
+                    this.disableDetection = false;
+                    this.setTransportMode = () => {};
+                    this.setModel = () => {};
+                    this.setTranscript = () => {};
+                    this.setResumption = () => {};
+                    this.setBitrates = () => {};
+                    this.setVoice = () => {};
+                    this.setVad = (_di, dd) => {
+                        this.disableDetection = Boolean(dd);
+                    };
+                    this.setCustomVoice = () => {};
+                    this.setCustomizedAvatar = () => {};
+                    this.setFunctionCall = () => {};
+                    this.setProactiveVideo = () => {};
+                    this.setS2ST = () => {};
+                    this.setLocation = () => {};
+                    this.setApiHost = () => {};
+                    this.connect = () => Promise.resolve();
+                }
+            },
+        });
+        const api = context.AppState.geminiLiveApi;
+        api.transportMode = "webrtc";
+        api.latestResumptionHandle = "h-fail";
+        const shownModals = [];
+        const chatLines = [];
+        element("dialog").show = () => {
+            shownModals.push(element("dialogMessage").textContent);
+        };
+        element("text-chat").appendChild = (node) => {
+            chatLines.push(node.textContent);
+        };
+        let reentered = false;
+        api.disconnect = () => {
+            if (!reentered) {
+                reentered = true;
+                context.connectBtnClick();
+            }
+        };
+        api.resume = () => Promise.reject(new Error("resume exploded"));
+
+        await context.handleSessionResumptionReconnect();
+        assert.deepEqual(shownModals, []);
+        assert.equal(
+            chatLines.some((line) => line.includes("Could not resume the session")),
+            false
+        );
+        assert.equal(element("connecting").hidden, false);
+        assert.equal(element("disconnected").hidden, true);
+    }
+
+    // 1f. Re-entrant endSession() inside api.onErrorMessage getter in setup catch skips invoking it and skips modal.
+    {
+        const { context, element } = loadSession();
+        const api = context.AppState.geminiLiveApi;
+        api.transportMode = "webrtc";
+        api.resume = null; // triggers setup catch
+        let callbackCalls = 0;
+        const shownModals = [];
+        element("dialog").show = () => {
+            shownModals.push(element("dialogMessage").textContent);
+        };
+        Object.defineProperty(api, "onErrorMessage", {
+            configurable: true,
+            get() {
+                context.endSession();
+                return () => {
+                    callbackCalls++;
+                };
+            },
+        });
+
+        await context.handleSessionResumptionReconnect();
+        assert.equal(callbackCalls, 0);
+        assert.deepEqual(shownModals, []);
+        assert.equal(element("disconnected").hidden, false);
+    }
+});
+
+test("handleFunctionCallRequest() and simulateFunctionResponse() re-check session/abort ownership across re-entrant and frozen callbacks", async () => {
+    // 2a. Re-entrant endSession() inside funcCall.args.toJSON() during registration stops before logging
+    //     chat lines, registering calls, or invoking the simulator.
+    {
+        const { context, api, posts, chat } = loadFunctionCalls();
+        const argsWithEnd = {
+            toJSON() {
+                context.endSession();
+                return { a: 1 };
+            },
+        };
+        await context.handleFunctionCallRequest([
+            { id: "c1", name: "first", args: argsWithEnd },
+            { id: "c2", name: "second", args: { b: 2 } },
+        ]);
+        assert.equal(posts.length, 0);
+        assert.equal(api.sent.length, 0);
+        assert.deepEqual(
+            chat.filter((line) => line.includes("Function call:") || line.includes("connection was replaced")),
+            []
+        );
+    }
+
+    // 2b. Re-entrant endSession() inside newSystemMessage() during registration stops before call 2 or simulation.
+    {
+        const { context, element, api, posts, chat } = loadFunctionCalls();
+        const origAppend = element("text-chat").appendChild;
+        let triggered = false;
+        element("text-chat").appendChild = (node) => {
+            origAppend(node);
+            if (!triggered && String(node.textContent).includes("Function call: first")) {
+                triggered = true;
+                context.endSession();
+            }
+        };
+        await context.handleFunctionCallRequest([
+            { id: "c1", name: "first", args: {} },
+            { id: "c2", name: "second", args: {} },
+        ]);
+        assert.equal(posts.length, 0);
+        assert.equal(api.sent.length, 0);
+        assert.equal(chat.filter((line) => line.includes("Function call:")).length, 1);
+    }
+
+    // 2c. Multi-call batch where call 2 triggers abortPendingFunctionCalls("replaced") on a normal api
+    //     before resume() swaps api.webSocket must drop call 1's response and post the replaced notice.
+    {
+        const { context, element, api, posts, chat } = loadFunctionCalls();
+        element("disconnected").hidden = true;
+        const done = context.handleFunctionCallRequest([
+            { id: "c1", name: "first", args: {} },
+            { id: "c2", name: "second", args: {} },
+        ]);
+        assert.equal(posts.length, 1);
+        posts[0].resolve({ ok: 1 });
+        await settle();
+        assert.equal(posts.length, 2);
+
+        // Simulate resumption aborting pending calls while api.webSocket is still the old socket.
+        context.abortPendingFunctionCalls("replaced");
+        await done;
+        assert.equal(api.sent.length, 0);
+        assert.ok(
+            chat.some((line) => line.includes("The connection was replaced while function calls were running")),
+            `expected connection-replaced notice, got: ${JSON.stringify(chat)}`
+        );
+    }
+
+    // 2d. endSession() on a frozen api (where disconnect() cannot clear api.webSocket) must drop both
+    //     single-call and multi-call responses silently without sending toolResponse or posting replaced notice.
+    {
+        const { context, element, api, posts, chat } = loadFunctionCalls();
+        element("disconnected").hidden = true;
+        api.disconnect = () => {
+            // Frozen api: webSocket stays unchanged.
+        };
+        Object.freeze(api);
+
+        const done = context.handleFunctionCallRequest([
+            { id: "c1", name: "first", args: {} },
+            { id: "c2", name: "second", args: {} },
+        ]);
+        assert.equal(posts.length, 1);
+        posts[0].resolve({ ok: 1 });
+        await settle();
+        assert.equal(posts.length, 2);
+
+        context.endSession();
+        posts[1].resolve({ ok: 2 });
+        await done;
+        assert.equal(api.sent.length, 0);
+        assert.deepEqual(
+            chat.filter((line) => line.includes("connection was replaced")),
+            []
+        );
+    }
+
+    // 2e. Re-entrant endSession() inside currentApi.sendMessage getter skips calling sendMessage().
+    {
+        const { context, api, posts } = loadFunctionCalls();
+        let sendCalls = 0;
+        Object.defineProperty(api, "sendMessage", {
+            configurable: true,
+            get() {
+                context.endSession();
+                return () => {
+                    sendCalls++;
+                    return true;
+                };
+            },
+        });
+        const done = context.handleFunctionCallRequest([{ id: "c1", name: "lookup", args: {} }]);
+        assert.equal(posts.length, 1);
+        posts[0].resolve({ ok: true });
+        await done;
+        assert.equal(sendCalls, 0);
+    }
+
+    // 2f. Re-entrant endSession() inside simulateFunctionResponse() catch (via error.message getter)
+    //     suppresses the chat error and returns null.
+    {
+        const { context, api, posts, chat } = loadFunctionCalls();
+        const done = context.handleFunctionCallRequest([{ id: "c1", name: "failGetter", args: {} }]);
+        assert.equal(posts.length, 1);
+        const reentrantError = {};
+        Object.defineProperty(reentrantError, "message", {
+            configurable: true,
+            get() {
+                context.endSession();
+                return "stale error";
+            },
+        });
+        posts[0].reject(reentrantError);
+        await done;
+        assert.equal(api.sent.length, 0);
+        assert.deepEqual(
+            chat.filter((line) => line.includes("failed:") || line.includes("connection was replaced")),
+            []
+        );
+    }
+});
