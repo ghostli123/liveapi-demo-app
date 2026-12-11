@@ -28054,6 +28054,12 @@ test("bumpAttempt() fallback counters supersede in-flight startAudioInput(), sta
             await assert.doesNotReject(() => pending);
             if (phase === "duringMicStart" || phase === "duringRecordChunk") {
                 assert.deepEqual(sent, [], `${phase}: must not send activity_start`);
+            } else if (phase === "duringSendResolve") {
+                assert.deepEqual(
+                    sent,
+                    [true, false],
+                    `${phase}: rolls back leaked activity_start on the same unended session`
+                );
             } else {
                 assert.deepEqual(sent, [true], `${phase}: must not send rollback activity_end`);
             }
@@ -29383,5 +29389,455 @@ test("handleFunctionCallRequest() and simulateFunctionResponse() re-check sessio
             chat.filter((line) => line.includes("failed:") || line.includes("connection was replaced")),
             []
         );
+    }
+});
+
+test("turnBtnClick() and startMicLevelMeter() re-check session and attempt ownership across re-entrant callbacks", async () => {
+    // 1a. turnBtnClick() rolls back leaked activity_start when sendVoiceActivityMessage(true)
+    //     synchronously triggers micBtnClick() or stopAudioInput() on the same unended session.
+    for (const trigger of ["micBtnClick", "stopAudioInput"]) {
+        const { context, element, api } = loadSession();
+        const dialogs = recordDialogs(context);
+        api.isSetupComplete = true;
+        api.transportMode = "websocket";
+        context.showMicState(true);
+        element("turnBtn").textContent = "Start speaking";
+        const sent = [];
+        let sendReads = 0;
+        Object.defineProperty(api, "sendVoiceActivityMessage", {
+            configurable: true,
+            get() {
+                sendReads++;
+                return function (active) {
+                    assert.equal(this, api);
+                    sent.push(active);
+                    if (active) {
+                        if (trigger === "micBtnClick") {
+                            context.micBtnClick();
+                        } else {
+                            context.stopAudioInput();
+                        }
+                    }
+                    return true;
+                };
+            },
+        });
+
+        await context.turnBtnClick();
+
+        assert.equal(sendReads, 1, `${trigger}: sendVoiceActivityMessage read once`);
+        assert.deepEqual(sent, [true, false], `${trigger}: leaked activity_start rolled back`);
+        assert.equal(context.AppState.userTurnActive, false, `${trigger}: userTurnActive stays false`);
+        assert.equal(context.AppState.turnStarting, false, `${trigger}: turnStarting cleared`);
+        assert.equal(element("turnBtn").textContent, "Start speaking", `${trigger}: #turnBtn unchanged`);
+        assert.deepEqual(dialogs, [], `${trigger}: no stale error modal`);
+    }
+
+    // 1b. turnBtnClick() does NOT send activity_end when sendVoiceActivityMessage(true) ended the session
+    //     or when a re-entrant replacement turn already claimed userTurnActive=true.
+    for (const mode of ["endSession", "replacementTurn"]) {
+        const { context, element, api } = loadSession();
+        const dialogs = recordDialogs(context);
+        api.isSetupComplete = true;
+        api.transportMode = "websocket";
+        context.showMicState(true);
+        element("turnBtn").textContent = "Start speaking";
+        const sent = [];
+        api.sendVoiceActivityMessage = (active) => {
+            sent.push(active);
+            if (active) {
+                if (mode === "endSession") {
+                    context.endSession();
+                } else {
+                    context.AppState.turnAttempt++;
+                    context.AppState.userTurnActive = true;
+                }
+            }
+            return true;
+        };
+
+        await context.turnBtnClick();
+
+        assert.deepEqual(sent, [true], `${mode}: no rollback activity_end sent`);
+        assert.deepEqual(dialogs, [], `${mode}: no stale error modal`);
+    }
+
+    // 1c. turnBtnClick() stops before #turnBtn/latency updates if setAppState("userTurnActive", true)
+    //     synchronously ends the session without throwing, and stops before startAudioInput() if
+    //     turnStarting setter ends the session.
+    {
+        const { context, element, api } = loadSession();
+        api.isSetupComplete = true;
+        api.transportMode = "websocket";
+        context.showMicState(true);
+        element("turnBtn").textContent = "Start speaking";
+        api.sendVoiceActivityMessage = () => true;
+        let userTurnVal = false;
+        Object.defineProperty(context.AppState, "userTurnActive", {
+            configurable: true,
+            get() {
+                return userTurnVal;
+            },
+            set(v) {
+                userTurnVal = v;
+                if (v === true) {
+                    context.endSession();
+                }
+            },
+        });
+        await context.turnBtnClick();
+        assert.equal(element("turnBtn").textContent, "Start speaking");
+        assert.equal(context.LatencyState.turnEndedAt, null);
+    }
+    {
+        const { context, api, mic } = loadSession();
+        api.isSetupComplete = true;
+        api.transportMode = "websocket";
+        context.showMicState(false);
+        let sentCount = 0;
+        api.sendVoiceActivityMessage = () => {
+            sentCount++;
+            return true;
+        };
+        let startingVal = false;
+        Object.defineProperty(context.AppState, "turnStarting", {
+            configurable: true,
+            get() {
+                return startingVal;
+            },
+            set(v) {
+                startingVal = v;
+                if (v === true) {
+                    context.endSession();
+                }
+            },
+        });
+        await context.turnBtnClick();
+        assert.equal(mic.starts.length, 0, "turnStarting setter endSession skips startAudioInput()");
+        assert.equal(sentCount, 0, "turnStarting setter endSession skips sendVoiceActivityMessage()");
+    }
+
+    // 2a. startMicLevelMeter() keeps #micLevel hidden when micLevelMeter.start(stream) synchronously
+    //     triggers stopAudioInput() (normal and frozen AppState), endSession(), or direct micAttempt bump.
+    for (const mode of ["stopAudioInput", "frozenStopAudioInput", "endSession", "directBump"]) {
+        const { context, element } = loadSession();
+        element("micLevel").hidden = true;
+        context.AppState.micLevelMeter = {
+            start() {
+                if (mode === "stopAudioInput") {
+                    context.stopAudioInput();
+                } else if (mode === "frozenStopAudioInput") {
+                    Object.freeze(context.AppState);
+                    context.stopAudioInput();
+                } else if (mode === "endSession") {
+                    context.endSession();
+                } else {
+                    context.AppState.micAttempt++;
+                }
+            },
+            stop() {
+                element("micLevel").hidden = true;
+            },
+        };
+        context.startMicLevelMeter({ id: `s-${mode}` });
+        assert.equal(element("micLevel").hidden, true, `${mode}: #micLevel stays hidden`);
+    }
+
+    // 2b. startMicLevelMeter() catch does not hide #micLevel when micLevelMeter.start() started
+    //     a newer mic attempt (unhiding #micLevel) before throwing.
+    {
+        const { context, element } = loadSession();
+        element("micLevel").hidden = true;
+        context.AppState.micLevelMeter = {
+            start() {
+                context.AppState.micAttempt++;
+                element("micLevel").hidden = false;
+                throw new Error("old meter boom");
+            },
+            stop() {},
+        };
+        context.startMicLevelMeter({ id: "s-throw" });
+        assert.equal(element("micLevel").hidden, false, "newer mic's #micLevel stays visible on superseded throw");
+    }
+});
+
+test("startCameraCapture() and startScreenCapture() re-check session and videoAttempt ownership across re-entrant callbacks", async () => {
+    // 1a. startCameraCapture() skips startWebcam() if deviceId/intervalMs setters or pre-start
+    //     stopCapture() synchronously call endSession().
+    for (const hook of ["videoOwner", "stopCapture", "deviceId", "intervalMs"]) {
+        const { context } = loadSession();
+        const dialogs = recordDialogs(context);
+        let startWebcamCalls = 0;
+        const cam = {
+            stopWebcam() {},
+            async startWebcam() {
+                startWebcamCalls++;
+                return true;
+            },
+        };
+        if (hook === "deviceId" || hook === "intervalMs") {
+            let val = null;
+            Object.defineProperty(cam, hook, {
+                configurable: true,
+                get() {
+                    return val;
+                },
+                set(v) {
+                    val = v;
+                    context.endSession();
+                },
+            });
+        }
+        context.AppState.liveVideoManager = cam;
+        context.AppState.liveScreenManager = {
+            stopCapture() {
+                if (hook === "stopCapture") context.endSession();
+            },
+        };
+        if (hook === "videoOwner") {
+            let owner = null;
+            Object.defineProperty(context.AppState, "videoOwner", {
+                configurable: true,
+                get() {
+                    return owner;
+                },
+                set(v) {
+                    owner = v;
+                    if (v === "camera") context.endSession();
+                },
+            });
+        }
+        await context.startCameraCapture();
+        assert.equal(startWebcamCalls, 0, `${hook}: startWebcam() skipped after re-entrant endSession()`);
+        assert.deepEqual(dialogs, [], `${hook}: no stale error modal`);
+    }
+
+    // 1b. startCameraCapture() skips attachVideoStream() if reading camera.stream synchronously
+    //     ends the session, and catch skips clobbering a replacement camera started in stopWebcam().
+    {
+        const { context } = loadSession();
+        let attachCalls = 0;
+        context.AppState.geminiLiveApi.transportMode = "webrtc";
+        context.AppState.geminiLiveApi.webRtcManager = {
+            closed: false,
+            async attachVideoStream() {
+                attachCalls++;
+            },
+            detachVideoStream() {},
+        };
+        const cam = {
+            stopWebcam() {},
+            async startWebcam() {
+                return true;
+            },
+        };
+        Object.defineProperty(cam, "stream", {
+            configurable: true,
+            get() {
+                context.endSession();
+                return { id: "cam-s" };
+            },
+        });
+        context.AppState.liveVideoManager = cam;
+        await context.startCameraCapture();
+        assert.equal(attachCalls, 0, "camera.stream getter endSession skips attachVideoStream()");
+    }
+    {
+        const { context } = loadSession();
+        const dialogs = recordDialogs(context);
+        let detached = 0;
+        let startCalls = 0;
+        let stopCalls = 0;
+        context.AppState.geminiLiveApi.transportMode = "webrtc";
+        context.AppState.geminiLiveApi.webRtcManager = {
+            closed: false,
+            async attachVideoStream() {},
+            detachVideoStream() {
+                detached++;
+            },
+        };
+        context.AppState.liveVideoManager = {
+            stream: { id: "cam-2" },
+            stopWebcam() {
+                stopCalls++;
+                if (stopCalls === 2) {
+                    // Called from catch of attempt 1: synchronously start replacement camera.
+                    context.showCameraState(true);
+                    context.AppState.videoAttempt++;
+                    context.AppState.videoOwner = "camera";
+                }
+            },
+            async startWebcam() {
+                startCalls++;
+                throw new Error("cam 1 failed");
+            },
+        };
+        context.showCameraState(true);
+        await context.startCameraCapture();
+        assert.equal(startCalls, 1);
+        assert.equal(context.isCameraOn(), true, "catch must not hide replacement camera");
+        assert.equal(detached, 0, "catch must not detach replacement camera");
+        assert.deepEqual(dialogs, [], "catch must not show stale modal over replacement camera");
+    }
+
+    // 2a. startScreenCapture() suppresses non-NotAllowedError modal and skips claiming videoOwner
+    //     or starting frames when endSession() runs while startCapture() is pending.
+    {
+        const { context } = loadSession();
+        const dialogs = recordDialogs(context);
+        const picker1 = Promise.withResolvers();
+        context.AppState.liveScreenManager = {
+            stream: { id: "scr-1" },
+            startCapture: () => picker1.promise,
+            stopCapture() {},
+            startSendingFrames() {},
+        };
+        const p1 = context.startScreenCapture();
+        context.endSession();
+        picker1.reject(new Error("picker device boom"));
+        await p1;
+        assert.deepEqual(dialogs, [], "non-NotAllowedError after endSession shows no modal");
+
+        const picker2 = Promise.withResolvers();
+        let framesStarted = 0;
+        let stopCaptureCalls = 0;
+        context.AppState.liveScreenManager = {
+            stream: { id: "scr-2" },
+            startCapture: () => picker2.promise,
+            stopCapture() {
+                stopCaptureCalls++;
+            },
+            startSendingFrames() {
+                framesStarted++;
+            },
+        };
+        context.AppState.videoOwner = null;
+        const p2 = context.startScreenCapture();
+        context.endSession();
+        assert.equal(stopCaptureCalls, 1, "endSession() stopped screen once");
+        picker2.resolve(true);
+        await p2;
+        assert.equal(context.AppState.videoOwner, null, "stale screen pick must not claim videoOwner");
+        assert.equal(framesStarted, 0, "stale screen pick must not start sending frames");
+        assert.equal(stopCaptureCalls, 2, "stale custom screen pick is stopped when no newer screen started");
+    }
+
+    // 2b. startScreenCapture() does not stop a newer session's screen share if another startScreenCapture()
+    //     started after endSession(), and skips startCapture() if intervalMs setter ends the session.
+    {
+        const { context } = loadSession();
+        const picker1 = Promise.withResolvers();
+        const picker2 = Promise.withResolvers();
+        let stopCalls = 0;
+        let calls = 0;
+        context.AppState.liveScreenManager = {
+            stream: { id: "scr-new" },
+            startCapture() {
+                calls++;
+                return calls === 1 ? picker1.promise : picker2.promise;
+            },
+            stopCapture() {
+                stopCalls++;
+            },
+            startSendingFrames() {},
+        };
+        const p1 = context.startScreenCapture();
+        context.endSession();
+        const stopsAfterEnd = stopCalls;
+        const p2 = context.startScreenCapture();
+        picker2.resolve(true);
+        await p2;
+        assert.equal(context.AppState.videoOwner, "screen");
+        picker1.resolve(true);
+        await p1;
+        assert.equal(stopCalls, stopsAfterEnd, "stale picker must not stop newer session's screen share");
+        assert.equal(context.AppState.videoOwner, "screen");
+    }
+    {
+        const { context } = loadSession();
+        let startCalls = 0;
+        const scr = {
+            startCapture() {
+                startCalls++;
+                return Promise.resolve(true);
+            },
+            stopCapture() {},
+        };
+        Object.defineProperty(scr, "intervalMs", {
+            configurable: true,
+            get() {
+                return 1000;
+            },
+            set() {
+                context.endSession();
+            },
+        });
+        context.AppState.liveScreenManager = scr;
+        await context.startScreenCapture();
+        assert.equal(startCalls, 0, "intervalMs setter endSession skips startCapture()");
+    }
+
+    // 2c. startScreenCapture() preserves a replacement camera started inside liveVideoManager.stopWebcam()
+    //     and skips attachVideoStream() if screen.stream getter ends the session.
+    {
+        const { context } = loadSession();
+        let screenFrames = 0;
+        let stoppedOnce = false;
+        context.AppState.liveVideoManager = {
+            stream: { id: "cam-replacement" },
+            stopWebcam() {
+                if (!stoppedOnce) {
+                    stoppedOnce = true;
+                    context.cameraOffBtnClick();
+                }
+            },
+            async startWebcam() {
+                return true;
+            },
+            startSendingFrames() {},
+        };
+        context.AppState.liveScreenManager = {
+            stream: { id: "scr-stale" },
+            async startCapture() {
+                return true;
+            },
+            stopCapture() {},
+            startSendingFrames() {
+                screenFrames++;
+            },
+        };
+        await context.startScreenCapture();
+        assert.equal(context.isCameraOn(), true, "replacement camera stays visible after stopWebcam()");
+        assert.equal(context.AppState.videoOwner, "camera", "videoOwner stays camera");
+        assert.equal(screenFrames, 0, "stale screen does not start sending frames");
+    }
+    {
+        const { context } = loadSession();
+        let attachCalls = 0;
+        context.AppState.geminiLiveApi.transportMode = "webrtc";
+        context.AppState.geminiLiveApi.webRtcManager = {
+            closed: false,
+            async attachVideoStream() {
+                attachCalls++;
+            },
+            detachVideoStream() {},
+        };
+        const scr = {
+            async startCapture() {
+                return true;
+            },
+            stopCapture() {},
+            startSendingFrames() {},
+        };
+        Object.defineProperty(scr, "stream", {
+            configurable: true,
+            get() {
+                context.endSession();
+                return { id: "scr-s" };
+            },
+        });
+        context.AppState.liveScreenManager = scr;
+        await context.startScreenCapture();
+        assert.equal(attachCalls, 0, "screen.stream getter endSession skips attachVideoStream()");
     }
 });

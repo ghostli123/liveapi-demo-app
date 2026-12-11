@@ -2691,6 +2691,7 @@ let endSessionCount = 0;
 let abortFunctionCallsCount = 0;
 let connectAttempt = 0;
 let resumeAttempt = 0;
+let screenCaptureAttempt = 0;
 
 /** Aborts every in-flight function-simulator request for the current session. */
 function abortPendingFunctionCalls(reason) {
@@ -3582,13 +3583,27 @@ function startMicLevelMeter(stream) {
     // A start superseded while its permission prompt was open returns without
     // a stream; the newer start shows the meter once it has one.
     if (!stream) return;
+    const sessionAtStart = endSessionCount;
+    const micAttemptCount = AppStateAttemptCounts.micAttempt;
+    const initialMicAttempt = readProp(AppState, "micAttempt");
+    const isStale = () =>
+        endSessionCount !== sessionAtStart ||
+        AppStateAttemptCounts.micAttempt !== micAttemptCount ||
+        (typeof initialMicAttempt === "number" && readProp(AppState, "micAttempt") !== initialMicAttempt);
     try {
-        AppState.micLevelMeter.start(stream);
+        const meter = AppState.micLevelMeter;
+        const start = meter?.start;
+        if (!meter || typeof start !== "function") {
+            throw new Error("Microphone level meter is not available");
+        }
+        start.call(meter, stream);
     } catch (err) {
+        if (isStale()) return;
         console.error("Could not start the microphone level meter:", err);
         AppUI.setHidden("micLevel", true);
         return;
     }
+    if (isStale()) return;
     AppUI.setHidden("micLevel", false);
 }
 
@@ -3877,11 +3892,15 @@ async function turnBtnClick() {
         return;
     }
     if (readAppStateWithFallback("turnStarting", false)) return; // Already waiting for the microphone.
+    const sessionAtStart = endSessionCount;
     const initialApi = /** @type {GeminiLiveAPI | null | undefined} */ (readProp(AppState, "geminiLiveApi"));
     if (!initialApi || !readProp(initialApi, "isSetupComplete")) {
-        AppUI.showModal(notReadyMessage("speaking"));
+        if (endSessionCount === sessionAtStart) {
+            AppUI.showModal(notReadyMessage("speaking"));
+        }
         return;
     }
+    if (endSessionCount !== sessionAtStart) return;
     let attempt = 0;
     let attemptCount = 0;
     let hasAttempt = false;
@@ -3894,12 +3913,20 @@ async function turnBtnClick() {
         ({ attempt, count: attemptCount } = nextAttempt("turnAttempt"));
         hasAttempt = true;
         setAppState("turnStarting", true);
+        if (endSessionCount !== sessionAtStart || AppStateAttemptCounts.turnAttempt !== attemptCount) return;
         if (!isMicOn()) {
             showMicState(true);
+            if (endSessionCount !== sessionAtStart || AppStateAttemptCounts.turnAttempt !== attemptCount) return;
             const started = await startAudioInput();
             // The session ended, resumed, or the mic was stopped/switched during
             // the permission prompt; this click no longer owns the turn.
-            if (!started || isAttemptStale("turnAttempt", attempt, attemptCount)) return;
+            if (
+                !started ||
+                endSessionCount !== sessionAtStart ||
+                isAttemptStale("turnAttempt", attempt, attemptCount)
+            ) {
+                return;
+            }
             // The session may have started resuming during the permission prompt.
             activeApi = /** @type {GeminiLiveAPI | null | undefined} */ (readProp(AppState, "geminiLiveApi"));
         }
@@ -3913,7 +3940,7 @@ async function turnBtnClick() {
                 recordChunk.call(audioInput);
             }
         });
-        if (isAttemptStale("turnAttempt", attempt, attemptCount)) return;
+        if (endSessionCount !== sessionAtStart || isAttemptStale("turnAttempt", attempt, attemptCount)) return;
         let sent = false;
         if (activeApi) {
             const sendFn = activeApi.sendVoiceActivityMessage;
@@ -3923,17 +3950,38 @@ async function turnBtnClick() {
             }
         }
         if (sent) activityStarted = true;
-        if (isAttemptStale("turnAttempt", attempt, attemptCount)) return;
+        if (endSessionCount !== sessionAtStart || isAttemptStale("turnAttempt", attempt, attemptCount)) {
+            if (
+                activityStarted &&
+                endSessionCount === sessionAtStart &&
+                !readAppStateWithFallback("userTurnActive", false)
+            ) {
+                runCleanupStep("rollback activity_start on superseded turn start", () => {
+                    if (activeApi && typeof sendVoiceActivityMessage === "function") {
+                        sendVoiceActivityMessage.call(activeApi, false);
+                    }
+                });
+                activityStarted = false;
+            }
+            return;
+        }
         if (!sent) {
             AppUI.showModal(notReadyMessage("speaking"));
             return;
         }
         setAppState("userTurnActive", true);
         activityStarted = false;
+        if (endSessionCount !== sessionAtStart || AppStateAttemptCounts.turnAttempt !== attemptCount) return;
         AppUI.setText("turnBtn", "Done speaking");
+        if (endSessionCount !== sessionAtStart || AppStateAttemptCounts.turnAttempt !== attemptCount) return;
         markUserSpeechStart(); // Also over the model; the server's echo may lag.
     } catch (err) {
-        if (hasAttempt && isAttemptSuperseded("turnAttempt", attempt, attemptCount)) return;
+        if (
+            hasAttempt &&
+            (endSessionCount !== sessionAtStart || isAttemptSuperseded("turnAttempt", attempt, attemptCount))
+        ) {
+            return;
+        }
         if (activityStarted) {
             runCleanupStep("rollback activity_start on turn start failure", () => {
                 if (activeApi && typeof sendVoiceActivityMessage === "function") {
@@ -3945,7 +3993,11 @@ async function turnBtnClick() {
         console.error("Failed to start speaking turn:", err);
         AppUI.showModal(`Could not start speaking: ${errorReason(err)}`);
     } finally {
-        if (hasAttempt && !isAttemptSuperseded("turnAttempt", attempt, attemptCount)) {
+        if (
+            hasAttempt &&
+            endSessionCount === sessionAtStart &&
+            !isAttemptSuperseded("turnAttempt", attempt, attemptCount)
+        ) {
             writeAppStateWithFallback("turnStarting", false, "clear turnStarting");
         }
     }
@@ -3996,16 +4048,23 @@ function showIntervalUsed(field, limits) {
 }
 
 async function startCameraCapture() {
+    const sessionAtStart = endSessionCount;
     let attempt = 0;
     let attemptCount = 0;
     let hasAttempt = false;
     /** @type {LiveVideoManager | null | undefined} */
     let camera;
     let cameraRead = false;
+    const isStale = () =>
+        endSessionCount !== sessionAtStart || isAttemptStale("videoAttempt", attempt, attemptCount);
+    const isSuperseded = () =>
+        endSessionCount !== sessionAtStart ||
+        (hasAttempt && isAttemptSuperseded("videoAttempt", attempt, attemptCount));
     try {
         ({ attempt, count: attemptCount } = nextAttempt("videoAttempt"));
         hasAttempt = true;
         setAppState("videoOwner", "camera");
+        if (isStale()) return;
         runCleanupStep("liveScreenManager.stopCapture", () => {
             const screenManager = AppState.liveScreenManager;
             const stopCapture = screenManager?.stopCapture;
@@ -4013,15 +4072,17 @@ async function startCameraCapture() {
                 stopCapture.call(screenManager);
             }
         });
+        if (isStale()) return;
         cameraRead = true;
         camera = AppState.liveVideoManager;
+        if (isStale()) return;
         runCleanupStep("camera.stopWebcam", () => {
             const stopWebcam = camera?.stopWebcam;
             if (camera && typeof stopWebcam === "function") {
                 stopWebcam.call(camera);
             }
         });
-        if (isAttemptStale("videoAttempt", attempt, attemptCount)) return;
+        if (isStale()) return;
         const startWebcam = camera?.startWebcam;
         if (!camera || typeof startWebcam !== "function") {
             throw new Error("Camera manager is not available");
@@ -4029,11 +4090,15 @@ async function startCameraCapture() {
         camera.deviceId = AppUI.getValue("cameraSource") || null;
         camera.intervalMs = videoIntervalMs();
         // WebRTC sends the camera track itself; WebSocket sends JPEG frames.
-        const started = await startWebcam.call(camera, { sendFrames: !webRtcManagerIfActive() });
-        if (isAttemptStale("videoAttempt", attempt, attemptCount)) return;
+        const sendFrames = !webRtcManagerIfActive();
+        if (isStale()) return;
+        const started = await startWebcam.call(camera, { sendFrames });
+        if (isStale()) return;
         if (started === false) {
             writeAppStateWithFallback("videoOwner", null, "clear videoOwner");
+            if (isSuperseded()) return;
             runCleanupStep("showCameraState", () => showCameraState(false));
+            if (isSuperseded()) return;
             runCleanupStep("webRtcManager.detachVideoStream", () => {
                 const webRtcManager = webRtcManagerIfActive();
                 const detachVideoStream = webRtcManager?.detachVideoStream;
@@ -4046,17 +4111,26 @@ async function startCameraCapture() {
         // Re-check after the prompt: media may have fallen back to WebSocket
         // while the user answered it, so don't attach to a closed manager.
         const webRtcManager = webRtcManagerIfActive();
+        if (isStale()) return;
         if (webRtcManager) {
-            await webRtcManager.attachVideoStream(camera.stream);
-            if (isAttemptStale("videoAttempt", attempt, attemptCount)) return;
+            const stream = camera.stream;
+            const attachVideoStream = webRtcManager.attachVideoStream;
+            if (isStale()) return;
+            if (typeof attachVideoStream !== "function") {
+                throw new Error("WebRTC video attachment is not available");
+            }
+            await attachVideoStream.call(webRtcManager, stream);
+            if (isStale()) return;
             sendFramesIfWebSocket(camera);
         } else {
             sendFramesIfWebSocket(camera, null);
         }
+        if (isStale()) return;
         refreshDeviceListsSafely();
     } catch (err) {
-        if (hasAttempt && isAttemptSuperseded("videoAttempt", attempt, attemptCount)) return;
+        if (isSuperseded()) return;
         writeAppStateWithFallback("videoOwner", null, "clear videoOwner");
+        if (isSuperseded()) return;
         console.error("Failed to start camera:", err);
         runCleanupStep("camera.stopWebcam", () => {
             const activeCamera = cameraRead
@@ -4067,7 +4141,9 @@ async function startCameraCapture() {
                 stopWebcam.call(activeCamera);
             }
         });
+        if (isSuperseded()) return;
         runCleanupStep("showCameraState", () => showCameraState(false));
+        if (isSuperseded()) return;
         // The screen share or previous camera was stopped above; the WebRTC
         // sender still holds its ended track, and no "ended" event will come.
         runCleanupStep("webRtcManager.detachVideoStream", () => {
@@ -4077,11 +4153,14 @@ async function startCameraCapture() {
                 detachVideoStream.call(webRtcManager);
             }
         });
+        if (isSuperseded()) return;
         AppUI.showModal(`Could not start the camera: ${deviceErrorReason(err)}`);
     }
 }
 
 async function startScreenCapture() {
+    const sessionAtStart = endSessionCount;
+    const screenAttempt = ++screenCaptureAttempt;
     /** @type {LiveScreenManager | null | undefined} */
     let screen = null;
     try {
@@ -4091,10 +4170,24 @@ async function startScreenCapture() {
             throw new Error("Screen capture is not available");
         }
         screen.intervalMs = videoIntervalMs();
+        const sendFrames = !webRtcManagerIfActive();
+        if (endSessionCount !== sessionAtStart) return;
         // False: the session ended or the camera started while the picker
         // was open, and the pick was dropped.
-        if (!(await startCapture.call(screen, { sendFrames: !webRtcManagerIfActive() }))) return;
+        if (!(await startCapture.call(screen, { sendFrames }))) return;
+        if (endSessionCount !== sessionAtStart) {
+            if (screenAttempt === screenCaptureAttempt) {
+                runCleanupStep("screen.stopCapture", () => {
+                    const stopCapture = screen?.stopCapture;
+                    if (screen && typeof stopCapture === "function") {
+                        stopCapture.call(screen);
+                    }
+                });
+            }
+            return;
+        }
     } catch (err) {
+        if (endSessionCount !== sessionAtStart) return;
         // NotAllowedError means the user closed the picker.
         if (errorName(err) !== "NotAllowedError") {
             AppUI.showModal(`Could not share the screen: ${deviceErrorReason(err)}`);
@@ -4104,12 +4197,18 @@ async function startScreenCapture() {
     let attempt = 0;
     let attemptCount = 0;
     let hasAttempt = false;
+    const isStale = () =>
+        endSessionCount !== sessionAtStart || isAttemptStale("videoAttempt", attempt, attemptCount);
+    const isSuperseded = () =>
+        endSessionCount !== sessionAtStart ||
+        (hasAttempt && isAttemptSuperseded("videoAttempt", attempt, attemptCount));
     try {
         // Claim video ownership only after the user picks a screen, so cancelling
         // the picker doesn't invalidate a camera start already in flight.
         ({ attempt, count: attemptCount } = nextAttempt("videoAttempt"));
         hasAttempt = true;
         setAppState("videoOwner", "screen");
+        if (isStale()) return;
         // The camera and the screen share the preview, so only one runs at a time.
         runCleanupStep("liveVideoManager.stopWebcam", () => {
             const videoManager = AppState.liveVideoManager;
@@ -4118,21 +4217,30 @@ async function startScreenCapture() {
                 stopWebcam.call(videoManager);
             }
         });
+        if (isStale()) return;
         runCleanupStep("showCameraState", () => showCameraState(false));
-        if (isAttemptStale("videoAttempt", attempt, attemptCount)) return;
+        if (isStale()) return;
         // Re-check after the picker: media may have fallen back to WebSocket while
         // it was open, so don't attach to a closed manager.
         const webRtcManager = webRtcManagerIfActive();
+        if (isStale()) return;
         if (webRtcManager) {
-            await webRtcManager.attachVideoStream(screen.stream);
-            if (isAttemptStale("videoAttempt", attempt, attemptCount)) return;
+            const stream = screen.stream;
+            const attachVideoStream = webRtcManager.attachVideoStream;
+            if (isStale()) return;
+            if (typeof attachVideoStream !== "function") {
+                throw new Error("WebRTC video attachment is not available");
+            }
+            await attachVideoStream.call(webRtcManager, stream);
+            if (isStale()) return;
             sendFramesIfWebSocket(screen);
         } else {
             sendFramesIfWebSocket(screen, null);
         }
     } catch (err) {
-        if (hasAttempt && isAttemptSuperseded("videoAttempt", attempt, attemptCount)) return;
+        if (isSuperseded()) return;
         writeAppStateWithFallback("videoOwner", null, "clear videoOwner");
+        if (isSuperseded()) return;
         console.error("Failed to attach screen share:", err);
         runCleanupStep("screen.stopCapture", () => {
             const stopCapture = screen?.stopCapture;
@@ -4140,6 +4248,7 @@ async function startScreenCapture() {
                 stopCapture.call(screen);
             }
         });
+        if (isSuperseded()) return;
         // The camera stopped above may still sit on the WebRTC sender.
         runCleanupStep("webRtcManager.detachVideoStream", () => {
             const activeWebRtc = webRtcManagerIfActive();
@@ -4148,6 +4257,7 @@ async function startScreenCapture() {
                 detachVideoStream.call(activeWebRtc);
             }
         });
+        if (isSuperseded()) return;
         AppUI.showModal(`Could not share the screen: ${deviceErrorReason(err)}`);
     }
 }
