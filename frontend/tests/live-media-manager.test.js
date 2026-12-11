@@ -34414,3 +34414,592 @@ test("LiveAudioOutputManager._initializeAudioContext() re-checks ownership acros
         assert.equal(env.errors.length, 0);
     }
 });
+
+test("G3RtcWebRtcManager.waitForIceGathering() re-checks close and gathering state across re-entrant callbacks", async () => {
+    const settle = async () => {
+        for (let i = 0; i < 6; i++) await Promise.resolve();
+    };
+    const makeEnv = ({ firstTimerId = 1, onSetTimeout } = {}) => {
+        let nextTimerId = firstTimerId;
+        const activeTimers = new Map();
+        const clearedTimers = [];
+        const warnings = [];
+        const { G3RtcWebRtcManager } = loadScript("live-media-manager.js", ["G3RtcWebRtcManager"], {
+            setTimeout(fn, ms) {
+                const id = nextTimerId++;
+                activeTimers.set(id, { fn, ms });
+                if (onSetTimeout) onSetTimeout(id, fn, ms);
+                return id;
+            },
+            clearTimeout(id) {
+                clearedTimers.push(id);
+                activeTimers.delete(id);
+            },
+            clearInterval() {},
+            console: { log() {}, warn: (...a) => warnings.push(a.join(" ")), error() {} },
+        });
+        return { G3RtcWebRtcManager, activeTimers, clearedTimers, warnings };
+    };
+
+    // 1. pc.iceGatheringState getter calling close() on entry resolves immediately with no side effects.
+    {
+        const env = makeEnv();
+        const mgr = new env.G3RtcWebRtcManager(null);
+        let addCalls = 0;
+        mgr.pc = {
+            get iceGatheringState() {
+                mgr.close();
+                return "gathering";
+            },
+            addEventListener() {
+                addCalls++;
+            },
+            removeEventListener() {},
+            close() {},
+        };
+        let resolved = false;
+        mgr.waitForIceGathering(500).then(() => {
+            resolved = true;
+        });
+        await settle();
+        assert.equal(resolved, true);
+        assert.equal(addCalls, 0);
+        assert.equal(env.activeTimers.size, 0);
+        assert.equal(mgr.onSendersDropped.size, 0);
+    }
+
+    // 2. pc.addEventListener getter calling close() resolves without invoking addEventListener or arming timer.
+    {
+        const env = makeEnv();
+        const mgr = new env.G3RtcWebRtcManager(null);
+        let addCalls = 0;
+        let removeCalls = 0;
+        mgr.pc = {
+            iceGatheringState: "gathering",
+            get addEventListener() {
+                mgr.close();
+                return () => {
+                    addCalls++;
+                };
+            },
+            removeEventListener() {
+                removeCalls++;
+            },
+            close() {},
+        };
+        let resolved = false;
+        mgr.waitForIceGathering(500).then(() => {
+            resolved = true;
+        });
+        await settle();
+        assert.equal(resolved, true);
+        assert.equal(addCalls, 0);
+        assert.equal(removeCalls, 0);
+        assert.equal(env.activeTimers.size, 0);
+        assert.equal(mgr.onSendersDropped.size, 0);
+    }
+
+    // 3. pc.addEventListener() synchronously calling close() or flipping iceGatheringState to "complete"
+    //    settles immediately, removes the listener once, and never arms a timer or onSendersDropped entry.
+    for (const mode of ["close", "complete"]) {
+        const env = makeEnv();
+        const mgr = new env.G3RtcWebRtcManager(null);
+        const listeners = new Set();
+        let removeCalls = 0;
+        mgr.pc = {
+            iceGatheringState: "gathering",
+            addEventListener(type, fn) {
+                if (type === "icegatheringstatechange") listeners.add(fn);
+                if (mode === "close") {
+                    mgr.close();
+                } else {
+                    this.iceGatheringState = "complete";
+                }
+            },
+            removeEventListener(type, fn) {
+                removeCalls++;
+                if (type === "icegatheringstatechange") listeners.delete(fn);
+            },
+            close() {},
+        };
+        let resolved = false;
+        mgr.waitForIceGathering(500).then(() => {
+            resolved = true;
+        });
+        await settle();
+        assert.equal(resolved, true, `${mode}: resolved`);
+        assert.equal(listeners.size, 0, `${mode}: listener removed`);
+        assert.equal(removeCalls, 1, `${mode}: removeEventListener once`);
+        assert.equal(env.activeTimers.size, 0, `${mode}: no active timers`);
+        assert.equal(env.clearedTimers.length, 0, `${mode}: no timer scheduled`);
+        assert.equal(mgr.onSendersDropped.size, 0, `${mode}: no onSendersDropped entry`);
+    }
+
+    // 4. setTimeout() synchronously calling close() (including timer ID 0) or flipping state to "complete"
+    //    settles immediately, clears the timer once, removes the listener once, and skips onSendersDropped.
+    for (const [mode, firstTimerId] of [
+        ["close", 0],
+        ["close", 5],
+        ["complete", 0],
+    ]) {
+        let mgr;
+        let pc;
+        const env = makeEnv({
+            firstTimerId,
+            onSetTimeout() {
+                if (mode === "close") {
+                    mgr.close();
+                } else {
+                    pc.iceGatheringState = "complete";
+                }
+            },
+        });
+        mgr = new env.G3RtcWebRtcManager(null);
+        const listeners = new Set();
+        let removeCalls = 0;
+        pc = {
+            iceGatheringState: "gathering",
+            addEventListener(type, fn) {
+                if (type === "icegatheringstatechange") listeners.add(fn);
+            },
+            removeEventListener(type, fn) {
+                removeCalls++;
+                if (type === "icegatheringstatechange") listeners.delete(fn);
+            },
+            close() {},
+        };
+        mgr.pc = pc;
+        let resolved = false;
+        mgr.waitForIceGathering(500).then(() => {
+            resolved = true;
+        });
+        await settle();
+        assert.equal(resolved, true, `${mode}/${firstTimerId}: resolved`);
+        assert.equal(listeners.size, 0, `${mode}/${firstTimerId}: listener removed`);
+        assert.equal(removeCalls, 1, `${mode}/${firstTimerId}: removeEventListener once`);
+        assert.equal(env.activeTimers.size, 0, `${mode}/${firstTimerId}: no active timers`);
+        assert.deepEqual(env.clearedTimers, [firstTimerId], `${mode}/${firstTimerId}: cleared once`);
+        assert.equal(mgr.onSendersDropped.size, 0, `${mode}/${firstTimerId}: no onSendersDropped entry`);
+    }
+
+    // 5. this.onSendersDropped getter calling close() settles without adding to the set.
+    {
+        const env = makeEnv({ firstTimerId: 0 });
+        const mgr = new env.G3RtcWebRtcManager(null);
+        const listeners = new Set();
+        const backing = new Set();
+        let addCalls = 0;
+        mgr.pc = {
+            iceGatheringState: "gathering",
+            addEventListener(type, fn) {
+                if (type === "icegatheringstatechange") listeners.add(fn);
+            },
+            removeEventListener(type, fn) {
+                if (type === "icegatheringstatechange") listeners.delete(fn);
+            },
+            close() {},
+        };
+        let getterCalled = false;
+        Object.defineProperty(mgr, "onSendersDropped", {
+            configurable: true,
+            get() {
+                if (!getterCalled) {
+                    getterCalled = true;
+                    mgr.close();
+                }
+                return {
+                    add(fn) {
+                        addCalls++;
+                        backing.add(fn);
+                    },
+                    delete(fn) {
+                        return backing.delete(fn);
+                    },
+                    clear() {
+                        backing.clear();
+                    },
+                    [Symbol.iterator]() {
+                        return backing[Symbol.iterator]();
+                    },
+                };
+            },
+        });
+        let resolved = false;
+        mgr.waitForIceGathering(500).then(() => {
+            resolved = true;
+        });
+        await settle();
+        assert.equal(resolved, true);
+        assert.equal(addCalls, 0);
+        assert.equal(backing.size, 0);
+        assert.equal(listeners.size, 0);
+        assert.equal(env.activeTimers.size, 0);
+        assert.deepEqual(env.clearedTimers, [0]);
+    }
+
+    // 6. onSendersDropped.add() synchronously calling close() before inserting, flipping state to "complete",
+    //    or calling close() and throwing after inserting all settle and clean up timer, set, and listener.
+    for (const mode of ["close-before-insert", "complete", "close-and-throw"]) {
+        const env = makeEnv({ firstTimerId: 1 });
+        const mgr = new env.G3RtcWebRtcManager(null);
+        const listeners = new Set();
+        const backing = new Set();
+        const pc = {
+            iceGatheringState: "gathering",
+            addEventListener(type, fn) {
+                if (type === "icegatheringstatechange") listeners.add(fn);
+            },
+            removeEventListener(type, fn) {
+                if (type === "icegatheringstatechange") listeners.delete(fn);
+            },
+            close() {},
+        };
+        mgr.pc = pc;
+        mgr.onSendersDropped = {
+            add(fn) {
+                if (mode === "close-before-insert") {
+                    mgr.close();
+                    backing.add(fn);
+                } else if (mode === "complete") {
+                    backing.add(fn);
+                    pc.iceGatheringState = "complete";
+                } else {
+                    mgr.close();
+                    backing.add(fn);
+                    throw new Error("add boom after close");
+                }
+            },
+            delete(fn) {
+                return backing.delete(fn);
+            },
+            clear() {
+                backing.clear();
+            },
+            [Symbol.iterator]() {
+                return backing[Symbol.iterator]();
+            },
+        };
+        let resolved = false;
+        mgr.waitForIceGathering(500).then(() => {
+            resolved = true;
+        });
+        await settle();
+        assert.equal(resolved, true, `${mode}: resolved`);
+        assert.equal(backing.size, 0, `${mode}: removed from onSendersDropped`);
+        assert.equal(listeners.size, 0, `${mode}: listener removed`);
+        assert.equal(env.activeTimers.size, 0, `${mode}: no active timers`);
+        assert.deepEqual(env.clearedTimers, [1], `${mode}: timer cleared once`);
+    }
+
+    // 7. Frozen manager: close() inside addEventListener() still settles immediately via WeakMap close count
+    //    even though this.pc remains non-null.
+    {
+        const env = makeEnv();
+        const mgr = new env.G3RtcWebRtcManager(null);
+        const listeners = new Set();
+        mgr.pc = {
+            iceGatheringState: "gathering",
+            addEventListener(type, fn) {
+                if (type === "icegatheringstatechange") listeners.add(fn);
+                mgr.close();
+            },
+            removeEventListener(type, fn) {
+                if (type === "icegatheringstatechange") listeners.delete(fn);
+            },
+            close() {},
+        };
+        Object.freeze(mgr);
+        let resolved = false;
+        mgr.waitForIceGathering(500).then(() => {
+            resolved = true;
+        });
+        await settle();
+        assert.equal(resolved, true);
+        assert.equal(listeners.size, 0);
+        assert.equal(env.activeTimers.size, 0);
+        assert.equal(mgr.onSendersDropped.size, 0);
+    }
+});
+
+test("G3RtcWebRtcManager.initiateSession() re-checks close and replacement ownership across re-entrant callbacks", async () => {
+    const makeHarness = (hooks = {}) => {
+        const stateEl = { textContent: "" };
+        const createdPcs = [];
+        const createdChannels = [];
+        const createdStreams = [];
+        let sldCalls = 0;
+
+        class FakePeerConnection {
+            constructor() {
+                this.id = createdPcs.length + 1;
+                this.closed = 0;
+                this.iceGatheringState = "complete";
+                this.connectionState = "new";
+                this._localDesc = {
+                    sdp: [
+                        "v=0",
+                        "m=audio 9 UDP/TLS/RTP/SAVPF 111",
+                        "a=mid:0",
+                        "m=video 9 UDP/TLS/RTP/SAVPF 96",
+                        "a=mid:1",
+                        "m=audio 9 UDP/TLS/RTP/SAVPF 111",
+                        "a=mid:2",
+                        "m=video 9 UDP/TLS/RTP/SAVPF 96",
+                        "a=mid:3",
+                        "",
+                    ].join("\r\n"),
+                };
+                this.transceivers = [];
+                this._onconnectionstatechange = null;
+                createdPcs.push(this);
+                if (hooks.onNewPc) hooks.onNewPc(this);
+            }
+            get onconnectionstatechange() {
+                return this._onconnectionstatechange;
+            }
+            set onconnectionstatechange(fn) {
+                this._onconnectionstatechange = fn;
+                if (hooks.onSetConnectionStateChange) hooks.onSetConnectionStateChange(this, fn);
+            }
+            get localDescription() {
+                if (hooks.onGetLocalDescription) hooks.onGetLocalDescription(this);
+                return this._localDesc;
+            }
+            createDataChannel(label) {
+                const ch = {
+                    pcId: this.id,
+                    label,
+                    closed: 0,
+                    close() {
+                        this.closed++;
+                    },
+                };
+                createdChannels.push(ch);
+                if (hooks.onCreateDataChannel) hooks.onCreateDataChannel(this, ch);
+                return ch;
+            }
+            addTransceiver(kind, init) {
+                const idx = this.transceivers.length;
+                const pc = this;
+                const sender = {
+                    pcId: this.id,
+                    kind,
+                    async replaceTrack() {},
+                };
+                const transceiver = {
+                    kind,
+                    direction: init.direction,
+                    sender,
+                    receiver: { track: { kind, id: `recv-${this.id}-${idx}` } },
+                    get mid() {
+                        if (hooks.onGetMid) hooks.onGetMid(pc, idx);
+                        return String(idx);
+                    },
+                };
+                this.transceivers.push(transceiver);
+                if (hooks.onAddTransceiver) hooks.onAddTransceiver(this, kind, init, transceiver);
+                return transceiver;
+            }
+            async setLocalDescription() {
+                sldCalls++;
+                if (hooks.onSetLocalDescription) return await hooks.onSetLocalDescription(this);
+            }
+            close() {
+                this.closed++;
+            }
+        }
+
+        class FakeMediaStream {
+            constructor() {
+                this.id = `remote-${createdStreams.length + 1}`;
+                this.tracks = [];
+                createdStreams.push(this);
+                if (hooks.onNewMediaStream) hooks.onNewMediaStream(this);
+            }
+            addTrack(track) {
+                this.tracks.push(track);
+                if (hooks.onAddTrack) hooks.onAddTrack(this, track);
+            }
+        }
+
+        const { G3RtcWebRtcManager } = loadScript("live-media-manager.js", ["G3RtcWebRtcManager"], {
+            RTCPeerConnection: FakePeerConnection,
+            MediaStream: FakeMediaStream,
+            randomId: () => "group-1",
+            document: {
+                getElementById: (id) => (id === "webrtc-state" ? stateEl : null),
+            },
+            setTimeout,
+            clearTimeout,
+            setInterval,
+            clearInterval,
+            console: { log() {}, warn() {}, error() {} },
+        });
+        return {
+            G3RtcWebRtcManager,
+            stateEl,
+            createdPcs,
+            createdChannels,
+            createdStreams,
+            getSldCalls: () => sldCalls,
+        };
+    };
+
+    // 1. Re-entrant close() inside RTCPeerConnection constructor closes pc once, leaves pc null,
+    //    never shows "negotiating", and never calls createDataChannel or setLocalDescription.
+    {
+        let mgr;
+        const h = makeHarness({
+            onNewPc() {
+                mgr.close();
+            },
+        });
+        mgr = new h.G3RtcWebRtcManager(null);
+        await assert.rejects(() => mgr.initiateSession(), /WebRTC session was closed/);
+        assert.equal(mgr.pc, null);
+        assert.equal(h.createdPcs.length, 1);
+        assert.equal(h.createdPcs[0].closed, 1);
+        assert.equal(h.createdChannels.length, 0);
+        assert.equal(h.stateEl.textContent, "closed");
+        assert.equal(h.getSldCalls(), 0);
+    }
+
+    // 2. Re-entrant close() inside createDataChannel(), addTransceiver() (sendonly & recvonly),
+    //    new MediaStream(), remoteStream.addTrack(), transceiver.mid, or pc.localDescription
+    //    stops immediately, leaves all fields null, and closes pc + dataChannel once each.
+    const hookCases = [
+        { name: "onconnectionstatechange", hook: "onSetConnectionStateChange", expectDc: 0, expectSld: 0 },
+        { name: "createDataChannel", hook: "onCreateDataChannel", expectDc: 1, expectSld: 0 },
+        { name: "sendAudioTransceiver", hook: "onAddTransceiver", matchIdx: 0, expectDc: 1, expectSld: 0 },
+        { name: "sendVideoTransceiver", hook: "onAddTransceiver", matchIdx: 1, expectDc: 1, expectSld: 0 },
+        { name: "new MediaStream", hook: "onNewMediaStream", expectDc: 1, expectSld: 0 },
+        { name: "recvAudioTransceiver", hook: "onAddTransceiver", matchIdx: 2, expectDc: 1, expectSld: 0 },
+        { name: "remoteStream.addTrack", hook: "onAddTrack", expectDc: 1, expectSld: 0 },
+        { name: "recvVideoTransceiver", hook: "onAddTransceiver", matchIdx: 3, expectDc: 1, expectSld: 0 },
+        { name: "transceiver.mid", hook: "onGetMid", expectDc: 1, expectSld: 2 },
+        { name: "pc.localDescription", hook: "onGetLocalDescription", expectDc: 1, expectSld: 2 },
+    ];
+    for (const c of hookCases) {
+        let mgr;
+        let fired = false;
+        let transceiverCount = 0;
+        const hooks = {
+            [c.hook]() {
+                if (c.hook === "onAddTransceiver") {
+                    const idx = transceiverCount++;
+                    if (idx !== c.matchIdx) return;
+                }
+                if (!fired) {
+                    fired = true;
+                    mgr.close();
+                }
+            },
+        };
+        const h = makeHarness(hooks);
+        mgr = new h.G3RtcWebRtcManager(null);
+        await assert.rejects(() => mgr.initiateSession(), /WebRTC session was closed/, c.name);
+        assert.equal(fired, true, `${c.name}: hook fired`);
+        assert.equal(mgr.pc, null, `${c.name}: pc null`);
+        assert.equal(mgr.dataChannel, null, `${c.name}: dataChannel null`);
+        assert.equal(mgr.audioSender, null, `${c.name}: audioSender null`);
+        assert.equal(mgr.videoSender, null, `${c.name}: videoSender null`);
+        assert.equal(mgr.remoteStream, null, `${c.name}: remoteStream null`);
+        assert.equal(h.createdPcs[0].closed, 1, `${c.name}: pc closed once`);
+        assert.equal(h.createdChannels.length, c.expectDc, `${c.name}: dataChannel count`);
+        if (c.expectDc === 1) {
+            assert.equal(h.createdChannels[0].closed, 1, `${c.name}: dataChannel closed once`);
+        }
+        assert.equal(h.getSldCalls(), c.expectSld, `${c.name}: setLocalDescription calls`);
+    }
+
+    // 3. Re-entrant close() inside pc, dataChannel, audioSender, videoSender, and remoteStream setters
+    //    (both store-then-close and close-then-store) leaves all fields null and closes resources once.
+    for (const field of ["pc", "dataChannel", "audioSender", "videoSender", "remoteStream"]) {
+        for (const order of ["store-then-close", "close-then-store"]) {
+            const h = makeHarness();
+            const mgr = new h.G3RtcWebRtcManager(null);
+            let stored = null;
+            let triggered = false;
+            Object.defineProperty(mgr, field, {
+                configurable: true,
+                get: () => stored,
+                set(v) {
+                    if (v && !triggered) {
+                        triggered = true;
+                        if (order === "store-then-close") {
+                            stored = v;
+                            mgr.close();
+                        } else {
+                            mgr.close();
+                            stored = v;
+                        }
+                        return;
+                    }
+                    stored = v;
+                },
+            });
+            await assert.rejects(() => mgr.initiateSession(), /WebRTC session was closed/, `${field}/${order}`);
+            assert.equal(stored, null, `${field}/${order}: field cleared`);
+            assert.equal(mgr.pc, null, `${field}/${order}: pc null`);
+            assert.equal(mgr.dataChannel, null, `${field}/${order}: dataChannel null`);
+            assert.equal(mgr.audioSender, null, `${field}/${order}: audioSender null`);
+            assert.equal(mgr.videoSender, null, `${field}/${order}: videoSender null`);
+            assert.equal(mgr.remoteStream, null, `${field}/${order}: remoteStream null`);
+            assert.equal(h.createdPcs[0].closed, 1, `${field}/${order}: pc closed once`);
+            if (h.createdChannels.length > 0) {
+                assert.equal(h.createdChannels[0].closed, 1, `${field}/${order}: dataChannel closed once`);
+            }
+            assert.equal(h.getSldCalls(), 0, `${field}/${order}: no setLocalDescription`);
+        }
+    }
+
+    // 4. Nested initiateSession() inside createDataChannel() and new MediaStream():
+    //    outer rejects and closes only its own unowned resources once; inner completes with all fields intact.
+    for (const hook of ["onCreateDataChannel", "onNewMediaStream"]) {
+        let mgr;
+        let innerPromise = null;
+        let nestedStarted = false;
+        const h = makeHarness({
+            [hook]() {
+                if (!nestedStarted) {
+                    nestedStarted = true;
+                    innerPromise = mgr.initiateSession();
+                }
+            },
+        });
+        mgr = new h.G3RtcWebRtcManager(null);
+        await assert.rejects(() => mgr.initiateSession(), /WebRTC session was closed/, hook);
+        assert.ok(innerPromise, `${hook}: inner session started`);
+        const sdp = await innerPromise;
+        assert.match(sdp, /a=g3rtc-attrs group-id:/, `${hook}: inner returned valid SDP`);
+        assert.equal(h.createdPcs.length, 2, `${hook}: two pcs created`);
+        assert.equal(h.createdPcs[0].closed, 1, `${hook}: outer pc closed once`);
+        assert.equal(h.createdPcs[1].closed, 0, `${hook}: inner pc still open`);
+        assert.equal(h.createdChannels.length, 2, `${hook}: two dataChannels created`);
+        assert.equal(h.createdChannels[0].closed, 1, `${hook}: outer dataChannel closed once`);
+        assert.equal(h.createdChannels[1].closed, 0, `${hook}: inner dataChannel still open`);
+        assert.equal(mgr.pc, h.createdPcs[1], `${hook}: mgr.pc is inner`);
+        assert.equal(mgr.dataChannel, h.createdChannels[1], `${hook}: mgr.dataChannel is inner`);
+        assert.equal(mgr.audioSender.pcId, 2, `${hook}: audioSender is inner`);
+        assert.equal(mgr.videoSender.pcId, 2, `${hook}: videoSender is inner`);
+        assert.equal(mgr.remoteStream, h.createdStreams[h.createdStreams.length - 1], `${hook}: remoteStream is inner`);
+    }
+
+    // 5. Frozen manager after pc assignment where createDataChannel() synchronously calls close():
+    //    detects close via WeakMap count, closes dataChannel once, does not double-close pc,
+    //    and skips setLocalDescription().
+    {
+        let mgr;
+        const h = makeHarness({
+            onCreateDataChannel() {
+                Object.freeze(mgr);
+                mgr.close();
+            },
+        });
+        mgr = new h.G3RtcWebRtcManager(null);
+        await assert.rejects(() => mgr.initiateSession(), /WebRTC session was closed/);
+        assert.equal(h.createdPcs[0].closed, 1);
+        assert.equal(h.createdChannels[0].closed, 1);
+        assert.equal(h.getSldCalls(), 0);
+    }
+});

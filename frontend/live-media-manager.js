@@ -5187,6 +5187,21 @@ const activeG3RtcStatsArms = [];
  */
 const activeG3RtcConnectTimerArms = [];
 
+/**
+ * Counts initiateSession() entries per G3RtcWebRtcManager so a nested
+ * initiateSession() supersedes an outer session setup even if an overridden
+ * close() did not run prototype close().
+ * @type {WeakMap<object, number>}
+ */
+const g3RtcInitiateCounts = new WeakMap();
+
+/**
+ * Tracks active initiateSession() frames so catch/rollback knows which pc and
+ * dataChannel handles prototype close() already closed without double-closing them.
+ * @type {Array<{ manager: G3RtcWebRtcManager, closedResources: Set<unknown>, protoClosed: boolean }>}
+ */
+const activeG3RtcInitiates = [];
+
 /** @type {Record<string, WeakMap<object, number>>} */
 const g3RtcTeardownCounters = {
     close: g3RtcCloseCounts,
@@ -5346,9 +5361,15 @@ class G3RtcWebRtcManager {
         // Session resumption renegotiates; keep sending the same mic and camera.
         runWebRtcTeardownMethod(this, "close", { args: [{ keepLocalMedia: true }] });
 
+        const closeCount = g3RtcCloseCounts.get(this) || 0;
+        const initiateCount = (g3RtcInitiateCounts.get(this) || 0) + 1;
+        g3RtcInitiateCounts.set(this, initiateCount);
+
         const pc = new RTCPeerConnection({
             iceServers: [{ urls: "stun:stun.l.google.com:19302" }],
         });
+        const initRecord = { manager: this, closedResources: new Set(), protoClosed: false };
+        activeG3RtcInitiates.push(initRecord);
         let failed = false;
         let pcAttempted = false;
         let pcAssigned = false;
@@ -5356,24 +5377,61 @@ class G3RtcWebRtcManager {
         let createdDataChannel = null;
         let dataChannelAttempted = false;
         let dataChannelAssigned = false;
+        /** @type {RTCRtpSender | null} */
+        let sendAudioSender = null;
+        /** @type {RTCRtpSender | null} */
+        let sendVideoSender = null;
+        /** @type {MediaStream | null} */
+        let remoteStream = null;
+        const isSuperseded = () =>
+            (g3RtcCloseCounts.get(this) || 0) !== closeCount ||
+            (g3RtcInitiateCounts.get(this) || 0) !== initiateCount;
         // close() (e.g. Disconnect) or a newer initiateSession() may run while
-        // this awaits; stop then instead of touching the newer connection.
+        // this sets up or awaits; stop then instead of touching the newer connection.
         const ensureOpen = () => {
-            if (this.pc !== pc) throw new Error("The WebRTC session was closed.");
+            if (isSuperseded() || this.pc !== pc) {
+                throw new Error("The WebRTC session was closed.");
+            }
+        };
+        const closeResourceOnce = (/** @type {{ close?: unknown } | null | undefined} */ resource) => {
+            if (!resource || initRecord.closedResources.has(resource)) return;
+            initRecord.closedResources.add(resource);
+            G3RtcWebRtcManager._closeQuietly(resource);
+        };
+        const clearOwnedField = (
+            /** @type {"pc" | "dataChannel" | "audioSender" | "videoSender" | "remoteStream"} */ fieldName,
+            /** @type {unknown} */ expectedValue
+        ) => {
+            if (!expectedValue) return false;
+            try {
+                if (this[fieldName] === expectedValue) {
+                    writeTeardownField(() => {
+                        this[fieldName] = null;
+                    });
+                    return true;
+                }
+            } catch {
+                // Unreadable getter on a superseded session; do not clobber a replacement.
+            }
+            return false;
         };
 
         try {
+            if (isSuperseded()) {
+                throw new Error("The WebRTC session was closed.");
+            }
             pcAttempted = true;
             this.pc = pc;
             ensureOpen();
             pcAssigned = true;
             // close() above showed "closed"; this connection is still being set up.
             G3RtcWebRtcManager.showState("negotiating");
+            ensureOpen();
             pc.onconnectionstatechange = () => {
                 const state = readPeerConnectionState(pc);
                 if (!state) return;
                 console.log("[WebRTC] connectionState:", state);
-                if (readTeardownField(() => this.pc) !== pc) return; // A newer session replaced this one.
+                if (isSuperseded() || readTeardownField(() => this.pc) !== pc) return; // A newer session replaced this one.
                 if (state === "failed") {
                     failed = true;
                     runWebRtcTeardownMethod(this, "clearConnectTimer");
@@ -5393,57 +5451,80 @@ class G3RtcWebRtcManager {
                     runWebRtcTeardownMethod(this, "clearConnectTimer");
                 }
             };
+            ensureOpen();
 
             createdDataChannel = pc.createDataChannel("g3rtc-media-stats");
+            ensureOpen();
             dataChannelAttempted = true;
             this.dataChannel = createdDataChannel;
+            ensureOpen();
             dataChannelAssigned = this.dataChannel === createdDataChannel;
 
             const transceiverToGroupId = new Map();
             const sendStreamGroupId = randomId();
+            ensureOpen();
 
             const sendAudioTransceiver = pc.addTransceiver("audio", {
                 direction: "sendonly",
             });
-            const sendAudioSender = sendAudioTransceiver.sender;
+            ensureOpen();
+            sendAudioSender = sendAudioTransceiver.sender;
+            ensureOpen();
             this.audioSender = sendAudioSender;
+            ensureOpen();
             transceiverToGroupId.set(sendAudioTransceiver, sendStreamGroupId);
 
             const sendVideoTransceiver = pc.addTransceiver("video", {
                 direction: "sendonly",
             });
-            const sendVideoSender = sendVideoTransceiver.sender;
+            ensureOpen();
+            sendVideoSender = sendVideoTransceiver.sender;
+            ensureOpen();
             this.videoSender = sendVideoSender;
+            ensureOpen();
             transceiverToGroupId.set(sendVideoTransceiver, sendStreamGroupId);
 
             const micStream = this.micStream;
+            ensureOpen();
             const micTracks = readStreamTracksSafe(micStream, "getAudioTracks", "microphone");
+            ensureOpen();
             const micTrack = micTracks.find((track) => readTrackReadyState(track) === "live") || null;
+            ensureOpen();
             if (micTrack) {
                 await this._replaceTrack(sendAudioSender, micTrack);
                 ensureOpen();
             }
             const videoTrack = this.videoTrack;
-            if (readTrackReadyState(videoTrack) === "live") {
+            ensureOpen();
+            const videoTrackLive = readTrackReadyState(videoTrack) === "live";
+            ensureOpen();
+            if (videoTrackLive) {
                 await this._replaceTrack(sendVideoSender, videoTrack);
                 ensureOpen();
             }
 
-            const remoteStream = new MediaStream();
+            remoteStream = new MediaStream();
+            ensureOpen();
             this.remoteStream = remoteStream;
+            ensureOpen();
             const recvGroupId = remoteStream.id || randomId();
+            ensureOpen();
 
             const recvAudioTransceiver = pc.addTransceiver("audio", {
                 direction: "recvonly",
             });
+            ensureOpen();
             remoteStream.addTrack(recvAudioTransceiver.receiver.track);
+            ensureOpen();
             transceiverToGroupId.set(recvAudioTransceiver, recvGroupId);
 
             if (wantsVideo) {
                 const recvVideoTransceiver = pc.addTransceiver("video", {
                     direction: "recvonly",
                 });
+                ensureOpen();
                 remoteStream.addTrack(recvVideoTransceiver.receiver.track);
+                ensureOpen();
                 transceiverToGroupId.set(recvVideoTransceiver, recvGroupId);
             }
 
@@ -5457,22 +5538,26 @@ class G3RtcWebRtcManager {
             const midToGroupId = new Map();
             for (const [transceiver, groupId] of transceiverToGroupId.entries()) {
                 const mid = transceiver.mid;
+                ensureOpen();
                 if (mid) {
                     midToGroupId.set(mid, groupId);
                 }
             }
 
             const localDescription = pc.localDescription;
+            ensureOpen();
             const rawSdp = localDescription ? localDescription.sdp : "";
+            ensureOpen();
             return G3RtcWebRtcManager.applyG3rtcAttributesToSdp(rawSdp, midToGroupId);
         } catch (error) {
+            const superseded = isSuperseded();
             if (!pcAssigned) {
                 if (pcAttempted) {
-                    let clearPcField = true;
+                    let clearPcField = !superseded;
                     try {
                         clearPcField = this.pc === pc;
                     } catch {
-                        // Best effort: getter threw after assignment, so clear below.
+                        // Best effort: getter threw after assignment; clear unless superseded.
                     }
                     if (clearPcField) {
                         writeTeardownField(() => {
@@ -5480,24 +5565,26 @@ class G3RtcWebRtcManager {
                         });
                     }
                 }
-                G3RtcWebRtcManager._closeQuietly(pc);
+                closeResourceOnce(pc);
                 throw error;
             }
             if (createdDataChannel && !dataChannelAssigned) {
                 if (dataChannelAttempted) {
-                    let clearDataChannelField = true;
+                    let clearDataChannelField = !superseded;
                     try {
                         clearDataChannelField = this.dataChannel === createdDataChannel;
                     } catch {
                         // Best effort: getter threw after assignment; clear unless a
                         // replacement peer connection owns the manager.
-                        try {
-                            const currentPc = this.pc;
-                            if (currentPc && currentPc !== pc) {
-                                clearDataChannelField = false;
+                        if (clearDataChannelField) {
+                            try {
+                                const currentPc = this.pc;
+                                if (currentPc && currentPc !== pc) {
+                                    clearDataChannelField = false;
+                                }
+                            } catch {
+                                // Unreadable pc too; still clear below.
                             }
-                        } catch {
-                            // Unreadable pc too; still clear below.
                         }
                     }
                     if (clearDataChannelField) {
@@ -5506,7 +5593,31 @@ class G3RtcWebRtcManager {
                         });
                     }
                 }
-                G3RtcWebRtcManager._closeQuietly(createdDataChannel);
+                closeResourceOnce(createdDataChannel);
+            }
+            if (superseded) {
+                clearOwnedField("audioSender", sendAudioSender);
+                clearOwnedField("videoSender", sendVideoSender);
+                clearOwnedField("remoteStream", remoteStream);
+                const clearedDataChannel =
+                    createdDataChannel && dataChannelAssigned
+                        ? clearOwnedField("dataChannel", createdDataChannel)
+                        : false;
+                const clearedPc = clearOwnedField("pc", pc);
+                if (initRecord.protoClosed) {
+                    if (createdDataChannel && dataChannelAssigned) {
+                        closeResourceOnce(createdDataChannel);
+                    }
+                    closeResourceOnce(pc);
+                } else {
+                    if (clearedDataChannel) {
+                        closeResourceOnce(createdDataChannel);
+                    }
+                    if (clearedPc) {
+                        closeResourceOnce(pc);
+                    }
+                }
+                throw error;
             }
             let ownsPc;
             let closeWillSeePc = false;
@@ -5531,10 +5642,10 @@ class G3RtcWebRtcManager {
                 });
                 if (pcClosedByClose) {
                     if (createdDataChannel && dataChannelAssigned && !closeWillSeeDataChannel) {
-                        G3RtcWebRtcManager._closeQuietly(createdDataChannel);
+                        closeResourceOnce(createdDataChannel);
                     }
                     if (!closeWillSeePc) {
-                        G3RtcWebRtcManager._closeQuietly(pc);
+                        closeResourceOnce(pc);
                     }
                 }
             }
@@ -5563,7 +5674,7 @@ class G3RtcWebRtcManager {
                         });
                     }
                     if (stillOwnsDataChannel) {
-                        G3RtcWebRtcManager._closeQuietly(createdDataChannel);
+                        closeResourceOnce(createdDataChannel);
                     }
                 }
                 let stillOwnsPc = true;
@@ -5576,10 +5687,13 @@ class G3RtcWebRtcManager {
                     writeTeardownField(() => {
                         this.pc = null;
                     });
-                    G3RtcWebRtcManager._closeQuietly(pc);
+                    closeResourceOnce(pc);
                 }
             }
             throw error;
+        } finally {
+            const idx = activeG3RtcInitiates.lastIndexOf(initRecord);
+            if (idx !== -1) activeG3RtcInitiates.splice(idx, 1);
         }
     }
 
@@ -5594,13 +5708,18 @@ class G3RtcWebRtcManager {
         if (!pc) {
             return Promise.resolve();
         }
+        const closeCount = g3RtcCloseCounts.get(this) || 0;
+        const initiateCount = g3RtcInitiateCounts.get(this) || 0;
+        const isClosed = () =>
+            (g3RtcCloseCounts.get(this) || 0) !== closeCount ||
+            (g3RtcInitiateCounts.get(this) || 0) !== initiateCount;
         let initialState;
         try {
             initialState = pc.iceGatheringState;
         } catch {
             return Promise.resolve();
         }
-        if (initialState === "complete") {
+        if (initialState === "complete" || isClosed()) {
             return Promise.resolve();
         }
         const effectiveTimeoutMs =
@@ -5613,8 +5732,18 @@ class G3RtcWebRtcManager {
             let timer = null;
             /** @type {Set<() => void> | null} */
             let registeredSendersDropped = null;
+            const isClosedOrCompleted = () => {
+                if (settled || isClosed()) return true;
+                let state;
+                try {
+                    state = pc.iceGatheringState;
+                } catch {
+                    return true;
+                }
+                return settled || state === "complete" || isClosed();
+            };
             const checkState = () => {
-                if (readTeardownField(() => this.pc) !== pc) {
+                if (isClosed() || readTeardownField(() => this.pc) !== pc) {
                     finish();
                     return;
                 }
@@ -5625,7 +5754,7 @@ class G3RtcWebRtcManager {
                     finish();
                     return;
                 }
-                if (state === "complete") {
+                if (state === "complete" || isClosed()) {
                     finish();
                 }
             };
@@ -5666,7 +5795,7 @@ class G3RtcWebRtcManager {
             };
             try {
                 const addEventListener = pc.addEventListener;
-                if (typeof addEventListener !== "function") {
+                if (typeof addEventListener !== "function" || isClosedOrCompleted()) {
                     resolve();
                     return;
                 }
@@ -5677,6 +5806,10 @@ class G3RtcWebRtcManager {
                 return;
             }
             if (settled) return;
+            if (isClosedOrCompleted()) {
+                finish();
+                return;
+            }
             try {
                 timer = setTimeout(finish, effectiveTimeoutMs);
             } catch (error) {
@@ -5696,22 +5829,60 @@ class G3RtcWebRtcManager {
                 }
                 return;
             }
+            if (isClosedOrCompleted()) {
+                finish();
+                return;
+            }
+            /** @type {Set<() => void> | null} */
+            let sendersDroppedCandidate = null;
+            let addCalled = false;
             try {
                 const onSendersDropped = this.onSendersDropped;
                 const add = onSendersDropped ? onSendersDropped.add : null;
+                if (settled) return;
+                if (isClosedOrCompleted()) {
+                    finish();
+                    return;
+                }
                 if (typeof add === "function") {
+                    sendersDroppedCandidate = onSendersDropped;
+                    addCalled = true;
                     add.call(onSendersDropped, finish);
                     if (settled) {
-                        const remove = onSendersDropped.delete;
-                        if (typeof remove === "function") {
-                            remove.call(onSendersDropped, finish);
+                        try {
+                            const remove = onSendersDropped.delete;
+                            if (typeof remove === "function") {
+                                remove.call(onSendersDropped, finish);
+                            }
+                        } catch (error) {
+                            console.warn("[WebRTC] Error removing sender-dropped listener:", error);
                         }
                     } else {
                         registeredSendersDropped = onSendersDropped;
+                        if (isClosedOrCompleted()) {
+                            finish();
+                        }
                     }
                 }
             } catch (error) {
                 console.warn("[WebRTC] Error registering sender-dropped listener:", error);
+                if (addCalled && sendersDroppedCandidate && !registeredSendersDropped) {
+                    if (settled) {
+                        try {
+                            const remove = sendersDroppedCandidate.delete;
+                            if (typeof remove === "function") {
+                                remove.call(sendersDroppedCandidate, finish);
+                            }
+                        } catch (removeError) {
+                            console.warn("[WebRTC] Error removing sender-dropped listener:", removeError);
+                        }
+                    } else if (isClosedOrCompleted()) {
+                        registeredSendersDropped = sendersDroppedCandidate;
+                        finish();
+                    }
+                } else if (!settled && isClosedOrCompleted()) {
+                    finish();
+                }
             }
         }));
     }
@@ -6668,6 +6839,11 @@ class G3RtcWebRtcManager {
      */
     close(options = {}) {
         g3RtcCloseCounts.set(this, (g3RtcCloseCounts.get(this) || 0) + 1);
+        for (const init of activeG3RtcInitiates) {
+            if (init.manager === this) {
+                init.protoClosed = true;
+            }
+        }
         const keepLocalMedia = readBooleanOption(options, "keepLocalMedia", false);
         const markClosed = readBooleanOption(options, "markClosed", true);
         runWebRtcTeardownMethod(this, "stopStatsPolling");
@@ -6683,11 +6859,25 @@ class G3RtcWebRtcManager {
         writeTeardownField(() => {
             this.dataChannel = null;
         });
+        if (dataChannel) {
+            for (const init of activeG3RtcInitiates) {
+                if (init.manager === this) {
+                    init.closedResources.add(dataChannel);
+                }
+            }
+        }
         G3RtcWebRtcManager._closeQuietly(dataChannel);
         const pc = readTeardownField(() => this.pc);
         writeTeardownField(() => {
             this.pc = null;
         });
+        if (pc) {
+            for (const init of activeG3RtcInitiates) {
+                if (init.manager === this) {
+                    init.closedResources.add(pc);
+                }
+            }
+        }
         G3RtcWebRtcManager._closeQuietly(pc);
         writeTeardownField(() => {
             this.audioSender = null;
