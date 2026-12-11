@@ -5452,11 +5452,50 @@ const g3RtcInitiateCounts = new WeakMap();
  */
 const activeG3RtcInitiates = [];
 
+/**
+ * Counts stopMicrophone() runs per G3RtcWebRtcManager so startMicrophone() and
+ * _replaceTrack() can detect re-entrant stopMicrophone() calls across synchronous
+ * callbacks even when the manager is frozen or micGeneration is non-writable.
+ * @type {WeakMap<object, number>}
+ */
+const g3RtcMicStopCounts = new WeakMap();
+
+/**
+ * Counts startMicrophone() entries per G3RtcWebRtcManager so a nested
+ * startMicrophone() supersedes an outer start even when _micStartToken cannot be stored.
+ * @type {WeakMap<object, number>}
+ */
+const g3RtcMicStartCounts = new WeakMap();
+
+/**
+ * Tracks active startMicrophone() frames so rollback knows which streams
+ * stopMicrophone() already stopped without double-stopping their tracks.
+ * @type {Array<{ manager: G3RtcWebRtcManager, stoppedStreams: Set<unknown> }>}
+ */
+const activeG3RtcMicStarts = [];
+
+/**
+ * Counts detachVideoStream() runs per G3RtcWebRtcManager so attachVideoStream()
+ * and _replaceTrack() can detect re-entrant detachVideoStream() calls across
+ * synchronous callbacks even when the manager is frozen or videoGeneration is non-writable.
+ * @type {WeakMap<object, number>}
+ */
+const g3RtcVideoDetachCounts = new WeakMap();
+
+/**
+ * Counts attachVideoStream() entries per G3RtcWebRtcManager so a nested
+ * attachVideoStream() supersedes an outer attach even when _videoAttachToken cannot be stored.
+ * @type {WeakMap<object, number>}
+ */
+const g3RtcVideoAttachCounts = new WeakMap();
+
 /** @type {Record<string, WeakMap<object, number>>} */
 const g3RtcTeardownCounters = {
     close: g3RtcCloseCounts,
     stopStatsPolling: g3RtcStatsStopCounts,
     clearConnectTimer: g3RtcConnectTimerClearCounts,
+    stopMicrophone: g3RtcMicStopCounts,
+    detachVideoStream: g3RtcVideoDetachCounts,
 };
 
 /**
@@ -5734,22 +5773,32 @@ class G3RtcWebRtcManager {
             ensureOpen();
             transceiverToGroupId.set(sendVideoTransceiver, sendStreamGroupId);
 
+            const micStopCount = g3RtcMicStopCounts.get(this) || 0;
+            const micStartCount = g3RtcMicStartCounts.get(this) || 0;
+            const isMicChanged = () =>
+                (g3RtcMicStopCounts.get(this) || 0) !== micStopCount ||
+                (g3RtcMicStartCounts.get(this) || 0) !== micStartCount;
             const micStream = this.micStream;
             ensureOpen();
             const micTracks = readStreamTracksSafe(micStream, "getAudioTracks", "microphone");
             ensureOpen();
             const micTrack = micTracks.find((track) => readTrackReadyState(track) === "live") || null;
             ensureOpen();
-            if (micTrack) {
-                await this._replaceTrack(sendAudioSender, micTrack);
+            if (micTrack && !isMicChanged()) {
+                await this._replaceTrack(sendAudioSender, micTrack, isMicChanged);
                 ensureOpen();
             }
+            const videoDetachCount = g3RtcVideoDetachCounts.get(this) || 0;
+            const videoAttachCount = g3RtcVideoAttachCounts.get(this) || 0;
+            const isVideoChanged = () =>
+                (g3RtcVideoDetachCounts.get(this) || 0) !== videoDetachCount ||
+                (g3RtcVideoAttachCounts.get(this) || 0) !== videoAttachCount;
             const videoTrack = this.videoTrack;
             ensureOpen();
             const videoTrackLive = readTrackReadyState(videoTrack) === "live";
             ensureOpen();
-            if (videoTrackLive) {
-                await this._replaceTrack(sendVideoSender, videoTrack);
+            if (videoTrackLive && !isVideoChanged()) {
+                await this._replaceTrack(sendVideoSender, videoTrack, isVideoChanged);
                 ensureOpen();
             }
 
@@ -6402,7 +6451,15 @@ class G3RtcWebRtcManager {
     /** @param {string | null} [deviceId] - The microphone to use; null for the default. */
     async startMicrophone(deviceId = null) {
         runWebRtcTeardownMethod(this, "stopMicrophone");
+        const stopCount = g3RtcMicStopCounts.get(this) || 0;
+        const micStartCount = (g3RtcMicStartCounts.get(this) || 0) + 1;
+        g3RtcMicStartCounts.set(this, micStartCount);
+        const isStopped = () => (g3RtcMicStopCounts.get(this) || 0) !== stopCount;
+        const isNewerStart = () => (g3RtcMicStartCounts.get(this) || 0) !== micStartCount;
         const generation = this.micGeneration;
+        if (isStopped() || isNewerStart()) {
+            return;
+        }
         const micStartToken = (readTeardownField(() => this._micStartToken) || 0) + 1;
         let micStartTokenStored = false;
         try {
@@ -6412,6 +6469,7 @@ class G3RtcWebRtcManager {
             // Best effort; fallback ownership checks still guard micStream.
         }
         const isSupersededByNewerStart = () => {
+            if (isNewerStart()) return true;
             if (!micStartTokenStored) return false;
             try {
                 return this._micStartToken !== micStartToken;
@@ -6419,6 +6477,9 @@ class G3RtcWebRtcManager {
                 return false;
             }
         };
+        if (isStopped() || isSupersededByNewerStart()) {
+            return;
+        }
         const audioConstraints = {
             channelCount: 1,
             sampleRate: 16000,
@@ -6434,153 +6495,227 @@ class G3RtcWebRtcManager {
         } catch (error) {
             // Superseded while the prompt was open (see below); reporting the
             // refusal would make the caller turn off the newer mic.
-            let superseded = false;
-            try {
-                superseded = generation !== this.micGeneration;
-            } catch {
-                // Treat unreadable generation as still current so the error surfaces.
-            }
-            if (superseded) return;
-            throw error;
-        }
-        let generationAfterMic;
-        try {
-            generationAfterMic = this.micGeneration;
-        } catch (error) {
-            stopStreamTracks(stream, "microphone");
-            throw error;
-        }
-        if (generation !== generationAfterMic) {
-            // stopMicrophone() (mic off, Disconnect) or a newer start ran
-            // while the permission prompt was open; don't send this one.
-            stopStreamTracks(stream, "microphone");
-            return;
-        }
-        // A track that ended before we attach won't fire "ended"; stop all
-        // tracks on the stream and report it like a later unplug instead of
-        // keeping or sending it.
-        let audioTracks;
-        let endedBeforeAttach;
-        try {
-            audioTracks = readStreamTracks(stream, "getAudioTracks");
-            endedBeforeAttach = audioTracks.some((track) => readTrackReadyState(track) === "ended");
-        } catch (error) {
-            stopStreamTracks(stream, "microphone");
-            throw error;
-        }
-        if (endedBeforeAttach) {
-            stopStreamTracks(stream, "microphone");
-            invokeMediaCallback(this, "onMicrophoneEnded");
-            return;
-        }
-        let audioTrack;
-        let micStreamAttempted = false;
-        try {
-            micStreamAttempted = true;
-            this.micStream = stream;
-            onTrackEnded(audioTracks, () => {
-                if (readTeardownField(() => this.micStream) === stream) {
-                    invokeMediaCallback(this, "onMicrophoneEnded");
-                }
-            });
-            audioTrack = audioTracks[0] || null;
-        } catch (error) {
-            if (micStreamAttempted && !isSupersededByNewerStart()) {
-                clearOwnedMediaField(this, "micStream", stream);
-            }
-            stopStreamTracks(stream, "microphone");
-            throw error;
-        }
-        /**
-         * Releases this start's stream if micGeneration changed without
-         * stopMicrophone() clearing it (e.g. a direct micGeneration bump).
-         * @returns {boolean} True when this call owned and cleared `this.micStream`
-         *     (or cleared an unreadable slot not superseded by a newer start).
-         */
-        const releaseIfStillOwned = () => {
-            if (isSupersededByNewerStart()) {
-                return false;
-            }
-            if (clearOwnedMediaField(this, "micStream", stream)) {
-                stopStreamTracks(stream, "microphone");
-                return true;
-            }
-            return false;
-        };
-        let currentGeneration;
-        try {
-            currentGeneration = this.micGeneration;
-        } catch (error) {
-            if (!isSupersededByNewerStart()) {
-                clearOwnedMediaField(this, "micStream", stream);
-            }
-            stopStreamTracks(stream, "microphone");
-            throw error;
-        }
-        if (generation !== currentGeneration) {
-            releaseIfStillOwned();
-            return;
-        }
-        let currentMicStream;
-        try {
-            currentMicStream = this.micStream;
-        } catch (error) {
-            if (!isSupersededByNewerStart()) {
-                writeTeardownField(() => {
-                    this.micStream = null;
-                });
-            }
-            stopStreamTracks(stream, "microphone");
-            throw error;
-        }
-        if (currentMicStream !== stream) {
-            stopStreamTracks(stream, "microphone");
-            return;
-        }
-        if (audioTrack) {
-            /** @type {RTCRtpSender | null} */
-            let audioSender;
-            try {
-                audioSender = this.audioSender;
-                if (audioSender) {
-                    await this._replaceTrack(audioSender, audioTrack);
-                }
-            } catch (error) {
-                if (!isSupersededByNewerStart()) {
-                    clearOwnedMediaField(this, "micStream", stream);
-                }
-                stopStreamTracks(stream, "microphone");
-                let superseded = false;
+            let superseded = isStopped() || isSupersededByNewerStart();
+            if (!superseded) {
                 try {
                     superseded = generation !== this.micGeneration;
                 } catch {
                     // Treat unreadable generation as still current so the error surfaces.
                 }
-                if (superseded) return;
+            }
+            if (superseded) return;
+            throw error;
+        }
+        /** @type {{ manager: G3RtcWebRtcManager, stoppedStreams: Set<unknown> }} */
+        const micStartRecord = { manager: this, stoppedStreams: new Set() };
+        activeG3RtcMicStarts.push(micStartRecord);
+        const stopStreamOnce = () => {
+            if (micStartRecord.stoppedStreams.has(stream)) return;
+            micStartRecord.stoppedStreams.add(stream);
+            stopStreamTracks(stream, "microphone");
+        };
+        try {
+            if (isStopped() || isSupersededByNewerStart()) {
+                stopStreamOnce();
+                return;
+            }
+            let generationAfterMic;
+            try {
+                generationAfterMic = this.micGeneration;
+            } catch (error) {
+                stopStreamOnce();
                 throw error;
             }
-            if (audioSender) {
-                let postReplaceGeneration;
-                try {
-                    postReplaceGeneration = this.micGeneration;
-                } catch (error) {
-                    if (
-                        releaseIfStillOwned() &&
-                        readTeardownField(() => this.audioSender) === audioSender
-                    ) {
-                        runWebRtcTeardownMethod(this, "_clearSenderTrack", { args: [audioSender] });
+            if (isStopped() || isSupersededByNewerStart() || generation !== generationAfterMic) {
+                // stopMicrophone() (mic off, Disconnect) or a newer start ran
+                // while the permission prompt was open; don't send this one.
+                stopStreamOnce();
+                return;
+            }
+            // A track that ended before we attach won't fire "ended"; stop all
+            // tracks on the stream and report it like a later unplug instead of
+            // keeping or sending it.
+            let audioTracks;
+            let endedBeforeAttach;
+            try {
+                audioTracks = readStreamTracks(stream, "getAudioTracks");
+                endedBeforeAttach = audioTracks.some((track) => readTrackReadyState(track) === "ended");
+            } catch (error) {
+                stopStreamOnce();
+                throw error;
+            }
+            if (isStopped() || isSupersededByNewerStart()) {
+                stopStreamOnce();
+                return;
+            }
+            if (endedBeforeAttach) {
+                stopStreamOnce();
+                invokeMediaCallback(this, "onMicrophoneEnded");
+                return;
+            }
+            let audioTrack;
+            let micStreamAttempted = false;
+            try {
+                micStreamAttempted = true;
+                this.micStream = stream;
+                onTrackEnded(audioTracks, () => {
+                    if (readTeardownField(() => this.micStream) === stream) {
+                        invokeMediaCallback(this, "onMicrophoneEnded");
                     }
+                });
+                audioTrack = audioTracks[0] || null;
+            } catch (error) {
+                if (micStreamAttempted && !isSupersededByNewerStart()) {
+                    clearOwnedMediaField(this, "micStream", stream);
+                }
+                stopStreamOnce();
+                throw error;
+            }
+            /**
+             * Releases this start's stream if micGeneration changed without
+             * stopMicrophone() clearing it (e.g. a direct micGeneration bump).
+             * @returns {boolean} True when this call owned and cleared `this.micStream`
+             *     (or cleared an unreadable slot not superseded by a newer start).
+             */
+            const releaseIfStillOwned = () => {
+                if (isSupersededByNewerStart()) {
+                    return false;
+                }
+                if (clearOwnedMediaField(this, "micStream", stream)) {
+                    stopStreamOnce();
+                    return true;
+                }
+                return false;
+            };
+            if (isStopped() || isSupersededByNewerStart()) {
+                releaseIfStillOwned();
+                stopStreamOnce();
+                return;
+            }
+            let currentGeneration;
+            try {
+                currentGeneration = this.micGeneration;
+            } catch (error) {
+                if (!isSupersededByNewerStart()) {
+                    clearOwnedMediaField(this, "micStream", stream);
+                }
+                stopStreamOnce();
+                throw error;
+            }
+            if (isStopped() || isSupersededByNewerStart() || generation !== currentGeneration) {
+                releaseIfStillOwned();
+                stopStreamOnce();
+                return;
+            }
+            let currentMicStream;
+            try {
+                currentMicStream = this.micStream;
+            } catch (error) {
+                if (!isSupersededByNewerStart()) {
+                    writeTeardownField(() => {
+                        this.micStream = null;
+                    });
+                }
+                stopStreamOnce();
+                throw error;
+            }
+            if (isStopped() || isSupersededByNewerStart()) {
+                releaseIfStillOwned();
+                stopStreamOnce();
+                return;
+            }
+            if (currentMicStream !== stream) {
+                stopStreamOnce();
+                return;
+            }
+            if (audioTrack) {
+                /** @type {RTCRtpSender | null} */
+                let audioSender;
+                try {
+                    const closeCountBeforeSender = g3RtcCloseCounts.get(this) || 0;
+                    const initiateCountBeforeSender = g3RtcInitiateCounts.get(this) || 0;
+                    audioSender = this.audioSender;
+                    if (isStopped() || isSupersededByNewerStart()) {
+                        releaseIfStillOwned();
+                        stopStreamOnce();
+                        return;
+                    }
+                    if (
+                        (g3RtcCloseCounts.get(this) || 0) !== closeCountBeforeSender ||
+                        (g3RtcInitiateCounts.get(this) || 0) !== initiateCountBeforeSender
+                    ) {
+                        return;
+                    }
+                    if (audioSender) {
+                        const preReplaceGeneration = this.micGeneration;
+                        if (
+                            isStopped() ||
+                            isSupersededByNewerStart() ||
+                            generation !== preReplaceGeneration
+                        ) {
+                            releaseIfStillOwned();
+                            stopStreamOnce();
+                            return;
+                        }
+                        if (
+                            (g3RtcCloseCounts.get(this) || 0) !== closeCountBeforeSender ||
+                            (g3RtcInitiateCounts.get(this) || 0) !== initiateCountBeforeSender
+                        ) {
+                            return;
+                        }
+                        await this._replaceTrack(
+                            audioSender,
+                            audioTrack,
+                            () => isStopped() || isSupersededByNewerStart()
+                        );
+                    }
+                } catch (error) {
+                    if (!isSupersededByNewerStart()) {
+                        clearOwnedMediaField(this, "micStream", stream);
+                    }
+                    stopStreamOnce();
+                    let superseded = isStopped() || isSupersededByNewerStart();
+                    if (!superseded) {
+                        try {
+                            superseded = generation !== this.micGeneration;
+                        } catch {
+                            // Treat unreadable generation as still current so the error surfaces.
+                        }
+                    }
+                    if (superseded) return;
                     throw error;
                 }
-                if (generation !== postReplaceGeneration) {
-                    if (
-                        releaseIfStillOwned() &&
-                        readTeardownField(() => this.audioSender) === audioSender
-                    ) {
-                        runWebRtcTeardownMethod(this, "_clearSenderTrack", { args: [audioSender] });
+                if (audioSender) {
+                    let postReplaceGeneration;
+                    try {
+                        postReplaceGeneration = this.micGeneration;
+                    } catch (error) {
+                        if (
+                            releaseIfStillOwned() &&
+                            readTeardownField(() => this.audioSender) === audioSender
+                        ) {
+                            runWebRtcTeardownMethod(this, "_clearSenderTrack", { args: [audioSender] });
+                        }
+                        throw error;
                     }
-                    return;
+                    if (isStopped() || isSupersededByNewerStart() || generation !== postReplaceGeneration) {
+                        if (
+                            releaseIfStillOwned() &&
+                            readTeardownField(() => this.audioSender) === audioSender
+                        ) {
+                            runWebRtcTeardownMethod(this, "_clearSenderTrack", { args: [audioSender] });
+                        }
+                        if (isStopped() || isSupersededByNewerStart()) {
+                            stopStreamOnce();
+                        }
+                        return;
+                    }
                 }
+            }
+        } finally {
+            const idx = activeG3RtcMicStarts.indexOf(micStartRecord);
+            if (idx !== -1) {
+                activeG3RtcMicStarts.splice(idx, 1);
             }
         }
     }
@@ -6593,15 +6728,45 @@ class G3RtcWebRtcManager {
      * connection sends micStream / videoTrack anyway.
      * @param {RTCRtpSender} sender
      * @param {MediaStreamTrack | null} track
+     * @param {(() => boolean) | null} [shouldAbort]
      */
-    async _replaceTrack(sender, track) {
+    async _replaceTrack(sender, track, shouldAbort = null) {
+        const closeCount = g3RtcCloseCounts.get(this) || 0;
+        const initiateCount = g3RtcInitiateCounts.get(this) || 0;
         let markDropped = () => {};
-        const dropped = new Promise((resolve) => (markDropped = () => resolve(undefined)));
+        let isDropped = false;
+        const dropped = new Promise((resolve) => {
+            markDropped = () => {
+                isDropped = true;
+                resolve(undefined);
+            };
+        });
+        const isClosed = () =>
+            isDropped ||
+            (g3RtcCloseCounts.get(this) || 0) !== closeCount ||
+            (g3RtcInitiateCounts.get(this) || 0) !== initiateCount;
+        const isAborted = () => {
+            if (isClosed()) return true;
+            if (typeof shouldAbort === "function") {
+                try {
+                    return Boolean(shouldAbort());
+                } catch {
+                    return true;
+                }
+            }
+            return false;
+        };
         /** @type {Set<() => void> | null} */
         let registeredSendersDropped = null;
         try {
             const onSendersDropped = this.onSendersDropped;
+            if (isAborted()) {
+                return;
+            }
             const add = onSendersDropped ? onSendersDropped.add : null;
+            if (isAborted()) {
+                return;
+            }
             if (typeof add === "function") {
                 add.call(onSendersDropped, markDropped);
                 registeredSendersDropped = onSendersDropped;
@@ -6610,7 +6775,19 @@ class G3RtcWebRtcManager {
             console.warn("[WebRTC] Error registering sender-dropped listener:", error);
         }
         try {
-            await Promise.race([sender.replaceTrack(track), dropped]);
+            if (isAborted()) {
+                return;
+            }
+            const replaceTrack = sender.replaceTrack;
+            if (isAborted()) {
+                return;
+            }
+            const pending = replaceTrack.call(sender, track);
+            if (isClosed()) {
+                Promise.resolve(pending).catch(() => {});
+                return;
+            }
+            await Promise.race([pending, dropped]);
         } finally {
             if (registeredSendersDropped) {
                 try {
@@ -6642,6 +6819,7 @@ class G3RtcWebRtcManager {
     }
 
     stopMicrophone() {
+        g3RtcMicStopCounts.set(this, (g3RtcMicStopCounts.get(this) || 0) + 1);
         writeTeardownField(() => {
             this.micGeneration++; // Abandons a startMicrophone() still in flight.
         });
@@ -6649,6 +6827,13 @@ class G3RtcWebRtcManager {
         writeTeardownField(() => {
             this.micStream = null;
         });
+        if (micStream) {
+            for (const start of activeG3RtcMicStarts) {
+                if (start.manager === this) {
+                    start.stoppedStreams.add(micStream);
+                }
+            }
+        }
         stopStreamTracks(micStream, "microphone");
         const audioSender = readTeardownField(() => this.audioSender);
         runWebRtcTeardownMethod(this, "_clearSenderTrack", { args: [audioSender] });
@@ -6658,7 +6843,15 @@ class G3RtcWebRtcManager {
         if (!stream) return;
         const videoTracks = readStreamTracks(stream, "getVideoTracks");
         const track = videoTracks[0] || null;
+        const detachCount = g3RtcVideoDetachCounts.get(this) || 0;
+        const attachCount = (g3RtcVideoAttachCounts.get(this) || 0) + 1;
+        g3RtcVideoAttachCounts.set(this, attachCount);
+        const isDetached = () => (g3RtcVideoDetachCounts.get(this) || 0) !== detachCount;
+        const isNewerAttach = () => (g3RtcVideoAttachCounts.get(this) || 0) !== attachCount;
         const generation = ++this.videoGeneration;
+        if (isDetached() || isNewerAttach()) {
+            return;
+        }
         const attachToken = (readTeardownField(() => this._videoAttachToken) || 0) + 1;
         let attachTokenStored = false;
         try {
@@ -6668,6 +6861,7 @@ class G3RtcWebRtcManager {
             // Best effort; fallback ownership checks still guard videoTrack.
         }
         const isSupersededByNewerAttach = () => {
+            if (isNewerAttach()) return true;
             if (!attachTokenStored) return false;
             try {
                 return this._videoAttachToken !== attachToken;
@@ -6675,6 +6869,9 @@ class G3RtcWebRtcManager {
                 return false;
             }
         };
+        if (isDetached() || isSupersededByNewerAttach()) {
+            return;
+        }
         // Remembered so a renegotiated session (resumption) keeps sending it.
         try {
             this.videoTrack = track;
@@ -6698,6 +6895,10 @@ class G3RtcWebRtcManager {
             }
             return clearOwnedMediaField(this, "videoTrack", track);
         };
+        if (isDetached() || isSupersededByNewerAttach()) {
+            releaseIfStillOwned();
+            return;
+        }
         let currentGeneration;
         try {
             currentGeneration = this.videoGeneration;
@@ -6705,7 +6906,7 @@ class G3RtcWebRtcManager {
             releaseIfStillOwned();
             throw error;
         }
-        if (generation !== currentGeneration) {
+        if (isDetached() || isSupersededByNewerAttach() || generation !== currentGeneration) {
             releaseIfStillOwned();
             return;
         }
@@ -6720,22 +6921,59 @@ class G3RtcWebRtcManager {
             }
             throw error;
         }
+        if (isDetached() || isSupersededByNewerAttach()) {
+            releaseIfStillOwned();
+            return;
+        }
         if (currentVideoTrack !== track) {
             return;
         }
         /** @type {RTCRtpSender | null} */
         let videoSender;
         try {
+            const closeCountBeforeSender = g3RtcCloseCounts.get(this) || 0;
+            const initiateCountBeforeSender = g3RtcInitiateCounts.get(this) || 0;
             videoSender = this.videoSender;
+            if (isDetached() || isSupersededByNewerAttach()) {
+                releaseIfStillOwned();
+                return;
+            }
+            if (
+                (g3RtcCloseCounts.get(this) || 0) !== closeCountBeforeSender ||
+                (g3RtcInitiateCounts.get(this) || 0) !== initiateCountBeforeSender
+            ) {
+                return;
+            }
             if (videoSender) {
-                await this._replaceTrack(videoSender, track);
+                const preReplaceGeneration = this.videoGeneration;
+                if (
+                    isDetached() ||
+                    isSupersededByNewerAttach() ||
+                    generation !== preReplaceGeneration
+                ) {
+                    releaseIfStillOwned();
+                    return;
+                }
+                if (
+                    (g3RtcCloseCounts.get(this) || 0) !== closeCountBeforeSender ||
+                    (g3RtcInitiateCounts.get(this) || 0) !== initiateCountBeforeSender
+                ) {
+                    return;
+                }
+                await this._replaceTrack(
+                    videoSender,
+                    track,
+                    () => isDetached() || isSupersededByNewerAttach()
+                );
             }
         } catch (error) {
-            let superseded = false;
-            try {
-                superseded = generation !== this.videoGeneration;
-            } catch {
-                // Treat unreadable generation as still current so the error surfaces.
+            let superseded = isDetached() || isSupersededByNewerAttach();
+            if (!superseded) {
+                try {
+                    superseded = generation !== this.videoGeneration;
+                } catch {
+                    // Treat unreadable generation as still current so the error surfaces.
+                }
             }
             releaseIfStillOwned();
             if (superseded) {
@@ -6756,7 +6994,7 @@ class G3RtcWebRtcManager {
                 }
                 throw error;
             }
-            if (generation !== postReplaceGeneration) {
+            if (isDetached() || isSupersededByNewerAttach() || generation !== postReplaceGeneration) {
                 if (
                     releaseIfStillOwned() &&
                     readTeardownField(() => this.videoSender) === videoSender
@@ -6769,6 +7007,7 @@ class G3RtcWebRtcManager {
     }
 
     detachVideoStream() {
+        g3RtcVideoDetachCounts.set(this, (g3RtcVideoDetachCounts.get(this) || 0) + 1);
         writeTeardownField(() => {
             this.videoGeneration++;
         });

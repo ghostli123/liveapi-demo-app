@@ -35549,3 +35549,561 @@ test("LiveAudioOutputManager.backOff() and ready.catch() re-check lifecycle owne
         }
     }
 });
+
+test("G3RtcWebRtcManager._replaceTrack() re-checks close and abort ownership across re-entrant callbacks", async () => {
+    const settleTick = () => new Promise((r) => setTimeout(r, 15));
+
+    // 1. Re-entrant close() inside onSendersDropped getter (returning set or throwing),
+    //    onSendersDropped.add getter, onSendersDropped.add() (before adding markDropped),
+    //    synchronous markDropped() invocation, and sender.replaceTrack getter all settle
+    //    immediately without calling sender.replaceTrack() or leaking onSendersDropped entries.
+    for (const mode of [
+        "getter-returns",
+        "getter-throws",
+        "add-getter",
+        "add-calls-close-before-add",
+        "add-invokes-markDropped",
+        "replaceTrack-getter",
+    ]) {
+        const { G3RtcWebRtcManager } = loadScript("live-media-manager.js", ["G3RtcWebRtcManager"], {
+            console: { log() {}, warn() {}, error() {} },
+        });
+        const rtc = new G3RtcWebRtcManager(null);
+        const backing = new Set();
+        let replaceCalls = 0;
+        const customSet = {
+            add(fn) {
+                if (mode === "add-calls-close-before-add") {
+                    rtc.close();
+                    backing.add(fn);
+                } else if (mode === "add-invokes-markDropped") {
+                    backing.add(fn);
+                    fn();
+                } else {
+                    backing.add(fn);
+                }
+            },
+            delete(fn) {
+                backing.delete(fn);
+            },
+            clear() {
+                backing.clear();
+            },
+            [Symbol.iterator]() {
+                return backing[Symbol.iterator]();
+            },
+        };
+        if (mode === "add-getter") {
+            let addGetterFired = false;
+            Object.defineProperty(customSet, "add", {
+                configurable: true,
+                get() {
+                    if (!addGetterFired) {
+                        addGetterFired = true;
+                        rtc.close();
+                    }
+                    return (fn) => backing.add(fn);
+                },
+            });
+        }
+        if (mode === "getter-returns" || mode === "getter-throws") {
+            let getterFired = false;
+            Object.defineProperty(rtc, "onSendersDropped", {
+                configurable: true,
+                get() {
+                    if (!getterFired) {
+                        getterFired = true;
+                        rtc.close();
+                        if (mode === "getter-throws") {
+                            throw new Error("onSendersDropped getter boom after close");
+                        }
+                    }
+                    return customSet;
+                },
+            });
+        } else {
+            rtc.onSendersDropped = customSet;
+        }
+        const sender = {};
+        if (mode === "replaceTrack-getter") {
+            Object.defineProperty(sender, "replaceTrack", {
+                configurable: true,
+                get() {
+                    rtc.close();
+                    return () => {
+                        replaceCalls++;
+                        return new Promise(() => {});
+                    };
+                },
+            });
+        } else {
+            sender.replaceTrack = () => {
+                replaceCalls++;
+                return new Promise(() => {});
+            };
+        }
+
+        let settled = false;
+        const p = rtc._replaceTrack(sender, { id: "t1" }).then(() => {
+            settled = true;
+        });
+        await settleTick();
+        await p;
+        assert.equal(settled, true, `${mode}: settled immediately`);
+        assert.equal(replaceCalls, 0, `${mode}: sender.replaceTrack not called`);
+        assert.equal(backing.size, 0, `${mode}: no leaked onSendersDropped entry`);
+    }
+
+    // 2. Synchronous close() inside sender.replaceTrack() settles immediately even when
+    //    onSendersDropped is missing/broken and suppresses unhandled rejection on a rejected return.
+    for (const outcome of ["never-settles", "rejects"]) {
+        const { G3RtcWebRtcManager } = loadScript("live-media-manager.js", ["G3RtcWebRtcManager"], {
+            console: { log() {}, warn() {}, error() {} },
+        });
+        const rtc = new G3RtcWebRtcManager(null);
+        Object.defineProperty(rtc, "onSendersDropped", {
+            configurable: true,
+            get() {
+                throw new Error("broken onSendersDropped");
+            },
+        });
+        let settled = false;
+        const p = rtc
+            ._replaceTrack(
+                {
+                    replaceTrack() {
+                        rtc.close();
+                        return outcome === "rejects"
+                            ? Promise.reject(new Error("post-close reject"))
+                            : new Promise(() => {});
+                    },
+                },
+                { id: "t2" }
+            )
+            .then(() => {
+                settled = true;
+            });
+        await settleTick();
+        await p;
+        assert.equal(settled, true, `sync-close-in-replaceTrack/${outcome}: settled`);
+    }
+
+    // 3. Re-entrant initiateSession() inside onSendersDropped.add() (even with an overridden
+    //    close() that skips prototype close()) aborts _replaceTrack() cleanly.
+    {
+        const { G3RtcWebRtcManager } = loadScript("live-media-manager.js", ["G3RtcWebRtcManager"], {
+            RTCPeerConnection: class {
+                constructor() {
+                    throw new Error("nested init stop");
+                }
+            },
+            console: { log() {}, warn() {}, error() {} },
+        });
+        const rtc = new G3RtcWebRtcManager(null);
+        rtc.close = () => {};
+        const backing = new Set();
+        let replaceCalls = 0;
+        rtc.onSendersDropped = {
+            add(fn) {
+                rtc.initiateSession().catch(() => {});
+                backing.add(fn);
+            },
+            delete(fn) {
+                backing.delete(fn);
+            },
+        };
+        let settled = false;
+        await rtc
+            ._replaceTrack(
+                {
+                    replaceTrack() {
+                        replaceCalls++;
+                        return new Promise(() => {});
+                    },
+                },
+                { id: "t3" }
+            )
+            .then(() => {
+                settled = true;
+            });
+        assert.equal(settled, true);
+        assert.equal(replaceCalls, 0);
+        assert.equal(backing.size, 0);
+    }
+});
+
+test("G3RtcWebRtcManager.startMicrophone(), attachVideoStream(), and initiateSession() re-check stop, detach, close, and replacement ownership across re-entrant callbacks", async () => {
+    const makeTrack = (kind, id = kind) => ({
+        id,
+        kind,
+        readyState: "live",
+        stopped: 0,
+        addEventListener() {},
+        stop() {
+            this.stopped++;
+            this.readyState = "ended";
+        },
+    });
+    const makeAudioStream = (track) => ({
+        getAudioTracks: () => [track],
+        getTracks: () => [track],
+    });
+
+    // 1. startMicrophone(): micGeneration getter calling stopMicrophone() aborts before getUserMedia.
+    {
+        let gumCalls = 0;
+        const { G3RtcWebRtcManager } = loadScript("live-media-manager.js", ["G3RtcWebRtcManager"], {
+            navigator: {
+                mediaDevices: {
+                    getUserMedia: async () => {
+                        gumCalls++;
+                        return makeAudioStream(makeTrack("audio", "unused"));
+                    },
+                },
+            },
+            console: { log() {}, warn() {}, error() {} },
+        });
+        const rtc = new G3RtcWebRtcManager(null);
+        let genVal = 0;
+        let genReads = 0;
+        Object.defineProperty(rtc, "micGeneration", {
+            configurable: true,
+            get() {
+                genReads++;
+                // Read 1 is entry stopMicrophone()++; read 2 is const generation = this.micGeneration.
+                if (genReads === 2) rtc.stopMicrophone();
+                return genVal;
+            },
+            set(v) {
+                genVal = v;
+            },
+        });
+        await rtc.startMicrophone();
+        assert.equal(gumCalls, 0);
+        assert.equal(rtc.micStream, null);
+    }
+
+    // 2. startMicrophone(): audioSender getter calling stopMicrophone(), close({ keepLocalMedia: true }),
+    //    nested startMicrophone(), or direct micGeneration++ never attaches the stale track to audioSender.
+    for (const action of ["stop", "close-keep", "nested-start", "direct-gen-bump"]) {
+        const track1 = makeTrack("audio", "a1");
+        const track2 = makeTrack("audio", "a2");
+        const stream1 = makeAudioStream(track1);
+        const stream2 = makeAudioStream(track2);
+        let gumIndex = 0;
+        const { G3RtcWebRtcManager } = loadScript("live-media-manager.js", ["G3RtcWebRtcManager"], {
+            navigator: {
+                mediaDevices: {
+                    getUserMedia: async () => (gumIndex++ === 0 ? stream1 : stream2),
+                },
+            },
+            console: { log() {}, warn() {}, error() {} },
+        });
+        const rtc = new G3RtcWebRtcManager(null);
+        const replaceArgs = [];
+        const sender = {
+            replaceTrack: async (t) => {
+                replaceArgs.push(t ? t.id : null);
+            },
+        };
+        let nestedPromise = null;
+        let fired = false;
+        let senderReads = 0;
+        Object.defineProperty(rtc, "audioSender", {
+            configurable: true,
+            get() {
+                senderReads++;
+                // Read 1 is entry stopMicrophone(); read 2 is startMicrophone()'s audioSender read.
+                if (senderReads === 2 && !fired) {
+                    fired = true;
+                    if (action === "stop") {
+                        rtc.stopMicrophone();
+                    } else if (action === "close-keep") {
+                        rtc.close({ keepLocalMedia: true });
+                    } else if (action === "nested-start") {
+                        nestedPromise = rtc.startMicrophone("second");
+                    } else if (action === "direct-gen-bump") {
+                        rtc.micGeneration++;
+                    }
+                }
+                return sender;
+            },
+            set() {},
+        });
+        await rtc.startMicrophone("first");
+        if (nestedPromise) await nestedPromise;
+        assert.equal(fired, true, `startMicrophone/${action}: re-entrant trigger fired`);
+        assert.equal(replaceArgs.includes("a1"), false, `startMicrophone/${action}: stale a1 never attached`);
+        if (action === "stop" || action === "direct-gen-bump") {
+            assert.equal(rtc.micStream, null, `startMicrophone/${action}: micStream cleared`);
+            assert.equal(track1.stopped, 1, `startMicrophone/${action}: track1 stopped once`);
+        } else if (action === "close-keep") {
+            assert.equal(rtc.micStream, stream1, `startMicrophone/${action}: micStream preserved`);
+            assert.equal(track1.stopped, 0, `startMicrophone/${action}: track1 kept live`);
+        } else if (action === "nested-start") {
+            assert.equal(rtc.micStream, stream2, `startMicrophone/${action}: inner stream2 kept`);
+            assert.equal(track1.stopped, 1, `startMicrophone/${action}: outer track1 stopped once`);
+            assert.equal(track2.stopped, 0, `startMicrophone/${action}: inner track2 live`);
+            assert.equal(replaceArgs[replaceArgs.length - 1], "a2", `startMicrophone/${action}: a2 attached`);
+        }
+    }
+
+    // 3. startMicrophone(): stopMicrophone() inside onSendersDropped.add() during _replaceTrack()
+    //    aborts before calling audioSender.replaceTrack(audioTrack) and stops track once.
+    {
+        const track = makeTrack("audio", "a-ondrop");
+        const stream = makeAudioStream(track);
+        const { G3RtcWebRtcManager } = loadScript("live-media-manager.js", ["G3RtcWebRtcManager"], {
+            navigator: { mediaDevices: { getUserMedia: async () => stream } },
+            console: { log() {}, warn() {}, error() {} },
+        });
+        const rtc = new G3RtcWebRtcManager(null);
+        const replaceArgs = [];
+        rtc.audioSender = {
+            replaceTrack: async (t) => {
+                replaceArgs.push(t ? t.id : null);
+            },
+        };
+        const backing = new Set();
+        rtc.onSendersDropped = {
+            add(fn) {
+                rtc.stopMicrophone();
+                backing.add(fn);
+            },
+            delete(fn) {
+                backing.delete(fn);
+            },
+        };
+        await rtc.startMicrophone();
+        assert.equal(rtc.micStream, null);
+        assert.equal(track.stopped, 1);
+        assert.deepEqual(replaceArgs, [null, null]);
+        assert.equal(backing.size, 0);
+    }
+
+    // 4. Frozen G3RtcWebRtcManager: stopMicrophone() during getUserMedia (grant & reject)
+    //    still suppresses stale error and stops granted track once without writing to micStream.
+    for (const outcome of ["grant", "reject"]) {
+        const track = makeTrack("audio", "a-frozen");
+        const stream = makeAudioStream(track);
+        let settleGum;
+        const { G3RtcWebRtcManager } = loadScript("live-media-manager.js", ["G3RtcWebRtcManager"], {
+            navigator: {
+                mediaDevices: {
+                    getUserMedia: () =>
+                        new Promise((resolve, reject) => {
+                            settleGum = outcome === "grant" ? () => resolve(stream) : () => reject(new Error("denied"));
+                        }),
+                },
+            },
+            console: { log() {}, warn() {}, error() {} },
+        });
+        const rtc = new G3RtcWebRtcManager(null);
+        const replaceArgs = [];
+        rtc.audioSender = {
+            replaceTrack: async (t) => {
+                replaceArgs.push(t ? t.id : null);
+            },
+        };
+        Object.freeze(rtc);
+        const starting = rtc.startMicrophone();
+        rtc.stopMicrophone();
+        settleGum();
+        await assert.doesNotReject(() => starting, `frozen startMicrophone/${outcome}: returns quietly`);
+        assert.equal(replaceArgs.includes("a-frozen"), false, `frozen startMicrophone/${outcome}: never attached`);
+        if (outcome === "grant") {
+            assert.equal(track.stopped, 1, "frozen startMicrophone/grant: granted track stopped once");
+        }
+    }
+
+    // 5. attachVideoStream(): videoGeneration setter calling detachVideoStream() aborts before videoTrack write.
+    {
+        const track = makeTrack("video", "v-gen");
+        const { G3RtcWebRtcManager } = loadScript("live-media-manager.js", ["G3RtcWebRtcManager"], {
+            console: { log() {}, warn() {}, error() {} },
+        });
+        const rtc = new G3RtcWebRtcManager(null);
+        let replaceCalls = 0;
+        rtc.videoSender = {
+            replaceTrack: async () => {
+                replaceCalls++;
+            },
+        };
+        let genVal = 0;
+        let detached = false;
+        Object.defineProperty(rtc, "videoGeneration", {
+            configurable: true,
+            get() {
+                return genVal;
+            },
+            set(v) {
+                genVal = v;
+                if (!detached) {
+                    detached = true;
+                    rtc.detachVideoStream();
+                }
+            },
+        });
+        await rtc.attachVideoStream({ getVideoTracks: () => [track] });
+        assert.equal(rtc.videoTrack, null);
+        // Only detachVideoStream()'s null clear ran; v-gen was never attached.
+        assert.equal(replaceCalls, 1);
+    }
+
+    // 6. attachVideoStream(): videoSender getter calling detachVideoStream(), close({ keepLocalMedia: true }),
+    //    nested attachVideoStream(), or direct videoGeneration++ never attaches the stale track.
+    for (const action of ["detach", "close-keep", "nested-attach", "direct-gen-bump"]) {
+        const track1 = makeTrack("video", "v1");
+        const track2 = makeTrack("video", "v2");
+        const { G3RtcWebRtcManager } = loadScript("live-media-manager.js", ["G3RtcWebRtcManager"], {
+            console: { log() {}, warn() {}, error() {} },
+        });
+        const rtc = new G3RtcWebRtcManager(null);
+        const replaceArgs = [];
+        const sender = {
+            replaceTrack: async (t) => {
+                replaceArgs.push(t ? t.id : null);
+            },
+        };
+        let nestedPromise = null;
+        let fired = false;
+        Object.defineProperty(rtc, "videoSender", {
+            configurable: true,
+            get() {
+                if (!fired) {
+                    fired = true;
+                    if (action === "detach") {
+                        rtc.detachVideoStream();
+                    } else if (action === "close-keep") {
+                        rtc.close({ keepLocalMedia: true });
+                    } else if (action === "nested-attach") {
+                        nestedPromise = rtc.attachVideoStream({ getVideoTracks: () => [track2] });
+                    } else if (action === "direct-gen-bump") {
+                        rtc.videoGeneration++;
+                    }
+                }
+                return sender;
+            },
+            set() {},
+        });
+        await rtc.attachVideoStream({ getVideoTracks: () => [track1] });
+        if (nestedPromise) await nestedPromise;
+        assert.equal(fired, true, `attachVideoStream/${action}: re-entrant trigger fired`);
+        assert.equal(replaceArgs.includes("v1"), false, `attachVideoStream/${action}: stale v1 never attached`);
+        if (action === "detach" || action === "direct-gen-bump") {
+            assert.equal(rtc.videoTrack, null, `attachVideoStream/${action}: videoTrack cleared`);
+        } else if (action === "close-keep") {
+            assert.equal(rtc.videoTrack, track1, `attachVideoStream/${action}: videoTrack preserved`);
+        } else if (action === "nested-attach") {
+            assert.equal(rtc.videoTrack, track2, `attachVideoStream/${action}: inner track2 kept`);
+            assert.deepEqual(replaceArgs, ["v2"], `attachVideoStream/${action}: v2 attached`);
+        }
+    }
+
+    // 7. attachVideoStream(): detachVideoStream() inside onSendersDropped.add() during _replaceTrack()
+    //    aborts before calling videoSender.replaceTrack(track).
+    {
+        const track = makeTrack("video", "v-ondrop");
+        const { G3RtcWebRtcManager } = loadScript("live-media-manager.js", ["G3RtcWebRtcManager"], {
+            console: { log() {}, warn() {}, error() {} },
+        });
+        const rtc = new G3RtcWebRtcManager(null);
+        const replaceArgs = [];
+        rtc.videoSender = {
+            replaceTrack: async (t) => {
+                replaceArgs.push(t ? t.id : null);
+            },
+        };
+        const backing = new Set();
+        rtc.onSendersDropped = {
+            add(fn) {
+                rtc.detachVideoStream();
+                backing.add(fn);
+            },
+            delete(fn) {
+                backing.delete(fn);
+            },
+        };
+        await rtc.attachVideoStream({ getVideoTracks: () => [track] });
+        assert.equal(rtc.videoTrack, null);
+        assert.deepEqual(replaceArgs, [null]);
+        assert.equal(backing.size, 0);
+    }
+
+    // 8. initiateSession(): re-entrant stopMicrophone() and detachVideoStream() during
+    //    onSendersDropped.add() inside _replaceTrack() abort attaching the stopped/detached tracks
+    //    while still completing session initiation cleanly.
+    {
+        const audioTrack = makeTrack("audio", "init-a1");
+        const videoTrack = makeTrack("video", "init-v1");
+        const audioReplaceArgs = [];
+        const videoReplaceArgs = [];
+        const { G3RtcWebRtcManager } = loadScript("live-media-manager.js", ["G3RtcWebRtcManager"], {
+            randomId: () => "group-1",
+            MediaStream: class {
+                constructor() {
+                    this.id = "remote-1";
+                    this.tracks = [];
+                }
+                addTrack(t) {
+                    this.tracks.push(t);
+                }
+            },
+            RTCPeerConnection: class {
+                constructor() {
+                    this.iceGatheringState = "complete";
+                    this.localDescription = { sdp: "v=0\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\na=mid:0\r\n" };
+                }
+                createDataChannel() {
+                    return { close() {} };
+                }
+                addTransceiver(kind, opts) {
+                    if (opts && opts.direction === "sendonly") {
+                        const target = kind === "audio" ? audioReplaceArgs : videoReplaceArgs;
+                        return {
+                            mid: kind === "audio" ? "0" : "1",
+                            sender: {
+                                replaceTrack: async (t) => {
+                                    target.push(t ? t.id : null);
+                                },
+                            },
+                        };
+                    }
+                    return { mid: kind === "audio" ? "2" : "3", receiver: { track: { kind } } };
+                }
+                async setLocalDescription() {}
+                close() {}
+            },
+            console: { log() {}, warn() {}, error() {} },
+        });
+        const rtc = new G3RtcWebRtcManager(null);
+        rtc.micStream = makeAudioStream(audioTrack);
+        rtc.videoTrack = videoTrack;
+        const backing = new Set();
+        let addCalls = 0;
+        rtc.onSendersDropped = {
+            add(fn) {
+                addCalls++;
+                if (addCalls === 1) rtc.stopMicrophone();
+                if (addCalls === 2) rtc.detachVideoStream();
+                backing.add(fn);
+            },
+            delete(fn) {
+                backing.delete(fn);
+            },
+            clear() {
+                backing.clear();
+            },
+            [Symbol.iterator]() {
+                return backing[Symbol.iterator]();
+            },
+        };
+        const sdp = await rtc.initiateSession(true);
+        assert.ok(typeof sdp === "string" && sdp.includes("v=0"));
+        assert.equal(audioReplaceArgs.includes("init-a1"), false, "stopped mic track not attached");
+        assert.equal(videoReplaceArgs.includes("init-v1"), false, "detached video track not attached");
+        assert.equal(rtc.micStream, null);
+        assert.equal(rtc.videoTrack, null);
+        assert.equal(backing.size, 0);
+    }
+});
