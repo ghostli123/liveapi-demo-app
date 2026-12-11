@@ -26380,3 +26380,551 @@ test("latency helpers maintain fallback tracking when LatencyState is frozen or 
         assert.equal(context.LatencyState.turnEndedAt, null);
     }
 });
+
+test("AppStateFallback guards frozen/non-writable userTurnActive, wsAudioStreamActive, customAvatar, functionCallDefinition, videoOwner, and preferredTransport", async () => {
+    // 1. userTurnActive: frozen AppState in endUserTurn(), endSession(), and handleSessionResumptionReconnect()
+    //    prevents duplicate activity_end sends and suppresses late ACTIVITY_START; non-writable re-syncs when writable.
+    {
+        // 1a. endUserTurn() on frozen AppState clears fallback so repeated endUserTurn()/turnBtnClick() never
+        //     re-send activity_end and late ACTIVITY_START under disableDetection stays ignored.
+        const { context, element } = loadSession();
+        const activities = [];
+        context.AppState.geminiLiveApi.isSetupComplete = true;
+        context.AppState.geminiLiveApi.disableDetection = true;
+        context.AppState.geminiLiveApi.sendVoiceActivityMessage = (active) => {
+            activities.push(active);
+            return true;
+        };
+        element("micBtn").hidden = false;
+        element("micOffBtn").hidden = true;
+        element("turnBtn").textContent = "Done speaking";
+        element("hearing-user").hidden = true;
+        context.AppState.userTurnActive = true;
+        Object.freeze(context.AppState);
+
+        context.endUserTurn();
+        assert.deepEqual(activities, [false]);
+        assert.equal(element("turnBtn").textContent, "Start speaking");
+
+        // Second endUserTurn() is a no-op.
+        context.endUserTurn();
+        assert.deepEqual(activities, [false]);
+
+        // Subsequent turnBtnClick() enters the Start branch (fails strict nextAttempt on frozen AppState)
+        // instead of re-entering endUserTurn() and sending a duplicate activity_end.
+        await assert.doesNotReject(() => context.turnBtnClick());
+        assert.deepEqual(activities, [false]);
+        assert.match(element("dialogMessage").textContent, /^Could not start speaking:/);
+
+        // Late ACTIVITY_START with disableDetection=true must not re-show #hearing-user after fallback cleared.
+        context.handleReceiveResponse({ type: "VOICE_ACTIVITY", data: "ACTIVITY_START" });
+        assert.equal(element("hearing-user").hidden, true);
+    }
+
+    {
+        // 1b. endSession() and handleSessionResumptionReconnect() on frozen AppState clear fallback userTurnActive.
+        for (const action of ["endSession", "resume"]) {
+            const { context, element } = loadSession();
+            const activities = [];
+            context.AppState.geminiLiveApi.disableDetection = true;
+            context.AppState.geminiLiveApi.latestResumptionHandle = "h-turn";
+            context.AppState.geminiLiveApi.resume = () => Promise.resolve();
+            context.AppState.geminiLiveApi.sendVoiceActivityMessage = (active) => {
+                activities.push(active);
+                return true;
+            };
+            element("micBtn").hidden = false;
+            element("micOffBtn").hidden = true;
+            element("hearing-user").hidden = true;
+            context.AppState.userTurnActive = true;
+            Object.freeze(context.AppState);
+
+            if (action === "endSession") {
+                context.endSession();
+            } else {
+                context.handleSessionResumptionReconnect();
+            }
+            assert.equal(element("turnBtn").textContent, "Start speaking", action);
+            context.endUserTurn();
+            assert.deepEqual(activities, [], `${action}: must not send activity_end after fallback clear`);
+
+            element("micBtn").hidden = false;
+            element("micOffBtn").hidden = true;
+            context.handleReceiveResponse({ type: "VOICE_ACTIVITY", data: "ACTIVITY_START" });
+            assert.equal(element("hearing-user").hidden, true, `${action}: late ACTIVITY_START suppressed`);
+        }
+    }
+
+    {
+        // 1c. Non-writable userTurnActive uses fallback on endUserTurn(), fails strict Start with rollback,
+        //     and re-synchronizes once writable again.
+        const { context, element } = loadSession();
+        const activities = [];
+        context.AppState.geminiLiveApi.isSetupComplete = true;
+        context.AppState.geminiLiveApi.disableDetection = true;
+        context.AppState.geminiLiveApi.sendVoiceActivityMessage = (active) => {
+            activities.push(active);
+            return true;
+        };
+        element("micBtn").hidden = false;
+        element("micOffBtn").hidden = true;
+        Object.defineProperty(context.AppState, "userTurnActive", {
+            configurable: true,
+            writable: false,
+            value: true,
+        });
+
+        context.endUserTurn();
+        assert.deepEqual(activities, [false]);
+        assert.equal(element("turnBtn").textContent, "Start speaking");
+
+        // Clicking Turn enters Start, sends activity_start, hits strict setAppState failure, and rolls back.
+        await context.turnBtnClick();
+        assert.deepEqual(activities, [false, true, false]);
+        assert.equal(element("turnBtn").textContent, "Start speaking");
+        assert.match(element("dialogMessage").textContent, /^Could not start speaking:/);
+
+        // Restore writability: Start now succeeds via setAppState() and clears fallback.
+        Object.defineProperty(context.AppState, "userTurnActive", {
+            configurable: true,
+            writable: true,
+            value: false,
+        });
+        await context.turnBtnClick();
+        assert.equal(context.AppState.userTurnActive, true);
+        assert.equal(element("turnBtn").textContent, "Done speaking");
+        assert.deepEqual(activities, [false, true, false, true]);
+
+        context.endUserTurn();
+        assert.equal(context.AppState.userTurnActive, false);
+        assert.deepEqual(activities, [false, true, false, true, false]);
+    }
+
+    // 2. wsAudioStreamActive: frozen AppState across endAudioStream(), stopAudioInput(),
+    //    handleSessionResumptionReconnect(), onNewAudioRecordingChunk, and startAudioInput().
+    {
+        // 2a. endAudioStream() on frozen AppState with wsAudioStreamActive=true sends audio_stream_end once.
+        const { context, element } = loadSession();
+        let streamEnds = 0;
+        context.AppState.geminiLiveApi.transportMode = "websocket";
+        context.AppState.geminiLiveApi.isSetupComplete = true;
+        context.AppState.geminiLiveApi.disableDetection = false;
+        context.AppState.geminiLiveApi.sendAudioStreamEnd = () => {
+            streamEnds++;
+        };
+        context.AppState.liveAudioInputManager.processor = null;
+        element("micBtn").hidden = false;
+        element("micOffBtn").hidden = true;
+        context.AppState.wsAudioStreamActive = true;
+        Object.freeze(context.AppState);
+
+        context.endAudioStream();
+        context.endAudioStream();
+        assert.equal(streamEnds, 1);
+    }
+
+    {
+        // 2b. stopAudioInput() and handleSessionResumptionReconnect() clear fallback wsAudioStreamActive on frozen AppState.
+        for (const action of ["stopAudioInput", "resume"]) {
+            const { context, element } = loadSession();
+            let streamEnds = 0;
+            context.AppState.geminiLiveApi.transportMode = "websocket";
+            context.AppState.geminiLiveApi.isSetupComplete = true;
+            context.AppState.geminiLiveApi.disableDetection = false;
+            context.AppState.geminiLiveApi.latestResumptionHandle = "h-ws";
+            context.AppState.geminiLiveApi.resume = () => Promise.resolve();
+            context.AppState.geminiLiveApi.sendAudioStreamEnd = () => {
+                streamEnds++;
+            };
+            context.AppState.liveAudioInputManager.processor = null;
+            // Mic off during stopAudioInput() so endAudioStream() inside stopAudioInput() skips;
+            // only stopAudioInput()'s direct clear clears wsAudioStreamActive.
+            element("micBtn").hidden = action === "stopAudioInput";
+            element("micOffBtn").hidden = action !== "stopAudioInput";
+            context.AppState.wsAudioStreamActive = true;
+            Object.freeze(context.AppState);
+
+            if (action === "stopAudioInput") {
+                context.stopAudioInput();
+            } else {
+                context.handleSessionResumptionReconnect();
+            }
+            assert.equal(streamEnds, 0, `${action}: no audio_stream_end during clear`);
+
+            // Even with mic visible again, fallback wsAudioStreamActive=false prevents a stale audio_stream_end.
+            element("micBtn").hidden = false;
+            element("micOffBtn").hidden = true;
+            context.endAudioStream();
+            assert.equal(streamEnds, 0, `${action}: endAudioStream() suppressed after fallback clear`);
+        }
+    }
+
+    {
+        // 2c. Frozen AppState starting with wsAudioStreamActive=false: onNewAudioRecordingChunk sets fallback
+        //     to true so endAudioStream() sends audio_stream_end once even after processor is nulled.
+        const { context, element } = loadSession();
+        let streamEnds = 0;
+        context.AppState.geminiLiveApi.transportMode = "websocket";
+        context.AppState.geminiLiveApi.isSetupComplete = true;
+        context.AppState.geminiLiveApi.disableDetection = false;
+        context.AppState.geminiLiveApi.sendAudioMessage = () => true;
+        context.AppState.geminiLiveApi.sendAudioStreamEnd = () => {
+            streamEnds++;
+        };
+        context.AppState.liveAudioInputManager.processor = null;
+        element("micBtn").hidden = false;
+        element("micOffBtn").hidden = true;
+        context.AppState.wsAudioStreamActive = false;
+        Object.freeze(context.AppState);
+
+        context.AppState.liveAudioInputManager.onNewAudioRecordingChunk("AAAA");
+        context.endAudioStream();
+        context.endAudioStream();
+        assert.equal(streamEnds, 1);
+    }
+
+    {
+        // 2d. Non-writable wsAudioStreamActive re-synchronizes once writable again.
+        const { context, element } = loadSession();
+        let streamEnds = 0;
+        context.AppState.geminiLiveApi.transportMode = "websocket";
+        context.AppState.geminiLiveApi.isSetupComplete = true;
+        context.AppState.geminiLiveApi.disableDetection = false;
+        context.AppState.geminiLiveApi.sendAudioMessage = () => true;
+        context.AppState.geminiLiveApi.sendAudioStreamEnd = () => {
+            streamEnds++;
+        };
+        context.AppState.liveAudioInputManager.processor = null;
+        element("micBtn").hidden = false;
+        element("micOffBtn").hidden = true;
+        Object.defineProperty(context.AppState, "wsAudioStreamActive", {
+            configurable: true,
+            writable: false,
+            value: true,
+        });
+
+        context.endAudioStream();
+        assert.equal(streamEnds, 1);
+        context.endAudioStream();
+        assert.equal(streamEnds, 1);
+
+        Object.defineProperty(context.AppState, "wsAudioStreamActive", {
+            configurable: true,
+            writable: true,
+            value: false,
+        });
+        context.AppState.liveAudioInputManager.onNewAudioRecordingChunk("AAAA");
+        assert.equal(context.AppState.wsAudioStreamActive, true);
+        context.endAudioStream();
+        assert.equal(context.AppState.wsAudioStreamActive, false);
+        assert.equal(streamEnds, 2);
+    }
+
+    // 3. customAvatar and functionCallDefinition: frozen/non-writable clears in useStockAvatar() and
+    //    removeFunctionDeclarations() reach connectBtnClick(), and strict selections re-sync once writable.
+    {
+        const avatarsSent = [];
+        const fcsSent = [];
+        class RecordingApi extends FakeGeminiLiveAPI {
+            constructor(...args) {
+                super(...args);
+                this.setTransportMode = () => {};
+                this.setModel = () => {};
+                this.setTranscript = () => {};
+                this.setResumption = () => {};
+                this.setBitrates = () => {};
+                this.setVoice = () => {};
+                this.setVad = () => {};
+                this.setCustomVoice = () => {};
+                this.setCustomizedAvatar = (img, mime) => avatarsSent.push({ img, mime });
+                this.setFunctionCall = (fc) => fcsSent.push(fc);
+                this.setProactiveVideo = () => {};
+                this.setS2ST = () => {};
+                this.setLocation = () => {};
+                this.setApiHost = () => {};
+                this.connect = () => Promise.resolve();
+            }
+        }
+        RecordingApi.toFunctionDeclarations = (x) => (Array.isArray(x) ? x : []);
+
+        // 3a. Frozen AppState after customAvatar and functionCallDefinition were set.
+        const { context, element } = loadApp({
+            getAvatarVideoElement: () => null,
+            GeminiLiveAPI: RecordingApi,
+        });
+        element("transportMode").value = "websocket";
+        context.AppState.customAvatar = { image: "QUJD", mimeType: "image/png" };
+        context.AppState.functionCallDefinition = [{ name: "get_weather" }];
+        Object.freeze(context.AppState);
+
+        context.useStockAvatar();
+        context.removeFunctionDeclarations();
+        assert.equal(element("avatarName").textContent, "Avatar: Piper (stock)");
+        assert.equal(element("avatarStockLink").hidden, true);
+        assert.equal(element("fcFileName").textContent, "");
+        assert.equal(element("fcRemove").hidden, true);
+
+        context.connectBtnClick();
+        await Promise.resolve();
+        assert.deepEqual(avatarsSent, [{ img: "", mime: "image/png" }]);
+        assert.deepEqual(fcsSent, [null]);
+    }
+
+    {
+        // 3b. Non-writable customAvatar/functionCallDefinition clear via fallback, then re-sync via strict
+        //     setAvatarImage() / handleFcFileInputChange() once writable again.
+        const avatarsSent = [];
+        const fcsSent = [];
+        class RecordingApi extends FakeGeminiLiveAPI {
+            constructor(...args) {
+                super(...args);
+                this.setTransportMode = () => {};
+                this.setModel = () => {};
+                this.setTranscript = () => {};
+                this.setResumption = () => {};
+                this.setBitrates = () => {};
+                this.setVoice = () => {};
+                this.setVad = () => {};
+                this.setCustomVoice = () => {};
+                this.setCustomizedAvatar = (img, mime) => avatarsSent.push({ img, mime });
+                this.setFunctionCall = (fc) => fcsSent.push(fc);
+                this.setProactiveVideo = () => {};
+                this.setS2ST = () => {};
+                this.setLocation = () => {};
+                this.setApiHost = () => {};
+                this.connect = () => Promise.resolve();
+            }
+        }
+        RecordingApi.toFunctionDeclarations = (x) => (Array.isArray(x) ? x : []);
+
+        const { context, element } = loadApp({
+            FileReader: FakeFileReader,
+            getAvatarVideoElement: () => null,
+            GeminiLiveAPI: RecordingApi,
+        });
+        element("transportMode").value = "websocket";
+        Object.defineProperty(context.AppState, "customAvatar", {
+            configurable: true,
+            writable: false,
+            value: { image: "QUJD", mimeType: "image/jpeg" },
+        });
+        Object.defineProperty(context.AppState, "functionCallDefinition", {
+            configurable: true,
+            writable: false,
+            value: [{ name: "old_fn" }],
+        });
+
+        context.useStockAvatar();
+        context.removeFunctionDeclarations();
+        context.connectBtnClick();
+        await Promise.resolve();
+        assert.deepEqual(avatarsSent, [{ img: "", mime: "image/png" }]);
+        assert.deepEqual(fcsSent, [null]);
+
+        // Re-enable writability and select new avatar + declarations via strict setAppState().
+        Object.defineProperty(context.AppState, "customAvatar", {
+            configurable: true,
+            writable: true,
+            value: { image: "", mimeType: "image/png" },
+        });
+        Object.defineProperty(context.AppState, "functionCallDefinition", {
+            configurable: true,
+            writable: true,
+            value: null,
+        });
+        await context.handleAvatarFileInputChange({
+            target: {
+                value: "pic.webp",
+                files: [{ name: "pic.webp", type: "image/webp", size: 3, bytes: "XYZ" }],
+            },
+        });
+        await context.handleFcFileInputChange({
+            target: {
+                value: "tools.json",
+                files: [{ name: "tools.json", size: 20, text: async () => '[{"name":"new_fn"}]' }],
+            },
+        });
+        context.connectBtnClick();
+        await Promise.resolve();
+        assert.deepEqual(avatarsSent[1], { img: "WFla", mime: "image/webp" });
+        assert.deepEqual(plainJson(fcsSent[1]), [{ name: "new_fn" }]);
+    }
+
+    {
+        // 3c. Throwing AppState.functionCallDefinition getter when fallback is inactive falls back to null.
+        const fcsSent = [];
+        class RecordingApi extends FakeGeminiLiveAPI {
+            constructor(...args) {
+                super(...args);
+                this.setTransportMode = () => {};
+                this.setModel = () => {};
+                this.setTranscript = () => {};
+                this.setResumption = () => {};
+                this.setBitrates = () => {};
+                this.setVoice = () => {};
+                this.setVad = () => {};
+                this.setCustomVoice = () => {};
+                this.setCustomizedAvatar = () => {};
+                this.setFunctionCall = (fc) => fcsSent.push(fc);
+                this.setProactiveVideo = () => {};
+                this.setS2ST = () => {};
+                this.setLocation = () => {};
+                this.setApiHost = () => {};
+                this.connect = () => Promise.resolve();
+            }
+        }
+        const { context, element } = loadApp({
+            getAvatarVideoElement: () => null,
+            GeminiLiveAPI: RecordingApi,
+        });
+        element("transportMode").value = "websocket";
+        Object.defineProperty(context.AppState, "functionCallDefinition", {
+            configurable: true,
+            get() {
+                throw new Error("fc getter boom");
+            },
+        });
+        assert.doesNotThrow(() => context.connectBtnClick());
+        assert.deepEqual(fcsSent, [null]);
+    }
+
+    // 4. videoOwner: non-writable videoOwner cleared via cameraBtnClick()/resetSessionResources()/
+    //    startCameraCapture()/startScreenCapture() suppresses stale stopSendingVideoTrack() attempt bumps
+    //    and re-synchronizes once writable again.
+    {
+        const { context } = loadSession();
+        Object.defineProperty(context.AppState, "videoOwner", {
+            configurable: true,
+            writable: false,
+            value: "camera",
+        });
+        context.cameraBtnClick();
+        const attemptAfterClick = context.AppState.videoAttempt;
+
+        // Stale camera track-end must see fallback videoOwner=null and not bump videoAttempt again.
+        context.stopSendingVideoTrack({ readyState: "ended" }, "camera");
+        assert.equal(context.AppState.videoAttempt, attemptAfterClick);
+
+        // Make videoOwner writable again: startCameraCapture() sets AppState.videoOwner="camera" and clears fallback.
+        Object.defineProperty(context.AppState, "videoOwner", {
+            configurable: true,
+            writable: true,
+            value: null,
+        });
+        context.AppState.liveVideoManager.startWebcam = async () => true;
+        await context.startCameraCapture();
+        assert.equal(context.AppState.videoOwner, "camera");
+
+        const attemptAfterStart = context.AppState.videoAttempt;
+        context.stopSendingVideoTrack({ readyState: "ended" }, "camera");
+        assert.equal(context.AppState.videoAttempt, attemptAfterStart + 1);
+        assert.equal(context.AppState.videoOwner, null);
+    }
+
+    {
+        // 4b. startCameraCapture() returning false on non-writable videoOwner clears fallback so a late
+        //     camera track-end does not bump videoAttempt.
+        const { context } = loadSession();
+        context.AppState.liveVideoManager.startWebcam = async () => {
+            Object.defineProperty(context.AppState, "videoOwner", {
+                configurable: true,
+                writable: false,
+                value: "camera",
+            });
+            return false;
+        };
+        await context.startCameraCapture();
+        const attemptAfterFalse = context.AppState.videoAttempt;
+        context.stopSendingVideoTrack({ readyState: "ended" }, "camera");
+        assert.equal(context.AppState.videoAttempt, attemptAfterFalse);
+    }
+
+    // 5. preferredTransport: frozen/non-writable AppState preserves preferredTransport across
+    //    syncTransportForEnvironment(), #transportMode change listener, restoreSettings(), and saveSettings().
+    {
+        // 5a. Frozen AppState: switching to prod saves "webrtc" in fallback, saveSettings() persists it,
+        //     and returning to autopush restores "webrtc".
+        const items = new Map();
+        const { context, element } = loadApp({ localStorage: fakeStorage(items) });
+        context.initDOMEventListeners();
+        element("transportMode").options = [{ value: "webrtc" }, { value: "websocket" }];
+        element("transportMode").value = "webrtc";
+        element("envApiHost").value = "autopush";
+        Object.freeze(context.AppState);
+
+        context.syncTransportForEnvironment("prod");
+        assert.equal(element("transportMode").value, "websocket");
+        context.saveSettings();
+        assert.equal(JSON.parse(items.get("liveapi-demo-settings")).preferredTransport, "webrtc");
+
+        context.syncTransportForEnvironment("autopush");
+        assert.equal(element("transportMode").value, "webrtc");
+
+        // 5b. #transportMode change listener updates fallback on frozen AppState.
+        const changeListeners = element("transportMode").listeners.change || [];
+        assert.ok(changeListeners.length > 0);
+        element("transportMode").value = "websocket";
+        for (const fn of changeListeners) fn();
+        context.saveSettings();
+        assert.equal(JSON.parse(items.get("liveapi-demo-settings")).preferredTransport, "websocket");
+        element("transportMode").value = "webrtc";
+        context.syncTransportForEnvironment("autopush");
+        assert.equal(element("transportMode").value, "websocket");
+    }
+
+    {
+        // 5c. restoreSettings() on frozen AppState preserves saved preferredTransport across prod sync + saveSettings().
+        const items = new Map([
+            [
+                "liveapi-demo-settings",
+                JSON.stringify({ envApiHost: "prod", transportMode: "webrtc", preferredTransport: "webrtc" }),
+            ],
+        ]);
+        const { context, element } = loadApp({ localStorage: fakeStorage(items) });
+        element("transportMode").options = [{ value: "webrtc" }, { value: "websocket" }];
+        element("transportMode").value = "webrtc";
+        element("envApiHost").options = [{ value: "autopush" }, { value: "prod" }];
+        element("envApiHost").value = "autopush";
+        Object.freeze(context.AppState);
+
+        await context.restoreSettings();
+        assert.equal(element("envApiHost").value, "prod");
+        assert.equal(element("transportMode").value, "websocket");
+        assert.equal(JSON.parse(items.get("liveapi-demo-settings")).preferredTransport, "webrtc");
+
+        context.syncTransportForEnvironment("autopush");
+        assert.equal(element("transportMode").value, "webrtc");
+    }
+
+    {
+        // 5d. Non-writable preferredTransport re-synchronizes once writable again.
+        const items = new Map();
+        const { context, element } = loadApp({ localStorage: fakeStorage(items) });
+        context.initDOMEventListeners();
+        element("transportMode").options = [{ value: "webrtc" }, { value: "websocket" }];
+        element("transportMode").value = "webrtc";
+        Object.defineProperty(context.AppState, "preferredTransport", {
+            configurable: true,
+            writable: false,
+            value: null,
+        });
+
+        context.syncTransportForEnvironment("prod");
+        assert.equal(element("transportMode").value, "websocket");
+        context.saveSettings();
+        assert.equal(JSON.parse(items.get("liveapi-demo-settings")).preferredTransport, "webrtc");
+
+        Object.defineProperty(context.AppState, "preferredTransport", {
+            configurable: true,
+            writable: true,
+            value: null,
+        });
+        const changeListeners = element("transportMode").listeners.change || [];
+        assert.ok(changeListeners.length > 0);
+        element("transportMode").value = "websocket";
+        for (const fn of changeListeners) fn();
+        assert.equal(context.AppState.preferredTransport, "websocket");
+        context.saveSettings();
+        assert.equal(JSON.parse(items.get("liveapi-demo-settings")).preferredTransport, "websocket");
+    }
+});

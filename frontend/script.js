@@ -250,6 +250,15 @@ const AppStateFallback = {
     turnStarting: { active: false, value: false },
     isRecording: { active: false, value: false },
     customVoiceBase64: { active: false, value: "" },
+    userTurnActive: { active: false, value: false },
+    wsAudioStreamActive: { active: false, value: false },
+    customAvatar: { active: false, value: { image: "", mimeType: "image/png" } },
+    /** @type {{ active: boolean, value: object[] | null }} */
+    functionCallDefinition: { active: false, value: null },
+    /** @type {{ active: boolean, value: "camera" | "screen" | null }} */
+    videoOwner: { active: false, value: null },
+    /** @type {{ active: boolean, value: string | null }} */
+    preferredTransport: { active: false, value: null },
 };
 
 // --- Manager Callbacks ---
@@ -405,9 +414,7 @@ function initApplicationManagers() {
                 sent = Boolean(sendAudioMessage.call(currentApi, audioData));
             });
             if (sent && readProp(currentApi, "isSetupComplete") && !isWebRtcTransport(currentApi)) {
-                runCleanupStep("set wsAudioStreamActive", () => {
-                    AppState.wsAudioStreamActive = true;
-                });
+                writeAppStateWithFallback("wsAudioStreamActive", true, "set wsAudioStreamActive");
             }
         };
         liveAudioInputManager.onMicrophoneEnded = () => microphoneEnded();
@@ -558,7 +565,9 @@ function saveSettings() {
     }
     // Kept apart from transportMode, which a WebSocket-only environment overrides.
     try {
-        const preferredTransport = AppState.preferredTransport;
+        const preferredTransport = AppStateFallback.preferredTransport.active
+            ? AppStateFallback.preferredTransport.value
+            : AppState.preferredTransport;
         if (typeof preferredTransport === "string" && preferredTransport) {
             settings.preferredTransport = preferredTransport;
         }
@@ -699,10 +708,11 @@ async function restoreSettings() {
             const preferred = saved.preferredTransport;
             const rawTransport = transportSelect.value;
             const currentTransport = typeof rawTransport === "string" ? rawTransport : "";
-            AppState.preferredTransport =
+            const nextPreferred =
                 typeof preferred === "string" && offersValue(transportSelect, preferred)
                     ? preferred
                     : currentTransport;
+            writeAppStateWithFallback("preferredTransport", nextPreferred, 'restore setting "preferredTransport"');
         } catch (error) {
             console.warn('Could not restore setting "preferredTransport":', error);
         }
@@ -1024,9 +1034,7 @@ function initDOMEventListeners() {
     if (transportSelect) {
         addElementListener(transportSelect, "change", () => {
             const transport = AppUI.getValue("transportMode", "");
-            runCleanupStep("set preferredTransport", () => {
-                AppState.preferredTransport = transport;
-            });
+            writeAppStateWithFallback("preferredTransport", transport, "set preferredTransport");
         });
     }
 
@@ -1204,17 +1212,15 @@ function syncTransportForEnvironment(envVal) {
     try {
         if (isWebSocketOnlyEnvironment(envVal)) {
             const currentTransport = transportSelect.value;
-            const preferredTransport = readProp(AppState, "preferredTransport");
+            const preferredTransport = readAppStateWithFallback("preferredTransport", null);
             if (!preferredTransport && typeof currentTransport === "string") {
-                runCleanupStep("set preferredTransport", () => {
-                    AppState.preferredTransport = currentTransport;
-                });
+                writeAppStateWithFallback("preferredTransport", currentTransport, "set preferredTransport");
             }
             if (normalizeTransportMode(currentTransport) === "webrtc") {
                 transportSelect.value = "websocket";
             }
         } else {
-            const preferredTransport = readProp(AppState, "preferredTransport");
+            const preferredTransport = readAppStateWithFallback("preferredTransport", null);
             if (typeof preferredTransport === "string" && preferredTransport) {
                 // Back from a WebSocket-only environment: restore the user's choice.
                 transportSelect.value = preferredTransport;
@@ -1710,9 +1716,7 @@ function useStockAvatar() {
     runCleanupStep("bump avatarAttempt", () => {
         AppState.avatarAttempt++;
     });
-    runCleanupStep("clear customAvatar", () => {
-        AppState.customAvatar = { image: "", mimeType: "image/png" };
-    });
+    writeAppStateWithFallback("customAvatar", { image: "", mimeType: "image/png" }, "clear customAvatar");
     AppUI.setText("avatarName", "Avatar: Piper (stock)");
     AppUI.setHidden("avatarStockLink", true);
 }
@@ -1824,9 +1828,7 @@ function removeFunctionDeclarations() {
     runCleanupStep("bump fcAttempt", () => {
         AppState.fcAttempt++;
     });
-    runCleanupStep("clear functionCallDefinition", () => {
-        AppState.functionCallDefinition = null;
-    });
+    writeAppStateWithFallback("functionCallDefinition", null, "clear functionCallDefinition");
     AppUI.setText("fcFileName", "");
     AppUI.setHidden("fcRemove", true);
 }
@@ -2199,7 +2201,7 @@ function handleReceiveResponse(messageResponse) {
                 if (
                     isMicOn() &&
                     (!readProp(readProp(AppState, "geminiLiveApi"), "disableDetection") ||
-                        readProp(AppState, "userTurnActive"))
+                        readAppStateWithFallback("userTurnActive", false))
                 ) {
                     markUserSpeechStart();
                     showHearingUser(true);
@@ -2526,9 +2528,8 @@ async function handleSessionResumptionReconnect() {
         closeTranscriptLine("output");
         setUserTurnActive(false); // The new session never saw activity_start.
         cancelTurnStart(); // A "Start speaking" waiting on the mic belongs to the old connection.
-        runCleanupStep("clear wsAudioStreamActive", () => {
-            AppState.wsAudioStreamActive = false; // The new connection has no audio stream yet.
-        });
+        // The new connection has no audio stream yet.
+        writeAppStateWithFallback("wsAudioStreamActive", false, "clear wsAudioStreamActive");
         showHearingUser(false); // Nor the speech: its ACTIVITY_END won't come.
         resetLatencyTurn();
         if (api.transportMode !== "webrtc") {
@@ -3390,9 +3391,7 @@ async function startAudioInput() {
             // Switching mics: keep the open WebSocket stream marked active
             // across disconnectMicrophone() and send what the old mic captured.
             if (readProp(currentAudioInput, "processor") && readProp(initialApi, "isSetupComplete")) {
-                runCleanupStep("set wsAudioStreamActive", () => {
-                    AppState.wsAudioStreamActive = true;
-                });
+                writeAppStateWithFallback("wsAudioStreamActive", true, "set wsAudioStreamActive");
             }
             runCleanupStep("startAudioInput recordChunk", () => {
                 const recordChunk = currentAudioInput.recordChunk;
@@ -3415,9 +3414,7 @@ async function startAudioInput() {
             readProp(audioInput, "processor") &&
             readProp(readProp(AppState, "geminiLiveApi"), "isSetupComplete")
         ) {
-            runCleanupStep("set wsAudioStreamActive", () => {
-                AppState.wsAudioStreamActive = true;
-            });
+            writeAppStateWithFallback("wsAudioStreamActive", true, "set wsAudioStreamActive");
         }
         const stream = webRtcManager ? readProp(webRtcManager, "micStream") : readProp(audioInput, "stream");
         startMicLevelMeter(stream);
@@ -3598,7 +3595,7 @@ function endAudioStream(api) {
     const audioInput = /** @type {LiveAudioInputManager | null | undefined} */ (
         readProp(AppState, "liveAudioInputManager")
     );
-    if (!readProp(AppState, "wsAudioStreamActive") && !readProp(audioInput, "processor")) return;
+    if (!readAppStateWithFallback("wsAudioStreamActive", false) && !readProp(audioInput, "processor")) return;
     runCleanupStep("endAudioStream recordChunk", () => {
         const recordChunk = audioInput?.recordChunk;
         if (typeof recordChunk === "function") {
@@ -3611,9 +3608,7 @@ function endAudioStream(api) {
             sendAudioStreamEnd.call(currentApi);
         }
     });
-    runCleanupStep("endAudioStream clear wsAudioStreamActive", () => {
-        AppState.wsAudioStreamActive = false;
-    });
+    writeAppStateWithFallback("wsAudioStreamActive", false, "endAudioStream clear wsAudioStreamActive");
 }
 
 /** @param {GeminiLiveAPI | null | undefined} [api] */
@@ -3627,9 +3622,7 @@ function stopAudioInput(api) {
     // A "Start speaking" waiting on this mic no longer owns a turn.
     runCleanupStep("cancelTurnStart", () => cancelTurnStart());
     runCleanupStep("endAudioStream", () => endAudioStream(currentApi));
-    runCleanupStep("clear wsAudioStreamActive", () => {
-        AppState.wsAudioStreamActive = false;
-    });
+    writeAppStateWithFallback("wsAudioStreamActive", false, "clear wsAudioStreamActive");
     runCleanupStep("micLevelMeter.stop", () => {
         const meter = AppState.micLevelMeter;
         const stop = meter?.stop;
@@ -3687,9 +3680,7 @@ function microphoneEnded(message = MIC_ENDED_MESSAGE) {
 // With automatic activity detection disabled, the server only knows where a
 // spoken turn starts and ends from activity_start/activity_end messages.
 function setUserTurnActive(active) {
-    runCleanupStep("set userTurnActive", () => {
-        AppState.userTurnActive = active;
-    });
+    writeAppStateWithFallback("userTurnActive", Boolean(active), "set userTurnActive");
     AppUI.setText("turnBtn", active ? "Done speaking" : "Start speaking");
 }
 
@@ -3701,7 +3692,7 @@ function cancelTurnStart() {
 }
 
 async function turnBtnClick() {
-    if (readProp(AppState, "userTurnActive")) {
+    if (readAppStateWithFallback("userTurnActive", false)) {
         endUserTurn();
         return;
     }
@@ -3780,7 +3771,7 @@ async function turnBtnClick() {
 }
 
 function endUserTurn() {
-    if (!readProp(AppState, "userTurnActive")) return;
+    if (!readAppStateWithFallback("userTurnActive", false)) return;
     const api = /** @type {GeminiLiveAPI | null | undefined} */ (readProp(AppState, "geminiLiveApi"));
     // Over WebSocket, audio is sent every audioInterval ms; send what is
     // buffered first, or the end of the utterance arrives after activity_end.
@@ -3799,9 +3790,7 @@ function endUserTurn() {
         }
     });
     runCleanupStep("endUserTurn markUserTurnEnd", () => markUserTurnEnd("end of turn"));
-    runCleanupStep("endUserTurn clear userTurnActive", () => {
-        AppState.userTurnActive = false;
-    });
+    writeAppStateWithFallback("userTurnActive", false, "endUserTurn clear userTurnActive");
     runCleanupStep("endUserTurn setUserTurnActive", () => setUserTurnActive(false));
 }
 
@@ -3861,9 +3850,7 @@ async function startCameraCapture() {
         const started = await startWebcam.call(camera, { sendFrames: !webRtcManagerIfActive() });
         if (attempt !== AppState.videoAttempt) return;
         if (started === false) {
-            runCleanupStep("clear videoOwner", () => {
-                AppState.videoOwner = null;
-            });
+            writeAppStateWithFallback("videoOwner", null, "clear videoOwner");
             runCleanupStep("showCameraState", () => showCameraState(false));
             runCleanupStep("webRtcManager.detachVideoStream", () => {
                 const webRtcManager = webRtcManagerIfActive();
@@ -3887,9 +3874,7 @@ async function startCameraCapture() {
         refreshDeviceListsSafely();
     } catch (err) {
         if (hasAttempt && isAttemptSuperseded("videoAttempt", attempt)) return;
-        runCleanupStep("clear videoOwner", () => {
-            AppState.videoOwner = null;
-        });
+        writeAppStateWithFallback("videoOwner", null, "clear videoOwner");
         console.error("Failed to start camera:", err);
         runCleanupStep("camera.stopWebcam", () => {
             const activeCamera = cameraRead
@@ -3964,9 +3949,7 @@ async function startScreenCapture() {
         }
     } catch (err) {
         if (hasAttempt && isAttemptSuperseded("videoAttempt", attempt)) return;
-        runCleanupStep("clear videoOwner", () => {
-            AppState.videoOwner = null;
-        });
+        writeAppStateWithFallback("videoOwner", null, "clear videoOwner");
         console.error("Failed to attach screen share:", err);
         runCleanupStep("screen.stopCapture", () => {
             const stopCapture = screen?.stopCapture;
@@ -4012,13 +3995,11 @@ function stopSendingVideoTrack(track, source) {
     // Only invalidate the current videoAttempt if this source actually claimed
     // ownership: an already-ended screen pick before startScreenCapture()
     // claims videoAttempt must not cancel a camera start in flight.
-    if (!source || readProp(AppState, "videoOwner") === source) {
+    if (!source || readAppStateWithFallback("videoOwner", null) === source) {
         runCleanupStep("increment videoAttempt", () => {
             AppState.videoAttempt++;
         });
-        runCleanupStep("clear videoOwner", () => {
-            AppState.videoOwner = null;
-        });
+        writeAppStateWithFallback("videoOwner", null, "clear videoOwner");
     }
     runCleanupStep("webRtcManager.detachVideoStream", () => {
         const webRtcManager = AppState.geminiLiveApi?.webRtcManager;
@@ -4036,9 +4017,7 @@ function cameraBtnClick() {
     runCleanupStep("increment videoAttempt", () => {
         AppState.videoAttempt++;
     });
-    runCleanupStep("clear videoOwner", () => {
-        AppState.videoOwner = null;
-    });
+    writeAppStateWithFallback("videoOwner", null, "clear videoOwner");
     runCleanupStep("webRtcManager.detachVideoStream", () => {
         const webRtcManager = webRtcManagerIfActive();
         const detachVideoStream = webRtcManager?.detachVideoStream;
@@ -4583,9 +4562,7 @@ function resetSessionResources(api) {
     runCleanupStep("increment videoAttempt", () => {
         AppState.videoAttempt++;
     });
-    runCleanupStep("clear videoOwner", () => {
-        AppState.videoOwner = null;
-    });
+    writeAppStateWithFallback("videoOwner", null, "clear videoOwner");
     runCleanupStep("liveVideoManager.stopWebcam", () => {
         const videoManager = AppState.liveVideoManager;
         const stopWebcam = videoManager?.stopWebcam;
@@ -4607,9 +4584,7 @@ function resetSessionResources(api) {
     runCleanupStep("reset connection-age", () => AppUI.setText("connection-age", "--"));
     runCleanupStep("hide turnBtnWrap", () => AppUI.setHidden("turnBtnWrap", true));
     // stopAudioInput() already cancelled any pending turn start.
-    runCleanupStep("clear userTurnActive", () => {
-        AppState.userTurnActive = false;
-    });
+    writeAppStateWithFallback("userTurnActive", false, "clear userTurnActive");
     runCleanupStep("setUserTurnActive", () => setUserTurnActive(false));
     runCleanupStep("closeTranscriptLine(input)", () => closeTranscriptLine("input"));
     runCleanupStep("closeTranscriptLine(output)", () => closeTranscriptLine("output"));
@@ -4805,7 +4780,7 @@ function connectBtnClick() {
             AppUI.getValue("endSensitivity")
         );
         api.setCustomVoice(readAppStateWithFallback("customVoiceBase64", ""));
-        const rawCustomAvatar = readProp(AppState, "customAvatar");
+        const rawCustomAvatar = readAppStateWithFallback("customAvatar", { image: "", mimeType: "image/png" });
         const customAvatar = isNonArrayObject(rawCustomAvatar) ? rawCustomAvatar : null;
         const avatarImage = customAvatar ? readProp(customAvatar, "image", "") : "";
         const avatarMimeType = customAvatar ? readProp(customAvatar, "mimeType", "image/png") : "image/png";
@@ -4813,7 +4788,7 @@ function connectBtnClick() {
             typeof avatarImage === "string" ? avatarImage : "",
             typeof avatarMimeType === "string" ? avatarMimeType : "image/png"
         );
-        api.setFunctionCall(AppState.functionCallDefinition);
+        api.setFunctionCall(readAppStateWithFallback("functionCallDefinition", null));
         api.toolBehavior = AppUI.getValue("toolBehavior", "BLOCKING");
         api.fcScheduling = AppUI.getValue("fcScheduling", "WHEN_IDLE");
         api.setProactiveVideo(AppUI.getChecked("proactiveVideo"));
