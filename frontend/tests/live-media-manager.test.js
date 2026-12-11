@@ -32427,3 +32427,723 @@ test("LiveAudioInputManager.connectMicrophone() re-checks generation and disconn
         assert.equal(env.contexts[0].closed, 1);
     }
 });
+
+test("LiveFrameSource._attach(), startSendingFrames(), and MicLevelMeter.start() re-check ownership across re-entrant callbacks", async () => {
+    const makeTrack = (opts = {}) => {
+        const track = {
+            kind: "video",
+            readyState: "live",
+            stopped: 0,
+            addEventListener(type, fn) {
+                if (typeof opts.onAddEventListener === "function") {
+                    opts.onAddEventListener(type, fn, track);
+                }
+            },
+            stop() {
+                this.stopped++;
+                this.readyState = "ended";
+            },
+        };
+        return track;
+    };
+    const makeStream = (...tracks) => ({
+        getTracks: () => tracks,
+        getVideoTracks: () => tracks,
+    });
+
+    // --- 1. LiveFrameSource.startSendingFrames() ---
+
+    // 1a. this.interval getter, this.intervalMs getter, and this.intervalMs setter calling _detach()
+    //     must abort before arming setInterval().
+    for (const hook of ["interval-get", "intervalMs-get", "intervalMs-set"]) {
+        const scheduled = [];
+        const cleared = [];
+        let nextId = 1;
+        const { LiveVideoManager } = loadScript("live-media-manager.js", ["LiveVideoManager"], {
+            setInterval: (fn) => {
+                const id = nextId++;
+                scheduled.push({ id, fn });
+                return id;
+            },
+            clearInterval: (id) => cleared.push(id),
+            console: { log() {}, warn() {}, error() {} },
+        });
+        const preview = { srcObject: null };
+        const cam = new LiveVideoManager(preview, null);
+        const track = makeTrack();
+        const stream = makeStream(track);
+        assert.equal(cam._attach(stream, false), true);
+        let fired = false;
+        if (hook === "interval-get") {
+            let val = null;
+            Object.defineProperty(cam, "interval", {
+                configurable: true,
+                get() {
+                    if (!fired) {
+                        fired = true;
+                        cam._detach();
+                    }
+                    return val;
+                },
+                set(v) {
+                    val = v;
+                },
+            });
+        } else {
+            let ms = 5000;
+            Object.defineProperty(cam, "intervalMs", {
+                configurable: true,
+                get() {
+                    if (hook === "intervalMs-get" && !fired) {
+                        fired = true;
+                        cam._detach();
+                    }
+                    return ms;
+                },
+                set(v) {
+                    ms = v;
+                    if (hook === "intervalMs-set" && !fired) {
+                        fired = true;
+                        cam._detach();
+                    }
+                },
+            });
+        }
+        cam.startSendingFrames();
+        assert.equal(cam.stream, null, `${hook}: stream detached`);
+        assert.equal(cam.interval, null, `${hook}: interval stays null`);
+        assert.equal(preview.srcObject, null, `${hook}: preview cleared`);
+        assert.equal(track.stopped, 1, `${hook}: track stopped once`);
+        assert.equal(scheduled.length, 0, `${hook}: no interval scheduled`);
+        assert.deepEqual(cleared, [], `${hook}: no clearInterval needed`);
+    }
+
+    // 1b. setInterval() synchronously calling _detach() (including timer ID 0) or re-entrant startSendingFrames()
+    //     cancels the superseded timer and does not store it on the detached/superseded source.
+    for (const firstId of [0, 7]) {
+        const cleared = [];
+        let nextId = firstId;
+        const { LiveVideoManager } = loadScript("live-media-manager.js", ["LiveVideoManager"], {
+            setInterval: () => {
+                const id = nextId++;
+                cam._detach();
+                return id;
+            },
+            clearInterval: (id) => cleared.push(id),
+            console: { log() {}, warn() {}, error() {} },
+        });
+        const preview = { srcObject: null };
+        const cam = new LiveVideoManager(preview, null);
+        const track = makeTrack();
+        assert.equal(cam._attach(makeStream(track), true), false);
+        assert.equal(cam.stream, null);
+        assert.equal(cam.interval, null);
+        assert.equal(preview.srcObject, null);
+        assert.equal(track.stopped, 1);
+        assert.deepEqual(cleared, [firstId]);
+    }
+    {
+        const cleared = [];
+        let calls = 0;
+        const { LiveVideoManager } = loadScript("live-media-manager.js", ["LiveVideoManager"], {
+            setInterval: () => {
+                calls++;
+                if (calls === 1) {
+                    cam.startSendingFrames();
+                    return 10;
+                }
+                return 20;
+            },
+            clearInterval: (id) => cleared.push(id),
+            console: { log() {}, warn() {}, error() {} },
+        });
+        const cam = new LiveVideoManager(null, null);
+        const track = makeTrack();
+        assert.equal(cam._attach(makeStream(track), true), true);
+        assert.equal(cam.interval, 20);
+        assert.deepEqual(cleared, [10]);
+        cam._detach();
+        assert.deepEqual(cleared, [10, 20]);
+    }
+
+    // 1c. this.interval setter calling _detach() BEFORE vs AFTER storing nextInterval
+    //     (both non-throwing and throwing, including timer ID 0) rolls back without double-clearing.
+    for (const mode of [
+        { order: "before", shouldThrow: false, timerId: 0 },
+        { order: "before", shouldThrow: true, timerId: 11 },
+        { order: "after", shouldThrow: false, timerId: 0 },
+        { order: "after", shouldThrow: true, timerId: 12 },
+    ]) {
+        const cleared = [];
+        const { LiveVideoManager } = loadScript("live-media-manager.js", ["LiveVideoManager"], {
+            setInterval: () => mode.timerId,
+            clearInterval: (id) => cleared.push(id),
+            console: { log() {}, warn() {}, error() {} },
+        });
+        const cam = new LiveVideoManager(null, null);
+        const track = makeTrack();
+        let storedInterval = null;
+        let tripped = false;
+        Object.defineProperty(cam, "interval", {
+            configurable: true,
+            get() {
+                return storedInterval;
+            },
+            set(v) {
+                if (v !== null && !tripped) {
+                    tripped = true;
+                    if (mode.order === "before") {
+                        cam._detach();
+                        storedInterval = v;
+                    } else {
+                        storedInterval = v;
+                        cam._detach();
+                    }
+                    if (mode.shouldThrow) {
+                        throw new Error("interval setter boom");
+                    }
+                    return;
+                }
+                storedInterval = v;
+            },
+        });
+        if (mode.shouldThrow) {
+            assert.throws(() => cam._attach(makeStream(track), true), /interval setter boom/);
+        } else {
+            assert.equal(cam._attach(makeStream(track), true), false);
+        }
+        assert.equal(cam.stream, null, `${JSON.stringify(mode)}: stream cleared`);
+        assert.equal(storedInterval, null, `${JSON.stringify(mode)}: interval cleared`);
+        assert.equal(track.stopped, 1, `${JSON.stringify(mode)}: track stopped once`);
+        assert.deepEqual(cleared, [mode.timerId], `${JSON.stringify(mode)}: interval cleared once`);
+    }
+
+    // 1d. this.interval setter storing nextInterval, calling _detach() + _attach(stream2, true)
+    //     preserves stream2 and its replacement interval without double-clearing nextInterval.
+    for (const shouldThrow of [false, true]) {
+        const cleared = [];
+        let nextId = 30;
+        const { LiveVideoManager } = loadScript("live-media-manager.js", ["LiveVideoManager"], {
+            setInterval: () => nextId++,
+            clearInterval: (id) => cleared.push(id),
+            console: { log() {}, warn() {}, error() {} },
+        });
+        const preview = { srcObject: null };
+        const cam = new LiveVideoManager(preview, null);
+        const track1 = makeTrack();
+        const track2 = makeTrack();
+        const stream1 = makeStream(track1);
+        const stream2 = makeStream(track2);
+        let storedInterval = null;
+        let replaced = false;
+        Object.defineProperty(cam, "interval", {
+            configurable: true,
+            get() {
+                return storedInterval;
+            },
+            set(v) {
+                storedInterval = v;
+                if (v === 30 && !replaced) {
+                    replaced = true;
+                    cam._detach();
+                    assert.equal(cam._attach(stream2, true), true);
+                    if (shouldThrow) {
+                        throw new Error("replace interval boom");
+                    }
+                }
+            },
+        });
+        if (shouldThrow) {
+            assert.throws(() => cam._attach(stream1, true), /replace interval boom/);
+        } else {
+            assert.equal(cam._attach(stream1, true), false);
+        }
+        assert.equal(cam.stream, stream2);
+        assert.equal(preview.srcObject, stream2);
+        assert.equal(storedInterval, 31);
+        assert.equal(track1.stopped, 1);
+        assert.equal(track2.stopped, 0);
+        assert.deepEqual(cleared, [30]);
+    }
+
+    // --- 2. LiveFrameSource._attach() ---
+
+    // 2a. onTrackEnded() firing "ended" synchronously (single track, two tracks, and via startWebcam)
+    //     detaches once, calls onEnded once, stops stream once, and returns false.
+    {
+        const cleared = [];
+        let nextId = 1;
+        const endedEvents = [];
+        const t1 = makeTrack({
+            onAddEventListener(type, fn) {
+                if (type === "ended") fn();
+            },
+        });
+        const t2 = makeTrack({
+            onAddEventListener(type, fn) {
+                if (type === "ended") fn();
+            },
+        });
+        const stream = makeStream(t1, t2);
+        const { LiveVideoManager } = loadScript("live-media-manager.js", ["LiveVideoManager"], {
+            navigator: {
+                mediaDevices: {
+                    getUserMedia: async () => stream,
+                },
+            },
+            setInterval: () => nextId++,
+            clearInterval: (id) => cleared.push(id),
+            console: { log() {}, warn() {}, error() {} },
+        });
+        const preview = { srcObject: null };
+        const cam = new LiveVideoManager(preview, null);
+        cam.onEnded = (track) => endedEvents.push(track);
+        assert.equal(await cam.startWebcam({ sendFrames: true }), false);
+        assert.equal(cam.stream, null);
+        assert.equal(cam.interval, null);
+        assert.equal(preview.srcObject, null);
+        assert.equal(t1.stopped, 1);
+        assert.equal(t2.stopped, 1);
+        assert.deepEqual(cleared, [1]);
+        assert.deepEqual(endedEvents, [t1]);
+    }
+
+    // 2b. Synchronous "ended" whose onEnded callback calls _attach(stream2, true)
+    //     preserves stream2 and returns false for stream1.
+    {
+        const cleared = [];
+        let nextId = 1;
+        const { LiveVideoManager } = loadScript("live-media-manager.js", ["LiveVideoManager"], {
+            setInterval: () => nextId++,
+            clearInterval: (id) => cleared.push(id),
+            console: { log() {}, warn() {}, error() {} },
+        });
+        const preview = { srcObject: null };
+        const cam = new LiveVideoManager(preview, null);
+        const t1 = makeTrack({
+            onAddEventListener(type, fn) {
+                if (type === "ended") fn();
+            },
+        });
+        const t2 = makeTrack();
+        const stream1 = makeStream(t1);
+        const stream2 = makeStream(t2);
+        cam.onEnded = () => {
+            assert.equal(cam._attach(stream2, true), true);
+        };
+        assert.equal(cam._attach(stream1, true), false);
+        assert.equal(cam.stream, stream2);
+        assert.equal(preview.srcObject, stream2);
+        assert.equal(cam.interval, 2);
+        assert.equal(t1.stopped, 1);
+        assert.equal(t2.stopped, 0);
+        assert.deepEqual(cleared, [1]);
+    }
+
+    // 2c. Synchronous _detach() during this.stream setter, previewVideoElement getter, or srcObject setter
+    //     cleans up stream1 once, skips startSendingFrames()/onTrackEnded(), and returns false.
+    for (const point of ["stream-set-before", "stream-set-after", "preview-get", "srcObject-set-before"]) {
+        const scheduled = [];
+        let addListenerCalls = 0;
+        const { LiveVideoManager } = loadScript("live-media-manager.js", ["LiveVideoManager"], {
+            setInterval: (fn) => {
+                scheduled.push(fn);
+                return scheduled.length;
+            },
+            clearInterval() {},
+            console: { log() {}, warn() {}, error() {} },
+        });
+        let storedSrc = null;
+        const preview = {};
+        Object.defineProperty(preview, "srcObject", {
+            configurable: true,
+            get() {
+                return storedSrc;
+            },
+            set(v) {
+                if (point === "srcObject-set-before" && v !== null) {
+                    cam._detach();
+                }
+                storedSrc = v;
+            },
+        });
+        const cam = new LiveVideoManager(preview, null);
+        if (point === "stream-set-before" || point === "stream-set-after") {
+            let storedStream = null;
+            let fired = false;
+            Object.defineProperty(cam, "stream", {
+                configurable: true,
+                get() {
+                    return storedStream;
+                },
+                set(v) {
+                    if (v !== null && !fired) {
+                        fired = true;
+                        if (point === "stream-set-before") {
+                            cam._detach();
+                            storedStream = v;
+                        } else {
+                            storedStream = v;
+                            cam._detach();
+                        }
+                        return;
+                    }
+                    storedStream = v;
+                },
+            });
+        } else if (point === "preview-get") {
+            let fired = false;
+            Object.defineProperty(cam, "previewVideoElement", {
+                configurable: true,
+                get() {
+                    if (!fired) {
+                        fired = true;
+                        cam._detach();
+                    }
+                    return preview;
+                },
+            });
+        }
+        const track = makeTrack({
+            onAddEventListener() {
+                addListenerCalls++;
+            },
+        });
+        assert.equal(cam._attach(makeStream(track), true), false, `${point}: returns false`);
+        assert.equal(cam.stream, null, `${point}: stream cleared`);
+        assert.equal(storedSrc, null, `${point}: preview cleared`);
+        assert.equal(track.stopped, 1, `${point}: track stopped once`);
+        assert.equal(scheduled.length, 0, `${point}: no interval scheduled`);
+        assert.equal(addListenerCalls, 0, `${point}: onTrackEnded skipped`);
+    }
+
+    // 2d. Synchronous "ended" on track 1 followed by track 2 addEventListener throw does not double-stop tracks;
+    //     direct this.stream = null / replacement during onTrackEnded() returns false without clobbering replacement.
+    {
+        const { LiveVideoManager } = loadScript("live-media-manager.js", ["LiveVideoManager"], {
+            console: { log() {}, warn() {}, error() {} },
+        });
+        const cam = new LiveVideoManager(null, null);
+        const t1 = makeTrack({
+            onAddEventListener(type, fn) {
+                if (type === "ended") fn();
+            },
+        });
+        const t2 = makeTrack({
+            onAddEventListener() {
+                throw new Error("track2 addEventListener boom");
+            },
+        });
+        assert.throws(() => cam._attach(makeStream(t1, t2), false), /track2 addEventListener boom/);
+        assert.equal(t1.stopped, 1);
+        assert.equal(t2.stopped, 1);
+    }
+    {
+        const { LiveVideoManager } = loadScript("live-media-manager.js", ["LiveVideoManager"], {
+            setInterval: () => 5,
+            clearInterval: (id) => cleared.push(id),
+            console: { log() {}, warn() {}, error() {} },
+        });
+        const cleared = [];
+        const preview = { srcObject: null };
+        const cam = new LiveVideoManager(preview, null);
+        const t1 = makeTrack({
+            onAddEventListener() {
+                cam.stream = null;
+            },
+        });
+        assert.equal(cam._attach(makeStream(t1), true), false);
+        assert.equal(cam.stream, null);
+        assert.equal(cam.interval, null);
+        assert.equal(preview.srcObject, null);
+        assert.equal(t1.stopped, 1);
+        assert.deepEqual(cleared, [5]);
+    }
+    {
+        const { LiveVideoManager } = loadScript("live-media-manager.js", ["LiveVideoManager"], {
+            console: { log() {}, warn() {}, error() {} },
+        });
+        const preview = { srcObject: null };
+        const cam = new LiveVideoManager(preview, null);
+        const t2 = makeTrack();
+        const stream2 = makeStream(t2);
+        const t1 = makeTrack({
+            onAddEventListener() {
+                cam.stream = stream2;
+                preview.srcObject = stream2;
+            },
+        });
+        assert.equal(cam._attach(makeStream(t1), false), false);
+        assert.equal(cam.stream, stream2);
+        assert.equal(preview.srcObject, stream2);
+        assert.equal(t1.stopped, 1);
+        assert.equal(t2.stopped, 0);
+    }
+
+    // --- 3. MicLevelMeter.start() and onFrame() ---
+
+    const makeMeterEnv = ({ firstFrameId = 1, onRaf, onCtor } = {}) => {
+        let nextFrameId = firstFrameId;
+        const scheduled = [];
+        const cancelled = [];
+        const contexts = [];
+        class FakeAudioContext {
+            constructor() {
+                this.id = contexts.length + 1;
+                this.state = "running";
+                this.closed = 0;
+                contexts.push(this);
+                if (typeof onCtor === "function") onCtor(this);
+            }
+            createAnalyser() {
+                return {
+                    fftSize: 512,
+                    getFloatTimeDomainData(buf) {
+                        buf.fill(0.1);
+                    },
+                };
+            }
+            createMediaStreamSource() {
+                return { connect() {} };
+            }
+            close() {
+                this.closed++;
+                this.state = "closed";
+                return Promise.resolve();
+            }
+        }
+        const { MicLevelMeter } = loadScript("live-media-manager.js", ["MicLevelMeter"], {
+            AudioContext: FakeAudioContext,
+            requestAnimationFrame: (fn) => {
+                const id = nextFrameId++;
+                scheduled.push({ id, fn });
+                if (typeof onRaf === "function") onRaf(id, fn);
+                return id;
+            },
+            cancelAnimationFrame: (id) => cancelled.push(id),
+            console: { log() {}, warn() {}, error() {} },
+        });
+        return { MicLevelMeter, scheduled, cancelled, contexts };
+    };
+
+    // 3a. requestAnimationFrame() synchronously calling stop() (initial tick and later onFrame tick,
+    //     including frame ID 0) cancels frame once and leaves context/frame null.
+    for (const firstFrameId of [0, 4]) {
+        let meter;
+        const env = makeMeterEnv({
+            firstFrameId,
+            onRaf() {
+                meter.stop();
+            },
+        });
+        const levels = [];
+        meter = new env.MicLevelMeter((lvl) => levels.push(lvl));
+        meter.start({});
+        assert.equal(meter.context, null);
+        assert.equal(meter.frame, null);
+        assert.equal(env.contexts[0].closed, 1);
+        assert.equal(env.scheduled.length, 1);
+        assert.deepEqual(env.cancelled, [firstFrameId]);
+        assert.equal(levels.at(-1), 0);
+    }
+    {
+        let meter;
+        let stopOnSecond = false;
+        const env = makeMeterEnv({
+            firstFrameId: 10,
+            onRaf(id) {
+                if (stopOnSecond && id === 11) {
+                    meter.stop();
+                }
+            },
+        });
+        meter = new env.MicLevelMeter(() => {});
+        meter.start({});
+        assert.equal(meter.frame, 10);
+        stopOnSecond = true;
+        env.scheduled[0].fn();
+        assert.equal(meter.context, null);
+        assert.equal(meter.frame, null);
+        assert.equal(env.contexts[0].closed, 1);
+        assert.deepEqual(env.cancelled, [11]);
+    }
+
+    // 3b. requestAnimationFrame() synchronously calling start(stream2) preserves stream2 and cancels only frame 1.
+    {
+        let meter;
+        let restarted = false;
+        const env = makeMeterEnv({
+            firstFrameId: 1,
+            onRaf() {
+                if (!restarted) {
+                    restarted = true;
+                    meter.start({});
+                }
+            },
+        });
+        meter = new env.MicLevelMeter(() => {});
+        meter.start({});
+        assert.equal(meter.context, env.contexts[1]);
+        assert.equal(meter.frame, 2);
+        assert.equal(env.contexts[0].closed, 1);
+        assert.equal(env.contexts[1].closed, 0);
+        assert.deepEqual(env.cancelled, [1]);
+    }
+
+    // 3c. this.frame setter calling stop() BEFORE vs AFTER storing frame (both non-throwing and throwing,
+    //     including frame ID 0) rolls back without double-cancelling or emitting duplicate onLevel(0).
+    for (const mode of [
+        { order: "before", shouldThrow: false, frameId: 0 },
+        { order: "before", shouldThrow: true, frameId: 21 },
+        { order: "after", shouldThrow: false, frameId: 0 },
+        { order: "after", shouldThrow: true, frameId: 22 },
+    ]) {
+        const env = makeMeterEnv({ firstFrameId: mode.frameId });
+        const levels = [];
+        const meter = new env.MicLevelMeter((lvl) => levels.push(lvl));
+        let storedFrame = null;
+        let tripped = false;
+        Object.defineProperty(meter, "frame", {
+            configurable: true,
+            get() {
+                return storedFrame;
+            },
+            set(v) {
+                if (v !== null && !tripped) {
+                    tripped = true;
+                    if (mode.order === "before") {
+                        meter.stop();
+                        storedFrame = v;
+                    } else {
+                        storedFrame = v;
+                        meter.stop();
+                    }
+                    if (mode.shouldThrow) {
+                        throw new Error("frame setter stop boom");
+                    }
+                    return;
+                }
+                storedFrame = v;
+            },
+        });
+        if (mode.shouldThrow) {
+            assert.throws(() => meter.start({}), /frame setter stop boom/);
+        } else {
+            meter.start({});
+        }
+        assert.equal(meter.context, null, `${JSON.stringify(mode)}: context cleared`);
+        assert.equal(storedFrame, null, `${JSON.stringify(mode)}: frame cleared`);
+        assert.equal(env.contexts[0].closed, 1, `${JSON.stringify(mode)}: context closed once`);
+        assert.deepEqual(env.cancelled, [mode.frameId], `${JSON.stringify(mode)}: frame cancelled once`);
+        // Initial stop() emits 0, initial tick emits >0, re-entrant stop() emits 0 once (no duplicate 0).
+        assert.equal(
+            levels.filter((lvl) => lvl === 0).length,
+            2,
+            `${JSON.stringify(mode)}: no duplicate onLevel(0)`
+        );
+    }
+
+    // 3d. this.frame setter storing frame and calling start(stream2) preserves stream2 without double-cancelling.
+    {
+        const env = makeMeterEnv({ firstFrameId: 30 });
+        const meter = new env.MicLevelMeter(() => {});
+        let storedFrame = null;
+        let restarted = false;
+        Object.defineProperty(meter, "frame", {
+            configurable: true,
+            get() {
+                return storedFrame;
+            },
+            set(v) {
+                storedFrame = v;
+                if (v === 30 && !restarted) {
+                    restarted = true;
+                    meter.start({});
+                }
+            },
+        });
+        meter.start({});
+        assert.equal(meter.context, env.contexts[1]);
+        assert.equal(storedFrame, 31);
+        assert.equal(env.contexts[0].closed, 1);
+        assert.equal(env.contexts[1].closed, 0);
+        assert.deepEqual(env.cancelled, [30]);
+    }
+
+    // 3e. new AudioContext() or this.context setter calling stop() (before or after storing)
+    //     closes context once and schedules zero animation frames.
+    {
+        let meter;
+        const env = makeMeterEnv({
+            onCtor() {
+                meter.stop();
+            },
+        });
+        meter = new env.MicLevelMeter(() => {});
+        meter.start({});
+        assert.equal(meter.context, null);
+        assert.equal(meter.frame, null);
+        assert.equal(env.contexts[0].closed, 1);
+        assert.equal(env.scheduled.length, 0);
+    }
+    for (const order of ["before", "after"]) {
+        const env = makeMeterEnv();
+        const meter = new env.MicLevelMeter(() => {});
+        let storedCtx = null;
+        let tripped = false;
+        Object.defineProperty(meter, "context", {
+            configurable: true,
+            get() {
+                return storedCtx;
+            },
+            set(v) {
+                if (v !== null && !tripped) {
+                    tripped = true;
+                    if (order === "before") {
+                        meter.stop();
+                        storedCtx = v;
+                    } else {
+                        storedCtx = v;
+                        meter.stop();
+                    }
+                    return;
+                }
+                storedCtx = v;
+            },
+        });
+        meter.start({});
+        assert.equal(storedCtx, null, `context ${order}: cleared`);
+        assert.equal(env.contexts[0].closed, 1, `context ${order}: closed once`);
+        assert.equal(env.scheduled.length, 0, `context ${order}: no rAF scheduled`);
+    }
+
+    // 3f. requestAnimationFrame() or this.frame setter externally closing context rolls back frame and stops meter.
+    for (const where of ["raf", "frame-set"]) {
+        const env = makeMeterEnv({
+            firstFrameId: 40,
+            onRaf() {
+                if (where === "raf") env.contexts[0].state = "closed";
+            },
+        });
+        const levels = [];
+        const meter = new env.MicLevelMeter((lvl) => levels.push(lvl));
+        if (where === "frame-set") {
+            let storedFrame = null;
+            Object.defineProperty(meter, "frame", {
+                configurable: true,
+                get() {
+                    return storedFrame;
+                },
+                set(v) {
+                    storedFrame = v;
+                    if (v !== null) env.contexts[0].state = "closed";
+                },
+            });
+        }
+        meter.start({});
+        assert.equal(meter.context, null, `${where}: context cleared`);
+        assert.equal(meter.frame, null, `${where}: frame cleared`);
+        assert.deepEqual(env.cancelled, [40], `${where}: frame cancelled once`);
+        assert.equal(levels.at(-1), 0, `${where}: emitted 0 on stop`);
+    }
+});

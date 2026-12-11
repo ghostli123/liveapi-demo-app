@@ -2391,6 +2391,36 @@ class LiveAudioInputManager {
 const stoppingMicLevelMeters = new WeakSet();
 
 /**
+ * Counts stop() runs per MicLevelMeter so start() and runTick() can detect
+ * re-entrant stop() calls across AudioContext construction, context wiring,
+ * requestAnimationFrame(), and frame assignment.
+ * @type {WeakMap<object, number>}
+ */
+const micLevelMeterStopCounts = new WeakMap();
+
+/**
+ * Counts requestAnimationFrame() arming entries per MicLevelMeter so a nested
+ * tick/restart supersedes the outer arming attempt even if clearing an older
+ * `this.frame` failed on entry.
+ * @type {WeakMap<object, number>}
+ */
+const micLevelMeterFrameArmCounts = new WeakMap();
+
+/**
+ * Tracks AudioContext instances already closed by MicLevelMeter.stop() so
+ * superseded start() rollbacks do not close the same context twice.
+ * @type {WeakSet<object>}
+ */
+const closedMicLevelContexts = new WeakSet();
+
+/**
+ * Tracks active MicLevelMeter requestAnimationFrame() arming frames so
+ * rollback knows which handles prototype stop() already cancelled.
+ * @type {Array<{ meter: MicLevelMeter, cancelledFrames: Set<unknown> }>}
+ */
+const activeMicLevelFrameArms = [];
+
+/**
  * Runs MicLevelMeter.stop() in isolation, falling back to the prototype method
  * if the property getter throws, is not a function, or throws during execution
  * (without double-running when the prototype itself ran).
@@ -2399,6 +2429,7 @@ const stoppingMicLevelMeters = new WeakSet();
  */
 function runMicLevelMeterStop(meter) {
     const fallback = MicLevelMeter.prototype.stop;
+    const beforeStopCount = micLevelMeterStopCounts.get(meter) || 0;
     /** @type {unknown} */
     let called = null;
     try {
@@ -2408,6 +2439,9 @@ function runMicLevelMeterStop(meter) {
         }
         called = method;
         method.call(meter);
+        if ((micLevelMeterStopCounts.get(meter) || 0) === beforeStopCount) {
+            micLevelMeterStopCounts.set(meter, beforeStopCount + 1);
+        }
         return true;
     } catch {
         if (called !== fallback && typeof fallback === "function") {
@@ -2445,6 +2479,7 @@ class MicLevelMeter {
         const generation = ++this.generation;
         runMicLevelMeterStop(this);
         if (!stream || this.generation !== generation) return;
+        const startStopCount = micLevelMeterStopCounts.get(this) || 0;
         /** @type {AudioContext | null} */
         let createdContext = null;
         try {
@@ -2453,6 +2488,10 @@ class MicLevelMeter {
                 throw new Error("AudioContext is not supported in this browser");
             }
             const context = new AudioContextCtor();
+            if (this.generation !== generation || (micLevelMeterStopCounts.get(this) || 0) !== startStopCount) {
+                closeAudioContext(context);
+                return;
+            }
             createdContext = context;
             this.context = context;
             // Created after awaiting getUserMedia, i.e. possibly without a user
@@ -2467,8 +2506,17 @@ class MicLevelMeter {
                     // Best effort; the meter still reads silence if resume is blocked.
                 }
             }
-            if (this.context !== context) {
-                closeAudioContext(context);
+            const stoppedDuringSetup = (micLevelMeterStopCounts.get(this) || 0) !== startStopCount;
+            const currentContext = this.context;
+            if (stoppedDuringSetup || currentContext !== context) {
+                if (currentContext === context) {
+                    writeTeardownField(() => {
+                        this.context = null;
+                    });
+                }
+                if (!closedMicLevelContexts.has(context)) {
+                    closeAudioContext(context);
+                }
                 return;
             }
             const analyser = context.createAnalyser();
@@ -2476,7 +2524,7 @@ class MicLevelMeter {
             context.createMediaStreamSource(stream).connect(analyser);
             const samples = new Float32Array(analyser.fftSize);
             const runTick = () => {
-                if (this.context !== context) return;
+                if ((micLevelMeterStopCounts.get(this) || 0) !== startStopCount || this.context !== context) return;
                 if (readAudioContextState(context) === "closed") {
                     runMicLevelMeterStop(this);
                     return;
@@ -2488,29 +2536,100 @@ class MicLevelMeter {
                 // and a linear scale pins loud microphones at the top.
                 const dbfs = 10 * Math.log10(sum / samples.length + 1e-12);
                 this._emitLevel(Math.min(1, Math.max(0, (dbfs + 60) / 60)));
-                if (this.context === context) {
+                if ((micLevelMeterStopCounts.get(this) || 0) === startStopCount && this.context === context) {
                     if (readAudioContextState(context) === "closed") {
                         runMicLevelMeterStop(this);
                     } else {
-                        const frame = requestAnimationFrame(onFrame);
+                        const armCount = (micLevelMeterFrameArmCounts.get(this) || 0) + 1;
+                        micLevelMeterFrameArmCounts.set(this, armCount);
+                        /** @type {{ meter: MicLevelMeter, cancelledFrames: Set<unknown> }} */
+                        const armRecord = { meter: this, cancelledFrames: new Set() };
+                        activeMicLevelFrameArms.push(armRecord);
+                        const rollbackFrame = (targetFrame) => {
+                            const alreadyCancelled = armRecord.cancelledFrames.has(targetFrame);
+                            const frameState = readOwnedFieldState(
+                                () => /** @type {unknown} */ (this.frame),
+                                targetFrame
+                            );
+                            const ctxState = readOwnedFieldState(() => this.context, context);
+                            const supersededByArm = (micLevelMeterFrameArmCounts.get(this) || 0) !== armCount;
+                            if (
+                                frameState === "match" ||
+                                (frameState === "unreadable" &&
+                                    ctxState !== "replaced" &&
+                                    !supersededByArm &&
+                                    !alreadyCancelled)
+                            ) {
+                                writeTeardownField(() => {
+                                    this.frame = null;
+                                });
+                            }
+                            if (!alreadyCancelled) {
+                                cancelAnimationFrameQuietly(targetFrame);
+                            }
+                        };
                         try {
-                            this.frame = frame;
-                        } catch (error) {
-                            clearOwnedMediaField(this, "frame", frame, () => {
-                                try {
-                                    const currentContext = this.context;
-                                    return !currentContext || currentContext === context;
-                                } catch {
-                                    return true;
+                            const frame = requestAnimationFrame(onFrame);
+                            let stillOwned = false;
+                            try {
+                                stillOwned =
+                                    (micLevelMeterStopCounts.get(this) || 0) === startStopCount &&
+                                    (micLevelMeterFrameArmCounts.get(this) || 0) === armCount &&
+                                    this.context === context &&
+                                    readAudioContextState(context) !== "closed";
+                            } catch (error) {
+                                cancelAnimationFrameQuietly(frame);
+                                throw error;
+                            }
+                            if (!stillOwned) {
+                                cancelAnimationFrameQuietly(frame);
+                                if (
+                                    (micLevelMeterStopCounts.get(this) || 0) === startStopCount &&
+                                    (micLevelMeterFrameArmCounts.get(this) || 0) === armCount &&
+                                    readTeardownField(() => this.context) === context &&
+                                    readAudioContextState(context) === "closed"
+                                ) {
+                                    runMicLevelMeterStop(this);
                                 }
-                            });
-                            cancelAnimationFrameQuietly(frame);
-                            throw error;
+                                return;
+                            }
+                            try {
+                                this.frame = frame;
+                            } catch (error) {
+                                rollbackFrame(frame);
+                                throw error;
+                            }
+                            let ownedAfterAssign = false;
+                            try {
+                                ownedAfterAssign =
+                                    (micLevelMeterStopCounts.get(this) || 0) === startStopCount &&
+                                    (micLevelMeterFrameArmCounts.get(this) || 0) === armCount &&
+                                    this.context === context &&
+                                    readAudioContextState(context) !== "closed";
+                            } catch (error) {
+                                rollbackFrame(frame);
+                                throw error;
+                            }
+                            if (!ownedAfterAssign) {
+                                rollbackFrame(frame);
+                                if (
+                                    (micLevelMeterStopCounts.get(this) || 0) === startStopCount &&
+                                    (micLevelMeterFrameArmCounts.get(this) || 0) === armCount &&
+                                    readTeardownField(() => this.context) === context &&
+                                    readAudioContextState(context) === "closed"
+                                ) {
+                                    runMicLevelMeterStop(this);
+                                }
+                            }
+                        } finally {
+                            const idx = activeMicLevelFrameArms.lastIndexOf(armRecord);
+                            if (idx !== -1) activeMicLevelFrameArms.splice(idx, 1);
                         }
                     }
                 }
             };
             const onFrame = () => {
+                if ((micLevelMeterStopCounts.get(this) || 0) !== startStopCount) return;
                 let currentContext;
                 try {
                     currentContext = this.context;
@@ -2530,13 +2649,16 @@ class MicLevelMeter {
                     console.error("Error in MicLevelMeter tick:", error);
                     let stillCurrent;
                     try {
-                        stillCurrent = this.context === context;
+                        stillCurrent =
+                            (micLevelMeterStopCounts.get(this) || 0) === startStopCount && this.context === context;
                     } catch {
-                        stillCurrent = true;
+                        stillCurrent = (micLevelMeterStopCounts.get(this) || 0) === startStopCount;
                     }
                     if (stillCurrent) {
                         runMicLevelMeterStop(this);
-                        closeAudioContext(context);
+                        if (!closedMicLevelContexts.has(context)) {
+                            closeAudioContext(context);
+                        }
                     }
                 }
             };
@@ -2552,7 +2674,8 @@ class MicLevelMeter {
             } catch {
                 // Treat unreadable generation as non-current; still close local context below.
             }
-            if (isCurrentGeneration) {
+            const stoppedSinceStart = (micLevelMeterStopCounts.get(this) || 0) !== startStopCount;
+            if (isCurrentGeneration && !stoppedSinceStart) {
                 try {
                     contextOwnedByStop = Boolean(createdContext && this.context === createdContext);
                 } catch {
@@ -2564,17 +2687,28 @@ class MicLevelMeter {
             }
             if (createdContext && !contextOwnedByStop) {
                 clearOwnedMediaField(this, "context", createdContext, () => !generationReplaced);
-                closeAudioContext(createdContext);
+                if (!closedMicLevelContexts.has(createdContext)) {
+                    closeAudioContext(createdContext);
+                }
             }
             throw error;
         }
     }
 
     stop() {
+        const nextStopCount = (micLevelMeterStopCounts.get(this) || 0) + 1;
+        micLevelMeterStopCounts.set(this, nextStopCount);
         const frame = readTeardownField(() => /** @type {unknown} */ (this.frame));
         writeTeardownField(() => {
             this.frame = null;
         });
+        if (frame !== null && frame !== undefined) {
+            for (const arm of activeMicLevelFrameArms) {
+                if (arm.meter === this) {
+                    arm.cancelledFrames.add(frame);
+                }
+            }
+        }
         cancelAnimationFrameQuietly(frame);
         /** @type {AudioContext | null} */
         let context = null;
@@ -2590,6 +2724,7 @@ class MicLevelMeter {
             });
         }
         if (context) {
+            if (isWeakKey(context)) closedMicLevelContexts.add(context);
             closeAudioContext(context);
         }
         if (stoppingMicLevelMeters.has(this) || readTeardownField(() => this.stopping)) return;
@@ -2643,6 +2778,43 @@ const FRAME_JPEG_QUALITY = 0.8;
 
 /** @type {Array<{ source: LiveFrameSource, outcome: FrameSourceDetachOutcome }>} */
 const activeFrameSourceDetaches = [];
+
+/**
+ * Counts _detach() runs per LiveFrameSource so _attach() and
+ * startSendingFrames() detect synchronous re-entrant detaches across
+ * callbacks without extra `this.stream` reads on the happy path.
+ * @type {WeakMap<object, number>}
+ */
+const frameSourceDetachCounts = new WeakMap();
+
+/**
+ * Counts _attach() runs per LiveFrameSource so an outer _attach() or
+ * startSendingFrames() detects synchronous replacement by a newer _attach().
+ * @type {WeakMap<object, number>}
+ */
+const frameSourceAttachCounts = new WeakMap();
+
+/**
+ * Counts startSendingFrames() timer-arming entries per LiveFrameSource so a
+ * nested startSendingFrames() supersedes the outer arming attempt.
+ * @type {WeakMap<object, number>}
+ */
+const frameSourceTimerArmCounts = new WeakMap();
+
+/**
+ * Tracks active LiveFrameSource.startSendingFrames() timer-arming frames so
+ * rollback knows which interval handles prototype _detach() already cleared.
+ * @type {Array<{ source: LiveFrameSource, clearedIntervals: Set<unknown> }>}
+ */
+const activeFrameSourceTimerArms = [];
+
+/**
+ * Tracks active LiveFrameSource._attach() calls so superseded/error cleanups
+ * avoid double-stopping streams or clearing previews that prototype _detach()
+ * already released.
+ * @type {Array<{ source: LiveFrameSource, stoppedStreams: Set<unknown>, clearedPreviews: Map<unknown, Set<unknown>> }>}
+ */
+const activeFrameSourceAttaches = [];
 
 /**
  * Clears `previewVideoElement.srcObject` if it still points to `stream`
@@ -2747,6 +2919,7 @@ function runFrameSourceAttach(source, stream, sendFrames, label) {
  */
 function runFrameSourceDetach(source, outcome = null) {
     const fallback = LiveFrameSource.prototype._detach;
+    const beforeDetachCount = frameSourceDetachCounts.get(source) || 0;
     /** @type {unknown} */
     let called = null;
     const record = outcome ? { source, outcome } : null;
@@ -2761,6 +2934,9 @@ function runFrameSourceDetach(source, outcome = null) {
             }
             called = method;
             method.call(source);
+            if ((frameSourceDetachCounts.get(source) || 0) === beforeDetachCount) {
+                frameSourceDetachCounts.set(source, beforeDetachCount + 1);
+            }
             return true;
         } catch {
             if (called !== fallback && typeof fallback === "function") {
@@ -2816,7 +2992,8 @@ class LiveFrameSource {
 
     /**
      * Shows `stream` in the preview and, if asked, starts sending frames.
-     * @returns {boolean} False if a video track was already ended and detached.
+     * @returns {boolean} False if a video track was already ended and detached,
+     *     or if the source was detached or replaced during attachment.
      */
     _attach(stream, sendFrames) {
         let videoTracks;
@@ -2834,26 +3011,83 @@ class LiveFrameSource {
             invokeMediaCallback(this, "onEnded", endedTrack);
             return false;
         }
+        const attachCount = (frameSourceAttachCounts.get(this) || 0) + 1;
+        frameSourceAttachCounts.set(this, attachCount);
+        const detachCount = frameSourceDetachCounts.get(this) || 0;
+        const isSupersededOrDetached = () =>
+            (frameSourceDetachCounts.get(this) || 0) !== detachCount ||
+            (frameSourceAttachCounts.get(this) || 0) !== attachCount;
+        /** @type {{ source: LiveFrameSource, stoppedStreams: Set<unknown>, clearedPreviews: Map<unknown, Set<unknown>> }} */
+        const attachRecord = { source: this, stoppedStreams: new Set(), clearedPreviews: new Map() };
+        activeFrameSourceAttaches.push(attachRecord);
         let streamAttempted = false;
         /** @type {HTMLVideoElement | null | undefined} */
         let previewVideoElement = null;
         let previewAttempted = false;
+        const cleanupSuperseded = (forceReplaced = false) => {
+            const replacedByNewAttach = forceReplaced || (frameSourceAttachCounts.get(this) || 0) !== attachCount;
+            const streamState = readOwnedFieldState(() => this.stream, stream);
+            if (streamState === "match" || (!replacedByNewAttach && streamState === "unreadable")) {
+                writeTeardownField(() => {
+                    this.stream = null;
+                });
+            }
+            if (previewAttempted && previewVideoElement) {
+                const previewClearedByDetach = Boolean(
+                    attachRecord.clearedPreviews.get(stream)?.has(previewVideoElement)
+                );
+                clearPreviewSrcObject(previewVideoElement, stream, !replacedByNewAttach && !previewClearedByDetach);
+            }
+            if (!attachRecord.stoppedStreams.has(stream)) {
+                stopStreamTracks(stream, "video");
+            }
+        };
         try {
             streamAttempted = true;
             this.stream = stream;
+            if (isSupersededOrDetached()) {
+                cleanupSuperseded();
+                return false;
+            }
             previewVideoElement = this.previewVideoElement;
+            if (isSupersededOrDetached()) {
+                cleanupSuperseded();
+                return false;
+            }
             if (previewVideoElement) {
                 previewAttempted = true;
                 previewVideoElement.srcObject = stream;
+                if (isSupersededOrDetached()) {
+                    cleanupSuperseded();
+                    return false;
+                }
             }
             if (sendFrames) {
                 this.startSendingFrames();
+                if (isSupersededOrDetached()) {
+                    cleanupSuperseded();
+                    return false;
+                }
             }
             onTrackEnded(videoTracks, (track) => {
-                if (readTeardownField(() => this.stream) !== stream) return; // Already replaced or stopped.
+                if (isSupersededOrDetached() || readTeardownField(() => this.stream) !== stream) return; // Already replaced or stopped.
                 runFrameSourceDetach(this);
                 invokeMediaCallback(this, "onEnded", track);
             });
+            if (isSupersededOrDetached()) {
+                cleanupSuperseded();
+                return false;
+            }
+            const streamStateAfterAttach = readOwnedFieldState(() => this.stream, stream);
+            if (streamStateAfterAttach === "empty") {
+                runFrameSourceDetach(this);
+                cleanupSuperseded();
+                return false;
+            }
+            if (streamStateAfterAttach === "replaced") {
+                cleanupSuperseded(true);
+                return false;
+            }
         } catch (error) {
             let currentStream;
             let streamReadable = true;
@@ -2862,10 +3096,12 @@ class LiveFrameSource {
             } catch {
                 streamReadable = false;
             }
+            const replacedByNewAttach = (frameSourceAttachCounts.get(this) || 0) !== attachCount;
             const ownsStream = streamReadable && currentStream === stream;
-            const streamReplaced = streamReadable && Boolean(currentStream) && currentStream !== stream;
+            const streamReplaced =
+                replacedByNewAttach || (streamReadable && Boolean(currentStream) && currentStream !== stream);
             const shouldDetach =
-                ownsStream || (streamAttempted && (!streamReadable || !currentStream));
+                ownsStream || (!replacedByNewAttach && streamAttempted && (!streamReadable || !currentStream));
             /** @type {FrameSourceDetachOutcome} */
             const outcome = { protoRan: false, stoppedStream: null, clearedPreview: null };
             let stoppedByDetach = false;
@@ -2889,12 +3125,18 @@ class LiveFrameSource {
                 previewAttempted &&
                 !(outcome.stoppedStream === stream && outcome.clearedPreview === previewVideoElement)
             ) {
-                clearPreviewSrcObject(previewVideoElement, stream, !streamReplaced);
+                const previewClearedByDetach = Boolean(
+                    attachRecord.clearedPreviews.get(stream)?.has(previewVideoElement)
+                );
+                clearPreviewSrcObject(previewVideoElement, stream, !streamReplaced && !previewClearedByDetach);
             }
-            if (!stoppedByDetach) {
+            if (!stoppedByDetach && !attachRecord.stoppedStreams.has(stream)) {
                 stopStreamTracks(stream, "video");
             }
             throw error;
+        } finally {
+            const idx = activeFrameSourceAttaches.lastIndexOf(attachRecord);
+            if (idx !== -1) activeFrameSourceAttaches.splice(idx, 1);
         }
         return true;
     }
@@ -2904,33 +3146,80 @@ class LiveFrameSource {
      * started for WebRTC when media moves to the WebSocket. No-op if stopped.
      */
     startSendingFrames() {
+        const detachCount = frameSourceDetachCounts.get(this) || 0;
+        const attachCount = frameSourceAttachCounts.get(this) || 0;
         const stream = this.stream;
         if (!stream) return;
         const interval = this.interval;
-        if (interval === null || interval === undefined) {
-            const intervalMs = parseIntervalMs(this.intervalMs, VIDEO_INTERVAL_MS);
-            this.intervalMs = intervalMs;
+        if (interval !== null && interval !== undefined) return;
+        if (
+            (frameSourceDetachCounts.get(this) || 0) !== detachCount ||
+            (frameSourceAttachCounts.get(this) || 0) !== attachCount
+        ) {
+            return;
+        }
+        const armCount = (frameSourceTimerArmCounts.get(this) || 0) + 1;
+        frameSourceTimerArmCounts.set(this, armCount);
+        const isOwned = () =>
+            (frameSourceDetachCounts.get(this) || 0) === detachCount &&
+            (frameSourceAttachCounts.get(this) || 0) === attachCount &&
+            (frameSourceTimerArmCounts.get(this) || 0) === armCount;
+        const intervalMs = parseIntervalMs(this.intervalMs, VIDEO_INTERVAL_MS);
+        if (!isOwned()) return;
+        this.intervalMs = intervalMs;
+        if (!isOwned()) return;
+        /** @type {{ source: LiveFrameSource, clearedIntervals: Set<unknown> }} */
+        const armRecord = { source: this, clearedIntervals: new Set() };
+        activeFrameSourceTimerArms.push(armRecord);
+        const rollbackInterval = (targetInterval) => {
+            const alreadyCleared = armRecord.clearedIntervals.has(targetInterval);
+            const intervalState = readOwnedFieldState(
+                () => /** @type {unknown} */ (this.interval),
+                targetInterval
+            );
+            const streamState = readOwnedFieldState(() => this.stream, stream);
+            const replacedByNewAttach = (frameSourceAttachCounts.get(this) || 0) !== attachCount;
+            if (
+                intervalState === "match" ||
+                (intervalState === "unreadable" &&
+                    streamState !== "replaced" &&
+                    !replacedByNewAttach &&
+                    !alreadyCleared)
+            ) {
+                writeTeardownField(() => {
+                    this.interval = null;
+                });
+            }
+            if (!alreadyCleared) {
+                clearIntervalQuietly(targetInterval);
+            }
+        };
+        try {
             const nextInterval = setInterval(() => {
                 invokeMediaCallback(this, "newFrame");
             }, intervalMs);
+            if (!isOwned()) {
+                clearIntervalQuietly(nextInterval);
+                return;
+            }
             try {
                 this.interval = nextInterval;
             } catch (error) {
-                clearOwnedMediaField(this, "interval", nextInterval, () => {
-                    try {
-                        const currentStream = this.stream;
-                        return !currentStream || currentStream === stream;
-                    } catch {
-                        return true;
-                    }
-                });
-                clearIntervalQuietly(nextInterval);
+                rollbackInterval(nextInterval);
                 throw error;
             }
+            if (!isOwned()) {
+                rollbackInterval(nextInterval);
+            }
+        } finally {
+            const idx = activeFrameSourceTimerArms.lastIndexOf(armRecord);
+            if (idx !== -1) activeFrameSourceTimerArms.splice(idx, 1);
         }
     }
 
     _detach() {
+        const nextDetachCount = (frameSourceDetachCounts.get(this) || 0) + 1;
+        frameSourceDetachCounts.set(this, nextDetachCount);
         /** @type {FrameSourceDetachOutcome | null} */
         let activeOutcome = null;
         for (let i = activeFrameSourceDetaches.length - 1; i >= 0; i--) {
@@ -2944,6 +3233,13 @@ class LiveFrameSource {
         writeTeardownField(() => {
             this.interval = null;
         });
+        if (interval !== null && interval !== undefined) {
+            for (const arm of activeFrameSourceTimerArms) {
+                if (arm.source === this) {
+                    arm.clearedIntervals.add(interval);
+                }
+            }
+        }
         clearIntervalQuietly(interval);
         const stream = readTeardownField(() => this.stream);
         writeTeardownField(() => {
@@ -2953,11 +3249,26 @@ class LiveFrameSource {
         const previewVideoElement = readTeardownField(() => this.previewVideoElement);
         if (previewVideoElement) {
             clearPreviewSrcObject(previewVideoElement, stream, true);
+            for (const attach of activeFrameSourceAttaches) {
+                if (attach.source === this) {
+                    let cleared = attach.clearedPreviews.get(stream);
+                    if (!cleared) {
+                        cleared = new Set();
+                        attach.clearedPreviews.set(stream, cleared);
+                    }
+                    cleared.add(previewVideoElement);
+                }
+            }
             if (activeOutcome) {
                 activeOutcome.clearedPreview = previewVideoElement;
             }
         }
         stopStreamTracks(stream, "video");
+        for (const attach of activeFrameSourceAttaches) {
+            if (attach.source === this) {
+                attach.stoppedStreams.add(stream);
+            }
+        }
         if (activeOutcome) {
             activeOutcome.stoppedStream = stream;
         }
