@@ -20260,3 +20260,680 @@ test("sendPostRequest() re-checks caller abort and synchronous timeout across se
     }
     assert.deepEqual(unhandled, []);
 });
+
+test("connect(), resume(), openPreparedWebSocket(), and _startIdleTimerForSession() re-check ownership across sync-onclose, pre-prepare disconnect, and catch-path supersession", async () => {
+    const unhandled = [];
+    const onUnhandled = (reason) => unhandled.push(reason);
+    process.on("unhandledRejection", onUnhandled);
+
+    const makeHarness = (opts = {}) => {
+        const idleS = opts.idleS ?? 30;
+        let now = 1000;
+        let nextTimerId = 1;
+        const activeTimers = new Map();
+        const clearedTimers = [];
+        const sockets = [];
+        const pendingSessions = new Set();
+        const abandonedSessions = [];
+        const errors = [];
+        const idleErrors = [];
+
+        class MockWS {
+            static CONNECTING = 0;
+            static OPEN = 1;
+            static CLOSING = 2;
+            static CLOSED = 3;
+            constructor(url) {
+                this.url = String(url);
+                this.readyState = MockWS.CONNECTING;
+                this.onopen = null;
+                this.onmessage = null;
+                this.onclose = null;
+                this.onerror = null;
+                this.closeCalls = [];
+                this.sent = [];
+                sockets.push(this);
+            }
+            send(data) {
+                this.sent.push(data);
+            }
+            close(code, reason) {
+                this.closeCalls.push({ code, reason });
+                this.readyState = MockWS.CLOSED;
+                if (opts.syncCloseOnClose && typeof this.onclose === "function") {
+                    this.onclose({ code: code ?? 1000, reason: reason ?? "" });
+                }
+            }
+        }
+
+        const ctx = loadScript("gemini-live-api.js", ["GeminiLiveAPI"], {
+            WebSocket: MockWS,
+            URL,
+            AbortController,
+            performance: { now: () => now },
+            setTimeout: (fn, ms) => {
+                const id = nextTimerId++;
+                activeTimers.set(id, { fn, ms });
+                return id;
+            },
+            clearTimeout: (id) => {
+                clearedTimers.push(id);
+                activeTimers.delete(id);
+            },
+            setInterval: () => 999,
+            clearInterval: () => {},
+        });
+
+        const api = new ctx.GeminiLiveAPI("ws://x/ws", "/api/control", "/api/post_endpoint");
+        api.setTransportMode("websocket");
+        api.setApiHost("autopush-common");
+        api.setModel("live_avatar_v2_rev25_rc2");
+        api.onConnectionStarted = () => {};
+        api.onErrorMessage = (msg) => {
+            errors.push(msg);
+            if (opts.disconnectOnError) api.disconnect();
+        };
+        api.onIdleTimeout = (msg) => idleErrors.push(msg);
+        api.sendPostRequest = async (_url, body) => {
+            if (body?.command === "connect") {
+                pendingSessions.add(body.session_id);
+                return { project_id: "proj", idle_timeout_s: idleS };
+            }
+            if (body?.command === "disconnect") {
+                abandonedSessions.push(body.session_id);
+                pendingSessions.delete(body.session_id);
+                return { ok: true };
+            }
+            return { ok: true };
+        };
+
+        const deliverClose = (ws, code = 1006, reason = "") => {
+            ws.readyState = MockWS.CLOSED;
+            if (typeof ws.onclose === "function") {
+                ws.onclose({ code, reason });
+            }
+        };
+
+        const flush = async () => {
+            for (let i = 0; i < 6; i++) {
+                await new Promise((resolve) => setImmediate(resolve));
+            }
+        };
+
+        return {
+            api,
+            MockWS,
+            sockets,
+            pendingSessions,
+            abandonedSessions,
+            errors,
+            idleErrors,
+            activeTimers,
+            clearedTimers,
+            deliverClose,
+            flush,
+            advance: (ms) => {
+                now += ms;
+            },
+        };
+    };
+
+    try {
+        // 1. 636-F1: synchronous webSocket.onclose inside openPreparedWebSocket() during connect()
+        //    and resume() must not arm idleTimer on the closed session for standalone callers.
+        {
+            const h = makeHarness({ idleS: 30 });
+            let triggered = false;
+            Object.defineProperty(h.api, "transportMode", {
+                configurable: true,
+                get() {
+                    if (!triggered && h.api.webSocket) {
+                        triggered = true;
+                        h.deliverClose(h.api.webSocket, 1006, "");
+                    }
+                    return "websocket";
+                },
+            });
+            await h.api.connect();
+            await h.flush();
+            assert.equal(h.api.webSocket, null);
+            assert.equal(h.api.idleTimer, null);
+            assert.equal(h.activeTimers.size, 0);
+            assert.equal(h.errors.length, 1);
+            assert.match(h.errors[0], /Lost the connection to the server/);
+            assert.equal(h.abandonedSessions.length, 1);
+            assert.equal(h.pendingSessions.size, 0);
+            assert.deepEqual(h.idleErrors, []);
+        }
+        {
+            const h = makeHarness({ idleS: 30 });
+            await h.api.connect();
+            const ws1 = h.sockets[0];
+            ws1.readyState = h.MockWS.OPEN;
+            ws1.onopen?.();
+            await h.flush();
+            ws1.onmessage?.({
+                data: JSON.stringify({
+                    setupComplete: {},
+                    sessionResumptionUpdate: { newHandle: "h-1" },
+                }),
+            });
+            let triggered = false;
+            Object.defineProperty(h.api, "transportMode", {
+                configurable: true,
+                get() {
+                    if (!triggered && h.sockets.length === 2 && h.api.webSocket === h.sockets[1]) {
+                        triggered = true;
+                        h.deliverClose(h.api.webSocket, 1006, "");
+                    }
+                    return "websocket";
+                },
+            });
+            const pResume = h.api.resume("h-1");
+            await h.flush();
+            h.deliverClose(ws1, 1000, "");
+            await pResume;
+            await h.flush();
+            assert.equal(h.api.webSocket, null);
+            assert.equal(h.api.idleTimer, null);
+            assert.equal(h.activeTimers.size, 0);
+            assert.equal(h.errors.length, 1);
+            assert.equal(h.abandonedSessions.length, 1);
+            assert.deepEqual(h.idleErrors, []);
+        }
+
+        // 2. 636-F2: openPreparedWebSocket() catch preserves replacement setupWebSocketToService()
+        //    and replacement connect(), and abandons orphaned sessionId if disconnect() ran before ws creation.
+        {
+            // 2a. setupTimer setter calls re-entrant setupWebSocketToService() then throws.
+            const h = makeHarness({ idleS: 30 });
+            let injected = false;
+            let storedTimer = null;
+            Object.defineProperty(h.api, "setupTimer", {
+                configurable: true,
+                get: () => storedTimer,
+                set(v) {
+                    storedTimer = v;
+                    if (!injected && v !== null) {
+                        injected = true;
+                        h.api.setupWebSocketToService();
+                        throw new Error("setupTimer setter boom");
+                    }
+                },
+            });
+            await h.api.connect();
+            await h.flush();
+            assert.equal(h.sockets.length, 2);
+            assert.equal(h.sockets[0].closeCalls.length, 1);
+            assert.equal(h.sockets[1].closeCalls.length, 0);
+            assert.equal(h.api.webSocket, h.sockets[1]);
+            assert.deepEqual(h.abandonedSessions, []);
+            assert.deepEqual(h.errors, []);
+            h.api.disconnect();
+        }
+        {
+            // 2b. setupTimer setter calls re-entrant connect() then throws (with onErrorMessage calling disconnect()).
+            const h = makeHarness({ idleS: 30, disconnectOnError: true });
+            let injected = false;
+            let storedTimer = null;
+            Object.defineProperty(h.api, "setupTimer", {
+                configurable: true,
+                get: () => storedTimer,
+                set(v) {
+                    storedTimer = v;
+                    if (!injected && v !== null) {
+                        injected = true;
+                        h.api.connect();
+                        throw new Error("setupTimer setter boom");
+                    }
+                },
+            });
+            await h.api.connect();
+            await h.flush();
+            assert.equal(h.sockets.length, 2);
+            assert.equal(h.sockets[0].closeCalls.length, 1);
+            assert.equal(h.sockets[1].closeCalls.length, 0);
+            assert.equal(h.api.webSocket, h.sockets[1]);
+            assert.equal(h.abandonedSessions.length, 1);
+            assert.deepEqual(h.errors, []);
+            h.api.disconnect();
+        }
+        {
+            // 2c. proxyUrl getter calls disconnect() before new WebSocket() (both returning cleanly and throwing):
+            //     abandons the prepared session once without reporting an error.
+            for (const shouldThrow of [false, true]) {
+                const h = makeHarness({ idleS: 30 });
+                let triggered = false;
+                Object.defineProperty(h.api, "proxyUrl", {
+                    configurable: true,
+                    get() {
+                        if (!triggered) {
+                            triggered = true;
+                            h.api.disconnect();
+                            if (shouldThrow) throw new Error("proxyUrl boom");
+                        }
+                        return "ws://x/ws";
+                    },
+                });
+                await h.api.connect();
+                await h.flush();
+                assert.equal(h.sockets.length, 0, `shouldThrow=${shouldThrow}: no socket created`);
+                assert.equal(h.abandonedSessions.length, 1, `shouldThrow=${shouldThrow}: abandoned once`);
+                assert.equal(h.pendingSessions.size, 0, `shouldThrow=${shouldThrow}: no leaked pending session`);
+                assert.deepEqual(h.errors, [], `shouldThrow=${shouldThrow}: no error reported`);
+            }
+        }
+
+        // 3. 636-F2 (_startIdleTimerForSession): re-entrant disconnect(), connect(), or nested startIdleTimer()
+        //    before throwing does not tear down replacement or report an error; resume() settles cleanly on
+        //    superseded throws while still rejecting genuine non-superseded throws.
+        {
+            // 3a. connect() + idleTimer setter calls disconnect() then throws.
+            const h = makeHarness({ idleS: 30 });
+            let injected = false;
+            let storedTimer = null;
+            Object.defineProperty(h.api, "idleTimer", {
+                configurable: true,
+                get: () => storedTimer,
+                set(v) {
+                    storedTimer = v;
+                    if (!injected && v !== null) {
+                        injected = true;
+                        h.api.disconnect();
+                        throw new Error("idleTimer setter boom");
+                    }
+                },
+            });
+            await h.api.connect();
+            await h.flush();
+            assert.equal(h.api.webSocket, null);
+            assert.equal(h.api.idleTimer, null);
+            assert.equal(h.activeTimers.size, 0);
+            assert.deepEqual(h.errors, []);
+        }
+        {
+            // 3b. connect() + idleTimer setter calls nested startIdleTimer() then throws: preserves open socket + replacement timer.
+            const h = makeHarness({ idleS: 30 });
+            let injected = false;
+            let storedTimer = null;
+            Object.defineProperty(h.api, "idleTimer", {
+                configurable: true,
+                get: () => storedTimer,
+                set(v) {
+                    storedTimer = v;
+                    if (!injected && v !== null) {
+                        injected = true;
+                        h.api.startIdleTimer();
+                        throw new Error("idleTimer nested boom");
+                    }
+                },
+            });
+            await h.api.connect();
+            await h.flush();
+            assert.equal(h.sockets.length, 1);
+            assert.equal(h.sockets[0].closeCalls.length, 0);
+            assert.equal(h.api.webSocket, h.sockets[0]);
+            assert.notEqual(h.api.idleTimer, null);
+            assert.deepEqual(h.errors, []);
+            h.api.disconnect();
+        }
+        {
+            // 3c. resume() + idleTimer setter calls disconnect() then throws settles cleanly with 0 errors;
+            //     non-superseded idleTimer setter throw still tears down, reports error, and rejects resume().
+            const h1 = makeHarness({ idleS: 30 });
+            let injected = false;
+            let stored1 = null;
+            Object.defineProperty(h1.api, "idleTimer", {
+                configurable: true,
+                get: () => stored1,
+                set(v) {
+                    stored1 = v;
+                    if (!injected && v !== null) {
+                        injected = true;
+                        h1.api.disconnect();
+                        throw new Error("resume idleTimer disconnect boom");
+                    }
+                },
+            });
+            await h1.api.resume("h-1");
+            await h1.flush();
+            assert.equal(h1.api.webSocket, null);
+            assert.deepEqual(h1.errors, []);
+
+            const h2 = makeHarness({ idleS: 30 });
+            const genuineErr = new Error("genuine idleTimer boom");
+            let stored2 = null;
+            Object.defineProperty(h2.api, "idleTimer", {
+                configurable: true,
+                get: () => stored2,
+                set(v) {
+                    if (v !== null) throw genuineErr;
+                    stored2 = v;
+                },
+            });
+            await assert.rejects(() => h2.api.resume("h-1"), (err) => err === genuineErr);
+            assert.equal(h2.api.webSocket, null);
+            assert.equal(h2.errors.length, 1);
+            assert.match(h2.errors[0], /Could not start the session idle timer: genuine idleTimer boom/);
+        }
+
+        // 4. 636-F3: connect() and resume() pre-prepare re-entrant disconnect() / nested connect()
+        //    (both returning cleanly and throwing) abort before bumping connectAttempt or calling prepare().
+        {
+            // 4a. connect() pre-prepare setters calling disconnect() (clean & throwing).
+            for (const prop of ["sessionId", "latestResumptionHandle", "autoResumeTimes"]) {
+                for (const shouldThrow of [false, true]) {
+                    const h = makeHarness({ idleS: 30 });
+                    let stored = h.api[prop];
+                    let triggered = false;
+                    let prepareCalls = 0;
+                    const origPrepare = h.api.prepare.bind(h.api);
+                    h.api.prepare = (...args) => {
+                        prepareCalls++;
+                        return origPrepare(...args);
+                    };
+                    Object.defineProperty(h.api, prop, {
+                        configurable: true,
+                        get: () => stored,
+                        set(v) {
+                            stored = v;
+                            if (!triggered) {
+                                triggered = true;
+                                h.api.disconnect();
+                                if (shouldThrow) throw new Error(`${prop} boom`);
+                            }
+                        },
+                    });
+                    await h.api.connect();
+                    await h.flush();
+                    assert.equal(prepareCalls, 0, `connect ${prop} throw=${shouldThrow}: prepare not called`);
+                    assert.equal(h.api.webSocket, null, `connect ${prop} throw=${shouldThrow}: no ws`);
+                    assert.equal(h.pendingSessions.size, 0, `connect ${prop} throw=${shouldThrow}: no pending`);
+                    assert.deepEqual(h.errors, [], `connect ${prop} throw=${shouldThrow}: no error`);
+                }
+            }
+
+            // 4b. connect() sessionId setter calls nested connect() then throws: replacement connect() succeeds.
+            const hNested = makeHarness({ idleS: 30 });
+            let storedId = hNested.api.sessionId;
+            let nested = false;
+            Object.defineProperty(hNested.api, "sessionId", {
+                configurable: true,
+                get: () => storedId,
+                set(v) {
+                    storedId = v;
+                    if (!nested) {
+                        nested = true;
+                        hNested.api.connect();
+                        throw new Error("outer sessionId boom");
+                    }
+                },
+            });
+            await hNested.api.connect();
+            await hNested.flush();
+            assert.equal(hNested.sockets.length, 1);
+            assert.equal(hNested.api.webSocket, hNested.sockets[0]);
+            assert.deepEqual(hNested.errors, []);
+            hNested.api.disconnect();
+        }
+        {
+            // 4c. resume() pre-prepare sessionId setter calls disconnect() (clean & throwing) while oldWebSocket
+            //     is CONNECTING: closes oldWebSocket once, abandons old session once, skips prepare(), no error.
+            for (const shouldThrow of [false, true]) {
+                const h = makeHarness({ idleS: 30 });
+                const oldWs = new h.MockWS("ws://x/ws?session_id=s-old");
+                h.pendingSessions.add("s-old");
+                h.api.webSocket = oldWs;
+                let storedId = "s-old";
+                let triggered = false;
+                let prepareCalls = 0;
+                const origPrepare = h.api.prepare.bind(h.api);
+                h.api.prepare = (...args) => {
+                    prepareCalls++;
+                    return origPrepare(...args);
+                };
+                Object.defineProperty(h.api, "sessionId", {
+                    configurable: true,
+                    get: () => storedId,
+                    set(v) {
+                        storedId = v;
+                        if (!triggered) {
+                            triggered = true;
+                            h.api.disconnect();
+                            if (shouldThrow) throw new Error("resume sessionId boom");
+                        }
+                    },
+                });
+                await h.api.resume("h-1");
+                await h.flush();
+                assert.equal(prepareCalls, 0, `resume throw=${shouldThrow}: prepare not called`);
+                assert.equal(oldWs.closeCalls.length, 1, `resume throw=${shouldThrow}: oldWs closed once`);
+                assert.deepEqual(h.abandonedSessions, ["s-old"], `resume throw=${shouldThrow}: old session abandoned`);
+                assert.equal(h.api.webSocket, null, `resume throw=${shouldThrow}: no new ws`);
+                assert.equal(h.pendingSessions.size, 0, `resume throw=${shouldThrow}: no pending`);
+                assert.deepEqual(h.errors, [], `resume throw=${shouldThrow}: no error`);
+            }
+
+            // 4d. resume() webSocket setter calls disconnect() BEFORE storing null: oldWebSocket closed once (not twice).
+            const hWsSetter = makeHarness({ idleS: 30 });
+            const oldWs = new hWsSetter.MockWS("ws://x/ws?session_id=s-old");
+            hWsSetter.api.sessionId = "s-old";
+            let storedWs = oldWs;
+            let triggered = false;
+            Object.defineProperty(hWsSetter.api, "webSocket", {
+                configurable: true,
+                get: () => storedWs,
+                set(v) {
+                    if (!triggered && v === null) {
+                        triggered = true;
+                        hWsSetter.api.disconnect();
+                    }
+                    storedWs = v;
+                },
+            });
+            await hWsSetter.api.resume("h-1");
+            await hWsSetter.flush();
+            assert.equal(oldWs.closeCalls.length, 1);
+            assert.equal(hWsSetter.api.webSocket, null);
+            assert.equal(hWsSetter.pendingSessions.size, 0);
+            assert.deepEqual(hWsSetter.errors, []);
+        }
+    } finally {
+        process.off("unhandledRejection", onUnhandled);
+    }
+    assert.deepEqual(unhandled, []);
+});
+
+test("updateBandwidthUsage() interval tick and _setBandwidthText() re-check ownership across mid-tick stop and disconnect callbacks", () => {
+    const makeHarness = (opts = {}) => {
+        let nextIntervalId = 1;
+        const intervals = new Map();
+        const dom = {
+            "upload-speed": { textContent: "0.00" },
+            "download-speed": { textContent: "0.00" },
+        };
+        const ctx = loadScript("gemini-live-api.js", ["GeminiLiveAPI"], {
+            document: {
+                getElementById: (id) => {
+                    if (opts.onGetById) opts.onGetById(id);
+                    return dom[id] || null;
+                },
+            },
+            setInterval: (fn, ms) => {
+                const id = nextIntervalId++;
+                intervals.set(id, { fn, ms });
+                return id;
+            },
+            clearInterval: (id) => {
+                intervals.delete(id);
+            },
+        });
+        const api = new ctx.GeminiLiveAPI("ws://x/ws", "/api/control", "/api/post_endpoint");
+        return { api, dom, intervals };
+    };
+
+    // 1. 636-F4: stopUpdateBandwidthUsage() or disconnect() inside history getter stops the tick
+    //    before mutating reset history, DOM readouts, or replacement counters.
+    for (const action of ["stopUpdateBandwidthUsage", "disconnect"]) {
+        const h = makeHarness();
+        h.api.bytesIn = 20480;
+        h.api.bytesOut = 4096;
+        let historyVal = h.api.history;
+        let triggered = false;
+        Object.defineProperty(h.api, "history", {
+            configurable: true,
+            get() {
+                if (!triggered) {
+                    triggered = true;
+                    h.api[action]();
+                    h.api.bytesIn = 777;
+                    h.api.bytesOut = 333;
+                }
+                return historyVal;
+            },
+            set(v) {
+                historyVal = v;
+            },
+        });
+        h.api.updateBandwidthUsage();
+        const tick = [...h.intervals.values()][0].fn;
+        tick();
+        assert.equal(h.api.history.length, 0, `${action}: history stays reset`);
+        assert.equal(h.dom["upload-speed"].textContent, "0.00", `${action}: upload stays 0.00`);
+        assert.equal(h.dom["download-speed"].textContent, "0.00", `${action}: download stays 0.00`);
+        assert.equal(h.api.bytesIn, 777, `${action}: post-stop bytesIn preserved`);
+        assert.equal(h.api.bytesOut, 333, `${action}: post-stop bytesOut preserved`);
+    }
+
+    // 2. stopUpdateBandwidthUsage() inside bytesOut getter, Proxy history.push() (with throw),
+    //    or history setter (stop-before-store) leaves history empty and DOM at "0.00".
+    {
+        const h = makeHarness();
+        let bytesOutVal = 4096;
+        let triggered = false;
+        Object.defineProperty(h.api, "bytesOut", {
+            configurable: true,
+            get() {
+                if (!triggered) {
+                    triggered = true;
+                    h.api.stopUpdateBandwidthUsage();
+                }
+                return bytesOutVal;
+            },
+            set(v) {
+                bytesOutVal = v;
+            },
+        });
+        h.api.bytesIn = 10240;
+        h.api.updateBandwidthUsage();
+        const tick = [...h.intervals.values()][0].fn;
+        tick();
+        assert.equal(h.api.history.length, 0);
+        assert.equal(h.dom["upload-speed"].textContent, "0.00");
+        assert.equal(h.dom["download-speed"].textContent, "0.00");
+    }
+    {
+        const h = makeHarness();
+        h.api.bytesIn = 10240;
+        h.api.bytesOut = 2048;
+        h.api.history = new Proxy([], {
+            get(target, prop, receiver) {
+                if (prop === "push") {
+                    return () => {
+                        h.api.stopUpdateBandwidthUsage();
+                        throw new Error("push stop boom");
+                    };
+                }
+                return Reflect.get(target, prop, receiver);
+            },
+        });
+        h.api.updateBandwidthUsage();
+        const tick = [...h.intervals.values()][0].fn;
+        tick();
+        assert.equal(h.api.history.length, 0);
+        assert.equal(h.dom["upload-speed"].textContent, "0.00");
+        assert.equal(h.dom["download-speed"].textContent, "0.00");
+    }
+    {
+        const h = makeHarness();
+        h.api.bytesIn = 10240;
+        h.api.bytesOut = 2048;
+        let storedHistory = Object.freeze([]);
+        let triggered = false;
+        Object.defineProperty(h.api, "history", {
+            configurable: true,
+            get: () => storedHistory,
+            set(v) {
+                if (!triggered && v.length > 0) {
+                    triggered = true;
+                    h.api.stopUpdateBandwidthUsage();
+                }
+                storedHistory = v;
+            },
+        });
+        h.api.updateBandwidthUsage();
+        const tick = [...h.intervals.values()][0].fn;
+        tick();
+        assert.equal(h.api.history.length, 0);
+        assert.equal(h.dom["upload-speed"].textContent, "0.00");
+        assert.equal(h.dom["download-speed"].textContent, "0.00");
+    }
+
+    // 3. stopUpdateBandwidthUsage() inside _setBandwidthText override or document.getElementById
+    //    during "upload-speed" stops before writing stale text, updating "download-speed", or zeroing counters.
+    {
+        const h = makeHarness();
+        h.api.bytesIn = 20480;
+        h.api.bytesOut = 4096;
+        const calls = [];
+        const protoSet = Object.getPrototypeOf(h.api)._setBandwidthText;
+        let stopped = false;
+        h.api._setBandwidthText = function (id, text) {
+            calls.push([id, text]);
+            if (!stopped && id === "upload-speed") {
+                stopped = true;
+                this.stopUpdateBandwidthUsage();
+                this.bytesIn = 512;
+                this.bytesOut = 256;
+                return;
+            }
+            protoSet.call(this, id, text);
+        };
+        h.api.updateBandwidthUsage();
+        const tick = [...h.intervals.values()][0].fn;
+        tick();
+        assert.deepEqual(calls, [
+            ["upload-speed", "2.00"],
+            ["upload-speed", "0.00"],
+            ["download-speed", "0.00"],
+        ]);
+        assert.equal(h.dom["upload-speed"].textContent, "0.00");
+        assert.equal(h.dom["download-speed"].textContent, "0.00");
+        assert.equal(h.api.bytesIn, 512);
+        assert.equal(h.api.bytesOut, 256);
+    }
+    {
+        let apiRef;
+        let triggered = false;
+        const h = makeHarness({
+            onGetById: (id) => {
+                if (!triggered && id === "upload-speed") {
+                    triggered = true;
+                    apiRef.stopUpdateBandwidthUsage();
+                    apiRef.bytesIn = 900;
+                    apiRef.bytesOut = 600;
+                }
+            },
+        });
+        apiRef = h.api;
+        h.api.bytesIn = 20480;
+        h.api.bytesOut = 4096;
+        h.api.updateBandwidthUsage();
+        const tick = [...h.intervals.values()][0].fn;
+        tick();
+        assert.equal(h.dom["upload-speed"].textContent, "0.00");
+        assert.equal(h.dom["download-speed"].textContent, "0.00");
+        assert.equal(h.api.bytesIn, 900);
+        assert.equal(h.api.bytesOut, 600);
+    }
+});
