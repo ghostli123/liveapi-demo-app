@@ -508,6 +508,22 @@ const audioOutputBackOffCounts = new WeakMap();
 const audioOutputReportCounts = new WeakMap();
 
 /**
+ * Counts _initializeAudioContext()'s own pre-init teardown close() calls for
+ * externally closed contexts so playAudioChunk() distinguishes that cleanup
+ * from an external or re-entrant close().
+ * @type {WeakMap<object, number>}
+ */
+const audioOutputSelfCloseCounts = new WeakMap();
+
+/**
+ * Marks rejected promises returned by _initializeAudioContext() when the
+ * initialization was superseded so playAudioChunk() does not report them as
+ * player failures.
+ * @type {WeakSet<object>}
+ */
+const supersededAudioOutputPromises = new WeakSet();
+
+/**
  * Tracks active _initializeAudioContext() and processorFailed() runs per
  * manager so close() and processorFailed() mark closed contexts and
  * disconnected worklet nodes and teardown/rollback never double-closes or
@@ -633,15 +649,19 @@ function runAudioOutputMethod(manager, methodName, ...args) {
         }
         called = method;
         /** @type {(...a: any[]) => any} */ (method).apply(manager, args);
-        if (methodName === "close" && (audioOutputCloseCounts.get(manager) || 0) === beforeCloseCount) {
+        if (
+            methodName === "close" &&
+            (audioOutputCloseCounts.get(manager) || 0) === beforeCloseCount &&
+            (audioOutputResumeCounts.get(manager) || 0) === beforeResumeCount &&
+            (audioOutputInitCounts.get(manager) || 0) === beforeInitCount
+        ) {
             audioOutputCloseCounts.set(manager, beforeCloseCount + 1);
         }
     } catch {
         const lifecycleChanged =
-            (methodName === "reportFailure" || methodName === "backOff") &&
-            ((audioOutputCloseCounts.get(manager) || 0) !== beforeCloseCount ||
-                (audioOutputResumeCounts.get(manager) || 0) !== beforeResumeCount ||
-                (audioOutputInitCounts.get(manager) || 0) !== beforeInitCount);
+            (audioOutputCloseCounts.get(manager) || 0) !== beforeCloseCount ||
+            (audioOutputResumeCounts.get(manager) || 0) !== beforeResumeCount ||
+            (audioOutputInitCounts.get(manager) || 0) !== beforeInitCount;
         if (!lifecycleChanged && called !== fallback && typeof fallback === "function") {
             try {
                 fallback.apply(manager, args);
@@ -698,42 +718,112 @@ class LiveAudioOutputManager {
             return;
         }
         if (float32Data.length === 0) return;
-        let ready;
+        const readExternalCloseCount = () =>
+            (audioOutputCloseCounts.get(this) || 0) - (audioOutputSelfCloseCounts.get(this) || 0);
+        const externalCloseBefore = readExternalCloseCount();
+        const resumeBefore = audioOutputResumeCounts.get(this) || 0;
+        const crashBefore = audioOutputCrashCounts.get(this) || 0;
+        /** @type {number | null} */
+        let closeBaseline = null;
+        /** @type {number | null} */
+        let initBaseline = null;
+        const isPlaybackSuperseded = () =>
+            readExternalCloseCount() !== externalCloseBefore ||
+            (audioOutputCrashCounts.get(this) || 0) !== crashBefore ||
+            (closeBaseline !== null && (audioOutputCloseCounts.get(this) || 0) !== closeBaseline) ||
+            (initBaseline !== null && (audioOutputInitCounts.get(this) || 0) !== initBaseline);
+        const isFailureSuperseded = () =>
+            isPlaybackSuperseded() || (audioOutputResumeCounts.get(this) || 0) !== resumeBefore;
+        /**
+         * @param {unknown} targetReady
+         * @param {unknown} [targetThenFn]
+         */
+        const suppressReadyRejection = (targetReady, targetThenFn) => {
+            if (!targetReady || (typeof targetReady !== "object" && typeof targetReady !== "function")) return;
+            try {
+                const fn =
+                    typeof targetThenFn === "function"
+                        ? targetThenFn
+                        : /** @type {{ then?: unknown }} */ (targetReady).then;
+                if (typeof fn === "function") {
+                    fn.call(targetReady, undefined, () => {});
+                }
+            } catch {
+                // Best effort; suppress unhandled rejection on ready.
+            }
+        };
+        /** @type {Promise<AudioWorkletNode> | null} */
+        let ready = null;
+        /** @type {unknown} */
+        let thenFn = null;
+        let readyAttached = false;
         let audioContext;
         let generation;
         try {
             const init = this._initializeAudioContext();
+            if (isFailureSuperseded()) {
+                try {
+                    suppressReadyRejection(init ? init.ready : null);
+                } catch {
+                    // Best effort; init.ready may throw after supersession.
+                }
+                return;
+            }
+            closeBaseline = audioOutputCloseCounts.get(this) || 0;
+            initBaseline = audioOutputInitCounts.get(this) || 0;
             ready = init ? init.ready : null;
+            if (ready && supersededAudioOutputPromises.has(ready)) return;
+            if (isFailureSuperseded()) {
+                suppressReadyRejection(ready);
+                return;
+            }
             audioContext = init ? init.audioContext : null;
+            if (isFailureSuperseded()) {
+                suppressReadyRejection(ready);
+                return;
+            }
             if (!ready || (typeof ready !== "object" && typeof ready !== "function")) {
                 throw new TypeError("Audio player initialization did not return a ready promise");
             }
-            const thenFn = /** @type {{ then?: unknown }} */ (/** @type {unknown} */ (ready)).then;
+            thenFn = /** @type {{ then?: unknown }} */ (/** @type {unknown} */ (ready)).then;
+            if (isFailureSuperseded()) {
+                suppressReadyRejection(ready, thenFn);
+                return;
+            }
             if (typeof thenFn !== "function") {
                 throw new TypeError("Audio player ready value is not thenable");
             }
-            try {
-                generation = this.generation;
-            } catch (error) {
-                try {
-                    thenFn.call(ready, undefined, () => {});
-                } catch {
-                    // Best effort; suppress unhandled rejection on ready.
-                }
-                throw error;
+            generation = this.generation;
+            if (isFailureSuperseded()) {
+                suppressReadyRejection(ready, thenFn);
+                return;
             }
+            readyAttached = true;
             const chained = thenFn.call(
                 ready,
                 (workletNode) => {
-                    if (this.generation !== generation || readAudioContextState(audioContext) === "closed") return;
-                    workletNode.port.postMessage(float32Data, [float32Data.buffer]);
+                    if (isPlaybackSuperseded()) return;
+                    if (this.generation !== generation) return;
+                    if (isPlaybackSuperseded() || readAudioContextState(audioContext) === "closed") return;
+                    if (isPlaybackSuperseded()) return;
+                    const port = workletNode.port;
+                    const postMessage = port.postMessage;
+                    if (isPlaybackSuperseded()) return;
+                    postMessage.call(port, float32Data, [float32Data.buffer]);
                 },
                 // Logged once per attempt by initializeAudioContext(); the
                 // chunk is dropped. Reported here rather than there because
                 // WebRTC sessions also start this player (on Connect) but
                 // get their audio from the peer connection.
                 () => {
-                    if (this.generation !== generation) return;
+                    if (isFailureSuperseded()) return;
+                    let currentGeneration;
+                    try {
+                        currentGeneration = this.generation;
+                    } catch {
+                        return;
+                    }
+                    if (isFailureSuperseded() || currentGeneration !== generation) return;
                     runAudioOutputMethod(this, "reportFailure");
                 }
             );
@@ -744,10 +834,16 @@ class LiveAudioOutputManager {
                 }
             }
         } catch (error) {
+            if (!readyAttached) {
+                suppressReadyRejection(ready, thenFn);
+            }
             console.error("Error playing audio chunk:", error);
-            runAudioOutputMethod(this, "reportFailure");
+            if (!isFailureSuperseded()) {
+                runAudioOutputMethod(this, "reportFailure");
+            }
             return;
         }
+        if (isFailureSuperseded()) return;
         runAudioOutputMethod(this, "_resumeAudioContext", audioContext);
     }
 
@@ -755,7 +851,15 @@ class LiveAudioOutputManager {
     clear() {
         // Through the same promise as playAudioChunk(), so chunks queued
         // before this call are posted (and dropped) before the clear.
+        const closeCount = audioOutputCloseCounts.get(this) || 0;
+        const initCount = audioOutputInitCounts.get(this) || 0;
+        const crashCount = audioOutputCrashCounts.get(this) || 0;
+        const isSuperseded = () =>
+            (audioOutputCloseCounts.get(this) || 0) !== closeCount ||
+            (audioOutputInitCounts.get(this) || 0) !== initCount ||
+            (audioOutputCrashCounts.get(this) || 0) !== crashCount;
         const ready = readTeardownField(() => this.ready);
+        if (isSuperseded()) return;
         if (!ready || (typeof ready !== "object" && typeof ready !== "function")) return;
         let then;
         try {
@@ -763,31 +867,40 @@ class LiveAudioOutputManager {
         } catch {
             return;
         }
-        if (typeof then !== "function") return;
+        if (isSuperseded() || typeof then !== "function") return;
         const audioContext = readTeardownField(() => this.audioContext);
-        if (readAudioContextState(audioContext) === "closed") return;
+        if (isSuperseded() || readAudioContextState(audioContext) === "closed" || isSuperseded()) return;
         let generation;
         try {
             generation = this.generation;
         } catch {
             return;
         }
+        if (isSuperseded()) return;
         try {
             const result = then.call(
                 ready,
                 (workletNode) => {
+                    if (isSuperseded()) return;
                     let currentGeneration;
                     try {
                         currentGeneration = this.generation;
                     } catch {
                         return;
                     }
-                    if (currentGeneration !== generation || readAudioContextState(audioContext) === "closed") return;
+                    if (
+                        isSuperseded() ||
+                        currentGeneration !== generation ||
+                        readAudioContextState(audioContext) === "closed" ||
+                        isSuperseded()
+                    ) {
+                        return;
+                    }
                     if (!workletNode) return;
                     try {
                         const port = workletNode.port;
                         const postMessage = port ? /** @type {unknown} */ (port.postMessage) : null;
-                        if (typeof postMessage === "function") {
+                        if (!isSuperseded() && typeof postMessage === "function") {
                             postMessage.call(port, "clear");
                         }
                     } catch {
@@ -917,48 +1030,77 @@ class LiveAudioOutputManager {
      * gesture (e.g. the Connect click) so autoplay rules allow it.
      */
     resume() {
-        audioOutputResumeCounts.set(this, (audioOutputResumeCounts.get(this) || 0) + 1);
+        const resumeCount = (audioOutputResumeCounts.get(this) || 0) + 1;
+        audioOutputResumeCounts.set(this, resumeCount);
+        let expectedCloseCount = audioOutputCloseCounts.get(this) || 0;
+        const initCount = audioOutputInitCounts.get(this) || 0;
+        const crashCount = audioOutputCrashCounts.get(this) || 0;
+        const backOffCount = audioOutputBackOffCounts.get(this) || 0;
+        const isSuperseded = () =>
+            (audioOutputResumeCounts.get(this) || 0) !== resumeCount ||
+            (audioOutputCloseCounts.get(this) || 0) !== expectedCloseCount ||
+            (audioOutputInitCounts.get(this) || 0) !== initCount ||
+            (audioOutputCrashCounts.get(this) || 0) !== crashCount ||
+            (audioOutputBackOffCounts.get(this) || 0) !== backOffCount;
         // A new Connect retries a player that failed to start right away, and
         // abandons an in-flight worklet load or externally closed context from
         // a prior connection so it starts cleanly.
         let audioContext = readTeardownField(() => this.audioContext);
+        if (isSuperseded()) return;
         /** @type {Promise<AudioWorkletNode> | null} */
         let ready = null;
         /** @type {AudioWorkletNode | null} */
         let workletNode = null;
-        if (readAudioContextState(audioContext) === "closed") {
+        const contextState = readAudioContextState(audioContext);
+        if (isSuperseded()) return;
+        if (contextState === "closed") {
             runAudioOutputMethod(this, "close", audioContext);
+            expectedCloseCount += 1;
+            if (isSuperseded()) return;
             audioContext = null;
         } else {
             ready = readTeardownField(() => this.ready) || null;
+            if (isSuperseded()) return;
             workletNode = readTeardownField(() => this.workletNode);
+            if (isSuperseded()) return;
             if ((ready && !workletNode) || (!ready && (audioContext || workletNode))) {
                 runAudioOutputMethod(this, "close", audioContext, workletNode);
+                expectedCloseCount += 1;
+                if (isSuperseded()) return;
                 audioContext = null;
                 ready = null;
                 workletNode = null;
             } else {
-                if (readTeardownField(() => this.failed)) {
-                    audioOutputCloseCounts.set(this, (audioOutputCloseCounts.get(this) || 0) + 1);
+                const existingFailed = readTeardownField(() => this.failed);
+                if (isSuperseded()) return;
+                if (existingFailed) {
+                    expectedCloseCount += 1;
+                    audioOutputCloseCounts.set(this, expectedCloseCount);
                     writeTeardownField(() => {
                         this.generation++;
                     });
+                    if (isSuperseded()) return;
                 }
                 writeTeardownField(() => {
                     this.failed = null;
                 });
+                if (isSuperseded()) return;
                 writeTeardownField(() => {
                     this.retryAt = 0;
                 });
+                if (isSuperseded()) return;
                 writeTeardownField(() => {
                     this.retryDelayMs = 0;
                 });
+                if (isSuperseded()) return;
                 writeTeardownField(() => {
                     this.crashDelayMs = 0;
                 });
+                if (isSuperseded()) return;
                 writeTeardownField(() => {
                     this.crashReported = false;
                 });
+                if (isSuperseded()) return;
             }
         }
         runAudioOutputMethod(this, "resumeContext", audioContext, ready, workletNode);
@@ -966,10 +1108,17 @@ class LiveAudioOutputManager {
 
     /** @param {AudioContext | null} audioContext */
     _resumeAudioContext(audioContext) {
-        if (audioContext && readAudioContextState(audioContext) === "suspended") {
+        const closeCount = audioOutputCloseCounts.get(this) || 0;
+        const initCount = audioOutputInitCounts.get(this) || 0;
+        const crashCount = audioOutputCrashCounts.get(this) || 0;
+        const isClosed = () =>
+            (audioOutputCloseCounts.get(this) || 0) !== closeCount ||
+            (audioOutputInitCounts.get(this) || 0) !== initCount ||
+            (audioOutputCrashCounts.get(this) || 0) !== crashCount;
+        if (audioContext && readAudioContextState(audioContext) === "suspended" && !isClosed()) {
             try {
                 const resume = audioContext.resume;
-                if (typeof resume === "function") {
+                if (!isClosed() && typeof resume === "function") {
                     Promise.resolve(resume.call(audioContext)).catch((error) => {
                         console.warn("Could not resume audio playback:", error);
                     });
@@ -1001,6 +1150,15 @@ class LiveAudioOutputManager {
             console.error("Could not start the audio player:", error);
             return;
         }
+        const closeCountAfterInit = audioOutputCloseCounts.get(this) || 0;
+        const resumeCountAfterInit = audioOutputResumeCounts.get(this) || 0;
+        const initCountAfterInit = audioOutputInitCounts.get(this) || 0;
+        const crashCountAfterInit = audioOutputCrashCounts.get(this) || 0;
+        const isSupersededAfterInit = () =>
+            (audioOutputCloseCounts.get(this) || 0) !== closeCountAfterInit ||
+            (audioOutputResumeCounts.get(this) || 0) !== resumeCountAfterInit ||
+            (audioOutputInitCounts.get(this) || 0) !== initCountAfterInit ||
+            (audioOutputCrashCounts.get(this) || 0) !== crashCountAfterInit;
         try {
             const ready = init ? init.ready : null;
             if (ready && (typeof ready === "object" || typeof ready === "function")) {
@@ -1017,12 +1175,14 @@ class LiveAudioOutputManager {
         } catch {
             // Best effort; ignore throwing thenables while resuming playback.
         }
+        if (isSupersededAfterInit()) return;
         let audioContext = null;
         try {
             audioContext = init ? init.audioContext : null;
         } catch {
             // Best effort; skip resuming an unreadable audioContext.
         }
+        if (isSupersededAfterInit()) return;
         runAudioOutputMethod(this, "_resumeAudioContext", audioContext);
     }
 
@@ -1045,18 +1205,45 @@ class LiveAudioOutputManager {
      * @returns {{ ready: Promise<AudioWorkletNode>, audioContext: AudioContext | null }}
      */
     _initializeAudioContext(cachedAudioContext, cachedReady, cachedWorkletNode) {
+        const rejectedSuperseded = () => {
+            const rejected = Promise.reject(new Error("Audio player initialization superseded"));
+            rejected.catch(() => {});
+            supersededAudioOutputPromises.add(rejected);
+            return rejected;
+        };
+        let expectedCloseCount = audioOutputCloseCounts.get(this) || 0;
+        const resumeBeforeEntry = audioOutputResumeCounts.get(this) || 0;
+        const initBeforeEntry = audioOutputInitCounts.get(this) || 0;
+        const crashBeforeEntry = audioOutputCrashCounts.get(this) || 0;
+        const isEntrySuperseded = () =>
+            (audioOutputCloseCounts.get(this) || 0) !== expectedCloseCount ||
+            (audioOutputResumeCounts.get(this) || 0) !== resumeBeforeEntry ||
+            (audioOutputInitCounts.get(this) || 0) !== initBeforeEntry ||
+            (audioOutputCrashCounts.get(this) || 0) !== crashBeforeEntry;
         let currentAudioContext = arguments.length >= 1 ? cachedAudioContext || null : this.audioContext;
+        if (isEntrySuperseded()) {
+            return { ready: rejectedSuperseded(), audioContext: null };
+        }
         let hasCachedReady = arguments.length >= 2;
         /** @type {Promise<AudioWorkletNode> | null | undefined} */
         let existingReady = cachedReady;
         let hasCachedWorkletNode = arguments.length >= 3;
         /** @type {AudioWorkletNode | null | undefined} */
         let staleWorkletNode = cachedWorkletNode;
-        if (readAudioContextState(currentAudioContext) === "closed") {
+        const currentContextState = readAudioContextState(currentAudioContext);
+        if (isEntrySuperseded()) {
+            return { ready: rejectedSuperseded(), audioContext: null };
+        }
+        if (currentContextState === "closed") {
             if (hasCachedWorkletNode) {
                 runAudioOutputMethod(this, "close", currentAudioContext, staleWorkletNode || null);
             } else {
                 runAudioOutputMethod(this, "close", currentAudioContext);
+            }
+            audioOutputSelfCloseCounts.set(this, (audioOutputSelfCloseCounts.get(this) || 0) + 1);
+            expectedCloseCount += 1;
+            if (isEntrySuperseded()) {
+                return { ready: rejectedSuperseded(), audioContext: null };
             }
             currentAudioContext = null;
             hasCachedReady = true;
@@ -1066,15 +1253,27 @@ class LiveAudioOutputManager {
         }
         if (!hasCachedReady) {
             existingReady = this.ready;
+            if (isEntrySuperseded()) {
+                return { ready: rejectedSuperseded(), audioContext: null };
+            }
         }
         if (existingReady) return { ready: existingReady, audioContext: currentAudioContext || null };
         const existingFailed = this.failed;
+        if (isEntrySuperseded()) {
+            return { ready: rejectedSuperseded(), audioContext: null };
+        }
         if (existingFailed) {
             const retryAt = this.retryAt;
+            if (isEntrySuperseded()) {
+                return { ready: rejectedSuperseded(), audioContext: null };
+            }
             if (typeof retryAt !== "number" || retryAt === Infinity || Number.isNaN(retryAt)) {
                 return { ready: existingFailed, audioContext: null };
             }
             const now = readMediaPerformanceNow();
+            if (isEntrySuperseded()) {
+                return { ready: rejectedSuperseded(), audioContext: null };
+            }
             if (!Number.isFinite(now) || now < retryAt) {
                 return { ready: existingFailed, audioContext: null };
             }
@@ -1082,15 +1281,14 @@ class LiveAudioOutputManager {
         const initGen = (audioOutputInitCounts.get(this) || 0) + 1;
         audioOutputInitCounts.set(this, initGen);
         const closeBefore = audioOutputCloseCounts.get(this) || 0;
+        const resumeBefore = audioOutputResumeCounts.get(this) || 0;
         let aborted = false;
         const isReplaced = () => (audioOutputInitCounts.get(this) || 0) !== initGen;
         const isSuperseded = () =>
-            aborted || (audioOutputCloseCounts.get(this) || 0) !== closeBefore || isReplaced();
-        const rejectedSuperseded = () => {
-            const rejected = Promise.reject(new Error("Audio player initialization superseded"));
-            rejected.catch(() => {});
-            return rejected;
-        };
+            aborted ||
+            (audioOutputCloseCounts.get(this) || 0) !== closeBefore ||
+            (audioOutputResumeCounts.get(this) || 0) !== resumeBefore ||
+            isReplaced();
 
         const existingWorkletNode = hasCachedWorkletNode
             ? staleWorkletNode || null

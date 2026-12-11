@@ -36731,3 +36731,644 @@ test("LiveVideoOutputManager buffer helpers, playVideoChunk(), markUnplayable(),
         assert.deepEqual(errors, []);
     }
 });
+
+test("LiveAudioOutputManager.resume() and resumeContext() re-check close, resume, and init ownership across re-entrant callbacks", async () => {
+    const settle = () => new Promise((resolve) => setTimeout(resolve, 0));
+    const makeEnv = (opts = {}) => {
+        const createdContexts = [];
+        const createdNodes = [];
+        const pendingLoads = [];
+        const errors = [];
+        const consoleErrors = [];
+        let ctxSeq = 0;
+
+        class FakeAudioContext {
+            constructor() {
+                this.id = ++ctxSeq;
+                this.state = opts.initialState || "running";
+                this.destination = { id: this.id };
+                this.closeCalls = 0;
+                this.resumeCalls = 0;
+                this.audioWorklet = {
+                    addModule: () => {
+                        if (opts.holdAddModule) {
+                            const d = Promise.withResolvers();
+                            pendingLoads.push(d);
+                            return d.promise;
+                        }
+                        return Promise.resolve();
+                    },
+                };
+                createdContexts.push(this);
+            }
+            close() {
+                this.closeCalls++;
+                this.state = "closed";
+                return Promise.resolve();
+            }
+            resume() {
+                this.resumeCalls++;
+                this.state = "running";
+                return Promise.resolve();
+            }
+        }
+
+        class FakeAudioWorkletNode {
+            constructor(ctx) {
+                this.context = ctx;
+                this.port = { messages: [], postMessage: (msg) => this.port.messages.push(msg) };
+                this.disconnected = 0;
+                this.onprocessorerror = null;
+                createdNodes.push(this);
+            }
+            connect() {}
+            disconnect() {
+                this.disconnected++;
+            }
+        }
+
+        const { LiveAudioOutputManager } = loadScript("live-media-manager.js", ["LiveAudioOutputManager"], {
+            AudioContext: FakeAudioContext,
+            AudioWorkletNode: FakeAudioWorkletNode,
+            console: {
+                log() {},
+                warn() {},
+                error: (...args) => consoleErrors.push(args),
+            },
+        });
+        const mgr = new LiveAudioOutputManager();
+        mgr.onPlayerError = (msg) => errors.push(msg);
+        return { mgr, createdContexts, createdNodes, pendingLoads, errors, consoleErrors };
+    };
+
+    const unhandled = [];
+    const onUnhandled = (reason) => unhandled.push(reason);
+    process.on("unhandledRejection", onUnhandled);
+    try {
+        // 1. Re-entrant close() inside old audioContext.close() during resume() leaves manager closed with no new context.
+        for (const freezeMgr of [false, true]) {
+            const { mgr, createdContexts } = makeEnv({ holdAddModule: true });
+            let triggerClose = true;
+            const oldCtx = {
+                state: "running",
+                closeCalls: 0,
+                close() {
+                    this.closeCalls++;
+                    this.state = "closed";
+                    if (triggerClose) {
+                        triggerClose = false;
+                        mgr.close();
+                    }
+                    return Promise.resolve();
+                },
+            };
+            mgr.audioContext = oldCtx;
+            mgr.ready = null;
+            if (freezeMgr) Object.freeze(mgr);
+            mgr.resume();
+            assert.equal(oldCtx.closeCalls, 1);
+            assert.equal(createdContexts.length, 0);
+            if (!freezeMgr) {
+                assert.equal(mgr.audioContext, null);
+                assert.equal(mgr.ready, null);
+            }
+        }
+
+        // 2. Re-entrant resume() inside audioContext.close() or workletNode.disconnect() during outer resume()
+        //    keeps the inner context and does not build/orphan a second one.
+        {
+            const { mgr, createdContexts, pendingLoads } = makeEnv({ holdAddModule: true });
+            let triggerResume = true;
+            mgr.audioContext = {
+                state: "running",
+                close() {
+                    this.state = "closed";
+                    if (triggerResume) {
+                        triggerResume = false;
+                        mgr.resume();
+                    }
+                    return Promise.resolve();
+                },
+            };
+            mgr.ready = null;
+            mgr.resume();
+            assert.equal(createdContexts.length, 1);
+            assert.equal(mgr.audioContext, createdContexts[0]);
+            assert.notEqual(mgr.ready, null);
+            pendingLoads[0].resolve();
+            await settle();
+            assert.notEqual(mgr.workletNode, null);
+            assert.equal(createdContexts[0].state, "running");
+        }
+        {
+            const { mgr, createdContexts } = makeEnv({ holdAddModule: true });
+            let triggerResume = true;
+            mgr.audioContext = { state: "closed", close: () => Promise.resolve() };
+            mgr.workletNode = {
+                onprocessorerror: null,
+                disconnect() {
+                    if (triggerResume) {
+                        triggerResume = false;
+                        mgr.resume();
+                    }
+                },
+            };
+            mgr.resume();
+            assert.equal(createdContexts.length, 1);
+            assert.equal(mgr.audioContext, createdContexts[0]);
+            assert.equal(createdContexts[0].state, "running");
+        }
+
+        // 3. Re-entrant close() or resume() inside getters/setters before resumeContext() aborts outer resume().
+        for (const hook of ["audioContext", "state", "ready", "workletNode", "failed", "generation", "retryAt", "crashReported"]) {
+            const { mgr, createdContexts } = makeEnv({ holdAddModule: true });
+            let triggered = false;
+            if (hook === "state") {
+                mgr.audioContext = {
+                    get state() {
+                        if (!triggered) {
+                            triggered = true;
+                            mgr.close();
+                        }
+                        return "running";
+                    },
+                    close() {
+                        return Promise.resolve();
+                    },
+                };
+            } else if (hook === "audioContext" || hook === "ready" || hook === "workletNode" || hook === "failed") {
+                const val = hook === "failed" ? Promise.resolve() : null;
+                Object.defineProperty(mgr, hook, {
+                    configurable: true,
+                    get() {
+                        if (!triggered) {
+                            triggered = true;
+                            mgr.close();
+                        }
+                        return val;
+                    },
+                    set() {},
+                });
+            } else if (hook === "generation") {
+                mgr.failed = Promise.resolve();
+                let storedGen = 0;
+                Object.defineProperty(mgr, "generation", {
+                    configurable: true,
+                    get() {
+                        return storedGen;
+                    },
+                    set(v) {
+                        storedGen = v;
+                        if (!triggered) {
+                            triggered = true;
+                            mgr.close();
+                        }
+                    },
+                });
+            } else {
+                let stored = hook === "crashReported" ? true : 1234;
+                Object.defineProperty(mgr, hook, {
+                    configurable: true,
+                    get() {
+                        return stored;
+                    },
+                    set(v) {
+                        stored = v;
+                        if (!triggered) {
+                            triggered = true;
+                            mgr.close();
+                        }
+                    },
+                });
+            }
+            mgr.resume();
+            assert.equal(createdContexts.length, 0, `hook=${hook}: outer resume must not open a context after close()`);
+        }
+
+        // 4. Custom close() override calling resume() (returning or throwing) and throwing resumeContext() override
+        //    calling close() do not wipe or recreate contexts via runAudioOutputMethod fallback.
+        {
+            const { mgr, createdContexts, pendingLoads } = makeEnv({ holdAddModule: true });
+            mgr.audioContext = { state: "closed", close: () => Promise.resolve() };
+            let ran = false;
+            mgr.close = function () {
+                if (!ran) {
+                    ran = true;
+                    this.audioContext = null;
+                    this.resume();
+                }
+            };
+            mgr.resume();
+            assert.equal(createdContexts.length, 1);
+            assert.equal(mgr.audioContext, createdContexts[0]);
+            pendingLoads[0].resolve();
+            await settle();
+            assert.notEqual(mgr.workletNode, null, "inner resume init must not be invalidated by retroactive close count");
+        }
+        {
+            const { mgr, createdContexts } = makeEnv({ holdAddModule: true });
+            mgr.audioContext = { state: "closed", close: () => Promise.resolve() };
+            let ran = false;
+            mgr.close = function () {
+                if (!ran) {
+                    ran = true;
+                    this.audioContext = null;
+                    this.resume();
+                    throw new Error("close override threw after resume");
+                }
+            };
+            mgr.resume();
+            assert.equal(createdContexts.length, 1);
+            assert.equal(mgr.audioContext, createdContexts[0]);
+            assert.equal(createdContexts[0].state, "running");
+        }
+        {
+            const { mgr, createdContexts } = makeEnv({ holdAddModule: true });
+            mgr.resumeContext = function () {
+                this.close();
+                throw new Error("resumeContext override threw after close");
+            };
+            mgr.resume();
+            assert.equal(createdContexts.length, 0);
+        }
+
+        // 5. resumeContext() and _resumeAudioContext() skip audioContext.resume() on re-entrant close().
+        {
+            const { mgr } = makeEnv();
+            const ctx = { state: "suspended", resumeCalls: 0, resume() { this.resumeCalls++; } };
+            mgr._initializeAudioContext = () => ({
+                get ready() {
+                    mgr.close();
+                    return Promise.resolve();
+                },
+                audioContext: ctx,
+            });
+            mgr.resumeContext();
+            assert.equal(ctx.resumeCalls, 0);
+        }
+        {
+            const { mgr } = makeEnv();
+            const ctx = {
+                state: "suspended",
+                resumeCalls: 0,
+                get resume() {
+                    mgr.close();
+                    return () => {
+                        this.resumeCalls++;
+                    };
+                },
+            };
+            mgr._resumeAudioContext(ctx);
+            assert.equal(ctx.resumeCalls, 0);
+        }
+
+        // 6. _initializeAudioContext() cleaning up an externally closed context aborts if close() re-entrantly calls close() or resume().
+        {
+            const { mgr, createdContexts } = makeEnv({ holdAddModule: true });
+            let triggerClose = true;
+            mgr.audioContext = { state: "closed", close: () => Promise.resolve() };
+            mgr.workletNode = {
+                onprocessorerror: null,
+                disconnect() {
+                    if (triggerClose) {
+                        triggerClose = false;
+                        mgr.close();
+                    }
+                },
+            };
+            const p = mgr.initializeAudioContext();
+            await assert.rejects(p, /superseded/);
+            assert.equal(createdContexts.length, 0);
+        }
+        {
+            const { mgr, createdContexts } = makeEnv({ holdAddModule: true });
+            let triggerResume = true;
+            mgr.audioContext = { state: "closed", close: () => Promise.resolve() };
+            mgr.workletNode = {
+                onprocessorerror: null,
+                disconnect() {
+                    if (triggerResume) {
+                        triggerResume = false;
+                        mgr.resume();
+                    }
+                },
+            };
+            const p = mgr.initializeAudioContext();
+            await assert.rejects(p, /superseded/);
+            assert.equal(createdContexts.length, 1);
+            assert.equal(mgr.audioContext, createdContexts[0]);
+        }
+
+        await settle();
+        assert.deepEqual(unhandled, []);
+    } finally {
+        process.off("unhandledRejection", onUnhandled);
+    }
+});
+
+test("LiveAudioOutputManager.playAudioChunk() and clear() re-check close, resume, and init ownership across re-entrant callbacks and frozen instances", async () => {
+    const AUDIO_CHUNK = btoa("AAAA");
+    const settle = () => new Promise((resolve) => setTimeout(resolve, 0));
+    const makeEnv = (opts = {}) => {
+        const createdContexts = [];
+        const createdNodes = [];
+        const pendingLoads = [];
+        const errors = [];
+        let ctxSeq = 0;
+
+        class FakeAudioContext {
+            constructor() {
+                this.id = ++ctxSeq;
+                this.state = opts.initialState || "suspended";
+                this.destination = { id: this.id };
+                this.closeCalls = 0;
+                this.resumeCalls = 0;
+                this.audioWorklet = {
+                    addModule: () => {
+                        if (opts.onAddModule) opts.onAddModule(this);
+                        if (opts.failAddModule) return Promise.reject(new Error("addModule fail"));
+                        if (opts.holdAddModule) {
+                            const d = Promise.withResolvers();
+                            pendingLoads.push(d);
+                            return d.promise;
+                        }
+                        return Promise.resolve();
+                    },
+                };
+                createdContexts.push(this);
+            }
+            close() {
+                this.closeCalls++;
+                this.state = "closed";
+                return Promise.resolve();
+            }
+            resume() {
+                this.resumeCalls++;
+                this.state = "running";
+                return Promise.resolve();
+            }
+        }
+
+        class FakeAudioWorkletNode {
+            constructor(ctx) {
+                this.context = ctx;
+                this.port = { messages: [], postMessage: (msg) => this.port.messages.push(msg) };
+                this.disconnected = 0;
+                this.onprocessorerror = null;
+                createdNodes.push(this);
+            }
+            connect() {}
+            disconnect() {
+                this.disconnected++;
+            }
+        }
+
+        const { LiveAudioOutputManager } = loadScript("live-media-manager.js", ["LiveAudioOutputManager"], {
+            AudioContext: FakeAudioContext,
+            AudioWorkletNode: FakeAudioWorkletNode,
+            atob,
+            console: { log() {}, warn() {}, error() {} },
+        });
+        const mgr = new LiveAudioOutputManager();
+        mgr.onPlayerError = (msg) => errors.push(msg);
+        return { mgr, createdContexts, createdNodes, pendingLoads, errors };
+    };
+
+    const unhandled = [];
+    const onUnhandled = (reason) => unhandled.push(reason);
+    process.on("unhandledRejection", onUnhandled);
+    try {
+        // 1. Re-entrant close() inside init.ready getter (throwing or returning rejected) suppresses reportFailure().
+        {
+            const { mgr, errors } = makeEnv();
+            mgr._initializeAudioContext = () => ({
+                get ready() {
+                    mgr.close();
+                    throw new Error("ready getter fail after close");
+                },
+                audioContext: null,
+            });
+            mgr.playAudioChunk(AUDIO_CHUNK);
+            await settle();
+            assert.equal(mgr.crashReported, false);
+            assert.deepEqual(errors, []);
+        }
+        {
+            const { mgr, errors } = makeEnv();
+            const rejected = Promise.reject(new Error("late load fail"));
+            const ctx = { state: "suspended", resumeCalls: 0, resume() { this.resumeCalls++; } };
+            mgr._initializeAudioContext = () => ({
+                get ready() {
+                    mgr.close();
+                    return rejected;
+                },
+                audioContext: ctx,
+            });
+            mgr.playAudioChunk(AUDIO_CHUNK);
+            await settle();
+            assert.equal(mgr.crashReported, false);
+            assert.deepEqual(errors, []);
+            assert.equal(ctx.resumeCalls, 0);
+        }
+
+        // 2. Re-entrant close() inside ready.then or this.generation getter suppresses stale reportFailure() and playback.
+        {
+            const { mgr, errors } = makeEnv();
+            const d = Promise.withResolvers();
+            const ctx = { state: "suspended", resumeCalls: 0, resume() { this.resumeCalls++; } };
+            const readyProxy = {
+                get then() {
+                    mgr.close();
+                    return d.promise.then.bind(d.promise);
+                },
+            };
+            mgr._initializeAudioContext = () => ({ ready: readyProxy, audioContext: ctx });
+            mgr.playAudioChunk(AUDIO_CHUNK);
+            d.reject(new Error("closed ready fail"));
+            await settle();
+            assert.equal(mgr.crashReported, false);
+            assert.deepEqual(errors, []);
+            assert.equal(ctx.resumeCalls, 0);
+        }
+        {
+            const { mgr, errors } = makeEnv();
+            const d = Promise.withResolvers();
+            const ctx = { state: "suspended", resumeCalls: 0, resume() { this.resumeCalls++; } };
+            let storedGen = 0;
+            let triggerClose = true;
+            Object.defineProperty(mgr, "generation", {
+                configurable: true,
+                get() {
+                    if (triggerClose) {
+                        triggerClose = false;
+                        mgr.close();
+                    }
+                    return storedGen;
+                },
+                set(v) {
+                    storedGen = v;
+                },
+            });
+            mgr._initializeAudioContext = () => ({ ready: d.promise, audioContext: ctx });
+            mgr.playAudioChunk(AUDIO_CHUNK);
+            d.reject(new Error("closed ready fail"));
+            await settle();
+            assert.equal(mgr.generation, 1);
+            assert.equal(mgr.crashReported, false);
+            assert.deepEqual(errors, []);
+            assert.equal(ctx.resumeCalls, 0);
+        }
+
+        // 3. Re-entrant close() inside addModule() (returning rejectedSuperseded) or this.audioContext setter (throwing)
+        //    suppresses reportFailure(), while a plain frozen manager throw still reports failure.
+        {
+            let mgrRef;
+            const { mgr, errors, createdContexts } = makeEnv({
+                onAddModule: () => mgrRef.close(),
+            });
+            mgrRef = mgr;
+            mgr.playAudioChunk(AUDIO_CHUNK);
+            await settle();
+            assert.equal(createdContexts.length, 1);
+            assert.equal(createdContexts[0].closeCalls, 1);
+            assert.equal(createdContexts[0].resumeCalls, 0);
+            assert.equal(mgr.crashReported, false);
+            assert.deepEqual(errors, []);
+        }
+        {
+            const { mgr, errors, createdContexts } = makeEnv();
+            let storedAc = null;
+            let triggerClose = true;
+            Object.defineProperty(mgr, "audioContext", {
+                configurable: true,
+                get() {
+                    return storedAc;
+                },
+                set(v) {
+                    storedAc = v;
+                    if (v && triggerClose) {
+                        triggerClose = false;
+                        mgr.close();
+                        throw new Error("setter boom after close");
+                    }
+                },
+            });
+            mgr.playAudioChunk(AUDIO_CHUNK);
+            await settle();
+            assert.equal(createdContexts.length, 1);
+            assert.equal(createdContexts[0].closeCalls, 1);
+            assert.equal(mgr.crashReported, false);
+            assert.deepEqual(errors, []);
+        }
+        {
+            const { mgr, errors, createdContexts } = makeEnv();
+            mgr.audioContext = { state: "closed", close: () => Promise.resolve() };
+            Object.freeze(mgr);
+            mgr.playAudioChunk(AUDIO_CHUNK);
+            await settle();
+            assert.equal(createdContexts.length, 1);
+            assert.equal(createdContexts[0].closeCalls, 1);
+            assert.equal(errors.length, 1, "non-re-entrant frozen throw after closed-context cleanup still reports failure");
+        }
+
+        // 4. Frozen manager with pending ready + close() suppresses both late audio posting and late reportFailure(),
+        //    and suppresses clear() posting too.
+        for (const outcome of ["resolve", "reject"]) {
+            const { mgr, errors } = makeEnv();
+            const d = Promise.withResolvers();
+            const posted = [];
+            const ctx = { state: "running", close() { return Promise.resolve(); } };
+            mgr.audioContext = ctx;
+            mgr.ready = d.promise;
+            Object.freeze(mgr);
+            mgr.playAudioChunk(AUDIO_CHUNK);
+            mgr.clear();
+            mgr.close();
+            if (outcome === "resolve") {
+                d.resolve({ port: { postMessage: (msg) => posted.push(msg) } });
+            } else {
+                d.reject(new Error("frozen load fail"));
+            }
+            await settle();
+            assert.deepEqual(posted, [], `outcome=${outcome}: frozen manager must not post audio or clear after close()`);
+            assert.deepEqual(errors, [], `outcome=${outcome}: frozen manager must not reportFailure after close()`);
+        }
+
+        // 5. Re-entrant close() inside onFulfilled/onRejected getters suppresses postMessage() and reportFailure().
+        {
+            const { mgr } = makeEnv();
+            const d = Promise.withResolvers();
+            const posted = [];
+            mgr.audioContext = { state: "running", close() { return Promise.resolve(); } };
+            mgr.ready = d.promise;
+            mgr.playAudioChunk(AUDIO_CHUNK);
+            d.resolve({
+                port: {
+                    get postMessage() {
+                        mgr.close();
+                        return (msg) => posted.push(msg);
+                    },
+                },
+            });
+            await settle();
+            assert.deepEqual(posted, []);
+        }
+        {
+            const { mgr, errors } = makeEnv();
+            const d = Promise.withResolvers();
+            let reads = 0;
+            let storedGen = 0;
+            Object.defineProperty(mgr, "generation", {
+                configurable: true,
+                get() {
+                    reads++;
+                    if (reads === 2) {
+                        mgr.close();
+                        return 0; // Return stale generation after close().
+                    }
+                    return storedGen;
+                },
+                set(v) {
+                    storedGen = v;
+                },
+            });
+            mgr.audioContext = { state: "running", close() { return Promise.resolve(); } };
+            mgr.ready = d.promise;
+            mgr.playAudioChunk(AUDIO_CHUNK);
+            d.reject(new Error("late fail"));
+            await settle();
+            assert.equal(mgr.crashReported, false);
+            assert.deepEqual(errors, []);
+        }
+
+        // 6. Healthy active player + synchronous resume() still plays queued chunk;
+        //    frozen failed player + synchronous resume() suppresses stale reportFailure().
+        {
+            const { mgr, createdNodes } = makeEnv({ initialState: "running" });
+            mgr.resume();
+            await settle();
+            assert.equal(createdNodes.length, 1);
+            mgr.playAudioChunk(AUDIO_CHUNK);
+            mgr.resume();
+            await settle();
+            assert.equal(createdNodes[0].port.messages.length, 1);
+        }
+        {
+            const { mgr, errors } = makeEnv({ failAddModule: true });
+            const d = Promise.withResolvers();
+            mgr.failed = d.promise;
+            mgr.retryAt = Infinity;
+            Object.freeze(mgr);
+            mgr.playAudioChunk(AUDIO_CHUNK);
+            mgr.resume();
+            d.reject(new Error("stale backoff fail"));
+            await settle();
+            assert.deepEqual(errors, []);
+        }
+
+        await settle();
+        assert.deepEqual(unhandled, []);
+    } finally {
+        process.off("unhandledRejection", onUnhandled);
+    }
+});
