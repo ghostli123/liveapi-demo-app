@@ -474,16 +474,25 @@ function initApplicationManagers() {
     const liveAudioInputManager = AppState.liveAudioInputManager;
     if (liveAudioInputManager) {
         liveAudioInputManager.onNewAudioRecordingChunk = (audioData) => {
+            const sessionAtStart = endSessionCount;
+            const streamEndAtStart = audioStreamEndCount;
+            const micRecord = snapshotAttempt("micAttempt");
+            const isStillOwned = () =>
+                endSessionCount === sessionAtStart &&
+                audioStreamEndCount === streamEndAtStart &&
+                !isAttemptRecordSuperseded("micAttempt", micRecord);
             const currentApi = /** @type {GeminiLiveAPI | null | undefined} */ (readProp(AppState, "geminiLiveApi"));
+            if (!isStillOwned() || !currentApi) return;
             const sendAudioMessage = readProp(currentApi, "sendAudioMessage");
-            if (!currentApi || typeof sendAudioMessage !== "function") return;
+            if (!isStillOwned() || typeof sendAudioMessage !== "function") return;
             let sent = false;
             runCleanupStep("send audio chunk", () => {
                 sent = Boolean(sendAudioMessage.call(currentApi, audioData));
             });
-            if (sent && readProp(currentApi, "isSetupComplete") && !isWebRtcTransport(currentApi)) {
-                writeAppStateWithFallback("wsAudioStreamActive", true, "set wsAudioStreamActive");
-            }
+            if (!sent || !isStillOwned()) return;
+            if (!readProp(currentApi, "isSetupComplete") || !isStillOwned()) return;
+            if (isWebRtcTransport(currentApi) || !isStillOwned()) return;
+            writeAppStateWithFallback("wsAudioStreamActive", true, "set wsAudioStreamActive");
         };
         liveAudioInputManager.onMicrophoneEnded = () => microphoneEnded();
         liveAudioInputManager.onMicrophoneFailed = () => microphoneEnded(MIC_FAILED_MESSAGE);
@@ -511,8 +520,28 @@ function initApplicationManagers() {
             }
         };
         liveVideoManager.onEnded = (track) => {
+            const sessionAtStart = endSessionCount;
+            const expectedStopToken = stopVideoTrackCallCount + 1;
             runCleanupStep("stopSendingVideoTrack", () => stopSendingVideoTrack(track, "camera"));
+            const stopOwnership = lastStopVideoTrackOwnership;
+            if (
+                endSessionCount !== sessionAtStart ||
+                stopVideoTrackCallCount !== expectedStopToken ||
+                !stopOwnership ||
+                stopOwnership.token !== expectedStopToken ||
+                isAttemptRecordSuperseded("videoAttempt", stopOwnership.videoRecord)
+            ) {
+                return;
+            }
+            const videoRecord = stopOwnership.videoRecord;
             runCleanupStep("showCameraState", () => showCameraState(false));
+            if (
+                endSessionCount !== sessionAtStart ||
+                stopVideoTrackCallCount !== expectedStopToken ||
+                isAttemptRecordSuperseded("videoAttempt", videoRecord)
+            ) {
+                return;
+            }
             AppUI.showModal(CAMERA_ENDED_MESSAGE);
         };
     }
@@ -4027,6 +4056,8 @@ function isAttemptSuperseded(key, attempt, attemptCount) {
     }
 }
 
+let audioStreamEndCount = 0;
+
 // With automatic activity detection the server ends a spoken turn after a
 // stretch of quiet audio, so when WebSocket media stops mid-sentence it keeps
 // waiting and the last words get no answer. audio_stream_end tells it the audio
@@ -4072,6 +4103,7 @@ function endAudioStream(api) {
         }
     });
     if (!isStillOwned()) return;
+    audioStreamEndCount++;
     writeAppStateWithFallback("wsAudioStreamActive", false, "endAudioStream clear wsAudioStreamActive");
 }
 
@@ -4167,8 +4199,23 @@ const CAMERA_ENDED_MESSAGE =
 // The microphone's track ended, or its capture worklet failed, without the app
 // stopping it: turn the mic off and say why.
 function microphoneEnded(message = MIC_ENDED_MESSAGE) {
+    const sessionAtStart = endSessionCount;
+    const micRecord = snapshotAttempt("micAttempt");
     if (!isMicOn()) return;
+    if (endSessionCount !== sessionAtStart || isAttemptRecordSuperseded("micAttempt", micRecord)) {
+        return;
+    }
+    const expectedMicCount = AppStateAttemptCounts.micAttempt + 1;
     micBtnClick();
+    const micBump = AppStateAttemptLastBumped.micAttempt;
+    if (
+        endSessionCount !== sessionAtStart ||
+        !micBump ||
+        micBump.count !== expectedMicCount ||
+        isAttemptRecordSuperseded("micAttempt", micBump)
+    ) {
+        return;
+    }
     AppUI.showModal(message);
 }
 
@@ -4603,6 +4650,10 @@ function sendFramesIfWebSocket(source, webRtcManager) {
     }
 }
 
+let stopVideoTrackCallCount = 0;
+/** @type {{ token: number, videoRecord: { count: number, attempt: number | undefined } } | null} */
+let lastStopVideoTrackOwnership = null;
+
 // A camera or screen track ended; stop the WebRTC sender if it was sending it,
 // so the session (and a renegotiated one after resumption) doesn't keep it.
 /**
@@ -4610,23 +4661,40 @@ function sendFramesIfWebSocket(source, webRtcManager) {
  * @param {"camera" | "screen"} [source]
  */
 function stopSendingVideoTrack(track, source) {
+    const sessionAtStart = endSessionCount;
+    const callToken = ++stopVideoTrackCallCount;
+    let videoRecord = snapshotAttempt("videoAttempt");
+    const isStillOwned = () =>
+        endSessionCount === sessionAtStart &&
+        stopVideoTrackCallCount === callToken &&
+        !isAttemptRecordSuperseded("videoAttempt", videoRecord);
     // Only invalidate the current videoAttempt if this source actually claimed
     // ownership: an already-ended screen pick before startScreenCapture()
     // claims videoAttempt must not cancel a camera start in flight.
     if (!source || readAppStateWithFallback("videoOwner", null) === source) {
-        bumpAttempt("videoAttempt", "increment videoAttempt");
+        if (!isStillOwned()) return;
+        videoRecord = bumpAttempt("videoAttempt", "increment videoAttempt");
+        if (!isStillOwned()) return;
         writeAppStateWithFallback("videoOwner", null, "clear videoOwner");
     }
+    if (!isStillOwned()) return;
     runCleanupStep("webRtcManager.detachVideoStream", () => {
-        const webRtcManager = AppState.geminiLiveApi?.webRtcManager;
-        const videoTrack = webRtcManager?.videoTrack;
-        if (!webRtcManager || !videoTrack) return;
+        const api = AppState.geminiLiveApi;
+        if (!isStillOwned()) return;
+        const webRtcManager = api?.webRtcManager;
+        if (!isStillOwned() || !webRtcManager) return;
+        const videoTrack = webRtcManager.videoTrack;
+        if (!isStillOwned() || !videoTrack) return;
         if (videoTrack !== track && videoTrack.readyState !== "ended") return;
+        if (!isStillOwned()) return;
         const detachVideoStream = webRtcManager.detachVideoStream;
-        if (typeof detachVideoStream === "function") {
+        if (isStillOwned() && typeof detachVideoStream === "function") {
             detachVideoStream.call(webRtcManager);
         }
     });
+    if (isStillOwned()) {
+        lastStopVideoTrackOwnership = { token: callToken, videoRecord };
+    }
 }
 
 function cameraBtnClick() {
@@ -4677,19 +4745,32 @@ function newCameraSelected() {
     }
 }
 
+let micSelectionGeneration = 0;
+
 function newMicSelected() {
+    const sessionAtStart = endSessionCount;
+    const selectionGen = ++micSelectionGeneration;
+    const micRecord = snapshotAttempt("micAttempt");
+    const isStillOwned = () =>
+        endSessionCount === sessionAtStart &&
+        micSelectionGeneration === selectionGen &&
+        !isAttemptRecordSuperseded("micAttempt", micRecord);
     const audioInput = /** @type {LiveAudioInputManager | null | undefined} */ (
         readProp(AppState, "liveAudioInputManager")
     );
+    if (!isStillOwned()) return;
     if (audioInput) {
         runCleanupStep("set microphone deviceId", () => {
-            audioInput.deviceId = AppUI.getValue("audioSource") || null;
+            const deviceId = AppUI.getValue("audioSource") || null;
+            if (!isStillOwned()) return;
+            audioInput.deviceId = deviceId;
         });
     }
-    if (isMicOn()) {
-        cancelTurnStart();
-        startAudioInput();
-    }
+    if (!isStillOwned()) return;
+    if (!isMicOn() || !isStillOwned()) return;
+    cancelTurnStart();
+    if (!isStillOwned()) return;
+    startAudioInput();
 }
 
 // --- Device Enumeration ---

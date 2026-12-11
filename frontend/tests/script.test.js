@@ -32865,3 +32865,592 @@ test("setModalOpen() and openModal() re-check ownership across re-entrant callba
         }
     }
 });
+
+test("microphoneEnded(), liveAudioInputManager.onNewAudioRecordingChunk, and newMicSelected() re-check session and mic ownership across re-entrant callbacks", () => {
+    // 1. microphoneEnded(): re-entrant endSession(), replacement micAttempt bump, or
+    //    nested stopAudioInput() inside isMicOn(), disconnectMicrophone(), or showMicState()
+    //    skips stale AppUI.showModal() (including when AppState is frozen).
+    for (const mode of [
+        "endSessionInDisconnect",
+        "micAttemptInDisconnect",
+        "endSessionInShowMicState",
+        "micAttemptInShowMicState",
+        "endSessionInIsMicOn",
+        "frozenEndSession",
+        "frozenNormal",
+    ]) {
+        const dialogs = [];
+        const { context, element } = loadSession();
+        const { AppState } = context;
+        const dialog = element("dialog");
+        dialog.show = () => {
+            dialogs.push(element("dialogMessage").textContent);
+        };
+        element("micBtn").hidden = false;
+        element("micOffBtn").hidden = true;
+        let stopCalls = 0;
+        let reentered = false;
+
+        if (mode === "endSessionInIsMicOn") {
+            let micHidden = false;
+            Object.defineProperty(element("micBtn"), "hidden", {
+                configurable: true,
+                get() {
+                    if (!reentered) {
+                        reentered = true;
+                        context.endSession();
+                    }
+                    return micHidden;
+                },
+                set(v) {
+                    micHidden = v;
+                },
+            });
+        }
+
+        if (mode === "endSessionInShowMicState" || mode === "micAttemptInShowMicState") {
+            let micHidden = false;
+            Object.defineProperty(element("micBtn"), "hidden", {
+                configurable: true,
+                get() {
+                    return micHidden;
+                },
+                set(v) {
+                    micHidden = v;
+                    if (v && !reentered) {
+                        reentered = true;
+                        if (mode === "endSessionInShowMicState") {
+                            context.endSession();
+                        } else {
+                            AppState.micAttempt += 1;
+                            element("micOffBtn").hidden = true;
+                        }
+                    }
+                },
+            });
+        }
+
+        AppState.liveAudioInputManager = {
+            disconnectMicrophone() {
+                stopCalls++;
+                if (
+                    (mode === "endSessionInDisconnect" ||
+                        mode === "micAttemptInDisconnect" ||
+                        mode === "frozenEndSession") &&
+                    !reentered
+                ) {
+                    reentered = true;
+                    if (mode === "micAttemptInDisconnect") {
+                        AppState.micAttempt += 1;
+                    } else {
+                        context.endSession();
+                    }
+                }
+            },
+        };
+
+        if (mode === "frozenEndSession" || mode === "frozenNormal") {
+            Object.freeze(AppState);
+        }
+
+        context.microphoneEnded("mic unplugged");
+        if (mode === "frozenNormal") {
+            assert.equal(stopCalls, 1, `mode=${mode}: stopped mic`);
+            assert.deepEqual(dialogs, ["mic unplugged"], `mode=${mode}: normal frozen path still shows modal`);
+        } else {
+            assert.equal(reentered, true, `mode=${mode}: re-entered`);
+            assert.deepEqual(dialogs, [], `mode=${mode}: suppressed stale mic-ended modal`);
+            if (mode === "endSessionInIsMicOn") {
+                assert.equal(stopCalls, 1, `mode=${mode}: only endSession stopped mic, not stale micBtnClick`);
+            }
+        }
+    }
+
+    // 2. liveAudioInputManager.onNewAudioRecordingChunk: re-entrant stopAudioInput(),
+    //    endSession(), endAudioStream(), or micAttempt bump across getters and sendAudioMessage()
+    //    skips stale sends and suppresses wsAudioStreamActive = true.
+    for (const mode of [
+        "stopInSend",
+        "endSessionInSend",
+        "endAudioStreamInSend",
+        "micAttemptInSend",
+        "stopInApiGetter",
+        "stopInMethodGetter",
+        "stopInSetupGetter",
+        "stopInTransportGetter",
+        "frozenStopInSend",
+    ]) {
+        const { context, element } = loadSession();
+        const { AppState } = context;
+        const api = AppState.geminiLiveApi;
+        api.isSetupComplete = true;
+        api.transportMode = "websocket";
+        AppState.wsAudioStreamActive = false;
+        element("micBtn").hidden = false;
+        element("micOffBtn").hidden = true;
+        let sendCalls = 0;
+        let streamEndCalls = 0;
+        let reentered = false;
+
+        api.sendAudioStreamEnd = () => {
+            streamEndCalls++;
+        };
+        api.sendAudioMessage = () => {
+            sendCalls++;
+            if (
+                (mode === "stopInSend" ||
+                    mode === "endSessionInSend" ||
+                    mode === "endAudioStreamInSend" ||
+                    mode === "micAttemptInSend" ||
+                    mode === "frozenStopInSend") &&
+                !reentered
+            ) {
+                reentered = true;
+                if (mode === "endSessionInSend") {
+                    context.endSession();
+                } else if (mode === "endAudioStreamInSend") {
+                    AppState.wsAudioStreamActive = true;
+                    context.endAudioStream(api);
+                } else if (mode === "micAttemptInSend") {
+                    AppState.micAttempt += 1;
+                } else {
+                    context.stopAudioInput();
+                }
+            }
+            return true;
+        };
+
+        if (mode === "stopInApiGetter") {
+            const origApi = api;
+            Object.defineProperty(AppState, "geminiLiveApi", {
+                configurable: true,
+                get() {
+                    if (!reentered) {
+                        reentered = true;
+                        context.stopAudioInput(origApi);
+                    }
+                    return origApi;
+                },
+            });
+        } else if (mode === "stopInMethodGetter") {
+            const origSend = api.sendAudioMessage;
+            Object.defineProperty(api, "sendAudioMessage", {
+                configurable: true,
+                get() {
+                    if (!reentered) {
+                        reentered = true;
+                        context.stopAudioInput(api);
+                    }
+                    return origSend;
+                },
+            });
+        } else if (mode === "stopInSetupGetter") {
+            Object.defineProperty(api, "isSetupComplete", {
+                configurable: true,
+                get() {
+                    if (!reentered) {
+                        reentered = true;
+                        context.stopAudioInput(api);
+                    }
+                    return true;
+                },
+            });
+        } else if (mode === "stopInTransportGetter") {
+            Object.defineProperty(api, "transportMode", {
+                configurable: true,
+                get() {
+                    if (!reentered) {
+                        reentered = true;
+                        context.stopAudioInput(api);
+                    }
+                    return "websocket";
+                },
+            });
+        } else if (mode === "frozenStopInSend") {
+            Object.freeze(AppState);
+        }
+
+        AppState.liveAudioInputManager.onNewAudioRecordingChunk("pcm");
+        assert.equal(reentered, true, `mode=${mode}: re-entered`);
+        assert.equal(AppState.wsAudioStreamActive, false, `mode=${mode}: did not mark wsAudioStreamActive true`);
+        if (mode === "stopInApiGetter" || mode === "stopInMethodGetter") {
+            assert.equal(sendCalls, 0, `mode=${mode}: skipped sendAudioMessage`);
+        } else {
+            assert.equal(sendCalls, 1, `mode=${mode}: sendAudioMessage ran once`);
+        }
+        if (mode === "endAudioStreamInSend") {
+            assert.equal(streamEndCalls, 1, `mode=${mode}: endAudioStream ran inside send`);
+        }
+        if (mode === "frozenStopInSend") {
+            // Confirm fallback flag stayed false too by verifying endAudioStream skips audio_stream_end.
+            AppState.liveAudioInputManager.processor = null;
+            context.endAudioStream(api);
+            assert.equal(streamEndCalls, 0, `mode=${mode}: frozen fallback wsAudioStreamActive stayed false`);
+        }
+    }
+
+    // 3. newMicSelected(): re-entrant endSession(), micAttempt bump, or nested newMicSelected()
+    //    across liveAudioInputManager getter, #audioSource value getter, deviceId setter,
+    //    isMicOn(), or cancelTurnStart() skips stale deviceId writes, cancelTurnStart(), and startAudioInput().
+    for (const mode of [
+        "endSessionInDeviceIdSetter",
+        "micAttemptInDeviceIdSetter",
+        "endSessionInManagerGetter",
+        "nestedInSourceValueGetter",
+        "endSessionInIsMicOn",
+        "endSessionInCancelTurnStart",
+    ]) {
+        const { context, element } = loadSession();
+        const { AppState } = context;
+        element("audioSource").value = "mic-old";
+        element("micBtn").hidden = mode === "nestedInSourceValueGetter";
+        element("micOffBtn").hidden = !element("micBtn").hidden;
+        AppState.geminiLiveApi.transportMode = "websocket";
+        let startCalls = 0;
+        let reentered = false;
+        let storedDeviceId = null;
+
+        const audioInput = {
+            recordChunk() {},
+            disconnectMicrophone() {},
+            async updateAudioInterval() {
+                startCalls++;
+            },
+        };
+        Object.defineProperty(audioInput, "deviceId", {
+            configurable: true,
+            get() {
+                return storedDeviceId;
+            },
+            set(v) {
+                storedDeviceId = v;
+                if ((mode === "endSessionInDeviceIdSetter" || mode === "micAttemptInDeviceIdSetter") && !reentered) {
+                    reentered = true;
+                    if (mode === "endSessionInDeviceIdSetter") {
+                        context.endSession();
+                        context.showMicState(true);
+                    } else {
+                        AppState.micAttempt += 1;
+                    }
+                    AppState.turnStarting = true;
+                }
+            },
+        });
+        AppState.liveAudioInputManager = audioInput;
+
+        if (mode === "endSessionInManagerGetter") {
+            Object.defineProperty(AppState, "liveAudioInputManager", {
+                configurable: true,
+                get() {
+                    if (!reentered) {
+                        reentered = true;
+                        context.endSession();
+                        context.showMicState(true);
+                        AppState.turnStarting = true;
+                    }
+                    return audioInput;
+                },
+            });
+        } else if (mode === "nestedInSourceValueGetter") {
+            let sourceVal = "mic-old";
+            Object.defineProperty(element("audioSource"), "value", {
+                configurable: true,
+                get() {
+                    if (!reentered) {
+                        reentered = true;
+                        sourceVal = "mic-new";
+                        context.newMicSelected();
+                        return "mic-old";
+                    }
+                    return sourceVal;
+                },
+                set(v) {
+                    sourceVal = v;
+                },
+            });
+        } else if (mode === "endSessionInIsMicOn") {
+            let micHidden = false;
+            Object.defineProperty(element("micBtn"), "hidden", {
+                configurable: true,
+                get() {
+                    if (!reentered) {
+                        reentered = true;
+                        context.endSession();
+                        AppState.turnStarting = true;
+                    }
+                    return micHidden;
+                },
+                set(v) {
+                    micHidden = v;
+                },
+            });
+        } else if (mode === "endSessionInCancelTurnStart") {
+            let turnStartingVal = true;
+            Object.defineProperty(AppState, "turnStarting", {
+                configurable: true,
+                get() {
+                    return turnStartingVal;
+                },
+                set(v) {
+                    turnStartingVal = v;
+                    if (v === false && !reentered) {
+                        reentered = true;
+                        context.endSession();
+                        context.showMicState(true);
+                    }
+                },
+            });
+        }
+
+        context.newMicSelected();
+        assert.equal(reentered, true, `mode=${mode}: re-entered`);
+        assert.equal(startCalls, 0, `mode=${mode}: did not call startAudioInput()`);
+        if (mode === "nestedInSourceValueGetter") {
+            assert.equal(storedDeviceId, "mic-new", `mode=${mode}: preserved newer deviceId`);
+        } else if (mode === "endSessionInManagerGetter") {
+            assert.equal(storedDeviceId, null, `mode=${mode}: did not write stale deviceId`);
+            assert.equal(AppState.turnStarting, true, `mode=${mode}: preserved replacement turnStarting`);
+        } else if (mode !== "endSessionInCancelTurnStart") {
+            assert.equal(AppState.turnStarting, true, `mode=${mode}: preserved replacement turnStarting`);
+        }
+    }
+});
+
+test("liveVideoManager.onEnded and stopSendingVideoTrack() re-check session and video ownership across re-entrant callbacks", () => {
+    // 1. stopSendingVideoTrack(): re-entrant videoAttempt bump, endSession(), or nested
+    //    stopSendingVideoTrack() across videoOwner, api, webRtcManager, videoTrack, readyState,
+    //    or detachVideoStream getters skips stale owner clears and detachVideoStream().
+    for (const mode of [
+        "attemptInVideoTrackGetter",
+        "endSessionInVideoTrackGetter",
+        "attemptInOwnerGetter",
+        "attemptInOwnerSetter",
+        "attemptInApiGetter",
+        "attemptInReadyStateGetter",
+        "attemptInDetachGetter",
+        "nestedStopInVideoTrackGetter",
+        "frozenCameraBtnInVideoTrackGetter",
+    ]) {
+        const { context } = loadSession();
+        const { AppState } = context;
+        const endedTrack = { kind: "video", readyState: "ended" };
+        const otherTrack = { kind: "video", readyState: "live" };
+        let detachCalls = 0;
+        let reentered = false;
+        AppState.videoOwner = "camera";
+        AppState.geminiLiveApi.transportMode = "webrtc";
+
+        const webRtcManager = {
+            videoTrack: mode === "attemptInReadyStateGetter" ? otherTrack : endedTrack,
+            detachVideoStream() {
+                detachCalls++;
+            },
+        };
+        AppState.geminiLiveApi.webRtcManager = webRtcManager;
+
+        if (
+            mode === "attemptInVideoTrackGetter" ||
+            mode === "endSessionInVideoTrackGetter" ||
+            mode === "nestedStopInVideoTrackGetter" ||
+            mode === "frozenCameraBtnInVideoTrackGetter"
+        ) {
+            Object.defineProperty(webRtcManager, "videoTrack", {
+                configurable: true,
+                get() {
+                    if (!reentered) {
+                        reentered = true;
+                        if (mode === "attemptInVideoTrackGetter") {
+                            AppState.videoAttempt += 1;
+                        } else if (mode === "endSessionInVideoTrackGetter") {
+                            context.endSession();
+                        } else if (mode === "nestedStopInVideoTrackGetter") {
+                            context.stopSendingVideoTrack(otherTrack, "camera");
+                        } else {
+                            context.cameraBtnClick();
+                        }
+                    }
+                    return endedTrack;
+                },
+            });
+        } else if (mode === "attemptInOwnerGetter") {
+            let owner = "camera";
+            Object.defineProperty(AppState, "videoOwner", {
+                configurable: true,
+                get() {
+                    if (!reentered) {
+                        reentered = true;
+                        AppState.videoAttempt += 1;
+                        owner = "screen";
+                        return "camera";
+                    }
+                    return owner;
+                },
+                set(v) {
+                    owner = v;
+                },
+            });
+        } else if (mode === "attemptInOwnerSetter") {
+            let owner = "camera";
+            Object.defineProperty(AppState, "videoOwner", {
+                configurable: true,
+                get() {
+                    return owner;
+                },
+                set(v) {
+                    owner = v;
+                    if (v === null && !reentered) {
+                        reentered = true;
+                        AppState.videoAttempt += 1;
+                        owner = "screen";
+                    }
+                },
+            });
+        } else if (mode === "attemptInApiGetter") {
+            const origApi = AppState.geminiLiveApi;
+            Object.defineProperty(AppState, "geminiLiveApi", {
+                configurable: true,
+                get() {
+                    if (!reentered) {
+                        reentered = true;
+                        AppState.videoAttempt += 1;
+                    }
+                    return origApi;
+                },
+            });
+        } else if (mode === "attemptInReadyStateGetter") {
+            Object.defineProperty(otherTrack, "readyState", {
+                configurable: true,
+                get() {
+                    if (!reentered) {
+                        reentered = true;
+                        AppState.videoAttempt += 1;
+                    }
+                    return "ended";
+                },
+            });
+        } else if (mode === "attemptInDetachGetter") {
+            Object.defineProperty(webRtcManager, "detachVideoStream", {
+                configurable: true,
+                get() {
+                    if (!reentered) {
+                        reentered = true;
+                        AppState.videoAttempt += 1;
+                    }
+                    return () => {
+                        detachCalls++;
+                    };
+                },
+            });
+        }
+
+        if (mode === "frozenCameraBtnInVideoTrackGetter") {
+            Object.freeze(AppState);
+        }
+
+        context.stopSendingVideoTrack(endedTrack, "camera");
+        assert.equal(reentered, true, `mode=${mode}: re-entered`);
+        if (mode === "nestedStopInVideoTrackGetter" || mode === "frozenCameraBtnInVideoTrackGetter") {
+            // Re-entrant nested stop / cameraBtnClick() runs its own detach once; outer must not detach again.
+            assert.equal(detachCalls, 1, `mode=${mode}: outer stopSendingVideoTrack skipped duplicate detach`);
+        } else {
+            assert.equal(detachCalls, 0, `mode=${mode}: skipped stale detachVideoStream()`);
+        }
+        if (mode === "attemptInOwnerGetter" || mode === "attemptInOwnerSetter") {
+            assert.equal(AppState.videoOwner, "screen", `mode=${mode}: preserved replacement videoOwner`);
+        }
+    }
+
+    // 2. liveVideoManager.onEnded: re-entrant replacement camera, cameraBtnClick(), endSession(),
+    //    or nested stopSendingVideoTrack() inside detachVideoStream() or showCameraState(false)
+    //    skips stale showCameraState(false) and CAMERA_ENDED_MESSAGE modal (with or without
+    //    videoOwner === "camera", and when AppState is frozen).
+    for (const mode of [
+        "replacementInDetachOwnerCamera",
+        "replacementInDetachOwnerNull",
+        "cameraBtnInDetachOwnerNull",
+        "endSessionInDetach",
+        "replacementInShowCameraState",
+        "endSessionInShowCameraState",
+        "frozenCameraBtnInDetach",
+        "frozenNormal",
+    ]) {
+        const dialogs = [];
+        const { context, element } = loadSession();
+        const { AppState } = context;
+        const dialog = element("dialog");
+        dialog.show = () => {
+            dialogs.push(element("dialogMessage").textContent);
+        };
+        const endedTrack = { kind: "video", readyState: "ended" };
+        element("cameraBtn").hidden = false;
+        element("cameraOffBtn").hidden = true;
+        AppState.videoOwner =
+            mode === "replacementInDetachOwnerNull" || mode === "cameraBtnInDetachOwnerNull" ? null : "camera";
+        let reentered = false;
+
+        AppState.geminiLiveApi.webRtcManager = {
+            videoTrack: endedTrack,
+            detachVideoStream() {
+                if (
+                    (mode === "replacementInDetachOwnerCamera" ||
+                        mode === "replacementInDetachOwnerNull" ||
+                        mode === "cameraBtnInDetachOwnerNull" ||
+                        mode === "endSessionInDetach" ||
+                        mode === "frozenCameraBtnInDetach") &&
+                    !reentered
+                ) {
+                    reentered = true;
+                    if (mode === "endSessionInDetach") {
+                        context.endSession();
+                    } else if (mode === "cameraBtnInDetachOwnerNull" || mode === "frozenCameraBtnInDetach") {
+                        context.cameraBtnClick();
+                        context.showCameraState(true);
+                    } else {
+                        context.showCameraState(true);
+                        AppState.videoAttempt += 1;
+                    }
+                }
+            },
+        };
+
+        if (mode === "replacementInShowCameraState" || mode === "endSessionInShowCameraState") {
+            let camHidden = false;
+            Object.defineProperty(element("cameraBtn"), "hidden", {
+                configurable: true,
+                get() {
+                    return camHidden;
+                },
+                set(v) {
+                    camHidden = v;
+                    if (v && !reentered) {
+                        reentered = true;
+                        if (mode === "endSessionInShowCameraState") {
+                            context.endSession();
+                        } else {
+                            AppState.videoAttempt += 1;
+                            camHidden = false;
+                            element("cameraOffBtn").hidden = true;
+                        }
+                    }
+                },
+            });
+        }
+
+        if (mode === "frozenCameraBtnInDetach" || mode === "frozenNormal") {
+            Object.freeze(AppState);
+        }
+
+        AppState.liveVideoManager.onEnded(endedTrack);
+        if (mode === "frozenNormal") {
+            assert.equal(element("cameraBtn").hidden, true, `mode=${mode}: hid camera button`);
+            assert.equal(element("cameraOffBtn").hidden, false, `mode=${mode}: showed camera-off button`);
+            assert.equal(dialogs.length, 1, `mode=${mode}: normal frozen path still shows modal`);
+        } else {
+            assert.equal(reentered, true, `mode=${mode}: re-entered`);
+            assert.deepEqual(dialogs, [], `mode=${mode}: suppressed stale camera-ended modal`);
+            if (mode !== "endSessionInDetach" && mode !== "endSessionInShowCameraState") {
+                assert.equal(element("cameraBtn").hidden, false, `mode=${mode}: kept replacement camera active`);
+            }
+        }
+    }
+});
