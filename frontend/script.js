@@ -294,48 +294,85 @@ function initApplicationManagers() {
     const api = AppState.geminiLiveApi;
     if (api) {
         api.onErrorMessage = (message) => {
+            const sessionAtStart = endSessionCount;
+            const connectAtStart = connectAttempt;
+            const resumeAtStart = resumeAttempt;
+            const isSameEnd = () =>
+                endSessionCount === sessionAtStart + 1 &&
+                connectAttempt === connectAtStart &&
+                resumeAttempt === resumeAtStart;
             endSession();
+            if (!isSameEnd()) return;
             runCleanupStep("report error in chat", () => newErrorMessage(message));
+            if (!isSameEnd()) return;
             AppUI.showModal(message);
         };
 
         api.onIdleTimeout = (message) => {
+            const sessionAtStart = endSessionCount;
+            const connectAtStart = connectAttempt;
+            const resumeAtStart = resumeAttempt;
+            const isSameEnd = () =>
+                endSessionCount === sessionAtStart + 1 &&
+                connectAttempt === connectAtStart &&
+                resumeAttempt === resumeAtStart;
             endSession();
+            if (!isSameEnd()) return;
             runCleanupStep("report idle timeout in chat", () => newSystemMessage(message));
+            if (!isSameEnd()) return;
             AppUI.showModal(message);
         };
         api.onReceiveResponse = handleReceiveResponse;
         api.onTransportFallback = () => {
+            const sessionAtStart = endSessionCount;
+            const resumeAtStart = resumeAttempt;
+            const isSameSession = () => endSessionCount === sessionAtStart && resumeAttempt === resumeAtStart;
             const videoOutput = /** @type {LiveVideoOutputManager | null | undefined} */ (
                 readProp(AppState, "liveVideoOutputManager")
             );
+            if (!isSameSession()) return;
             const initMediaSource = readProp(videoOutput, "initMediaSource");
+            if (!isSameSession()) return;
             if (videoOutput && typeof initMediaSource === "function") {
                 runCleanupStep("initMediaSource on transport fallback", () => {
                     initMediaSource.call(videoOutput);
                 });
             }
+            if (!isSameSession()) return;
             AppUI.setText("active-transport", "WebSocket");
+            if (!isSameSession()) return;
             AppUI.setText("webrtc-state", "n/a");
+            if (!isSameSession()) return;
             runCleanupStep("report transport fallback in chat", () =>
                 newSystemMessage("This endpoint didn't accept WebRTC, so media uses the WebSocket.")
             );
+            if (!isSameSession()) return;
             // On a resume, input that was on went over the peer connection, which
             // is closed now (with the WebRTC mic). Send it over the WebSocket.
-            if (isMicOn()) startAudioInput();
+            const micOn = isMicOn();
+            if (!isSameSession()) return;
+            if (micOn) {
+                startAudioInput();
+                if (!isSameSession()) return;
+            }
             const videoManager = /** @type {LiveVideoManager | null | undefined} */ (
                 readProp(AppState, "liveVideoManager")
             );
+            if (!isSameSession()) return;
             const startVideoFrames = readProp(videoManager, "startSendingFrames");
+            if (!isSameSession()) return;
             if (videoManager && typeof startVideoFrames === "function") {
                 runCleanupStep("startSendingFrames(camera) on transport fallback", () => {
                     startVideoFrames.call(videoManager);
                 });
             }
+            if (!isSameSession()) return;
             const screenManager = /** @type {LiveScreenManager | null | undefined} */ (
                 readProp(AppState, "liveScreenManager")
             );
+            if (!isSameSession()) return;
             const startScreenFrames = readProp(screenManager, "startSendingFrames");
+            if (!isSameSession()) return;
             if (screenManager && typeof startScreenFrames === "function") {
                 runCleanupStep("startSendingFrames(screen) on transport fallback", () => {
                     startScreenFrames.call(screenManager);
@@ -343,9 +380,12 @@ function initApplicationManagers() {
             }
         };
         api.onReconnectNeeded = () => {
+            const sessionAtStart = endSessionCount;
+            const resumeAtStart = resumeAttempt;
             runCleanupStep("report reconnect in chat", () =>
                 newSystemMessage("The server restarted. Resuming the session...")
             );
+            if (endSessionCount !== sessionAtStart || resumeAttempt !== resumeAtStart) return;
             handleSessionResumptionReconnect();
         };
     }
@@ -3518,28 +3558,40 @@ function newUserMessage() {
     const val = typeof rawValue === "string" ? rawValue : "";
     if (val.trim() === "") return;
 
+    const sessionAtStart = endSessionCount;
+    const resumeAtStart = resumeAttempt;
+    const isSameSession = () => endSessionCount === sessionAtStart && resumeAttempt === resumeAtStart;
     const api = /** @type {GeminiLiveAPI | null | undefined} */ (readProp(AppState, "geminiLiveApi"));
+    if (!isSameSession()) return;
     let sent = false;
     if (api) {
         try {
             const sendTextMessage = api.sendTextMessage;
+            if (!isSameSession()) return;
             if (typeof sendTextMessage === "function") {
                 sent = !!sendTextMessage.call(api, val);
             }
         } catch (error) {
             console.error("Failed to send text message:", error);
-            AppUI.showModal(`Could not send message: ${errorReason(error)}`);
+            if (isSameSession()) {
+                AppUI.showModal(`Could not send message: ${errorReason(error)}`);
+            }
             return; // The text stays in the box to send later.
         }
     }
+    if (!isSameSession()) return;
     if (!sent) {
         AppUI.showModal(notReadyMessage("sending a message"));
         return; // The text stays in the box to send later.
     }
     closeTranscriptLine("input");
+    if (!isSameSession()) return;
     closeTranscriptLine("output");
+    if (!isSameSession()) return;
     runCleanupStep("add user message to chat", () => addMessageToChat("You: " + val, "user"));
+    if (!isSameSession()) return;
     markUserTurnEnd("text", { force: true });
+    if (!isSameSession()) return;
 
     try {
         textMessage.value = "";
@@ -5792,37 +5844,46 @@ function abandonActiveRecording() {
     }
 }
 
-/** @param {boolean} open */
+// Incremented each time setModalOpen() begins an open or close transition, so
+// closeModal() can detect re-entrant modal transitions (such as opener.focus()
+// calling openModal()) without re-reading modal.style.display.
+let modalStateChangeCount = 0;
+
+/**
+ * @param {boolean} open
+ * @returns {boolean} True when a modal open or close transition ran.
+ */
 function setModalOpen(open) {
     const modal = AppUI.getElement("brandedVoiceModal");
-    if (!modal) return;
+    if (!modal) return false;
     let style;
     try {
         style = modal.style;
     } catch (error) {
         console.error("Failed to read modal style:", error);
-        return;
+        return false;
     }
-    if (!style) return;
+    if (!style) return false;
     let currentlyOpen = false;
     try {
         currentlyOpen = style.display === "flex";
     } catch {
         // Treat unreadable display as closed, matching isModalOpen().
     }
-    if (open === currentlyOpen) return;
+    if (open === currentlyOpen) return false;
+    modalStateChangeCount++;
     if (open) {
         try {
             style.display = "flex";
         } catch (error) {
             console.error("Failed to update modal display:", error);
-            return;
+            return false;
         }
         try {
-            if (style.display !== "flex") return;
+            if (style.display !== "flex") return false;
         } catch (error) {
             console.error("Failed to verify modal display:", error);
-            return;
+            return false;
         }
         /** @type {HTMLElement | null} */
         let opener = null;
@@ -5860,6 +5921,7 @@ function setModalOpen(open) {
             focusElement(opener);
         }
     }
+    return true;
 }
 
 function openModal() {
@@ -5890,7 +5952,20 @@ function resetRecordButton() {
 }
 
 function closeModal() {
-    setModalOpen(false);
+    const modalGenAtStart = modalStateChangeCount;
+    const takeTokenAtStart = recordingTakeToken;
+    const abandonCountAtStart = recordingAbandonCount;
+    const recordingRecord = snapshotAttempt("recordingAttempt");
+    const transitioned = setModalOpen(false);
+    const expectedModalGen = transitioned ? modalGenAtStart + 1 : modalGenAtStart;
+    if (
+        modalStateChangeCount !== expectedModalGen ||
+        recordingTakeToken !== takeTokenAtStart ||
+        recordingAbandonCount !== abandonCountAtStart ||
+        isAttemptRecordSuperseded("recordingAttempt", recordingRecord)
+    ) {
+        return;
+    }
     // Closing the dialog abandons a recording in progress, or one still
     // waiting for the microphone.
     abandonActiveRecording();

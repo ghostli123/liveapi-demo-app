@@ -32076,3 +32076,387 @@ test("handleReceiveResponse() GENERATION_STARTED, TEXT, OUTPUT_TRANSCRIPTION, an
         }
     }
 });
+
+test("initApplicationManagers() onTransportFallback, onReconnectNeeded, onErrorMessage, and onIdleTimeout re-check session ownership across re-entrant callbacks", async () => {
+    // 1. api.onTransportFallback: re-entrant endSession() or handleSessionResumptionReconnect() across
+    //    initMediaSource(), DOM setters, chat write, mic start, and camera frame start skips trailing steps.
+    for (const site of [
+        "initMediaSourceEnd",
+        "initMediaSourceResume",
+        "activeTransportSet",
+        "webrtcStateSet",
+        "chatWrite",
+        "micHiddenGet",
+        "cameraFrames",
+    ]) {
+        const { context, element } = loadSession();
+        context.setAppStatus("connected");
+        const api = context.AppState.geminiLiveApi;
+        api.transportMode = "webrtc";
+        api.latestResumptionHandle = "h-fallback";
+        api.resume = () => Promise.resolve();
+        element("active-transport").textContent = "WebRTC";
+        element("webrtc-state").textContent = "connected";
+        element("micBtn").hidden = false;
+        element("micOffBtn").hidden = true;
+        let reentered = false;
+        let micStarts = 0;
+        let camFrames = 0;
+        let scrFrames = 0;
+        const chatLines = [];
+        const trigger = () => {
+            if (reentered) return;
+            reentered = true;
+            if (site === "initMediaSourceResume") {
+                context.handleSessionResumptionReconnect();
+            } else {
+                context.endSession();
+            }
+        };
+        context.AppState.liveVideoOutputManager.initMediaSource = () => {
+            if (site === "initMediaSourceEnd" || site === "initMediaSourceResume") trigger();
+        };
+        context.AppState.liveAudioInputManager.connectMicrophone = async () => {
+            micStarts++;
+        };
+        context.AppState.liveVideoManager.startSendingFrames = () => {
+            camFrames++;
+            if (site === "cameraFrames") trigger();
+        };
+        context.AppState.liveScreenManager.startSendingFrames = () => {
+            scrFrames++;
+        };
+        element("text-chat").appendChild = (node) => {
+            chatLines.push(node.textContent);
+            if (site === "chatWrite" && String(node.textContent).includes("didn't accept WebRTC")) {
+                trigger();
+            }
+        };
+        if (site === "activeTransportSet") {
+            let text = "WebRTC";
+            Object.defineProperty(element("active-transport"), "textContent", {
+                configurable: true,
+                get: () => text,
+                set(v) {
+                    text = v;
+                    if (v === "WebSocket") trigger();
+                },
+            });
+        } else if (site === "webrtcStateSet") {
+            let text = "connected";
+            Object.defineProperty(element("webrtc-state"), "textContent", {
+                configurable: true,
+                get: () => text,
+                set(v) {
+                    text = v;
+                    if (v === "n/a") trigger();
+                },
+            });
+        } else if (site === "micHiddenGet") {
+            let hid = false;
+            Object.defineProperty(element("micBtn"), "hidden", {
+                configurable: true,
+                get() {
+                    if (!reentered) trigger();
+                    return hid;
+                },
+                set(v) {
+                    hid = v;
+                },
+            });
+        }
+
+        context.initApplicationManagers();
+        api.onTransportFallback();
+        assert.equal(reentered, true, `site=${site}: re-entered`);
+        assert.equal(scrFrames, 0, `site=${site}: skipped screen startSendingFrames`);
+        if (site !== "cameraFrames") {
+            assert.equal(camFrames, 0, `site=${site}: skipped camera startSendingFrames`);
+            assert.equal(micStarts, 0, `site=${site}: skipped startAudioInput`);
+        }
+        if (site === "initMediaSourceEnd" || site === "initMediaSourceResume") {
+            assert.equal(
+                element("active-transport").textContent,
+                "WebRTC",
+                `site=${site}: did not overwrite active-transport`
+            );
+            assert.equal(
+                chatLines.some((t) => String(t).includes("didn't accept WebRTC")),
+                false,
+                `site=${site}: did not post fallback chat notice`
+            );
+        } else if (site === "activeTransportSet") {
+            assert.equal(element("webrtc-state").textContent, "connected", "activeTransportSet: skipped webrtc-state");
+            assert.equal(
+                chatLines.some((t) => String(t).includes("didn't accept WebRTC")),
+                false,
+                "activeTransportSet: skipped fallback chat notice"
+            );
+        } else if (site === "webrtcStateSet") {
+            assert.equal(
+                chatLines.some((t) => String(t).includes("didn't accept WebRTC")),
+                false,
+                "webrtcStateSet: skipped fallback chat notice"
+            );
+        }
+    }
+
+    // 2. api.onReconnectNeeded: re-entrant endSession(), connectBtnClick(), or nested resume inside
+    //    newSystemMessage() skips trailing handleSessionResumptionReconnect().
+    for (const action of ["endSession", "reconnect", "nestedResume"]) {
+        const { context, element } = loadSession({ getAvatarVideoElement: () => null });
+        context.setAppStatus("connected");
+        const api = context.AppState.geminiLiveApi;
+        api.latestResumptionHandle = "h-1";
+        let resumeCalls = 0;
+        let reentered = false;
+        api.resume = async () => {
+            resumeCalls++;
+        };
+        api.connect = () => Promise.resolve();
+        api.setTransportMode = () => {};
+        api.setEnvironment = () => {};
+        api.setModel = () => {};
+        api.setLocation = () => {};
+        api.setS2ST = () => {};
+        api.setResponseModalities = () => {};
+        api.setSystemInstructions = () => {};
+        api.setVoice = () => {};
+        api.setVoiceActivityDetection = () => {};
+        api.setSessionResumptionHandle = () => {};
+        api.setFunctionCall = () => {};
+        api.setCustomAvatar = () => {};
+        api.setCustomVoice = () => {};
+        api.setBitrates = () => {};
+        element("text-chat").appendChild = (node) => {
+            if (!reentered && String(node.textContent).includes("Resuming the session")) {
+                reentered = true;
+                if (action === "endSession") {
+                    context.endSession();
+                } else if (action === "reconnect") {
+                    context.connectBtnClick();
+                } else {
+                    context.handleSessionResumptionReconnect();
+                }
+            }
+        };
+
+        context.initApplicationManagers();
+        api.onReconnectNeeded();
+        await Promise.resolve();
+        assert.equal(reentered, true, `action=${action}: re-entered`);
+        if (action === "endSession") {
+            assert.equal(resumeCalls, 0, "endSession: did not call api.resume()");
+            assert.equal(element("connecting").hidden, true, "endSession: stayed out of connecting");
+            assert.equal(element("disconnected").hidden, false, "endSession: stayed disconnected");
+        } else if (action === "reconnect") {
+            assert.equal(resumeCalls, 0, "reconnect: did not call api.resume() over replacement connect");
+        } else {
+            assert.equal(resumeCalls, 1, "nestedResume: did not run a duplicate resume");
+        }
+    }
+
+    // 3. api.onErrorMessage & api.onIdleTimeout: re-entrant connectBtnClick() or nested endSession()
+    //    inside endSession() or chat write suppresses stale chat/modal over the replacement session.
+    for (const callbackName of ["onErrorMessage", "onIdleTimeout"]) {
+        for (const site of ["disconnectReconnect", "disconnectNestedEnd", "chatReconnect"]) {
+            const modals = [];
+            const { context, element } = loadSession({ getAvatarVideoElement: () => null });
+            context.setAppStatus("connected");
+            context.AppUI.showModal = (msg) => modals.push(msg);
+            const chatLines = [];
+            let reentered = false;
+            const origApi = context.AppState.geminiLiveApi;
+            const api = new Proxy(origApi, {
+                get(target, prop, receiver) {
+                    if (prop === "disconnect") {
+                        return () => {
+                            if (!reentered && (site === "disconnectReconnect" || site === "disconnectNestedEnd")) {
+                                reentered = true;
+                                if (site === "disconnectReconnect") {
+                                    context.connectBtnClick();
+                                } else {
+                                    context.endSession();
+                                }
+                            }
+                        };
+                    }
+                    if (prop === "connect") return () => Promise.resolve();
+                    const val = Reflect.get(target, prop, receiver);
+                    if (val !== undefined) return val;
+                    return () => {};
+                },
+            });
+            context.AppState.geminiLiveApi = api;
+            element("text-chat").appendChild = (node) => {
+                chatLines.push(node.textContent);
+                if (!reentered && site === "chatReconnect" && String(node.textContent).includes("stale notice")) {
+                    reentered = true;
+                    context.connectBtnClick();
+                }
+            };
+
+            context.initApplicationManagers();
+            api[callbackName]("stale notice");
+            assert.equal(reentered, true, `${callbackName}/${site}: re-entered`);
+            assert.deepEqual(modals, [], `${callbackName}/${site}: suppressed stale modal`);
+            if (site !== "chatReconnect") {
+                assert.equal(
+                    chatLines.some((line) => String(line).includes("stale notice")),
+                    false,
+                    `${callbackName}/${site}: suppressed stale chat write`
+                );
+            }
+            if (site === "disconnectReconnect" || site === "chatReconnect") {
+                assert.equal(element("disconnected").hidden, true, `${callbackName}/${site}: replacement kept active`);
+            }
+        }
+    }
+});
+
+test("newUserMessage() and closeModal() re-check session and modal/recording ownership across re-entrant callbacks", () => {
+    // 1. newUserMessage(): re-entrant endSession() or resume across sendTextMessage getter/return/throw
+    //    and chat write suppresses stale modal, chat append, LatencyState.turnEndedAt, and input clear.
+    for (const site of ["getterEnd", "sendTrueEnd", "sendTrueResume", "sendFalseEnd", "sendThrowEnd", "chatEnd"]) {
+        const modals = [];
+        const { context, element } = loadSession({ performance: { now: () => 1000 } });
+        context.setAppStatus("connected");
+        context.AppUI.showModal = (msg) => modals.push(msg);
+        element("text-message").value = "hello";
+        const api = context.AppState.geminiLiveApi;
+        api.latestResumptionHandle = "h-msg";
+        api.resume = () => Promise.resolve();
+        let reentered = false;
+        let sendCalls = 0;
+        const chatLines = [];
+        const inputLine = { textContent: "You: old", isConnected: true };
+        context.ChatState.transcriptLines.input = inputLine;
+        element("text-chat").appendChild = (node) => {
+            chatLines.push(node.textContent);
+            if (!reentered && site === "chatEnd" && String(node.textContent).includes("You: hello")) {
+                reentered = true;
+                context.endSession();
+            }
+        };
+        if (site === "getterEnd") {
+            Object.defineProperty(api, "sendTextMessage", {
+                configurable: true,
+                get() {
+                    if (!reentered) {
+                        reentered = true;
+                        context.endSession();
+                    }
+                    return () => {
+                        sendCalls++;
+                        return true;
+                    };
+                },
+            });
+        } else {
+            api.sendTextMessage = () => {
+                sendCalls++;
+                if (!reentered && site !== "chatEnd") {
+                    reentered = true;
+                    if (site === "sendTrueResume") {
+                        context.handleSessionResumptionReconnect();
+                        return true;
+                    }
+                    context.endSession();
+                    if (site === "sendFalseEnd") return false;
+                    if (site === "sendThrowEnd") throw new Error("send boom");
+                    return true;
+                }
+                return true;
+            };
+        }
+
+        context.newUserMessage();
+        assert.equal(reentered, true, `site=${site}: re-entered`);
+        assert.deepEqual(modals, [], `site=${site}: suppressed stale modal`);
+        assert.equal(context.LatencyState.turnEndedAt, null, `site=${site}: did not mark stale turnEndedAt`);
+        assert.equal(element("text-message").value, "hello", `site=${site}: preserved message input`);
+        if (site === "getterEnd") {
+            assert.equal(sendCalls, 0, "getterEnd: skipped sendTextMessage call");
+        }
+        if (site !== "chatEnd") {
+            assert.equal(
+                chatLines.some((line) => String(line).includes("You: hello")),
+                false,
+                `site=${site}: did not append stale user chat line`
+            );
+        }
+    }
+
+    // 2. closeModal(): re-entrant openModal(), setModalOpen(true), recordingAttempt bump, or nested
+    //    closeModal() inside setModalOpen(false) does not abandon a replacement take or double-abandon.
+    for (const mode of ["reopenAndRecord", "setModalTrueOnly", "bumpRecordingAttempt", "nestedClose"]) {
+        const { context, element } = loadApp();
+        const modal = element("brandedVoiceModal");
+        context.openModal();
+        assert.equal(modal.style.display, "flex");
+
+        let oldAbandoned = 0;
+        let newAbandoned = 0;
+        context.AppState.isRecording = true;
+        context.AppState.cancelRecording = () => {
+            oldAbandoned++;
+        };
+        let reentered = false;
+        context.AppState.modalOpener = {
+            focus() {
+                if (reentered) return;
+                reentered = true;
+                if (mode === "reopenAndRecord") {
+                    context.openModal();
+                    context.AppState.isRecording = true;
+                    context.AppState.cancelRecording = () => {
+                        newAbandoned++;
+                    };
+                } else if (mode === "setModalTrueOnly") {
+                    context.setModalOpen(true);
+                    context.AppState.isRecording = true;
+                    context.AppState.cancelRecording = () => {
+                        newAbandoned++;
+                    };
+                } else if (mode === "bumpRecordingAttempt") {
+                    context.AppState.recordingAttempt += 1;
+                    context.AppState.isRecording = true;
+                    context.AppState.cancelRecording = () => {
+                        newAbandoned++;
+                    };
+                } else {
+                    context.closeModal();
+                    context.AppState.isRecording = true;
+                    context.AppState.cancelRecording = () => {
+                        newAbandoned++;
+                    };
+                }
+            },
+        };
+
+        context.closeModal();
+        assert.equal(reentered, true, `mode=${mode}: re-entered via opener.focus`);
+        assert.equal(newAbandoned, 0, `mode=${mode}: did not abandon replacement recording`);
+        if (mode === "reopenAndRecord" || mode === "nestedClose") {
+            assert.equal(oldAbandoned, 1, `mode=${mode}: original recording abandoned exactly once`);
+        }
+        if (mode === "reopenAndRecord" || mode === "setModalTrueOnly") {
+            assert.equal(modal.style.display, "flex", `mode=${mode}: modal remained open`);
+        }
+    }
+
+    // 3. closeModal() when already closed still abandons any pending/active recording.
+    {
+        const { context, element } = loadApp();
+        const modal = element("brandedVoiceModal");
+        modal.style.display = "none";
+        let abandoned = 0;
+        context.AppState.isRecording = true;
+        context.AppState.cancelRecording = () => {
+            abandoned++;
+        };
+        context.closeModal();
+        assert.equal(abandoned, 1);
+        assert.equal(context.AppState.isRecording, false);
+    }
+});
