@@ -35003,3 +35003,549 @@ test("G3RtcWebRtcManager.initiateSession() re-checks close and replacement owner
         assert.equal(h.getSldCalls(), 0);
     }
 });
+
+test("LiveAudioOutputManager.processorFailed() and reportFailure() re-check lifecycle ownership across re-entrant close(), resume(), and init callbacks", async () => {
+    const makeHarness = (hooks = {}) => {
+        let now = 1000;
+        const createdContexts = [];
+        const errors = [];
+
+        class FakeAudioContext {
+            constructor() {
+                this.id = createdContexts.length + 1;
+                this.state = "running";
+                this.destination = { kind: "dest" };
+                this.closed = 0;
+                this.resumed = 0;
+                this.audioWorklet = {
+                    addModule: () => new Promise(() => {}),
+                };
+                createdContexts.push(this);
+            }
+            close() {
+                this.closed++;
+                this.state = "closed";
+                if (hooks.onContextClose) hooks.onContextClose(this);
+                return Promise.resolve();
+            }
+            resume() {
+                this.resumed++;
+                return Promise.resolve();
+            }
+        }
+
+        const { LiveAudioOutputManager } = loadScript("live-media-manager.js", ["LiveAudioOutputManager"], {
+            AudioContext: FakeAudioContext,
+            performance: {
+                now: () => {
+                    if (hooks.onPerformanceNow) hooks.onPerformanceNow();
+                    return now;
+                },
+            },
+            console: {
+                log() {},
+                warn() {},
+                error(...args) {
+                    if (hooks.onConsoleError) hooks.onConsoleError(...args);
+                },
+            },
+        });
+
+        const createRunningManager = (nodeHooks = {}) => {
+            const mgr = new LiveAudioOutputManager();
+            mgr.onPlayerError = (msg) => errors.push(msg);
+            const oldAc = new FakeAudioContext();
+            const node = {
+                disconnected: 0,
+                onprocessorerror: () => {},
+                disconnect() {
+                    this.disconnected++;
+                    if (nodeHooks.onDisconnect) nodeHooks.onDisconnect(this);
+                },
+            };
+            mgr.audioContext = oldAc;
+            mgr.ready = Promise.resolve(node);
+            mgr.workletNode = node;
+            mgr.startedAt = 500;
+            return { mgr, oldAc, node };
+        };
+
+        return {
+            LiveAudioOutputManager,
+            FakeAudioContext,
+            createdContexts,
+            errors,
+            createRunningManager,
+            setNow: (v) => {
+                now = v;
+            },
+        };
+    };
+
+    // 1. Re-entrant resume() or close() inside workletNode.disconnect(), audioContext.close(),
+    //    or performance.now() disconnects/closes the old resources once each without clobbering
+    //    crashDelayMs, failed, retryAt, crashReported, or reporting an error into the new/closed session.
+    for (const action of ["resume", "close"]) {
+        for (const trigger of ["disconnect", "contextClose", "performanceNow"]) {
+            let mgr;
+            let fired = false;
+            const invokeAction = () => {
+                if (fired) return;
+                fired = true;
+                mgr[action]();
+            };
+            const h = makeHarness({
+                onContextClose: trigger === "contextClose" ? invokeAction : undefined,
+                onPerformanceNow: trigger === "performanceNow" ? invokeAction : undefined,
+            });
+            const setup = h.createRunningManager({
+                onDisconnect: trigger === "disconnect" ? invokeAction : undefined,
+            });
+            mgr = setup.mgr;
+            mgr.processorFailed(setup.node, { type: "processorerror" });
+
+            assert.equal(fired, true, `${action}/${trigger}: hook fired`);
+            assert.equal(setup.node.disconnected, 1, `${action}/${trigger}: old node disconnected once`);
+            assert.equal(setup.oldAc.closed, 1, `${action}/${trigger}: old context closed once`);
+            assert.equal(mgr.failed, null, `${action}/${trigger}: failed stays null`);
+            assert.equal(mgr.retryAt, 0, `${action}/${trigger}: retryAt stays 0`);
+            assert.equal(mgr.crashDelayMs, 0, `${action}/${trigger}: crashDelayMs stays 0`);
+            assert.equal(mgr.crashReported, false, `${action}/${trigger}: crashReported stays false`);
+            assert.equal(h.errors.length, 0, `${action}/${trigger}: no stale onPlayerError`);
+            if (action === "resume") {
+                assert.equal(h.createdContexts.length, 2, `${action}/${trigger}: replacement context created`);
+                assert.equal(mgr.audioContext, h.createdContexts[1], `${action}/${trigger}: replacement audioContext kept`);
+                assert.equal(h.createdContexts[1].closed, 0, `${action}/${trigger}: replacement context open`);
+                assert.notEqual(mgr.ready, null, `${action}/${trigger}: replacement ready kept`);
+            } else {
+                assert.equal(mgr.audioContext, null, `${action}/${trigger}: closed audioContext null`);
+                assert.equal(mgr.ready, null, `${action}/${trigger}: closed ready null`);
+            }
+        }
+    }
+
+    // 2. Re-entrant resume() or close() inside startedAt / crashDelayMs getters and workletNode setter
+    //    (both store-then-action and action-then-store) cleans up once and skips stale backoff/reporting.
+    for (const action of ["resume", "close"]) {
+        for (const prop of ["startedAt", "crashDelayMs"]) {
+            const h = makeHarness();
+            const { mgr, oldAc, node } = h.createRunningManager();
+            let fired = false;
+            Object.defineProperty(mgr, prop, {
+                configurable: true,
+                get() {
+                    if (!fired) {
+                        fired = true;
+                        mgr[action]();
+                    }
+                    return prop === "startedAt" ? 500 : 2000;
+                },
+                set() {},
+            });
+            mgr.processorFailed(node, { type: "processorerror" });
+            assert.equal(fired, true, `${action}/${prop}: getter fired`);
+            assert.equal(node.disconnected, 1, `${action}/${prop}: node disconnected once`);
+            assert.equal(oldAc.closed, 1, `${action}/${prop}: old context closed once`);
+            assert.equal(mgr.failed, null, `${action}/${prop}: failed null`);
+            assert.equal(mgr.retryAt, 0, `${action}/${prop}: retryAt 0`);
+            assert.equal(mgr.crashReported, false, `${action}/${prop}: crashReported false`);
+            assert.equal(h.errors.length, 0, `${action}/${prop}: no error`);
+        }
+
+        for (const order of ["store-then-action", "action-then-store"]) {
+            const h = makeHarness();
+            const { mgr, oldAc, node } = h.createRunningManager();
+            let stored = node;
+            let fired = false;
+            Object.defineProperty(mgr, "workletNode", {
+                configurable: true,
+                get: () => stored,
+                set(v) {
+                    if (v === null && !fired) {
+                        fired = true;
+                        if (order === "store-then-action") {
+                            stored = v;
+                            mgr[action]();
+                        } else {
+                            mgr[action]();
+                            stored = v;
+                        }
+                        return;
+                    }
+                    stored = v;
+                },
+            });
+            mgr.processorFailed(node, { type: "processorerror" });
+            assert.equal(fired, true, `workletNode/${action}/${order}: fired`);
+            assert.equal(node.disconnected, 1, `workletNode/${action}/${order}: node disconnected once`);
+            assert.equal(oldAc.closed, 1, `workletNode/${action}/${order}: oldAc closed once`);
+            assert.equal(mgr.failed, null, `workletNode/${action}/${order}: failed null`);
+            assert.equal(mgr.retryAt, 0, `workletNode/${action}/${order}: retryAt 0`);
+            assert.equal(mgr.crashDelayMs, 0, `workletNode/${action}/${order}: crashDelayMs 0`);
+            assert.equal(mgr.crashReported, false, `workletNode/${action}/${order}: crashReported false`);
+            assert.equal(h.errors.length, 0, `workletNode/${action}/${order}: no error`);
+        }
+    }
+
+    // 3. Re-entrant resume() or close() inside crashDelayMs, failed, and retryAt setters
+    //    (both store-then-action and action-then-store) rolls back stale writes and skips reportFailure().
+    for (const action of ["resume", "close"]) {
+        for (const field of ["crashDelayMs", "failed", "retryAt"]) {
+            for (const order of ["store-then-action", "action-then-store"]) {
+                const h = makeHarness();
+                const { mgr, node } = h.createRunningManager();
+                let stored = field === "failed" ? null : 0;
+                let fired = false;
+                Object.defineProperty(mgr, field, {
+                    configurable: true,
+                    get: () => stored,
+                    set(v) {
+                        const isWrite = field === "failed" ? v !== null : v > 0;
+                        if (isWrite && !fired) {
+                            fired = true;
+                            if (order === "store-then-action") {
+                                stored = v;
+                                mgr[action]();
+                            } else {
+                                mgr[action]();
+                                stored = v;
+                            }
+                            return;
+                        }
+                        stored = v;
+                    },
+                });
+                mgr.processorFailed(node, { type: "processorerror" });
+                assert.equal(fired, true, `${field}/${action}/${order}: fired`);
+                assert.equal(mgr.crashDelayMs, 0, `${field}/${action}/${order}: crashDelayMs reset`);
+                assert.equal(mgr.failed, null, `${field}/${action}/${order}: failed reset`);
+                assert.equal(mgr.retryAt, 0, `${field}/${action}/${order}: retryAt reset`);
+                assert.equal(mgr.crashReported, false, `${field}/${action}/${order}: crashReported false`);
+                assert.equal(h.errors.length, 0, `${field}/${action}/${order}: no error`);
+            }
+        }
+    }
+
+    // 4. reportFailure override calling resume()/close() before throwing does not trigger prototype fallback,
+    //    and reportFailure() itself guards re-entrant resume()/close() in crashReported getter and setter.
+    for (const action of ["resume", "close"]) {
+        {
+            const h = makeHarness();
+            const { mgr, node } = h.createRunningManager();
+            mgr.reportFailure = () => {
+                mgr[action]();
+                throw new Error("reportFailure boom after lifecycle change");
+            };
+            assert.doesNotThrow(() => mgr.processorFailed(node, { type: "processorerror" }));
+            assert.equal(mgr.crashReported, false, `override/${action}: crashReported false`);
+            assert.equal(h.errors.length, 0, `override/${action}: no fallback error`);
+        }
+        for (const hook of ["getter", "setter-store-then-action", "setter-action-then-store"]) {
+            const h = makeHarness();
+            const { mgr } = h.createRunningManager();
+            let stored = false;
+            let fired = false;
+            Object.defineProperty(mgr, "crashReported", {
+                configurable: true,
+                get() {
+                    if (hook === "getter" && !fired) {
+                        fired = true;
+                        mgr[action]();
+                    }
+                    return stored;
+                },
+                set(v) {
+                    if (v === true && hook !== "getter" && !fired) {
+                        fired = true;
+                        if (hook === "setter-store-then-action") {
+                            stored = v;
+                            mgr[action]();
+                        } else {
+                            mgr[action]();
+                            stored = v;
+                        }
+                        return;
+                    }
+                    stored = v;
+                },
+            });
+            mgr.reportFailure("Custom reason.");
+            assert.equal(fired, true, `reportFailure/${action}/${hook}: fired`);
+            assert.equal(stored, false, `reportFailure/${action}/${hook}: crashReported stays false`);
+            assert.equal(h.errors.length, 0, `reportFailure/${action}/${hook}: no error`);
+        }
+    }
+
+    // 5. Frozen manager where workletNode.disconnect() calls close():
+    //    WeakMap lifecycle counters still detect close() and suppress reportFailure().
+    {
+        let mgr;
+        const h = makeHarness();
+        const setup = h.createRunningManager({
+            onDisconnect() {
+                mgr.close();
+            },
+        });
+        mgr = setup.mgr;
+        Object.freeze(mgr);
+        assert.doesNotThrow(() => mgr.processorFailed(setup.node, { type: "processorerror" }));
+        assert.equal(setup.node.disconnected, 1);
+        assert.equal(setup.oldAc.closed, 1);
+        assert.equal(h.errors.length, 0);
+    }
+});
+
+test("LiveAudioOutputManager.backOff() and ready.catch() re-check lifecycle ownership across re-entrant close(), resume(), init, and nested backOff callbacks", async () => {
+    const makeHarness = (hooks = {}) => {
+        let now = 5000;
+        let perfCalls = 0;
+        const createdContexts = [];
+        const addModuleRejects = [];
+
+        class FakeAudioContext {
+            constructor() {
+                this.id = createdContexts.length + 1;
+                this.state = "running";
+                this.destination = { kind: "dest" };
+                this.closed = 0;
+                this.resumed = 0;
+                this.audioWorklet = {
+                    addModule: () =>
+                        new Promise((_resolve, reject) => {
+                            addModuleRejects.push(reject);
+                        }),
+                };
+                createdContexts.push(this);
+            }
+            close() {
+                this.closed++;
+                this.state = "closed";
+                return Promise.resolve();
+            }
+            resume() {
+                this.resumed++;
+                return Promise.resolve();
+            }
+        }
+
+        const { LiveAudioOutputManager } = loadScript("live-media-manager.js", ["LiveAudioOutputManager"], {
+            AudioContext: FakeAudioContext,
+            performance: {
+                now: () => {
+                    perfCalls++;
+                    if (hooks.onPerformanceNow) hooks.onPerformanceNow(perfCalls);
+                    return now;
+                },
+            },
+            console: {
+                log() {},
+                warn() {},
+                error(...args) {
+                    if (hooks.onConsoleError) hooks.onConsoleError(...args);
+                },
+            },
+        });
+
+        return {
+            LiveAudioOutputManager,
+            FakeAudioContext,
+            createdContexts,
+            addModuleRejects,
+            getPerfCalls: () => perfCalls,
+            setNow: (v) => {
+                now = v;
+            },
+        };
+    };
+
+    const makeRejected = (label) => {
+        const p = Promise.reject(new Error(label));
+        p.catch(() => {});
+        return p;
+    };
+
+    // 1. performance.now() synchronously calling resume() (both starting a new init AND reusing a live
+    //    ready/workletNode without calling close() or _initializeAudioContext()), close(), or
+    //    initializeAudioContext() stops backOff() from overwriting retryDelayMs, retryAt, or failed.
+    for (const mode of ["resume-fresh", "resume-live", "close", "init"]) {
+        let mgr;
+        let fired = false;
+        const h = makeHarness({
+            onPerformanceNow() {
+                if (fired) return;
+                fired = true;
+                if (mode === "resume-fresh" || mode === "resume-live") {
+                    mgr.resume();
+                } else if (mode === "close") {
+                    mgr.close();
+                } else {
+                    const p = mgr.initializeAudioContext();
+                    p.catch(() => {});
+                }
+            },
+        });
+        mgr = new h.LiveAudioOutputManager();
+        if (mode === "resume-live") {
+            const liveAc = new h.FakeAudioContext();
+            const liveNode = { disconnect() {} };
+            mgr.audioContext = liveAc;
+            mgr.workletNode = liveNode;
+            mgr.ready = Promise.resolve(liveNode);
+        }
+        const failed = makeRejected(`fail-${mode}`);
+        mgr.backOff(failed);
+
+        assert.equal(fired, true, `${mode}: performance.now hook fired`);
+        assert.equal(mgr.failed, null, `${mode}: failed stays null`);
+        assert.equal(mgr.retryAt, 0, `${mode}: retryAt stays 0`);
+        assert.equal(mgr.retryDelayMs, 0, `${mode}: retryDelayMs stays 0`);
+        if (mode === "resume-fresh" || mode === "init") {
+            assert.notEqual(mgr.ready, null, `${mode}: new ready kept`);
+            assert.equal(h.createdContexts.length, 1, `${mode}: new context created`);
+        } else if (mode === "resume-live") {
+            assert.notEqual(mgr.ready, null, `${mode}: live ready preserved`);
+            assert.equal(h.createdContexts.length, 1, `${mode}: live context reused`);
+        } else {
+            assert.equal(mgr.ready, null, `${mode}: closed ready stays null`);
+        }
+    }
+
+    // 2. retryDelayMs getter calling resume() or close() aborts before reading performance.now()
+    //    or writing backoff state.
+    for (const action of ["resume", "close"]) {
+        const h = makeHarness();
+        const mgr = new h.LiveAudioOutputManager();
+        let fired = false;
+        let stored = 2000;
+        Object.defineProperty(mgr, "retryDelayMs", {
+            configurable: true,
+            get() {
+                if (!fired) {
+                    fired = true;
+                    mgr[action]();
+                }
+                return stored;
+            },
+            set(v) {
+                stored = v;
+            },
+        });
+        mgr.backOff(makeRejected(`getter-${action}`));
+        assert.equal(fired, true, `getter/${action}: fired`);
+        assert.equal(h.getPerfCalls(), 0, `getter/${action}: performance.now skipped`);
+        assert.equal(stored, 0, `getter/${action}: retryDelayMs reset to 0`);
+        assert.equal(mgr.retryAt, 0, `getter/${action}: retryAt 0`);
+        assert.equal(mgr.failed, null, `getter/${action}: failed null`);
+    }
+
+    // 3. retryDelayMs, retryAt, and failed setters calling resume() or close() (both store-then-action
+    //    and action-then-store) roll back stale writes cleanly.
+    for (const action of ["resume", "close"]) {
+        for (const field of ["retryDelayMs", "retryAt", "failed"]) {
+            for (const order of ["store-then-action", "action-then-store"]) {
+                const h = makeHarness();
+                const mgr = new h.LiveAudioOutputManager();
+                let stored = field === "failed" ? null : 0;
+                let fired = false;
+                Object.defineProperty(mgr, field, {
+                    configurable: true,
+                    get: () => stored,
+                    set(v) {
+                        const isWrite = field === "failed" ? v !== null : v > 0;
+                        if (isWrite && !fired) {
+                            fired = true;
+                            if (order === "store-then-action") {
+                                stored = v;
+                                mgr[action]();
+                            } else {
+                                mgr[action]();
+                                stored = v;
+                            }
+                            return;
+                        }
+                        stored = v;
+                    },
+                });
+                mgr.backOff(makeRejected(`${field}-${action}-${order}`));
+                assert.equal(fired, true, `${field}/${action}/${order}: fired`);
+                assert.equal(mgr.retryDelayMs, 0, `${field}/${action}/${order}: retryDelayMs 0`);
+                assert.equal(mgr.retryAt, 0, `${field}/${action}/${order}: retryAt 0`);
+                assert.equal(mgr.failed, null, `${field}/${action}/${order}: failed null`);
+            }
+        }
+    }
+
+    // 4. Nested backOff() inside performance.now() preserves the inner backoff state rather than
+    //    letting the outer call overwrite retryDelayMs, retryAt, or failed.
+    {
+        let mgr;
+        let innerFailed;
+        let nested = false;
+        const h = makeHarness({
+            onPerformanceNow() {
+                if (!nested) {
+                    nested = true;
+                    h.setNow(9000);
+                    mgr.retryDelayMs = 4000;
+                    innerFailed = makeRejected("inner");
+                    mgr.backOff(innerFailed);
+                }
+            },
+        });
+        mgr = new h.LiveAudioOutputManager();
+        const outerFailed = makeRejected("outer");
+        mgr.backOff(outerFailed);
+        assert.equal(nested, true);
+        assert.equal(mgr.retryDelayMs, 8000);
+        assert.equal(mgr.retryAt, 17000);
+        assert.equal(mgr.failed, innerFailed);
+    }
+
+    // 5. ready.catch() re-checks supersession after console.error and audioContext/ready nulling,
+    //    and a throwing backOff override that already called resume()/close() skips prototype fallback.
+    for (const action of ["resume", "close"]) {
+        {
+            let mgr;
+            let fired = false;
+            const h = makeHarness({
+                onConsoleError() {
+                    if (!fired) {
+                        fired = true;
+                        mgr[action]();
+                    }
+                },
+            });
+            mgr = new h.LiveAudioOutputManager();
+            const ready = mgr.initializeAudioContext();
+            ready.catch(() => {});
+            h.addModuleRejects[0](new Error("load boom"));
+            await new Promise((r) => setTimeout(r, 0));
+
+            assert.equal(fired, true, `ready.catch/${action}: console.error fired`);
+            assert.equal(mgr.failed, null, `ready.catch/${action}: no stale backoff`);
+            assert.equal(mgr.retryAt, 0, `ready.catch/${action}: retryAt 0`);
+            assert.equal(mgr.retryDelayMs, 0, `ready.catch/${action}: retryDelayMs 0`);
+            if (action === "resume") {
+                assert.equal(h.createdContexts.length, 2, `ready.catch/${action}: replacement context kept`);
+                assert.equal(mgr.audioContext, h.createdContexts[1]);
+                assert.equal(h.createdContexts[1].closed, 0);
+            }
+        }
+        {
+            const h = makeHarness();
+            const mgr = new h.LiveAudioOutputManager();
+            mgr.backOff = () => {
+                mgr[action]();
+                throw new Error("backOff override boom after lifecycle change");
+            };
+            const ready = mgr.initializeAudioContext();
+            ready.catch(() => {});
+            h.addModuleRejects[0](new Error("load boom"));
+            await new Promise((r) => setTimeout(r, 0));
+
+            assert.equal(mgr.failed, null, `backOff-override/${action}: prototype fallback skipped`);
+            assert.equal(mgr.retryAt, 0, `backOff-override/${action}: retryAt 0`);
+            assert.equal(mgr.retryDelayMs, 0, `backOff-override/${action}: retryDelayMs 0`);
+        }
+    }
+});
