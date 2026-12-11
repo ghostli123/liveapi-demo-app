@@ -3581,7 +3581,10 @@ async function startAudioInput() {
         const expectedMicCount = AppStateAttemptCounts.micAttempt + 1;
         stopAudioInput();
         const micBump = AppStateAttemptLastBumped.micAttempt;
-        const postAttempt = micBump && micBump.count === expectedMicCount ? micBump.attempt : undefined;
+        if (!micBump || micBump.count !== expectedMicCount) {
+            return () => false;
+        }
+        const postAttempt = micBump.attempt;
         return () => {
             if (endSessionCount !== sessionAtStart || AppStateAttemptCounts.micAttempt !== expectedMicCount) {
                 return false;
@@ -3852,8 +3855,35 @@ function bumpAttempt(key, label = `bump ${key}`) {
         attempt = next;
     });
     const record = { count, attempt };
-    AppStateAttemptLastBumped[key] = record;
+    if (AppStateAttemptCounts[key] === count) {
+        AppStateAttemptLastBumped[key] = record;
+    }
     return record;
+}
+
+/**
+ * Captures the current private counter and (when readable) `AppState[key]`
+ * attempt value for detecting re-entrant supersession across synchronous steps.
+ * @param {AttemptKey} key
+ * @returns {{ count: number, attempt: number | undefined }}
+ */
+function snapshotAttempt(key) {
+    const count = AppStateAttemptCounts[key];
+    const value = readProp(AppState, key);
+    return { count, attempt: typeof value === "number" ? value : undefined };
+}
+
+/**
+ * Returns `true` when a `bumpAttempt()` or `snapshotAttempt()` record has been
+ * superseded by a later attempt bump or direct mutation of `AppState[key]`.
+ * @param {AttemptKey} key
+ * @param {{ count: number, attempt: number | undefined }} record
+ * @returns {boolean}
+ */
+function isAttemptRecordSuperseded(key, record) {
+    return record.attempt !== undefined
+        ? isAttemptSuperseded(key, record.attempt, record.count)
+        : AppStateAttemptCounts[key] !== record.count;
 }
 
 /**
@@ -3903,76 +3933,119 @@ function isAttemptSuperseded(key, attempt, attemptCount) {
 // track stop, and with detection off endUserTurn()'s activity_end does this.
 /** @param {GeminiLiveAPI | null | undefined} [api] */
 function endAudioStream(api) {
+    const sessionAtStart = endSessionCount;
+    const micRecord = snapshotAttempt("micAttempt");
+    const isStillOwned = () =>
+        endSessionCount === sessionAtStart && !isAttemptRecordSuperseded("micAttempt", micRecord);
     const currentApi = /** @type {GeminiLiveAPI | null | undefined} */ (
         arguments.length > 0 ? api : readProp(AppState, "geminiLiveApi")
     );
     if (
+        !isStillOwned() ||
         !currentApi ||
         !readProp(currentApi, "isSetupComplete") ||
         readProp(currentApi, "disableDetection") ||
         isWebRtcTransport(currentApi) ||
-        !isMicOn()
+        !isMicOn() ||
+        !isStillOwned()
     ) {
         return;
     }
     const audioInput = /** @type {LiveAudioInputManager | null | undefined} */ (
         readProp(AppState, "liveAudioInputManager")
     );
+    if (!isStillOwned()) return;
     if (!readAppStateWithFallback("wsAudioStreamActive", false) && !readProp(audioInput, "processor")) return;
+    if (!isStillOwned()) return;
     runCleanupStep("endAudioStream recordChunk", () => {
         const recordChunk = audioInput?.recordChunk;
-        if (typeof recordChunk === "function") {
+        if (isStillOwned() && typeof recordChunk === "function") {
             recordChunk.call(audioInput);
         }
     });
+    if (!isStillOwned()) return;
     runCleanupStep("endAudioStream sendAudioStreamEnd", () => {
         const sendAudioStreamEnd = currentApi.sendAudioStreamEnd;
-        if (typeof sendAudioStreamEnd === "function") {
+        if (isStillOwned() && typeof sendAudioStreamEnd === "function") {
             sendAudioStreamEnd.call(currentApi);
         }
     });
+    if (!isStillOwned()) return;
     writeAppStateWithFallback("wsAudioStreamActive", false, "endAudioStream clear wsAudioStreamActive");
 }
 
 /** @param {GeminiLiveAPI | null | undefined} [api] */
 function stopAudioInput(api) {
+    const sessionAtStart = endSessionCount;
+    const initialMicRecord = arguments.length > 0 ? null : snapshotAttempt("micAttempt");
     const currentApi = /** @type {GeminiLiveAPI | null | undefined} */ (
         arguments.length > 0 ? api : readProp(AppState, "geminiLiveApi")
     );
-    bumpAttempt("micAttempt", "increment micAttempt");
+    if (
+        endSessionCount !== sessionAtStart ||
+        (initialMicRecord && isAttemptRecordSuperseded("micAttempt", initialMicRecord))
+    ) {
+        return;
+    }
+    const micBump = bumpAttempt("micAttempt", "increment micAttempt");
+    const isStillOwned = () =>
+        endSessionCount === sessionAtStart && !isAttemptRecordSuperseded("micAttempt", micBump);
+    if (!isStillOwned()) return;
     // A "Start speaking" waiting on this mic no longer owns a turn.
     runCleanupStep("cancelTurnStart", () => cancelTurnStart());
+    if (!isStillOwned()) return;
     runCleanupStep("endAudioStream", () => endAudioStream(currentApi));
+    if (!isStillOwned()) return;
     writeAppStateWithFallback("wsAudioStreamActive", false, "clear wsAudioStreamActive");
+    if (!isStillOwned()) return;
     runCleanupStep("micLevelMeter.stop", () => {
         const meter = AppState.micLevelMeter;
         const stop = meter?.stop;
-        if (typeof stop === "function") {
+        if (isStillOwned() && typeof stop === "function") {
             stop.call(meter);
         }
     });
+    if (!isStillOwned()) return;
     runCleanupStep("hide micLevel", () => AppUI.setHidden("micLevel", true));
+    if (!isStillOwned()) return;
     // Over WebRTC a stopped track sends nothing, so ACTIVITY_END may never come.
     runCleanupStep("hide hearing", () => showHearingUser(false));
+    if (!isStillOwned()) return;
     runCleanupStep("webRtcManager.stopMicrophone", () => {
         const webRtcManager = currentApi?.webRtcManager;
         const stopMicrophone = webRtcManager?.stopMicrophone;
-        if (typeof stopMicrophone === "function") {
+        if (isStillOwned() && typeof stopMicrophone === "function") {
             stopMicrophone.call(webRtcManager);
         }
     });
+    if (!isStillOwned()) return;
     runCleanupStep("liveAudioInputManager.disconnectMicrophone", () => {
         const audioInput = AppState.liveAudioInputManager;
         const disconnectMicrophone = audioInput?.disconnectMicrophone;
-        if (typeof disconnectMicrophone === "function") {
+        if (isStillOwned() && typeof disconnectMicrophone === "function") {
             disconnectMicrophone.call(audioInput);
         }
     });
 }
 
 function micBtnClick() {
+    const sessionAtStart = endSessionCount;
+    const micRecord = snapshotAttempt("micAttempt");
     runCleanupStep("endUserTurn", () => endUserTurn()); // Turning the mic off mid-turn ends the turn.
+    if (endSessionCount !== sessionAtStart || isAttemptRecordSuperseded("micAttempt", micRecord)) {
+        return;
+    }
+    const expectedMicCount = AppStateAttemptCounts.micAttempt + 1;
     runCleanupStep("stopAudioInput", () => stopAudioInput());
+    const micBump = AppStateAttemptLastBumped.micAttempt;
+    if (
+        endSessionCount !== sessionAtStart ||
+        !micBump ||
+        micBump.count !== expectedMicCount ||
+        isAttemptRecordSuperseded("micAttempt", micBump)
+    ) {
+        return;
+    }
     runCleanupStep("showMicState", () => showMicState(false));
 }
 
@@ -3998,10 +4071,15 @@ function microphoneEnded(message = MIC_ENDED_MESSAGE) {
     AppUI.showModal(message);
 }
 
+let userTurnStateGeneration = 0;
+
 // With automatic activity detection disabled, the server only knows where a
 // spoken turn starts and ends from activity_start/activity_end messages.
 function setUserTurnActive(active) {
+    const sessionAtStart = endSessionCount;
+    const turnGen = ++userTurnStateGeneration;
     writeAppStateWithFallback("userTurnActive", Boolean(active), "set userTurnActive");
+    if (endSessionCount !== sessionAtStart || userTurnStateGeneration !== turnGen) return;
     AppUI.setText("turnBtn", active ? "Done speaking" : "Start speaking");
 }
 
@@ -4093,11 +4171,24 @@ async function turnBtnClick() {
             AppUI.showModal(notReadyMessage("speaking"));
             return;
         }
+        const turnStateGen = ++userTurnStateGeneration;
         setAppState("userTurnActive", true);
         activityStarted = false;
-        if (endSessionCount !== sessionAtStart || AppStateAttemptCounts.turnAttempt !== attemptCount) return;
+        if (
+            endSessionCount !== sessionAtStart ||
+            AppStateAttemptCounts.turnAttempt !== attemptCount ||
+            userTurnStateGeneration !== turnStateGen
+        ) {
+            return;
+        }
         AppUI.setText("turnBtn", "Done speaking");
-        if (endSessionCount !== sessionAtStart || AppStateAttemptCounts.turnAttempt !== attemptCount) return;
+        if (
+            endSessionCount !== sessionAtStart ||
+            AppStateAttemptCounts.turnAttempt !== attemptCount ||
+            userTurnStateGeneration !== turnStateGen
+        ) {
+            return;
+        }
         markUserSpeechStart(); // Also over the model; the server's echo may lag.
     } catch (err) {
         if (
@@ -4128,26 +4219,35 @@ async function turnBtnClick() {
 }
 
 function endUserTurn() {
+    const sessionAtStart = endSessionCount;
     if (!readAppStateWithFallback("userTurnActive", false)) return;
+    if (endSessionCount !== sessionAtStart) return;
+    const turnGen = ++userTurnStateGeneration;
+    const isStillOwned = () => endSessionCount === sessionAtStart && userTurnStateGeneration === turnGen;
     const api = /** @type {GeminiLiveAPI | null | undefined} */ (readProp(AppState, "geminiLiveApi"));
+    if (!isStillOwned()) return;
     // Over WebSocket, audio is sent every audioInterval ms; send what is
     // buffered first, or the end of the utterance arrives after activity_end.
     runCleanupStep("endUserTurn recordChunk", () => {
-        if (isWebRtcTransport(api)) return;
+        if (!isStillOwned() || isWebRtcTransport(api)) return;
         const audioInput = AppState.liveAudioInputManager;
         const recordChunk = audioInput?.recordChunk;
-        if (audioInput && typeof recordChunk === "function") {
+        if (isStillOwned() && audioInput && typeof recordChunk === "function") {
             recordChunk.call(audioInput);
         }
     });
+    if (!isStillOwned()) return;
     runCleanupStep("endUserTurn sendVoiceActivityMessage", () => {
         const sendVoiceActivityMessage = api?.sendVoiceActivityMessage;
-        if (api && typeof sendVoiceActivityMessage === "function") {
+        if (isStillOwned() && api && typeof sendVoiceActivityMessage === "function") {
             sendVoiceActivityMessage.call(api, false);
         }
     });
+    if (!isStillOwned()) return;
     runCleanupStep("endUserTurn markUserTurnEnd", () => markUserTurnEnd("end of turn"));
+    if (!isStillOwned()) return;
     writeAppStateWithFallback("userTurnActive", false, "endUserTurn clear userTurnActive");
+    if (!isStillOwned()) return;
     runCleanupStep("endUserTurn setUserTurnActive", () => setUserTurnActive(false));
 }
 
@@ -4429,22 +4529,29 @@ function stopSendingVideoTrack(track, source) {
 }
 
 function cameraBtnClick() {
-    bumpAttempt("videoAttempt", "increment videoAttempt");
+    const sessionAtStart = endSessionCount;
+    const videoBump = bumpAttempt("videoAttempt", "increment videoAttempt");
+    const isStillOwned = () =>
+        endSessionCount === sessionAtStart && !isAttemptRecordSuperseded("videoAttempt", videoBump);
+    if (!isStillOwned()) return;
     writeAppStateWithFallback("videoOwner", null, "clear videoOwner");
+    if (!isStillOwned()) return;
     runCleanupStep("webRtcManager.detachVideoStream", () => {
         const webRtcManager = webRtcManagerIfActive();
         const detachVideoStream = webRtcManager?.detachVideoStream;
-        if (webRtcManager && typeof detachVideoStream === "function") {
+        if (isStillOwned() && webRtcManager && typeof detachVideoStream === "function") {
             detachVideoStream.call(webRtcManager);
         }
     });
+    if (!isStillOwned()) return;
     runCleanupStep("liveVideoManager.stopWebcam", () => {
         const videoManager = AppState.liveVideoManager;
         const stopWebcam = videoManager?.stopWebcam;
-        if (videoManager && typeof stopWebcam === "function") {
+        if (isStillOwned() && videoManager && typeof stopWebcam === "function") {
             stopWebcam.call(videoManager);
         }
     });
+    if (!isStillOwned()) return;
     runCleanupStep("showCameraState", () => showCameraState(false));
 }
 
@@ -5069,6 +5176,7 @@ function resetSessionResources(api) {
     runCleanupStep("hide turnBtnWrap", () => AppUI.setHidden("turnBtnWrap", true));
     if (!isCurrentSession()) return;
     // stopAudioInput() already cancelled any pending turn start.
+    userTurnStateGeneration++;
     writeAppStateWithFallback("userTurnActive", false, "clear userTurnActive");
     if (!isCurrentSession()) return;
     runCleanupStep("setUserTurnActive", () => setUserTurnActive(false));

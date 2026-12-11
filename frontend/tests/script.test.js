@@ -31096,3 +31096,445 @@ test('setAppStatus() and handleReceiveResponse("SETUP COMPLETE") re-check status
         assert.equal(timerCalls, 0);
     }
 });
+
+test("stopAudioInput(), micBtnClick(), and cameraBtnClick() re-check session and attempt ownership across re-entrant callbacks", async () => {
+    // 1. stopAudioInput(): re-entrant micOffBtnClick() inside micLevelMeter.stop(), endAudioStream(),
+    //    webRtcManager.stopMicrophone(), or AppState.geminiLiveApi getter preserves replacement mic (normal & frozen).
+    for (const hook of ["micLevelMeter", "endAudioStream", "stopMicrophone", "apiGetter"]) {
+        for (const frozen of [false, true]) {
+            let disconnectsAfterRestart = 0;
+            let stopMicCallsAfterRestart = 0;
+            let reentered = false;
+            const { context, element } = loadSession();
+            element("micBtn").hidden = false;
+            element("micOffBtn").hidden = true;
+            element("micLevel").hidden = false;
+            const api = context.AppState.geminiLiveApi;
+            api.transportMode = "websocket";
+            api.isSetupComplete = true;
+            api.disableDetection = false;
+            context.AppState.wsAudioStreamActive = true;
+            api.webRtcManager = {
+                stopMicrophone() {
+                    if (hook === "stopMicrophone" && !reentered) {
+                        reentered = true;
+                        context.micOffBtnClick();
+                        element("micLevel").hidden = false;
+                        return;
+                    }
+                    if (reentered) stopMicCallsAfterRestart++;
+                },
+                startMicrophone() {
+                    return new Promise(() => {});
+                },
+            };
+            api.sendAudioStreamEnd = () => {
+                if (hook === "endAudioStream" && !reentered) {
+                    reentered = true;
+                    context.micOffBtnClick();
+                    element("micLevel").hidden = false;
+                }
+            };
+            context.AppState.micLevelMeter = {
+                stop() {
+                    if (hook === "micLevelMeter" && !reentered) {
+                        reentered = true;
+                        context.micOffBtnClick();
+                        element("micLevel").hidden = false;
+                    }
+                },
+                start() {},
+            };
+            context.AppState.liveAudioInputManager = {
+                processor: {},
+                recordChunk() {},
+                updateAudioInterval() {
+                    return new Promise(() => {});
+                },
+                disconnectMicrophone() {
+                    if (reentered) disconnectsAfterRestart++;
+                },
+            };
+            if (hook === "apiGetter") {
+                Object.defineProperty(context.AppState, "geminiLiveApi", {
+                    configurable: true,
+                    get() {
+                        if (!reentered) {
+                            reentered = true;
+                            context.micOffBtnClick();
+                            element("micLevel").hidden = false;
+                        }
+                        return api;
+                    },
+                });
+            }
+            if (frozen) {
+                Object.freeze(context.AppState);
+            }
+            assert.doesNotThrow(() => context.stopAudioInput());
+            assert.equal(reentered, true, `hook=${hook} frozen=${frozen}: re-entered`);
+            // On frozen AppState, the re-entrant startAudioInput() throws in nextAttempt() and runs its own catch stopAudioInput() once;
+            // the outer stopAudioInput() must NOT run a second teardown.
+            const expectedInnerStops = frozen ? 1 : 0;
+            assert.equal(
+                disconnectsAfterRestart,
+                expectedInnerStops,
+                `hook=${hook} frozen=${frozen}: outer stopAudioInput did not disconnect replacement mic`
+            );
+            assert.equal(
+                stopMicCallsAfterRestart,
+                expectedInnerStops,
+                `hook=${hook} frozen=${frozen}: outer stopAudioInput did not stop replacement WebRTC mic`
+            );
+            assert.equal(
+                element("micLevel").hidden,
+                false,
+                `hook=${hook} frozen=${frozen}: outer stopAudioInput did not hide #micLevel`
+            );
+        }
+    }
+
+    // 2. stopAudioInput(): direct AppState.micAttempt++ or re-entrant endSession() inside micLevelMeter.stop()
+    //    stops trailing teardown against the replacement mic/session.
+    for (const mode of ["directAttempt", "endSession"]) {
+        let disconnectsAfter = 0;
+        let triggered = false;
+        const { context, element } = loadSession();
+        element("micBtn").hidden = false;
+        element("micOffBtn").hidden = true;
+        element("micLevel").hidden = false;
+        context.AppState.micLevelMeter = {
+            stop() {
+                if (!triggered) {
+                    triggered = true;
+                    if (mode === "directAttempt") {
+                        context.AppState.micAttempt++;
+                    } else {
+                        context.endSession();
+                        element("micLevel").hidden = false;
+                    }
+                }
+            },
+        };
+        context.AppState.liveAudioInputManager = {
+            disconnectMicrophone() {
+                if (triggered) disconnectsAfter++;
+            },
+        };
+        context.stopAudioInput();
+        assert.equal(triggered, true, `mode=${mode}: hook ran`);
+        assert.equal(element("micLevel").hidden, false, `mode=${mode}: trailing hide micLevel skipped`);
+        assert.equal(
+            disconnectsAfter,
+            mode === "endSession" ? 1 : 0,
+            `mode=${mode}: no extra trailing disconnectMicrophone`
+        );
+    }
+
+    // 3. micBtnClick(): re-entrant micOffBtnClick() inside endUserTurn() or stopAudioInput()
+    //    keeps isMicOn() true (including frozen AppState and apiGetter early return).
+    for (const site of ["endUserTurn", "stopAudioInput", "apiGetterFrozen"]) {
+        let reentered = false;
+        let stopMicCalls = 0;
+        const { context, element } = loadSession();
+        element("micBtn").hidden = false;
+        element("micOffBtn").hidden = true;
+        context.AppState.userTurnActive = true;
+        const api = context.AppState.geminiLiveApi;
+        api.transportMode = "websocket";
+        api.isSetupComplete = true;
+        api.sendVoiceActivityMessage = () => {
+            if (site === "endUserTurn" && !reentered) {
+                reentered = true;
+                context.micOffBtnClick();
+            }
+            return true;
+        };
+        context.AppState.micLevelMeter = {
+            stop() {
+                if (site === "stopAudioInput" && !reentered) {
+                    reentered = true;
+                    context.micOffBtnClick();
+                }
+            },
+            start() {},
+        };
+        context.AppState.liveAudioInputManager = {
+            recordChunk() {},
+            updateAudioInterval() {
+                return new Promise(() => {});
+            },
+            disconnectMicrophone() {
+                if (reentered) stopMicCalls++;
+            },
+        };
+        if (site === "apiGetterFrozen") {
+            context.AppState.userTurnActive = false;
+            Object.defineProperty(context.AppState, "geminiLiveApi", {
+                configurable: true,
+                get() {
+                    if (!reentered) {
+                        reentered = true;
+                        context.micOffBtnClick();
+                        // Simulate replacement state after frozen startAudioInput()'s own catch.
+                        element("micBtn").hidden = false;
+                        element("micOffBtn").hidden = true;
+                    }
+                    return api;
+                },
+            });
+            Object.freeze(context.AppState);
+        }
+        assert.doesNotThrow(() => context.micBtnClick());
+        assert.equal(reentered, true, `site=${site}: re-entered`);
+        assert.equal(context.isMicOn(), true, `site=${site}: replacement mic stays on`);
+        assert.equal(
+            stopMicCalls,
+            site === "apiGetterFrozen" ? 1 : 0,
+            `site=${site}: outer micBtnClick did not disconnect replacement mic`
+        );
+    }
+
+    // 4. cameraBtnClick(): re-entrant cameraOffBtnClick(), direct videoAttempt++, or endSession()
+    //    inside detachVideoStream() or stopWebcam() preserves replacement camera (normal & frozen).
+    for (const site of ["detachVideoStream", "stopWebcam", "detachFrozen", "endSession"]) {
+        let stopWebcams = 0;
+        let reentered = false;
+        const { context, element } = loadSession();
+        element("cameraBtn").hidden = false;
+        element("cameraOffBtn").hidden = true;
+        context.AppState.geminiLiveApi.transportMode = "webrtc";
+        context.AppState.geminiLiveApi.webRtcManager = {
+            detachVideoStream() {
+                if ((site === "detachVideoStream" || site === "detachFrozen") && !reentered) {
+                    reentered = true;
+                    context.cameraOffBtnClick();
+                    if (site === "detachFrozen") {
+                        element("cameraBtn").hidden = false;
+                        element("cameraOffBtn").hidden = true;
+                    }
+                } else if (site === "endSession" && !reentered) {
+                    reentered = true;
+                    context.endSession();
+                    element("cameraBtn").hidden = false;
+                    element("cameraOffBtn").hidden = true;
+                }
+            },
+        };
+        context.AppState.liveVideoManager = {
+            stopWebcam() {
+                stopWebcams++;
+                if (site === "stopWebcam" && !reentered) {
+                    reentered = true;
+                    context.cameraOffBtnClick();
+                }
+            },
+            startWebcam() {
+                return new Promise(() => {});
+            },
+        };
+        context.AppState.liveScreenManager = { stopCapture() {} };
+        if (site === "detachFrozen") {
+            Object.freeze(context.AppState);
+        }
+        assert.doesNotThrow(() => context.cameraBtnClick());
+        assert.equal(reentered, true, `site=${site}: re-entered`);
+        assert.equal(context.isCameraOn(), true, `site=${site}: camera state preserved`);
+        if (site === "detachVideoStream" || site === "detachFrozen") {
+            // Only startCameraCapture()'s own stopWebcam() ran (1, not 2).
+            assert.equal(stopWebcams, 1, `site=${site}: no trailing stopWebcam`);
+        } else if (site === "endSession") {
+            // Only endSession()'s resetSessionResources() stopWebcam() ran, not cameraBtnClick()'s trailing one.
+            assert.equal(stopWebcams, 1, `site=${site}: no trailing stopWebcam after endSession`);
+        }
+    }
+});
+
+test("endAudioStream(), endUserTurn(), and setUserTurnActive() re-check session and ownership across re-entrant callbacks", () => {
+    // 1. endAudioStream(): re-entrant endSession() or micOffBtnClick() inside recordChunk() skips sendAudioStreamEnd()
+    //    and preserves replacement wsAudioStreamActive.
+    for (const mode of ["endSession", "micOffBtnClick", "directMicAttempt"]) {
+        let streamEndsAfter = 0;
+        let triggered = false;
+        const { context, element } = loadSession();
+        element("micBtn").hidden = false;
+        element("micOffBtn").hidden = true;
+        const api = context.AppState.geminiLiveApi;
+        api.transportMode = "websocket";
+        api.isSetupComplete = true;
+        api.disableDetection = false;
+        context.AppState.wsAudioStreamActive = true;
+        api.sendAudioStreamEnd = () => {
+            if (triggered) streamEndsAfter++;
+        };
+        context.AppState.liveAudioInputManager = {
+            processor: {},
+            recordChunk() {
+                if (!triggered) {
+                    triggered = true;
+                    if (mode === "endSession") {
+                        context.endSession();
+                    } else if (mode === "micOffBtnClick") {
+                        context.micOffBtnClick();
+                        context.AppState.wsAudioStreamActive = true;
+                    } else {
+                        context.AppState.micAttempt++;
+                        context.AppState.wsAudioStreamActive = true;
+                    }
+                }
+            },
+            updateAudioInterval() {
+                return new Promise(() => {});
+            },
+            disconnectMicrophone() {},
+        };
+        context.endAudioStream();
+        assert.equal(triggered, true, `mode=${mode}: recordChunk ran`);
+        assert.equal(
+            streamEndsAfter,
+            mode === "endSession" ? 1 : 0,
+            `mode=${mode}: outer endAudioStream skipped sendAudioStreamEnd`
+        );
+        if (mode !== "endSession") {
+            assert.equal(
+                context.AppState.wsAudioStreamActive,
+                true,
+                `mode=${mode}: replacement wsAudioStreamActive preserved`
+            );
+        }
+    }
+
+    // 2. endAudioStream(): re-entrant micOffBtnClick() inside sendAudioStreamEnd() preserves replacement wsAudioStreamActive.
+    {
+        const { context, element } = loadSession();
+        element("micBtn").hidden = false;
+        element("micOffBtn").hidden = true;
+        const api = context.AppState.geminiLiveApi;
+        api.transportMode = "websocket";
+        api.isSetupComplete = true;
+        api.disableDetection = false;
+        context.AppState.wsAudioStreamActive = true;
+        let restarted = false;
+        api.sendAudioStreamEnd = () => {
+            if (!restarted) {
+                restarted = true;
+                context.micOffBtnClick();
+                context.AppState.wsAudioStreamActive = true;
+            }
+        };
+        context.AppState.liveAudioInputManager = {
+            processor: {},
+            recordChunk() {},
+            updateAudioInterval() {
+                return new Promise(() => {});
+            },
+            disconnectMicrophone() {},
+        };
+        context.endAudioStream();
+        assert.equal(restarted, true);
+        assert.equal(context.AppState.wsAudioStreamActive, true);
+    }
+
+    // 3. endUserTurn(): re-entrant endSession(), nested endUserTurn(), or handleSessionResumptionReconnect()
+    //    inside recordChunk() skips duplicate/stale activity_end and trailing UI writes.
+    for (const mode of ["endSession", "nestedEndUserTurn", "resume"]) {
+        let activityEnds = 0;
+        let triggered = false;
+        const { context, element } = loadSession();
+        element("micBtn").hidden = false;
+        element("micOffBtn").hidden = true;
+        element("turnBtn").textContent = "Done speaking";
+        const api = context.AppState.geminiLiveApi;
+        api.transportMode = "websocket";
+        api.isSetupComplete = true;
+        api.latestResumptionHandle = "h-1";
+        api.resume = () => Promise.resolve();
+        context.AppState.userTurnActive = true;
+        api.sendVoiceActivityMessage = (active) => {
+            if (active === false) activityEnds++;
+            return true;
+        };
+        context.AppState.liveAudioInputManager = {
+            recordChunk() {
+                if (!triggered) {
+                    triggered = true;
+                    if (mode === "endSession") {
+                        context.endSession();
+                        element("turnBtn").textContent = "Custom label";
+                    } else if (mode === "nestedEndUserTurn") {
+                        context.endUserTurn();
+                    } else {
+                        context.handleSessionResumptionReconnect();
+                        element("turnBtn").textContent = "Resuming label";
+                    }
+                }
+            },
+            disconnectMicrophone() {},
+        };
+        context.endUserTurn();
+        assert.equal(triggered, true, `mode=${mode}: recordChunk ran`);
+        assert.equal(
+            activityEnds,
+            mode === "nestedEndUserTurn" ? 1 : 0,
+            `mode=${mode}: no duplicate/stale activity_end sent`
+        );
+        if (mode === "endSession") {
+            assert.equal(element("turnBtn").textContent, "Custom label");
+        } else if (mode === "resume") {
+            assert.equal(element("turnBtn").textContent, "Resuming label");
+        }
+    }
+
+    // 4. endUserTurn(): re-entrant stopAudioInput() (without endSession) inside recordChunk() still sends activity_end
+    //    and clears userTurnActive so the turn is not left stuck open.
+    {
+        let activityEnds = 0;
+        let stopped = false;
+        const { context, element } = loadSession();
+        element("turnBtn").textContent = "Done speaking";
+        context.AppState.userTurnActive = true;
+        context.AppState.geminiLiveApi.transportMode = "websocket";
+        context.AppState.geminiLiveApi.sendVoiceActivityMessage = (active) => {
+            if (active === false) activityEnds++;
+            return true;
+        };
+        context.AppState.liveAudioInputManager = {
+            recordChunk() {
+                if (!stopped) {
+                    stopped = true;
+                    context.stopAudioInput();
+                }
+            },
+            disconnectMicrophone() {},
+        };
+        context.endUserTurn();
+        assert.equal(stopped, true);
+        assert.equal(activityEnds, 1);
+        assert.equal(context.AppState.userTurnActive, false);
+        assert.equal(element("turnBtn").textContent, "Start speaking");
+    }
+
+    // 5. setUserTurnActive(false): re-entrant setUserTurnActive(true) inside userTurnActive setter preserves "Done speaking".
+    {
+        const { context, element } = loadSession();
+        let activeVal = true;
+        let reentered = false;
+        Object.defineProperty(context.AppState, "userTurnActive", {
+            configurable: true,
+            get() {
+                return activeVal;
+            },
+            set(v) {
+                activeVal = v;
+                if (v === false && !reentered) {
+                    reentered = true;
+                    context.setUserTurnActive(true);
+                }
+            },
+        });
+        context.setUserTurnActive(false);
+        assert.equal(reentered, true);
+        assert.equal(context.AppState.userTurnActive, true);
+        assert.equal(element("turnBtn").textContent, "Done speaking");
+    }
+});
