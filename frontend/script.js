@@ -2078,6 +2078,8 @@ function isWebRtcTransport(api) {
 function handleReceiveResponse(messageResponse) {
     if (!messageResponse || typeof messageResponse !== "object") return;
     const sessionAtStart = endSessionCount;
+    const resumeAtStart = resumeAttempt;
+    const isSameSession = () => endSessionCount === sessionAtStart && resumeAttempt === resumeAtStart;
     let messageType;
     try {
         messageType = messageResponse.type;
@@ -2085,9 +2087,9 @@ function handleReceiveResponse(messageResponse) {
         console.error("Failed to read message response type:", error);
         return;
     }
+    if (!isSameSession()) return;
     switch (messageType) {
         case "SETUP COMPLETE": {
-            if (endSessionCount !== sessionAtStart) break;
             const api = /** @type {GeminiLiveAPI | null | undefined} */ (readProp(AppState, "geminiLiveApi"));
             const transport = isWebRtcTransport(api) ? "WebRTC" : "WebSocket";
             // The server's session ID finds this session in server-side logs.
@@ -2096,13 +2098,13 @@ function handleReceiveResponse(messageResponse) {
             const resolvedModel = readTrimmedString(api, "resolvedModel");
             const model = resolvedModel || readTrimmedString(api, "model") || "unknown model";
             const endPoint = readTrimmedString(api, "endPoint") || "unknown endpoint";
-            if (endSessionCount !== sessionAtStart) break;
+            if (!isSameSession()) break;
             runCleanupStep("report setup complete in chat", () =>
                 newSystemMessage(`Setup complete: ${model} on ${endPoint} over ${transport}${session}.`)
             );
-            if (endSessionCount !== sessionAtStart) break;
+            if (!isSameSession()) break;
             AppUI.setText("server-session-id", sessionId || "--");
-            if (endSessionCount !== sessionAtStart) break;
+            if (!isSameSession()) break;
             startConnectionTimer();
             break;
         }
@@ -2110,28 +2112,36 @@ function handleReceiveResponse(messageResponse) {
             // Over WebRTC without output transcripts, this is the only sign
             // of the response the client sees (audio arrives over RTP).
             const api = /** @type {GeminiLiveAPI | null | undefined} */ (readProp(AppState, "geminiLiveApi"));
-            if (isWebRtcTransport(api) && !readProp(api, "enableOutputTranscript")) {
+            if (!isSameSession()) break;
+            const shouldMarkResponse = isWebRtcTransport(api) && !readProp(api, "enableOutputTranscript");
+            if (!isSameSession()) break;
+            if (shouldMarkResponse) {
                 markModelResponse("generation start");
+                if (!isSameSession()) break;
             }
             closeTranscriptLine("input");
+            if (!isSameSession()) break;
             setModelSpeaking(true);
             break;
         }
         case "AUDIO": {
             const audioData = readTrimmedString(messageResponse, "data");
-            if (!audioData) break;
+            if (!audioData || !isSameSession()) break;
             markModelResponse();
+            if (!isSameSession()) break;
             setModelSpeaking(true);
-            if (isWebRtcTransport()) {
+            if (!isSameSession()) break;
+            if (isWebRtcTransport() || !isSameSession()) {
                 break;
             }
             const audioOutput = /** @type {LiveAudioOutputManager | null | undefined} */ (
                 readProp(AppState, "liveAudioOutputManager")
             );
+            if (!isSameSession()) break;
             if (audioOutput) {
                 try {
                     const playAudioChunk = audioOutput.playAudioChunk;
-                    if (typeof playAudioChunk === "function") {
+                    if (isSameSession() && typeof playAudioChunk === "function") {
                         playAudioChunk.call(audioOutput, audioData);
                     }
                 } catch (error) {
@@ -2167,10 +2177,14 @@ function handleReceiveResponse(messageResponse) {
         }
         case "TEXT": {
             const textData = readProp(messageResponse, "data");
+            if (!isSameSession()) break;
             if (typeof textData === "string" && textData) {
                 markModelResponse();
+                if (!isSameSession()) break;
                 closeTranscriptLine("input");
+                if (!isSameSession()) break;
                 setModelSpeaking(true);
+                if (!isSameSession()) break;
                 // Model text is exact, unlike transcripts; leave its spacing alone.
                 runCleanupStep("append model text to chat", () =>
                     appendTranscript("output", textData, { fixSpacing: false })
@@ -2180,18 +2194,21 @@ function handleReceiveResponse(messageResponse) {
         }
         case "RESUMPTION": {
             const handle = readTrimmedString(messageResponse, "data");
-            if (!handle) break;
+            if (!handle || !isSameSession()) break;
             console.log("Resumption handle received: ", handle);
             const enableResumption = AppUI.getControl("resumption");
+            if (!isSameSession()) break;
             if (enableResumption) {
                 try {
                     enableResumption.checked = true;
                 } catch (error) {
                     console.error("Failed to enable resumption checkbox:", error);
                 }
+                if (!isSameSession()) break;
             }
 
             const resumptionHandle = AppUI.getControl("handle");
+            if (!isSameSession()) break;
             if (resumptionHandle) {
                 try {
                     resumptionHandle.value = handle;
@@ -2203,21 +2220,25 @@ function handleReceiveResponse(messageResponse) {
         }
         case "GO_AWAY": {
             console.log("GoAway message received. Time left: ", readProp(messageResponse, "data"));
+            if (!isSameSession()) break;
             const api = /** @type {GeminiLiveAPI | null | undefined} */ (readProp(AppState, "geminiLiveApi"));
+            if (!isSameSession()) break;
             let action;
             try {
                 const goAwayAction = api ? api.goAwayAction : null;
-                if (typeof goAwayAction === "function") {
+                if (isSameSession() && typeof goAwayAction === "function") {
                     action = goAwayAction.call(api);
                 }
             } catch (error) {
                 console.error("Failed to determine GoAway action:", error);
             }
+            if (!isSameSession()) break;
             switch (action) {
                 case "resume":
                     runCleanupStep("report go-away resume in chat", () =>
                         newSystemMessage("Connection expiring. Reconnecting for session resumption...")
                     );
+                    if (!isSameSession()) break;
                     handleSessionResumptionReconnect();
                     break;
                 case "limited":
@@ -2251,15 +2272,22 @@ function handleReceiveResponse(messageResponse) {
         }
         case "OUTPUT_TRANSCRIPTION": {
             const outputText = readProp(messageResponse, "data");
+            if (!isSameSession()) break;
             if (typeof outputText === "string" && outputText) {
                 markModelResponse();
+                if (!isSameSession()) break;
                 closeTranscriptLine("input");
+                if (!isSameSession()) break;
                 setModelSpeaking(true);
+                if (!isSameSession()) break;
                 runCleanupStep("append output transcript to chat", () =>
                     appendTranscript("output", outputText)
                 );
+                if (!isSameSession()) break;
             }
-            if (readProp(messageResponse, "finished")) closeTranscriptLine("output");
+            const finished = readProp(messageResponse, "finished");
+            if (!isSameSession()) break;
+            if (finished) closeTranscriptLine("output");
             break;
         }
         case "END_OF_TURN":
@@ -2270,14 +2298,19 @@ function handleReceiveResponse(messageResponse) {
         case "INTERRUPT":
             runCleanupStep("liveAudioOutputManager.clear", () => {
                 const audioOutput = AppState.liveAudioOutputManager;
+                if (!isSameSession()) return;
                 const clear = audioOutput ? audioOutput.clear : null;
-                if (typeof clear === "function") {
+                if (isSameSession() && typeof clear === "function") {
                     clear.call(audioOutput);
                 }
             });
+            if (!isSameSession()) break;
             endModelResponse();
+            if (!isSameSession()) break;
             closeTranscriptLine("output");
+            if (!isSameSession()) break;
             setModelSpeaking(false);
+            if (!isSameSession()) break;
             runCleanupStep("report interruption in chat", () => newSystemMessage("Interrupted."));
             break;
         case "VAD_SIGNAL":

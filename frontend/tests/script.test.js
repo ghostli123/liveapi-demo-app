@@ -31538,3 +31538,541 @@ test("endAudioStream(), endUserTurn(), and setUserTurnActive() re-check session 
         assert.equal(element("turnBtn").textContent, "Done speaking");
     }
 });
+
+test("handleReceiveResponse() GO_AWAY, RESUMPTION, AUDIO, and INTERRUPT re-check session ownership across re-entrant callbacks", () => {
+    // 1. GO_AWAY: re-entrant endSession() or handleSessionResumptionReconnect() skips trailing chat/resume.
+    for (const site of ["dataGetter", "goAwayActionResume", "goAwayActionLimited", "chatEndSession", "chatResume"]) {
+        const { context, element } = loadSession();
+        context.setAppStatus("connected");
+        const api = context.AppState.geminiLiveApi;
+        api.latestResumptionHandle = "h-goaway";
+        let goAwayCalls = 0;
+        let resumeCalls = 0;
+        let reentered = false;
+        api.resume = () => {
+            resumeCalls++;
+            return Promise.resolve();
+        };
+        api.goAwayAction = () => {
+            goAwayCalls++;
+            if ((site === "goAwayActionResume" || site === "goAwayActionLimited") && !reentered) {
+                reentered = true;
+                context.endSession();
+            }
+            return site === "goAwayActionLimited" ? "limited" : "resume";
+        };
+        const chat = element("text-chat");
+        const origAppend = chat.appendChild.bind(chat);
+        const chatLines = [];
+        chat.appendChild = (node) => {
+            chatLines.push(String(node.textContent));
+            origAppend(node);
+            if (!reentered && String(node.textContent).includes("Connection expiring")) {
+                reentered = true;
+                if (site === "chatEndSession") {
+                    context.endSession();
+                } else if (site === "chatResume") {
+                    context.handleSessionResumptionReconnect();
+                }
+            }
+        };
+        const msg =
+            site === "dataGetter"
+                ? {
+                      type: "GO_AWAY",
+                      get data() {
+                          if (!reentered) {
+                              reentered = true;
+                              context.endSession();
+                          }
+                          return "5s";
+                      },
+                  }
+                : { type: "GO_AWAY", data: "5s" };
+
+        context.handleReceiveResponse(msg);
+        assert.equal(reentered, true, `site=${site}: re-entered`);
+        if (site === "dataGetter") {
+            assert.equal(goAwayCalls, 0, "dataGetter: skipped goAwayAction");
+            assert.equal(resumeCalls, 0, "dataGetter: skipped resume");
+            assert.equal(element("disconnected").hidden, false);
+        } else if (site === "goAwayActionResume" || site === "goAwayActionLimited") {
+            assert.equal(resumeCalls, 0, `site=${site}: skipped resume`);
+            assert.equal(
+                chatLines.some((l) => l.includes("Connection expiring") || l.includes("keeps closing")),
+                false,
+                `site=${site}: skipped GoAway chat notice`
+            );
+            assert.equal(element("disconnected").hidden, false);
+        } else if (site === "chatEndSession") {
+            assert.equal(resumeCalls, 0, "chatEndSession: skipped resume");
+            assert.equal(element("disconnected").hidden, false);
+            assert.equal(element("connecting").hidden, true);
+        } else {
+            // chatResume: only the inner handleSessionResumptionReconnect() called api.resume(), not a second outer one.
+            assert.equal(resumeCalls, 1, "chatResume: no duplicate resume call");
+            assert.equal(element("connecting").hidden, false);
+        }
+    }
+
+    // 2. RESUMPTION: re-entrant endSession() in data getter or #resumption.checked setter skips #handle write.
+    for (const site of ["dataGetter", "checkedSetter"]) {
+        const { context, element } = loadSession();
+        context.setAppStatus("connected");
+        const cb = element("resumption");
+        cb.checked = false;
+        element("handle").value = "";
+        let checked = false;
+        let reentered = false;
+        if (site === "checkedSetter") {
+            Object.defineProperty(cb, "checked", {
+                configurable: true,
+                get() {
+                    return checked;
+                },
+                set(v) {
+                    checked = v;
+                    if (!reentered && v === true) {
+                        reentered = true;
+                        context.endSession();
+                    }
+                },
+            });
+        }
+        const msg =
+            site === "dataGetter"
+                ? {
+                      type: "RESUMPTION",
+                      get data() {
+                          if (!reentered) {
+                              reentered = true;
+                              context.endSession();
+                          }
+                          return "h-stale-resumption";
+                      },
+                  }
+                : { type: "RESUMPTION", data: "h-stale-resumption" };
+
+        context.handleReceiveResponse(msg);
+        assert.equal(reentered, true, `site=${site}: re-entered`);
+        assert.equal(element("handle").value, "", `site=${site}: stale handle not written`);
+        if (site === "dataGetter") {
+            assert.equal(cb.checked, false, "dataGetter: #resumption checkbox untouched");
+        }
+        assert.equal(element("disconnected").hidden, false);
+    }
+
+    // 3. AUDIO: re-entrant endSession() in data getter, markModelResponse(), setModelSpeaking(true),
+    //    or audioOutput.playAudioChunk getter skips trailing speaking/playback steps.
+    for (const site of ["dataGetter", "markModelResponse", "setModelSpeaking", "playAudioChunkGetter"]) {
+        let nowMs = 1000;
+        const { context, element } = loadSession({ performance: { now: () => nowMs } });
+        context.setAppStatus("connected");
+        context.AppState.geminiLiveApi.transportMode = "websocket";
+        context.markUserTurnEnd("text", { force: true });
+        nowMs = 1250;
+
+        let playCalls = 0;
+        let reentered = false;
+        if (site === "markModelResponse") {
+            const lat = element("response-latency");
+            let latText = "";
+            Object.defineProperty(lat, "textContent", {
+                configurable: true,
+                get() {
+                    return latText;
+                },
+                set(v) {
+                    latText = v;
+                    if (!reentered && String(v).includes("ms")) {
+                        reentered = true;
+                        context.endSession();
+                    }
+                },
+            });
+        }
+        if (site === "setModelSpeaking") {
+            const speaking = element("speaking");
+            let hid = true;
+            Object.defineProperty(speaking, "hidden", {
+                configurable: true,
+                get() {
+                    return hid;
+                },
+                set(v) {
+                    hid = v;
+                    if (!reentered && v === false) {
+                        reentered = true;
+                        context.endSession();
+                    }
+                },
+            });
+        }
+        if (site === "playAudioChunkGetter") {
+            context.AppState.liveAudioOutputManager = {
+                get playAudioChunk() {
+                    if (!reentered) {
+                        reentered = true;
+                        context.endSession();
+                    }
+                    return () => {
+                        playCalls++;
+                    };
+                },
+                clear() {},
+                close() {},
+            };
+        } else {
+            context.AppState.liveAudioOutputManager.playAudioChunk = () => {
+                playCalls++;
+            };
+        }
+        const msg =
+            site === "dataGetter"
+                ? {
+                      type: "AUDIO",
+                      get data() {
+                          if (!reentered) {
+                              reentered = true;
+                              context.endSession();
+                          }
+                          return "AAAA";
+                      },
+                  }
+                : { type: "AUDIO", data: "AAAA" };
+
+        context.handleReceiveResponse(msg);
+        assert.equal(reentered, true, `site=${site}: re-entered`);
+        assert.equal(playCalls, 0, `site=${site}: playAudioChunk skipped`);
+        assert.equal(element("disconnected").hidden, false, `site=${site}: remained disconnected`);
+        assert.equal(element("speaking").hidden, true, `site=${site}: speaking badge stayed hidden`);
+    }
+
+    // 4. INTERRUPT: re-entrant endSession() in audioOutput.clear() or setModelSpeaking(false)
+    //    skips trailing latency/speaking updates and "Interrupted." chat line.
+    for (const site of ["clear", "setModelSpeaking"]) {
+        const { context, element } = loadSession();
+        context.setAppStatus("speaking");
+        context.markModelResponse();
+        const chat = element("text-chat");
+        const origAppend = chat.appendChild.bind(chat);
+        const chatLines = [];
+        chat.appendChild = (node) => {
+            chatLines.push(String(node.textContent));
+            return origAppend(node);
+        };
+        let reentered = false;
+        if (site === "clear") {
+            context.AppState.liveAudioOutputManager.clear = () => {
+                if (!reentered) {
+                    reentered = true;
+                    context.endSession();
+                    // Simulate a replacement session already speaking before INTERRUPT returns.
+                    context.setAppStatus("speaking");
+                    context.markModelResponse();
+                }
+            };
+        } else {
+            const connected = element("connected");
+            let hid = true;
+            Object.defineProperty(connected, "hidden", {
+                configurable: true,
+                get() {
+                    return hid;
+                },
+                set(v) {
+                    hid = v;
+                    if (!reentered && v === false) {
+                        reentered = true;
+                        context.endSession();
+                    }
+                },
+            });
+        }
+
+        context.handleReceiveResponse({ type: "INTERRUPT" });
+        assert.equal(reentered, true, `site=${site}: re-entered`);
+        assert.equal(
+            chatLines.some((l) => l.includes("Interrupted")),
+            false,
+            `site=${site}: no stale Interrupted line`
+        );
+        if (site === "clear") {
+            assert.equal(element("speaking").hidden, false, "clear: replacement session kept speaking status");
+        } else {
+            assert.equal(element("disconnected").hidden, false, "setModelSpeaking: remained disconnected");
+        }
+    }
+});
+
+test("handleReceiveResponse() GENERATION_STARTED, TEXT, OUTPUT_TRANSCRIPTION, and messageResponse.type re-check session ownership", () => {
+    // 1. Re-entrant endSession() inside messageResponse.type getter skips the entire dispatch.
+    for (const type of ["GO_AWAY", "RESUMPTION", "AUDIO", "INTERRUPT", "TEXT", "OUTPUT_TRANSCRIPTION", "GENERATION_STARTED"]) {
+        const { context, element } = loadSession();
+        context.setAppStatus("connected");
+        context.AppState.geminiLiveApi.transportMode = "websocket";
+        element("handle").value = "";
+        let playCalls = 0;
+        let clearCalls = 0;
+        let resumeCalls = 0;
+        context.AppState.liveAudioOutputManager.playAudioChunk = () => {
+            playCalls++;
+        };
+        context.AppState.liveAudioOutputManager.clear = () => {
+            clearCalls++;
+        };
+        context.AppState.geminiLiveApi.goAwayAction = () => "resume";
+        context.AppState.geminiLiveApi.resume = () => {
+            resumeCalls++;
+            return Promise.resolve();
+        };
+        const chatNodes = [];
+        element("text-chat").appendChild = (node) => {
+            chatNodes.push(node);
+        };
+        let reentered = false;
+        context.handleReceiveResponse({
+            get type() {
+                if (!reentered) {
+                    reentered = true;
+                    context.endSession();
+                }
+                return type;
+            },
+            data: "hello",
+            finished: true,
+        });
+        assert.equal(reentered, true, `type=${type}: re-entered`);
+        assert.equal(playCalls, 0, `type=${type}: no playAudioChunk`);
+        assert.equal(clearCalls, 0, `type=${type}: no clear`);
+        assert.equal(resumeCalls, 0, `type=${type}: no resume`);
+        assert.equal(element("handle").value, "", `type=${type}: no handle write`);
+        assert.equal(element("disconnected").hidden, false, `type=${type}: stayed disconnected`);
+        assert.equal(chatNodes.length, 0, `type=${type}: no stale chat append`);
+    }
+
+    // 2. GENERATION_STARTED: re-entrant endSession() in enableOutputTranscript getter or markModelResponse()
+    //    skips closeTranscriptLine("input") and setModelSpeaking(true).
+    for (const site of ["enableOutputTranscript", "markModelResponse"]) {
+        let nowMs = 1000;
+        const { context, element } = loadSession({ performance: { now: () => nowMs } });
+        context.setAppStatus("connected");
+        element("response-latency").textContent = "";
+        const api = context.AppState.geminiLiveApi;
+        api.transportMode = "webrtc";
+        context.markUserTurnEnd("text", { force: true });
+        nowMs = 1300;
+        let reentered = false;
+        if (site === "enableOutputTranscript") {
+            Object.defineProperty(api, "enableOutputTranscript", {
+                configurable: true,
+                get() {
+                    if (!reentered) {
+                        reentered = true;
+                        context.endSession();
+                    }
+                    return false;
+                },
+            });
+        } else {
+            api.enableOutputTranscript = false;
+            const lat = element("response-latency");
+            let latText = "";
+            Object.defineProperty(lat, "textContent", {
+                configurable: true,
+                get() {
+                    return latText;
+                },
+                set(v) {
+                    latText = v;
+                    if (!reentered && String(v).includes("generation start")) {
+                        reentered = true;
+                        context.endSession();
+                    }
+                },
+            });
+        }
+        context.handleReceiveResponse({ type: "GENERATION_STARTED" });
+        assert.equal(reentered, true, `site=${site}: re-entered`);
+        assert.equal(element("disconnected").hidden, false, `site=${site}: stayed disconnected`);
+        assert.equal(element("speaking").hidden, true, `site=${site}: speaking stayed hidden`);
+        if (site === "enableOutputTranscript") {
+            assert.equal(element("response-latency").textContent, "", "enableOutputTranscript: skipped latency write");
+        }
+    }
+
+    // 3. TEXT: re-entrant endSession() in data getter, markModelResponse(), or setModelSpeaking(true)
+    //    skips trailing speaking updates and appendTranscript().
+    for (const site of ["dataGetter", "markModelResponse", "setModelSpeaking"]) {
+        let nowMs = 2000;
+        const { context, element } = loadSession({ performance: { now: () => nowMs } });
+        context.setAppStatus("connected");
+        context.markUserTurnEnd("text", { force: true });
+        nowMs = 2200;
+        const chatNodes = [];
+        element("text-chat").appendChild = (node) => {
+            chatNodes.push(node);
+        };
+        let reentered = false;
+        if (site === "markModelResponse") {
+            const lat = element("response-latency");
+            let latText = "";
+            Object.defineProperty(lat, "textContent", {
+                configurable: true,
+                get() {
+                    return latText;
+                },
+                set(v) {
+                    latText = v;
+                    if (!reentered && String(v).includes("ms")) {
+                        reentered = true;
+                        context.endSession();
+                    }
+                },
+            });
+        } else if (site === "setModelSpeaking") {
+            const speaking = element("speaking");
+            let hid = true;
+            Object.defineProperty(speaking, "hidden", {
+                configurable: true,
+                get() {
+                    return hid;
+                },
+                set(v) {
+                    hid = v;
+                    if (!reentered && v === false) {
+                        reentered = true;
+                        context.endSession();
+                    }
+                },
+            });
+        }
+        const msg =
+            site === "dataGetter"
+                ? {
+                      type: "TEXT",
+                      get data() {
+                          if (!reentered) {
+                              reentered = true;
+                              context.endSession();
+                          }
+                          return "stale model text";
+                      },
+                  }
+                : { type: "TEXT", data: "stale model text" };
+        context.handleReceiveResponse(msg);
+        assert.equal(reentered, true, `site=${site}: re-entered`);
+        assert.equal(element("disconnected").hidden, false, `site=${site}: stayed disconnected`);
+        assert.equal(element("speaking").hidden, true, `site=${site}: speaking stayed hidden`);
+        assert.equal(chatNodes.length, 0, `site=${site}: skipped stale text append`);
+    }
+
+    // 4. OUTPUT_TRANSCRIPTION: re-entrant endSession() / resume across data, markModelResponse(),
+    //    setModelSpeaking(true), appendTranscript(), and finished getter skips trailing writes/close.
+    for (const site of ["dataGetter", "setModelSpeaking", "setModelSpeakingResume", "appendTranscript", "finishedGetter"]) {
+        const { context, element } = loadSession();
+        context.setAppStatus("connected");
+        context.AppState.geminiLiveApi.latestResumptionHandle = "h-resume";
+        context.AppState.geminiLiveApi.resume = () => Promise.resolve();
+        const chatNodes = [];
+        let reentered = false;
+        element("text-chat").appendChild = (node) => {
+            node.isConnected = true;
+            chatNodes.push(node);
+        };
+        if (site === "appendTranscript") {
+            const chatEl = element("text-chat");
+            chatEl.scrollHeight = 100;
+            chatEl.clientHeight = 100;
+            let scrollTopVal = 0;
+            Object.defineProperty(chatEl, "scrollTop", {
+                configurable: true,
+                get() {
+                    return scrollTopVal;
+                },
+                set(v) {
+                    scrollTopVal = v;
+                    if (!reentered && chatNodes.some((n) => String(n.textContent).includes("old-out"))) {
+                        reentered = true;
+                        // End the old session and start a replacement output transcript line.
+                        context.endSession();
+                        context.setAppStatus("connected");
+                        context.handleReceiveResponse({ type: "OUTPUT_TRANSCRIPTION", data: "new-out" });
+                    }
+                },
+            });
+        } else if (site === "setModelSpeaking" || site === "setModelSpeakingResume") {
+            const speaking = element("speaking");
+            let hid = true;
+            Object.defineProperty(speaking, "hidden", {
+                configurable: true,
+                get() {
+                    return hid;
+                },
+                set(v) {
+                    hid = v;
+                    if (!reentered && v === false) {
+                        reentered = true;
+                        if (site === "setModelSpeaking") {
+                            context.endSession();
+                        } else {
+                            context.handleSessionResumptionReconnect();
+                        }
+                    }
+                },
+            });
+        }
+        const msg =
+            site === "dataGetter"
+                ? {
+                      type: "OUTPUT_TRANSCRIPTION",
+                      get data() {
+                          if (!reentered) {
+                              reentered = true;
+                              context.endSession();
+                          }
+                          return "old-out";
+                      },
+                      finished: true,
+                  }
+                : site === "finishedGetter"
+                  ? {
+                        type: "OUTPUT_TRANSCRIPTION",
+                        data: "old-out",
+                        get finished() {
+                            if (!reentered) {
+                                reentered = true;
+                                context.endSession();
+                                context.setAppStatus("connected");
+                                context.handleReceiveResponse({ type: "OUTPUT_TRANSCRIPTION", data: "new-out" });
+                            }
+                            return true;
+                        },
+                    }
+                  : { type: "OUTPUT_TRANSCRIPTION", data: "old-out", finished: true };
+
+        context.handleReceiveResponse(msg);
+        assert.equal(reentered, true, `site=${site}: re-entered`);
+        if (site === "dataGetter" || site === "setModelSpeaking") {
+            assert.equal(element("disconnected").hidden, false, `site=${site}: stayed disconnected`);
+            assert.equal(
+                chatNodes.some((c) => String(c.textContent).includes("old-out")),
+                false,
+                `site=${site}: skipped stale output transcript`
+            );
+        } else if (site === "setModelSpeakingResume") {
+            assert.equal(element("connecting").hidden, false, "setModelSpeakingResume: kept connecting status");
+            assert.equal(
+                chatNodes.some((c) => String(c.textContent).includes("old-out")),
+                false,
+                "setModelSpeakingResume: skipped stale output transcript"
+            );
+        } else {
+            // Replacement session's open output line must stay open (not closed by the stale finished: true).
+            context.handleReceiveResponse({ type: "OUTPUT_TRANSCRIPTION", data: " continued" });
+            const newLines = chatNodes.filter((c) => String(c.textContent).includes("new-out"));
+            assert.equal(newLines.length, 1, `site=${site}: replacement output line remained open`);
+            assert.match(newLines[0].textContent, /new-out continued/);
+        }
+    }
+});
