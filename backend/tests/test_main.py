@@ -610,6 +610,48 @@ class ServerTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(resp.status, 400)
         self.assertIsNone(await main.SESSION_MANAGER.search_item("s20-norm-blank"))
 
+    async def test_control_simulator_init_warning_logs_normalized_ws_host(self):
+        cases = [
+            (
+                "s20-log-bag",
+                "\t AUTOPUSH-COMMON\n\r",
+                "us-central1",
+                "autopush-common",
+            ),
+            (
+                "s20-log-vertex",
+                "\r\n AIPLATFORM.GOOGLEAPIS.COM \t\n",
+                " us ",
+                "aiplatform.us.rep.googleapis.com",
+            ),
+        ]
+        for session_id, endpoint, location, expected_host in cases:
+            with self.subTest(session_id=session_id):
+                with self.assertLogs("absl", level="WARNING") as logs:
+                    resp = await self.client.post(
+                        "/api/control",
+                        json={
+                            "command": "connect",
+                            "session_id": session_id,
+                            "endpoint": endpoint,
+                            "location": location,
+                        },
+                    )
+                self.assertEqual(resp.status, 200)
+                [message] = [
+                    record.getMessage()
+                    for record in logs.records
+                    if record.getMessage().startswith(
+                        "Skipping FR chat session init for endpoint "
+                    )
+                ]
+                self.assertTrue(message.isprintable(), repr(message))
+                self.assertIn(
+                    f"Skipping FR chat session init for endpoint {expected_host}: RuntimeError: no creds",
+                    message,
+                )
+                await main.SESSION_MANAGER.remove_pending(session_id)
+
     async def test_control_rejects_non_string_endpoints(self):
         # A list or object used to reach the environment set and fail with 500.
         for endpoint in ([], {}, ["autopush-common"], 5):

@@ -781,7 +781,7 @@ async def handle_control_request(request: web.Request):
         fr_error = type(err).__name__
         logging.warning(
             "Skipping FR chat session init for endpoint %s: %s: %s",
-            endpoint,
+            ws_host,
             fr_error,
             err,
         )
