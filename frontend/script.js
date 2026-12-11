@@ -2144,6 +2144,8 @@ function isWebRtcTransport(api) {
     return readProp(currentApi, "transportMode") === "webrtc";
 }
 
+let voiceActivityGeneration = 0;
+
 function handleReceiveResponse(messageResponse) {
     if (!messageResponse || typeof messageResponse !== "object") return;
     const sessionAtStart = endSessionCount;
@@ -2220,18 +2222,21 @@ function handleReceiveResponse(messageResponse) {
             break;
         }
         case "VIDEO": {
-            if (isWebRtcTransport()) {
+            if (isWebRtcTransport() || !isSameSession()) {
                 break;
             }
             const videoOutput = /** @type {LiveVideoOutputManager | null | undefined} */ (
                 readProp(AppState, "liveVideoOutputManager")
             );
+            if (!isSameSession()) break;
             if (videoOutput) {
                 try {
                     const playVideoChunk = videoOutput.playVideoChunk;
-                    if (typeof playVideoChunk === "function") {
+                    if (isSameSession() && typeof playVideoChunk === "function") {
                         const videoData = messageResponse.data;
+                        if (!isSameSession()) break;
                         const rawMimeType = readProp(messageResponse, "mimeType");
+                        if (!isSameSession()) break;
                         playVideoChunk.call(
                             videoOutput,
                             videoData,
@@ -2330,13 +2335,18 @@ function handleReceiveResponse(messageResponse) {
         }
         case "INPUT_TRANSCRIPTION": {
             const inputText = readProp(messageResponse, "data");
+            if (!isSameSession()) break;
             if (typeof inputText === "string" && inputText) {
                 markUserTurnEnd("speech");
+                if (!isSameSession()) break;
                 runCleanupStep("append input transcript to chat", () =>
                     appendTranscript("input", inputText)
                 );
+                if (!isSameSession()) break;
             }
-            if (readProp(messageResponse, "finished")) closeTranscriptLine("input");
+            const finished = readProp(messageResponse, "finished");
+            if (!isSameSession()) break;
+            if (finished) closeTranscriptLine("input");
             break;
         }
         case "OUTPUT_TRANSCRIPTION": {
@@ -2361,7 +2371,9 @@ function handleReceiveResponse(messageResponse) {
         }
         case "END_OF_TURN":
             closeTranscriptLine("output");
+            if (!isSameSession()) break;
             setModelSpeaking(false);
+            if (!isSameSession()) break;
             endModelResponse();
             break;
         case "INTERRUPT":
@@ -2387,36 +2399,63 @@ function handleReceiveResponse(messageResponse) {
             break;
         case "VOICE_ACTIVITY": {
             const activity = readProp(messageResponse, "data");
+            if (!isSameSession()) break;
             if (activity === "ACTIVITY_START") {
+                const activityGen = ++voiceActivityGeneration;
+                const micRecord = snapshotAttempt("micAttempt");
+                const turnGen = userTurnStateGeneration;
+                const isVoiceActivityOwned = () =>
+                    isSameSession() &&
+                    voiceActivityGeneration === activityGen &&
+                    userTurnStateGeneration === turnGen &&
+                    !isAttemptRecordSuperseded("micAttempt", micRecord);
                 // A frame in flight when the mic stopped or a manual turn ended
                 // would clear the turn's end time and bring "hearing you" back
                 // with no ACTIVITY_END to clear it (e.g. over WebRTC).
-                if (
-                    isMicOn() &&
-                    (!readProp(readProp(AppState, "geminiLiveApi"), "disableDetection") ||
-                        readAppStateWithFallback("userTurnActive", false))
-                ) {
+                if (!isVoiceActivityOwned() || !isMicOn() || !isVoiceActivityOwned()) break;
+                const api = /** @type {GeminiLiveAPI | null | undefined} */ (readProp(AppState, "geminiLiveApi"));
+                if (!isVoiceActivityOwned()) break;
+                const detectionDisabled = Boolean(readProp(api, "disableDetection"));
+                if (!isVoiceActivityOwned()) break;
+                if (!detectionDisabled || readAppStateWithFallback("userTurnActive", false)) {
+                    if (!isVoiceActivityOwned()) break;
                     markUserSpeechStart();
+                    if (!isVoiceActivityOwned()) break;
                     showHearingUser(true);
                 }
             } else if (activity === "ACTIVITY_END") {
+                const activityGen = ++voiceActivityGeneration;
                 markUserTurnEnd("end of speech");
+                if (!isSameSession() || voiceActivityGeneration !== activityGen) break;
                 showHearingUser(false);
             }
             break;
         }
-        case "FUNCTION_CALL":
+        case "FUNCTION_CALL": {
+            const abortAtStart = abortFunctionCallsCount;
+            const isFcSession = () => isSameSession() && abortFunctionCallsCount === abortAtStart;
             closeTranscriptLine("input");
-            handleFunctionCallRequest(readProp(messageResponse, "data")).catch((error) => {
+            if (!isFcSession()) break;
+            const calls = readProp(messageResponse, "data");
+            if (!isFcSession()) break;
+            handleFunctionCallRequest(calls).catch((error) => {
                 console.error("Failed to handle function call request:", error);
             });
             break;
-        case "FUNCTION_CALL_CANCELLATION":
-            cancelFunctionCalls(readProp(messageResponse, "data"));
+        }
+        case "FUNCTION_CALL_CANCELLATION": {
+            const abortAtStart = abortFunctionCallsCount;
+            const ids = readProp(messageResponse, "data");
+            if (!isSameSession() || abortFunctionCallsCount !== abortAtStart) break;
+            cancelFunctionCalls(ids);
             break;
-        case "USAGE":
-            showUsage(readProp(messageResponse, "data"));
+        }
+        case "USAGE": {
+            const usage = readProp(messageResponse, "data");
+            if (!isSameSession()) break;
+            showUsage(usage);
             break;
+        }
         default:
             console.warn("Unhandled message type:", messageType);
             break;
@@ -4733,14 +4772,28 @@ function screenShareBtnClick() {
     startScreenCapture();
 }
 
+let cameraSelectionGeneration = 0;
+
 function newCameraSelected() {
+    const sessionAtStart = endSessionCount;
+    const selectionGen = ++cameraSelectionGeneration;
+    const videoRecord = snapshotAttempt("videoAttempt");
+    const isStillOwned = () =>
+        endSessionCount === sessionAtStart &&
+        cameraSelectionGeneration === selectionGen &&
+        !isAttemptRecordSuperseded("videoAttempt", videoRecord);
+    if (!isStillOwned()) return;
     const videoManager = /** @type {LiveVideoManager | null | undefined} */ (readProp(AppState, "liveVideoManager"));
+    if (!isStillOwned()) return;
     if (videoManager) {
         runCleanupStep("set camera deviceId", () => {
-            videoManager.deviceId = AppUI.getValue("cameraSource") || null;
+            const deviceId = AppUI.getValue("cameraSource") || null;
+            if (!isStillOwned()) return;
+            videoManager.deviceId = deviceId;
         });
     }
-    if (isCameraOn()) {
+    if (!isStillOwned()) return;
+    if (isCameraOn() && isStillOwned()) {
         startCameraCapture();
     }
 }

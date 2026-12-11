@@ -33454,3 +33454,684 @@ test("liveVideoManager.onEnded and stopSendingVideoTrack() re-check session and 
         }
     }
 });
+
+test("handleReceiveResponse() VIDEO, INPUT_TRANSCRIPTION, END_OF_TURN, and VOICE_ACTIVITY re-check session and mic/turn ownership across re-entrant callbacks", () => {
+    // 1. VIDEO: re-entrant endSession() or handleSessionResumptionReconnect() inside
+    //    isWebRtcTransport(), AppState.liveVideoOutputManager, playVideoChunk getter,
+    //    messageResponse.data, or messageResponse.mimeType skips playVideoChunk().
+    for (const action of ["endSession", "resume"]) {
+        for (const site of ["transportMode", "videoOutputGetter", "playVideoChunkGetter", "data", "mimeType"]) {
+            const { context, api } = loadSession();
+            const { AppState } = context;
+            api.latestResumptionHandle = "h-video";
+            api.resume = () => new Promise(() => {});
+            let reentered = false;
+            let videoCalls = 0;
+            const trigger = () => {
+                if (reentered) return;
+                reentered = true;
+                if (action === "endSession") context.endSession();
+                else context.handleSessionResumptionReconnect();
+            };
+
+            const videoOutput = {
+                resetPlayer() {},
+                getRecordings() {
+                    return [];
+                },
+                clearRecordedChunks() {},
+                playVideoChunk() {
+                    videoCalls++;
+                },
+            };
+            AppState.liveVideoOutputManager = videoOutput;
+
+            if (site === "transportMode") {
+                Object.defineProperty(api, "transportMode", {
+                    configurable: true,
+                    get() {
+                        trigger();
+                        return "websocket";
+                    },
+                });
+            } else if (site === "videoOutputGetter") {
+                Object.defineProperty(AppState, "liveVideoOutputManager", {
+                    configurable: true,
+                    get() {
+                        trigger();
+                        return videoOutput;
+                    },
+                });
+            } else if (site === "playVideoChunkGetter") {
+                Object.defineProperty(videoOutput, "playVideoChunk", {
+                    configurable: true,
+                    get() {
+                        trigger();
+                        return () => {
+                            videoCalls++;
+                        };
+                    },
+                });
+            }
+
+            const msg = { type: "VIDEO", data: "AAAA", mimeType: "image/jpeg" };
+            if (site === "data") {
+                Object.defineProperty(msg, "data", {
+                    configurable: true,
+                    get() {
+                        trigger();
+                        return "AAAA";
+                    },
+                });
+            } else if (site === "mimeType") {
+                Object.defineProperty(msg, "mimeType", {
+                    configurable: true,
+                    get() {
+                        trigger();
+                        return "image/jpeg";
+                    },
+                });
+            }
+
+            context.handleReceiveResponse(msg);
+            assert.equal(reentered, true, `VIDEO ${action}/${site}: re-entered`);
+            assert.equal(videoCalls, 0, `VIDEO ${action}/${site}: skipped stale playVideoChunk()`);
+        }
+    }
+
+    // 2. INPUT_TRANSCRIPTION: re-entrant endSession() or resume inside messageResponse.data,
+    //    performance.now() (markUserTurnEnd), appendChild (appendTranscript), or messageResponse.finished
+    //    skips stale turnEndedAt, chat appends, and closeTranscriptLine("input").
+    for (const action of ["endSession", "resume"]) {
+        for (const site of ["data", "markUserTurnEnd", "appendTranscript", "finished"]) {
+            let nowMs = 1000;
+            let reentered = false;
+            let triggerFn = null;
+            const { context, element, api } = loadSession({
+                performance: {
+                    now() {
+                        if (site === "markUserTurnEnd" && triggerFn) triggerFn();
+                        return nowMs;
+                    },
+                },
+            });
+            if (action === "resume") api.latestResumptionHandle = "h-input";
+            api.resume = () => new Promise(() => {});
+            const appended = [];
+            const origAppend = element("text-chat").appendChild.bind(element("text-chat"));
+            const replacementLine = { textContent: "You: replacement" };
+            triggerFn = () => {
+                if (reentered) return;
+                reentered = true;
+                if (action === "endSession") context.endSession();
+                else context.handleSessionResumptionReconnect();
+                if (site === "appendTranscript" || site === "finished") {
+                    context.ChatState.transcriptLines.input = replacementLine;
+                }
+            };
+            element("text-chat").appendChild = (node) => {
+                appended.push(node.textContent);
+                return origAppend(node);
+            };
+            if (site === "appendTranscript") {
+                let existingText = "You: ";
+                context.ChatState.transcriptLines.input = {
+                    isConnected: true,
+                    get textContent() {
+                        return existingText;
+                    },
+                    set textContent(v) {
+                        existingText = v;
+                        triggerFn();
+                    },
+                };
+            }
+
+            let finishedReads = 0;
+            const msg = { type: "INPUT_TRANSCRIPTION", data: "stale speech", finished: true };
+            if (site === "data") {
+                Object.defineProperty(msg, "data", {
+                    configurable: true,
+                    get() {
+                        triggerFn();
+                        return "stale speech";
+                    },
+                });
+            } else if (site === "finished") {
+                Object.defineProperty(msg, "finished", {
+                    configurable: true,
+                    get() {
+                        finishedReads++;
+                        triggerFn();
+                        return true;
+                    },
+                });
+            } else {
+                Object.defineProperty(msg, "finished", {
+                    configurable: true,
+                    get() {
+                        finishedReads++;
+                        return true;
+                    },
+                });
+            }
+
+            context.handleReceiveResponse(msg);
+            assert.equal(reentered, true, `INPUT_TRANSCRIPTION ${action}/${site}: re-entered`);
+            if (site === "data") {
+                assert.equal(context.LatencyState.turnEndedAt, null, `${action}/${site}: no stale turnEndedAt`);
+                assert.deepEqual(appended, [], `${action}/${site}: no stale chat append`);
+                assert.equal(finishedReads, 0, `${action}/${site}: did not read finished`);
+            } else if (site === "markUserTurnEnd") {
+                assert.deepEqual(appended, [], `${action}/${site}: no stale chat append after turn end`);
+                assert.equal(finishedReads, 0, `${action}/${site}: did not read finished`);
+            } else {
+                if (site === "appendTranscript") {
+                    assert.equal(finishedReads, 0, `${action}/${site}: did not read finished after append`);
+                }
+                assert.equal(
+                    context.ChatState.transcriptLines.input,
+                    replacementLine,
+                    `${action}/${site}: preserved replacement session input transcript line`
+                );
+            }
+        }
+    }
+
+    // 3. END_OF_TURN: re-entrant endSession() or resume + replacement response inside
+    //    closeTranscriptLine("output") or setModelSpeaking(false) skips stale setModelSpeaking(false)
+    //    and endModelResponse().
+    for (const action of ["endSession", "resume"]) {
+        for (const site of ["closeTranscriptLine", "setModelSpeaking"]) {
+            const { context, element, api } = loadSession();
+            api.latestResumptionHandle = "h-eot";
+            api.resume = () => new Promise(() => {});
+            context.LatencyState.responding = true;
+            element("speaking").hidden = false;
+            let reentered = false;
+            const trigger = () => {
+                if (reentered) return;
+                reentered = true;
+                if (action === "endSession") context.endSession();
+                else context.handleSessionResumptionReconnect();
+                // Simulate replacement session actively speaking/responding.
+                context.LatencyState.responding = true;
+                element("speaking").hidden = false;
+            };
+
+            if (site === "closeTranscriptLine") {
+                let outputLine = { textContent: "Gemini: old" };
+                Object.defineProperty(context.ChatState.transcriptLines, "output", {
+                    configurable: true,
+                    get() {
+                        return outputLine;
+                    },
+                    set(v) {
+                        outputLine = v;
+                        if (v === null) trigger();
+                    },
+                });
+            } else {
+                let speakingHidden = false;
+                Object.defineProperty(element("speaking"), "hidden", {
+                    configurable: true,
+                    get() {
+                        return speakingHidden;
+                    },
+                    set(v) {
+                        speakingHidden = v;
+                        if (v === true) trigger();
+                    },
+                });
+            }
+
+            context.handleReceiveResponse({ type: "END_OF_TURN" });
+            assert.equal(reentered, true, `END_OF_TURN ${action}/${site}: re-entered`);
+            assert.equal(
+                context.LatencyState.responding,
+                true,
+                `END_OF_TURN ${action}/${site}: skipped stale endModelResponse()`
+            );
+            assert.equal(
+                element("speaking").hidden,
+                false,
+                `END_OF_TURN ${action}/${site}: preserved replacement speaking badge`
+            );
+        }
+    }
+
+    // 4. VOICE_ACTIVITY ACTIVITY_START & ACTIVITY_END: re-entrant endSession(), resume,
+    //    micBtnClick() (including frozen AppState), endUserTurn(), or nested VOICE_ACTIVITY
+    //    skips stale markUserSpeechStart() and showHearingUser().
+    for (const mode of [
+        "endInData",
+        "resumeInData",
+        "endInIsMicOn",
+        "endInApiGetter",
+        "endInDisableDetection",
+        "micOffInDisableDetection",
+        "frozenMicOffInDisableDetection",
+        "endUserTurnInDisableDetection",
+        "endInUserTurnActive",
+        "endInMarkUserSpeechStart",
+        "nestedEndInMarkUserSpeechStart",
+    ]) {
+        const { context, element, api } = loadSession();
+        const { AppState } = context;
+        api.latestResumptionHandle = "h-va";
+        api.resume = () => new Promise(() => {});
+        api.disableDetection = mode === "endUserTurnInDisableDetection" || mode === "endInUserTurnActive";
+        AppState.userTurnActive = mode === "endUserTurnInDisableDetection" || mode === "endInUserTurnActive";
+        element("micBtn").hidden = false;
+        element("micOffBtn").hidden = true;
+        element("hearing").hidden = true;
+        let reentered = false;
+        const trigger = () => {
+            if (reentered) return;
+            reentered = true;
+            if (mode === "resumeInData") {
+                context.handleSessionResumptionReconnect();
+            } else if (mode === "micOffInDisableDetection" || mode === "frozenMicOffInDisableDetection") {
+                context.micBtnClick();
+            } else if (mode === "endUserTurnInDisableDetection") {
+                context.endUserTurn();
+            } else if (mode === "nestedEndInMarkUserSpeechStart") {
+                context.handleReceiveResponse({ type: "VOICE_ACTIVITY", data: "ACTIVITY_END" });
+            } else {
+                context.endSession();
+                if (mode === "endInMarkUserSpeechStart") {
+                    context.LatencyState.turnEndedAt = 9999;
+                }
+            }
+        };
+
+        const msg = { type: "VOICE_ACTIVITY", data: "ACTIVITY_START" };
+        if (mode === "endInData" || mode === "resumeInData") {
+            Object.defineProperty(msg, "data", {
+                configurable: true,
+                get() {
+                    trigger();
+                    return "ACTIVITY_START";
+                },
+            });
+        } else if (mode === "endInIsMicOn") {
+            Object.defineProperty(element("micBtn"), "hidden", {
+                configurable: true,
+                get() {
+                    trigger();
+                    return false;
+                },
+                set() {},
+            });
+        } else if (mode === "endInApiGetter") {
+            Object.defineProperty(AppState, "geminiLiveApi", {
+                configurable: true,
+                get() {
+                    trigger();
+                    return api;
+                },
+            });
+        } else if (
+            mode === "endInDisableDetection" ||
+            mode === "micOffInDisableDetection" ||
+            mode === "frozenMicOffInDisableDetection" ||
+            mode === "endUserTurnInDisableDetection"
+        ) {
+            const ret = mode === "endUserTurnInDisableDetection";
+            Object.defineProperty(api, "disableDetection", {
+                configurable: true,
+                get() {
+                    trigger();
+                    return ret;
+                },
+            });
+        } else if (mode === "endInUserTurnActive") {
+            let activeVal = true;
+            Object.defineProperty(AppState, "userTurnActive", {
+                configurable: true,
+                get() {
+                    trigger();
+                    return activeVal;
+                },
+                set(v) {
+                    activeVal = v;
+                },
+            });
+        } else if (mode === "endInMarkUserSpeechStart" || mode === "nestedEndInMarkUserSpeechStart") {
+            let turnVal = 500;
+            Object.defineProperty(context.LatencyState, "turnEndedAt", {
+                configurable: true,
+                get() {
+                    return turnVal;
+                },
+                set(v) {
+                    turnVal = v;
+                    if (v === null) trigger();
+                },
+            });
+        }
+
+        if (mode === "frozenMicOffInDisableDetection") {
+            Object.freeze(AppState);
+        }
+
+        context.handleReceiveResponse(msg);
+        assert.equal(reentered, true, `VOICE_ACTIVITY START ${mode}: re-entered`);
+        assert.equal(element("hearing").hidden, true, `VOICE_ACTIVITY START ${mode}: did not show stale #hearing`);
+    }
+
+    for (const mode of ["endInData", "endInMarkUserTurnEnd", "nestedStartInMarkUserTurnEnd"]) {
+        let reentered = false;
+        let triggerFn = null;
+        const { context, element } = loadSession({
+            performance: {
+                now() {
+                    if ((mode === "endInMarkUserTurnEnd" || mode === "nestedStartInMarkUserTurnEnd") && triggerFn) {
+                        triggerFn();
+                    }
+                    return 2000;
+                },
+            },
+        });
+        element("micBtn").hidden = false;
+        element("micOffBtn").hidden = true;
+        element("hearing").hidden = false;
+        triggerFn = () => {
+            if (reentered) return;
+            reentered = true;
+            if (mode === "nestedStartInMarkUserTurnEnd") {
+                context.handleReceiveResponse({ type: "VOICE_ACTIVITY", data: "ACTIVITY_START" });
+            } else {
+                context.endSession();
+                // Replacement session already showing #hearing.
+                element("hearing").hidden = false;
+            }
+        };
+
+        const msg = { type: "VOICE_ACTIVITY", data: "ACTIVITY_END" };
+        if (mode === "endInData") {
+            Object.defineProperty(msg, "data", {
+                configurable: true,
+                get() {
+                    triggerFn();
+                    return "ACTIVITY_END";
+                },
+            });
+        }
+
+        context.handleReceiveResponse(msg);
+        assert.equal(reentered, true, `VOICE_ACTIVITY END ${mode}: re-entered`);
+        assert.equal(element("hearing").hidden, false, `VOICE_ACTIVITY END ${mode}: preserved newer #hearing state`);
+    }
+});
+
+test("handleReceiveResponse() FUNCTION_CALL, FUNCTION_CALL_CANCELLATION, USAGE, and newCameraSelected() re-check ownership across re-entrant callbacks", async () => {
+    // 1. FUNCTION_CALL: re-entrant endSession(), resume, or abortPendingFunctionCalls() inside
+    //    closeTranscriptLine("input") or messageResponse.data skips handleFunctionCallRequest().
+    for (const action of ["endSession", "resume", "abortPending"]) {
+        for (const site of ["closeTranscriptLine", "data"]) {
+            const { context, api } = loadSession();
+            api.latestResumptionHandle = "h-fc";
+            api.resume = () => new Promise(() => {});
+            let postCalls = 0;
+            api.sendPostRequest = () => {
+                postCalls++;
+                return new Promise(() => {});
+            };
+            let reentered = false;
+            const trigger = () => {
+                if (reentered) return;
+                reentered = true;
+                if (action === "endSession") context.endSession();
+                else if (action === "resume") context.handleSessionResumptionReconnect();
+                else context.abortPendingFunctionCalls("replaced");
+            };
+
+            if (site === "closeTranscriptLine") {
+                let inputLine = { textContent: "You: hi" };
+                Object.defineProperty(context.ChatState.transcriptLines, "input", {
+                    configurable: true,
+                    get() {
+                        return inputLine;
+                    },
+                    set(v) {
+                        inputLine = v;
+                        if (v === null) trigger();
+                    },
+                });
+            }
+
+            const msg = { type: "FUNCTION_CALL", data: [{ id: "fc-1", name: "get_weather", args: {} }] };
+            if (site === "data") {
+                Object.defineProperty(msg, "data", {
+                    configurable: true,
+                    get() {
+                        trigger();
+                        return [{ id: "fc-1", name: "get_weather", args: {} }];
+                    },
+                });
+            }
+
+            context.handleReceiveResponse(msg);
+            await new Promise((r) => setTimeout(r, 0));
+            assert.equal(reentered, true, `FUNCTION_CALL ${action}/${site}: re-entered`);
+            assert.equal(postCalls, 0, `FUNCTION_CALL ${action}/${site}: skipped stale simulator POST`);
+        }
+    }
+
+    // 2. FUNCTION_CALL_CANCELLATION: re-entrant endSession(), resume, or abortPendingFunctionCalls()
+    //    inside messageResponse.data skips cancelFunctionCalls() against replacement calls.
+    for (const action of ["endSession", "resume", "abortPending"]) {
+        const { context, element, api } = loadSession();
+        api.latestResumptionHandle = "h-fcc";
+        api.resume = () => new Promise(() => {});
+        const chat = [];
+        element("text-chat").appendChild = (n) => {
+            chat.push(n.textContent);
+            return n;
+        };
+        let replacementAborts = 0;
+        let reentered = false;
+        const msg = {
+            type: "FUNCTION_CALL_CANCELLATION",
+            get data() {
+                if (!reentered) {
+                    reentered = true;
+                    if (action === "endSession") context.endSession();
+                    else if (action === "resume") context.handleSessionResumptionReconnect();
+                    else context.abortPendingFunctionCalls("replaced");
+                    // Register a replacement session's pending call with the same ID.
+                    context.pendingFunctionCalls.set(
+                        "fc-dup",
+                        new Set([
+                            {
+                                cancelled: false,
+                                controller: {
+                                    abort() {
+                                        replacementAborts++;
+                                    },
+                                },
+                            },
+                        ])
+                    );
+                }
+                return ["fc-dup"];
+            },
+        };
+
+        context.handleReceiveResponse(msg);
+        assert.equal(reentered, true, `FUNCTION_CALL_CANCELLATION ${action}: re-entered`);
+        assert.equal(replacementAborts, 0, `FUNCTION_CALL_CANCELLATION ${action}: did not abort replacement call`);
+        assert.equal(
+            chat.some((line) => line.includes("Function calls cancelled")),
+            false,
+            `FUNCTION_CALL_CANCELLATION ${action}: no stale cancelled chat message`
+        );
+    }
+
+    // 3. USAGE: re-entrant endSession() or resume inside messageResponse.data skips showUsage().
+    for (const action of ["endSession", "resume"]) {
+        const { context, element, api } = loadSession();
+        api.latestResumptionHandle = "h-usage";
+        api.resume = () => new Promise(() => {});
+        element("usage-tokens").textContent = "--";
+        let reentered = false;
+        context.handleReceiveResponse({
+            type: "USAGE",
+            get data() {
+                if (!reentered) {
+                    reentered = true;
+                    if (action === "endSession") context.endSession();
+                    else context.handleSessionResumptionReconnect();
+                }
+                return { promptTokenCount: 10, totalTokenCount: 42 };
+            },
+        });
+        assert.equal(reentered, true, `USAGE ${action}: re-entered`);
+        assert.equal(element("usage-tokens").textContent, "--", `USAGE ${action}: did not write stale usage`);
+    }
+
+    // 4. newCameraSelected(): re-entrant endSession(), nested newCameraSelected(), videoAttempt bump,
+    //    or cameraBtnClick() (including frozen AppState) across videoAttempt, liveVideoManager,
+    //    #cameraSource, deviceId setter, or isCameraOn() skips stale deviceId writes and startCameraCapture().
+    for (const mode of [
+        "endInAttemptGetter",
+        "endInManagerGetter",
+        "nestedInSourceValue",
+        "endInDeviceIdSetter",
+        "attemptBumpInDeviceIdSetter",
+        "frozenCameraBtnInDeviceIdSetter",
+        "endInIsCameraOn",
+        "frozenNormal",
+    ]) {
+        const { context, element } = loadSession();
+        const { AppState } = context;
+        element("cameraBtn").hidden = false;
+        element("cameraOffBtn").hidden = true;
+        element("cameraSource").value = "cam-old";
+        let startWebcamCalls = 0;
+        const deviceIdWrites = [];
+        let reentered = false;
+        let currentDeviceId = null;
+
+        const vm = {
+            stopWebcam() {},
+            startWebcam() {
+                startWebcamCalls++;
+                return new Promise(() => {});
+            },
+            startSendingFrames() {},
+            get deviceId() {
+                return currentDeviceId;
+            },
+            set deviceId(v) {
+                deviceIdWrites.push(v);
+                currentDeviceId = v;
+                if (
+                    (mode === "endInDeviceIdSetter" ||
+                        mode === "attemptBumpInDeviceIdSetter" ||
+                        mode === "frozenCameraBtnInDeviceIdSetter") &&
+                    !reentered
+                ) {
+                    reentered = true;
+                    if (mode === "endInDeviceIdSetter") {
+                        context.endSession();
+                        element("cameraBtn").hidden = false;
+                        element("cameraOffBtn").hidden = true;
+                    } else if (mode === "attemptBumpInDeviceIdSetter") {
+                        AppState.videoAttempt += 1;
+                    } else {
+                        context.cameraBtnClick();
+                        element("cameraBtn").hidden = false;
+                        element("cameraOffBtn").hidden = true;
+                    }
+                }
+            },
+        };
+        AppState.liveVideoManager = vm;
+
+        if (mode === "endInAttemptGetter") {
+            let attemptVal = 0;
+            Object.defineProperty(AppState, "videoAttempt", {
+                configurable: true,
+                get() {
+                    if (!reentered) {
+                        reentered = true;
+                        context.endSession();
+                        element("cameraBtn").hidden = false;
+                        element("cameraOffBtn").hidden = true;
+                    }
+                    return attemptVal;
+                },
+                set(v) {
+                    attemptVal = v;
+                },
+            });
+        } else if (mode === "endInManagerGetter") {
+            Object.defineProperty(AppState, "liveVideoManager", {
+                configurable: true,
+                get() {
+                    if (!reentered) {
+                        reentered = true;
+                        context.endSession();
+                        element("cameraBtn").hidden = false;
+                        element("cameraOffBtn").hidden = true;
+                    }
+                    return vm;
+                },
+            });
+        } else if (mode === "nestedInSourceValue") {
+            let sourceVal = "cam-old";
+            Object.defineProperty(element("cameraSource"), "value", {
+                configurable: true,
+                get() {
+                    if (!reentered) {
+                        reentered = true;
+                        sourceVal = "cam-new";
+                        element("cameraBtn").hidden = true;
+                        context.newCameraSelected();
+                        element("cameraBtn").hidden = false;
+                        return "cam-old";
+                    }
+                    return sourceVal;
+                },
+                set(v) {
+                    sourceVal = v;
+                },
+            });
+        } else if (mode === "endInIsCameraOn") {
+            Object.defineProperty(element("cameraBtn"), "hidden", {
+                configurable: true,
+                get() {
+                    if (!reentered) {
+                        reentered = true;
+                        context.endSession();
+                    }
+                    return false;
+                },
+                set() {},
+            });
+        }
+
+        if (mode === "frozenCameraBtnInDeviceIdSetter" || mode === "frozenNormal") {
+            Object.freeze(AppState);
+        }
+
+        context.newCameraSelected();
+        if (mode === "frozenNormal") {
+            // On frozen AppState with no supersession, newCameraSelected still invokes startCameraCapture()
+            // (whose strict nextAttempt throws and rolls back cleanly without leaking).
+            assert.deepEqual(deviceIdWrites, ["cam-old"], `mode=${mode}: wrote deviceId`);
+            assert.equal(element("cameraBtn").hidden, true, `mode=${mode}: startCameraCapture ran and rolled back`);
+        } else {
+            assert.equal(reentered, true, `mode=${mode}: re-entered`);
+            assert.equal(startWebcamCalls, 0, `mode=${mode}: skipped stale startCameraCapture()`);
+            if (mode === "nestedInSourceValue") {
+                assert.deepEqual(deviceIdWrites, ["cam-new"], `mode=${mode}: kept newer camera selection`);
+                assert.equal(currentDeviceId, "cam-new", `mode=${mode}: did not overwrite newer deviceId`);
+            } else if (mode === "endInAttemptGetter" || mode === "endInManagerGetter") {
+                assert.deepEqual(deviceIdWrites, [], `mode=${mode}: skipped stale deviceId write`);
+            }
+        }
+    }
+});
