@@ -7256,9 +7256,10 @@ class G3RtcWebRtcManager {
                 stopStreamOnce();
                 return;
             }
+            const isMicStillActive = () => !isStopped() && !isSupersededByNewerStart();
             if (endedBeforeAttach) {
                 stopStreamOnce();
-                invokeMediaCallback(this, "onMicrophoneEnded");
+                invokeMediaCallbackIf(this, "onMicrophoneEnded", isMicStillActive);
                 return;
             }
             let audioTrack;
@@ -7267,8 +7268,12 @@ class G3RtcWebRtcManager {
                 micStreamAttempted = true;
                 this.micStream = stream;
                 onTrackEnded(audioTracks, () => {
-                    if (readTeardownField(() => this.micStream) === stream) {
-                        invokeMediaCallback(this, "onMicrophoneEnded");
+                    if (
+                        isMicStillActive() &&
+                        readTeardownField(() => this.micStream) === stream &&
+                        isMicStillActive()
+                    ) {
+                        invokeMediaCallbackIf(this, "onMicrophoneEnded", isMicStillActive);
                     }
                 });
                 audioTrack = audioTracks[0] || null;

@@ -39088,3 +39088,136 @@ test("LiveVideoOutputManager._finishRecording(), getRecordings(), clearRecordedC
         }
     }
 });
+
+test("G3RtcWebRtcManager.startMicrophone() guards onMicrophoneEnded against stopMicrophone(), close(), supersession, and re-entrant getters", async () => {
+    // 1. Frozen manager: stopMicrophone() leaves this.micStream pointing to the stopped stream,
+    //    yet a subsequent track "ended" event must not fire onMicrophoneEnded().
+    {
+        const track = fakeTrack();
+        const stream = { getTracks: () => [track], getAudioTracks: () => [track] };
+        const { G3RtcWebRtcManager } = loadScript("live-media-manager.js", ["G3RtcWebRtcManager"], {
+            navigator: { mediaDevices: { getUserMedia: async () => stream } },
+        });
+        const rtc = new G3RtcWebRtcManager(null);
+        let endedCalls = 0;
+        rtc.onMicrophoneEnded = () => {
+            endedCalls++;
+        };
+        await rtc.startMicrophone();
+        Object.freeze(rtc);
+        rtc.stopMicrophone();
+        track.end();
+        assert.equal(track.readyState, "ended");
+        assert.equal(endedCalls, 0);
+    }
+
+    // 2. Non-writable micStream + close({ keepLocalMedia: false }): track "ended" does not fire onMicrophoneEnded().
+    {
+        const track = fakeTrack();
+        const stream = { getTracks: () => [track], getAudioTracks: () => [track] };
+        const { G3RtcWebRtcManager } = loadScript("live-media-manager.js", ["G3RtcWebRtcManager"], {
+            navigator: { mediaDevices: { getUserMedia: async () => stream } },
+        });
+        const rtc = new G3RtcWebRtcManager(null);
+        let endedCalls = 0;
+        rtc.onMicrophoneEnded = () => {
+            endedCalls++;
+        };
+        await rtc.startMicrophone();
+        Object.defineProperty(rtc, "micStream", {
+            configurable: false,
+            writable: false,
+            value: stream,
+        });
+        rtc.close();
+        track.end();
+        assert.equal(endedCalls, 0);
+    }
+
+    // 3. Re-entrant onMicrophoneEnded getter calling stopMicrophone() or a newer startMicrophone()
+    //    must suppress invocation on both live track "ended" and endedBeforeAttach.
+    for (const mode of ["live-stop", "live-restart", "endedBeforeAttach-stop", "endedBeforeAttach-stopTrack"]) {
+        const track = fakeTrack();
+        if (mode.startsWith("endedBeforeAttach")) {
+            track.readyState = "ended";
+        }
+        const stream = { getTracks: () => [track], getAudioTracks: () => [track] };
+        const secondTrack = fakeTrack();
+        const secondStream = { getTracks: () => [secondTrack], getAudioTracks: () => [secondTrack] };
+        let getCalls = 0;
+        const { G3RtcWebRtcManager } = loadScript("live-media-manager.js", ["G3RtcWebRtcManager"], {
+            navigator: {
+                mediaDevices: {
+                    getUserMedia: async () => (++getCalls === 1 ? stream : secondStream),
+                },
+            },
+        });
+        const rtc = new G3RtcWebRtcManager(null);
+        let invoked = 0;
+        let restartPromise = null;
+        if (mode === "endedBeforeAttach-stopTrack") {
+            track.stop = () => {
+                track.readyState = "ended";
+                rtc.stopMicrophone();
+            };
+            rtc.onMicrophoneEnded = () => {
+                invoked++;
+            };
+        } else {
+            Object.defineProperty(rtc, "onMicrophoneEnded", {
+                configurable: true,
+                get() {
+                    if (mode === "live-restart") {
+                        restartPromise = rtc.startMicrophone();
+                    } else {
+                        rtc.stopMicrophone();
+                    }
+                    return () => {
+                        invoked++;
+                    };
+                },
+            });
+        }
+        await rtc.startMicrophone();
+        if (mode.startsWith("live")) {
+            track.end();
+        }
+        if (restartPromise) await restartPromise;
+        assert.equal(invoked, 0, `${mode} must not invoke stale onMicrophoneEnded`);
+        rtc.stopMicrophone();
+    }
+
+    // 4. Re-entrant micStream getter calling stopMicrophone() during track "ended" suppresses onMicrophoneEnded().
+    {
+        const track = fakeTrack();
+        const stream = { getTracks: () => [track], getAudioTracks: () => [track] };
+        const { G3RtcWebRtcManager } = loadScript("live-media-manager.js", ["G3RtcWebRtcManager"], {
+            navigator: { mediaDevices: { getUserMedia: async () => stream } },
+        });
+        const rtc = new G3RtcWebRtcManager(null);
+        let endedCalls = 0;
+        rtc.onMicrophoneEnded = () => {
+            endedCalls++;
+        };
+        await rtc.startMicrophone();
+        let stored = stream;
+        let triggered = false;
+        Object.defineProperty(rtc, "micStream", {
+            configurable: true,
+            get() {
+                if (!triggered) {
+                    triggered = true;
+                    rtc.stopMicrophone();
+                    return stream;
+                }
+                return stored;
+            },
+            set(v) {
+                stored = v;
+            },
+        });
+        track.end();
+        assert.equal(triggered, true);
+        assert.equal(endedCalls, 0);
+    }
+});

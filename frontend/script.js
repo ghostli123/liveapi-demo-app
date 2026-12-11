@@ -5843,9 +5843,10 @@ async function handleRecordClick() {
                 // abandons it, and the dialog may since hold a newer recording,
                 // which the closeModal()/resetRecordButton() below would stop or overwrite.
                 const abandoned = () =>
+                    cancelled ||
                     recordingAbandonCount !== abandonCountAtStart ||
                     isAttemptSuperseded("recordingAttempt", attempt, attemptCount);
-                if (cancelled || abandoned()) {
+                if (abandoned()) {
                     chunks.length = 0;
                     return;
                 }
@@ -5854,11 +5855,17 @@ async function handleRecordClick() {
                 // turned off) and the recorder stopped by itself.
                 const micEnded = Boolean(readAppStateWithFallback("isRecording", false));
                 if (micEnded) showRecordingProcessing();
+                if (abandoned()) {
+                    chunks.length = 0;
+                    return;
+                }
                 const takenChunks = chunks.splice(0);
                 try {
                     const audioBlob = new Blob(takenChunks, { type: recorderMimeType(activeRecorder) });
+                    const rawAudio = await audioBlob.arrayBuffer();
+                    if (abandoned()) return;
                     // The encoder can add a few milliseconds past the limit.
-                    const { base64, durationS } = await toVoiceSample(await audioBlob.arrayBuffer(), { clip: true });
+                    const { base64, durationS } = await toVoiceSample(rawAudio, { clip: true });
                     if (abandoned()) return;
                     const micStopped = micEnded
                         ? `The microphone stopped after ${durationS.toFixed(1)} s: it was unplugged or ` +
@@ -5877,6 +5884,7 @@ async function handleRecordClick() {
                     if (!addBrandedVoice(voiceName, base64)) {
                         throw new Error("the voice menu is unavailable.");
                     }
+                    if (abandoned()) return;
                     // Close first, so the message dialog returns focus to the page.
                     closeModal();
                     AppUI.showModal(

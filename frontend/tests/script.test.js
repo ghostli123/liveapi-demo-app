@@ -30254,3 +30254,399 @@ test("handleAudioFileInputChange(), addBrandedVoice(), handleFcFileInputChange()
         assert.equal(element("fcRemove").hidden, false);
     }
 });
+
+test("handleRecordClick() recorder.onstop suppresses cancelled takes across arrayBuffer(), toVoiceSample(), catch, and addBrandedVoice()", async () => {
+    const fakeAudioTrack = () => {
+        const listeners = [];
+        return {
+            readyState: "live",
+            stop() {
+                this.readyState = "ended";
+            },
+            addEventListener: (_type, fn) => listeners.push(fn),
+            end() {
+                this.readyState = "ended";
+                listeners.forEach((fn) => fn());
+            },
+        };
+    };
+    class FakeFileReader {
+        readAsDataURL() {
+            this.result = "data:audio/wav;base64,UklGRg==";
+            if (this.onload) this.onload();
+        }
+    }
+
+    // 1. Sync onstop during recorder.start() followed by abortSupersededTake() setting cancelled = true:
+    //    onstop aborts right after audioBlob.arrayBuffer() without calling decodeAudioData or registering a voice.
+    {
+        let decodeCalls = 0;
+        class SyncOnStopRecorder {
+            constructor(stream) {
+                this.stream = stream;
+                this.mimeType = "audio/webm";
+                this.state = "inactive";
+            }
+            start() {
+                this.state = "recording";
+                this.onstop?.();
+            }
+            stop() {
+                this.state = "inactive";
+            }
+        }
+        class SpyOfflineAudioContext {
+            constructor(_c, l, sr) {
+                this.length = l;
+                this.sampleRate = sr;
+                this.destination = {};
+            }
+            decodeAudioData() {
+                decodeCalls++;
+                return Promise.resolve({
+                    duration: 12,
+                    numberOfChannels: 1,
+                    length: 24000 * 12,
+                    sampleRate: 24000,
+                    getChannelData: () => new Float32Array(24000 * 12),
+                });
+            }
+            createBufferSource() {
+                return { buffer: null, connect() {}, start() {} };
+            }
+            async startRendering() {
+                return {
+                    numberOfChannels: 1,
+                    length: 24000 * 12,
+                    sampleRate: 24000,
+                    getChannelData: () => new Float32Array(24000 * 12),
+                };
+            }
+        }
+        const { context, element } = loadApp({
+            MediaRecorder: SyncOnStopRecorder,
+            OfflineAudioContext: SpyOfflineAudioContext,
+            FileReader: FakeFileReader,
+            navigator: {
+                mediaDevices: {
+                    getUserMedia: async () => ({ getTracks: () => [fakeAudioTrack()] }),
+                },
+            },
+            setTimeout: () => 1,
+            clearTimeout() {},
+        });
+        const dialogs = recordDialogs(context);
+        context.openModal();
+        element("newVoiceName").value = "AbortedVoice";
+        await context.handleRecordClick();
+        await new Promise((r) => setTimeout(r, 10));
+        assert.equal(context.AppState.isRecording, false);
+        assert.equal(decodeCalls, 0);
+        assert.equal(context.BrandedVoices.size, 0);
+        assert.equal(element("brandedVoiceModal").style.display, "flex");
+        assert.deepEqual(dialogs, []);
+    }
+
+    // 2. Cancelled while toVoiceSample() decodeAudioData() is pending (resolve and reject):
+    //    post-await gate suppresses branded voice registration & modal close; catch gate suppresses resetRecordButton & error dialog.
+    for (const outcome of ["resolve", "reject"]) {
+        let decodeSettle;
+        let activeRec = null;
+        class NormalRecorder {
+            constructor(stream) {
+                this.stream = stream;
+                this.mimeType = "audio/webm";
+                this.state = "inactive";
+                activeRec = this;
+            }
+            start() {
+                this.state = "recording";
+            }
+            stop() {
+                this.state = "inactive";
+                this.onstop?.();
+            }
+        }
+        class PendingDecodeOfflineAudioContext {
+            constructor(_c, l, sr) {
+                this.length = l;
+                this.sampleRate = sr;
+                this.destination = {};
+            }
+            decodeAudioData() {
+                return new Promise((resolve, reject) => {
+                    decodeSettle = () => {
+                        if (outcome === "resolve") {
+                            resolve({
+                                duration: 12,
+                                numberOfChannels: 1,
+                                length: 24000 * 12,
+                                sampleRate: 24000,
+                                getChannelData: () => new Float32Array(24000 * 12),
+                            });
+                        } else {
+                            reject(new Error("stale decode failure"));
+                        }
+                    };
+                });
+            }
+            createBufferSource() {
+                return { buffer: null, connect() {}, start() {} };
+            }
+            async startRendering() {
+                return {
+                    numberOfChannels: 1,
+                    length: 24000 * 12,
+                    sampleRate: 24000,
+                    getChannelData: () => new Float32Array(24000 * 12),
+                };
+            }
+        }
+        const { context, element } = loadApp({
+            MediaRecorder: NormalRecorder,
+            OfflineAudioContext: PendingDecodeOfflineAudioContext,
+            FileReader: FakeFileReader,
+            navigator: {
+                mediaDevices: {
+                    getUserMedia: async () => ({ getTracks: () => [fakeAudioTrack()] }),
+                },
+            },
+            setTimeout: () => 1,
+            clearTimeout() {},
+        });
+        const dialogs = recordDialogs(context);
+        context.openModal();
+        element("newVoiceName").value = `Cancelled_${outcome}`;
+        await context.handleRecordClick();
+        const savedCancel = context.AppState.cancelRecording;
+        assert.equal(typeof savedCancel, "function");
+        activeRec.stop();
+        await new Promise((r) => setTimeout(r, 10));
+        assert.equal(typeof decodeSettle, "function");
+
+        // Cancel directly (sets cancelled = true without bumping recordingAbandonCount/recordingAttempt).
+        savedCancel();
+        element("recordStatus").textContent = "keep status";
+        decodeSettle();
+        await new Promise((r) => setTimeout(r, 10));
+        assert.equal(context.BrandedVoices.size, 0, `${outcome}: must not register cancelled voice`);
+        assert.equal(element("brandedVoiceModal").style.display, "flex", `${outcome}: must not close modal`);
+        assert.equal(element("recordStatus").textContent, "keep status", `${outcome}: must not reset record status`);
+        assert.deepEqual(dialogs, [], `${outcome}: must not show dialog`);
+    }
+
+    // 3. Sync onstop during recorder.start() that then throws into handleRecordClick()'s catch (setting cancelled = true):
+    //    rejecting arrayBuffer() later must not call resetRecordButton() or pop a second error modal.
+    {
+        let rejectBuffer;
+        class FailingBlob {
+            arrayBuffer() {
+                return new Promise((_resolve, reject) => {
+                    rejectBuffer = () => reject(new Error("stale arrayBuffer failure"));
+                });
+            }
+        }
+        class SyncOnStopThenThrowRecorder {
+            constructor(stream) {
+                this.stream = stream;
+                this.mimeType = "audio/webm";
+                this.state = "inactive";
+            }
+            start() {
+                this.state = "recording";
+                this.onstop?.();
+                throw new Error("recorder start failed");
+            }
+            stop() {
+                this.state = "inactive";
+            }
+        }
+        const { context, element } = loadApp({
+            Blob: FailingBlob,
+            MediaRecorder: SyncOnStopThenThrowRecorder,
+            FileReader: FakeFileReader,
+            navigator: {
+                mediaDevices: {
+                    getUserMedia: async () => ({ getTracks: () => [fakeAudioTrack()] }),
+                },
+            },
+            setTimeout: () => 1,
+            clearTimeout() {},
+        });
+        const dialogs = recordDialogs(context);
+        context.openModal();
+        element("newVoiceName").value = "FailedStartVoice";
+        await context.handleRecordClick();
+        assert.equal(dialogs.length, 1);
+        assert.match(dialogs[0], /Could not start recording: recorder start failed/);
+
+        element("recordStatus").textContent = "keep status";
+        rejectBuffer();
+        await new Promise((r) => setTimeout(r, 10));
+        assert.equal(dialogs.length, 1);
+        assert.equal(element("recordStatus").textContent, "keep status");
+    }
+
+    // 4. Re-entrant cancel inside addBrandedVoice() suppresses closeModal() and the success modal.
+    {
+        let activeRec = null;
+        class NormalRecorder {
+            constructor(stream) {
+                this.stream = stream;
+                this.mimeType = "audio/webm";
+                this.state = "inactive";
+                activeRec = this;
+            }
+            start() {
+                this.state = "recording";
+            }
+            stop() {
+                this.state = "inactive";
+                this.onstop?.();
+            }
+        }
+        class FastOfflineAudioContext {
+            constructor(_c, l, sr) {
+                this.length = l;
+                this.sampleRate = sr;
+                this.destination = {};
+            }
+            async decodeAudioData() {
+                return {
+                    duration: 12,
+                    numberOfChannels: 1,
+                    length: 24000 * 12,
+                    sampleRate: 24000,
+                    getChannelData: () => new Float32Array(24000 * 12),
+                };
+            }
+            createBufferSource() {
+                return { buffer: null, connect() {}, start() {} };
+            }
+            async startRendering() {
+                return {
+                    numberOfChannels: 1,
+                    length: 24000 * 12,
+                    sampleRate: 24000,
+                    getChannelData: () => new Float32Array(24000 * 12),
+                };
+            }
+        }
+        const { context, element } = loadApp({
+            MediaRecorder: NormalRecorder,
+            OfflineAudioContext: FastOfflineAudioContext,
+            FileReader: FakeFileReader,
+            navigator: {
+                mediaDevices: {
+                    getUserMedia: async () => ({ getTracks: () => [fakeAudioTrack()] }),
+                },
+            },
+            setTimeout: () => 1,
+            clearTimeout() {},
+        });
+        const dialogs = recordDialogs(context);
+        context.openModal();
+        element("newVoiceName").value = "ReentrantCancelVoice";
+        await context.handleRecordClick();
+        const savedCancel = context.AppState.cancelRecording;
+        const dropdown = element("voice-dropdown");
+        let val = dropdown.value;
+        Object.defineProperty(dropdown, "value", {
+            configurable: true,
+            get() {
+                return val;
+            },
+            set(v) {
+                val = v;
+                savedCancel();
+            },
+        });
+        activeRec.stop();
+        await new Promise((r) => setTimeout(r, 20));
+        assert.equal(element("brandedVoiceModal").style.display, "flex");
+        assert.deepEqual(dialogs, []);
+    }
+
+    // 5. End-to-end WebRTC->WebSocket fallback with frozen webRtcManager:
+    //    stopped WebRTC track firing "ended" must not turn off the active replacement WebSocket mic.
+    {
+        const rtcTrack = fakeAudioTrack();
+        const rtcStream = { getTracks: () => [rtcTrack], getAudioTracks: () => [rtcTrack] };
+        const wsTrack = fakeAudioTrack();
+        const wsStream = { getTracks: () => [wsTrack], getAudioTracks: () => [wsTrack] };
+        let useWsStream = false;
+        const { G3RtcWebRtcManager, LiveAudioInputManager, MicLevelMeter } = loadScript(
+            "live-media-manager.js",
+            ["G3RtcWebRtcManager", "LiveAudioInputManager", "MicLevelMeter"],
+            {
+                navigator: {
+                    mediaDevices: {
+                        getUserMedia: async () => (useWsStream ? wsStream : rtcStream),
+                    },
+                },
+                AudioContext: class {
+                    constructor() {
+                        this.state = "running";
+                        this.audioWorklet = { addModule: async () => {} };
+                    }
+                    createAnalyser() {
+                        return { fftSize: 4, getFloatTimeDomainData() {} };
+                    }
+                    createMediaStreamSource() {
+                        return { connect() {} };
+                    }
+                    close() {
+                        this.state = "closed";
+                        return Promise.resolve();
+                    }
+                },
+                AudioWorkletNode: class {
+                    constructor() {
+                        this.port = { onmessage: null };
+                    }
+                    connect() {}
+                    disconnect() {}
+                },
+                requestAnimationFrame: () => 1,
+                cancelAnimationFrame() {},
+                setInterval: () => 1,
+                clearInterval() {},
+            }
+        );
+        const { GeminiLiveAPI } = loadScript("gemini-live-api.js", ["GeminiLiveAPI"], {
+            G3RtcWebRtcManager,
+            WebSocket: class {
+                static OPEN = 1;
+                static CONNECTING = 0;
+                static CLOSED = 3;
+            },
+            fetch: () => new Promise(() => {}),
+            setTimeout,
+            clearTimeout,
+        });
+        const { context } = loadApp({
+            GeminiLiveAPI,
+            G3RtcWebRtcManager,
+            LiveAudioInputManager,
+            MicLevelMeter,
+            getAvatarVideoElement: () => null,
+        });
+        const dialogs = recordDialogs(context);
+        const api = context.AppState.geminiLiveApi;
+        api.transportMode = "webrtc";
+        api.isSetupComplete = true;
+        context.showMicState(true);
+        await context.startAudioInput();
+        assert.equal(context.isMicOn(), true);
+
+        Object.freeze(api.webRtcManager);
+        useWsStream = true;
+        api.fallBackToWebSocketMedia();
+        await new Promise((r) => setTimeout(r, 10));
+        assert.equal(context.isMicOn(), true);
+
+        rtcTrack.end();
+        assert.equal(context.isMicOn(), true);
+        assert.deepEqual(dialogs, []);
+    }
+});
