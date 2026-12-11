@@ -4812,6 +4812,66 @@ const WEBRTC_MAX_TIMEOUT_MS = 2 ** 31 - 1;
 const connectionFailureDepths = new WeakMap();
 
 /**
+ * Counts close() runs per G3RtcWebRtcManager so completeSession() and
+ * startStatsPolling() can detect re-entrant close() calls across synchronous
+ * timer, clock, and property callbacks.
+ * @type {WeakMap<object, number>}
+ */
+const g3RtcCloseCounts = new WeakMap();
+
+/**
+ * Counts stopStatsPolling() runs per G3RtcWebRtcManager so startStatsPolling()
+ * can detect re-entrant stopStatsPolling() calls across clock, setInterval(),
+ * and statsInterval setter callbacks.
+ * @type {WeakMap<object, number>}
+ */
+const g3RtcStatsStopCounts = new WeakMap();
+
+/**
+ * Counts startStatsPolling() entries per G3RtcWebRtcManager so a nested
+ * startStatsPolling() supersedes an outer arming attempt even if clearing a
+ * prior statsInterval failed or was skipped.
+ * @type {WeakMap<object, number>}
+ */
+const g3RtcStatsStartCounts = new WeakMap();
+
+/**
+ * Counts clearConnectTimer() runs per G3RtcWebRtcManager so completeSession()
+ * can detect re-entrant clearConnectTimer() calls across setTimeout() and
+ * connectTimer setter callbacks.
+ * @type {WeakMap<object, number>}
+ */
+const g3RtcConnectTimerClearCounts = new WeakMap();
+
+/**
+ * Counts connectTimer arming entries per G3RtcWebRtcManager so a nested
+ * completeSession() supersedes an outer connectTimer arming attempt.
+ * @type {WeakMap<object, number>}
+ */
+const g3RtcConnectTimerArmCounts = new WeakMap();
+
+/**
+ * Tracks active startStatsPolling() arming frames so rollback knows which
+ * interval handles stopStatsPolling() already cancelled.
+ * @type {Array<{ manager: G3RtcWebRtcManager, clearedIntervals: Set<unknown> }>}
+ */
+const activeG3RtcStatsArms = [];
+
+/**
+ * Tracks active completeSession() connectTimer arming frames so rollback knows
+ * which timeout handles clearConnectTimer() already cancelled.
+ * @type {Array<{ manager: G3RtcWebRtcManager, clearedTimers: Set<unknown> }>}
+ */
+const activeG3RtcConnectTimerArms = [];
+
+/** @type {Record<string, WeakMap<object, number>>} */
+const g3RtcTeardownCounters = {
+    close: g3RtcCloseCounts,
+    stopStatsPolling: g3RtcStatsStopCounts,
+    clearConnectTimer: g3RtcConnectTimerClearCounts,
+};
+
+/**
  * Runs a G3RtcWebRtcManager teardown or failure helper in isolation, falling
  * back to the prototype method if the property getter throws, is not a
  * function, or throws during execution (without double-running when the
@@ -4824,6 +4884,10 @@ const connectionFailureDepths = new WeakMap();
 function runWebRtcTeardownMethod(manager, methodName, options = {}) {
     const { args = [], warnLabel } = options;
     const fallback = /** @type {(...a: any[]) => any} */ (G3RtcWebRtcManager.prototype[methodName]);
+    const counterMap = Object.prototype.hasOwnProperty.call(g3RtcTeardownCounters, methodName)
+        ? g3RtcTeardownCounters[methodName]
+        : null;
+    const beforeCount = counterMap ? counterMap.get(manager) || 0 : 0;
     /** @type {unknown} */
     let called = null;
     try {
@@ -4833,6 +4897,9 @@ function runWebRtcTeardownMethod(manager, methodName, options = {}) {
         }
         called = method;
         /** @type {(...a: any[]) => any} */ (method).apply(manager, args);
+        if (counterMap && (counterMap.get(manager) || 0) === beforeCount) {
+            counterMap.set(manager, beforeCount + 1);
+        }
         return true;
     } catch (error) {
         if (warnLabel) {
@@ -5331,13 +5398,14 @@ class G3RtcWebRtcManager {
         if (!pc) {
             throw new Error("RTCPeerConnection is not initialized");
         }
+        const closeCount = g3RtcCloseCounts.get(this) || 0;
         await pc.setRemoteDescription({
             type: "answer",
             sdp: G3RtcWebRtcManager.fixAnswerSdp(answerSdp),
         });
         // close() (e.g. Disconnect) or a newer session ran meanwhile; don't
         // start polling or a connect timer for a connection that's gone.
-        if (this.pc !== pc) return;
+        if ((g3RtcCloseCounts.get(this) || 0) !== closeCount || this.pc !== pc) return;
 
         /** @type {HTMLVideoElement | null} */
         let videoEl = null;
@@ -5359,6 +5427,7 @@ class G3RtcWebRtcManager {
                 console.warn("[WebRTC] Error reading remoteStream:", error);
             }
         }
+        if ((g3RtcCloseCounts.get(this) || 0) !== closeCount || this.pc !== pc) return;
         if (videoEl && remoteStream) {
             try {
                 // Not `src = ""`, which makes Firefox try to load the page as media.
@@ -5369,7 +5438,7 @@ class G3RtcWebRtcManager {
             } catch (error) {
                 console.warn("[WebRTC] Error removing video src attribute:", error);
             }
-            if (this.pc !== pc) return;
+            if ((g3RtcCloseCounts.get(this) || 0) !== closeCount || this.pc !== pc) return;
             let attachedStream = false;
             try {
                 videoEl.srcObject = remoteStream;
@@ -5377,13 +5446,18 @@ class G3RtcWebRtcManager {
             } catch (error) {
                 console.warn("[WebRTC] Error setting video srcObject:", error);
             }
-            if (this.pc !== pc) return;
+            if ((g3RtcCloseCounts.get(this) || 0) !== closeCount || this.pc !== pc) return;
             if (attachedStream) {
                 // Leave `muted` alone: Connect unmutes in its click (script.js),
                 // and a resume renegotiates, so unmuting here would undo a mute
                 // the user set from the player's controls.
                 playVideoElement(videoEl, (err) => {
-                    if (readTeardownField(() => this.pc) !== pc) return;
+                    if (
+                        (g3RtcCloseCounts.get(this) || 0) !== closeCount ||
+                        readTeardownField(() => this.pc) !== pc
+                    ) {
+                        return;
+                    }
                     console.warn("[WebRTC] Auto-play warning on video_player:", err);
                     if (mediaErrorName(err) === "NotAllowedError") {
                         invokeMediaCallback(this, "onAutoplayBlocked");
@@ -5391,7 +5465,7 @@ class G3RtcWebRtcManager {
                 });
                 // A synchronous videoEl.play() throw can invoke onAutoplayBlocked
                 // synchronously, which may close() or replace this session.
-                if (this.pc !== pc) return;
+                if ((g3RtcCloseCounts.get(this) || 0) !== closeCount || this.pc !== pc) return;
             }
         }
         let connectionState;
@@ -5399,10 +5473,13 @@ class G3RtcWebRtcManager {
             connectionState = pc.connectionState ?? null;
         } catch (error) {
             console.warn("[WebRTC] Error reading connectionState:", error);
-            runWebRtcTeardownMethod(this, "stopStatsPolling");
-            runWebRtcTeardownMethod(this, "clearConnectTimer");
+            if ((g3RtcCloseCounts.get(this) || 0) === closeCount) {
+                runWebRtcTeardownMethod(this, "stopStatsPolling");
+                runWebRtcTeardownMethod(this, "clearConnectTimer");
+            }
             return;
         }
+        if ((g3RtcCloseCounts.get(this) || 0) !== closeCount || this.pc !== pc) return;
         if (connectionState === "failed" || connectionState === "closed") {
             runWebRtcTeardownMethod(this, "stopStatsPolling");
             runWebRtcTeardownMethod(this, "clearConnectTimer");
@@ -5413,6 +5490,7 @@ class G3RtcWebRtcManager {
         // once connected (see onconnectionstatechange above), and skipped if
         // the connection already connected or ended during setRemoteDescription.
         runWebRtcTeardownMethod(this, "clearConnectTimer");
+        if ((g3RtcCloseCounts.get(this) || 0) !== closeCount || this.pc !== pc) return;
         try {
             const startStatsPolling = this.startStatsPolling;
             if (typeof startStatsPolling === "function") {
@@ -5422,66 +5500,157 @@ class G3RtcWebRtcManager {
             console.warn("[WebRTC] Could not start stats polling:", error);
         }
 
+        const shouldStopOwnedStats = () => (g3RtcCloseCounts.get(this) || 0) === closeCount;
+
         try {
-            if (this.pc !== pc) {
-                runWebRtcTeardownMethod(this, "stopStatsPolling");
+            if ((g3RtcCloseCounts.get(this) || 0) !== closeCount || this.pc !== pc) {
+                if (shouldStopOwnedStats()) {
+                    runWebRtcTeardownMethod(this, "stopStatsPolling");
+                }
                 return;
             }
+            const clearCount = g3RtcConnectTimerClearCounts.get(this) || 0;
+            const armCount = (g3RtcConnectTimerArmCounts.get(this) || 0) + 1;
+            g3RtcConnectTimerArmCounts.set(this, armCount);
             if (connectionState !== "connected" && !this.hasConnected) {
+                if ((g3RtcCloseCounts.get(this) || 0) !== closeCount || this.pc !== pc) {
+                    if (shouldStopOwnedStats()) {
+                        runWebRtcTeardownMethod(this, "stopStatsPolling");
+                    }
+                    return;
+                }
+                if (
+                    (g3RtcConnectTimerClearCounts.get(this) || 0) !== clearCount ||
+                    (g3RtcConnectTimerArmCounts.get(this) || 0) !== armCount
+                ) {
+                    return;
+                }
                 /** @type {ReturnType<typeof setTimeout> | null} */
                 let timer = null;
                 let connectTimerAttempted = false;
-                timer = setTimeout(() => {
-                    let hasCurrentPc = false;
-                    /** @type {RTCPeerConnection | null} */
-                    let cachedCurrentPc = null;
-                    if (connectTimerAttempted) {
-                        clearOwnedMediaField(this, "connectTimer", timer, () => {
-                            try {
-                                cachedCurrentPc = this.pc;
-                                hasCurrentPc = true;
-                                return !cachedCurrentPc || cachedCurrentPc === pc;
-                            } catch {
-                                return true;
-                            }
+                let connectTimerDisarmed = false;
+                let connectTimerFired = false;
+                /** @type {{ manager: G3RtcWebRtcManager, clearedTimers: Set<unknown> }} */
+                const armRecord = { manager: this, clearedTimers: new Set() };
+                activeG3RtcConnectTimerArms.push(armRecord);
+                const pcStillMatches = () => {
+                    try {
+                        return this.pc === pc;
+                    } catch {
+                        return false;
+                    }
+                };
+                const isStillOwned = () =>
+                    (g3RtcCloseCounts.get(this) || 0) === closeCount &&
+                    (g3RtcConnectTimerClearCounts.get(this) || 0) === clearCount &&
+                    (g3RtcConnectTimerArmCounts.get(this) || 0) === armCount &&
+                    pcStillMatches();
+                const rollbackConnectTimer = (targetTimer) => {
+                    connectTimerDisarmed = true;
+                    const alreadyCleared = armRecord.clearedTimers.has(targetTimer);
+                    const replacedByNewArm =
+                        (g3RtcConnectTimerArmCounts.get(this) || 0) !== armCount;
+                    const timerState = readOwnedFieldState(
+                        () => /** @type {unknown} */ (this.connectTimer),
+                        targetTimer
+                    );
+                    if (
+                        timerState === "match" ||
+                        (timerState === "unreadable" &&
+                            !replacedByNewArm &&
+                            !alreadyCleared &&
+                            (() => {
+                                try {
+                                    const currentPc = this.pc;
+                                    return !currentPc || currentPc === pc;
+                                } catch {
+                                    return true;
+                                }
+                            })())
+                    ) {
+                        writeTeardownField(() => {
+                            this.connectTimer = null;
                         });
                     }
-                    let shouldFail;
-                    try {
-                        const currentPc = hasCurrentPc ? cachedCurrentPc : this.pc;
-                        shouldFail =
-                            currentPc === pc &&
-                            !this.hasConnected &&
-                            readPeerConnectionState(pc) !== "connected";
-                    } catch (err) {
-                        console.warn("[WebRTC] connect timeout check error:", err);
+                    if (!alreadyCleared) {
+                        clearTimeoutQuietly(targetTimer);
+                    }
+                };
+                try {
+                    timer = setTimeout(() => {
+                        if (connectTimerDisarmed) return;
+                        if (
+                            (g3RtcCloseCounts.get(this) || 0) !== closeCount ||
+                            (g3RtcConnectTimerClearCounts.get(this) || 0) !== clearCount ||
+                            (g3RtcConnectTimerArmCounts.get(this) || 0) !== armCount
+                        ) {
+                            return;
+                        }
+                        connectTimerFired = true;
+                        let hasCurrentPc = false;
+                        /** @type {RTCPeerConnection | null} */
+                        let cachedCurrentPc = null;
+                        if (connectTimerAttempted) {
+                            clearOwnedMediaField(this, "connectTimer", timer, () => {
+                                try {
+                                    cachedCurrentPc = this.pc;
+                                    hasCurrentPc = true;
+                                    return !cachedCurrentPc || cachedCurrentPc === pc;
+                                } catch {
+                                    return true;
+                                }
+                            });
+                        }
+                        let shouldFail;
+                        try {
+                            const currentPc = hasCurrentPc ? cachedCurrentPc : this.pc;
+                            shouldFail =
+                                currentPc === pc &&
+                                !this.hasConnected &&
+                                readPeerConnectionState(pc) !== "connected";
+                        } catch (err) {
+                            console.warn("[WebRTC] connect timeout check error:", err);
+                            return;
+                        }
+                        if (shouldFail) {
+                            console.warn("[WebRTC] Not connected after", WEBRTC_CONNECT_TIMEOUT_MS, "ms");
+                            runWebRtcTeardownMethod(this, "_failConnection", {
+                                warnLabel: "[WebRTC] connect timeout failure handler error:",
+                            });
+                        }
+                    }, WEBRTC_CONNECT_TIMEOUT_MS);
+                    if (connectTimerFired || !isStillOwned()) {
+                        connectTimerDisarmed = true;
+                        if (!armRecord.clearedTimers.has(timer)) {
+                            clearTimeoutQuietly(timer);
+                        }
+                        if ((g3RtcCloseCounts.get(this) || 0) === closeCount && !pcStillMatches()) {
+                            runWebRtcTeardownMethod(this, "stopStatsPolling");
+                        }
                         return;
                     }
-                    if (shouldFail) {
-                        console.warn("[WebRTC] Not connected after", WEBRTC_CONNECT_TIMEOUT_MS, "ms");
-                        runWebRtcTeardownMethod(this, "_failConnection", {
-                            warnLabel: "[WebRTC] connect timeout failure handler error:",
-                        });
+                    try {
+                        connectTimerAttempted = true;
+                        this.connectTimer = timer;
+                    } catch (error) {
+                        rollbackConnectTimer(timer);
+                        throw error;
                     }
-                }, WEBRTC_CONNECT_TIMEOUT_MS);
-                try {
-                    connectTimerAttempted = true;
-                    this.connectTimer = timer;
-                } catch (error) {
-                    clearOwnedMediaField(this, "connectTimer", timer, () => {
-                        try {
-                            const currentPc = this.pc;
-                            return !currentPc || currentPc === pc;
-                        } catch {
-                            return true;
+                    if (!isStillOwned()) {
+                        rollbackConnectTimer(timer);
+                        if ((g3RtcCloseCounts.get(this) || 0) === closeCount && !pcStillMatches()) {
+                            runWebRtcTeardownMethod(this, "stopStatsPolling");
                         }
-                    });
-                    clearTimeoutQuietly(timer);
-                    throw error;
+                    }
+                } finally {
+                    const idx = activeG3RtcConnectTimerArms.lastIndexOf(armRecord);
+                    if (idx !== -1) activeG3RtcConnectTimerArms.splice(idx, 1);
                 }
             }
         } catch (error) {
-            runWebRtcTeardownMethod(this, "stopStatsPolling");
+            if (shouldStopOwnedStats()) {
+                runWebRtcTeardownMethod(this, "stopStatsPolling");
+            }
             throw error;
         }
     }
@@ -5868,144 +6037,230 @@ class G3RtcWebRtcManager {
 
     startStatsPolling() {
         runWebRtcTeardownMethod(this, "stopStatsPolling");
-        this.lastBytesReceived = 0;
-        this.lastBytesSent = 0;
-        const startTimeMs = readMediaPerformanceNow();
-        this.lastStatsTimeMs = Number.isFinite(startTimeMs) ? startTimeMs : 0;
-
-        /** @type {ReturnType<typeof setInterval>} */
-        let statsInterval;
+        const closeCount = g3RtcCloseCounts.get(this) || 0;
+        const stopCount = g3RtcStatsStopCounts.get(this) || 0;
+        const startCount = (g3RtcStatsStartCounts.get(this) || 0) + 1;
+        g3RtcStatsStartCounts.set(this, startCount);
+        let hasInitialPc = false;
+        /** @type {RTCPeerConnection | null} */
+        let initialPc = null;
         try {
-            statsInterval = setInterval(async () => {
-                try {
-                    const pc = this.pc;
-                    if (!pc) return;
-                    const stats = await pc.getStats();
-                    // Chrome still delivers stats after close(); a newer session
-                    // reset the counters, and a closed one shows nothing.
-                    if (this.pc !== pc) return;
-                    let bytesReceived = 0;
-                    let hasBytesReceived = false;
-                    let bytesSent = 0;
-                    let hasBytesSent = false;
-                    let packetsLost = 0;
-                    let framesPerSecond = /** @type {number | null} */ (null);
+            initialPc = this.pc;
+            hasInitialPc = true;
+        } catch {
+            // Direct callers may install a throwing pc getter; rely on lifecycle counters.
+        }
+        const isPcChanged = () => {
+            if (!hasInitialPc || !initialPc) return false;
+            try {
+                return this.pc !== initialPc;
+            } catch {
+                return false;
+            }
+        };
+        const isPollOwned = () =>
+            (g3RtcCloseCounts.get(this) || 0) === closeCount &&
+            (g3RtcStatsStopCounts.get(this) || 0) === stopCount &&
+            (g3RtcStatsStartCounts.get(this) || 0) === startCount;
+        const isOwned = () => isPollOwned() && !isPcChanged();
+        if (!isOwned()) return;
 
-                    const forEach = stats ? stats.forEach : null;
-                    if (typeof forEach === "function") {
-                        forEach.call(stats, (report) => {
-                            try {
-                                if (!report || typeof report !== "object") return;
-                                const type = report.type;
-                                if (type === "inbound-rtp") {
-                                    const received = report.bytesReceived;
-                                    if (
-                                        typeof received === "number" &&
-                                        Number.isFinite(received) &&
-                                        received >= 0
-                                    ) {
-                                        bytesReceived += received;
-                                        hasBytesReceived = true;
-                                    }
-                                    const lost = report.packetsLost;
-                                    if (typeof lost === "number" && Number.isFinite(lost)) {
-                                        packetsLost += lost;
-                                    }
-                                    if (report.kind === "video") {
-                                        const fps = report.framesPerSecond;
+        this.lastBytesReceived = 0;
+        if (!isOwned()) return;
+        this.lastBytesSent = 0;
+        if (!isOwned()) return;
+        const startTimeMs = readMediaPerformanceNow();
+        if (!isOwned()) return;
+        this.lastStatsTimeMs = Number.isFinite(startTimeMs) ? startTimeMs : 0;
+        if (!isOwned()) return;
+
+        let disarmed = false;
+        /** @type {{ manager: G3RtcWebRtcManager, clearedIntervals: Set<unknown> }} */
+        const armRecord = { manager: this, clearedIntervals: new Set() };
+        activeG3RtcStatsArms.push(armRecord);
+        const rollbackInterval = (targetInterval) => {
+            disarmed = true;
+            const alreadyCleared = armRecord.clearedIntervals.has(targetInterval);
+            const replacedByNewStart = (g3RtcStatsStartCounts.get(this) || 0) !== startCount;
+            const replacedPc =
+                hasInitialPc &&
+                !!initialPc &&
+                readOwnedFieldState(() => this.pc, initialPc) === "replaced";
+            const intervalState = readOwnedFieldState(
+                () => /** @type {unknown} */ (this.statsInterval),
+                targetInterval
+            );
+            if (
+                intervalState === "match" ||
+                (intervalState === "unreadable" &&
+                    !replacedByNewStart &&
+                    !replacedPc &&
+                    !alreadyCleared)
+            ) {
+                writeTeardownField(() => {
+                    this.statsInterval = null;
+                });
+            }
+            if (!alreadyCleared) {
+                clearIntervalQuietly(targetInterval);
+            }
+        };
+
+        try {
+            /** @type {ReturnType<typeof setInterval>} */
+            let statsInterval;
+            try {
+                statsInterval = setInterval(async () => {
+                    try {
+                        if (disarmed || !isPollOwned()) return;
+                        const pc = this.pc;
+                        if (!pc) return;
+                        const stats = await pc.getStats();
+                        // Chrome still delivers stats after close(); a newer session
+                        // reset the counters, and a closed one shows nothing.
+                        if (disarmed || !isPollOwned() || this.pc !== pc) return;
+                        let bytesReceived = 0;
+                        let hasBytesReceived = false;
+                        let bytesSent = 0;
+                        let hasBytesSent = false;
+                        let packetsLost = 0;
+                        let framesPerSecond = /** @type {number | null} */ (null);
+
+                        const forEach = stats ? stats.forEach : null;
+                        if (typeof forEach === "function") {
+                            forEach.call(stats, (report) => {
+                                try {
+                                    if (!report || typeof report !== "object") return;
+                                    const type = report.type;
+                                    if (type === "inbound-rtp") {
+                                        const received = report.bytesReceived;
                                         if (
-                                            typeof fps === "number" &&
-                                            Number.isFinite(fps) &&
-                                            fps >= 0
+                                            typeof received === "number" &&
+                                            Number.isFinite(received) &&
+                                            received >= 0
                                         ) {
-                                            framesPerSecond = fps;
+                                            bytesReceived += received;
+                                            hasBytesReceived = true;
+                                        }
+                                        const lost = report.packetsLost;
+                                        if (typeof lost === "number" && Number.isFinite(lost)) {
+                                            packetsLost += lost;
+                                        }
+                                        if (report.kind === "video") {
+                                            const fps = report.framesPerSecond;
+                                            if (
+                                                typeof fps === "number" &&
+                                                Number.isFinite(fps) &&
+                                                fps >= 0
+                                            ) {
+                                                framesPerSecond = fps;
+                                            }
+                                        }
+                                    } else if (type === "outbound-rtp") {
+                                        const sent = report.bytesSent;
+                                        if (
+                                            typeof sent === "number" &&
+                                            Number.isFinite(sent) &&
+                                            sent >= 0
+                                        ) {
+                                            bytesSent += sent;
+                                            hasBytesSent = true;
                                         }
                                     }
-                                } else if (type === "outbound-rtp") {
-                                    const sent = report.bytesSent;
-                                    if (
-                                        typeof sent === "number" &&
-                                        Number.isFinite(sent) &&
-                                        sent >= 0
-                                    ) {
-                                        bytesSent += sent;
-                                        hasBytesSent = true;
-                                    }
+                                } catch (reportErr) {
+                                    console.warn("[WebRTC] stats report error:", reportErr);
                                 }
-                            } catch (reportErr) {
-                                console.warn("[WebRTC] stats report error:", reportErr);
+                            });
+                        }
+
+                        const nowMs = readMediaPerformanceNow();
+                        if (disarmed || !isPollOwned() || this.pc !== pc) return;
+                        const lastStatsTimeMs = this.lastStatsTimeMs;
+                        const hasFiniteClock =
+                            Number.isFinite(nowMs) &&
+                            typeof lastStatsTimeMs === "number" &&
+                            Number.isFinite(lastStatsTimeMs);
+                        const rawElapsedSec = hasFiniteClock
+                            ? (nowMs - lastStatsTimeMs) / 1000
+                            : NaN;
+                        const elapsedSec =
+                            Number.isFinite(rawElapsedSec) && rawElapsedSec > 0.001
+                                ? rawElapsedSec
+                                : 0.001;
+
+                        let downKbps = 0;
+                        if (hasBytesReceived && Number.isFinite(bytesReceived)) {
+                            if (hasFiniteClock) {
+                                const candidate =
+                                    Math.max(0, bytesReceived - this.lastBytesReceived) /
+                                    1024 /
+                                    elapsedSec;
+                                if (Number.isFinite(candidate)) downKbps = candidate;
+                                this.lastBytesReceived = bytesReceived;
+                            } else if (Number.isFinite(nowMs)) {
+                                this.lastBytesReceived = bytesReceived;
                             }
-                        });
-                    }
-
-                    const nowMs = readMediaPerformanceNow();
-                    const lastStatsTimeMs = this.lastStatsTimeMs;
-                    const hasFiniteClock =
-                        Number.isFinite(nowMs) &&
-                        typeof lastStatsTimeMs === "number" &&
-                        Number.isFinite(lastStatsTimeMs);
-                    const rawElapsedSec = hasFiniteClock ? (nowMs - lastStatsTimeMs) / 1000 : NaN;
-                    const elapsedSec =
-                        Number.isFinite(rawElapsedSec) && rawElapsedSec > 0.001
-                            ? rawElapsedSec
-                            : 0.001;
-
-                    let downKbps = 0;
-                    if (hasBytesReceived && Number.isFinite(bytesReceived)) {
-                        if (hasFiniteClock) {
-                            const candidate =
-                                Math.max(0, bytesReceived - this.lastBytesReceived) /
-                                1024 /
-                                elapsedSec;
-                            if (Number.isFinite(candidate)) downKbps = candidate;
-                            this.lastBytesReceived = bytesReceived;
-                        } else if (Number.isFinite(nowMs)) {
-                            this.lastBytesReceived = bytesReceived;
                         }
-                    }
 
-                    let upKbps = 0;
-                    if (hasBytesSent && Number.isFinite(bytesSent)) {
-                        if (hasFiniteClock) {
-                            const candidate =
-                                Math.max(0, bytesSent - this.lastBytesSent) /
-                                1024 /
-                                elapsedSec;
-                            if (Number.isFinite(candidate)) upKbps = candidate;
-                            this.lastBytesSent = bytesSent;
-                        } else if (Number.isFinite(nowMs)) {
-                            this.lastBytesSent = bytesSent;
+                        let upKbps = 0;
+                        if (hasBytesSent && Number.isFinite(bytesSent)) {
+                            if (hasFiniteClock) {
+                                const candidate =
+                                    Math.max(0, bytesSent - this.lastBytesSent) /
+                                    1024 /
+                                    elapsedSec;
+                                if (Number.isFinite(candidate)) upKbps = candidate;
+                                this.lastBytesSent = bytesSent;
+                            } else if (Number.isFinite(nowMs)) {
+                                this.lastBytesSent = bytesSent;
+                            }
                         }
+
+                        if (!Number.isFinite(packetsLost)) packetsLost = 0;
+                        if (Number.isFinite(nowMs)) this.lastStatsTimeMs = nowMs;
+
+                        G3RtcWebRtcManager._setElementText("download-speed", downKbps.toFixed(2));
+                        G3RtcWebRtcManager._setElementText("upload-speed", upKbps.toFixed(2));
+                        G3RtcWebRtcManager._setElementText(
+                            "webrtc-fps",
+                            framesPerSecond !== null ? framesPerSecond.toFixed(1) : "--"
+                        );
+                        G3RtcWebRtcManager._setElementText(
+                            "webrtc-packet-loss",
+                            String(packetsLost)
+                        );
+                    } catch (err) {
+                        console.warn("[WebRTC] stats polling error:", err);
                     }
-
-                    if (!Number.isFinite(packetsLost)) packetsLost = 0;
-                    if (Number.isFinite(nowMs)) this.lastStatsTimeMs = nowMs;
-
-                    G3RtcWebRtcManager._setElementText("download-speed", downKbps.toFixed(2));
-                    G3RtcWebRtcManager._setElementText("upload-speed", upKbps.toFixed(2));
-                    G3RtcWebRtcManager._setElementText(
-                        "webrtc-fps",
-                        framesPerSecond !== null ? framesPerSecond.toFixed(1) : "--"
-                    );
-                    G3RtcWebRtcManager._setElementText("webrtc-packet-loss", String(packetsLost));
-                } catch (err) {
-                    console.warn("[WebRTC] stats polling error:", err);
+                }, 2000);
+            } catch (error) {
+                console.warn("[WebRTC] Could not start stats polling:", error);
+                return;
+            }
+            if (!isOwned()) {
+                disarmed = true;
+                if (!armRecord.clearedIntervals.has(statsInterval)) {
+                    clearIntervalQuietly(statsInterval);
                 }
-            }, 2000);
-        } catch (error) {
-            console.warn("[WebRTC] Could not start stats polling:", error);
-            return;
-        }
-        try {
-            this.statsInterval = statsInterval;
-        } catch (error) {
-            clearOwnedMediaField(this, "statsInterval", statsInterval);
-            clearIntervalQuietly(statsInterval);
-            throw error;
+                return;
+            }
+            try {
+                this.statsInterval = statsInterval;
+            } catch (error) {
+                rollbackInterval(statsInterval);
+                throw error;
+            }
+            if (!isOwned()) {
+                rollbackInterval(statsInterval);
+            }
+        } finally {
+            const idx = activeG3RtcStatsArms.lastIndexOf(armRecord);
+            if (idx !== -1) activeG3RtcStatsArms.splice(idx, 1);
         }
     }
 
     stopStatsPolling() {
+        g3RtcStatsStopCounts.set(this, (g3RtcStatsStopCounts.get(this) || 0) + 1);
         /** @type {unknown} */
         let interval = null;
         try {
@@ -6018,10 +6273,21 @@ class G3RtcWebRtcManager {
         } catch {
             // Best effort; continue teardown even if clearing this.statsInterval throws.
         }
+        if (interval !== null && interval !== undefined) {
+            for (const arm of activeG3RtcStatsArms) {
+                if (arm.manager === this) {
+                    arm.clearedIntervals.add(interval);
+                }
+            }
+        }
         clearIntervalQuietly(interval);
     }
 
     clearConnectTimer() {
+        g3RtcConnectTimerClearCounts.set(
+            this,
+            (g3RtcConnectTimerClearCounts.get(this) || 0) + 1
+        );
         /** @type {unknown} */
         let timer = null;
         try {
@@ -6033,6 +6299,13 @@ class G3RtcWebRtcManager {
             this.connectTimer = null;
         } catch {
             // Best effort; continue teardown even if clearing this.connectTimer throws.
+        }
+        if (timer !== null && timer !== undefined) {
+            for (const arm of activeG3RtcConnectTimerArms) {
+                if (arm.manager === this) {
+                    arm.clearedTimers.add(timer);
+                }
+            }
         }
         clearTimeoutQuietly(timer);
     }
@@ -6071,6 +6344,7 @@ class G3RtcWebRtcManager {
      *     shows "n/a" there.
      */
     close(options = {}) {
+        g3RtcCloseCounts.set(this, (g3RtcCloseCounts.get(this) || 0) + 1);
         const keepLocalMedia = readBooleanOption(options, "keepLocalMedia", false);
         const markClosed = readBooleanOption(options, "markClosed", true);
         runWebRtcTeardownMethod(this, "stopStatsPolling");

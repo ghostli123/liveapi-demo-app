@@ -33147,3 +33147,613 @@ test("LiveFrameSource._attach(), startSendingFrames(), and MicLevelMeter.start()
         assert.equal(levels.at(-1), 0, `${where}: emitted 0 on stop`);
     }
 });
+
+test("G3RtcWebRtcManager.completeSession() re-checks ownership across re-entrant close, clearConnectTimer, pc, and nested arm callbacks", async () => {
+    const makeEnv = ({
+        firstIntervalId = 10,
+        firstTimeoutId = 1,
+        onSetTimeout,
+        elements = new Map(),
+    } = {}) => {
+        let nextIntervalId = firstIntervalId;
+        let nextTimeoutId = firstTimeoutId;
+        const activeIntervals = new Set();
+        const clearedIntervals = [];
+        const activeTimeouts = new Set();
+        const clearedTimeouts = [];
+        const timeoutFns = new Map();
+        const { G3RtcWebRtcManager } = loadScript("live-media-manager.js", ["G3RtcWebRtcManager"], {
+            setInterval: () => {
+                const id = nextIntervalId++;
+                activeIntervals.add(id);
+                return id;
+            },
+            clearInterval: (id) => {
+                clearedIntervals.push(id);
+                activeIntervals.delete(id);
+            },
+            setTimeout: (fn) => {
+                const id = nextTimeoutId++;
+                activeTimeouts.add(id);
+                timeoutFns.set(id, fn);
+                if (onSetTimeout) onSetTimeout(id, fn);
+                return id;
+            },
+            clearTimeout: (id) => {
+                clearedTimeouts.push(id);
+                activeTimeouts.delete(id);
+            },
+            document: { getElementById: (id) => elements.get(id) || null },
+            console: { log() {}, warn() {}, error() {} },
+        });
+        return {
+            G3RtcWebRtcManager,
+            activeIntervals,
+            clearedIntervals,
+            activeTimeouts,
+            clearedTimeouts,
+            timeoutFns,
+        };
+    };
+
+    const makePc = (connectionState = "connecting") => ({
+        connectionState,
+        closed: 0,
+        setRemoteDescription: async () => {},
+        close() {
+            this.closed++;
+        },
+    });
+
+    // 1a. setTimeout() synchronously calls close() (including timer ID 0):
+    //     connectTimer is cancelled once and never stored, statsInterval isn't double-cleared,
+    //     and a manually invoked stale callback does not fail the session.
+    for (const firstTimeoutId of [0, 1]) {
+        let rtc;
+        let failedCalls = 0;
+        const env = makeEnv({
+            firstIntervalId: 20,
+            firstTimeoutId,
+            onSetTimeout() {
+                rtc.close();
+            },
+        });
+        rtc = new env.G3RtcWebRtcManager(null);
+        rtc.onConnectionFailed = () => {
+            failedCalls++;
+        };
+        const pc = makePc("connecting");
+        rtc.pc = pc;
+        await rtc.completeSession("v=0\r\n");
+        assert.equal(rtc.pc, null, `id=${firstTimeoutId}: pc cleared`);
+        assert.equal(rtc.connectTimer, null, `id=${firstTimeoutId}: connectTimer not stored`);
+        assert.equal(rtc.statsInterval, null, `id=${firstTimeoutId}: statsInterval cleared`);
+        assert.deepEqual([...env.activeTimeouts], [], `id=${firstTimeoutId}: no leaked timeouts`);
+        assert.deepEqual([...env.activeIntervals], [], `id=${firstTimeoutId}: no leaked intervals`);
+        assert.deepEqual(env.clearedTimeouts, [firstTimeoutId], `id=${firstTimeoutId}: timeout cleared once`);
+        assert.deepEqual(env.clearedIntervals, [20], `id=${firstTimeoutId}: interval cleared once`);
+        rtc.pc = pc;
+        env.timeoutFns.get(firstTimeoutId)();
+        assert.equal(failedCalls, 0, `id=${firstTimeoutId}: disarmed callback suppressed`);
+    }
+
+    // 1b. setTimeout() synchronously calls clearConnectTimer(): cancels connectTimer once and keeps statsInterval running.
+    {
+        let rtc;
+        const env = makeEnv({
+            firstIntervalId: 30,
+            firstTimeoutId: 0,
+            onSetTimeout() {
+                rtc.clearConnectTimer();
+            },
+        });
+        rtc = new env.G3RtcWebRtcManager(null);
+        const pc = makePc("connecting");
+        rtc.pc = pc;
+        await rtc.completeSession("v=0\r\n");
+        assert.equal(rtc.pc, pc);
+        assert.equal(rtc.connectTimer, null);
+        assert.equal(rtc.statsInterval, 30);
+        assert.deepEqual([...env.activeTimeouts], []);
+        assert.deepEqual([...env.activeIntervals], [30]);
+        assert.deepEqual(env.clearedTimeouts, [0]);
+        assert.deepEqual(env.clearedIntervals, []);
+    }
+
+    // 1c. setTimeout() synchronously clears this.pc = null without calling close(): cancels connectTimer and stops statsInterval once.
+    {
+        let rtc;
+        const env = makeEnv({
+            firstIntervalId: 40,
+            firstTimeoutId: 5,
+            onSetTimeout() {
+                rtc.pc = null;
+            },
+        });
+        rtc = new env.G3RtcWebRtcManager(null);
+        rtc.pc = makePc("connecting");
+        await rtc.completeSession("v=0\r\n");
+        assert.equal(rtc.connectTimer, null);
+        assert.equal(rtc.statsInterval, null);
+        assert.deepEqual([...env.activeTimeouts], []);
+        assert.deepEqual([...env.activeIntervals], []);
+        assert.deepEqual(env.clearedTimeouts, [5]);
+        assert.deepEqual(env.clearedIntervals, [40]);
+    }
+
+    // 1d. setTimeout() synchronously fires its callback before returning: does not store dead timer ID.
+    {
+        let failedCalls = 0;
+        const env = makeEnv({
+            firstIntervalId: 45,
+            firstTimeoutId: 6,
+            onSetTimeout(_id, fn) {
+                fn();
+            },
+        });
+        const rtc = new env.G3RtcWebRtcManager(null);
+        rtc.onConnectionFailed = () => {
+            failedCalls++;
+        };
+        rtc.pc = makePc("connecting");
+        await rtc.completeSession("v=0\r\n");
+        assert.equal(failedCalls, 1);
+        assert.equal(rtc.connectTimer, null);
+        assert.deepEqual([...env.activeTimeouts], []);
+        assert.deepEqual(env.clearedTimeouts, [6]);
+    }
+
+    // 1e. this.connectTimer setter synchronously calling close() or clearConnectTimer() (before or after storing, including ID 0)
+    //     rolls back cleanly without double-clearing.
+    for (const action of ["close", "clearConnectTimer"]) {
+        for (const order of ["before", "after"]) {
+            for (const firstTimeoutId of [0, 7]) {
+                const env = makeEnv({ firstIntervalId: 50, firstTimeoutId });
+                const rtc = new env.G3RtcWebRtcManager(null);
+                rtc.pc = makePc("connecting");
+                let storedTimer = null;
+                let tripped = false;
+                Object.defineProperty(rtc, "connectTimer", {
+                    configurable: true,
+                    get() {
+                        return storedTimer;
+                    },
+                    set(v) {
+                        if (v !== null && !tripped) {
+                            tripped = true;
+                            if (order === "before") {
+                                rtc[action]();
+                                storedTimer = v;
+                            } else {
+                                storedTimer = v;
+                                rtc[action]();
+                            }
+                            return;
+                        }
+                        storedTimer = v;
+                    },
+                });
+                await rtc.completeSession("v=0\r\n");
+                assert.equal(storedTimer, null, `${action}/${order}/id=${firstTimeoutId}: timer cleared`);
+                assert.deepEqual([...env.activeTimeouts], [], `${action}/${order}/id=${firstTimeoutId}: no active timeouts`);
+                assert.deepEqual(
+                    env.clearedTimeouts,
+                    [firstTimeoutId],
+                    `${action}/${order}/id=${firstTimeoutId}: cleared once`
+                );
+                if (action === "close") {
+                    assert.equal(rtc.statsInterval, null, `${action}/${order}/id=${firstTimeoutId}: stats stopped`);
+                    assert.deepEqual(env.clearedIntervals, [50], `${action}/${order}/id=${firstTimeoutId}: interval cleared once`);
+                } else {
+                    assert.equal(rtc.statsInterval, 50, `${action}/${order}/id=${firstTimeoutId}: stats preserved`);
+                    assert.deepEqual(env.clearedIntervals, [], `${action}/${order}/id=${firstTimeoutId}: interval not cleared`);
+                }
+            }
+        }
+    }
+
+    // 1f. this.connectTimer setter calling close() + replacing session (non-throwing and throwing)
+    //     preserves replacement connectTimer and replacement statsInterval while cancelling only the outer timer.
+    for (const shouldThrow of [false, true]) {
+        const env = makeEnv({ firstIntervalId: 60, firstTimeoutId: 8 });
+        const rtc = new env.G3RtcWebRtcManager(null);
+        const pc1 = makePc("connecting");
+        const pc2 = makePc("connecting");
+        rtc.pc = pc1;
+        let storedTimer = null;
+        let tripped = false;
+        Object.defineProperty(rtc, "connectTimer", {
+            configurable: true,
+            get() {
+                return storedTimer;
+            },
+            set(v) {
+                if (v === 8 && !tripped) {
+                    tripped = true;
+                    storedTimer = v;
+                    rtc.close();
+                    rtc.pc = pc2;
+                    rtc.startStatsPolling();
+                    storedTimer = 999;
+                    if (shouldThrow) throw new Error("replace-after-close boom");
+                    return;
+                }
+                storedTimer = v;
+            },
+        });
+        if (shouldThrow) {
+            await assert.rejects(() => rtc.completeSession("v=0\r\n"), /replace-after-close boom/);
+        } else {
+            await rtc.completeSession("v=0\r\n");
+        }
+        assert.equal(rtc.pc, pc2, `throw=${shouldThrow}: replacement pc preserved`);
+        assert.equal(storedTimer, 999, `throw=${shouldThrow}: replacement connectTimer preserved`);
+        assert.equal(rtc.statsInterval, 61, `throw=${shouldThrow}: replacement statsInterval preserved`);
+        assert.deepEqual([...env.activeIntervals], [61], `throw=${shouldThrow}: replacement interval active`);
+        assert.deepEqual(env.clearedTimeouts, [8], `throw=${shouldThrow}: outer timer cleared once`);
+        assert.deepEqual(env.clearedIntervals, [60], `throw=${shouldThrow}: outer interval cleared once`);
+    }
+
+    // 1g. Re-entrant close() inside videoPlayerElement, remoteStream, connectionState, or hasConnected getters
+    //     aborts completeSession() without touching videoEl or arming timers; hasConnected calling clearConnectTimer()
+    //     keeps statsInterval running without arming connectTimer.
+    for (const hook of ["videoPlayerElement", "remoteStream", "connectionState", "hasConnected-close", "hasConnected-clear"]) {
+        const env = makeEnv({ firstIntervalId: 70, firstTimeoutId: 9 });
+        const rtc = new env.G3RtcWebRtcManager(null);
+        let removedAttr = 0;
+        let setSrcObj = 0;
+        const videoEl = {
+            removeAttribute() {
+                removedAttr++;
+            },
+            set srcObject(_v) {
+                setSrcObj++;
+            },
+            play: () => Promise.resolve(),
+        };
+        const pc = {
+            closed: 0,
+            setRemoteDescription: async () => {},
+            close() {
+                this.closed++;
+            },
+            get connectionState() {
+                if (hook === "connectionState") rtc.close();
+                return "connecting";
+            },
+        };
+        rtc.pc = pc;
+        rtc.remoteStream = { id: "rs" };
+        if (hook === "videoPlayerElement") {
+            Object.defineProperty(rtc, "videoPlayerElement", {
+                configurable: true,
+                get() {
+                    rtc.close();
+                    return videoEl;
+                },
+            });
+        } else {
+            rtc.videoPlayerElement = videoEl;
+        }
+        if (hook === "remoteStream") {
+            Object.defineProperty(rtc, "remoteStream", {
+                configurable: true,
+                get() {
+                    rtc.close();
+                    return { id: "rs" };
+                },
+            });
+        }
+        if (hook === "hasConnected-close" || hook === "hasConnected-clear") {
+            Object.defineProperty(rtc, "hasConnected", {
+                configurable: true,
+                get() {
+                    if (hook === "hasConnected-close") rtc.close();
+                    else rtc.clearConnectTimer();
+                    return false;
+                },
+                set() {},
+            });
+        }
+        await rtc.completeSession("v=0\r\n");
+        assert.equal(rtc.connectTimer, null, `${hook}: connectTimer not armed`);
+        assert.deepEqual([...env.activeTimeouts], [], `${hook}: no active timeouts`);
+        if (hook === "videoPlayerElement" || hook === "remoteStream") {
+            assert.equal(removedAttr, 0, `${hook}: removeAttribute skipped`);
+            assert.equal(setSrcObj, 0, `${hook}: srcObject skipped`);
+            assert.equal(env.activeIntervals.size, 0, `${hook}: stats not started`);
+        } else if (hook === "hasConnected-clear") {
+            assert.equal(rtc.statsInterval, 70, `${hook}: stats preserved`);
+            assert.deepEqual([...env.activeIntervals], [70], `${hook}: stats active`);
+        } else {
+            assert.equal(rtc.statsInterval, null, `${hook}: stats stopped`);
+            assert.deepEqual([...env.activeIntervals], [], `${hook}: no active intervals`);
+        }
+    }
+
+    // 1h. Frozen manager where close() inside setTimeout() cannot clear pc or statsInterval still detects close()
+    //     via g3RtcCloseCounts, cancels connectTimer once, and does not double-clear statsInterval.
+    for (const throwAfterClose of [false, true]) {
+        let rtc;
+        const env = makeEnv({
+            firstIntervalId: 80,
+            firstTimeoutId: 11,
+            onSetTimeout(id) {
+                Object.freeze(rtc);
+                rtc.close();
+                if (throwAfterClose) {
+                    // A real setTimeout that throws never schedules a timer.
+                    env.activeTimeouts.delete(id);
+                    throw new Error("frozen setTimeout boom");
+                }
+            },
+        });
+        rtc = new env.G3RtcWebRtcManager(null);
+        rtc.pc = makePc("connecting");
+        if (throwAfterClose) {
+            await assert.rejects(() => rtc.completeSession("v=0\r\n"), /frozen setTimeout boom/);
+        } else {
+            await rtc.completeSession("v=0\r\n");
+        }
+        assert.deepEqual([...env.activeTimeouts], [], `throw=${throwAfterClose}: no leaked timeout`);
+        assert.deepEqual(
+            env.clearedTimeouts,
+            throwAfterClose ? [] : [11],
+            `throw=${throwAfterClose}: expected clearedTimeouts`
+        );
+        assert.deepEqual(env.clearedIntervals, [80], `throw=${throwAfterClose}: interval cleared once`);
+    }
+});
+
+test("G3RtcWebRtcManager.startStatsPolling() re-checks ownership across re-entrant clock, setInterval, setter, and stats tick callbacks", async () => {
+    const makeEnv = ({
+        firstIntervalId = 1,
+        onNow,
+        onSetInterval,
+        elements = new Map(),
+    } = {}) => {
+        let nextIntervalId = firstIntervalId;
+        const activeIntervals = new Set();
+        const clearedIntervals = [];
+        const intervalFns = new Map();
+        let nowMs = 1000;
+        const { G3RtcWebRtcManager } = loadScript("live-media-manager.js", ["G3RtcWebRtcManager"], {
+            performance: {
+                now() {
+                    if (onNow) return onNow(nowMs);
+                    return nowMs;
+                },
+            },
+            setInterval: (fn) => {
+                const id = nextIntervalId++;
+                activeIntervals.add(id);
+                intervalFns.set(id, fn);
+                if (onSetInterval) onSetInterval(id, fn);
+                return id;
+            },
+            clearInterval: (id) => {
+                clearedIntervals.push(id);
+                activeIntervals.delete(id);
+            },
+            clearTimeout: () => {},
+            document: { getElementById: (id) => elements.get(id) || null },
+            console: { log() {}, warn() {}, error() {} },
+        });
+        return {
+            G3RtcWebRtcManager,
+            activeIntervals,
+            clearedIntervals,
+            intervalFns,
+            setNow(v) {
+                nowMs = v;
+            },
+        };
+    };
+
+    // 2a. performance.now() synchronously calls close(), stopStatsPolling(), nested startStatsPolling(), or clears pc:
+    //     outer call aborts before scheduling an interval (or preserves nested interval and timestamp).
+    for (const action of ["close", "stopStatsPolling", "nested", "clear-pc"]) {
+        let rtc;
+        let nowCalls = 0;
+        const env = makeEnv({
+            firstIntervalId: 10,
+            onNow() {
+                nowCalls++;
+                if (nowCalls === 1) {
+                    if (action === "close") rtc.close();
+                    else if (action === "stopStatsPolling") rtc.stopStatsPolling();
+                    else if (action === "nested") rtc.startStatsPolling();
+                    else rtc.pc = null;
+                    return 1111;
+                }
+                return 2222;
+            },
+        });
+        rtc = new env.G3RtcWebRtcManager(null);
+        rtc.pc = { close() {} };
+        rtc.startStatsPolling();
+        if (action === "nested") {
+            assert.equal(rtc.statsInterval, 10, "nested interval preserved");
+            assert.equal(rtc.lastStatsTimeMs, 2222, "nested lastStatsTimeMs preserved");
+            assert.deepEqual([...env.activeIntervals], [10]);
+            assert.deepEqual(env.clearedIntervals, []);
+        } else {
+            assert.equal(rtc.statsInterval, null, `${action}: no interval stored`);
+            assert.deepEqual([...env.activeIntervals], [], `${action}: no interval armed`);
+            assert.deepEqual(env.clearedIntervals, [], `${action}: nothing to clear`);
+        }
+    }
+
+    // 2b. setInterval() synchronously calls close(), stopStatsPolling(), nested startStatsPolling(), or clears pc
+    //     (including timer ID 0): cancels superseded interval once, preserves replacement, and disarms stale tick.
+    for (const action of ["close", "stopStatsPolling", "nested", "clear-pc"]) {
+        for (const firstIntervalId of [0, 5]) {
+            let rtc;
+            let setCalls = 0;
+            let getStatsCalls = 0;
+            const env = makeEnv({
+                firstIntervalId,
+                onSetInterval() {
+                    setCalls++;
+                    if (setCalls === 1) {
+                        if (action === "close") rtc.close();
+                        else if (action === "stopStatsPolling") rtc.stopStatsPolling();
+                        else if (action === "nested") rtc.startStatsPolling();
+                        else rtc.pc = null;
+                    }
+                },
+            });
+            rtc = new env.G3RtcWebRtcManager(null);
+            const pc = {
+                close() {},
+                getStats: async () => {
+                    getStatsCalls++;
+                    return new Map();
+                },
+            };
+            rtc.pc = pc;
+            rtc.startStatsPolling();
+            if (action === "nested") {
+                const nestedId = firstIntervalId + 1;
+                assert.equal(rtc.statsInterval, nestedId, `nested/id=${firstIntervalId}: nested ID kept`);
+                assert.deepEqual([...env.activeIntervals], [nestedId], `nested/id=${firstIntervalId}: only nested active`);
+                assert.deepEqual(env.clearedIntervals, [firstIntervalId], `nested/id=${firstIntervalId}: outer cleared once`);
+            } else {
+                assert.equal(rtc.statsInterval, null, `${action}/id=${firstIntervalId}: statsInterval null`);
+                assert.deepEqual([...env.activeIntervals], [], `${action}/id=${firstIntervalId}: no active intervals`);
+                assert.deepEqual(env.clearedIntervals, [firstIntervalId], `${action}/id=${firstIntervalId}: cleared once`);
+            }
+            // Invoking the disarmed outer tick does not call pc.getStats().
+            rtc.pc = pc;
+            await env.intervalFns.get(firstIntervalId)();
+            assert.equal(getStatsCalls, 0, `${action}/id=${firstIntervalId}: disarmed tick skipped`);
+        }
+    }
+
+    // 2c. this.statsInterval setter synchronously calling close(), stopStatsPolling(), or nested startStatsPolling()
+    //     (before or after storing, throwing or non-throwing, including ID 0) rolls back without double-clearing.
+    for (const action of ["close", "stopStatsPolling", "nested"]) {
+        for (const order of ["before", "after"]) {
+            for (const shouldThrow of [false, true]) {
+                const env = makeEnv({ firstIntervalId: 0 });
+                const rtc = new env.G3RtcWebRtcManager(null);
+                rtc.pc = { close() {} };
+                let stored = null;
+                let tripped = false;
+                Object.defineProperty(rtc, "statsInterval", {
+                    configurable: true,
+                    get() {
+                        return stored;
+                    },
+                    set(v) {
+                        if (v === 0 && !tripped) {
+                            tripped = true;
+                            if (order === "before") {
+                                if (action === "close") rtc.close();
+                                else if (action === "stopStatsPolling") rtc.stopStatsPolling();
+                                else rtc.startStatsPolling();
+                                if (action !== "nested") stored = v;
+                            } else {
+                                stored = v;
+                                if (action === "close") rtc.close();
+                                else if (action === "stopStatsPolling") rtc.stopStatsPolling();
+                                else rtc.startStatsPolling();
+                            }
+                            if (shouldThrow) throw new Error(`${action}-setter boom`);
+                            return;
+                        }
+                        stored = v;
+                    },
+                });
+                if (shouldThrow) {
+                    assert.throws(() => rtc.startStatsPolling(), new RegExp(`${action}-setter boom`));
+                } else {
+                    rtc.startStatsPolling();
+                }
+                if (action === "nested") {
+                    assert.equal(stored, 1, `${action}/${order}/throw=${shouldThrow}: nested ID preserved`);
+                    assert.deepEqual([...env.activeIntervals], [1], `${action}/${order}/throw=${shouldThrow}: nested active`);
+                    assert.deepEqual(env.clearedIntervals, [0], `${action}/${order}/throw=${shouldThrow}: outer cleared once`);
+                } else {
+                    assert.equal(stored, null, `${action}/${order}/throw=${shouldThrow}: stored cleared`);
+                    assert.deepEqual([...env.activeIntervals], [], `${action}/${order}/throw=${shouldThrow}: no active intervals`);
+                    assert.deepEqual(env.clearedIntervals, [0], `${action}/${order}/throw=${shouldThrow}: cleared once`);
+                }
+            }
+        }
+    }
+
+    // 2d. lastBytesReceived, lastBytesSent, and lastStatsTimeMs setters calling close() abort before setInterval().
+    for (const field of ["lastBytesReceived", "lastBytesSent", "lastStatsTimeMs"]) {
+        const env = makeEnv({ firstIntervalId: 12 });
+        const rtc = new env.G3RtcWebRtcManager(null);
+        rtc.pc = { close() {} };
+        Object.defineProperty(rtc, field, {
+            configurable: true,
+            get() {
+                return 0;
+            },
+            set() {
+                rtc.close();
+            },
+        });
+        rtc.startStatsPolling();
+        assert.equal(rtc.statsInterval, null, `${field}: no statsInterval stored`);
+        assert.equal(env.activeIntervals.size, 0, `${field}: no interval armed`);
+    }
+
+    // 2e. Stale stats tick callbacks exit without mutating counters or DOM if stopStatsPolling() ran before the tick,
+    //     during await pc.getStats(), or inside performance.now().
+    for (const phase of ["before-tick", "during-getStats", "during-now"]) {
+        const elements = new Map([
+            ["download-speed", { textContent: "init-down" }],
+            ["upload-speed", { textContent: "init-up" }],
+            ["webrtc-fps", { textContent: "init-fps" }],
+            ["webrtc-packet-loss", { textContent: "init-loss" }],
+        ]);
+        let rtc;
+        let nowCalls = 0;
+        let getStatsCalls = 0;
+        const env = makeEnv({
+            firstIntervalId: 20,
+            elements,
+            onNow(ms) {
+                nowCalls++;
+                if (phase === "during-now" && nowCalls === 2) {
+                    rtc.stopStatsPolling();
+                }
+                return ms;
+            },
+        });
+        rtc = new env.G3RtcWebRtcManager(null);
+        rtc.pc = {
+            close() {},
+            async getStats() {
+                getStatsCalls++;
+                if (phase === "during-getStats") {
+                    rtc.stopStatsPolling();
+                }
+                return new Map([
+                    ["in", { type: "inbound-rtp", kind: "video", bytesReceived: 4096, packetsLost: 3, framesPerSecond: 30 }],
+                    ["out", { type: "outbound-rtp", bytesSent: 2048 }],
+                ]);
+            },
+        };
+        rtc.startStatsPolling();
+        const tick = env.intervalFns.get(20);
+        env.setNow(3000);
+        if (phase === "before-tick") {
+            rtc.stopStatsPolling();
+        }
+        await tick();
+        assert.equal(rtc.lastBytesReceived, 0, `${phase}: lastBytesReceived untouched`);
+        assert.equal(rtc.lastBytesSent, 0, `${phase}: lastBytesSent untouched`);
+        assert.equal(elements.get("download-speed").textContent, "init-down", `${phase}: download-speed untouched`);
+        assert.equal(elements.get("webrtc-fps").textContent, "init-fps", `${phase}: webrtc-fps untouched`);
+        if (phase === "before-tick") {
+            assert.equal(getStatsCalls, 0, "before-tick: getStats not called");
+        } else {
+            assert.equal(getStatsCalls, 1, `${phase}: getStats called once`);
+        }
+    }
+});
