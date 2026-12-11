@@ -38272,3 +38272,819 @@ test("LiveFrameSource captureFrameB64, newFrame, and frame interval honor detach
         process.off("unhandledRejection", onUnhandled);
     }
 });
+
+test("LiveVideoOutputManager.recordChunk() and playVideoChunk() re-check reset, clear, and init ownership across re-entrant callbacks", () => {
+    class FakeBlob {
+        constructor(parts, opts) {
+            this.parts = Array.from(parts);
+            this.type = opts?.type;
+        }
+    }
+
+    const loadVideoManager = (extraGlobals = {}) =>
+        loadScript("live-media-manager.js", ["LiveVideoOutputManager"], {
+            Blob: FakeBlob,
+            MediaSource: class FakeMediaSource {
+                static isTypeSupported() {
+                    return true;
+                }
+                constructor() {
+                    this.readyState = "open";
+                }
+                addEventListener() {}
+                endOfStream() {
+                    this.readyState = "ended";
+                }
+            },
+            URL: {
+                createObjectURL: () => "blob:mock-url",
+                revokeObjectURL: () => {},
+            },
+            document: {
+                getElementById: () => null,
+            },
+            ...extraGlobals,
+        });
+
+    // 1. Under-limit recordChunk(): re-entrant resetPlayer(), clearRecordedChunks(), or initMediaSource()
+    //    across byteLength, recordedBytes, maxRecordedBytes, recordedChunks, Proxy length, push, and copyArrayItems.
+    for (const action of ["reset", "clear", "init"]) {
+        const triggerAction = (mgr) => {
+            if (action === "reset") mgr.resetPlayer();
+            else if (action === "clear") mgr.clearRecordedChunks();
+            else mgr.initMediaSource();
+        };
+
+        for (const site of [
+            "byteLength",
+            "recordedBytes",
+            "maxRecordedBytes",
+            "recordedChunks",
+            "proxyLen",
+            "pushReturn",
+            "pushThrow",
+            "frozenItemGetter",
+            "recordedChunksSetter",
+        ]) {
+            const { LiveVideoOutputManager } = loadVideoManager();
+            const mgr = new LiveVideoOutputManager();
+            mgr.maxRecordedBytes = 4096;
+            let triggered = false;
+            const fireOnce = () => {
+                if (triggered) return;
+                triggered = true;
+                triggerAction(mgr);
+            };
+
+            let chunk = new Uint8Array(128).buffer;
+            if (site === "byteLength") {
+                chunk = {
+                    get byteLength() {
+                        fireOnce();
+                        return 128;
+                    },
+                };
+            } else if (site === "recordedBytes") {
+                let val = 64;
+                Object.defineProperty(mgr, "recordedBytes", {
+                    configurable: true,
+                    get() {
+                        fireOnce();
+                        return val;
+                    },
+                    set(next) {
+                        val = next;
+                    },
+                });
+            } else if (site === "maxRecordedBytes") {
+                Object.defineProperty(mgr, "maxRecordedBytes", {
+                    configurable: true,
+                    get() {
+                        fireOnce();
+                        return 4096;
+                    },
+                });
+            } else if (site === "recordedChunks") {
+                let backing = [];
+                Object.defineProperty(mgr, "recordedChunks", {
+                    configurable: true,
+                    get() {
+                        fireOnce();
+                        return backing;
+                    },
+                    set(next) {
+                        backing = next;
+                    },
+                });
+            } else if (site === "proxyLen") {
+                mgr.recordedChunks = new Proxy([], {
+                    get(target, prop, receiver) {
+                        if (prop === "length") fireOnce();
+                        return Reflect.get(target, prop, receiver);
+                    },
+                });
+            } else if (site === "pushReturn") {
+                const staleArr = [];
+                staleArr.push = () => {
+                    fireOnce();
+                    return 1;
+                };
+                mgr.recordedChunks = staleArr;
+            } else if (site === "pushThrow") {
+                const staleArr = [];
+                staleArr.push = () => {
+                    fireOnce();
+                    throw new Error("push boom");
+                };
+                mgr.recordedChunks = staleArr;
+            } else if (site === "frozenItemGetter") {
+                const frozen = [];
+                Object.defineProperty(frozen, 0, {
+                    enumerable: true,
+                    get() {
+                        fireOnce();
+                        return new Uint8Array(8).buffer;
+                    },
+                });
+                Object.defineProperty(frozen, "length", { value: 1 });
+                Object.freeze(frozen);
+                mgr.recordedChunks = frozen;
+            } else if (site === "recordedChunksSetter") {
+                let backing = "not-an-array";
+                Object.defineProperty(mgr, "recordedChunks", {
+                    configurable: true,
+                    get() {
+                        return backing;
+                    },
+                    set(next) {
+                        backing = next;
+                        fireOnce();
+                    },
+                });
+            }
+
+            mgr.recordChunk(chunk);
+            assert.equal(triggered, true, `${action}/${site}: trigger must run`);
+            assert.equal(mgr.recordedChunks.length, 0, `${action}/${site}: stale chunk must not remain recorded`);
+            const expectedBytes = site === "recordedBytes" && action === "init" ? 64 : 0;
+            assert.equal(mgr.recordedBytes, expectedBytes, `${action}/${site}: stale recordedBytes must not be written`);
+        }
+    }
+
+    // 2. Over-limit recordChunk(): re-entrant resetPlayer(), clearRecordedChunks(), or initMediaSource()
+    //    inside recordedBytes setter, recordingLimitReached setter, finishRecording(), or onRecordingLimit getter.
+    for (const action of ["reset", "clear", "init"]) {
+        const triggerAction = (mgr) => {
+            if (action === "reset") mgr.resetPlayer();
+            else if (action === "clear") mgr.clearRecordedChunks();
+            else mgr.initMediaSource();
+        };
+
+        for (const site of [
+            "recordedBytesSetter",
+            "limitFlagSetter",
+            "finishRecording",
+            "finishRecordingThrow",
+            "onRecordingLimitGetter",
+        ]) {
+            const { LiveVideoOutputManager } = loadVideoManager();
+            const mgr = new LiveVideoOutputManager();
+            mgr.maxRecordedBytes = 100;
+            mgr.recordedBytes = 80;
+            mgr.recordedChunks = [new Uint8Array(80).buffer];
+            let limits = 0;
+            mgr.onRecordingLimit = () => {
+                limits++;
+            };
+            let triggered = false;
+            const fireOnce = () => {
+                if (triggered) return;
+                triggered = true;
+                triggerAction(mgr);
+            };
+
+            if (site === "recordedBytesSetter") {
+                let val = 80;
+                Object.defineProperty(mgr, "recordedBytes", {
+                    configurable: true,
+                    get() {
+                        return val;
+                    },
+                    set(next) {
+                        val = next;
+                        fireOnce();
+                    },
+                });
+            } else if (site === "limitFlagSetter") {
+                let val = false;
+                Object.defineProperty(mgr, "recordingLimitReached", {
+                    configurable: true,
+                    get() {
+                        return val;
+                    },
+                    set(next) {
+                        val = next;
+                        fireOnce();
+                    },
+                });
+            } else if (site === "finishRecording") {
+                mgr.finishRecording = () => {
+                    fireOnce();
+                };
+            } else if (site === "finishRecordingThrow") {
+                mgr.finishRecording = () => {
+                    fireOnce();
+                    throw new Error("override boom after reset");
+                };
+            } else if (site === "onRecordingLimitGetter") {
+                Object.defineProperty(mgr, "onRecordingLimit", {
+                    configurable: true,
+                    get() {
+                        fireOnce();
+                        return () => {
+                            limits++;
+                        };
+                    },
+                });
+            }
+
+            mgr.recordChunk(new Uint8Array(50).buffer);
+            assert.equal(triggered, true, `over-limit ${action}/${site}: trigger must run`);
+            assert.equal(limits, 0, `over-limit ${action}/${site}: stale onRecordingLimit must not fire`);
+            if (action !== "init") {
+                assert.equal(
+                    mgr.recordingLimitReached,
+                    false,
+                    `over-limit ${action}/${site}: recordingLimitReached must stay cleared`
+                );
+                assert.equal(
+                    mgr.finishedRecordings.length,
+                    0,
+                    `over-limit ${action}/${site}: stale fallback recording must not be finalized`
+                );
+            }
+        }
+    }
+
+    // 3. playVideoChunk() MP4 recording gate: re-entrant resetPlayer(), clearRecordedChunks(), or initMediaSource()
+    //    inside recordingEnabled, recordingLimitReached, or recordChunk getter skips stale recordChunk().
+    for (const action of ["reset", "clear", "init"]) {
+        for (const site of ["recordingEnabled", "recordingLimitReached", "recordChunk"]) {
+            const { LiveVideoOutputManager } = loadVideoManager();
+            const mgr = new LiveVideoOutputManager();
+            mgr.recordingEnabled = true;
+            mgr.playbackFailed = true; // isolate the recording branch
+            let recordCalls = 0;
+            const fire = () => {
+                if (action === "reset") mgr.resetPlayer();
+                else if (action === "clear") mgr.clearRecordedChunks();
+                else mgr.initMediaSource();
+            };
+
+            if (site === "recordingEnabled") {
+                Object.defineProperty(mgr, "recordingEnabled", {
+                    configurable: true,
+                    get() {
+                        fire();
+                        return true;
+                    },
+                });
+                mgr.recordChunk = () => {
+                    recordCalls++;
+                };
+            } else if (site === "recordingLimitReached") {
+                Object.defineProperty(mgr, "recordingLimitReached", {
+                    configurable: true,
+                    get() {
+                        fire();
+                        return false;
+                    },
+                });
+                mgr.recordChunk = () => {
+                    recordCalls++;
+                };
+            } else {
+                Object.defineProperty(mgr, "recordChunk", {
+                    configurable: true,
+                    get() {
+                        fire();
+                        return () => {
+                            recordCalls++;
+                        };
+                    },
+                });
+            }
+
+            mgr.playVideoChunk("AQIDBA==", "video/mp4");
+            assert.equal(recordCalls, 0, `playVideoChunk ${action}/${site}: stale recordChunk must not run`);
+        }
+    }
+
+    // 4. Frozen instance: WeakMap counters still stop stale pushes in recordChunk() when resetPlayer() fires.
+    {
+        const { LiveVideoOutputManager } = loadVideoManager();
+        const mgr = new LiveVideoOutputManager();
+        mgr.maxRecordedBytes = 4096;
+        const backing = [];
+        mgr.recordedChunks = backing;
+        Object.freeze(mgr);
+        const chunk = {
+            get byteLength() {
+                mgr.resetPlayer();
+                return 64;
+            },
+        };
+        mgr.recordChunk(chunk);
+        assert.equal(backing.length, 0, "frozen instance must not push stale chunk after re-entrant resetPlayer()");
+    }
+});
+
+test("LiveVideoOutputManager._finishRecording(), getRecordings(), clearRecordedChunks(), resetPlayer(), and JPEG playVideoChunk() honor re-entrant ownership", () => {
+    // 1. _finishRecording() and getRecordings(): re-entrant resetPlayer() or clearRecordedChunks() inside
+    //    recordedChunks getter, Proxy length, copyArrayItems item getter, recordedChunks setter, new Blob(),
+    //    finishedRecordings getter, finishedRecordings push, or custom _finishRecording() override.
+    for (const action of ["reset", "clear"]) {
+        for (const site of [
+            "recordedChunksGetter",
+            "recordedChunksProxyLen",
+            "recordedChunksItemGetter",
+            "recordedChunksSetter",
+            "newBlob",
+            "finishedRecordingsGetter",
+            "finishedRecordingsProxyLen",
+            "finishedRecordingsPush",
+            "finishedRecordingsPushThrow",
+            "customFinishReturnStale",
+        ]) {
+            let mgr;
+            let triggered = false;
+            const fireOnce = () => {
+                if (triggered) return;
+                triggered = true;
+                if (action === "reset") mgr.resetPlayer();
+                else mgr.clearRecordedChunks();
+            };
+
+            class TriggerBlob {
+                constructor(parts, opts) {
+                    this.parts = Array.from(parts);
+                    this.type = opts?.type;
+                    if (site === "newBlob") fireOnce();
+                }
+            }
+
+            const { LiveVideoOutputManager } = loadScript("live-media-manager.js", ["LiveVideoOutputManager"], {
+                Blob: TriggerBlob,
+                URL: { createObjectURL: () => "blob:x", revokeObjectURL: () => {} },
+                document: { getElementById: () => null },
+            });
+            mgr = new LiveVideoOutputManager();
+            const staleChunk = new Uint8Array([1, 2, 3, 4]).buffer;
+            mgr.recordedChunks = [staleChunk];
+
+            if (site === "recordedChunksGetter") {
+                let backing = [staleChunk];
+                Object.defineProperty(mgr, "recordedChunks", {
+                    configurable: true,
+                    get() {
+                        const prev = backing;
+                        fireOnce();
+                        // Also simulate a new chunk recorded into the fresh session after clear/reset.
+                        if (triggered && backing.length === 0) backing.push(new Uint8Array([9]).buffer);
+                        return prev;
+                    },
+                    set(next) {
+                        backing = next;
+                    },
+                });
+            } else if (site === "recordedChunksProxyLen") {
+                mgr.recordedChunks = new Proxy([staleChunk], {
+                    get(target, prop, receiver) {
+                        if (prop === "length") fireOnce();
+                        return Reflect.get(target, prop, receiver);
+                    },
+                });
+            } else if (site === "recordedChunksItemGetter") {
+                const arr = [];
+                Object.defineProperty(arr, 0, {
+                    enumerable: true,
+                    get() {
+                        fireOnce();
+                        return staleChunk;
+                    },
+                });
+                arr.length = 1;
+                mgr.recordedChunks = arr;
+            } else if (site === "recordedChunksSetter") {
+                let backing = [staleChunk];
+                Object.defineProperty(mgr, "recordedChunks", {
+                    configurable: true,
+                    get() {
+                        return backing;
+                    },
+                    set(next) {
+                        backing = next;
+                        fireOnce();
+                    },
+                });
+            } else if (site === "finishedRecordingsGetter") {
+                let backing = [];
+                Object.defineProperty(mgr, "finishedRecordings", {
+                    configurable: true,
+                    get() {
+                        fireOnce();
+                        return backing;
+                    },
+                    set(next) {
+                        backing = next;
+                    },
+                });
+            } else if (site === "finishedRecordingsProxyLen") {
+                mgr.finishedRecordings = new Proxy([], {
+                    get(target, prop, receiver) {
+                        if (prop === "length") fireOnce();
+                        return Reflect.get(target, prop, receiver);
+                    },
+                });
+            } else if (site === "finishedRecordingsPush") {
+                const staleFinished = [];
+                staleFinished.push = () => {
+                    fireOnce();
+                    return 1;
+                };
+                mgr.finishedRecordings = staleFinished;
+            } else if (site === "finishedRecordingsPushThrow") {
+                const staleFinished = [];
+                staleFinished.push = () => {
+                    fireOnce();
+                    throw new Error("finished push boom");
+                };
+                mgr.finishedRecordings = staleFinished;
+            } else if (site === "customFinishReturnStale") {
+                const staleFinished = [new TriggerBlob([staleChunk], { type: "video/mp4" })];
+                mgr._finishRecording = () => {
+                    fireOnce();
+                    return staleFinished;
+                };
+            }
+
+            const returned = mgr.getRecordings();
+            assert.equal(triggered, true, `${action}/${site}: trigger must run`);
+            assert.equal(
+                mgr.finishedRecordings.length,
+                0,
+                `${action}/${site}: stale recording Blob must not be appended to cleared finishedRecordings`
+            );
+            assert.equal(returned.length, 0, `${action}/${site}: getRecordings() must not return stale recordings`);
+            if (site === "recordedChunksGetter") {
+                assert.equal(
+                    mgr.recordedChunks.length,
+                    1,
+                    `${action}/${site}: new chunk recorded after clear/reset must not be wiped`
+                );
+            }
+        }
+    }
+
+    // 2. clearRecordedChunks(): re-entrant initMediaSource() inside recordedChunks setter stops trailing clears.
+    {
+        let nextUrl = 0;
+        const { LiveVideoOutputManager } = loadScript("live-media-manager.js", ["LiveVideoOutputManager"], {
+            Blob: class FakeBlob {
+                constructor(parts) {
+                    this.parts = Array.from(parts);
+                }
+            },
+            MediaSource: class FakeMediaSource {
+                static isTypeSupported() {
+                    return true;
+                }
+                addEventListener() {}
+            },
+            URL: {
+                createObjectURL: () => `blob:new-${++nextUrl}`,
+                revokeObjectURL: () => {},
+            },
+            document: { getElementById: () => null },
+        });
+        const mgr = new LiveVideoOutputManager();
+        let chunksBacking = [new Uint8Array([1]).buffer];
+        let triggered = false;
+        Object.defineProperty(mgr, "recordedChunks", {
+            configurable: true,
+            get() {
+                return chunksBacking;
+            },
+            set(next) {
+                chunksBacking = next;
+                if (!triggered) {
+                    triggered = true;
+                    mgr.initMediaSource();
+                    mgr.recordedBytes = 512;
+                }
+            },
+        });
+        mgr.clearRecordedChunks();
+        assert.equal(triggered, true);
+        assert.equal(mgr.recordedBytes, 512, "clearRecordedChunks() must not clobber replacement session state");
+    }
+
+    // 3. resetPlayer(): re-entrant JPEG playVideoChunk() inside clearRecordedChunks(), sourceBuffer.abort(),
+    //    mediaSource.endOfStream(), hideAvatarFrame(), or video.style preserves the new JPEG frame while still
+    //    clearing matching old video.src and revoking old objectUrl.
+    for (const site of ["clearRecordedChunks", "abort", "endOfStream", "hideAvatarFrameThrow", "videoStyle"]) {
+        const revoked = [];
+        const imgEl = {
+            id: "avatar_frame_img",
+            style: { display: "none" },
+            src: "",
+            removeAttribute(name) {
+                if (name === "src") this.src = "";
+            },
+        };
+        let videoPaused = 0;
+        let videoLoaded = 0;
+        let videoSrc = "blob:old-stream";
+        const videoStyleObj = { display: "block" };
+        let styleReadTriggered = false;
+        let mgr;
+        const bitrateEl = { textContent: "1.5 Mbps" };
+        const videoEl = {
+            parentElement: { appendChild() {} },
+            get style() {
+                if (site === "videoStyle" && !styleReadTriggered) {
+                    styleReadTriggered = true;
+                    mgr.playVideoChunk("AQID", "image/jpeg");
+                }
+                return videoStyleObj;
+            },
+            getAttribute(name) {
+                return name === "src" ? videoSrc : null;
+            },
+            removeAttribute(name) {
+                if (name === "src") videoSrc = null;
+            },
+            pause() {
+                videoPaused++;
+            },
+            load() {
+                videoLoaded++;
+            },
+        };
+
+        const { LiveVideoOutputManager } = loadScript("live-media-manager.js", ["LiveVideoOutputManager"], {
+            URL: {
+                createObjectURL: () => "blob:next",
+                revokeObjectURL: (u) => revoked.push(u),
+            },
+            document: {
+                getElementById(id) {
+                    if (id === "avatar_frame_img") return imgEl;
+                    if (id === "video_player") return videoEl;
+                    if (id === "recommended-video-bitrate") return bitrateEl;
+                    return null;
+                },
+            },
+        });
+        mgr = new LiveVideoOutputManager();
+        mgr.objectUrl = "blob:old-stream";
+        mgr.sourceBuffer = {
+            updating: true,
+            abort() {
+                if (site === "abort") mgr.playVideoChunk("AQID", "image/jpeg");
+            },
+        };
+        mgr.mediaSource = {
+            readyState: "open",
+            endOfStream() {
+                if (site === "endOfStream") mgr.playVideoChunk("AQID", "image/jpeg");
+            },
+        };
+        if (site === "clearRecordedChunks") {
+            const origClear = LiveVideoOutputManager.prototype.clearRecordedChunks;
+            mgr.clearRecordedChunks = function () {
+                origClear.call(this);
+                this.playVideoChunk("AQID", "image/jpeg");
+            };
+        } else if (site === "hideAvatarFrameThrow") {
+            mgr.hideAvatarFrame = function () {
+                this.playVideoChunk("AQID", "image/jpeg");
+                throw new Error("hide override boom");
+            };
+        }
+
+        mgr.resetPlayer();
+        assert.equal(imgEl.style.display, "block", `${site}: new JPEG frame must stay visible`);
+        assert.equal(imgEl.src, "data:image/jpeg;base64,AQID", `${site}: new JPEG frame src must be preserved`);
+        assert.equal(videoStyleObj.display, "none", `${site}: video element must stay hidden behind new JPEG frame`);
+        assert.equal(videoSrc, null, `${site}: old matching video.src must still be cleared`);
+        assert.equal(videoPaused, 1, `${site}: old video must still be paused`);
+        assert.equal(videoLoaded, 1, `${site}: old video must still be reloaded to stop tail`);
+        assert.deepEqual(revoked, ["blob:old-stream"], `${site}: old objectUrl must still be revoked`);
+        assert.equal(bitrateEl.textContent, "1.5 Mbps", `${site}: bitrate text must not be reset over newer frame`);
+    }
+
+    // 4. resetPlayer(): re-entrant initMediaSource() inside mediaSource getter, mediaSource setter,
+    //    clearRecordedChunks() (including throwing override), or endOfStream() preserves replacement session state.
+    for (const site of ["mediaSourceGetter", "mediaSourceSetter", "clearThrow", "endOfStream"]) {
+        let urlSeq = 0;
+        const revoked = [];
+        let videoSrc = "blob:old";
+        const videoEl = {
+            style: { display: "block" },
+            play: () => Promise.resolve(),
+            addEventListener() {},
+            get src() {
+                return videoSrc;
+            },
+            set src(v) {
+                videoSrc = v;
+            },
+            getAttribute(name) {
+                return name === "src" ? videoSrc : null;
+            },
+            removeAttribute(name) {
+                if (name === "src") videoSrc = null;
+            },
+            pause() {},
+            load() {},
+        };
+        const createdMediaSources = [];
+        class FakeMediaSource {
+            static isTypeSupported() {
+                return true;
+            }
+            constructor() {
+                this.readyState = "open";
+                createdMediaSources.push(this);
+            }
+            addEventListener() {}
+            endOfStream() {
+                this.readyState = "ended";
+            }
+        }
+        const { LiveVideoOutputManager } = loadScript("live-media-manager.js", ["LiveVideoOutputManager"], {
+            MediaSource: FakeMediaSource,
+            URL: {
+                createObjectURL: () => `blob:new-${++urlSeq}`,
+                revokeObjectURL: (u) => revoked.push(u),
+            },
+            document: {
+                getElementById(id) {
+                    return id === "video_player" ? videoEl : null;
+                },
+            },
+        });
+        const mgr = new LiveVideoOutputManager();
+        const oldMs = {
+            readyState: "open",
+            endOfStream() {
+                if (site === "endOfStream") mgr.initMediaSource();
+            },
+        };
+        mgr.objectUrl = "blob:old";
+        mgr.mediaSource = oldMs;
+        let fired = false;
+
+        if (site === "mediaSourceGetter") {
+            let msBacking = oldMs;
+            Object.defineProperty(mgr, "mediaSource", {
+                configurable: true,
+                get() {
+                    if (!fired) {
+                        fired = true;
+                        mgr.initMediaSource();
+                    }
+                    return msBacking;
+                },
+                set(next) {
+                    msBacking = next;
+                },
+            });
+        } else if (site === "mediaSourceSetter") {
+            let msBacking = oldMs;
+            Object.defineProperty(mgr, "mediaSource", {
+                configurable: true,
+                get() {
+                    return msBacking;
+                },
+                set(next) {
+                    msBacking = next;
+                    if (!fired && next === null) {
+                        fired = true;
+                        mgr.initMediaSource();
+                    }
+                },
+            });
+        } else if (site === "clearThrow") {
+            mgr.clearRecordedChunks = () => {
+                fired = true;
+                mgr.initMediaSource();
+                throw new Error("clear override boom");
+            };
+        }
+
+        mgr.resetPlayer();
+        assert.equal(createdMediaSources.length, 1, `${site}: replacement MediaSource created`);
+        assert.equal(mgr.mediaSource, createdMediaSources[0], `${site}: replacement mediaSource preserved`);
+        assert.equal(mgr.objectUrl, "blob:new-1", `${site}: replacement objectUrl preserved`);
+        assert.equal(videoSrc, "blob:new-1", `${site}: replacement video.src preserved`);
+        assert.ok(revoked.includes("blob:old"), `${site}: old objectUrl revoked`);
+        assert.ok(!revoked.includes("blob:new-1"), `${site}: replacement objectUrl not revoked`);
+    }
+
+    // 5. hideAvatarFrame() and JPEG playVideoChunk() re-entrancy:
+    //    - hideAvatarFrame() stops if imgEl.style getter triggers a newer JPEG frame.
+    //    - playVideoChunk() JPEG branch stops if appendChild or video.style triggers resetPlayer() or a newer frame.
+    {
+        let mgr;
+        let styleFired = false;
+        const imgStyle = { display: "block" };
+        let imgSrc = "data:image/jpeg;base64,T0xE";
+        const imgEl = {
+            id: "avatar_frame_img",
+            get style() {
+                if (!styleFired) {
+                    styleFired = true;
+                    mgr.playVideoChunk("TkVX", "image/jpeg");
+                }
+                return imgStyle;
+            },
+            get src() {
+                return imgSrc;
+            },
+            set src(v) {
+                imgSrc = v;
+            },
+            removeAttribute(name) {
+                if (name === "src") imgSrc = "";
+            },
+        };
+        const { LiveVideoOutputManager } = loadScript("live-media-manager.js", ["LiveVideoOutputManager"], {
+            document: {
+                getElementById(id) {
+                    return id === "avatar_frame_img" ? imgEl : null;
+                },
+            },
+        });
+        mgr = new LiveVideoOutputManager();
+        mgr.hideAvatarFrame();
+        assert.equal(imgStyle.display, "block", "hideAvatarFrame() must not hide newer JPEG frame");
+        assert.equal(imgSrc, "data:image/jpeg;base64,TkVX", "hideAvatarFrame() must not clear newer JPEG frame src");
+    }
+
+    for (const mode of ["reset", "newerFrame"]) {
+        let mgr;
+        let appendedImg = null;
+        const videoStyle = { display: "block" };
+        const videoEl = {
+            style: videoStyle,
+            parentElement: {
+                appendChild(el) {
+                    appendedImg = el;
+                    if (mode === "reset") {
+                        mgr.resetPlayer();
+                    } else {
+                        mgr.playVideoChunk("TkVX", "image/png");
+                    }
+                    return el;
+                },
+            },
+        };
+        const { LiveVideoOutputManager } = loadScript("live-media-manager.js", ["LiveVideoOutputManager"], {
+            URL: { createObjectURL: () => "blob:x", revokeObjectURL: () => {} },
+            document: {
+                getElementById(id) {
+                    if (id === "avatar_frame_img") return appendedImg;
+                    if (id === "video_player") return videoEl;
+                    return null;
+                },
+                createElement() {
+                    return {
+                        id: "",
+                        style: { display: "" },
+                        src: "",
+                        removeAttribute(name) {
+                            if (name === "src") this.src = "";
+                        },
+                    };
+                },
+            },
+        });
+        mgr = new LiveVideoOutputManager();
+        mgr.playVideoChunk("T0xE", "image/jpeg");
+        if (mode === "reset") {
+            assert.equal(videoStyle.display, "block", "reset during appendChild keeps video visible");
+            assert.equal(appendedImg.style.display, "none", "reset during appendChild keeps img hidden");
+            assert.equal(appendedImg.src, "", "reset during appendChild keeps img src cleared");
+        } else {
+            assert.equal(videoStyle.display, "none", "newerFrame keeps video hidden");
+            assert.equal(appendedImg.style.display, "block", "newerFrame keeps img visible");
+            assert.equal(
+                appendedImg.src,
+                "data:image/png;base64,TkVX",
+                "stale outer playVideoChunk() must not overwrite newer JPEG/PNG frame"
+            );
+        }
+    }
+});

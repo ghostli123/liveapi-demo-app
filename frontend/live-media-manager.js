@@ -4610,6 +4610,22 @@ const videoOutputInitCounts = new WeakMap();
 const videoOutputFailCounts = new WeakMap();
 
 /**
+ * Counts clearRecordedChunks() runs per LiveVideoOutputManager so recordChunk()
+ * and _finishRecording() stop stale recording mutations across synchronous
+ * callbacks even on frozen instances.
+ * @type {WeakMap<object, number>}
+ */
+const videoOutputRecordClearCounts = new WeakMap();
+
+/**
+ * Counts JPEG/image avatar frame renders per LiveVideoOutputManager so
+ * resetPlayer() and hideAvatarFrame() do not wipe a newer frame started
+ * re-entrantly during teardown.
+ * @type {WeakMap<object, number>}
+ */
+const videoOutputFrameCounts = new WeakMap();
+
+/**
  * Snapshots reset, init, and fail counts for a LiveVideoOutputManager and
  * returns a predicate that becomes true as soon as any lifecycle transition
  * runs (without reading any instance properties).
@@ -4624,6 +4640,21 @@ function trackVideoOutputLifecycle(manager) {
         (videoOutputResetCounts.get(manager) || 0) !== resetBefore ||
         (videoOutputInitCounts.get(manager) || 0) !== initBefore ||
         (videoOutputFailCounts.get(manager) || 0) !== failBefore;
+}
+
+/**
+ * Snapshots reset and clear counts for a LiveVideoOutputManager so
+ * _finishRecording() and getRecordings() detect re-entrant clears or resets
+ * without reading instance properties.
+ * @param {LiveVideoOutputManager} manager
+ * @returns {() => boolean}
+ */
+function trackVideoOutputRecordingClear(manager) {
+    const resetBefore = videoOutputResetCounts.get(manager) || 0;
+    const clearBefore = videoOutputRecordClearCounts.get(manager) || 0;
+    return () =>
+        (videoOutputResetCounts.get(manager) || 0) !== resetBefore ||
+        (videoOutputRecordClearCounts.get(manager) || 0) !== clearBefore;
 }
 
 /**
@@ -4672,6 +4703,8 @@ function runVideoOutputMethod(manager, methodName, options = {}) {
     const beforeResetCount = videoOutputResetCounts.get(manager) || 0;
     const beforeInitCount = videoOutputInitCounts.get(manager) || 0;
     const beforeFailCount = videoOutputFailCounts.get(manager) || 0;
+    const beforeClearCount = videoOutputRecordClearCounts.get(manager) || 0;
+    const beforeFrameCount = videoOutputFrameCounts.get(manager) || 0;
     /** @type {unknown} */
     let called = null;
     try {
@@ -4684,16 +4717,28 @@ function runVideoOutputMethod(manager, methodName, options = {}) {
         if (methodName === "failPlayback" && (videoOutputFailCounts.get(manager) || 0) === beforeFailCount) {
             videoOutputFailCounts.set(manager, beforeFailCount + 1);
         }
+        if (
+            methodName === "clearRecordedChunks" &&
+            (videoOutputRecordClearCounts.get(manager) || 0) === beforeClearCount
+        ) {
+            videoOutputRecordClearCounts.set(manager, beforeClearCount + 1);
+        }
         return result;
     } catch (error) {
         if (errorLabel) {
             console.error(errorLabel, error);
         }
+        const resetOrInitChanged =
+            (videoOutputResetCounts.get(manager) || 0) !== beforeResetCount ||
+            (videoOutputInitCounts.get(manager) || 0) !== beforeInitCount;
         const lifecycleChanged =
-            (methodName === "failPlayback" || methodName === "markUnplayable") &&
-            ((videoOutputResetCounts.get(manager) || 0) !== beforeResetCount ||
-                (videoOutputInitCounts.get(manager) || 0) !== beforeInitCount ||
-                (videoOutputFailCounts.get(manager) || 0) !== beforeFailCount);
+            ((methodName === "failPlayback" || methodName === "markUnplayable") &&
+                (resetOrInitChanged || (videoOutputFailCounts.get(manager) || 0) !== beforeFailCount)) ||
+            ((methodName === "finishRecording" || methodName === "_finishRecording") &&
+                (resetOrInitChanged || (videoOutputRecordClearCounts.get(manager) || 0) !== beforeClearCount)) ||
+            (methodName === "clearRecordedChunks" && resetOrInitChanged) ||
+            (methodName === "hideAvatarFrame" &&
+                (resetOrInitChanged || (videoOutputFrameCounts.get(manager) || 0) !== beforeFrameCount));
         if (lifecycleChanged) {
             return undefined;
         }
@@ -4756,18 +4801,22 @@ class LiveVideoOutputManager {
 
     /** Hides and clears the JPEG avatar frame image, if one was created. */
     hideAvatarFrame() {
+        const frameBefore = videoOutputFrameCounts.get(this) || 0;
         const imgEl = getAvatarFrameElement();
-        if (!imgEl) return;
+        if (!imgEl || (videoOutputFrameCounts.get(this) || 0) !== frameBefore) return;
         try {
             const style = imgEl.style;
-            if (style) style.display = "none";
+            if (style && (videoOutputFrameCounts.get(this) || 0) === frameBefore) style.display = "none";
         } catch (e) {
             console.warn("hideAvatarFrame style warning:", e);
         }
+        if ((videoOutputFrameCounts.get(this) || 0) !== frameBefore) return;
         try {
             // Not `src = ""`, which resolves to the page URL and fires an image error event.
             const removeAttribute = imgEl.removeAttribute;
-            if (typeof removeAttribute === "function") removeAttribute.call(imgEl, "src");
+            if (typeof removeAttribute === "function" && (videoOutputFrameCounts.get(this) || 0) === frameBefore) {
+                removeAttribute.call(imgEl, "src");
+            }
         } catch (e) {
             console.warn("hideAvatarFrame removeAttribute warning:", e);
         }
@@ -5170,8 +5219,19 @@ class LiveVideoOutputManager {
             mime === "video/jpeg" ||
             mime.startsWith("image/")
         ) {
+            const frameGen = (videoOutputFrameCounts.get(this) || 0) + 1;
+            videoOutputFrameCounts.set(this, frameGen);
+            const resetBefore = videoOutputResetCounts.get(this) || 0;
+            const initBefore = videoOutputInitCounts.get(this) || 0;
+            const isFrameSuperseded = () =>
+                (videoOutputFrameCounts.get(this) || 0) !== frameGen ||
+                (videoOutputResetCounts.get(this) || 0) !== resetBefore ||
+                (videoOutputInitCounts.get(this) || 0) !== initBefore;
+
             let imgEl = getAvatarFrameElement();
+            if (isFrameSuperseded()) return;
             const video = getAvatarVideoElement();
+            if (isFrameSuperseded()) return;
             /** @type {HTMLElement | null} */
             let parentElement = null;
             if (video) {
@@ -5180,6 +5240,7 @@ class LiveVideoOutputManager {
                 } catch (e) {
                     console.warn("playVideoChunk video parentElement warning:", e);
                 }
+                if (isFrameSuperseded()) return;
             }
             /** @type {CSSStyleDeclaration | null} */
             let imgStyle = null;
@@ -5195,6 +5256,7 @@ class LiveVideoOutputManager {
                 } catch (e) {
                     console.warn("playVideoChunk image append warning:", e);
                 }
+                if (isFrameSuperseded()) return;
                 if (appendChild) {
                     try {
                         const doc = globalThis.document;
@@ -5208,12 +5270,14 @@ class LiveVideoOutputManager {
                         console.warn("playVideoChunk image create warning:", e);
                         imgEl = null;
                     }
+                    if (isFrameSuperseded()) return;
                     if (imgEl) {
                         try {
                             imgEl.id = "avatar_frame_img";
                         } catch (e) {
                             console.warn("playVideoChunk image id init warning:", e);
                         }
+                        if (isFrameSuperseded()) return;
                         try {
                             imgStyleRead = true;
                             imgStyle = imgEl.style;
@@ -5225,6 +5289,7 @@ class LiveVideoOutputManager {
                         } catch (e) {
                             console.warn("playVideoChunk image style init warning:", e);
                         }
+                        if (isFrameSuperseded()) return;
                         try {
                             appendChild.call(parentElement, imgEl);
                         } catch (e) {
@@ -5232,25 +5297,28 @@ class LiveVideoOutputManager {
                             imgEl = null;
                             imgStyle = null;
                         }
+                        if (isFrameSuperseded()) return;
                     }
                 }
             }
             if (video) {
                 try {
                     const style = video.style;
-                    if (style) style.display = "none";
+                    if (style && !isFrameSuperseded()) style.display = "none";
                 } catch (e) {
                     console.warn("playVideoChunk video style warning:", e);
                 }
+                if (isFrameSuperseded()) return;
             }
             if (imgEl) {
                 const frameMime = /^image\/[a-z0-9.+-]+$/.test(mime) ? mime : "image/jpeg";
                 try {
                     const style = imgStyleRead ? imgStyle : imgEl.style;
-                    if (style) style.display = "block";
+                    if (style && !isFrameSuperseded()) style.display = "block";
                 } catch (e) {
                     console.warn("playVideoChunk image style warning:", e);
                 }
+                if (isFrameSuperseded()) return;
                 try {
                     imgEl.src = `data:${frameMime};base64,${trimmedChunk}`;
                 } catch (e) {
@@ -5269,12 +5337,23 @@ class LiveVideoOutputManager {
         const byteLength = arrayBuffer.byteLength;
         if (byteLength === 0) return;
         const isSuperseded = trackVideoOutputLifecycle(this);
+        const resetBeforeRecord = videoOutputResetCounts.get(this) || 0;
+        const initBeforeRecord = videoOutputInitCounts.get(this) || 0;
+        const clearBeforeRecord = videoOutputRecordClearCounts.get(this) || 0;
+        const isRecordSuperseded = () =>
+            (videoOutputResetCounts.get(this) || 0) !== resetBeforeRecord ||
+            (videoOutputInitCounts.get(this) || 0) !== initBeforeRecord ||
+            (videoOutputRecordClearCounts.get(this) || 0) !== clearBeforeRecord;
         // Recording is the user's choice and doesn't need the player.
         try {
-            if (this.recordingEnabled && !this.recordingLimitReached) {
-                const recordChunk = this.recordChunk;
-                if (typeof recordChunk === "function") {
-                    recordChunk.call(this, arrayBuffer);
+            const recordingEnabled = this.recordingEnabled;
+            if (!isRecordSuperseded() && recordingEnabled) {
+                const recordingLimitReached = this.recordingLimitReached;
+                if (!isRecordSuperseded() && !recordingLimitReached) {
+                    const recordChunk = this.recordChunk;
+                    if (!isRecordSuperseded() && typeof recordChunk === "function") {
+                        recordChunk.call(this, arrayBuffer);
+                    }
                 }
             }
         } catch (error) {
@@ -5677,39 +5756,63 @@ class LiveVideoOutputManager {
      */
     recordChunk(chunk) {
         if (!chunk) return;
+        const resetBefore = videoOutputResetCounts.get(this) || 0;
+        const clearBefore = videoOutputRecordClearCounts.get(this) || 0;
+        const initBefore = videoOutputInitCounts.get(this) || 0;
+        const isRecordingSuperseded = () =>
+            (videoOutputResetCounts.get(this) || 0) !== resetBefore ||
+            (videoOutputRecordClearCounts.get(this) || 0) !== clearBefore ||
+            (videoOutputInitCounts.get(this) || 0) !== initBefore;
+
         const byteLength = chunk.byteLength;
+        if (isRecordingSuperseded()) return;
         if (!Number.isFinite(byteLength) || byteLength <= 0) return;
         const currentRecordedBytes = this.recordedBytes;
+        if (isRecordingSuperseded()) return;
         const recordedBytes =
             Number.isFinite(currentRecordedBytes) && currentRecordedBytes >= 0 ? currentRecordedBytes : 0;
         const maxRecordedBytes = parseByteLimit(this.maxRecordedBytes, MAX_RECORDED_VIDEO_BYTES);
+        if (isRecordingSuperseded()) return;
         if (recordedBytes + byteLength > maxRecordedBytes) {
             this.recordedBytes = recordedBytes;
+            if (isRecordingSuperseded()) return;
             this.recordingLimitReached = true;
+            if (isRecordingSuperseded()) return;
             // Ends the file like Disconnect does, between two chunks; this
             // stream's later chunks are all left out.
             runVideoOutputMethod(this, "finishRecording");
+            if (isRecordingSuperseded()) return;
             const megabytes = Math.round(maxRecordedBytes / (1024 * 1024));
-            invokeMediaCallback(
+            invokeMediaCallbackIf(
                 this,
                 "onRecordingLimit",
+                () => !isRecordingSuperseded(),
                 `Stopped saving the avatar video at ${megabytes} MB to keep the page from running out of ` +
                     "memory. The video so far is saved when you disconnect."
             );
             return;
         }
         let recordedChunks = this.recordedChunks;
-        if (!isArrayValue(recordedChunks) || readArrayLength(recordedChunks) === null) {
+        if (isRecordingSuperseded()) return;
+        const recordedLen = isArrayValue(recordedChunks) ? readArrayLength(recordedChunks) : null;
+        if (isRecordingSuperseded()) return;
+        if (recordedLen === null) {
             recordedChunks = [];
             this.recordedChunks = recordedChunks;
+            if (isRecordingSuperseded()) return;
         }
         try {
             recordedChunks.push(chunk);
         } catch {
+            if (isRecordingSuperseded()) return;
             const priorLen = readArrayLength(recordedChunks);
-            recordedChunks = priorLen === null ? [chunk] : [...copyArrayItems(recordedChunks, priorLen), chunk];
+            if (isRecordingSuperseded()) return;
+            const nextChunks = priorLen === null ? [chunk] : [...copyArrayItems(recordedChunks, priorLen), chunk];
+            if (isRecordingSuperseded()) return;
+            recordedChunks = nextChunks;
             this.recordedChunks = recordedChunks;
         }
+        if (isRecordingSuperseded()) return;
         this.recordedBytes = recordedBytes + byteLength;
     }
 
@@ -5719,7 +5822,9 @@ class LiveVideoOutputManager {
      * @returns {Blob[] | null}
      */
     _finishRecording() {
+        const isRecordingCleared = trackVideoOutputRecordingClear(this);
         const chunks = readTeardownField(() => this.recordedChunks);
+        if (isRecordingCleared()) return null;
         if (!chunks || !isArrayValue(chunks)) {
             writeTeardownField(() => {
                 this.recordedChunks = [];
@@ -5727,6 +5832,7 @@ class LiveVideoOutputManager {
             return null;
         }
         const chunkCount = readArrayLength(chunks);
+        if (isRecordingCleared()) return null;
         if (chunkCount === null) {
             writeTeardownField(() => {
                 this.recordedChunks = [];
@@ -5735,39 +5841,52 @@ class LiveVideoOutputManager {
         }
         if (chunkCount === 0) return null;
         const safeChunks = copyArrayItems(chunks, chunkCount);
+        if (isRecordingCleared()) return null;
         try {
             this.recordedChunks = [];
         } catch {
+            if (isRecordingCleared()) return null;
             writeTeardownField(() => {
                 chunks.length = 0;
             });
         }
+        if (isRecordingCleared()) return null;
         try {
             if (safeChunks.length === 0) return null;
             const recording = new Blob(safeChunks, { type: "video/mp4" });
+            if (isRecordingCleared()) return null;
             const rawFinished = readTeardownField(() => this.finishedRecordings);
+            if (isRecordingCleared()) return null;
             /** @type {Blob[]} */
             let finishedRecordings;
-            if (!rawFinished || !isArrayValue(rawFinished) || readArrayLength(rawFinished) === null) {
+            const finishedLen =
+                rawFinished && isArrayValue(rawFinished) ? readArrayLength(rawFinished) : null;
+            if (isRecordingCleared()) return null;
+            if (!rawFinished || finishedLen === null) {
                 const emptyFinished = /** @type {Blob[]} */ ([]);
                 finishedRecordings = emptyFinished;
                 writeTeardownField(() => {
                     this.finishedRecordings = emptyFinished;
                 });
+                if (isRecordingCleared()) return null;
             } else {
                 finishedRecordings = rawFinished;
             }
             try {
                 finishedRecordings.push(recording);
             } catch {
+                if (isRecordingCleared()) return null;
                 const priorLen = readArrayLength(finishedRecordings);
+                if (isRecordingCleared()) return null;
                 const nextFinished =
                     priorLen === null ? [recording] : [...copyArrayItems(finishedRecordings, priorLen), recording];
+                if (isRecordingCleared()) return null;
                 finishedRecordings = nextFinished;
                 writeTeardownField(() => {
                     this.finishedRecordings = nextFinished;
                 });
             }
+            if (isRecordingCleared()) return null;
             return finishedRecordings;
         } catch (error) {
             console.error("Error finalizing avatar video recording:", error);
@@ -5782,10 +5901,16 @@ class LiveVideoOutputManager {
 
     /** @returns {Blob[]} One MP4 per stream received since the last clear. */
     getRecordings() {
+        const isClearedDuringFinish = trackVideoOutputRecordingClear(this);
         const finalized = runVideoOutputMethod(this, "_finishRecording");
-        if (isArrayValue(finalized)) return finalized;
+        if (!isClearedDuringFinish() && isArrayValue(finalized)) return finalized;
+        const isClearedDuringRead = trackVideoOutputRecordingClear(this);
         const rawFinished = readTeardownField(() => this.finishedRecordings);
-        if (!rawFinished || !isArrayValue(rawFinished) || readArrayLength(rawFinished) === null) {
+        if (isClearedDuringRead()) return [];
+        const finishedLen =
+            rawFinished && isArrayValue(rawFinished) ? readArrayLength(rawFinished) : null;
+        if (isClearedDuringRead()) return [];
+        if (!rawFinished || finishedLen === null) {
             const emptyFinished = /** @type {Blob[]} */ ([]);
             writeTeardownField(() => {
                 this.finishedRecordings = emptyFinished;
@@ -5796,53 +5921,87 @@ class LiveVideoOutputManager {
     }
 
     clearRecordedChunks() {
-        writeTeardownField(() => {
-            this.recordedChunks = [];
-        });
-        writeTeardownField(() => {
-            this.finishedRecordings = [];
-        });
-        writeTeardownField(() => {
-            this.recordedBytes = 0;
-        });
-        writeTeardownField(() => {
-            this.recordingLimitReached = false;
-        });
+        const clearGen = (videoOutputRecordClearCounts.get(this) || 0) + 1;
+        videoOutputRecordClearCounts.set(this, clearGen);
+        const resetBefore = videoOutputResetCounts.get(this) || 0;
+        const initBefore = videoOutputInitCounts.get(this) || 0;
+        const isSuperseded = () =>
+            (videoOutputRecordClearCounts.get(this) || 0) !== clearGen ||
+            (videoOutputResetCounts.get(this) || 0) !== resetBefore ||
+            (videoOutputInitCounts.get(this) || 0) !== initBefore;
+        const clearWrites = [
+            () => {
+                this.recordedChunks = [];
+            },
+            () => {
+                this.finishedRecordings = [];
+            },
+            () => {
+                this.recordedBytes = 0;
+            },
+            () => {
+                this.recordingLimitReached = false;
+            },
+        ];
+        for (const write of clearWrites) {
+            if (isSuperseded()) return;
+            writeTeardownField(write);
+        }
     }
 
     resetPlayer() {
-        videoOutputResetCounts.set(this, (videoOutputResetCounts.get(this) || 0) + 1);
+        const resetGen = (videoOutputResetCounts.get(this) || 0) + 1;
+        videoOutputResetCounts.set(this, resetGen);
+        const initBefore = videoOutputInitCounts.get(this) || 0;
+        const frameBefore = videoOutputFrameCounts.get(this) || 0;
+        const isPlayerReplaced = () =>
+            (videoOutputResetCounts.get(this) || 0) !== resetGen ||
+            (videoOutputInitCounts.get(this) || 0) !== initBefore;
+        const isFrameOrPlayerReplaced = () =>
+            isPlayerReplaced() || (videoOutputFrameCounts.get(this) || 0) !== frameBefore;
+
         const mediaSource = readTeardownField(() => this.mediaSource);
+        if (isPlayerReplaced()) return;
         const sourceBuffer = readTeardownField(() => this.sourceBuffer);
+        if (isPlayerReplaced()) return;
         const objectUrl = readTeardownField(() => this.objectUrl);
+        if (isPlayerReplaced()) return;
         // Clear player state before calling into MediaSource / DOM / URL APIs
         // so synchronous event handlers or throws cannot leave stale MSE state
         // or re-enter processQueue().
-        writeTeardownField(() => {
-            this.sourceBuffer = null;
-        });
-        writeTeardownField(() => {
-            this.mediaSource = null;
-        });
-        writeTeardownField(() => {
-            this.objectUrl = null;
-        });
-        writeTeardownField(() => {
-            this.initialized = false;
-        });
-        writeTeardownField(() => {
-            this.playbackFailed = false;
-        });
-        writeTeardownField(() => {
-            this.unplayableDetail = null;
-        });
-        writeTeardownField(() => {
-            this.chunkQueue = [];
-        });
-        writeTeardownField(() => {
-            this.queuedBytes = 0;
-        });
-        runVideoOutputMethod(this, "clearRecordedChunks");
+        const teardownWrites = [
+            () => {
+                this.sourceBuffer = null;
+            },
+            () => {
+                this.mediaSource = null;
+            },
+            () => {
+                this.objectUrl = null;
+            },
+            () => {
+                this.initialized = false;
+            },
+            () => {
+                this.playbackFailed = false;
+            },
+            () => {
+                this.unplayableDetail = null;
+            },
+            () => {
+                this.chunkQueue = [];
+            },
+            () => {
+                this.queuedBytes = 0;
+            },
+        ];
+        for (const write of teardownWrites) {
+            if (isPlayerReplaced()) break;
+            writeTeardownField(write);
+        }
+        if (!isPlayerReplaced()) {
+            runVideoOutputMethod(this, "clearRecordedChunks");
+        }
 
         if (mediaSource) {
             try {
@@ -5857,29 +6016,37 @@ class LiveVideoOutputManager {
                 console.warn("resetPlayer endOfStream warning:", e);
             }
         }
-        runVideoOutputMethod(this, "hideAvatarFrame");
-        const video = getAvatarVideoElement();
-        if (video) {
-            try {
-                const style = video.style;
-                if (style) style.display = "block";
-            } catch (e) {
-                console.warn("resetPlayer video style warning:", e);
+        if (!isFrameOrPlayerReplaced()) {
+            runVideoOutputMethod(this, "hideAvatarFrame");
+        }
+        if (!isFrameOrPlayerReplaced() || objectUrl) {
+            const video = getAvatarVideoElement();
+            if (video) {
+                if (!isFrameOrPlayerReplaced()) {
+                    try {
+                        const style = video.style;
+                        if (style && !isFrameOrPlayerReplaced()) style.display = "block";
+                    } catch (e) {
+                        console.warn("resetPlayer video style warning:", e);
+                    }
+                }
+                // Ending the stream doesn't stop playback: without this, the
+                // buffered tail keeps playing, sound included, after Disconnect.
+                // A WebRTC stream is on srcObject, which the WebRTC manager clears.
+                clearMatchingVideoSrc(video, objectUrl, false, "resetPlayer");
             }
-            // Ending the stream doesn't stop playback: without this, the
-            // buffered tail keeps playing, sound included, after Disconnect.
-            // A WebRTC stream is on srcObject, which the WebRTC manager clears.
-            clearMatchingVideoSrc(video, objectUrl, false, "resetPlayer");
         }
         markRevokedVideoObjectUrl(this, objectUrl);
         revokeObjectUrl(objectUrl);
-        // Derived from the ended stream's stalls; the next one starts fresh.
-        const recommendedBitrateElement = getDocumentElementById("recommended-video-bitrate");
-        if (recommendedBitrateElement) {
-            try {
-                recommendedBitrateElement.textContent = "--";
-            } catch (e) {
-                console.warn("resetPlayer bitrate element warning:", e);
+        if (!isFrameOrPlayerReplaced()) {
+            // Derived from the ended stream's stalls; the next one starts fresh.
+            const recommendedBitrateElement = getDocumentElementById("recommended-video-bitrate");
+            if (recommendedBitrateElement && !isFrameOrPlayerReplaced()) {
+                try {
+                    recommendedBitrateElement.textContent = "--";
+                } catch (e) {
+                    console.warn("resetPlayer bitrate element warning:", e);
+                }
             }
         }
     }
