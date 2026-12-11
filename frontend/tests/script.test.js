@@ -32460,3 +32460,408 @@ test("newUserMessage() and closeModal() re-check session and modal/recording own
         assert.equal(context.AppState.isRecording, false);
     }
 });
+
+test("refreshDeviceLists() and cancelFunctionCalls() re-check ownership across re-entrant callbacks", async () => {
+    // 1. refreshDeviceLists(): re-entrant refresh / deviceListAttempt bump inside cameraSource
+    //    update or element lookup skips overwriting #audioSource with stale microphones (including
+    //    when AppState is frozen).
+    for (const mode of ["bumpInCameraReplace", "frozenNestedInCameraReplace", "bumpInAudioGetEl"]) {
+        const errors = [];
+        let enumCall = 0;
+        let pendingNewerRefresh = null;
+        const { context, element, document } = loadApp({
+            console: { error: (...args) => errors.push(args.join(" ")), warn() {}, log() {} },
+            navigator: {
+                mediaDevices: {
+                    enumerateDevices: async () => {
+                        enumCall++;
+                        if (enumCall <= 2) {
+                            return [
+                                { kind: "videoinput", deviceId: "cam-old", label: "Old Cam" },
+                                { kind: "audioinput", deviceId: "mic-old", label: "Old Mic" },
+                            ];
+                        }
+                        return [
+                            { kind: "videoinput", deviceId: "cam-new", label: "New Cam" },
+                            { kind: "audioinput", deviceId: "mic-new", label: "New Mic" },
+                        ];
+                    },
+                },
+            },
+        });
+        const camSel = element("cameraSource");
+        const audioSel = element("audioSource");
+        const audioChildren = [];
+        audioSel.replaceChildren = (...nodes) => {
+            audioChildren.length = 0;
+            audioChildren.push(...nodes);
+        };
+        audioSel.appendChild = (node) => {
+            audioChildren.push(node);
+            return node;
+        };
+        let reentered = false;
+        if (mode === "frozenNestedInCameraReplace") {
+            Object.freeze(context.AppState);
+        }
+        if (mode === "bumpInCameraReplace" || mode === "frozenNestedInCameraReplace") {
+            const origReplace = camSel.replaceChildren.bind(camSel);
+            camSel.replaceChildren = (...args) => {
+                origReplace(...args);
+                if (!reentered) {
+                    reentered = true;
+                    if (mode === "bumpInCameraReplace") {
+                        context.AppState.deviceListAttempt++;
+                        audioSel.replaceChildren({ value: "mic-new" });
+                        audioSel.value = "mic-new";
+                    } else {
+                        pendingNewerRefresh = context.refreshDeviceLists();
+                        audioSel.replaceChildren({ value: "mic-new" });
+                        audioSel.value = "mic-new";
+                    }
+                }
+            };
+        } else {
+            const origGetEl = document.getElementById;
+            document.getElementById = (id) => {
+                if (id === "audioSource" && !reentered) {
+                    reentered = true;
+                    context.AppState.deviceListAttempt++;
+                    audioSel.replaceChildren({ value: "mic-new" });
+                    audioSel.value = "mic-new";
+                }
+                return origGetEl(id);
+            };
+        }
+
+        await context.refreshDeviceLists();
+        if (pendingNewerRefresh) await pendingNewerRefresh;
+        assert.equal(reentered, true, `mode=${mode}: re-entered`);
+        assert.equal(audioSel.value, "mic-new", `mode=${mode}: preserved newer #audioSource value`);
+        assert.deepEqual(
+            audioChildren.map((c) => c.value),
+            ["mic-new"],
+            `mode=${mode}: did not overwrite #audioSource with stale mics`
+        );
+    }
+
+    // 2. cancelFunctionCalls(): re-entrant endSession(), abortPendingFunctionCalls("replaced"),
+    //    or handleSessionResumptionReconnect() inside ids getter, controller getter, or
+    //    controller.abort() stops iterating remaining calls/IDs and suppresses stale chat output.
+    for (const site of ["idGetterEnd", "controllerGetterAbort", "abortEndAndReconnect", "abortResume"]) {
+        const { context, element } = loadApp();
+        const chatTexts = [];
+        element("text-chat").appendChild = (node) => {
+            chatTexts.push(node && node.textContent);
+            return node;
+        };
+        context.AppState.geminiLiveApi = {
+            disconnect() {},
+            sendToolResponseMessage() {},
+            setResumptionHandle() {},
+            resume: async () => {},
+            latestResumptionHandle: "handle-1",
+            canResume: () => true,
+        };
+        const aborted = [];
+        let reentered = false;
+        const triggerChange = () => {
+            if (reentered) return;
+            reentered = true;
+            if (site === "controllerGetterAbort") {
+                context.abortPendingFunctionCalls("replaced");
+            } else if (site === "abortResume") {
+                context.handleSessionResumptionReconnect();
+            } else {
+                context.endSession();
+            }
+            // Simulate a replacement session registering a same-ID call ("call-2").
+            context.pendingFunctionCalls.set(
+                "call-2",
+                new Set([
+                    {
+                        cancelled: false,
+                        controller: { abort: (reason) => aborted.push(["c2-new-session", reason]) },
+                    },
+                ])
+            );
+        };
+
+        let idsArg = ["call-1", "call-2"];
+        if (site === "idGetterEnd") {
+            const arr = ["call-1", "call-2"];
+            Object.defineProperty(arr, 0, {
+                configurable: true,
+                enumerable: true,
+                get() {
+                    triggerChange();
+                    return "call-1";
+                },
+            });
+            idsArg = arr;
+            context.pendingFunctionCalls.set(
+                "call-1",
+                new Set([{ cancelled: false, controller: { abort: (r) => aborted.push(["c1", r]) } }])
+            );
+        } else if (site === "controllerGetterAbort") {
+            const call1 = { cancelled: false };
+            Object.defineProperty(call1, "controller", {
+                configurable: true,
+                get() {
+                    triggerChange();
+                    return { abort: (r) => aborted.push(["c1-after-replace", r]) };
+                },
+            });
+            context.pendingFunctionCalls.set("call-1", new Set([call1]));
+        } else {
+            const c1 = {
+                abort(reason) {
+                    aborted.push(["c1", reason]);
+                    triggerChange();
+                },
+            };
+            const c1Sibling = {
+                abort(reason) {
+                    aborted.push(["c1-sibling", reason]);
+                },
+            };
+            context.pendingFunctionCalls.set(
+                "call-1",
+                new Set([
+                    { cancelled: false, controller: c1 },
+                    { cancelled: false, controller: c1Sibling },
+                ])
+            );
+        }
+
+        context.cancelFunctionCalls(idsArg);
+        assert.equal(reentered, true, `site=${site}: re-entered`);
+        assert.equal(
+            chatTexts.some((t) => String(t).includes("Function calls cancelled:")),
+            false,
+            `site=${site}: suppressed stale cancellation chat notice`
+        );
+        assert.equal(
+            aborted.some(([name]) => name === "c2-new-session"),
+            false,
+            `site=${site}: did not abort replacement session call`
+        );
+        if (site === "abortEndAndReconnect" || site === "abortResume") {
+            assert.deepEqual(aborted, [["c1", "cancelled"]], `site=${site}: stopped before sibling & next ID`);
+        } else {
+            assert.deepEqual(aborted, [], `site=${site}: aborted no calls after session/abort change`);
+        }
+    }
+});
+
+test("setModalOpen() and openModal() re-check ownership across re-entrant callbacks", () => {
+    // 1. setModalOpen(true): re-entrant closeModal() inside modalOpener setter or #appHeader
+    //    inert setter stops before setting #appContainer.inert = true.
+    for (const site of ["modalOpenerSetter", "headerInertSetter"]) {
+        const { context, element, document } = loadApp();
+        const modal = element("brandedVoiceModal");
+        const appHeader = element("appHeader");
+        const appContainer = element("appContainer");
+        document.activeElement = element("createVoiceBtn");
+        let reentered = false;
+
+        if (site === "modalOpenerSetter") {
+            let storedOpener = null;
+            Object.defineProperty(context.AppState, "modalOpener", {
+                configurable: true,
+                get() {
+                    return storedOpener;
+                },
+                set(v) {
+                    storedOpener = v;
+                    if (v && !reentered) {
+                        reentered = true;
+                        context.closeModal();
+                    }
+                },
+            });
+        } else {
+            let headerInert = false;
+            Object.defineProperty(appHeader, "inert", {
+                configurable: true,
+                get() {
+                    return headerInert;
+                },
+                set(v) {
+                    headerInert = v;
+                    if (v && !reentered) {
+                        reentered = true;
+                        context.closeModal();
+                    }
+                },
+            });
+        }
+
+        const transitioned = context.setModalOpen(true);
+        assert.equal(reentered, true, `site=${site}: re-entered`);
+        assert.equal(transitioned, false, `site=${site}: returned false when superseded`);
+        assert.equal(modal.style.display, "none", `site=${site}: modal stayed closed`);
+        assert.equal(appHeader.inert, false, `site=${site}: #appHeader stayed non-inert`);
+        assert.equal(appContainer.inert, false, `site=${site}: #appContainer stayed non-inert`);
+    }
+
+    // 2. setModalOpen(false): re-entrant openModal() inside #appHeader inert setter or
+    //    modalOpener clear stops before clearing #appContainer.inert or focusing the old opener.
+    for (const site of ["headerInertSetter", "modalOpenerClear"]) {
+        const { context, element, document } = loadApp();
+        const modal = element("brandedVoiceModal");
+        const appHeader = element("appHeader");
+        const appContainer = element("appContainer");
+        let oldOpenerFocused = 0;
+        const oldOpener = {
+            focus() {
+                oldOpenerFocused++;
+            },
+        };
+        const newOpener = element("createVoiceBtn");
+        document.activeElement = oldOpener;
+        context.setModalOpen(true);
+        document.activeElement = newOpener;
+
+        let reentered = false;
+        if (site === "headerInertSetter") {
+            let headerInert = appHeader.inert;
+            Object.defineProperty(appHeader, "inert", {
+                configurable: true,
+                get() {
+                    return headerInert;
+                },
+                set(v) {
+                    headerInert = v;
+                    if (!v && !reentered) {
+                        reentered = true;
+                        context.openModal();
+                    }
+                },
+            });
+        } else {
+            let storedOpener = context.AppState.modalOpener;
+            Object.defineProperty(context.AppState, "modalOpener", {
+                configurable: true,
+                get() {
+                    return storedOpener;
+                },
+                set(v) {
+                    storedOpener = v;
+                    if (v === null && !reentered) {
+                        reentered = true;
+                        context.openModal();
+                    }
+                },
+            });
+        }
+
+        const transitioned = context.setModalOpen(false);
+        assert.equal(reentered, true, `site=${site}: re-entered`);
+        assert.equal(transitioned, false, `site=${site}: returned false when superseded`);
+        assert.equal(modal.style.display, "flex", `site=${site}: modal stayed open`);
+        assert.equal(appHeader.inert, true, `site=${site}: #appHeader stayed inert`);
+        assert.equal(appContainer.inert, true, `site=${site}: #appContainer stayed inert`);
+        assert.equal(oldOpenerFocused, 0, `site=${site}: did not focus old opener over reopened modal`);
+        assert.equal(context.AppState.modalOpener, newOpener, `site=${site}: preserved new modalOpener`);
+    }
+
+    // 3. openModal(): re-entrant closeModal(), recording start, or nested openModal() inside
+    //    setModalOpen(true), nameInput.value = "", nameInput.focus(), or abandonActiveRecording()
+    //    skips stale nameInput clearing, focus, and resetRecordButton().
+    for (const site of ["closeInSetModalOpen", "closeInNameValue", "closeInFocus", "recordStartInFocus", "nestedOpenInAbandon"]) {
+        const { context, element } = loadApp();
+        const modal = element("brandedVoiceModal");
+        const nameInput = element("newVoiceName");
+        const recordButton = element("recordButton");
+        const recordStatus = element("recordStatus");
+        const appHeader = element("appHeader");
+        let focusCalls = 0;
+        let reentered = false;
+
+        nameInput.value = "keep-me";
+        nameInput.focus = () => {
+            focusCalls++;
+            if ((site === "closeInFocus" || site === "recordStartInFocus") && !reentered) {
+                reentered = true;
+                if (site === "closeInFocus") {
+                    context.closeModal();
+                } else {
+                    context.AppState.recordingAttempt += 1;
+                }
+                recordStatus.textContent = "Recording in progress";
+                recordButton.disabled = true;
+            }
+        };
+
+        if (site === "closeInSetModalOpen") {
+            let headerInert = false;
+            Object.defineProperty(appHeader, "inert", {
+                configurable: true,
+                get() {
+                    return headerInert;
+                },
+                set(v) {
+                    headerInert = v;
+                    if (v && !reentered) {
+                        reentered = true;
+                        context.closeModal();
+                        recordStatus.textContent = "Recording in progress";
+                        recordButton.disabled = true;
+                    }
+                },
+            });
+        } else if (site === "closeInNameValue") {
+            let storedVal = "keep-me";
+            Object.defineProperty(nameInput, "value", {
+                configurable: true,
+                get() {
+                    return storedVal;
+                },
+                set(v) {
+                    storedVal = v;
+                    if (!reentered) {
+                        reentered = true;
+                        context.closeModal();
+                        recordStatus.textContent = "Recording in progress";
+                        recordButton.disabled = true;
+                    }
+                },
+            });
+        } else if (site === "nestedOpenInAbandon") {
+            context.AppState.isRecording = true;
+            context.AppState.cancelRecording = () => {
+                if (!reentered) {
+                    reentered = true;
+                    context.openModal();
+                    nameInput.value = "typed-in-nested";
+                    recordStatus.textContent = "Recording in progress";
+                    recordButton.disabled = true;
+                }
+            };
+        }
+
+        context.openModal();
+        assert.equal(reentered, true, `site=${site}: re-entered`);
+        assert.equal(recordStatus.textContent, "Recording in progress", `site=${site}: preserved recordStatus`);
+        assert.equal(recordButton.disabled, true, `site=${site}: did not run stale resetRecordButton()`);
+        if (site === "closeInSetModalOpen") {
+            assert.equal(modal.style.display, "none");
+            assert.equal(nameInput.value, "keep-me");
+            assert.equal(focusCalls, 0);
+        } else if (site === "closeInNameValue") {
+            assert.equal(modal.style.display, "none");
+            assert.equal(focusCalls, 0);
+        } else if (site === "closeInFocus") {
+            assert.equal(modal.style.display, "none");
+            assert.equal(focusCalls, 1);
+        } else if (site === "recordStartInFocus") {
+            assert.equal(modal.style.display, "flex");
+            assert.equal(focusCalls, 1);
+        } else if (site === "nestedOpenInAbandon") {
+            assert.equal(modal.style.display, "flex");
+            assert.equal(nameInput.value, "typed-in-nested");
+            assert.equal(focusCalls, 1);
+        }
+    }
+});

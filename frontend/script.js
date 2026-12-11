@@ -2845,37 +2845,53 @@ function abortPendingFunctionCalls(reason) {
 
 /** Handles a toolCallCancellation: the calls with these IDs get no response. */
 function cancelFunctionCalls(ids) {
-    if (!isArrayValue(ids)) return;
+    const sessionAtStart = endSessionCount;
+    const abortAtStart = abortFunctionCallsCount;
+    const resumeAtStart = resumeAttempt;
+    const isSameSession = () =>
+        endSessionCount === sessionAtStart &&
+        abortFunctionCallsCount === abortAtStart &&
+        resumeAttempt === resumeAtStart;
+    if (!isArrayValue(ids) || !isSameSession()) return;
     /** @type {string[]} */
     const validIds = [];
     const idCount = arrayLength(ids);
+    if (!isSameSession()) return;
     for (let i = 0; i < idCount; i++) {
         let id;
         try {
             id = ids[i];
         } catch (error) {
             console.error("Skipping malformed function call cancellation ID:", error);
+            if (!isSameSession()) return;
             continue;
         }
+        if (!isSameSession()) return;
         if (typeof id === "string" && id.length > 0) {
             validIds.push(id);
         }
     }
-    if (!validIds.length) return;
+    if (!validIds.length || !isSameSession()) return;
     for (const id of validIds) {
+        if (!isSameSession()) return;
         const pending = pendingFunctionCalls.get(id);
         if (!pending) continue;
         for (const call of [...pending]) {
+            if (!isSameSession()) return;
             call.cancelled = true;
+            if (!isSameSession()) return;
             const controller = /** @type {AbortController | null | undefined} */ (readProp(call, "controller"));
+            if (!isSameSession()) return;
             if (!controller) continue;
             try {
                 controller.abort("cancelled");
             } catch (error) {
                 console.error(`Failed to cancel function call "${id}":`, error);
             }
+            if (!isSameSession()) return;
         }
     }
+    if (!isSameSession()) return;
     runCleanupStep("report cancelled function calls in chat", () =>
         newSystemMessage("Function calls cancelled: " + validIds.join(", "))
     );
@@ -4828,21 +4844,32 @@ async function refreshDeviceLists() {
     } catch (error) {
         console.error("Failed to track device list refresh attempt:", error);
     }
+    const isSuperseded = () =>
+        AppStateAttemptCounts.deviceListAttempt !== attemptCount ||
+        (hasAttempt && isAttemptSuperseded("deviceListAttempt", attempt, attemptCount));
     const [cameras, mics] = await Promise.all([
         getAvailableDevices("videoinput", "Camera"),
         getAvailableDevices("audioinput", "Microphone"),
     ]);
-    if (
-        AppStateAttemptCounts.deviceListAttempt !== attemptCount ||
-        (hasAttempt && isAttemptSuperseded("deviceListAttempt", attempt, attemptCount))
-    ) {
+    if (isSuperseded()) {
+        return;
+    }
+    const cameraSource = AppUI.getElement("cameraSource");
+    if (isSuperseded()) {
         return;
     }
     runCleanupStep("setMaterialSelect(cameraSource)", () => {
-        setMaterialSelect(cameras, AppUI.getElement("cameraSource"));
+        setMaterialSelect(cameras, cameraSource);
     });
+    if (isSuperseded()) {
+        return;
+    }
+    const audioSource = AppUI.getElement("audioSource");
+    if (isSuperseded()) {
+        return;
+    }
     runCleanupStep("setMaterialSelect(audioSource)", () => {
-        setMaterialSelect(mics, AppUI.getElement("audioSource"));
+        setMaterialSelect(mics, audioSource);
     });
 }
 
@@ -5848,14 +5875,16 @@ function abandonActiveRecording() {
 // closeModal() can detect re-entrant modal transitions (such as opener.focus()
 // calling openModal()) without re-reading modal.style.display.
 let modalStateChangeCount = 0;
+let modalOpenAttemptCount = 0;
 
 /**
  * @param {boolean} open
  * @returns {boolean} True when a modal open or close transition ran.
  */
 function setModalOpen(open) {
+    const modalGenAtStart = modalStateChangeCount;
     const modal = AppUI.getElement("brandedVoiceModal");
-    if (!modal) return false;
+    if (!modal || modalStateChangeCount !== modalGenAtStart) return false;
     let style;
     try {
         style = modal.style;
@@ -5863,15 +5892,16 @@ function setModalOpen(open) {
         console.error("Failed to read modal style:", error);
         return false;
     }
-    if (!style) return false;
+    if (!style || modalStateChangeCount !== modalGenAtStart) return false;
     let currentlyOpen = false;
     try {
         currentlyOpen = style.display === "flex";
     } catch {
         // Treat unreadable display as closed, matching isModalOpen().
     }
-    if (open === currentlyOpen) return false;
-    modalStateChangeCount++;
+    if (modalStateChangeCount !== modalGenAtStart || open === currentlyOpen) return false;
+    const myGen = ++modalStateChangeCount;
+    const isCurrentModalState = () => modalStateChangeCount === myGen;
     if (open) {
         try {
             style.display = "flex";
@@ -5879,12 +5909,14 @@ function setModalOpen(open) {
             console.error("Failed to update modal display:", error);
             return false;
         }
+        if (!isCurrentModalState()) return false;
         try {
             if (style.display !== "flex") return false;
         } catch (error) {
             console.error("Failed to verify modal display:", error);
             return false;
         }
+        if (!isCurrentModalState()) return false;
         /** @type {HTMLElement | null} */
         let opener = null;
         try {
@@ -5893,49 +5925,79 @@ function setModalOpen(open) {
         } catch {
             opener = null;
         }
+        if (!isCurrentModalState()) return false;
         runCleanupStep("save modalOpener", () => {
             AppState.modalOpener = opener;
         });
+        if (!isCurrentModalState()) return false;
     } else {
         try {
             style.display = "none";
         } catch (error) {
             console.error("Failed to update modal display:", error);
         }
+        if (!isCurrentModalState()) return false;
     }
     for (const id of MODAL_BACKGROUND_IDS) {
+        if (!isCurrentModalState()) return false;
         const element = AppUI.getElement(id);
+        if (!isCurrentModalState()) return false;
         if (!element) continue;
         try {
             element.inert = open;
         } catch (error) {
             console.error(`Failed to update inert state for "${id}":`, error);
         }
+        if (!isCurrentModalState()) return false;
     }
     if (!open) {
         const opener = /** @type {{ focus?: unknown } | null | undefined} */ (readProp(AppState, "modalOpener"));
+        if (!isCurrentModalState()) return false;
         if (opener) {
             runCleanupStep("clear modalOpener", () => {
                 AppState.modalOpener = null;
             });
+            if (!isCurrentModalState()) return false;
             focusElement(opener);
+            if (!isCurrentModalState()) return false;
         }
     }
     return true;
 }
 
 function openModal() {
+    const openAttempt = ++modalOpenAttemptCount;
     abandonActiveRecording();
-    setModalOpen(true);
+    if (modalOpenAttemptCount !== openAttempt) return;
+    const modalGenAtStart = modalStateChangeCount;
+    const takeTokenAtStart = recordingTakeToken;
+    const abandonCountAtStart = recordingAbandonCount;
+    const recordingRecord = snapshotAttempt("recordingAttempt");
+    const transitioned = setModalOpen(true);
+    const expectedModalGen = transitioned ? modalGenAtStart + 1 : modalGenAtStart;
+    const isStillCurrentOpen = () =>
+        modalOpenAttemptCount === openAttempt &&
+        modalStateChangeCount === expectedModalGen &&
+        recordingTakeToken === takeTokenAtStart &&
+        recordingAbandonCount === abandonCountAtStart &&
+        !isAttemptRecordSuperseded("recordingAttempt", recordingRecord);
+    if (!isStillCurrentOpen()) return;
 
     const nameInput = AppUI.getControl("newVoiceName");
+    if (!isStillCurrentOpen()) return;
     if (nameInput) {
         try {
             nameInput.value = "";
         } catch (error) {
             console.error("Failed to clear voice name input:", error);
         }
-        if (isModalOpen()) focusElement(nameInput);
+        if (!isStillCurrentOpen()) return;
+        const modalOpen = isModalOpen();
+        if (!isStillCurrentOpen()) return;
+        if (modalOpen) {
+            focusElement(nameInput);
+            if (!isStillCurrentOpen()) return;
+        }
     }
 
     resetRecordButton();
