@@ -38652,3 +38652,498 @@ test("showHearingUser(), useStockAvatar(), removeFunctionDeclarations(), and #te
         assert.equal(modal.style.display, "none", `backdrop ${mode}: subsequent normal backdrop click closes modal`);
     }
 });
+
+test("AppUI.setText/setHidden/setDisabled, addBrandedVoice, and addMessageToChat re-check ownership across re-entrant callbacks", async () => {
+    // 1. AppUI.setText / setHidden / setDisabled: same-ID re-entrancy preserves the newer
+    //    update, distinct IDs stay independent, and same-element aliasing suppresses stale errors.
+    {
+        const el = { id: "status", textContent: "", hidden: false, disabled: false };
+        const other = { id: "other", textContent: "", hidden: false, disabled: false };
+        const errors = [];
+        let hook = null;
+        const { context } = loadApp({
+            console: { error: (...args) => errors.push(args.join(" ")), warn() {}, log() {} },
+            document: {
+                getElementById(id) {
+                    if (hook) {
+                        const fn = hook;
+                        hook = null;
+                        fn(id);
+                    }
+                    if (id === "status" || id === "statusAlias") return el;
+                    if (id === "other") return other;
+                    return null;
+                },
+                querySelectorAll: () => [],
+                querySelector: () => null,
+            },
+        });
+
+        hook = () => context.AppUI.setText("status", "newer");
+        context.AppUI.setText("status", "stale");
+        assert.equal(el.textContent, "newer");
+
+        hook = () => context.AppUI.setHidden("status", false);
+        context.AppUI.setHidden("status", true);
+        assert.equal(el.hidden, false);
+
+        hook = () => context.AppUI.setDisabled("status", false);
+        context.AppUI.setDisabled("status", true);
+        assert.equal(el.disabled, false);
+
+        // Distinct IDs remain independent.
+        hook = () => {
+            context.AppUI.setText("other", "other-text");
+            context.AppUI.setHidden("other", true);
+            context.AppUI.setDisabled("other", true);
+        };
+        context.AppUI.setText("status", "kept");
+        assert.equal(el.textContent, "kept");
+        assert.equal(other.textContent, "other-text");
+        assert.equal(other.hidden, true);
+        assert.equal(other.disabled, true);
+
+        // Same element updated via another ID during a throwing setter suppresses the stale error log.
+        const throwingEl = {
+            _text: "",
+            get textContent() {
+                return this._text;
+            },
+            set textContent(v) {
+                if (v === "stale-throw") {
+                    ctx2.AppUI.setText("statusAlias", "alias-newer");
+                    throw new Error("stale boom");
+                }
+                this._text = v;
+            },
+        };
+        const { context: ctx2 } = loadApp({
+            console: { error: (...args) => errors.push(args.join(" ")), warn() {}, log() {} },
+            document: {
+                getElementById: (id) => (id === "status" || id === "statusAlias" ? throwingEl : null),
+                querySelectorAll: () => [],
+                querySelector: () => null,
+            },
+        });
+        ctx2.AppUI.setText("status", "stale-throw");
+        assert.equal(throwingEl.textContent, "alias-newer");
+        assert.equal(errors.length, 0);
+    }
+
+    // 2. addBrandedVoice(): re-entrant call inside createElement("option") aborts outer
+    //    without appending or colliding; re-entrant call inside appendChild() allocates
+    //    distinct IDs and preserves the newer selection; re-entrant selectBrandedVoice()
+    //    inside dropdown.value setter preserves the newer selection.
+    {
+        // 2a. Re-entrant inside createElement("option").
+        const dropdown = {
+            value: "",
+            children: [],
+            appendChild(child) {
+                this.children.push(child);
+                return child;
+            },
+        };
+        let reentered = false;
+        const { context } = loadApp({
+            document: {
+                getElementById: (id) => (id === "voice-dropdown" ? dropdown : null),
+                createElement() {
+                    if (!reentered) {
+                        reentered = true;
+                        assert.equal(context.addBrandedVoice("Newer", "NEW="), true);
+                    }
+                    return { value: "", textContent: "" };
+                },
+                querySelectorAll: () => [],
+                querySelector: () => null,
+            },
+        });
+        assert.equal(context.addBrandedVoice("Stale", "OLD="), false);
+        assert.equal(dropdown.value, "custom-1");
+        assert.equal(context.AppState.customVoiceBase64, "NEW=");
+        assert.deepEqual(
+            dropdown.children.map((c) => c.value),
+            ["custom-1"]
+        );
+        assert.equal(context.BrandedVoices.size, 1);
+        assert.equal(context.BrandedVoices.get("custom-1"), "NEW=");
+    }
+
+    {
+        // 2b. Re-entrant inside appendChild(): distinct IDs and newer selection kept.
+        let reentered = false;
+        const dropdown = {
+            value: "",
+            children: [],
+            appendChild(child) {
+                if (!reentered) {
+                    reentered = true;
+                    assert.equal(context.addBrandedVoice("Newer", "NEW="), true);
+                }
+                this.children.push(child);
+                return child;
+            },
+        };
+        const { context } = loadApp({
+            document: {
+                getElementById: (id) => (id === "voice-dropdown" ? dropdown : null),
+                createElement: () => ({ value: "", textContent: "" }),
+                querySelectorAll: () => [],
+                querySelector: () => null,
+            },
+        });
+        assert.equal(context.addBrandedVoice("Stale", "OLD="), true);
+        assert.equal(dropdown.value, "custom-2");
+        assert.equal(context.AppState.customVoiceBase64, "NEW=");
+        assert.deepEqual(
+            dropdown.children.map((c) => c.value),
+            ["custom-2", "custom-1"]
+        );
+        assert.equal(context.BrandedVoices.size, 2);
+        assert.equal(context.BrandedVoices.get("custom-2"), "NEW=");
+        assert.equal(context.BrandedVoices.get("custom-1"), "OLD=");
+    }
+
+    {
+        // 2c. Re-entrant selectBrandedVoice() inside dropdown.value setter keeps newer selection.
+        let reentered = false;
+        let currentValue = "";
+        const dropdown = {
+            children: [],
+            get value() {
+                return currentValue;
+            },
+            set value(v) {
+                currentValue = v;
+                if (!reentered && v === "custom-2") {
+                    reentered = true;
+                    currentValue = "custom-1";
+                    context.selectBrandedVoice("custom-1");
+                }
+            },
+            appendChild(child) {
+                this.children.push(child);
+                return child;
+            },
+        };
+        const { context } = loadApp({
+            document: {
+                getElementById: (id) => (id === "voice-dropdown" ? dropdown : null),
+                createElement: () => ({ value: "", textContent: "" }),
+                querySelectorAll: () => [],
+                querySelector: () => null,
+            },
+        });
+        context.BrandedVoices.set("custom-1", "KEEP=");
+        assert.equal(context.addBrandedVoice("Outer", "OUTER="), true);
+        assert.equal(reentered, true);
+        assert.equal(dropdown.value, "custom-1");
+        assert.equal(context.AppState.customVoiceBase64, "KEEP=");
+    }
+
+    {
+        // 2d. handleAudioFileInputChange() superseded inside addBrandedVoice() appendChild
+        //     skips stale #fileName update and success modal.
+        let reentered = false;
+        const fileNameEl = { textContent: "keep-name" };
+        const dropdown = {
+            value: "",
+            children: [],
+            appendChild(child) {
+                if (!reentered) {
+                    reentered = true;
+                    context.addBrandedVoice("Newer", "NEW=");
+                }
+                this.children.push(child);
+                return child;
+            },
+        };
+        const modals = [];
+        class FakeOfflineAudioContext {
+            constructor(_c, l, sr) {
+                this.length = l;
+                this.sampleRate = sr;
+                this.destination = {};
+            }
+            decodeAudioData() {
+                return Promise.resolve({
+                    duration: 12,
+                    numberOfChannels: 1,
+                    length: 24000 * 12,
+                    sampleRate: 24000,
+                    getChannelData: () => new Float32Array(24000 * 12),
+                });
+            }
+            createBufferSource() {
+                return { buffer: null, connect() {}, start() {} };
+            }
+            async startRendering() {
+                return {
+                    numberOfChannels: 1,
+                    length: 24000 * 12,
+                    sampleRate: 24000,
+                    getChannelData: () => new Float32Array(24000 * 12),
+                };
+            }
+        }
+        class FakeFileReader {
+            readAsDataURL() {
+                this.result = "data:audio/wav;base64,UklGRg==";
+                if (this.onload) this.onload();
+            }
+        }
+        const { context } = loadApp({
+            OfflineAudioContext: FakeOfflineAudioContext,
+            FileReader: FakeFileReader,
+            document: {
+                getElementById(id) {
+                    if (id === "voice-dropdown") return dropdown;
+                    if (id === "fileName") return fileNameEl;
+                    return null;
+                },
+                createElement: () => ({ value: "", textContent: "" }),
+                querySelectorAll: () => [],
+                querySelector: () => null,
+            },
+        });
+        context.AppUI.showModal = (msg) => modals.push(msg);
+        await context.handleAudioFileInputChange({
+            target: {
+                files: [{ name: "stale.wav", size: 100, arrayBuffer: async () => new ArrayBuffer(16) }],
+                value: "stale.wav",
+            },
+        });
+        assert.equal(reentered, true);
+        assert.equal(fileNameEl.textContent, "keep-name");
+        assert.deepEqual(modals, []);
+        assert.equal(context.AppState.customVoiceBase64, "NEW=");
+    }
+
+    // 3. addMessageToChat(): re-entrant endSession() in createElement("p"),
+    //    isScrolledToBottom(), or line.textContent setter aborts without appending.
+    for (const point of ["createElement", "scrollHeight", "textContent"]) {
+        let reentered = false;
+        let scrollTopWrites = 0;
+        const chat = {
+            children: [],
+            get scrollHeight() {
+                if (point === "scrollHeight" && !reentered) {
+                    reentered = true;
+                    context.endSession();
+                }
+                return 100;
+            },
+            clientHeight: 100,
+            _scrollTop: 0,
+            get scrollTop() {
+                return this._scrollTop;
+            },
+            set scrollTop(v) {
+                scrollTopWrites++;
+                this._scrollTop = v;
+            },
+            appendChild(child) {
+                this.children.push(child);
+                return child;
+            },
+        };
+        const { context } = loadApp({
+            document: {
+                getElementById: (id) => (id === "text-chat" ? chat : null),
+                createElement() {
+                    if (point === "createElement" && !reentered) {
+                        reentered = true;
+                        context.endSession();
+                    }
+                    return {
+                        className: "",
+                        _text: "",
+                        get textContent() {
+                            return this._text;
+                        },
+                        set textContent(v) {
+                            if (point === "textContent" && !reentered) {
+                                reentered = true;
+                                context.endSession();
+                            }
+                            this._text = v;
+                        },
+                    };
+                },
+                querySelectorAll: () => [],
+                querySelector: () => null,
+            },
+        });
+        const line = context.addMessageToChat("stale msg", "model");
+        assert.equal(reentered, true, `addMessageToChat ${point}: re-entered`);
+        assert.equal(line, null, `addMessageToChat ${point}: returned null`);
+        assert.equal(chat.children.length, 0, `addMessageToChat ${point}: skipped append`);
+        assert.equal(scrollTopWrites, 0, `addMessageToChat ${point}: skipped scroll`);
+    }
+});
+
+test("upload error-modal catch paths and setUserTurnActive() re-check ownership across re-entrant callbacks", async () => {
+    const makeReenteringError = (onMessageRead) => {
+        const err = {};
+        Object.defineProperty(err, "message", {
+            get() {
+                onMessageRead();
+                return "stale boom";
+            },
+        });
+        return err;
+    };
+
+    // 1. handleAvatarFileInputChange() catch: re-entrant useStockAvatar() inside errorReason()
+    //    suppresses the stale error modal; also re-entrant useStockAvatar() inside
+    //    document.getElementById("avatarName") during setAvatarImage() preserves stock label.
+    {
+        const modals = [];
+        const { context } = loadApp();
+        context.AppUI.showModal = (msg) => modals.push(msg);
+        const badFile = {
+            name: "bad.png",
+            get type() {
+                throw makeReenteringError(() => context.useStockAvatar());
+            },
+        };
+        await context.handleAvatarFileInputChange({ target: { files: [badFile], value: "bad.png" } });
+        assert.deepEqual(modals, []);
+    }
+
+    {
+        const avatarNameEl = { textContent: "" };
+        const avatarStockLinkEl = { hidden: true };
+        let reentered = false;
+        class FakeFileReader {
+            readAsDataURL() {
+                this.result = "data:image/png;base64,AAAA";
+                if (this.onload) this.onload();
+            }
+        }
+        const { context } = loadApp({
+            FileReader: FakeFileReader,
+            document: {
+                getElementById(id) {
+                    if (id === "avatarName") {
+                        if (!reentered) {
+                            reentered = true;
+                            context.useStockAvatar();
+                        }
+                        return avatarNameEl;
+                    }
+                    if (id === "avatarStockLink") return avatarStockLinkEl;
+                    return null;
+                },
+                querySelectorAll: () => [],
+                querySelector: () => null,
+            },
+        });
+        await context.handleAvatarFileInputChange({
+            target: {
+                files: [{ name: "custom.png", type: "image/png", size: 16 }],
+                value: "custom.png",
+            },
+        });
+        assert.equal(reentered, true);
+        assert.equal(avatarNameEl.textContent, "Avatar: Piper (stock)");
+        assert.equal(avatarStockLinkEl.hidden, true);
+    }
+
+    // 2. useSampleAvatar() catch: re-entrant useStockAvatar() inside errorReason() suppresses modal.
+    {
+        const modals = [];
+        const { context } = loadApp({
+            fetch: async () => {
+                throw makeReenteringError(() => context.useStockAvatar());
+            },
+        });
+        context.AppUI.showModal = (msg) => modals.push(msg);
+        await context.useSampleAvatar();
+        assert.deepEqual(modals, []);
+    }
+
+    // 3. handleAudioFileInputChange() catch: re-entrant selectBrandedVoice() or addBrandedVoice()
+    //    inside errorReason() suppresses the stale error modal.
+    for (const action of ["selectBrandedVoice", "addBrandedVoice"]) {
+        const modals = [];
+        const dropdown = { value: "", children: [], appendChild(c) { this.children.push(c); return c; } };
+        const { context } = loadApp({
+            document: {
+                getElementById: (id) => (id === "voice-dropdown" ? dropdown : null),
+                createElement: () => ({ value: "", textContent: "" }),
+                querySelectorAll: () => [],
+                querySelector: () => null,
+            },
+        });
+        context.AppUI.showModal = (msg) => modals.push(msg);
+        const badAudio = {
+            name: "bad.wav",
+            get size() {
+                throw makeReenteringError(() => {
+                    if (action === "selectBrandedVoice") {
+                        context.selectBrandedVoice("");
+                    } else {
+                        context.addBrandedVoice("Newer", "NEW=");
+                    }
+                });
+            },
+        };
+        await context.handleAudioFileInputChange({ target: { files: [badAudio], value: "bad.wav" } });
+        assert.deepEqual(modals, [], `handleAudioFileInputChange ${action}: suppressed stale modal`);
+    }
+
+    // 4. handleFcFileInputChange() catch & file.text().catch(): re-entrant
+    //    removeFunctionDeclarations() inside errorReason() suppresses stale modal.
+    for (const where of ["size", "textReject"]) {
+        const modals = [];
+        const { context } = loadApp();
+        context.AppUI.showModal = (msg) => modals.push(msg);
+        const badFc =
+            where === "size"
+                ? {
+                      name: "bad.json",
+                      get size() {
+                          throw makeReenteringError(() => context.removeFunctionDeclarations());
+                      },
+                  }
+                : {
+                      name: "bad.json",
+                      size: 16,
+                      text: () => Promise.reject(makeReenteringError(() => context.removeFunctionDeclarations())),
+                  };
+        await context.handleFcFileInputChange({ target: { files: [badFc], value: "bad.json" } });
+        assert.deepEqual(modals, [], `handleFcFileInputChange ${where}: suppressed stale modal`);
+    }
+
+    // 5. setUserTurnActive(): re-entrant endSession(), setUserTurnActive(false), or
+    //    AppUI.setText("turnBtn", ...) inside document.getElementById("turnBtn") keeps newer label.
+    for (const mode of ["endSession", "setUserTurnActive", "setText"]) {
+        const turnBtn = { id: "turnBtn", textContent: "Start speaking" };
+        let reentered = false;
+        const { context } = loadApp({
+            document: {
+                getElementById(id) {
+                    if (id === "turnBtn" && !reentered) {
+                        reentered = true;
+                        if (mode === "endSession") context.endSession();
+                        else if (mode === "setUserTurnActive") context.setUserTurnActive(false);
+                        else context.AppUI.setText("turnBtn", "Custom label");
+                    }
+                    return id === "turnBtn" ? turnBtn : null;
+                },
+                querySelectorAll: () => [],
+                querySelector: () => null,
+            },
+        });
+        context.setUserTurnActive(true);
+        assert.equal(reentered, true, `setUserTurnActive ${mode}: re-entered`);
+        if (mode === "setText") {
+            assert.equal(turnBtn.textContent, "Custom label");
+        } else {
+            assert.equal(turnBtn.textContent, "Start speaking");
+            assert.equal(context.AppState.userTurnActive, false);
+        }
+    }
+});

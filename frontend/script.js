@@ -35,6 +35,24 @@ const AppConfig = {
  * }} FormControl
  */
 
+let hiddenUpdateCounter = 0;
+/** @type {Map<unknown, number>} */
+const activeHiddenUpdateById = new Map();
+/** @type {WeakMap<object, number>} */
+const hiddenGenerationByElement = new WeakMap();
+
+let disabledUpdateCounter = 0;
+/** @type {Map<unknown, number>} */
+const activeDisabledUpdateById = new Map();
+/** @type {WeakMap<object, number>} */
+const disabledGenerationByElement = new WeakMap();
+
+let textUpdateCounter = 0;
+/** @type {Map<unknown, number>} */
+const activeTextUpdateById = new Map();
+/** @type {WeakMap<object, number>} */
+const textGenerationByElement = new WeakMap();
+
 let selectDisabledCounter = 0;
 /** @type {Map<unknown, number>} */
 const activeSelectDisabledById = new Map();
@@ -48,6 +66,114 @@ const activeButtonWithIconById = new Map();
 const buttonWithIconGenerationByElement = new WeakMap();
 
 let showModalGeneration = 0;
+
+/**
+ * Updates `#id.hidden` unless superseded by a re-entrant update on the same ID
+ * or element, or by an optional caller ownership predicate.
+ * @param {typeof AppUI} ui
+ * @param {string} id
+ * @param {boolean} hidden
+ * @param {(() => boolean) | undefined} [isCallerOwned]
+ */
+function setOwnedHidden(ui, id, hidden, isCallerOwned) {
+    const gen = ++hiddenUpdateCounter;
+    activeHiddenUpdateById.set(id, gen);
+    try {
+        if (isCallerOwned && !isCallerOwned()) return;
+        const el = ui.getElement(id);
+        if (!el || activeHiddenUpdateById.get(id) !== gen || (isCallerOwned && !isCallerOwned())) {
+            return;
+        }
+        const trackEl = typeof el === "object" || typeof el === "function";
+        if (trackEl) hiddenGenerationByElement.set(el, gen);
+        const isStillOwned = () =>
+            activeHiddenUpdateById.get(id) === gen &&
+            (!trackEl || hiddenGenerationByElement.get(el) === gen) &&
+            (!isCallerOwned || isCallerOwned());
+        try {
+            el.hidden = hidden;
+        } catch (error) {
+            if (!isStillOwned()) return;
+            console.error(`Failed to update hidden state for #${id}:`, error);
+        }
+    } finally {
+        if (activeHiddenUpdateById.get(id) === gen) {
+            activeHiddenUpdateById.delete(id);
+        }
+    }
+}
+
+/**
+ * Updates `#id.disabled` unless superseded by a re-entrant update on the same
+ * ID or element, or by an optional caller ownership predicate.
+ * @param {typeof AppUI} ui
+ * @param {string} id
+ * @param {boolean} disabled
+ * @param {(() => boolean) | undefined} [isCallerOwned]
+ */
+function setOwnedDisabled(ui, id, disabled, isCallerOwned) {
+    const gen = ++disabledUpdateCounter;
+    activeDisabledUpdateById.set(id, gen);
+    try {
+        if (isCallerOwned && !isCallerOwned()) return;
+        const el = ui.getControl(id);
+        if (!el || activeDisabledUpdateById.get(id) !== gen || (isCallerOwned && !isCallerOwned())) {
+            return;
+        }
+        const trackEl = typeof el === "object" || typeof el === "function";
+        if (trackEl) disabledGenerationByElement.set(el, gen);
+        const isStillOwned = () =>
+            activeDisabledUpdateById.get(id) === gen &&
+            (!trackEl || disabledGenerationByElement.get(el) === gen) &&
+            (!isCallerOwned || isCallerOwned());
+        try {
+            el.disabled = disabled;
+        } catch (error) {
+            if (!isStillOwned()) return;
+            console.error(`Failed to update disabled state for #${id}:`, error);
+        }
+    } finally {
+        if (activeDisabledUpdateById.get(id) === gen) {
+            activeDisabledUpdateById.delete(id);
+        }
+    }
+}
+
+/**
+ * Updates `#id.textContent` unless superseded by a re-entrant update on the
+ * same ID or element, or by an optional caller ownership predicate.
+ * @param {typeof AppUI} ui
+ * @param {string} id
+ * @param {string} text
+ * @param {(() => boolean) | undefined} [isCallerOwned]
+ */
+function setOwnedText(ui, id, text, isCallerOwned) {
+    const gen = ++textUpdateCounter;
+    activeTextUpdateById.set(id, gen);
+    try {
+        if (isCallerOwned && !isCallerOwned()) return;
+        const el = ui.getElement(id);
+        if (!el || activeTextUpdateById.get(id) !== gen || (isCallerOwned && !isCallerOwned())) {
+            return;
+        }
+        const trackEl = typeof el === "object" || typeof el === "function";
+        if (trackEl) textGenerationByElement.set(el, gen);
+        const isStillOwned = () =>
+            activeTextUpdateById.get(id) === gen &&
+            (!trackEl || textGenerationByElement.get(el) === gen) &&
+            (!isCallerOwned || isCallerOwned());
+        try {
+            el.textContent = text; // Secure against XSS
+        } catch (error) {
+            if (!isStillOwned()) return;
+            console.error(`Failed to update text for #${id}:`, error);
+        }
+    } finally {
+        if (activeTextUpdateById.get(id) === gen) {
+            activeTextUpdateById.delete(id);
+        }
+    }
+}
 
 const AppUI = {
     getElement(id) {
@@ -76,22 +202,10 @@ const AppUI = {
         }
     },
     setHidden(id, hidden) {
-        const el = this.getElement(id);
-        if (!el) return;
-        try {
-            el.hidden = hidden;
-        } catch (error) {
-            console.error(`Failed to update hidden state for #${id}:`, error);
-        }
+        setOwnedHidden(this, id, hidden);
     },
     setDisabled(id, disabled) {
-        const el = this.getControl(id);
-        if (!el) return;
-        try {
-            el.disabled = disabled;
-        } catch (error) {
-            console.error(`Failed to update disabled state for #${id}:`, error);
-        }
+        setOwnedDisabled(this, id, disabled);
     },
     /**
      * Disables a Material select and says so in aria-disabled, which axe
@@ -134,13 +248,7 @@ const AppUI = {
         }
     },
     setText(id, text) {
-        const el = this.getElement(id);
-        if (!el) return;
-        try {
-            el.textContent = text; // Secure against XSS
-        } catch (error) {
-            console.error(`Failed to update text for #${id}:`, error);
-        }
+        setOwnedText(this, id, text);
     },
     getValue(id, fallback = "") {
         const el = this.getControl(id);
@@ -1996,6 +2104,11 @@ function validateUploadSize(size, { maxBytes, kind, formatLimit, allowEmpty = fa
     }
 }
 
+let addBrandedVoiceGeneration = 0;
+let lastSelectedBrandedVoiceGen = 0;
+/** @type {Set<string>} */
+const pendingBrandedVoiceIds = new Set();
+
 /**
  * Adds a voice to the Branded Voice dropdown and selects it.
  * @param {unknown} name
@@ -2003,8 +2116,16 @@ function validateUploadSize(size, { maxBytes, kind, formatLimit, allowEmpty = fa
  * @returns {boolean} True when the voice was added to the dropdown and registered.
  */
 function addBrandedVoice(name, base64) {
+    const addGen = ++addBrandedVoiceGeneration;
+    const selectionGenAtStart = brandedVoiceSelectionGeneration;
+    const voiceRecordAtStart = snapshotAttempt("voiceAttempt");
+    const isOwnedBeforeBump = () =>
+        addBrandedVoiceGeneration === addGen &&
+        brandedVoiceSelectionGeneration === selectionGenAtStart &&
+        !isAttemptRecordSuperseded("voiceAttempt", voiceRecordAtStart);
+    if (!isOwnedBeforeBump()) return false;
     const dropdown = AppUI.getControl("voice-dropdown");
-    if (!dropdown) {
+    if (!dropdown || !isOwnedBeforeBump()) {
         return false;
     }
     /** @type {Document} */
@@ -2015,53 +2136,87 @@ function addBrandedVoice(name, base64) {
     let appendChild;
     try {
         const docCandidate = globalThis.document;
-        if (!docCandidate) return false;
+        if (!docCandidate || !isOwnedBeforeBump()) return false;
         const appendFn = dropdown.appendChild;
-        if (typeof appendFn !== "function") return false;
+        if (typeof appendFn !== "function" || !isOwnedBeforeBump()) return false;
         const createFn = docCandidate.createElement;
-        if (typeof createFn !== "function") return false;
+        if (typeof createFn !== "function" || !isOwnedBeforeBump()) return false;
         doc = docCandidate;
         createElement = createFn;
         appendChild = appendFn;
     } catch (error) {
+        if (!isOwnedBeforeBump()) return false;
         console.error("Could not add branded voice option:", error);
         return false;
     }
-    const id = `custom-${BrandedVoices.size + 1}`;
     let label;
     try {
         label = typeof name === "string" ? name : String(name ?? "");
     } catch {
         label = "";
     }
+    if (!isOwnedBeforeBump()) return false;
+    let id = "";
     try {
-        const option = /** @type {HTMLOptionElement | null} */ (createElement.call(doc, "option"));
-        if (!option || typeof option !== "object") return false;
-        option.value = id;
-        option.textContent = label;
-        appendChild.call(dropdown, option);
-    } catch (error) {
-        console.error("Could not add branded voice option:", error);
-        return false;
-    }
-    const bumped = bumpAttempt("voiceAttempt", "bump voiceAttempt"); // Supersedes voice files still being read.
-    const isVoiceSelectionSuperseded = () =>
-        bumped.attempt !== undefined
-            ? isAttemptSuperseded("voiceAttempt", bumped.attempt, bumped.count)
-            : AppStateAttemptCounts.voiceAttempt !== bumped.count;
-    BrandedVoices.set(id, typeof base64 === "string" ? base64 : "");
-    let selectedId = id;
-    try {
-        dropdown.value = id;
-    } catch {
-        // Keep the registered voice and sync selection from the dropdown's current value.
-        const currentValue = readProp(dropdown, "value");
-        selectedId = typeof currentValue === "string" ? currentValue : "";
-    }
-    if (!isVoiceSelectionSuperseded()) {
+        try {
+            const option = /** @type {HTMLOptionElement | null} */ (createElement.call(doc, "option"));
+            if (!option || typeof option !== "object" || !isOwnedBeforeBump()) return false;
+            let nextNum = BrandedVoices.size + 1;
+            while (BrandedVoices.has(`custom-${nextNum}`) || pendingBrandedVoiceIds.has(`custom-${nextNum}`)) {
+                nextNum += 1;
+            }
+            id = `custom-${nextNum}`;
+            pendingBrandedVoiceIds.add(id);
+            option.value = id;
+            if (!isOwnedBeforeBump()) return false;
+            option.textContent = label;
+            if (!isOwnedBeforeBump()) return false;
+            appendChild.call(dropdown, option);
+        } catch (error) {
+            if (!isOwnedBeforeBump()) return false;
+            console.error("Could not add branded voice option:", error);
+            return false;
+        }
+        const voiceData = typeof base64 === "string" ? base64 : "";
+        if (!isOwnedBeforeBump()) {
+            // The option is already appended under a unique ID; register its
+            // payload without clobbering the newer voice selection or attempt.
+            if (!BrandedVoices.has(id)) {
+                BrandedVoices.set(id, voiceData);
+            }
+            return true;
+        }
+        const bumped = bumpAttempt("voiceAttempt", "bump voiceAttempt"); // Supersedes voice files still being read.
+        const isStillOwnedAfterBump = () =>
+            addBrandedVoiceGeneration === addGen &&
+            brandedVoiceSelectionGeneration === selectionGenAtStart &&
+            !isAttemptRecordSuperseded("voiceAttempt", bumped);
+        BrandedVoices.set(id, voiceData);
+        if (!isStillOwnedAfterBump()) return true;
+        let selectedId = id;
+        try {
+            dropdown.value = id;
+        } catch {
+            if (!isStillOwnedAfterBump()) return true;
+            // Keep the registered voice and sync selection from the dropdown's current value.
+            const currentValue = readProp(dropdown, "value");
+            selectedId = typeof currentValue === "string" ? currentValue : "";
+        }
+        if (!isStillOwnedAfterBump()) return true;
         selectBrandedVoice(selectedId);
+        if (
+            addBrandedVoiceGeneration === addGen &&
+            brandedVoiceSelectionGeneration === selectionGenAtStart + 1 &&
+            !isAttemptRecordSuperseded("voiceAttempt", bumped)
+        ) {
+            lastSelectedBrandedVoiceGen = addGen;
+        }
+        return true;
+    } finally {
+        if (id) {
+            pendingBrandedVoiceIds.delete(id);
+        }
     }
-    return true;
 }
 
 let brandedVoiceSelectionGeneration = 0;
@@ -2104,10 +2259,11 @@ async function setAvatarImage(blob, name, attempt, attemptCount = AppStateAttemp
         throw new Error("the image is empty.");
     }
     setAppState("customAvatar", { image: base64, mimeType });
-    if (isAttemptSuperseded("avatarAttempt", attempt, attemptCount)) return;
-    AppUI.setText("avatarName", `Avatar: ${name}`);
-    if (isAttemptSuperseded("avatarAttempt", attempt, attemptCount)) return;
-    AppUI.setHidden("avatarStockLink", false);
+    const isAvatarOwned = () => !isAttemptSuperseded("avatarAttempt", attempt, attemptCount);
+    if (!isAvatarOwned()) return;
+    setOwnedText(AppUI, "avatarName", `Avatar: ${name}`, isAvatarOwned);
+    if (!isAvatarOwned()) return;
+    setOwnedHidden(AppUI, "avatarStockLink", false, isAvatarOwned);
 }
 
 /**
@@ -2154,23 +2310,35 @@ async function handleAvatarFileInputChange(event) {
     const file = takeSelectedFile(event);
     if (!file) return;
     const fileName = safeFileName(file);
+    const expectedCount = AppStateAttemptCounts.avatarAttempt + 1;
     let attempt = 0;
     let attemptCount = 0;
     let hasAttempt = false;
+    const isCatchSuperseded = () =>
+        hasAttempt
+            ? isAttemptSuperseded("avatarAttempt", attempt, attemptCount)
+            : AppStateAttemptCounts.avatarAttempt !== expectedCount;
     try {
         ({ attempt, count: attemptCount } = nextAttempt("avatarAttempt"));
         hasAttempt = true;
         await setAvatarImage(file, fileName, attempt, attemptCount);
     } catch (error) {
-        if (hasAttempt && isAttemptSuperseded("avatarAttempt", attempt, attemptCount)) return;
-        AppUI.showModal(`Could not use "${fileName}" as the avatar: ${errorReason(error)}`);
+        if (isCatchSuperseded()) return;
+        const reason = errorReason(error);
+        if (isCatchSuperseded()) return;
+        AppUI.showModal(`Could not use "${fileName}" as the avatar: ${reason}`);
     }
 }
 
 async function useSampleAvatar() {
+    const expectedCount = AppStateAttemptCounts.avatarAttempt + 1;
     let attempt = 0;
     let attemptCount = 0;
     let hasAttempt = false;
+    const isCatchSuperseded = () =>
+        hasAttempt
+            ? isAttemptSuperseded("avatarAttempt", attempt, attemptCount)
+            : AppStateAttemptCounts.avatarAttempt !== expectedCount;
     try {
         ({ attempt, count: attemptCount } = nextAttempt("avatarAttempt"));
         hasAttempt = true;
@@ -2182,47 +2350,37 @@ async function useSampleAvatar() {
         if (isAttemptStale("avatarAttempt", attempt, attemptCount)) return;
         await setAvatarImage(blob, "sample image", attempt, attemptCount);
     } catch (error) {
-        if (hasAttempt && isAttemptSuperseded("avatarAttempt", attempt, attemptCount)) return;
-        AppUI.showModal(`Could not load the sample avatar image: ${errorReason(error)}`);
+        if (isCatchSuperseded()) return;
+        const reason = errorReason(error);
+        if (isCatchSuperseded()) return;
+        AppUI.showModal(`Could not load the sample avatar image: ${reason}`);
     }
 }
 
 function useStockAvatar() {
     const bumped = bumpAttempt("avatarAttempt", "bump avatarAttempt");
     const isSuperseded = () => isAttemptRecordSuperseded("avatarAttempt", bumped);
+    const isOwned = () => !isSuperseded();
     if (isSuperseded()) return;
     writeAppStateWithFallback("customAvatar", { image: "", mimeType: "image/png" }, "clear customAvatar");
     if (isSuperseded()) return;
-    const avatarNameEl = AppUI.getElement("avatarName");
+    setOwnedText(AppUI, "avatarName", "Avatar: Piper (stock)", isOwned);
     if (isSuperseded()) return;
-    if (avatarNameEl) {
-        try {
-            avatarNameEl.textContent = "Avatar: Piper (stock)";
-        } catch (error) {
-            if (isSuperseded()) return;
-            console.error("Failed to update text for #avatarName:", error);
-        }
-        if (isSuperseded()) return;
-    }
-    const avatarStockLinkEl = AppUI.getElement("avatarStockLink");
-    if (isSuperseded()) return;
-    if (avatarStockLinkEl) {
-        try {
-            avatarStockLinkEl.hidden = true;
-        } catch (error) {
-            if (isSuperseded()) return;
-            console.error("Failed to update hidden state for #avatarStockLink:", error);
-        }
-    }
+    setOwnedHidden(AppUI, "avatarStockLink", true, isOwned);
 }
 
 async function handleAudioFileInputChange(event) {
     const file = takeSelectedFile(event);
     if (!file) return;
     const fileName = safeFileName(file);
+    const expectedCount = AppStateAttemptCounts.voiceAttempt + 1;
     let attempt = 0;
     let attemptCount = 0;
     let hasAttempt = false;
+    const isCatchSuperseded = () =>
+        hasAttempt
+            ? isAttemptSuperseded("voiceAttempt", attempt, attemptCount)
+            : AppStateAttemptCounts.voiceAttempt !== expectedCount;
 
     try {
         ({ attempt, count: attemptCount } = nextAttempt("voiceAttempt"));
@@ -2238,12 +2396,19 @@ async function handleAudioFileInputChange(event) {
         const { base64, durationS } = await toVoiceSample(buffer);
         if (isAttemptStale("voiceAttempt", attempt, attemptCount)) return;
         const expectedVoiceCount = attemptCount + 1;
+        const expectedAddGen = addBrandedVoiceGeneration + 1;
         if (!addBrandedVoice(fileName, base64)) {
             throw new Error("the voice menu is unavailable.");
         }
         const voiceBump = AppStateAttemptLastBumped.voiceAttempt;
         const postAttempt = voiceBump && voiceBump.count === expectedVoiceCount ? voiceBump.attempt : undefined;
         const isVoiceUploadSuperseded = () => {
+            if (
+                addBrandedVoiceGeneration !== expectedAddGen ||
+                lastSelectedBrandedVoiceGen !== expectedAddGen
+            ) {
+                return true;
+            }
             if (AppStateAttemptCounts.voiceAttempt !== expectedVoiceCount) return true;
             if (postAttempt !== undefined) {
                 if (postAttempt !== attempt + 1) return true;
@@ -2252,7 +2417,7 @@ async function handleAudioFileInputChange(event) {
             return false;
         };
         if (isVoiceUploadSuperseded()) return;
-        AppUI.setText("fileName", `File: ${fileName} (${durationS.toFixed(1)} s)`);
+        setOwnedText(AppUI, "fileName", `File: ${fileName} (${durationS.toFixed(1)} s)`, () => !isVoiceUploadSuperseded());
         if (isVoiceUploadSuperseded()) return;
         AppUI.showModal(
             durationS < MIN_VOICE_SAMPLE_S
@@ -2262,8 +2427,18 @@ async function handleAudioFileInputChange(event) {
         );
     } catch (error) {
         console.error("Could not read voice sample:", error);
-        if (hasAttempt && isAttemptSuperseded("voiceAttempt", attempt, attemptCount)) return;
-        AppUI.showModal(`Could not use "${fileName}" as a voice sample: ${errorReason(error)}`);
+        if (isCatchSuperseded()) return;
+        const selectionGenBeforeReason = brandedVoiceSelectionGeneration;
+        const addGenBeforeReason = addBrandedVoiceGeneration;
+        const reason = errorReason(error);
+        if (
+            isCatchSuperseded() ||
+            brandedVoiceSelectionGeneration !== selectionGenBeforeReason ||
+            addBrandedVoiceGeneration !== addGenBeforeReason
+        ) {
+            return;
+        }
+        AppUI.showModal(`Could not use "${fileName}" as a voice sample: ${reason}`);
     }
 }
 
@@ -2271,9 +2446,14 @@ async function handleFcFileInputChange(event) {
     const file = takeSelectedFile(event);
     if (!file) return;
     const fileName = safeFileName(file);
+    const expectedCount = AppStateAttemptCounts.fcAttempt + 1;
     let attempt = 0;
     let attemptCount = 0;
     let hasAttempt = false;
+    const isCatchSuperseded = () =>
+        hasAttempt
+            ? isAttemptSuperseded("fcAttempt", attempt, attemptCount)
+            : AppStateAttemptCounts.fcAttempt !== expectedCount;
 
     try {
         ({ attempt, count: attemptCount } = nextAttempt("fcAttempt"));
@@ -2288,7 +2468,10 @@ async function handleFcFileInputChange(event) {
         // Rejects if the file was moved or changed since it was picked. The
         // browsers' messages ("The operation was aborted.") don't say that.
         const text = await file.text().catch((error) => {
-            throw new Error(`the file can't be read (${errorReason(error)})`);
+            if (isAttemptSuperseded("fcAttempt", attempt, attemptCount)) return "";
+            const reason = errorReason(error);
+            if (isAttemptSuperseded("fcAttempt", attempt, attemptCount)) return "";
+            throw new Error(`the file can't be read (${reason})`);
         });
         if (isAttemptStale("fcAttempt", attempt, attemptCount)) return;
         const rawDeclarations = GeminiLiveAPI.toFunctionDeclarations(JSON.parse(text));
@@ -2326,49 +2509,35 @@ async function handleFcFileInputChange(event) {
         }
         if (isAttemptStale("fcAttempt", attempt, attemptCount)) return;
         setAppState("functionCallDefinition", declarations);
-        if (isAttemptSuperseded("fcAttempt", attempt, attemptCount)) return;
+        const isFcOwned = () => !isAttemptSuperseded("fcAttempt", attempt, attemptCount);
+        if (!isFcOwned()) return;
         const names = declarationNames.join(", ");
-        AppUI.setText("fcFileName", `File: ${fileName} (${names})`);
-        if (isAttemptSuperseded("fcAttempt", attempt, attemptCount)) return;
-        AppUI.setHidden("fcRemove", false);
-        if (isAttemptSuperseded("fcAttempt", attempt, attemptCount)) return;
+        setOwnedText(AppUI, "fcFileName", `File: ${fileName} (${names})`, isFcOwned);
+        if (!isFcOwned()) return;
+        setOwnedHidden(AppUI, "fcRemove", false, isFcOwned);
+        if (!isFcOwned()) return;
         AppUI.showModal(
             `Loaded ${declarations.length} function declaration(s) from "${fileName}". ` +
             "They apply from the next connection."
         );
     } catch (error) {
-        if (hasAttempt && isAttemptSuperseded("fcAttempt", attempt, attemptCount)) return;
-        AppUI.showModal(`Could not use "${fileName}": ${errorReason(error)}`);
+        if (isCatchSuperseded()) return;
+        const reason = errorReason(error);
+        if (isCatchSuperseded()) return;
+        AppUI.showModal(`Could not use "${fileName}": ${reason}`);
     }
 }
 
 function removeFunctionDeclarations() {
     const bumped = bumpAttempt("fcAttempt", "bump fcAttempt");
     const isSuperseded = () => isAttemptRecordSuperseded("fcAttempt", bumped);
+    const isOwned = () => !isSuperseded();
     if (isSuperseded()) return;
     writeAppStateWithFallback("functionCallDefinition", null, "clear functionCallDefinition");
     if (isSuperseded()) return;
-    const fcFileNameEl = AppUI.getElement("fcFileName");
+    setOwnedText(AppUI, "fcFileName", "", isOwned);
     if (isSuperseded()) return;
-    if (fcFileNameEl) {
-        try {
-            fcFileNameEl.textContent = "";
-        } catch (error) {
-            if (isSuperseded()) return;
-            console.error("Failed to update text for #fcFileName:", error);
-        }
-        if (isSuperseded()) return;
-    }
-    const fcRemoveEl = AppUI.getElement("fcRemove");
-    if (isSuperseded()) return;
-    if (fcRemoveEl) {
-        try {
-            fcRemoveEl.hidden = true;
-        } catch (error) {
-            if (isSuperseded()) return;
-            console.error("Failed to update hidden state for #fcRemove:", error);
-        }
-    }
+    setOwnedHidden(AppUI, "fcRemove", true, isOwned);
 }
 
 /** @returns {FormControl[]} */
@@ -3901,8 +4070,15 @@ let chatAppendGeneration = 0;
  * @returns {HTMLElement|null} The new line.
  */
 function addMessageToChat(text, kind = "system", dom) {
+    const sessionAtStart = endSessionCount;
+    const connectAtStart = connectAttempt;
+    const resumeAtStart = resumeAttempt;
+    const isSameSession = () =>
+        endSessionCount === sessionAtStart &&
+        connectAttempt === connectAtStart &&
+        resumeAttempt === resumeAtStart;
     const textChat = AppUI.getElement("text-chat");
-    if (!textChat) return null;
+    if (!textChat || !isSameSession()) return null;
 
     /** @type {Document} */
     let doc;
@@ -3912,41 +4088,50 @@ function addMessageToChat(text, kind = "system", dom) {
     let appendChild;
     try {
         const appendFn = textChat.appendChild;
-        if (typeof appendFn !== "function") return null;
+        if (!isSameSession() || typeof appendFn !== "function") return null;
         const domDoc = dom ? dom.doc : null;
+        if (!isSameSession()) return null;
         const domCreateFn = dom && domDoc ? dom.createElement : null;
+        if (!isSameSession()) return null;
         if (domDoc && typeof domCreateFn === "function") {
             doc = domDoc;
             createElement = domCreateFn;
         } else {
             const candidateDoc = globalThis.document;
-            if (!candidateDoc) return null;
+            if (!isSameSession() || !candidateDoc) return null;
             const createFn = candidateDoc.createElement;
-            if (typeof createFn !== "function") return null;
+            if (!isSameSession() || typeof createFn !== "function") return null;
             doc = candidateDoc;
             createElement = createFn;
         }
         appendChild = appendFn;
     } catch (error) {
+        if (!isSameSession()) return null;
         console.error("Failed to append chat message:", error);
         return null;
     }
 
     const atBottom = isScrolledToBottom(textChat);
+    if (!isSameSession()) return null;
     /** @type {HTMLElement | null} */
     let line;
     try {
         line = createElement.call(doc, "p");
-        if (!line) return null;
-        line.className = `chat-line chat-${kind}`;
+        if (!line || !isSameSession()) return null;
+        const lineClass = `chat-line chat-${kind}`;
+        if (!isSameSession()) return null;
+        line.className = lineClass;
+        if (!isSameSession()) return null;
         line.textContent = text; // Secure against XSS
+        if (!isSameSession()) return null;
         chatAppendGeneration++;
         appendChild.call(textChat, line);
     } catch (error) {
+        if (!isSameSession()) return null;
         console.error("Failed to append chat message:", error);
         return null;
     }
-    if (atBottom) {
+    if (atBottom && isSameSession()) {
         scrollToBottom(textChat);
     }
     return line;
@@ -4926,11 +5111,19 @@ let userTurnStateGeneration = 0;
 // With automatic activity detection disabled, the server only knows where a
 // spoken turn starts and ends from activity_start/activity_end messages.
 function setUserTurnActive(active) {
+    const isActive = Boolean(active);
     const sessionAtStart = endSessionCount;
+    const connectAtStart = connectAttempt;
+    const resumeAtStart = resumeAttempt;
     const turnGen = ++userTurnStateGeneration;
-    writeAppStateWithFallback("userTurnActive", Boolean(active), "set userTurnActive");
-    if (endSessionCount !== sessionAtStart || userTurnStateGeneration !== turnGen) return;
-    AppUI.setText("turnBtn", active ? "Done speaking" : "Start speaking");
+    const isStillOwned = () =>
+        endSessionCount === sessionAtStart &&
+        connectAttempt === connectAtStart &&
+        resumeAttempt === resumeAtStart &&
+        userTurnStateGeneration === turnGen;
+    writeAppStateWithFallback("userTurnActive", isActive, "set userTurnActive");
+    if (!isStillOwned()) return;
+    setOwnedText(AppUI, "turnBtn", isActive ? "Done speaking" : "Start speaking", isStillOwned);
 }
 
 let turnStartCancelGeneration = 0;
