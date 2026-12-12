@@ -641,15 +641,20 @@ function runWithErrorHandler(fn, onError) {
  * Reads and calls a user-provided callback property on `receiver`, ignoring
  * non-function overrides and catching throwing getters, synchronous throws, or
  * rejected promises so callback failures cannot break cleanup or emit unhandled
- * rejections.
+ * rejections. When `canInvoke` is supplied, re-checks it after reading the
+ * property so a re-entrant lifecycle change inside the getter aborts invocation.
  * @param {object} receiver
  * @param {string} propertyName
+ * @param {(() => boolean) | null} canInvoke
  * @param {...*} args
  */
-function invokeApiCallback(receiver, propertyName, ...args) {
+function invokeApiCallbackIf(receiver, propertyName, canInvoke, ...args) {
     runWithErrorHandler(
         () => {
             const callback = /** @type {Record<string, unknown>} */ (receiver)[propertyName];
+            if (typeof canInvoke === "function" && !canInvoke()) {
+                return undefined;
+            }
             if (typeof callback === "function") {
                 return callback.apply(receiver, args);
             }
@@ -659,6 +664,19 @@ function invokeApiCallback(receiver, propertyName, ...args) {
             console.error(`Error in ${propertyName} callback:`, error);
         }
     );
+}
+
+/**
+ * Reads and calls a user-provided callback property on `receiver`, ignoring
+ * non-function overrides and catching throwing getters, synchronous throws, or
+ * rejected promises so callback failures cannot break cleanup or emit unhandled
+ * rejections.
+ * @param {object} receiver
+ * @param {string} propertyName
+ * @param {...*} args
+ */
+function invokeApiCallback(receiver, propertyName, ...args) {
+    invokeApiCallbackIf(receiver, propertyName, null, ...args);
 }
 
 /**
@@ -2209,7 +2227,22 @@ class GeminiLiveAPI {
      * @param {string} message
      */
     _reportError(message) {
-        invokeApiCallback(this, "onErrorMessage", message);
+        const startBefore = getApiCounter(sessionStartCounts, this);
+        const teardownBefore = getApiCounter(sessionTeardownCounts, this);
+        const disconnectBefore = getApiCounter(disconnectCounts, this);
+        const cancelBefore = getApiCounter(cancelPrepareCounts, this);
+        const prepareBefore = getApiCounter(prepareAttemptCounts, this);
+        const setupWsBefore = getApiCounter(setupWsAttemptCounts, this);
+        const wsCloseBefore = getApiCounter(wsCloseCounts, this);
+        const isSuperseded = () =>
+            getApiCounter(sessionStartCounts, this) !== startBefore ||
+            getApiCounter(sessionTeardownCounts, this) !== teardownBefore ||
+            getApiCounter(disconnectCounts, this) !== disconnectBefore ||
+            getApiCounter(cancelPrepareCounts, this) !== cancelBefore ||
+            getApiCounter(prepareAttemptCounts, this) !== prepareBefore ||
+            getApiCounter(setupWsAttemptCounts, this) !== setupWsBefore ||
+            getApiCounter(wsCloseCounts, this) !== wsCloseBefore;
+        invokeApiCallbackIf(this, "onErrorMessage", () => !isSuperseded(), message);
     }
 
     /**
@@ -2219,7 +2252,26 @@ class GeminiLiveAPI {
      * @param {string} message
      */
     _reportIdleTimeout(message) {
-        invokeApiCallback(this, "onIdleTimeout", message);
+        const startBefore = getApiCounter(sessionStartCounts, this);
+        const teardownBefore = getApiCounter(sessionTeardownCounts, this);
+        const disconnectBefore = getApiCounter(disconnectCounts, this);
+        const cancelBefore = getApiCounter(cancelPrepareCounts, this);
+        const prepareBefore = getApiCounter(prepareAttemptCounts, this);
+        const setupWsBefore = getApiCounter(setupWsAttemptCounts, this);
+        const wsCloseBefore = getApiCounter(wsCloseCounts, this);
+        const idleStartBefore = getApiCounter(idleTimerStartCounts, this);
+        const idleClearBefore = getApiCounter(idleTimerClearCounts, this);
+        const isSuperseded = () =>
+            getApiCounter(sessionStartCounts, this) !== startBefore ||
+            getApiCounter(sessionTeardownCounts, this) !== teardownBefore ||
+            getApiCounter(disconnectCounts, this) !== disconnectBefore ||
+            getApiCounter(cancelPrepareCounts, this) !== cancelBefore ||
+            getApiCounter(prepareAttemptCounts, this) !== prepareBefore ||
+            getApiCounter(setupWsAttemptCounts, this) !== setupWsBefore ||
+            getApiCounter(wsCloseCounts, this) !== wsCloseBefore ||
+            getApiCounter(idleTimerStartCounts, this) !== idleStartBefore ||
+            getApiCounter(idleTimerClearCounts, this) !== idleClearBefore;
+        invokeApiCallbackIf(this, "onIdleTimeout", () => !isSuperseded(), message);
     }
 
     /**
@@ -2388,6 +2440,7 @@ class GeminiLiveAPI {
     async connect() {
         const startGen = bumpApiCounter(sessionStartCounts, this);
         const teardownAtEntry = getApiCounter(sessionTeardownCounts, this);
+        const disconnectAtEntry = getApiCounter(disconnectCounts, this);
         const cancelAtEntry = getApiCounter(cancelPrepareCounts, this);
         const setupWsAtEntry = getApiCounter(setupWsAttemptCounts, this);
         const prepareAtEntry = getApiCounter(prepareAttemptCounts, this);
@@ -2400,6 +2453,7 @@ class GeminiLiveAPI {
         const isPrePrepareSuperseded = () => {
             if (
                 getApiCounter(sessionStartCounts, this) !== startGen ||
+                getApiCounter(disconnectCounts, this) !== disconnectAtEntry ||
                 getApiCounter(setupWsAttemptCounts, this) !== setupWsAtEntry ||
                 getApiCounter(prepareAttemptCounts, this) !== prepareAtEntry
             ) {
@@ -2432,6 +2486,7 @@ class GeminiLiveAPI {
             cancelAfterOwn = getApiCounter(cancelPrepareCounts, this);
             if (
                 getApiCounter(sessionStartCounts, this) !== startGen ||
+                getApiCounter(disconnectCounts, this) !== disconnectAtEntry ||
                 getApiCounter(sessionTeardownCounts, this) !== teardownAtEntry ||
                 getApiCounter(setupWsAttemptCounts, this) !== setupWsAtEntry ||
                 getApiCounter(prepareAttemptCounts, this) !== prepareAtEntry ||
@@ -2448,11 +2503,15 @@ class GeminiLiveAPI {
             // A fresh ID per connection, so cleanup of the previous connection on
             // the backend can't remove this one.
             sessionId = randomId();
+            if (isPrePrepareSuperseded()) return;
             this.sessionId = sessionId;
             if (isPrePrepareSuperseded()) return;
             this.latestResumptionHandle = "";
             if (isPrePrepareSuperseded()) return;
-            attempt = ++this.connectAttempt;
+            const prevAttempt = this.connectAttempt;
+            if (isPrePrepareSuperseded()) return;
+            attempt = Number(prevAttempt) + 1;
+            this.connectAttempt = attempt;
             if (isPrePrepareSuperseded()) return;
             this.autoResumeTimes = [];
             if (isPrePrepareSuperseded()) return;
@@ -2507,6 +2566,7 @@ class GeminiLiveAPI {
             if (!(await this.prepare(attempt))) return; // Cancelled by disconnect().
             if (
                 getApiCounter(sessionStartCounts, this) !== startGen ||
+                getApiCounter(disconnectCounts, this) !== disconnectAtEntry ||
                 getApiCounter(sessionTeardownCounts, this) !== teardownAfterOwn ||
                 getApiCounter(cancelPrepareCounts, this) !== cancelAfterOwn
             ) {
@@ -3039,22 +3099,66 @@ class GeminiLiveAPI {
      * @param {AbortSignal} [signal] - Aborts an in-flight request or backoff.
      * @returns {Promise<Object>} The server's reply: project_id, idle_timeout_s.
      */
-    async initBackendService(sessionId = this.sessionId, isCurrent = () => true, signal = undefined) {
+    async initBackendService(sessionId = undefined, isCurrent = () => true, signal = undefined) {
+        const startBefore = getApiCounter(sessionStartCounts, this);
+        const teardownBefore = getApiCounter(sessionTeardownCounts, this);
+        const disconnectBefore = getApiCounter(disconnectCounts, this);
+        const cancelBefore = getApiCounter(cancelPrepareCounts, this);
+        const prepareBefore = getApiCounter(prepareAttemptCounts, this);
+        const setupWsBefore = getApiCounter(setupWsAttemptCounts, this);
+        const wsCloseBefore = getApiCounter(wsCloseCounts, this);
+        const checkCurrent = typeof isCurrent === "function" ? isCurrent : () => true;
+        const isLifecycleSuperseded = () =>
+            getApiCounter(sessionStartCounts, this) !== startBefore ||
+            getApiCounter(sessionTeardownCounts, this) !== teardownBefore ||
+            getApiCounter(disconnectCounts, this) !== disconnectBefore ||
+            getApiCounter(cancelPrepareCounts, this) !== cancelBefore ||
+            getApiCounter(prepareAttemptCounts, this) !== prepareBefore ||
+            getApiCounter(setupWsAttemptCounts, this) !== setupWsBefore ||
+            getApiCounter(wsCloseCounts, this) !== wsCloseBefore;
+        const isSuperseded = () =>
+            isLifecycleSuperseded() || isSignalAborted(signal) || !checkCurrent();
+        const throwCancelled = () => {
+            const cancelledError = Object.assign(new Error("cancelled"), {
+                cancelled: true,
+                timeouts: 0,
+            });
+            throw Object.assign(
+                new Error(`Could not start the session: ${formatErrorReason(cancelledError)}`, {
+                    cause: cancelledError,
+                }),
+                { cancelled: true }
+            );
+        };
+        if (isSuperseded()) throwCancelled();
+        const effectiveSessionId = sessionId === undefined ? this.sessionId : sessionId;
+        if (sessionId === undefined && isSuperseded()) throwCancelled();
         const rawEndPoint = this.endPoint;
+        if (isSuperseded()) throwCancelled();
         let endpoint = normalizeEnvironment(rawEndPoint);
         if (!endpoint) {
-            const resolved = this.setApiHost(this.environment);
+            const env = this.environment;
+            if (isSuperseded()) throwCancelled();
+            const setApiHostFn = this.setApiHost;
+            if (isSuperseded()) throwCancelled();
+            const resolved = setApiHostFn.call(this, env);
+            if (isSuperseded()) throwCancelled();
             endpoint =
                 typeof resolved === "string" && resolved
                     ? resolved
                     : normalizeEnvironment(this.endPoint);
+            if (isSuperseded()) throwCancelled();
         } else if (endpoint !== rawEndPoint) {
             this.endPoint = endpoint;
+            if (isSuperseded()) throwCancelled();
         }
+        const rawModel = this.model;
+        if (isSuperseded()) throwCancelled();
         let location;
-        if (normalizeTrimmedString(this.model) === "gemini-3.5-live-early-exp") {
+        if (normalizeTrimmedString(rawModel) === "gemini-3.5-live-early-exp") {
             location = "us-central1";
             this.location = location;
+            if (isSuperseded()) throwCancelled();
             let remappedEnvironment = "";
             if (
                 endpoint === "staging-aiplatform.us.rep.sandbox.googleapis.com" ||
@@ -3072,23 +3176,40 @@ class GeminiLiveAPI {
                 remappedEnvironment = "prod";
             }
             if (remappedEnvironment) {
-                const resolved = this.setApiHost(remappedEnvironment);
+                const setApiHostFn = this.setApiHost;
+                if (isSuperseded()) throwCancelled();
+                const resolved = setApiHostFn.call(this, remappedEnvironment);
+                if (isSuperseded()) throwCancelled();
                 endpoint =
                     typeof resolved === "string" && resolved
                         ? resolved
                         : normalizeEnvironment(this.endPoint);
+                if (isSuperseded()) throwCancelled();
             }
         } else {
-            location = normalizeLocation(this.location);
+            const rawLocation = this.location;
+            if (isSuperseded()) throwCancelled();
+            location = normalizeLocation(rawLocation);
         }
         const postRequestBody = {
             command: "connect",
-            session_id: sessionId,
+            session_id: effectiveSessionId,
             endpoint,
             location,
         };
         try {
-            return await this.postWithRetry(this.controlUrl, postRequestBody, { isCurrent, signal });
+            const controlUrl = this.controlUrl;
+            if (isSuperseded()) {
+                throw Object.assign(new Error("cancelled"), { cancelled: true, timeouts: 0 });
+            }
+            const postWithRetryFn = this.postWithRetry;
+            if (isSuperseded()) {
+                throw Object.assign(new Error("cancelled"), { cancelled: true, timeouts: 0 });
+            }
+            return await postWithRetryFn.call(this, controlUrl, postRequestBody, {
+                isCurrent: () => !isLifecycleSuperseded() && checkCurrent(),
+                signal,
+            });
         } catch (error) {
             if (!readErrorProp(error, "cancelled")) {
                 console.error("Error in initBackendService:", error);
@@ -3096,7 +3217,7 @@ class GeminiLiveAPI {
             if (readErrorProp(error, "timeouts") > 0 || readErrorProp(error, "abortedInFlight")) {
                 // The server may still create the record for an attempt we
                 // gave up on, even if a later one failed another way.
-                runGeminiTeardownMethod(this, "abandonSession", sessionId);
+                runGeminiTeardownMethod(this, "abandonSession", effectiveSessionId);
             }
             throw new Error(`Could not start the session: ${formatErrorReason(error)}`, { cause: error });
         }
@@ -3108,23 +3229,64 @@ class GeminiLiveAPI {
      * @param {AbortSignal} [signal] - Aborts the in-flight request.
      * @returns {Promise<void>}
      */
-    async setupFuncDeclarationToService(sessionId = this.sessionId, signal = undefined) {
-        const declarations = this._functionDeclarations();
-        if (!declarations.length) {
+    async setupFuncDeclarationToService(sessionId = undefined, signal = undefined) {
+        const startBefore = getApiCounter(sessionStartCounts, this);
+        const teardownBefore = getApiCounter(sessionTeardownCounts, this);
+        const disconnectBefore = getApiCounter(disconnectCounts, this);
+        const cancelBefore = getApiCounter(cancelPrepareCounts, this);
+        const prepareBefore = getApiCounter(prepareAttemptCounts, this);
+        const setupWsBefore = getApiCounter(setupWsAttemptCounts, this);
+        const wsCloseBefore = getApiCounter(wsCloseCounts, this);
+        const isLifecycleSuperseded = () =>
+            getApiCounter(sessionStartCounts, this) !== startBefore ||
+            getApiCounter(sessionTeardownCounts, this) !== teardownBefore ||
+            getApiCounter(disconnectCounts, this) !== disconnectBefore ||
+            getApiCounter(cancelPrepareCounts, this) !== cancelBefore ||
+            getApiCounter(prepareAttemptCounts, this) !== prepareBefore ||
+            getApiCounter(setupWsAttemptCounts, this) !== setupWsBefore ||
+            getApiCounter(wsCloseCounts, this) !== wsCloseBefore;
+        const isSuperseded = () => isLifecycleSuperseded() || isSignalAborted(signal);
+        const throwCancelled = () => {
+            const cancelledError = Object.assign(new Error("cancelled"), { cancelled: true });
+            throw Object.assign(
+                new Error(`Could not set up function declarations: ${formatErrorReason(cancelledError)}`, {
+                    cause: cancelledError,
+                }),
+                { cancelled: true }
+            );
+        };
+        if (isSuperseded()) throwCancelled();
+        const effectiveSessionId = sessionId === undefined ? this.sessionId : sessionId;
+        if (sessionId === undefined && isSuperseded()) throwCancelled();
+        const getDeclarations = this._functionDeclarations;
+        if (isSuperseded()) throwCancelled();
+        const declarations = getDeclarations.call(this);
+        if (isSuperseded()) throwCancelled();
+        const declarationsLength = declarations ? declarations.length : 0;
+        if (isSuperseded()) throwCancelled();
+        if (!declarationsLength) {
             return;
         }
         const funcDeclarationMessage = {
             objective: "fc_definition",
-            session_id: sessionId,
+            session_id: effectiveSessionId,
             functionDefinition: declarations,
         };
         try {
-            await this.sendPostRequest(this.frUrl, funcDeclarationMessage, {
+            const frUrl = this.frUrl;
+            if (isSuperseded()) {
+                throw Object.assign(new Error("cancelled"), { cancelled: true });
+            }
+            const sendPost = this.sendPostRequest;
+            if (isSuperseded()) {
+                throw Object.assign(new Error("cancelled"), { cancelled: true });
+            }
+            await sendPost.call(this, frUrl, funcDeclarationMessage, {
                 signal,
                 timeoutMs: CONTROL_TIMEOUT_MS,
             });
         } catch (error) {
-            if (!isSignalAborted(signal)) {
+            if (!isSignalAborted(signal) && !isLifecycleSuperseded() && !readErrorProp(error, "cancelled")) {
                 console.error("Error in setupFuncDeclarationToService:", error);
             }
             throw new Error(`Could not set up function declarations: ${formatErrorReason(error)}`, {
@@ -4917,8 +5079,21 @@ class GeminiLiveAPI {
      * @returns {boolean} Whether it was sent; see sendVoiceActivityMessage().
      */
     sendAudioStreamEnd() {
-        if (!this.isSetupComplete) return false;
-        return this.sendMessage({ realtime_input: { audio_stream_end: true } });
+        const teardownBefore = getApiCounter(sessionTeardownCounts, this);
+        const disconnectBefore = getApiCounter(disconnectCounts, this);
+        const startBefore = getApiCounter(sessionStartCounts, this);
+        const setupWsBefore = getApiCounter(setupWsAttemptCounts, this);
+        const wsCloseBefore = getApiCounter(wsCloseCounts, this);
+        const isSuperseded = () =>
+            getApiCounter(sessionTeardownCounts, this) !== teardownBefore ||
+            getApiCounter(disconnectCounts, this) !== disconnectBefore ||
+            getApiCounter(sessionStartCounts, this) !== startBefore ||
+            getApiCounter(setupWsAttemptCounts, this) !== setupWsBefore ||
+            getApiCounter(wsCloseCounts, this) !== wsCloseBefore;
+        if (!this.isSetupComplete || isSuperseded()) return false;
+        const send = this.sendMessage;
+        if (typeof send !== "function" || isSuperseded()) return false;
+        return Boolean(send.call(this, { realtime_input: { audio_stream_end: true } }));
     }
 
     /**
@@ -4929,7 +5104,18 @@ class GeminiLiveAPI {
      * @returns {boolean} Whether it was sent; see sendVoiceActivityMessage().
      */
     sendRealtimeInputMessage(data, mimeType, isVideo = false) {
-        if (!this.isSetupComplete) {
+        const teardownBefore = getApiCounter(sessionTeardownCounts, this);
+        const disconnectBefore = getApiCounter(disconnectCounts, this);
+        const startBefore = getApiCounter(sessionStartCounts, this);
+        const setupWsBefore = getApiCounter(setupWsAttemptCounts, this);
+        const wsCloseBefore = getApiCounter(wsCloseCounts, this);
+        const isSuperseded = () =>
+            getApiCounter(sessionTeardownCounts, this) !== teardownBefore ||
+            getApiCounter(disconnectCounts, this) !== disconnectBefore ||
+            getApiCounter(sessionStartCounts, this) !== startBefore ||
+            getApiCounter(setupWsAttemptCounts, this) !== setupWsBefore ||
+            getApiCounter(wsCloseCounts, this) !== wsCloseBefore;
+        if (!this.isSetupComplete || isSuperseded()) {
             // The server rejects input before setup completes, e.g. while
             // reconnecting for session resumption. Drop it.
             return false;
@@ -4944,7 +5130,9 @@ class GeminiLiveAPI {
                 ? { video: { mime_type: normalizedMimeType, data: normalizedData } }
                 : { media_chunks: [{ mime_type: normalizedMimeType, data: normalizedData }] },
         };
-        return this.sendMessage(message);
+        const send = this.sendMessage;
+        if (typeof send !== "function" || isSuperseded()) return false;
+        return Boolean(send.call(this, message));
     }
 
     /**

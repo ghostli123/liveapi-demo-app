@@ -23024,3 +23024,444 @@ test("sendMessage(), sendTextMessage(), and sendVoiceActivityMessage() re-check 
         }
     }
 });
+
+test("sendAudioStreamEnd(), sendRealtimeInputMessage(), _reportError(), and _reportIdleTimeout() re-check lifecycle ownership across re-entrant getters", () => {
+    // 1. sendAudioStreamEnd() and sendRealtimeInputMessage() (audio & video): re-entrant
+    //    disconnect() or setupWebSocketToService() inside isSetupComplete or sendMessage getter
+    //    aborts without sending onto a replacement unready socket.
+    for (const method of ["sendAudioStreamEnd", "sendRealtimeAudio", "sendRealtimeVideo"]) {
+        for (const hook of ["isSetupComplete", "sendMessage"]) {
+            for (const trigger of ["disconnect", "setupWs"]) {
+                const sent = [];
+                let reentered = false;
+                const ctx = loadScript("gemini-live-api.js", ["GeminiLiveAPI"], {
+                    WebSocket: class {
+                        static OPEN = 1;
+                        static CONNECTING = 0;
+                        constructor() {
+                            this.readyState = 1;
+                        }
+                        close() {}
+                        send(payload) {
+                            sent.push(payload);
+                        }
+                    },
+                    setTimeout: () => 1,
+                    clearTimeout() {},
+                    setInterval: () => 1,
+                    clearInterval() {},
+                    document: { getElementById: () => null },
+                    console: { log() {}, warn() {}, error() {} },
+                });
+                const api = new ctx.GeminiLiveAPI("ws://x/ws", "/api/control", "/api/post_endpoint");
+                const newWs = {
+                    readyState: 1,
+                    close() {},
+                    send(payload) {
+                        sent.push(payload);
+                    },
+                };
+                api.webSocket = {
+                    readyState: 1,
+                    close() {},
+                    send(payload) {
+                        sent.push(payload);
+                    },
+                };
+                let setupVal = true;
+                const runTrigger = () => {
+                    reentered = true;
+                    if (trigger === "disconnect") {
+                        api.disconnect();
+                        api.webSocket = newWs;
+                        setupVal = false;
+                    } else {
+                        api.setupWebSocketToService();
+                    }
+                };
+                if (hook === "isSetupComplete") {
+                    Object.defineProperty(api, "isSetupComplete", {
+                        configurable: true,
+                        get() {
+                            if (!reentered) {
+                                runTrigger();
+                                return true;
+                            }
+                            return setupVal;
+                        },
+                        set(v) {
+                            setupVal = v;
+                        },
+                    });
+                } else {
+                    api.isSetupComplete = true;
+                    const origSendMessage = api.sendMessage;
+                    Object.defineProperty(api, "sendMessage", {
+                        configurable: true,
+                        get() {
+                            if (!reentered) {
+                                runTrigger();
+                            }
+                            return origSendMessage;
+                        },
+                    });
+                }
+                const ok =
+                    method === "sendAudioStreamEnd"
+                        ? api.sendAudioStreamEnd()
+                        : method === "sendRealtimeAudio"
+                          ? api.sendRealtimeInputMessage("AAAA", "audio/pcm;rate=16000")
+                          : api.sendRealtimeInputMessage("AAAA", "image/jpeg", true);
+                assert.equal(reentered, true, `${method}/${hook}/${trigger}: reentered`);
+                assert.equal(ok, false, `${method}/${hook}/${trigger}: returns false`);
+                assert.equal(sent.length, 0, `${method}/${hook}/${trigger}: never sent`);
+            }
+        }
+    }
+
+    // 2. _reportError() and _reportIdleTimeout(): re-entrant lifecycle changes inside the
+    //    onErrorMessage / onIdleTimeout getter skip invoking the stale callback, while normal
+    //    non-reentrant calls still invoke it once.
+    for (const [method, prop, triggers] of [
+        ["_reportError", "onErrorMessage", ["disconnect", "teardown", "setupWs"]],
+        ["_reportIdleTimeout", "onIdleTimeout", ["disconnect", "teardown", "setupWs", "startIdle", "clearIdle"]],
+    ]) {
+        for (const trigger of triggers) {
+            let reentered = false;
+            let calls = 0;
+            const ctx = loadScript("gemini-live-api.js", ["GeminiLiveAPI"], {
+                WebSocket: class {
+                    static OPEN = 1;
+                    static CONNECTING = 0;
+                    constructor() {
+                        this.readyState = 1;
+                    }
+                    close() {}
+                    send() {}
+                },
+                performance: { now: () => 1000 },
+                setTimeout: () => 1,
+                clearTimeout() {},
+                setInterval: () => 1,
+                clearInterval() {},
+                document: { getElementById: () => null },
+                console: { log() {}, warn() {}, error() {} },
+            });
+            const api = new ctx.GeminiLiveAPI("ws://x/ws", "/api/control", "/api/post_endpoint");
+            api.idleTimeoutMs = 60000;
+            Object.defineProperty(api, prop, {
+                configurable: true,
+                get() {
+                    if (!reentered) {
+                        reentered = true;
+                        if (trigger === "disconnect") api.disconnect();
+                        else if (trigger === "teardown") api._teardownSession();
+                        else if (trigger === "setupWs") api.setupWebSocketToService();
+                        else if (trigger === "startIdle") api.startIdleTimer();
+                        else if (trigger === "clearIdle") api.clearIdleTimer();
+                    }
+                    return () => {
+                        calls++;
+                    };
+                },
+            });
+            api[method]("stale-notice");
+            assert.equal(reentered, true, `${method}/${trigger}: reentered`);
+            assert.equal(calls, 0, `${method}/${trigger}: stale callback skipped`);
+        }
+
+        // Normal non-reentrant call still delivers once.
+        const delivered = [];
+        const ctx = loadScript("gemini-live-api.js", ["GeminiLiveAPI"], {
+            console: { log() {}, warn() {}, error() {} },
+        });
+        const api = new ctx.GeminiLiveAPI("ws://x/ws", "/api/control", "/api/post_endpoint");
+        api[prop] = (msg) => delivered.push(msg);
+        api[method]("real-notice");
+        assert.deepEqual(delivered, ["real-notice"], `${method}: normal call still delivered`);
+    }
+});
+
+test("initBackendService(), setupFuncDeclarationToService(), and connect() re-check lifecycle ownership across re-entrant getters and randomId()", async () => {
+    // 1. initBackendService(): re-entrant disconnect(), abort, or !isCurrent() inside getters
+    //    rejects as cancelled without clobbering location/endPoint, logging console.error, or
+    //    calling postWithRetry(); prepare() sees created=false and skips abandonSession().
+    for (const hook of ["endPoint", "environment", "setApiHost", "model", "location", "controlUrl", "postWithRetry"]) {
+        const errors = [];
+        const postCalls = [];
+        const abandoned = [];
+        const ctx = loadScript("gemini-live-api.js", ["GeminiLiveAPI"], {
+            console: {
+                log() {},
+                warn() {},
+                error(...args) {
+                    errors.push(args.join(" "));
+                },
+            },
+        });
+        const api = new ctx.GeminiLiveAPI("ws://x/ws", "/api/control", "/api/post_endpoint");
+        api.abandonSession = (sid) => abandoned.push(sid);
+        api.postWithRetry = async (url, body) => {
+            postCalls.push({ url, body });
+            return { project_id: "p1" };
+        };
+        let reentered = false;
+        const trigger = () => {
+            reentered = true;
+            api.disconnect();
+            api.location = "asia-northeast1";
+        };
+        if (hook === "endPoint") {
+            api.setModel("gemini-3.5-live-early-exp");
+            api.location = "europe-west4";
+            let epVal = "prod";
+            Object.defineProperty(api, "endPoint", {
+                configurable: true,
+                get() {
+                    if (!reentered) trigger();
+                    return epVal;
+                },
+                set(v) {
+                    epVal = v;
+                },
+            });
+        } else if (hook === "environment") {
+            api.endPoint = "";
+            api.setModel("gemini-3.5-live-early-exp");
+            Object.defineProperty(api, "environment", {
+                configurable: true,
+                get() {
+                    if (!reentered) trigger();
+                    return "prod";
+                },
+            });
+        } else if (hook === "setApiHost") {
+            api.endPoint = "";
+            api.setModel("gemini-3.5-live-early-exp");
+            const origSetApiHost = api.setApiHost;
+            Object.defineProperty(api, "setApiHost", {
+                configurable: true,
+                get() {
+                    if (!reentered) trigger();
+                    return origSetApiHost;
+                },
+            });
+        } else if (hook === "model") {
+            api.location = "europe-west4";
+            Object.defineProperty(api, "model", {
+                configurable: true,
+                get() {
+                    if (!reentered) trigger();
+                    return "gemini-3.5-live-early-exp";
+                },
+            });
+        } else if (hook === "location") {
+            let locVal = "europe-west4";
+            Object.defineProperty(api, "location", {
+                configurable: true,
+                get() {
+                    if (!reentered) trigger();
+                    return locVal;
+                },
+                set(v) {
+                    locVal = v;
+                },
+            });
+        } else if (hook === "controlUrl") {
+            Object.defineProperty(api, "controlUrl", {
+                configurable: true,
+                get() {
+                    if (!reentered) trigger();
+                    return "/api/control";
+                },
+            });
+        } else if (hook === "postWithRetry") {
+            const origPost = api.postWithRetry;
+            Object.defineProperty(api, "postWithRetry", {
+                configurable: true,
+                get() {
+                    if (!reentered) trigger();
+                    return origPost;
+                },
+            });
+        }
+        await assert.rejects(
+            () => api.initBackendService("old-sid", () => !reentered),
+            /Could not start the session: cancelled/,
+            `initBackendService/${hook}: rejects cancelled`
+        );
+        assert.equal(reentered, true, `initBackendService/${hook}: reentered`);
+        assert.equal(api.location, "asia-northeast1", `initBackendService/${hook}: location preserved`);
+        assert.equal(postCalls.length, 0, `initBackendService/${hook}: postWithRetry not called`);
+        assert.equal(errors.length, 0, `initBackendService/${hook}: no console.error`);
+        assert.equal(abandoned.length, 0, `initBackendService/${hook}: no abandonSession`);
+    }
+
+    // 1b. prepare() cancels cleanly without abandoning when initBackendService() is superseded
+    //     inside this.endPoint getter.
+    {
+        const abandoned = [];
+        const postCalls = [];
+        const ctx = loadScript("gemini-live-api.js", ["GeminiLiveAPI"], {
+            console: { log() {}, warn() {}, error() {} },
+        });
+        const api = new ctx.GeminiLiveAPI("ws://x/ws", "/api/control", "/api/post_endpoint");
+        api.abandonSession = (sid) => abandoned.push(sid);
+        api.postWithRetry = async () => {
+            postCalls.push(1);
+            return { project_id: "p1" };
+        };
+        let reentered = false;
+        Object.defineProperty(api, "endPoint", {
+            configurable: true,
+            get() {
+                if (!reentered) {
+                    reentered = true;
+                    api.disconnect();
+                }
+                return "prod";
+            },
+            set() {},
+        });
+        const ok = await api.prepare();
+        assert.equal(reentered, true);
+        assert.equal(ok, false);
+        assert.equal(postCalls.length, 0);
+        assert.equal(abandoned.length, 0);
+    }
+
+    // 2. setupFuncDeclarationToService(): re-entrant abort/disconnect inside sessionId,
+    //    _functionDeclarations, declarations.length, frUrl, or sendPostRequest rejects cancelled
+    //    without calling sendPostRequest() or logging console.error.
+    for (const hook of ["sessionId", "_functionDeclarations", "length", "frUrl", "sendPostRequest"]) {
+        const errors = [];
+        const postCalls = [];
+        const ctx = loadScript("gemini-live-api.js", ["GeminiLiveAPI"], {
+            console: {
+                log() {},
+                warn() {},
+                error(...args) {
+                    errors.push(args.join(" "));
+                },
+            },
+        });
+        const api = new ctx.GeminiLiveAPI("ws://x/ws", "/api/control", "/api/post_endpoint");
+        const controller = new AbortController();
+        let reentered = false;
+        const trigger = () => {
+            reentered = true;
+            controller.abort();
+            api.disconnect();
+        };
+        api._functionDeclarations = () => [{ name: "fn" }];
+        api.sendPostRequest = async (url, body) => {
+            postCalls.push({ url, body });
+            return {};
+        };
+        if (hook === "sessionId") {
+            Object.defineProperty(api, "sessionId", {
+                configurable: true,
+                get() {
+                    if (!reentered) trigger();
+                    return "old-sid";
+                },
+            });
+        } else if (hook === "_functionDeclarations") {
+            api._functionDeclarations = () => {
+                if (!reentered) trigger();
+                return [{ name: "fn" }];
+            };
+        } else if (hook === "length") {
+            api._functionDeclarations = () =>
+                new Proxy([{ name: "fn" }], {
+                    get(target, prop, receiver) {
+                        if (prop === "length" && !reentered) trigger();
+                        return Reflect.get(target, prop, receiver);
+                    },
+                });
+        } else if (hook === "frUrl") {
+            Object.defineProperty(api, "frUrl", {
+                configurable: true,
+                get() {
+                    if (!reentered) trigger();
+                    return "/api/post_endpoint";
+                },
+            });
+        } else if (hook === "sendPostRequest") {
+            const origSendPost = api.sendPostRequest;
+            Object.defineProperty(api, "sendPostRequest", {
+                configurable: true,
+                get() {
+                    if (!reentered) trigger();
+                    return origSendPost;
+                },
+            });
+        }
+        await assert.rejects(
+            () => api.setupFuncDeclarationToService(hook === "sessionId" ? undefined : "old-sid", controller.signal),
+            /Could not set up function declarations: cancelled/,
+            `setupFuncDeclarationToService/${hook}: rejects cancelled`
+        );
+        assert.equal(reentered, true, `setupFuncDeclarationToService/${hook}: reentered`);
+        assert.equal(postCalls.length, 0, `setupFuncDeclarationToService/${hook}: sendPostRequest not called`);
+        assert.equal(errors.length, 0, `setupFuncDeclarationToService/${hook}: no console.error`);
+    }
+
+    // 3. connect(): re-entrant disconnect() (including with no-op cancelPrepare/_teardownSession)
+    //    or replacement inside randomId() or connectAttempt getter preserves the replacement
+    //    sessionId / connectAttempt and stops before prepare().
+    for (const mode of ["randomId-disconnect", "randomId-disconnect-noop-helpers", "connectAttempt-disconnect"]) {
+        let api;
+        let reentered = false;
+        let nextId = 0;
+        let prepareCalls = 0;
+        const ctx = loadScript("gemini-live-api.js", ["GeminiLiveAPI"], {
+            crypto: {
+                randomUUID() {
+                    const id = `sid-${++nextId}`;
+                    if (api && !reentered && mode.startsWith("randomId-")) {
+                        reentered = true;
+                        api.disconnect();
+                        api.sessionId = "newer-sid";
+                    }
+                    return id;
+                },
+            },
+            console: { log() {}, warn() {}, error() {} },
+        });
+        api = new ctx.GeminiLiveAPI("ws://x/ws", "/api/control", "/api/post_endpoint");
+        api.prepare = async () => {
+            prepareCalls++;
+            return false;
+        };
+        if (mode === "randomId-disconnect-noop-helpers") {
+            api.cancelPrepare = () => {};
+            api._teardownSession = () => {};
+        }
+        let attemptVal = 1;
+        if (mode === "connectAttempt-disconnect") {
+            Object.defineProperty(api, "connectAttempt", {
+                configurable: true,
+                get() {
+                    if (!reentered) {
+                        reentered = true;
+                        api.disconnect();
+                        attemptVal = 99;
+                    }
+                    return attemptVal;
+                },
+                set(v) {
+                    attemptVal = v;
+                },
+            });
+        }
+        await api.connect();
+        assert.equal(reentered, true, `connect/${mode}: reentered`);
+        assert.equal(prepareCalls, 0, `connect/${mode}: prepare not called`);
+        if (mode.startsWith("randomId-")) {
+            assert.equal(api.sessionId, "newer-sid", `connect/${mode}: replacement sessionId preserved`);
+        } else {
+            assert.equal(attemptVal, 99, `connect/${mode}: replacement connectAttempt preserved`);
+        }
+    }
+});
