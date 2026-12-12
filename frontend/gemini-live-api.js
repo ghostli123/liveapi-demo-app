@@ -667,19 +667,6 @@ function invokeApiCallbackIf(receiver, propertyName, canInvoke, ...args) {
 }
 
 /**
- * Reads and calls a user-provided callback property on `receiver`, ignoring
- * non-function overrides and catching throwing getters, synchronous throws, or
- * rejected promises so callback failures cannot break cleanup or emit unhandled
- * rejections.
- * @param {object} receiver
- * @param {string} propertyName
- * @param {...*} args
- */
-function invokeApiCallback(receiver, propertyName, ...args) {
-    invokeApiCallbackIf(receiver, propertyName, null, ...args);
-}
-
-/**
  * Aborts an AbortController-like object without letting a throwing getter or
  * `abort()` implementation escape preparation or teardown.
  * @param {unknown} controller
@@ -1147,16 +1134,16 @@ const activeSetupWsRecords = [];
 
 /**
  * Tracks active `openPreparedWebSocket()` invocations so catch/post-open checks
- * know whether the setup they initiated was superseded and whether the session
- * was already abandoned or torn down.
- * @type {Array<{ api: unknown, sessionId: unknown, ownSetupWsGen: number | null, abandoned: boolean, teardownHandledWs: boolean }>}
+ * know whether a nested `setupWebSocketToService()`, `abandonSession()`, or
+ * teardown already superseded or handled the session.
+ * @type {Array<{ api: unknown, sessionId: unknown, invokingOwnSetup: boolean, ownSetupWsGen: number | null, abandoned: boolean, teardownHandledWs: boolean }>}
  */
 const activeOpenWsRecords = [];
 
 /**
  * Tracks active `_startIdleTimerForSession()` invocations so catch checks know
  * whether a nested `startIdleTimer()` or session teardown superseded the call.
- * @type {Array<{ api: unknown, sessionId: unknown, ownIdleStartGen: number | null, abandoned: boolean }>}
+ * @type {Array<{ api: unknown, sessionId: unknown, invokingOwnStart: boolean, ownIdleStartGen: number | null, abandoned: boolean }>}
  */
 const activeStartIdleRecords = [];
 
@@ -1284,7 +1271,7 @@ function markOpenWsHandledByTeardown(api) {
 function claimActiveOpenWsGen(api, setupWsGen) {
     for (let i = activeOpenWsRecords.length - 1; i >= 0; i--) {
         if (activeOpenWsRecords[i].api === api) {
-            if (activeOpenWsRecords[i].ownSetupWsGen === null) {
+            if (activeOpenWsRecords[i].invokingOwnSetup && activeOpenWsRecords[i].ownSetupWsGen === null) {
                 activeOpenWsRecords[i].ownSetupWsGen = setupWsGen;
             }
             return;
@@ -1299,7 +1286,7 @@ function claimActiveOpenWsGen(api, setupWsGen) {
 function claimActiveStartIdleGen(api, idleStartGen) {
     for (let i = activeStartIdleRecords.length - 1; i >= 0; i--) {
         if (activeStartIdleRecords[i].api === api) {
-            if (activeStartIdleRecords[i].ownIdleStartGen === null) {
+            if (activeStartIdleRecords[i].invokingOwnStart && activeStartIdleRecords[i].ownIdleStartGen === null) {
                 activeStartIdleRecords[i].ownIdleStartGen = idleStartGen;
             }
             return;
@@ -2301,15 +2288,17 @@ class GeminiLiveAPI {
      */
     openPreparedWebSocket(sessionId) {
         const teardownBefore = getApiCounter(sessionTeardownCounts, this);
+        const disconnectBefore = getApiCounter(disconnectCounts, this);
         const cancelBefore = getApiCounter(cancelPrepareCounts, this);
         const prepareBefore = getApiCounter(prepareAttemptCounts, this);
         const setupWsBefore = getApiCounter(setupWsAttemptCounts, this);
         const wsCloseBefore = getApiCounter(wsCloseCounts, this);
         const startBefore = getApiCounter(sessionStartCounts, this);
-        /** @type {{ api: unknown, sessionId: unknown, ownSetupWsGen: number | null, abandoned: boolean, teardownHandledWs: boolean }} */
+        /** @type {{ api: unknown, sessionId: unknown, invokingOwnSetup: boolean, ownSetupWsGen: number | null, abandoned: boolean, teardownHandledWs: boolean }} */
         const openRecord = {
             api: this,
             sessionId,
+            invokingOwnSetup: false,
             ownSetupWsGen: null,
             abandoned: false,
             teardownHandledWs: false,
@@ -2320,6 +2309,7 @@ class GeminiLiveAPI {
         const isSuperseded = () =>
             getApiCounter(sessionStartCounts, this) !== startBefore ||
             getApiCounter(sessionTeardownCounts, this) !== teardownBefore ||
+            getApiCounter(disconnectCounts, this) !== disconnectBefore ||
             getApiCounter(cancelPrepareCounts, this) !== cancelBefore ||
             getApiCounter(prepareAttemptCounts, this) !== prepareBefore ||
             getApiCounter(wsCloseCounts, this) !== wsCloseBefore ||
@@ -2336,12 +2326,24 @@ class GeminiLiveAPI {
             return true;
         };
         try {
-            this.setupWebSocketToService();
+            const setupWebSocket = this.setupWebSocketToService;
+            if (isSuperseded()) {
+                if (shouldAbandonSupersededSession()) {
+                    runGeminiTeardownMethod(this, "abandonSession", sessionId);
+                }
+                return;
+            }
+            if (typeof setupWebSocket !== "function") {
+                throw new TypeError("setupWebSocketToService is not a function");
+            }
+            openRecord.invokingOwnSetup = true;
+            setupWebSocket.call(this);
             if (
                 isSuperseded() &&
                 shouldAbandonSupersededSession() &&
                 (getApiCounter(sessionStartCounts, this) !== startBefore ||
                     getApiCounter(sessionTeardownCounts, this) !== teardownBefore ||
+                    getApiCounter(disconnectCounts, this) !== disconnectBefore ||
                     getApiCounter(cancelPrepareCounts, this) !== cancelBefore ||
                     getApiCounter(prepareAttemptCounts, this) !== prepareBefore)
             ) {
@@ -2388,42 +2390,54 @@ class GeminiLiveAPI {
      */
     _startIdleTimerForSession(sessionId, options = undefined) {
         const teardownBefore = getApiCounter(sessionTeardownCounts, this);
+        const disconnectBefore = getApiCounter(disconnectCounts, this);
         const cancelBefore = getApiCounter(cancelPrepareCounts, this);
         const prepareBefore = getApiCounter(prepareAttemptCounts, this);
         const setupWsBefore = getApiCounter(setupWsAttemptCounts, this);
         const wsCloseBefore = getApiCounter(wsCloseCounts, this);
         const startBefore = getApiCounter(sessionStartCounts, this);
         const idleStartBefore = getApiCounter(idleTimerStartCounts, this);
-        /** @type {{ api: unknown, sessionId: unknown, ownIdleStartGen: number | null, abandoned: boolean }} */
+        const idleClearBefore = getApiCounter(idleTimerClearCounts, this);
+        /** @type {{ api: unknown, sessionId: unknown, invokingOwnStart: boolean, ownIdleStartGen: number | null, abandoned: boolean }} */
         const startRecord = {
             api: this,
             sessionId,
+            invokingOwnStart: false,
             ownIdleStartGen: null,
             abandoned: false,
         };
         activeStartIdleRecords.push(startRecord);
+        const isSuperseded = () => {
+            const expectedIdleStart =
+                startRecord.ownIdleStartGen !== null
+                    ? startRecord.ownIdleStartGen
+                    : idleStartBefore;
+            return (
+                getApiCounter(sessionStartCounts, this) !== startBefore ||
+                getApiCounter(sessionTeardownCounts, this) !== teardownBefore ||
+                getApiCounter(disconnectCounts, this) !== disconnectBefore ||
+                getApiCounter(cancelPrepareCounts, this) !== cancelBefore ||
+                getApiCounter(prepareAttemptCounts, this) !== prepareBefore ||
+                getApiCounter(setupWsAttemptCounts, this) !== setupWsBefore ||
+                getApiCounter(wsCloseCounts, this) !== wsCloseBefore ||
+                getApiCounter(idleTimerStartCounts, this) !== expectedIdleStart ||
+                (startRecord.ownIdleStartGen === null &&
+                    getApiCounter(idleTimerClearCounts, this) !== idleClearBefore)
+            );
+        };
         try {
+            const startIdleTimer = this.startIdleTimer;
+            if (isSuperseded()) return;
+            if (typeof startIdleTimer !== "function") {
+                throw new TypeError("startIdleTimer is not a function");
+            }
+            startRecord.invokingOwnStart = true;
             if (options === undefined) {
-                this.startIdleTimer();
+                startIdleTimer.call(this);
             } else {
-                this.startIdleTimer(options);
+                startIdleTimer.call(this, options);
             }
         } catch (error) {
-            const isSuperseded = () => {
-                const expectedIdleStart =
-                    startRecord.ownIdleStartGen !== null
-                        ? startRecord.ownIdleStartGen
-                        : idleStartBefore;
-                return (
-                    getApiCounter(sessionStartCounts, this) !== startBefore ||
-                    getApiCounter(sessionTeardownCounts, this) !== teardownBefore ||
-                    getApiCounter(cancelPrepareCounts, this) !== cancelBefore ||
-                    getApiCounter(prepareAttemptCounts, this) !== prepareBefore ||
-                    getApiCounter(setupWsAttemptCounts, this) !== setupWsBefore ||
-                    getApiCounter(wsCloseCounts, this) !== wsCloseBefore ||
-                    getApiCounter(idleTimerStartCounts, this) !== expectedIdleStart
-                );
-            };
             if (isSuperseded()) {
                 bumpApiCounter(supersededErrorCounts, this);
                 throw error;
@@ -2600,6 +2614,7 @@ class GeminiLiveAPI {
             const currentAttempt = readErrorProp(this, "connectAttempt");
             if (
                 getApiCounter(sessionStartCounts, this) !== startGen ||
+                getApiCounter(disconnectCounts, this) !== disconnectAtEntry ||
                 getApiCounter(sessionTeardownCounts, this) !== teardownBeforeOpen ||
                 getApiCounter(cancelPrepareCounts, this) !== cancelBeforeOpen ||
                 getApiCounter(prepareAttemptCounts, this) !== prepareBeforeOpen ||
@@ -3106,6 +3121,7 @@ class GeminiLiveAPI {
         const currentAttempt = readErrorProp(this, "connectAttempt");
         if (
             getApiCounter(sessionStartCounts, this) !== startGen ||
+            getApiCounter(disconnectCounts, this) !== disconnectAtEntry ||
             getApiCounter(sessionTeardownCounts, this) !== teardownBeforeOpen ||
             getApiCounter(cancelPrepareCounts, this) !== cancelBeforeOpen ||
             getApiCounter(prepareAttemptCounts, this) !== prepareBeforeOpen ||
@@ -3923,10 +3939,15 @@ class GeminiLiveAPI {
                         if (this.transportMode !== "webrtc" || !isCurrent()) return undefined;
                         const webRtcManager = this.webRtcManager;
                         if (!webRtcManager || !isCurrent()) return undefined;
+                        const completeSession = webRtcManager.completeSession;
+                        if (!isCurrent()) return undefined;
+                        if (typeof completeSession !== "function") {
+                            throw new TypeError("completeSession is not a function");
+                        }
                         console.log(
                             "[WebRTC] Received answerSdp in setupComplete, completing WebRTC session..."
                         );
-                        return webRtcManager.completeSession(message.answerSdp);
+                        return completeSession.call(webRtcManager, message.answerSdp);
                     },
                     (err) => {
                         if (!isCurrent()) return;
@@ -4076,10 +4097,12 @@ class GeminiLiveAPI {
         const setupWsGen = bumpApiCounter(setupWsAttemptCounts, this);
         claimActiveOpenWsGen(this, setupWsGen);
         const teardownBefore = getApiCounter(sessionTeardownCounts, this);
+        const disconnectBefore = getApiCounter(disconnectCounts, this);
         const wsCloseBefore = getApiCounter(wsCloseCounts, this);
         const startBefore = getApiCounter(sessionStartCounts, this);
         const isSetupSuperseded = () =>
             getApiCounter(sessionTeardownCounts, this) !== teardownBefore ||
+            getApiCounter(disconnectCounts, this) !== disconnectBefore ||
             getApiCounter(setupWsAttemptCounts, this) !== setupWsGen ||
             getApiCounter(wsCloseCounts, this) !== wsCloseBefore ||
             getApiCounter(sessionStartCounts, this) !== startBefore;
@@ -4205,6 +4228,7 @@ class GeminiLiveAPI {
                 const closeWsGen = bumpApiCounter(wsCloseCounts, this);
                 const closeSetupWsGen = bumpApiCounter(setupWsAttemptCounts, this);
                 const closeTeardownBefore = getApiCounter(sessionTeardownCounts, this);
+                const closeDisconnectBefore = getApiCounter(disconnectCounts, this);
                 const closeStartBefore = getApiCounter(sessionStartCounts, this);
                 const closePrepareBefore = getApiCounter(prepareAttemptCounts, this);
                 const closeCancelBefore = getApiCounter(cancelPrepareCounts, this);
@@ -4212,6 +4236,7 @@ class GeminiLiveAPI {
                     getApiCounter(wsCloseCounts, this) !== closeWsGen ||
                     getApiCounter(setupWsAttemptCounts, this) !== closeSetupWsGen ||
                     getApiCounter(sessionTeardownCounts, this) !== closeTeardownBefore ||
+                    getApiCounter(disconnectCounts, this) !== closeDisconnectBefore ||
                     getApiCounter(sessionStartCounts, this) !== closeStartBefore ||
                     getApiCounter(prepareAttemptCounts, this) !== closePrepareBefore ||
                     getApiCounter(cancelPrepareCounts, this) !== closeCancelBefore;
@@ -4359,7 +4384,12 @@ class GeminiLiveAPI {
                 console.log("websocket open");
                 try {
                     // onConnectionStarted() runs when the server confirms setup.
-                    await this.sendInitialSetupMessages(webSocket);
+                    const sendInitialSetupMessages = this.sendInitialSetupMessages;
+                    if (isSetupSuperseded()) return;
+                    if (typeof sendInitialSetupMessages !== "function") {
+                        throw new TypeError("sendInitialSetupMessages is not a function");
+                    }
+                    await sendInitialSetupMessages.call(this, webSocket);
                 } catch (err) {
                     if (
                         isSetupSuperseded() ||
@@ -4384,17 +4414,36 @@ class GeminiLiveAPI {
                 ) {
                     return; // Superseded by disconnect() or resume().
                 }
-                invokeApiCallback(this, "onReceiveMessage", event);
+                invokeApiCallbackIf(this, "onReceiveMessage", () => !isSetupSuperseded(), event);
             };
 
             // Override send to track outbound bandwidth
             const originalSend = webSocket.send.bind(webSocket);
             webSocket.send = (data) => {
+                const bandwidthStopBefore = getApiCounter(bandwidthStopCounts, this);
+                const bandwidthArmBefore = getApiCounter(bandwidthArmCounts, this);
+                const isSendBandwidthSuperseded = () =>
+                    isSetupSuperseded() ||
+                    getApiCounter(bandwidthStopCounts, this) !== bandwidthStopBefore ||
+                    getApiCounter(bandwidthArmCounts, this) !== bandwidthArmBefore;
                 originalSend(data);
                 try {
-                    if (!isSetupSuperseded() && this.webSocket === webSocket) {
-                        this.bytesOut += this.calculateByteSize(data);
+                    if (
+                        isSendBandwidthSuperseded() ||
+                        this.webSocket !== webSocket ||
+                        isSendBandwidthSuperseded()
+                    ) {
+                        return;
                     }
+                    const calculateByteSize = this.calculateByteSize;
+                    if (isSendBandwidthSuperseded() || typeof calculateByteSize !== "function") {
+                        return;
+                    }
+                    const byteSize = calculateByteSize.call(this, data);
+                    if (isSendBandwidthSuperseded()) return;
+                    const prevBytesOut = this.bytesOut;
+                    if (isSendBandwidthSuperseded()) return;
+                    this.bytesOut = prevBytesOut + byteSize;
                 } catch {
                     // Best-effort bandwidth accounting; the frame was already transmitted.
                 }
@@ -4860,8 +4909,13 @@ class GeminiLiveAPI {
         } catch (error) {
             console.warn("Could not log setup message:", error);
         }
-        if (isSetupSuperseded() || this.webSocket !== webSocket) return;
-        if (!this.sendMessage(sessionSetupMessage)) {
+        if (isSetupSuperseded() || this.webSocket !== webSocket || isSetupSuperseded()) return;
+        const sendMessage = this.sendMessage;
+        if (isSetupSuperseded()) return;
+        if (typeof sendMessage !== "function") {
+            throw new TypeError("sendMessage is not a function");
+        }
+        if (!sendMessage.call(this, sessionSetupMessage)) {
             if (isSetupSuperseded()) return;
             throw new Error("Could not send the initial setup message.");
         }
