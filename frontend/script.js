@@ -1263,7 +1263,14 @@ function initDOMEventListeners() {
     const voiceDropdown = AppUI.getElement("voice-dropdown");
     if (voiceDropdown) {
         addElementListener(voiceDropdown, "change", () => {
-            bumpAttempt("voiceAttempt", "bump voiceAttempt"); // A voice file still being read doesn't replace this choice.
+            const selectionGenBefore = brandedVoiceSelectionGeneration;
+            const voiceBump = bumpAttempt("voiceAttempt", "bump voiceAttempt"); // A voice file still being read doesn't replace this choice.
+            if (
+                brandedVoiceSelectionGeneration !== selectionGenBefore ||
+                isAttemptRecordSuperseded("voiceAttempt", voiceBump)
+            ) {
+                return;
+            }
             selectBrandedVoice();
         });
     }
@@ -1274,7 +1281,17 @@ function initDOMEventListeners() {
     const transportSelect = AppUI.getControl("transportMode");
     if (transportSelect) {
         addElementListener(transportSelect, "change", () => {
+            const changeGen = ++transportChangeGeneration;
+            const restoreAtStart = restoreSettingsGeneration;
+            const syncAtStart = transportSyncGeneration;
             const transport = AppUI.getValue("transportMode", "");
+            if (
+                transportChangeGeneration !== changeGen ||
+                restoreSettingsGeneration !== restoreAtStart ||
+                transportSyncGeneration !== syncAtStart
+            ) {
+                return;
+            }
             writeAppStateWithFallback("preferredTransport", transport, "set preferredTransport");
         });
     }
@@ -1458,12 +1475,16 @@ function isWebSocketOnlyEnvironment(envVal) {
 }
 
 let transportSyncGeneration = 0;
+let transportChangeGeneration = 0;
 
 function syncTransportForEnvironment(envVal) {
     const syncGen = ++transportSyncGeneration;
+    const changeAtStart = transportChangeGeneration;
     const restoreAtStart = restoreSettingsGeneration;
     const isStillOwned = () =>
-        transportSyncGeneration === syncGen && restoreSettingsGeneration === restoreAtStart;
+        transportSyncGeneration === syncGen &&
+        transportChangeGeneration === changeAtStart &&
+        restoreSettingsGeneration === restoreAtStart;
     const transportSelect = AppUI.getControl("transportMode");
     if (!transportSelect || !isStillOwned()) return;
     try {
@@ -2906,9 +2927,19 @@ function markModelResponse(what = "") {
 }
 
 function resetLatencyTurn() {
-    latencyStateGeneration++;
+    const ownedGen = ++latencyStateGeneration;
+    const sessionAtStart = endSessionCount;
+    const connectAtStart = connectAttempt;
+    const resumeAtStart = resumeAttempt;
+    const isStillOwned = () =>
+        latencyStateGeneration === ownedGen &&
+        endSessionCount === sessionAtStart &&
+        connectAttempt === connectAtStart &&
+        resumeAttempt === resumeAtStart;
     writeLatencyState("turnEndedAt", null, "clear LatencyState.turnEndedAt");
+    if (!isStillOwned()) return;
     writeLatencyState("responding", false, "clear LatencyState.responding");
+    if (!isStillOwned()) return;
     writeLatencyState("speechOverModel", false, "clear LatencyState.speechOverModel");
 }
 
@@ -4652,7 +4683,29 @@ function micBtnClick() {
 }
 
 function micOffBtnClick() {
+    const sessionAtStart = endSessionCount;
+    const connectAtStart = connectAttempt;
+    const resumeAtStart = resumeAttempt;
+    const micRecord = snapshotAttempt("micAttempt");
+    const micStateGenBefore = micStateGeneration;
+    if (
+        endSessionCount !== sessionAtStart ||
+        connectAttempt !== connectAtStart ||
+        resumeAttempt !== resumeAtStart ||
+        isAttemptRecordSuperseded("micAttempt", micRecord)
+    ) {
+        return;
+    }
     showMicState(true);
+    if (
+        endSessionCount !== sessionAtStart ||
+        connectAttempt !== connectAtStart ||
+        resumeAttempt !== resumeAtStart ||
+        micStateGeneration !== micStateGenBefore + 1 ||
+        isAttemptRecordSuperseded("micAttempt", micRecord)
+    ) {
+        return;
+    }
     startAudioInput();
 }
 
@@ -4700,9 +4753,24 @@ function setUserTurnActive(active) {
     AppUI.setText("turnBtn", active ? "Done speaking" : "Start speaking");
 }
 
+let turnStartCancelGeneration = 0;
+
 function cancelTurnStart() {
-    bumpAttempt("turnAttempt", "increment turnAttempt");
+    const sessionAtStart = endSessionCount;
+    const connectAtStart = connectAttempt;
+    const resumeAtStart = resumeAttempt;
+    const cancelGen = ++turnStartCancelGeneration;
+    const turnRecord = snapshotAttempt("turnAttempt");
+    const isStillOwned = () =>
+        endSessionCount === sessionAtStart &&
+        connectAttempt === connectAtStart &&
+        resumeAttempt === resumeAtStart &&
+        turnStartCancelGeneration === cancelGen &&
+        !isAttemptRecordSuperseded("turnAttempt", turnRecord);
+    if (!isStillOwned()) return;
     writeAppStateWithFallback("turnStarting", false, "clear turnStarting");
+    if (!isStillOwned()) return;
+    bumpAttempt("turnAttempt", "increment turnAttempt");
 }
 
 async function turnBtnClick() {
@@ -5194,7 +5262,29 @@ function cameraBtnClick() {
 }
 
 function cameraOffBtnClick() {
+    const sessionAtStart = endSessionCount;
+    const connectAtStart = connectAttempt;
+    const resumeAtStart = resumeAttempt;
+    const videoRecord = snapshotAttempt("videoAttempt");
+    const cameraStateGenBefore = cameraStateGeneration;
+    if (
+        endSessionCount !== sessionAtStart ||
+        connectAttempt !== connectAtStart ||
+        resumeAttempt !== resumeAtStart ||
+        isAttemptRecordSuperseded("videoAttempt", videoRecord)
+    ) {
+        return;
+    }
     showCameraState(true);
+    if (
+        endSessionCount !== sessionAtStart ||
+        connectAttempt !== connectAtStart ||
+        resumeAttempt !== resumeAtStart ||
+        cameraStateGeneration !== cameraStateGenBefore + 1 ||
+        isAttemptRecordSuperseded("videoAttempt", videoRecord)
+    ) {
+        return;
+    }
     startCameraCapture();
 }
 
@@ -5483,6 +5573,7 @@ const CONNECTION_ANNOUNCEMENTS = {
     connected: "Connected",
 };
 let lastConnectionAnnouncement = "";
+let connectionAnnouncementGeneration = 0;
 let appStatusGeneration = 0;
 
 /**
@@ -5495,8 +5586,16 @@ function announceConnectionStatus(status) {
     if (typeof key !== "string" || !Object.hasOwn(CONNECTION_ANNOUNCEMENTS, key)) return;
     const text = CONNECTION_ANNOUNCEMENTS[key];
     if (!text || text === lastConnectionAnnouncement) return;
+    const announcementGen = ++connectionAnnouncementGeneration;
     lastConnectionAnnouncement = text;
-    AppUI.setText("connection-announcer", text);
+    const announcer = AppUI.getElement("connection-announcer");
+    if (!announcer || connectionAnnouncementGeneration !== announcementGen) return;
+    try {
+        announcer.textContent = text;
+    } catch (error) {
+        if (connectionAnnouncementGeneration !== announcementGen) return;
+        console.error("Failed to update text for #connection-announcer:", error);
+    }
 }
 
 function setAppStatus(status) {

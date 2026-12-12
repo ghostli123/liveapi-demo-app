@@ -37274,3 +37274,363 @@ test("selectBrandedVoice(), toggleAvatarMode(), toggleSchedulingDisable(), and A
         assert.equal(errors.length, 0, `showModal ${site}: no stale outer error logs`);
     }
 });
+
+test("resetLatencyTurn(), cancelTurnStart(), and micOffBtnClick()/cameraOffBtnClick() re-check ownership across re-entrant callbacks", () => {
+    // 1. resetLatencyTurn(): re-entrant latency transitions inside turnEndedAt / responding setters are preserved.
+    for (const site of ["turnEndedAt", "responding"]) {
+        for (const action of ["markModelResponse", "markUserTurnEnd", "markUserSpeechStart"]) {
+            let nowMs = 1500;
+            const { context } = loadApp({ performance: { now: () => nowMs } });
+            context.LatencyState.turnEndedAt = 1000;
+            context.LatencyState.responding = action !== "markModelResponse";
+            context.LatencyState.speechOverModel = true;
+            let val = site === "turnEndedAt" ? 1000 : context.LatencyState.responding;
+            let reentered = false;
+            Object.defineProperty(context.LatencyState, site, {
+                configurable: true,
+                get: () => val,
+                set(v) {
+                    val = v;
+                    if (!reentered) {
+                        reentered = true;
+                        if (action === "markModelResponse") {
+                            context.markModelResponse("audio");
+                        } else if (action === "markUserTurnEnd") {
+                            nowMs = 2200;
+                            context.markUserTurnEnd("text", { force: true });
+                        } else {
+                            context.LatencyState.responding = true;
+                            context.markUserSpeechStart();
+                        }
+                    }
+                },
+            });
+
+            context.resetLatencyTurn();
+            assert.equal(reentered, true, `resetLatencyTurn ${site}/${action}: re-entered`);
+            if (action === "markModelResponse") {
+                assert.equal(context.LatencyState.responding, true, `resetLatencyTurn ${site}: kept responding`);
+            } else if (action === "markUserTurnEnd") {
+                assert.equal(context.LatencyState.turnEndedAt, 2200, `resetLatencyTurn ${site}: kept turnEndedAt`);
+                assert.equal(context.LatencyState.speechOverModel, true, `resetLatencyTurn ${site}: kept speechOverModel`);
+            } else {
+                assert.equal(context.LatencyState.speechOverModel, true, `resetLatencyTurn ${site}: kept speechOverModel`);
+            }
+        }
+    }
+
+    // 2. cancelTurnStart(): re-entrant turn start / state updates inside turnAttempt setter, turnStarting setter,
+    //    or turnAttempt getter are preserved without cancelling the replacement turn.
+    {
+        // 2a. Direct AppState.turnStarting = true inside AppState.turnAttempt setter stays true.
+        const { context } = loadSession();
+        let attemptVal = context.AppState.turnAttempt;
+        let reentered = false;
+        Object.defineProperty(context.AppState, "turnAttempt", {
+            configurable: true,
+            get: () => attemptVal,
+            set(v) {
+                attemptVal = v;
+                if (!reentered) {
+                    reentered = true;
+                    context.AppState.turnStarting = true;
+                }
+            },
+        });
+        context.cancelTurnStart();
+        assert.equal(reentered, true, "cancelTurnStart turnAttempt set: re-entered");
+        assert.equal(context.AppState.turnStarting, true, "cancelTurnStart: preserved turnStarting=true");
+
+        // 2b. Re-entrant turnBtnClick() inside AppState.turnStarting setter is not cancelled by outer bumpAttempt.
+        const app2 = loadSession();
+        app2.api.isSetupComplete = true;
+        app2.context.showMicState(false);
+        app2.context.AppState.liveAudioInputManager.updateAudioInterval = () => new Promise(() => {});
+        app2.context.AppState.turnStarting = true;
+        let startingVal = true;
+        let turnAttemptAfterInner = -1;
+        let innerReentered = false;
+        let innerPromise;
+        Object.defineProperty(app2.context.AppState, "turnStarting", {
+            configurable: true,
+            get: () => startingVal,
+            set(v) {
+                startingVal = v;
+                if (v === false && !innerReentered) {
+                    innerReentered = true;
+                    innerPromise = app2.context.turnBtnClick();
+                    turnAttemptAfterInner = app2.context.AppState.turnAttempt;
+                }
+            },
+        });
+        app2.context.cancelTurnStart();
+        assert.equal(innerReentered, true, "cancelTurnStart turnStarting set: re-entered");
+        assert.ok(innerPromise, "cancelTurnStart: inner turnBtnClick started");
+        assert.equal(app2.context.AppState.turnStarting, true, "cancelTurnStart: kept inner turnStarting=true");
+        assert.equal(
+            app2.context.AppState.turnAttempt,
+            turnAttemptAfterInner,
+            "cancelTurnStart: outer call did not bump turnAttempt past inner turnBtnClick"
+        );
+
+        // 2c. Re-entrant turnBtnClick() inside AppState.turnAttempt getter aborts before clearing turnStarting.
+        const app3 = loadSession();
+        app3.api.isSetupComplete = true;
+        app3.context.showMicState(false);
+        app3.context.AppState.liveAudioInputManager.updateAudioInterval = () => new Promise(() => {});
+        let attemptVal3 = app3.context.AppState.turnAttempt;
+        let getterReentered = false;
+        Object.defineProperty(app3.context.AppState, "turnAttempt", {
+            configurable: true,
+            get() {
+                if (!getterReentered) {
+                    getterReentered = true;
+                    app3.context.turnBtnClick();
+                }
+                return attemptVal3;
+            },
+            set(v) {
+                attemptVal3 = v;
+            },
+        });
+        app3.context.cancelTurnStart();
+        assert.equal(getterReentered, true, "cancelTurnStart turnAttempt get: re-entered");
+        assert.equal(app3.context.AppState.turnStarting, true, "cancelTurnStart get: kept inner turnStarting=true");
+    }
+
+    // 3. micOffBtnClick() and cameraOffBtnClick(): re-entrant endSession(), off-click, show*State(false),
+    //    or nested on-click inside button hidden setters does not start stale or duplicate capture.
+    for (const action of ["endSession", "micBtnClick", "showMicStateFalse", "nestedMicOff"]) {
+        const { context, element } = loadSession();
+        let audioStarts = 0;
+        context.AppState.liveAudioInputManager.updateAudioInterval = () => {
+            audioStarts++;
+            return new Promise(() => {});
+        };
+        let micHidden = true;
+        let reentered = false;
+        Object.defineProperty(element("micBtn"), "hidden", {
+            configurable: true,
+            get: () => micHidden,
+            set(v) {
+                micHidden = v;
+                if (v === false && !reentered) {
+                    reentered = true;
+                    if (action === "endSession") {
+                        context.endSession();
+                        micHidden = false;
+                        element("micOffBtn").hidden = true;
+                    } else if (action === "micBtnClick") {
+                        context.micBtnClick();
+                    } else if (action === "showMicStateFalse") {
+                        context.showMicState(false);
+                    } else {
+                        context.micOffBtnClick();
+                    }
+                }
+            },
+        });
+        context.micOffBtnClick();
+        assert.equal(reentered, true, `micOffBtnClick ${action}: re-entered`);
+        assert.equal(
+            audioStarts,
+            action === "nestedMicOff" ? 1 : 0,
+            `micOffBtnClick ${action}: expected audio start count`
+        );
+    }
+
+    for (const action of ["endSession", "cameraBtnClick", "showCameraStateFalse", "nestedCameraOff"]) {
+        const { context, element } = loadSession();
+        let videoStarts = 0;
+        context.AppState.liveVideoManager.startWebcam = () => {
+            videoStarts++;
+            return new Promise(() => {});
+        };
+        let camHidden = true;
+        let reentered = false;
+        Object.defineProperty(element("cameraBtn"), "hidden", {
+            configurable: true,
+            get: () => camHidden,
+            set(v) {
+                camHidden = v;
+                if (v === false && !reentered) {
+                    reentered = true;
+                    if (action === "endSession") {
+                        context.endSession();
+                        camHidden = false;
+                        element("cameraOffBtn").hidden = true;
+                    } else if (action === "cameraBtnClick") {
+                        context.cameraBtnClick();
+                    } else if (action === "showCameraStateFalse") {
+                        context.showCameraState(false);
+                    } else {
+                        context.cameraOffBtnClick();
+                    }
+                }
+            },
+        });
+        context.cameraOffBtnClick();
+        assert.equal(reentered, true, `cameraOffBtnClick ${action}: re-entered`);
+        assert.equal(
+            videoStarts,
+            action === "nestedCameraOff" ? 1 : 0,
+            `cameraOffBtnClick ${action}: expected video start count`
+        );
+    }
+});
+
+test("announceConnectionStatus() and #voice-dropdown/#transportMode change listeners re-check ownership across re-entrant callbacks", () => {
+    // 1. announceConnectionStatus(): re-entrant status transitions inside getElementById("connection-announcer")
+    //    or a throwing textContent setter preserve the newest announcement and avoid stale overwrites/logs.
+    for (const scenario of ["disconnected", "roundtripConnected", "sameSpeaking", "throwAfterReentry"]) {
+        const errors = [];
+        const { context, element, document } = loadApp({
+            console: { error: (...args) => errors.push(args.join(" ")), warn() {}, log() {} },
+        });
+        const announcer = element("connection-announcer");
+        const writes = [];
+        let text = "";
+        let reentered = false;
+        Object.defineProperty(announcer, "textContent", {
+            configurable: true,
+            get: () => text,
+            set(v) {
+                if (scenario === "throwAfterReentry" && !reentered) {
+                    reentered = true;
+                    context.announceConnectionStatus("disconnected");
+                    throw new Error("stale announcer boom");
+                }
+                writes.push(v);
+                text = v;
+            },
+        });
+        if (scenario !== "throwAfterReentry") {
+            const origGet = document.getElementById;
+            document.getElementById = (id) => {
+                if (id === "connection-announcer" && !reentered) {
+                    reentered = true;
+                    if (scenario === "disconnected") {
+                        context.announceConnectionStatus("disconnected");
+                    } else if (scenario === "roundtripConnected") {
+                        context.announceConnectionStatus("disconnected");
+                        context.announceConnectionStatus("connected");
+                    } else {
+                        context.setAppStatus("speaking");
+                    }
+                }
+                return origGet(id);
+            };
+        }
+
+        context.announceConnectionStatus("connected");
+        assert.equal(reentered, true, `announceConnectionStatus ${scenario}: re-entered`);
+        if (scenario === "disconnected" || scenario === "throwAfterReentry") {
+            assert.equal(text, "Disconnected", `announceConnectionStatus ${scenario}: kept Disconnected`);
+            assert.deepEqual(writes, ["Disconnected"], `announceConnectionStatus ${scenario}: single newest write`);
+        } else if (scenario === "roundtripConnected") {
+            assert.equal(text, "Connected", `announceConnectionStatus ${scenario}: kept Connected`);
+            assert.deepEqual(
+                writes,
+                ["Disconnected", "Connected"],
+                `announceConnectionStatus ${scenario}: no stale outer double-write`
+            );
+        } else {
+            assert.equal(text, "Connected", `announceConnectionStatus ${scenario}: wrote Connected for speaking`);
+            assert.deepEqual(writes, ["Connected"]);
+        }
+        assert.equal(errors.length, 0, `announceConnectionStatus ${scenario}: no stale error logs`);
+    }
+
+    // 2. #voice-dropdown change listener: re-entrant selectBrandedVoice() or voiceAttempt bump inside
+    //    AppState.voiceAttempt setter is not overwritten by the outer listener.
+    for (const action of ["selectBrandedVoice", "bumpVoiceAttempt"]) {
+        const { context, element } = loadApp();
+        context.BrandedVoices.set("v-old", "OLD=");
+        context.BrandedVoices.set("v-new", "NEW=");
+        element("voice-dropdown").value = "v-old";
+        context.initDOMEventListeners();
+
+        let voiceAttemptVal = context.AppState.voiceAttempt;
+        let reentered = false;
+        Object.defineProperty(context.AppState, "voiceAttempt", {
+            configurable: true,
+            get: () => voiceAttemptVal,
+            set(v) {
+                voiceAttemptVal = v;
+                if (!reentered) {
+                    reentered = true;
+                    if (action === "selectBrandedVoice") {
+                        context.selectBrandedVoice("v-new");
+                    } else {
+                        context.AppState.voiceAttempt = v + 1;
+                        context.AppState.customVoiceBase64 = "NEW=";
+                    }
+                }
+            },
+        });
+
+        element("voice-dropdown").listeners.change[0]();
+        assert.equal(reentered, true, `voice-dropdown change ${action}: re-entered`);
+        assert.equal(
+            context.AppState.customVoiceBase64,
+            "NEW=",
+            `voice-dropdown change ${action}: preserved newer voice`
+        );
+    }
+
+    // 3. #transportMode change listener and syncTransportForEnvironment(): re-entrant transport changes
+    //    or syncs inside #transportMode.value getter do not overwrite the newer preferredTransport.
+    for (const action of ["nestedChange", "syncProd", "reverseSyncProd"]) {
+        const { context, element } = loadApp();
+        const transportEl = element("transportMode");
+        transportEl.value = "websocket";
+        context.initDOMEventListeners();
+
+        let tVal = "websocket";
+        let reentered = false;
+        Object.defineProperty(transportEl, "value", {
+            configurable: true,
+            get() {
+                if (!reentered) {
+                    reentered = true;
+                    if (action === "nestedChange") {
+                        tVal = "webrtc";
+                        transportEl.listeners.change[0]();
+                        return "websocket";
+                    }
+                    if (action === "syncProd") {
+                        tVal = "webrtc";
+                        context.syncTransportForEnvironment("prod");
+                        return "websocket";
+                    }
+                    tVal = "webrtc";
+                    transportEl.listeners.change[0]();
+                    return "websocket";
+                }
+                return tVal;
+            },
+            set(v) {
+                tVal = v;
+            },
+        });
+
+        if (action === "reverseSyncProd") {
+            context.syncTransportForEnvironment("prod");
+            assert.equal(reentered, true, "syncTransportForEnvironment reverseSyncProd: re-entered");
+            assert.equal(
+                context.AppState.preferredTransport,
+                "webrtc",
+                "syncTransportForEnvironment: preserved re-entrant #transportMode change"
+            );
+            assert.equal(tVal, "webrtc", "syncTransportForEnvironment: did not overwrite select after re-entry");
+        } else {
+            transportEl.listeners.change[0]();
+            assert.equal(reentered, true, `transportMode change ${action}: re-entered`);
+            assert.equal(
+                context.AppState.preferredTransport,
+                "webrtc",
+                `transportMode change ${action}: preserved newer preferredTransport`
+            );
+        }
+    }
+});
