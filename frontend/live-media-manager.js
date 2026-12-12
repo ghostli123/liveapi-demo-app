@@ -816,7 +816,7 @@ class LiveAudioOutputManager {
                 // WebRTC sessions also start this player (on Connect) but
                 // get their audio from the peer connection.
                 () => {
-                    if (isFailureSuperseded()) return;
+                    if (isFailureSuperseded() || (ready && supersededAudioOutputPromises.has(ready))) return;
                     let currentGeneration;
                     try {
                         currentGeneration = this.generation;
@@ -1452,17 +1452,20 @@ class LiveAudioOutputManager {
         const ready = loaded.then(() => {
             if (isSuperseded() || this.generation !== generation) {
                 aborted = true;
+                supersededAudioOutputPromises.add(ready);
                 closeOnce();
                 throw new Error("Audio player initialization superseded");
             }
             const contextState = readAudioContextState(audioContext);
             if (isSuperseded() || this.generation !== generation) {
                 aborted = true;
+                supersededAudioOutputPromises.add(ready);
                 closeOnce();
                 throw new Error("Audio player initialization superseded");
             }
             if (contextState === "closed") {
                 aborted = true;
+                supersededAudioOutputPromises.add(ready);
                 try {
                     this.generation++;
                 } catch {
@@ -1492,6 +1495,7 @@ class LiveAudioOutputManager {
             const checkCurrent = () => {
                 if (isSuperseded() || this.generation !== generation) {
                     aborted = true;
+                    supersededAudioOutputPromises.add(ready);
                     throw new Error("Audio player initialization superseded");
                 }
             };
@@ -1642,6 +1646,7 @@ class LiveAudioOutputManager {
         let readyAttempted = false;
         const rollbackSyncSetup = () => {
             aborted = true;
+            supersededAudioOutputPromises.add(ready);
             if (audioContextAttempted) {
                 let clearAudioContext = !isReplaced();
                 try {
@@ -2237,6 +2242,14 @@ const releasedAudioInputResources = new WeakSet();
 const audioInputDisconnectCounts = new WeakMap();
 
 /**
+ * Counts connectMicrophone() entries per LiveAudioInputManager so stale
+ * connect/ended paths detect a replacement connectMicrophone() even if
+ * `disconnectMicrophone` is overridden or `this.generation` is non-writable.
+ * @type {WeakMap<object, number>}
+ */
+const audioInputConnectCounts = new WeakMap();
+
+/**
  * Records the latest non-null interval cleared by prototype
  * disconnectMicrophone() alongside the disconnect count at which it was
  * cleared, so connectMicrophone() can avoid double-clearing an interval that
@@ -2311,11 +2324,15 @@ class LiveAudioInputManager {
     }
 
     async connectMicrophone() {
+        const connectCount = (audioInputConnectCounts.get(this) || 0) + 1;
+        audioInputConnectCounts.set(this, connectCount);
         // Release any active mic/interval and bump generation to abandon a
         // connect still in flight.
         runAudioInputMethod(this, "disconnectMicrophone");
         const disconnectCount = audioInputDisconnectCounts.get(this) || 0;
-        const isDisconnected = () => (audioInputDisconnectCounts.get(this) || 0) !== disconnectCount;
+        const isDisconnected = () =>
+            (audioInputDisconnectCounts.get(this) || 0) !== disconnectCount ||
+            (audioInputConnectCounts.get(this) || 0) !== connectCount;
         const generation = this.generation;
         if (isDisconnected()) return;
         /** @returns {{ ok: true, value: number } | { ok: false, error: unknown }} */
@@ -2674,7 +2691,16 @@ class LiveAudioInputManager {
         }
         if (endedBeforeAttach) {
             cleanupOnFailure(true);
-            invokeMediaCallback(this, "onMicrophoneEnded");
+            const endedDisconnectCount = audioInputDisconnectCounts.get(this) || 0;
+            if ((audioInputConnectCounts.get(this) || 0) === connectCount) {
+                invokeMediaCallbackIf(
+                    this,
+                    "onMicrophoneEnded",
+                    () =>
+                        (audioInputDisconnectCounts.get(this) || 0) === endedDisconnectCount &&
+                        (audioInputConnectCounts.get(this) || 0) === connectCount
+                );
+            }
             return;
         }
         try {
@@ -2739,13 +2765,22 @@ class LiveAudioInputManager {
         }
         if (endedDuringLoad) {
             cleanupOnFailure(true);
-            invokeMediaCallback(this, "onMicrophoneEnded");
+            const endedDisconnectCount = audioInputDisconnectCounts.get(this) || 0;
+            if ((audioInputConnectCounts.get(this) || 0) === connectCount) {
+                invokeMediaCallbackIf(
+                    this,
+                    "onMicrophoneEnded",
+                    () =>
+                        (audioInputDisconnectCounts.get(this) || 0) === endedDisconnectCount &&
+                        (audioInputConnectCounts.get(this) || 0) === connectCount
+                );
+            }
             return;
         }
         try {
             const intervalMs = parseIntervalMs(this.intervalMs, AUDIO_INTERVAL_MS);
             this.intervalMs = intervalMs;
-            if (generation !== this.generation || (audioInputDisconnectCounts.get(this) || 0) !== disconnectCount) {
+            if (isDisconnected() || generation !== this.generation || isDisconnected()) {
                 releaseIfStillOwned();
                 return;
             }
@@ -2766,7 +2801,15 @@ class LiveAudioInputManager {
             createdProcessor = processor;
             processorAttempted = true;
             this.processor = processor;
-            if ((audioInputDisconnectCounts.get(this) || 0) !== disconnectCount) {
+            if (isDisconnected()) {
+                releaseIfStillOwned();
+                return;
+            }
+            const genAfterProcessor = readGeneration();
+            if (!genAfterProcessor.ok) {
+                throw genAfterProcessor.error;
+            }
+            if (generation !== genAfterProcessor.value || isDisconnected()) {
                 releaseIfStillOwned();
                 return;
             }
@@ -2903,10 +2946,7 @@ class LiveAudioInputManager {
                 clearIntervalQuietly(interval);
                 throw genAfterSetInterval.error;
             }
-            if (
-                generation !== genAfterSetInterval.value ||
-                (audioInputDisconnectCounts.get(this) || 0) !== disconnectCount
-            ) {
+            if (generation !== genAfterSetInterval.value || isDisconnected()) {
                 clearIntervalQuietly(interval);
                 releaseIfStillOwned();
                 return;
@@ -2924,20 +2964,14 @@ class LiveAudioInputManager {
                 rollbackInterval(interval);
                 throw genAfterAssign.error;
             }
-            if (
-                generation !== genAfterAssign.value ||
-                (audioInputDisconnectCounts.get(this) || 0) !== disconnectCount
-            ) {
+            if (generation !== genAfterAssign.value || isDisconnected()) {
                 rollbackInterval(interval);
                 releaseIfStillOwned();
                 return;
             }
         } catch (error) {
             const gen = readGeneration();
-            if (
-                (!gen.ok || generation === gen.value) &&
-                (audioInputDisconnectCounts.get(this) || 0) === disconnectCount
-            ) {
+            if ((!gen.ok || generation === gen.value) && !isDisconnected()) {
                 cleanupOnFailure(gen.ok);
             } else {
                 releaseIfStillOwned();
@@ -3307,12 +3341,20 @@ class MicLevelMeter {
                     return;
                 }
                 analyser.getFloatTimeDomainData(samples);
+                if ((micLevelMeterStopCounts.get(this) || 0) !== startStopCount) return;
+                if (readAudioContextState(context) === "closed") {
+                    runMicLevelMeterStop(this);
+                    return;
+                }
                 let sum = 0;
                 for (const sample of samples) sum += sample * sample;
                 // Map -60..0 dBFS to 0..1: perceived loudness is logarithmic,
                 // and a linear scale pins loud microphones at the top.
                 const dbfs = 10 * Math.log10(sum / samples.length + 1e-12);
-                this._emitLevel(Math.min(1, Math.max(0, (dbfs + 60) / 60)));
+                const level = Math.min(1, Math.max(0, (dbfs + 60) / 60));
+                const emitLevel = this._emitLevel;
+                if ((micLevelMeterStopCounts.get(this) || 0) !== startStopCount) return;
+                emitLevel.call(this, level);
                 if ((micLevelMeterStopCounts.get(this) || 0) === startStopCount && this.context === context) {
                     if (readAudioContextState(context) === "closed") {
                         runMicLevelMeterStop(this);
@@ -3570,6 +3612,21 @@ const frameSourceDetachCounts = new WeakMap();
  * @type {WeakMap<object, number>}
  */
 const frameSourceAttachCounts = new WeakMap();
+
+/**
+ * Counts stopWebcam()/stopCapture() calls per LiveFrameSource so an in-flight
+ * startWebcam()/startCapture() detects supersession even when `this.generation`
+ * is non-writable or frozen.
+ * @type {WeakMap<object, number>}
+ */
+const frameSourceStopCounts = new WeakMap();
+
+/**
+ * Counts startWebcam()/startCapture() entries per LiveFrameSource so a newer
+ * start supersedes an earlier one even if `this.generation` is non-writable.
+ * @type {WeakMap<object, number>}
+ */
+const frameSourceStartCounts = new WeakMap();
 
 /**
  * Counts startSendingFrames() timer-arming entries per LiveFrameSource so a
@@ -4171,14 +4228,26 @@ class LiveVideoManager extends LiveFrameSource {
             return true; // Already started
         }
         const generation = ++this.generation;
+        const startCount = (frameSourceStartCounts.get(this) || 0) + 1;
+        frameSourceStartCounts.set(this, startCount);
+        const stopCount = frameSourceStopCounts.get(this) || 0;
+        const attachCount = frameSourceAttachCounts.get(this) || 0;
+        const isSupersededByLifecycle = () =>
+            (frameSourceStopCounts.get(this) || 0) !== stopCount ||
+            (frameSourceStartCounts.get(this) || 0) !== startCount ||
+            (frameSourceAttachCounts.get(this) || 0) !== attachCount;
         let stream;
         try {
             const deviceId = this.deviceId;
+            if (isSupersededByLifecycle() || generation !== this.generation) {
+                return false;
+            }
             stream = await navigator.mediaDevices.getUserMedia({
                 video: deviceId ? { deviceId: { exact: deviceId } } : true,
             });
         } catch (error) {
             // Abandoned (e.g. by a device change); the caller would stop the newer camera.
+            if (isSupersededByLifecycle()) return false;
             let superseded = false;
             try {
                 superseded = generation !== this.generation;
@@ -4188,14 +4257,19 @@ class LiveVideoManager extends LiveFrameSource {
             if (superseded) return false;
             throw error;
         }
+        if (isSupersededByLifecycle()) {
+            stopStreamTracks(stream, "video");
+            return false;
+        }
         let currentGeneration;
         try {
             currentGeneration = this.generation;
         } catch (error) {
             stopStreamTracks(stream, "video");
+            if (isSupersededByLifecycle()) return false;
             throw error;
         }
-        if (generation !== currentGeneration) {
+        if (isSupersededByLifecycle() || generation !== currentGeneration) {
             // stopWebcam() was called while waiting for the camera.
             stopStreamTracks(stream, "video");
             return false;
@@ -4204,6 +4278,7 @@ class LiveVideoManager extends LiveFrameSource {
     }
 
     stopWebcam() {
+        frameSourceStopCounts.set(this, (frameSourceStopCounts.get(this) || 0) + 1);
         writeTeardownField(() => {
             this.generation++;
         });
@@ -4227,10 +4302,19 @@ class LiveScreenManager extends LiveFrameSource {
     async startCapture(options = {}) {
         const sendFrames = readBooleanOption(options, "sendFrames", true);
         const generation = ++this.generation;
+        const startCount = (frameSourceStartCounts.get(this) || 0) + 1;
+        frameSourceStartCounts.set(this, startCount);
+        const stopCount = frameSourceStopCounts.get(this) || 0;
+        const attachCount = frameSourceAttachCounts.get(this) || 0;
+        const isSupersededByLifecycle = () =>
+            (frameSourceStopCounts.get(this) || 0) !== stopCount ||
+            (frameSourceStartCounts.get(this) || 0) !== startCount ||
+            (frameSourceAttachCounts.get(this) || 0) !== attachCount;
         let stream;
         try {
             stream = await navigator.mediaDevices.getDisplayMedia();
         } catch (error) {
+            if (isSupersededByLifecycle()) return false;
             let superseded = false;
             try {
                 superseded = generation !== this.generation;
@@ -4240,14 +4324,19 @@ class LiveScreenManager extends LiveFrameSource {
             if (superseded) return false;
             throw error;
         }
+        if (isSupersededByLifecycle()) {
+            stopStreamTracks(stream, "screen");
+            return false;
+        }
         let currentGeneration;
         try {
             currentGeneration = this.generation;
         } catch (error) {
             stopStreamTracks(stream, "screen");
+            if (isSupersededByLifecycle()) return false;
             throw error;
         }
-        if (generation !== currentGeneration) {
+        if (isSupersededByLifecycle() || generation !== currentGeneration) {
             // The session ended (or the camera took over) during the picker.
             stopStreamTracks(stream, "screen");
             return false;
@@ -4259,13 +4348,21 @@ class LiveScreenManager extends LiveFrameSource {
         let calledDetach = null;
         try {
             const detach = /** @type {any} */ (this)._detach;
+            if (isSupersededByLifecycle()) {
+                stopStreamTracks(stream, "screen");
+                return false;
+            }
             if (typeof detach !== "function") {
                 throw new TypeError("_detach is not a function");
             }
             calledDetach = detach;
             detach.call(this);
         } catch (error) {
-            if (calledDetach !== fallbackDetach && typeof fallbackDetach === "function") {
+            if (
+                !isSupersededByLifecycle() &&
+                calledDetach !== fallbackDetach &&
+                typeof fallbackDetach === "function"
+            ) {
                 try {
                     fallbackDetach.call(this);
                 } catch {
@@ -4273,12 +4370,30 @@ class LiveScreenManager extends LiveFrameSource {
                 }
             }
             stopStreamTracks(stream, "screen");
+            if (isSupersededByLifecycle()) return false;
             throw error;
+        }
+        if (isSupersededByLifecycle()) {
+            stopStreamTracks(stream, "screen");
+            return false;
+        }
+        let generationAfterDetach;
+        try {
+            generationAfterDetach = this.generation;
+        } catch (error) {
+            stopStreamTracks(stream, "screen");
+            if (isSupersededByLifecycle()) return false;
+            throw error;
+        }
+        if (isSupersededByLifecycle() || generation !== generationAfterDetach) {
+            stopStreamTracks(stream, "screen");
+            return false;
         }
         return runFrameSourceAttach(this, stream, sendFrames, "screen");
     }
 
     stopCapture() {
+        frameSourceStopCounts.set(this, (frameSourceStopCounts.get(this) || 0) + 1);
         writeTeardownField(() => {
             this.generation++; // Abandons a startCapture() still in the picker.
         });
@@ -6885,6 +7000,7 @@ class G3RtcWebRtcManager {
             throw new Error("RTCPeerConnection is not initialized");
         }
         const closeCount = g3RtcCloseCounts.get(this) || 0;
+        const initiateCount = g3RtcInitiateCounts.get(this) || 0;
         await pc.setRemoteDescription({
             type: "answer",
             sdp: G3RtcWebRtcManager.fixAnswerSdp(answerSdp),
@@ -6959,8 +7075,14 @@ class G3RtcWebRtcManager {
             connectionState = pc.connectionState ?? null;
         } catch (error) {
             console.warn("[WebRTC] Error reading connectionState:", error);
-            if ((g3RtcCloseCounts.get(this) || 0) === closeCount) {
+            const stillOwnedSession = () =>
+                (g3RtcCloseCounts.get(this) || 0) === closeCount &&
+                (g3RtcInitiateCounts.get(this) || 0) === initiateCount &&
+                readTeardownField(() => this.pc) === pc;
+            if (stillOwnedSession()) {
                 runWebRtcTeardownMethod(this, "stopStatsPolling");
+            }
+            if (stillOwnedSession()) {
                 runWebRtcTeardownMethod(this, "clearConnectTimer");
             }
             return;
@@ -6968,7 +7090,13 @@ class G3RtcWebRtcManager {
         if ((g3RtcCloseCounts.get(this) || 0) !== closeCount || this.pc !== pc) return;
         if (connectionState === "failed" || connectionState === "closed") {
             runWebRtcTeardownMethod(this, "stopStatsPolling");
-            runWebRtcTeardownMethod(this, "clearConnectTimer");
+            if (
+                (g3RtcCloseCounts.get(this) || 0) === closeCount &&
+                (g3RtcInitiateCounts.get(this) || 0) === initiateCount &&
+                readTeardownField(() => this.pc) === pc
+            ) {
+                runWebRtcTeardownMethod(this, "clearConnectTimer");
+            }
             return;
         }
         // If no candidate pair works, the connection can sit in "connecting"
@@ -7079,12 +7207,13 @@ class G3RtcWebRtcManager {
                 };
                 try {
                     timer = setTimeout(() => {
-                        if (connectTimerDisarmed) return;
-                        if (
+                        const isTimerSuperseded = () =>
+                            connectTimerDisarmed ||
                             (g3RtcCloseCounts.get(this) || 0) !== closeCount ||
+                            (g3RtcInitiateCounts.get(this) || 0) !== initiateCount ||
                             (g3RtcConnectTimerClearCounts.get(this) || 0) !== clearCount ||
-                            (g3RtcConnectTimerArmCounts.get(this) || 0) !== armCount
-                        ) {
+                            (g3RtcConnectTimerArmCounts.get(this) || 0) !== armCount;
+                        if (isTimerSuperseded()) {
                             return;
                         }
                         connectTimerFired = true;
@@ -7102,23 +7231,29 @@ class G3RtcWebRtcManager {
                                 }
                             });
                         }
+                        if (isTimerSuperseded()) {
+                            return;
+                        }
                         let shouldFail;
                         try {
-                            const currentPc = hasCurrentPc ? cachedCurrentPc : this.pc;
                             shouldFail =
-                                currentPc === pc &&
+                                (!hasCurrentPc || cachedCurrentPc === pc) &&
                                 !this.hasConnected &&
-                                readPeerConnectionState(pc) !== "connected";
+                                !isTimerSuperseded() &&
+                                readPeerConnectionState(pc) !== "connected" &&
+                                !isTimerSuperseded() &&
+                                (hasCurrentPc ? cachedCurrentPc : this.pc) === pc;
                         } catch (err) {
                             console.warn("[WebRTC] connect timeout check error:", err);
                             return;
                         }
-                        if (shouldFail) {
-                            console.warn("[WebRTC] Not connected after", WEBRTC_CONNECT_TIMEOUT_MS, "ms");
-                            runWebRtcTeardownMethod(this, "_failConnection", {
-                                warnLabel: "[WebRTC] connect timeout failure handler error:",
-                            });
+                        if (!shouldFail || isTimerSuperseded()) {
+                            return;
                         }
+                        console.warn("[WebRTC] Not connected after", WEBRTC_CONNECT_TIMEOUT_MS, "ms");
+                        runWebRtcTeardownMethod(this, "_failConnection", {
+                            warnLabel: "[WebRTC] connect timeout failure handler error:",
+                        });
                     }, WEBRTC_CONNECT_TIMEOUT_MS);
                     if (connectTimerFired || !isStillOwned()) {
                         connectTimerDisarmed = true;
@@ -7496,7 +7631,7 @@ class G3RtcWebRtcManager {
                 return;
             }
             const pending = replaceTrack.call(sender, track);
-            if (isClosed()) {
+            if (isAborted()) {
                 Promise.resolve(pending).catch(() => {});
                 return;
             }

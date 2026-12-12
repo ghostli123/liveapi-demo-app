@@ -21345,8 +21345,9 @@ test("MicLevelMeter.stop, LiveScreenManager.startCapture, G3RtcWebRtcManager.sta
         // Read 4: after this.stream = stream (or in pre-module getAudioTracks catch).
         // Read 5: after addModule (or in addModule catch).
         // Read 6: in post-module getAudioTracks catch or inside wiring try block (after intervalMs).
-        // Read 7: pre-interval generation check (after onTrackEnded).
-        // Read 8: in wiring catch block (when setInterval throws).
+        // Read 7: post-processor generation check (after this.processor = processor).
+        // Read 8: pre-interval generation check (after onTrackEnded).
+        // Read 9: in wiring catch block (when setInterval throws).
         const scenarios = [
             {
                 name: "getUserMedia catch throwing generation",
@@ -21399,15 +21400,21 @@ test("MicLevelMeter.stop, LiveScreenManager.startCapture, G3RtcWebRtcManager.sta
                 expectedError: /generation boom @6/,
             },
             {
-                name: "pre-interval throwing generation after processor created",
+                name: "post-processor throwing generation",
                 throwOnGenRead: 7,
                 expectProcDisconnected: true,
                 expectedError: /generation boom @7/,
             },
             {
+                name: "pre-interval throwing generation after processor created",
+                throwOnGenRead: 8,
+                expectProcDisconnected: true,
+                expectedError: /generation boom @8/,
+            },
+            {
                 name: "wiring catch throwing generation after processor created",
                 setIntervalFail: true,
-                throwOnGenRead: 8,
+                throwOnGenRead: 9,
                 expectProcDisconnected: true,
                 expectedError: /setInterval boom/,
             },
@@ -32367,9 +32374,9 @@ test("LiveAudioInputManager.connectMicrophone() re-checks generation and disconn
         assert.equal(env2.contexts[0].closed, 1);
     }
 
-    // 10. this.generation throws after setInterval() (read 8) and after this.interval = interval (read 9):
+    // 10. this.generation throws after setInterval() (read 9) and after this.interval = interval (read 10):
     //     both clear the interval once, clear this.interval, release all resources, and reject.
-    for (const throwAtRead of [8, 9]) {
+    for (const throwAtRead of [9, 10]) {
         const env = makeEnv({ firstIntervalId: 50 + throwAtRead });
         const mgr = new env.LiveAudioInputManager();
         let genReads = 0;
@@ -39219,5 +39226,490 @@ test("G3RtcWebRtcManager.startMicrophone() guards onMicrophoneEnded against stop
         track.end();
         assert.equal(triggered, true);
         assert.equal(endedCalls, 0);
+    }
+});
+
+test("LiveVideoManager.startWebcam() and LiveScreenManager.startCapture() honor stop/start ownership on frozen instances and re-entrant callbacks", async () => {
+    // 1. LiveVideoManager.startWebcam(): non-writable generation and frozen instance honor stopWebcam()
+    //    on both getUserMedia() resolve and reject without attaching or rejecting.
+    for (const mode of ["non-writable-resolve", "frozen-resolve", "frozen-reject"]) {
+        let resolveGum;
+        let rejectGum;
+        const { LiveVideoManager } = loadScript("live-media-manager.js", ["LiveVideoManager"], {
+            navigator: {
+                mediaDevices: {
+                    getUserMedia: () =>
+                        new Promise((resolve, reject) => {
+                            resolveGum = resolve;
+                            rejectGum = reject;
+                        }),
+                },
+            },
+            setInterval: () => 1,
+            clearInterval: () => {},
+        });
+        const vm = new LiveVideoManager(null, null);
+        const startPromise = vm.startWebcam({ sendFrames: true });
+        if (mode === "non-writable-resolve") {
+            Object.defineProperty(vm, "generation", {
+                configurable: true,
+                writable: false,
+                value: vm.generation,
+            });
+        } else {
+            Object.freeze(vm);
+        }
+        vm.stopWebcam();
+        if (mode === "frozen-reject") {
+            rejectGum(new Error("permission denied after stop"));
+            assert.equal(await startPromise, false, `${mode} returns false`);
+        } else {
+            const track = fakeTrack();
+            resolveGum({ getTracks: () => [track], getVideoTracks: () => [track] });
+            assert.equal(await startPromise, false, `${mode} returns false`);
+            assert.equal(track.readyState, "ended", `${mode} stops granted track`);
+            assert.equal(vm.stream, null, `${mode} leaves stream null`);
+        }
+    }
+
+    // 2. LiveVideoManager.startWebcam(): stopWebcam() or generation bump inside deviceId getter skips getUserMedia().
+    for (const action of ["stop", "bump-generation"]) {
+        let gumCalls = 0;
+        const { LiveVideoManager } = loadScript("live-media-manager.js", ["LiveVideoManager"], {
+            navigator: {
+                mediaDevices: {
+                    getUserMedia: () => {
+                        gumCalls++;
+                        return Promise.reject(new Error("should not call getUserMedia"));
+                    },
+                },
+            },
+        });
+        const vm = new LiveVideoManager(null, null);
+        Object.defineProperty(vm, "deviceId", {
+            configurable: true,
+            get() {
+                if (action === "stop") vm.stopWebcam();
+                else vm.generation++;
+                return "cam-1";
+            },
+        });
+        assert.equal(await vm.startWebcam(), false, `${action} returns false`);
+        assert.equal(gumCalls, 0, `${action} does not call getUserMedia`);
+    }
+
+    // 3. LiveScreenManager.startCapture(): non-writable generation and frozen instance honor stopCapture()
+    //    on both getDisplayMedia() resolve and reject.
+    for (const mode of ["non-writable-resolve", "frozen-resolve", "frozen-reject"]) {
+        let resolveScreen;
+        let rejectScreen;
+        const { LiveScreenManager } = loadScript("live-media-manager.js", ["LiveScreenManager"], {
+            navigator: {
+                mediaDevices: {
+                    getDisplayMedia: () =>
+                        new Promise((resolve, reject) => {
+                            resolveScreen = resolve;
+                            rejectScreen = reject;
+                        }),
+                },
+            },
+            setInterval: () => 1,
+            clearInterval: () => {},
+        });
+        const sm = new LiveScreenManager(null, null);
+        const startPromise = sm.startCapture({ sendFrames: true });
+        if (mode === "non-writable-resolve") {
+            Object.defineProperty(sm, "generation", {
+                configurable: true,
+                writable: false,
+                value: sm.generation,
+            });
+        } else {
+            Object.freeze(sm);
+        }
+        sm.stopCapture();
+        if (mode === "frozen-reject") {
+            rejectScreen(new Error("picker cancelled after stop"));
+            assert.equal(await startPromise, false, `${mode} returns false`);
+        } else {
+            const track = fakeTrack();
+            resolveScreen({ getTracks: () => [track], getVideoTracks: () => [track] });
+            assert.equal(await startPromise, false, `${mode} returns false`);
+            assert.equal(track.readyState, "ended", `${mode} stops picked track`);
+            assert.equal(sm.stream, null, `${mode} leaves stream null`);
+        }
+    }
+
+    // 4. LiveScreenManager.startCapture(): stopCapture() (normal or throwing) or generation bump inside _detach()
+    //    stops the picked stream and returns false without attaching.
+    for (const mode of ["stop-normal", "stop-throw", "bump-generation"]) {
+        const track = fakeTrack();
+        const { LiveScreenManager } = loadScript("live-media-manager.js", ["LiveScreenManager"], {
+            navigator: {
+                mediaDevices: {
+                    getDisplayMedia: async () => ({ getTracks: () => [track], getVideoTracks: () => [track] }),
+                },
+            },
+            setInterval: () => 1,
+            clearInterval: () => {},
+        });
+        const sm = new LiveScreenManager(null, null);
+        const origDetach = sm._detach.bind(sm);
+        sm._detach = function () {
+            if (mode === "stop-normal") {
+                sm.stopCapture();
+                return origDetach();
+            }
+            if (mode === "stop-throw") {
+                sm.stopCapture();
+                throw new Error("detach threw after stopCapture");
+            }
+            sm.generation++;
+            return origDetach();
+        };
+        assert.equal(await sm.startCapture({ sendFrames: true }), false, `${mode} returns false`);
+        assert.equal(track.readyState, "ended", `${mode} stops picked track`);
+        assert.equal(sm.stream, null, `${mode} leaves stream null`);
+    }
+});
+
+test("LiveAudioOutputManager, G3RtcWebRtcManager, MicLevelMeter, and LiveAudioInputManager guard frozen/re-entrant ownership edges", async () => {
+    // 1. LiveAudioOutputManager._initializeAudioContext(): external close mid-load on a frozen instance
+    //    marks ready superseded so playAudioChunk() does not fire a spurious reportFailure()/onPlayerError.
+    {
+        const playerErrors = [];
+        const { LiveAudioOutputManager } = loadScript("live-media-manager.js", ["LiveAudioOutputManager"], {
+            Float32Array,
+            Int16Array,
+            AudioContext: class {
+                constructor() {
+                    this.state = "running";
+                    this.destination = {};
+                    this.audioWorklet = {
+                        addModule: async () => {
+                            this.state = "closed";
+                        },
+                    };
+                }
+                close() {
+                    this.state = "closed";
+                    return Promise.resolve();
+                }
+            },
+        });
+        const out = new LiveAudioOutputManager();
+        out.onPlayerError = (msg) => playerErrors.push(msg);
+        out.playAudioChunk("AAAAAA==");
+        Object.freeze(out);
+        await new Promise((r) => setImmediate(r));
+        await new Promise((r) => setImmediate(r));
+        assert.equal(playerErrors.length, 0);
+    }
+
+    // 2. G3RtcWebRtcManager._replaceTrack(): returns promptly when sender.replaceTrack() synchronously triggers
+    //    detachVideoStream() or stopMicrophone() and returns a never-settling promise.
+    for (const kind of ["video", "audio"]) {
+        const track = fakeTrack();
+        const { G3RtcWebRtcManager } = loadScript("live-media-manager.js", ["G3RtcWebRtcManager"], {
+            navigator: {
+                mediaDevices: {
+                    getUserMedia: async () => ({ getTracks: () => [track], getAudioTracks: () => [track] }),
+                },
+            },
+        });
+        const rtc = new G3RtcWebRtcManager(null);
+        const sender = {
+            replaceTrack(nextTrack) {
+                if (nextTrack !== null) {
+                    if (kind === "video") rtc.detachVideoStream();
+                    else rtc.stopMicrophone();
+                    return new Promise(() => {});
+                }
+                return Promise.resolve();
+            },
+        };
+        let settled;
+        if (kind === "video") {
+            rtc.videoSender = sender;
+            await rtc.attachVideoStream({ getTracks: () => [track], getVideoTracks: () => [track] });
+            settled = true;
+            assert.equal(rtc.videoTrack, null);
+        } else {
+            rtc.audioSender = sender;
+            await rtc.startMicrophone();
+            settled = true;
+            assert.equal(rtc.micStream, null);
+        }
+        assert.equal(settled, true, `${kind} _replaceTrack settled after sync abort`);
+    }
+
+    // 3. G3RtcWebRtcManager.completeSession(): connectionState catch preserves replacement pc's stats/timer,
+    //    and connectTimer callback skips _failConnection() when hasConnected or pc.connectionState triggers
+    //    close(), clearConnectTimer(), or pc replacement.
+    {
+        const activeIntervals = new Set();
+        let nextInt = 1;
+        const { G3RtcWebRtcManager } = loadScript("live-media-manager.js", ["G3RtcWebRtcManager"], {
+            setInterval: () => {
+                const id = nextInt++;
+                activeIntervals.add(id);
+                return id;
+            },
+            clearInterval: (id) => activeIntervals.delete(id),
+            setTimeout: () => 1,
+            clearTimeout: () => {},
+            document: { getElementById: () => null },
+        });
+        const rtc = new G3RtcWebRtcManager(null);
+        const pc2 = { connectionState: "connected", setRemoteDescription: async () => {} };
+        const pc1 = {
+            setRemoteDescription: async () => {},
+            get connectionState() {
+                rtc.pc = pc2;
+                rtc.startStatsPolling();
+                throw new Error("connectionState getter boom");
+            },
+        };
+        rtc.pc = pc1;
+        await rtc.completeSession("v=0\r\n");
+        assert.equal(activeIntervals.size, 1, "replacement pc statsInterval preserved");
+        rtc.stopStatsPolling();
+    }
+    for (const mode of ["hasConnected-close", "hasConnected-clear", "hasConnected-swap", "state-close"]) {
+        let timeoutFn = null;
+        const failedCalls = [];
+        const { G3RtcWebRtcManager } = loadScript("live-media-manager.js", ["G3RtcWebRtcManager"], {
+            setTimeout: (fn) => {
+                timeoutFn = fn;
+                return 1;
+            },
+            clearTimeout: () => {},
+            setInterval: () => 1,
+            clearInterval: () => {},
+            document: { getElementById: () => null },
+        });
+        const rtc = new G3RtcWebRtcManager(null);
+        rtc.onConnectionFailed = () => failedCalls.push(mode);
+        let stateReads = 0;
+        const pc = {
+            setRemoteDescription: async () => {},
+            close() {},
+            get connectionState() {
+                stateReads++;
+                if (mode === "state-close" && stateReads >= 2) {
+                    rtc.close();
+                }
+                return "connecting";
+            },
+        };
+        rtc.pc = pc;
+        await rtc.completeSession("v=0\r\n");
+        if (mode.startsWith("hasConnected-")) {
+            Object.defineProperty(rtc, "hasConnected", {
+                configurable: true,
+                get() {
+                    if (mode === "hasConnected-close") rtc.close();
+                    else if (mode === "hasConnected-clear") rtc.clearConnectTimer();
+                    else rtc.pc = { connectionState: "connecting", setRemoteDescription: async () => {} };
+                    return false;
+                },
+            });
+        }
+        timeoutFn();
+        assert.equal(failedCalls.length, 0, `${mode} must not fire _failConnection`);
+    }
+
+    // 4. MicLevelMeter.start() runTick(): does not emit non-zero level when stop() runs inside
+    //    getFloatTimeDomainData() or _emitLevel getter, nor when context closes inside getFloatTimeDomainData().
+    for (const mode of ["stop-in-samples", "close-in-samples", "stop-in-emit-getter"]) {
+        const levels = [];
+        let meter;
+        let ctx;
+        const { MicLevelMeter } = loadScript("live-media-manager.js", ["MicLevelMeter"], {
+            Float32Array,
+            AudioContext: class {
+                constructor() {
+                    ctx = this;
+                    this.state = "running";
+                }
+                createAnalyser() {
+                    return {
+                        fftSize: 4,
+                        getFloatTimeDomainData(arr) {
+                            arr.fill(0.5);
+                            if (mode === "stop-in-samples") meter.stop();
+                            else if (mode === "close-in-samples") ctx.state = "closed";
+                        },
+                    };
+                }
+                createMediaStreamSource() {
+                    return { connect() {} };
+                }
+                close() {
+                    this.state = "closed";
+                    return Promise.resolve();
+                }
+            },
+            requestAnimationFrame: () => 1,
+            cancelAnimationFrame: () => {},
+        });
+        meter = new MicLevelMeter((level) => levels.push(level));
+        if (mode === "stop-in-emit-getter") {
+            const protoEmit = MicLevelMeter.prototype._emitLevel;
+            let triggered = false;
+            Object.defineProperty(meter, "_emitLevel", {
+                configurable: true,
+                get() {
+                    if (!triggered && meter.context) {
+                        triggered = true;
+                        meter.stop();
+                    }
+                    return protoEmit;
+                },
+            });
+        }
+        meter.start({ getTracks: () => [fakeTrack()] });
+        assert.ok(
+            levels.every((l) => l === 0),
+            `${mode} emitted only 0 levels: ${JSON.stringify(levels)}`
+        );
+    }
+
+    // 5. LiveAudioInputManager.connectMicrophone(): endedBeforeAttach and endedDuringLoad do not fire
+    //    onMicrophoneEnded if a replacement connectMicrophone() starts inside the getter; and a direct
+    //    generation bump inside the this.processor setter releases resources before wiring or arming timers.
+    for (const phase of ["endedBeforeAttach", "endedDuringLoad"]) {
+        const endedCalls = [];
+        let req = 0;
+        let firstTrack;
+        let restartPromise = null;
+        const { LiveAudioInputManager } = loadScript("live-media-manager.js", ["LiveAudioInputManager"], {
+            AudioContext: class {
+                constructor() {
+                    this.state = "running";
+                    this.audioWorklet = {
+                        addModule: async () => {
+                            if (phase === "endedDuringLoad" && req === 1 && firstTrack) {
+                                firstTrack.readyState = "ended";
+                            }
+                        },
+                    };
+                }
+                createMediaStreamSource() {
+                    return { connect() {} };
+                }
+                close() {
+                    this.state = "closed";
+                    return Promise.resolve();
+                }
+            },
+            AudioWorkletNode: class {
+                constructor() {
+                    this.port = { onmessage: null, postMessage() {} };
+                }
+                disconnect() {}
+            },
+            navigator: {
+                mediaDevices: {
+                    getUserMedia: async () => {
+                        const t = fakeTrack();
+                        req++;
+                        if (req === 1) {
+                            firstTrack = t;
+                            if (phase === "endedBeforeAttach") t.readyState = "ended";
+                        }
+                        return { getTracks: () => [t], getAudioTracks: () => [t] };
+                    },
+                },
+            },
+            setInterval: () => 1,
+            clearInterval: () => {},
+        });
+        const mic = new LiveAudioInputManager();
+        let triggered = false;
+        Object.defineProperty(mic, "onMicrophoneEnded", {
+            configurable: true,
+            get() {
+                if (!triggered) {
+                    triggered = true;
+                    restartPromise = mic.connectMicrophone();
+                }
+                return () => endedCalls.push(phase);
+            },
+        });
+        await mic.connectMicrophone();
+        if (restartPromise) await restartPromise;
+        assert.equal(endedCalls.length, 0, `${phase} must not fire onMicrophoneEnded over replacement`);
+        mic.disconnectMicrophone();
+    }
+
+    {
+        let scheduled = 0;
+        let sourceConnected = 0;
+        let procDisconnected = 0;
+        let createdProc = null;
+        let ctxClosed = 0;
+        const track = fakeTrack();
+        const { LiveAudioInputManager } = loadScript("live-media-manager.js", ["LiveAudioInputManager"], {
+            AudioContext: class {
+                constructor() {
+                    this.state = "running";
+                    this.audioWorklet = { addModule: async () => {} };
+                }
+                createMediaStreamSource() {
+                    return {
+                        connect() {
+                            sourceConnected++;
+                        },
+                    };
+                }
+                close() {
+                    ctxClosed++;
+                    this.state = "closed";
+                    return Promise.resolve();
+                }
+            },
+            AudioWorkletNode: class {
+                constructor() {
+                    createdProc = this;
+                    this.port = { onmessage: null, postMessage() {} };
+                }
+                disconnect() {
+                    procDisconnected++;
+                }
+            },
+            navigator: {
+                mediaDevices: {
+                    getUserMedia: async () => ({ getTracks: () => [track], getAudioTracks: () => [track] }),
+                },
+            },
+            setInterval: () => {
+                scheduled++;
+                return 1;
+            },
+            clearInterval: () => {},
+        });
+        const mic = new LiveAudioInputManager();
+        let storedProc = null;
+        Object.defineProperty(mic, "processor", {
+            configurable: true,
+            get() {
+                return storedProc;
+            },
+            set(v) {
+                storedProc = v;
+                if (v !== null) {
+                    mic.generation++;
+                }
+            },
+        });
+        await mic.connectMicrophone();
+        assert.equal(storedProc, null);
+        assert.equal(procDisconnected, 1);
+        assert.equal(createdProc.port.onmessage, null);
+        assert.equal(sourceConnected, 0);
+        assert.equal(scheduled, 0);
+        assert.equal(track.readyState, "ended");
+        assert.equal(ctxClosed, 1);
     }
 });
