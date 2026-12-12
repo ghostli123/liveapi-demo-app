@@ -1384,6 +1384,44 @@ function runGeminiTeardownMethod(instance, methodName, ...args) {
 }
 
 /**
+ * Runs `_teardownSessionQuietly(teardownOptions)` and, unless a replacement
+ * session or nested teardown superseded the session, `_reportError(message)`,
+ * guarding both prototype fallbacks with WeakMap lifecycle ownership checks.
+ * @param {GeminiLiveAPI} instance
+ * @param {string | (() => string)} getErrorMessage
+ * @param {{abandonConnecting?: boolean, closeWebRtc?: boolean, markClosed?: boolean} | undefined} [teardownOptions]
+ */
+function runGeminiErrorTeardownAndReport(instance, getErrorMessage, teardownOptions = undefined) {
+    const teardownSnap = snapshotTeardownLifecycle(instance);
+    const teardownBefore = getApiCounter(sessionTeardownCounts, instance);
+    const shouldTeardown = () =>
+        !isSupersededAfterTeardown(instance, teardownSnap) &&
+        getApiCounter(sessionTeardownCounts, instance) === teardownBefore;
+    if (teardownOptions === undefined) {
+        runGeminiTeardownMethodIf(instance, "_teardownSessionQuietly", shouldTeardown);
+    } else {
+        runGeminiTeardownMethodIf(
+            instance,
+            "_teardownSessionQuietly",
+            shouldTeardown,
+            teardownOptions
+        );
+    }
+    if (isSupersededAfterTeardown(instance, teardownSnap)) return;
+    const errorMessage = typeof getErrorMessage === "function" ? getErrorMessage() : getErrorMessage;
+    if (isSupersededAfterTeardown(instance, teardownSnap)) return;
+    const teardownAfter = getApiCounter(sessionTeardownCounts, instance);
+    runGeminiTeardownMethodIf(
+        instance,
+        "_reportError",
+        () =>
+            !isSupersededAfterTeardown(instance, teardownSnap) &&
+            getApiCounter(sessionTeardownCounts, instance) === teardownAfter,
+        errorMessage
+    );
+}
+
+/**
  * Main Client API class for interacting with Gemini Live Realtime connections.
  * Manages WebSocket connections, HTTP backend control requests, tool declarations,
  * and real-time bandwidth statistics.
@@ -3874,12 +3912,14 @@ class GeminiLiveAPI {
         const setupWsBefore = getApiCounter(setupWsAttemptCounts, this);
         const wsCloseBefore = getApiCounter(wsCloseCounts, this);
         const startBefore = getApiCounter(sessionStartCounts, this);
+        const prepareBefore = getApiCounter(prepareAttemptCounts, this);
         const isLifecycleSuperseded = () =>
             getApiCounter(sessionTeardownCounts, this) !== teardownBefore ||
             getApiCounter(disconnectCounts, this) !== disconnectBefore ||
             getApiCounter(setupWsAttemptCounts, this) !== setupWsBefore ||
             getApiCounter(wsCloseCounts, this) !== wsCloseBefore ||
-            getApiCounter(sessionStartCounts, this) !== startBefore;
+            getApiCounter(sessionStartCounts, this) !== startBefore ||
+            getApiCounter(prepareAttemptCounts, this) !== prepareBefore;
         const bandwidthStopBefore = getApiCounter(bandwidthStopCounts, this);
         const bandwidthArmBefore = getApiCounter(bandwidthArmCounts, this);
         const isBandwidthSuperseded = () =>
@@ -3945,22 +3985,26 @@ class GeminiLiveAPI {
         for (const message of events) {
             if (!isCurrent()) return;
             if (message.type === "SETUP COMPLETE") {
-                runGeminiTeardownMethod(this, "clearSetupTimer");
+                const clearSetupBefore = getApiCounter(setupTimerClearCounts, this);
+                const armSetupBefore = getApiCounter(setupTimerArmCounts, this);
+                runGeminiTeardownMethodIf(
+                    this,
+                    "clearSetupTimer",
+                    () =>
+                        !isLifecycleSuperseded() &&
+                        getApiCounter(setupTimerClearCounts, this) === clearSetupBefore &&
+                        getApiCounter(setupTimerArmCounts, this) === armSetupBefore
+                );
                 if (!isCurrent()) return;
                 try {
                     this.isSetupComplete = true;
                 } catch (error) {
                     console.error("Error recording setup completion:", error);
                     if (isCurrent()) {
-                        const teardownSnap = snapshotTeardownLifecycle(this);
-                        runGeminiTeardownMethod(this, "_teardownSessionQuietly");
-                        if (!isSupersededAfterTeardown(this, teardownSnap)) {
-                            runGeminiTeardownMethod(
-                                this,
-                                "_reportError",
-                                `Could not start the session: ${formatErrorReason(error)}`
-                            );
-                        }
+                        runGeminiErrorTeardownAndReport(
+                            this,
+                            () => `Could not start the session: ${formatErrorReason(error)}`
+                        );
                     }
                     return;
                 }
@@ -3986,15 +4030,10 @@ class GeminiLiveAPI {
                             if (!isCurrent()) return;
                             // Skip closing again if fallBackToWebSocketMedia() already closed WebRTC.
                             const closedWebRtc = getWebRtcCloseCount(this) !== closeCountBefore;
-                            const teardownSnap = snapshotTeardownLifecycle(this);
-                            runGeminiTeardownMethod(this, "_teardownSessionQuietly", {
-                                closeWebRtc: !closedWebRtc,
-                            });
-                            if (isSupersededAfterTeardown(this, teardownSnap)) return;
-                            runGeminiTeardownMethod(
+                            runGeminiErrorTeardownAndReport(
                                 this,
-                                "_reportError",
-                                `Could not switch media to the WebSocket: ${formatErrorReason(error)}`
+                                () => `Could not switch media to the WebSocket: ${formatErrorReason(error)}`,
+                                { closeWebRtc: !closedWebRtc }
                             );
                         }
                     );
@@ -4037,13 +4076,9 @@ class GeminiLiveAPI {
                             "[WebRTC] Failed to complete session with answerSdp:",
                             err
                         );
-                        const teardownSnap = snapshotTeardownLifecycle(this);
-                        runGeminiTeardownMethod(this, "_teardownSessionQuietly");
-                        if (isSupersededAfterTeardown(this, teardownSnap)) return;
-                        runGeminiTeardownMethod(
+                        runGeminiErrorTeardownAndReport(
                             this,
-                            "_reportError",
-                            `WebRTC answer negotiation failed: ${formatErrorReason(err)}`
+                            () => `WebRTC answer negotiation failed: ${formatErrorReason(err)}`
                         );
                     }
                 );
@@ -4078,13 +4113,9 @@ class GeminiLiveAPI {
                     (error) => {
                         console.error("Error starting the connection:", error);
                         if (!isCurrent()) return;
-                        const teardownSnap = snapshotTeardownLifecycle(this);
-                        runGeminiTeardownMethod(this, "_teardownSessionQuietly");
-                        if (isSupersededAfterTeardown(this, teardownSnap)) return;
-                        runGeminiTeardownMethod(
+                        runGeminiErrorTeardownAndReport(
                             this,
-                            "_reportError",
-                            `Could not start the session: ${formatErrorReason(error)}`
+                            () => `Could not start the session: ${formatErrorReason(error)}`
                         );
                     }
                 );
@@ -4102,27 +4133,29 @@ class GeminiLiveAPI {
     fallBackToWebSocketMedia() {
         console.warn("[WebRTC] setupComplete has no SDP answer; using WebSocket media.");
         const teardownBefore = getApiCounter(sessionTeardownCounts, this);
+        const disconnectBefore = getApiCounter(disconnectCounts, this);
         const setupWsBefore = getApiCounter(setupWsAttemptCounts, this);
         const wsCloseBefore = getApiCounter(wsCloseCounts, this);
         const startBefore = getApiCounter(sessionStartCounts, this);
+        const prepareBefore = getApiCounter(prepareAttemptCounts, this);
         const closeCountBefore = getWebRtcCloseCount(this);
         const isFallbackSuperseded = () =>
             getApiCounter(sessionTeardownCounts, this) !== teardownBefore ||
+            getApiCounter(disconnectCounts, this) !== disconnectBefore ||
             getApiCounter(setupWsAttemptCounts, this) !== setupWsBefore ||
             getApiCounter(wsCloseCounts, this) !== wsCloseBefore ||
-            getApiCounter(sessionStartCounts, this) !== startBefore;
+            getApiCounter(sessionStartCounts, this) !== startBefore ||
+            getApiCounter(prepareAttemptCounts, this) !== prepareBefore;
+        const shouldCloseWebRtc = () =>
+            !isFallbackSuperseded() && getWebRtcCloseCount(this) === closeCountBefore;
         try {
             this.transportMode = "websocket";
         } catch (error) {
-            if (!isFallbackSuperseded() && getWebRtcCloseCount(this) === closeCountBefore) {
-                runGeminiTeardownMethod(this, "_closeWebRtcManager");
-            }
+            runGeminiTeardownMethodIf(this, "_closeWebRtcManager", shouldCloseWebRtc);
             throw error;
         }
         if (isFallbackSuperseded()) return undefined;
-        if (getWebRtcCloseCount(this) === closeCountBefore) {
-            runGeminiTeardownMethod(this, "_closeWebRtcManager");
-        }
+        runGeminiTeardownMethodIf(this, "_closeWebRtcManager", shouldCloseWebRtc);
         if (isFallbackSuperseded()) return undefined;
         try {
             const updateBandwidthUsage = this.updateBandwidthUsage;
@@ -4182,12 +4215,14 @@ class GeminiLiveAPI {
         const disconnectBefore = getApiCounter(disconnectCounts, this);
         const wsCloseBefore = getApiCounter(wsCloseCounts, this);
         const startBefore = getApiCounter(sessionStartCounts, this);
+        const prepareBefore = getApiCounter(prepareAttemptCounts, this);
         const isSetupSuperseded = () =>
             getApiCounter(sessionTeardownCounts, this) !== teardownBefore ||
             getApiCounter(disconnectCounts, this) !== disconnectBefore ||
             getApiCounter(setupWsAttemptCounts, this) !== setupWsGen ||
             getApiCounter(wsCloseCounts, this) !== wsCloseBefore ||
-            getApiCounter(sessionStartCounts, this) !== startBefore;
+            getApiCounter(sessionStartCounts, this) !== startBefore ||
+            getApiCounter(prepareAttemptCounts, this) !== prepareBefore;
 
         const proxyUrl = this.proxyUrl;
         if (isSetupSuperseded()) return;
@@ -4246,7 +4281,16 @@ class GeminiLiveAPI {
                 rollbackWebSocket();
                 return;
             }
-            runGeminiTeardownMethod(this, "clearSetupTimer");
+            const clearSetupBeforeEntry = getApiCounter(setupTimerClearCounts, this);
+            const armSetupBeforeEntry = getApiCounter(setupTimerArmCounts, this);
+            runGeminiTeardownMethodIf(
+                this,
+                "clearSetupTimer",
+                () =>
+                    !isSetupSuperseded() &&
+                    getApiCounter(setupTimerClearCounts, this) === clearSetupBeforeEntry &&
+                    getApiCounter(setupTimerArmCounts, this) === armSetupBeforeEntry
+            );
             if (isSetupSuperseded()) {
                 rollbackWebSocket();
                 return;
@@ -4337,14 +4381,37 @@ class GeminiLiveAPI {
                     // Best effort on frozen/hostile instances.
                 }
                 if (isCloseSuperseded()) return;
-                runGeminiTeardownMethod(this, "clearSetupTimer");
+                const closeClearSetupBefore = getApiCounter(setupTimerClearCounts, this);
+                const closeArmSetupBefore = getApiCounter(setupTimerArmCounts, this);
+                runGeminiTeardownMethodIf(
+                    this,
+                    "clearSetupTimer",
+                    () =>
+                        !isCloseSuperseded() &&
+                        getApiCounter(setupTimerClearCounts, this) === closeClearSetupBefore &&
+                        getApiCounter(setupTimerArmCounts, this) === closeArmSetupBefore
+                );
                 if (isCloseSuperseded()) return;
-                runGeminiTeardownMethod(this, "stopUpdateBandwidthUsage");
+                const closeStopBwBefore = getApiCounter(bandwidthStopCounts, this);
+                const closeArmBwBefore = getApiCounter(bandwidthArmCounts, this);
+                runGeminiTeardownMethodIf(
+                    this,
+                    "stopUpdateBandwidthUsage",
+                    () =>
+                        !isCloseSuperseded() &&
+                        getApiCounter(bandwidthStopCounts, this) === closeStopBwBefore &&
+                        getApiCounter(bandwidthArmCounts, this) === closeArmBwBefore
+                );
                 if (isCloseSuperseded()) return;
                 if (!opened) {
                     // The handshake failed (e.g. a proxy that drops upgrades), so
                     // the server may still hold the record waiting for it.
-                    runGeminiTeardownMethod(this, "abandonSession", sessionId);
+                    runGeminiTeardownMethodIf(
+                        this,
+                        "abandonSession",
+                        () => !isCloseSuperseded(),
+                        sessionId
+                    );
                     if (isCloseSuperseded()) return;
                 }
                 // 1001 means the server is going away (e.g. the backend restarts
@@ -4363,7 +4430,18 @@ class GeminiLiveAPI {
                     if (isCloseSuperseded()) return;
                 }
                 if (!resumable) {
-                    runGeminiTeardownMethod(this, "clearIdleTimer");
+                    const closeClearIdleBefore = getApiCounter(idleTimerClearCounts, this);
+                    const closeStartIdleBefore = getApiCounter(idleTimerStartCounts, this);
+                    const closeArmIdleBefore = getApiCounter(idleTimerArmCounts, this);
+                    runGeminiTeardownMethodIf(
+                        this,
+                        "clearIdleTimer",
+                        () =>
+                            !isCloseSuperseded() &&
+                            getApiCounter(idleTimerClearCounts, this) === closeClearIdleBefore &&
+                            getApiCounter(idleTimerStartCounts, this) === closeStartIdleBefore &&
+                            getApiCounter(idleTimerArmCounts, this) === closeArmIdleBefore
+                    );
                     if (isCloseSuperseded()) return;
                     try {
                         this.lastActivityAt = null;
@@ -4374,10 +4452,16 @@ class GeminiLiveAPI {
                 }
                 const isWebRtc = readErrorProp(this, "transportMode") === "webrtc";
                 if (isCloseSuperseded()) return;
-                runGeminiTeardownMethod(this, "_closeWebRtcManager", {
-                    keepLocalMedia: resumable,
-                    markClosed: isWebRtc,
-                });
+                const closeWebRtcBefore = getWebRtcCloseCount(this);
+                runGeminiTeardownMethodIf(
+                    this,
+                    "_closeWebRtcManager",
+                    () => !isCloseSuperseded() && getWebRtcCloseCount(this) === closeWebRtcBefore,
+                    {
+                        keepLocalMedia: resumable,
+                        markClosed: isWebRtc,
+                    }
+                );
                 if (isCloseSuperseded()) return;
                 if (resumable) {
                     const resumeHandledBefore = getResumeHandledCount(this);
@@ -4392,25 +4476,19 @@ class GeminiLiveAPI {
                         },
                         (error) => {
                             console.error("Error resuming the session:", error);
+                            const isReconnectErrorCounterSuperseded = () =>
+                                isCloseSuperseded() ||
+                                getResumeHandledCount(this) !== resumeHandledBefore;
                             const isReconnectErrorSuperseded = () => {
-                                if (
-                                    isCloseSuperseded() ||
-                                    getResumeHandledCount(this) !== resumeHandledBefore
-                                ) {
+                                if (isReconnectErrorCounterSuperseded()) {
                                     return true;
                                 }
                                 const currentAttempt = readErrorProp(this, "connectAttempt");
-                                if (
-                                    isCloseSuperseded() ||
-                                    getResumeHandledCount(this) !== resumeHandledBefore
-                                ) {
+                                if (isReconnectErrorCounterSuperseded()) {
                                     return true;
                                 }
                                 const currentWs = readErrorProp(this, "webSocket");
-                                if (
-                                    isCloseSuperseded() ||
-                                    getResumeHandledCount(this) !== resumeHandledBefore
-                                ) {
+                                if (isReconnectErrorCounterSuperseded()) {
                                     return true;
                                 }
                                 return (
@@ -4421,7 +4499,18 @@ class GeminiLiveAPI {
                             if (isReconnectErrorSuperseded()) {
                                 return;
                             }
-                            runGeminiTeardownMethod(this, "clearIdleTimer");
+                            const errClearIdleBefore = getApiCounter(idleTimerClearCounts, this);
+                            const errStartIdleBefore = getApiCounter(idleTimerStartCounts, this);
+                            const errArmIdleBefore = getApiCounter(idleTimerArmCounts, this);
+                            runGeminiTeardownMethodIf(
+                                this,
+                                "clearIdleTimer",
+                                () =>
+                                    !isReconnectErrorCounterSuperseded() &&
+                                    getApiCounter(idleTimerClearCounts, this) === errClearIdleBefore &&
+                                    getApiCounter(idleTimerStartCounts, this) === errStartIdleBefore &&
+                                    getApiCounter(idleTimerArmCounts, this) === errArmIdleBefore
+                            );
                             if (isReconnectErrorSuperseded()) return;
                             try {
                                 this.lastActivityAt = null;
@@ -4429,22 +4518,34 @@ class GeminiLiveAPI {
                                 // Best effort on frozen/hostile instances.
                             }
                             if (isReconnectErrorSuperseded()) return;
-                            runGeminiTeardownMethod(this, "_closeWebRtcManager", {
-                                markClosed: isWebRtc,
-                            });
+                            const errWebRtcCloseBefore = getWebRtcCloseCount(this);
+                            runGeminiTeardownMethodIf(
+                                this,
+                                "_closeWebRtcManager",
+                                () =>
+                                    !isReconnectErrorCounterSuperseded() &&
+                                    getWebRtcCloseCount(this) === errWebRtcCloseBefore,
+                                {
+                                    markClosed: isWebRtc,
+                                }
+                            );
                             if (isReconnectErrorSuperseded()) return;
-                            runGeminiTeardownMethod(
+                            const resumeErrorMessage = `Could not resume the session: ${formatErrorReason(error)}`;
+                            if (isReconnectErrorSuperseded()) return;
+                            runGeminiTeardownMethodIf(
                                 this,
                                 "_reportError",
-                                `Could not resume the session: ${formatErrorReason(error)}`
+                                () => !isReconnectErrorCounterSuperseded(),
+                                resumeErrorMessage
                             );
                         }
                     );
                     return;
                 }
-                runGeminiTeardownMethod(
+                runGeminiTeardownMethodIf(
                     this,
                     "_reportError",
+                    () => !isCloseSuperseded(),
                     GeminiLiveAPI.describeClose({ code, reason })
                 );
             };
@@ -4481,10 +4582,10 @@ class GeminiLiveAPI {
                         return; // Cancelled meanwhile.
                     }
                     console.error("Failed during initial setup:", err);
-                    const teardownSnap = snapshotTeardownLifecycle(this);
-                    runGeminiTeardownMethod(this, "_teardownSessionQuietly");
-                    if (isSupersededAfterTeardown(this, teardownSnap)) return;
-                    runGeminiTeardownMethod(this, "_reportError", `Setup failed: ${formatErrorReason(err)}`);
+                    runGeminiErrorTeardownAndReport(
+                        this,
+                        () => `Setup failed: ${formatErrorReason(err)}`
+                    );
                 }
             };
 
@@ -4626,12 +4727,14 @@ class GeminiLiveAPI {
      */
     updateBandwidthUsage() {
         const teardownBefore = getApiCounter(sessionTeardownCounts, this);
+        const disconnectBefore = getApiCounter(disconnectCounts, this);
         const stopBefore = getApiCounter(bandwidthStopCounts, this);
         const armBefore = getApiCounter(bandwidthArmCounts, this);
         const interval = readErrorProp(this, "intervalId");
         if (interval !== null && interval !== undefined) return;
         if (
             getApiCounter(sessionTeardownCounts, this) !== teardownBefore ||
+            getApiCounter(disconnectCounts, this) !== disconnectBefore ||
             getApiCounter(bandwidthStopCounts, this) !== stopBefore ||
             getApiCounter(bandwidthArmCounts, this) !== armBefore
         ) {
@@ -4641,6 +4744,7 @@ class GeminiLiveAPI {
         const armSeq = bumpApiCounter(bandwidthArmCounts, this);
         const isSuperseded = () =>
             getApiCounter(sessionTeardownCounts, this) !== teardownBefore ||
+            getApiCounter(disconnectCounts, this) !== disconnectBefore ||
             getApiCounter(bandwidthStopCounts, this) !== stopBefore ||
             getApiCounter(bandwidthArmCounts, this) !== armSeq;
 
@@ -4725,9 +4829,21 @@ class GeminiLiveAPI {
                         }
                     }
 
-                    runGeminiTeardownMethod(this, "_setBandwidthText", "upload-speed", uploadSpeed.toFixed(2));
+                    runGeminiTeardownMethodIf(
+                        this,
+                        "_setBandwidthText",
+                        () => !isSuperseded(),
+                        "upload-speed",
+                        uploadSpeed.toFixed(2)
+                    );
                     if (isSuperseded()) return;
-                    runGeminiTeardownMethod(this, "_setBandwidthText", "download-speed", downloadSpeed.toFixed(2));
+                    runGeminiTeardownMethodIf(
+                        this,
+                        "_setBandwidthText",
+                        () => !isSuperseded(),
+                        "download-speed",
+                        downloadSpeed.toFixed(2)
+                    );
                     if (isSuperseded()) return;
 
                     // Reset counters for the next interval
@@ -4851,12 +4967,14 @@ class GeminiLiveAPI {
         const setupWsBefore = getApiCounter(setupWsAttemptCounts, this);
         const wsCloseBefore = getApiCounter(wsCloseCounts, this);
         const startBefore = getApiCounter(sessionStartCounts, this);
+        const prepareBefore = getApiCounter(prepareAttemptCounts, this);
         const isSetupSuperseded = () =>
             getApiCounter(sessionTeardownCounts, this) !== teardownBefore ||
             getApiCounter(disconnectCounts, this) !== disconnectBefore ||
             getApiCounter(setupWsAttemptCounts, this) !== setupWsBefore ||
             getApiCounter(wsCloseCounts, this) !== wsCloseBefore ||
-            getApiCounter(sessionStartCounts, this) !== startBefore;
+            getApiCounter(sessionStartCounts, this) !== startBefore ||
+            getApiCounter(prepareAttemptCounts, this) !== prepareBefore;
         if (webSocket === undefined) {
             webSocket = this.webSocket;
             if (isSetupSuperseded()) return;
@@ -4934,7 +5052,12 @@ class GeminiLiveAPI {
                 );
                 let offerSdp;
                 try {
-                    offerSdp = await webRtcManager.initiateSession({
+                    const initiateSession = webRtcManager.initiateSession;
+                    if (isSetupSuperseded()) return;
+                    if (typeof initiateSession !== "function") {
+                        throw new TypeError("initiateSession is not a function");
+                    }
+                    offerSdp = await initiateSession.call(webRtcManager, {
                         wantsVideo,
                     });
                 } catch (error) {
@@ -4942,7 +5065,7 @@ class GeminiLiveAPI {
                     throw error;
                 }
                 // ICE gathering takes up to 3 s; the user may have disconnected.
-                if (isSetupSuperseded() || this.webSocket !== webSocket) return;
+                if (isSetupSuperseded() || this.webSocket !== webSocket || isSetupSuperseded()) return;
                 sessionSetupMessage.setup.rtc_setup = {
                     offer_sdp: offerSdp,
                 };

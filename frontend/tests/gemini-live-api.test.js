@@ -24937,3 +24937,505 @@ test("prepare() method getters and finally cleanup re-check lifecycle ownership 
         assert.equal(errors.length, 1, `non-function/${target}: error reported`);
     }
 });
+
+test("fallBackToWebSocketMedia(), updateBandwidthUsage(), and sendInitialSetupMessages() re-check lifecycle ownership across teardown fallbacks and initiateSession getters", async () => {
+    const makeHarness = () => {
+        const timers = [];
+        const clearedTimers = [];
+        const intervals = [];
+        const clearedIntervals = [];
+        const sockets = [];
+        let nextTimerId = 10;
+        let nextIntervalId = 100;
+        class FakeWebSocket {
+            constructor(url) {
+                this.url = url;
+                this.readyState = FakeWebSocket.OPEN;
+                this.closed = false;
+                this.sent = [];
+                sockets.push(this);
+            }
+            send(data) {
+                this.sent.push(data);
+            }
+            close() {
+                this.closed = true;
+                this.readyState = FakeWebSocket.CLOSED;
+            }
+        }
+        FakeWebSocket.CONNECTING = 0;
+        FakeWebSocket.OPEN = 1;
+        FakeWebSocket.CLOSING = 2;
+        FakeWebSocket.CLOSED = 3;
+        const elements = new Map();
+        const getEl = (id) => {
+            if (!elements.has(id)) elements.set(id, { id, textContent: "" });
+            return elements.get(id);
+        };
+        const ctx = loadScript("gemini-live-api.js", ["GeminiLiveAPI"], {
+            WebSocket: FakeWebSocket,
+            setTimeout: (fn, ms) => {
+                const id = ++nextTimerId;
+                timers.push({ id, fn, ms });
+                return id;
+            },
+            clearTimeout: (id) => clearedTimers.push(id),
+            setInterval: (fn, ms) => {
+                const id = ++nextIntervalId;
+                intervals.push({ id, fn, ms });
+                return id;
+            },
+            clearInterval: (id) => clearedIntervals.push(id),
+            document: { getElementById: getEl },
+        });
+        const api = new ctx.GeminiLiveAPI("ws://localhost:18731/ws", "/api/control", "/api/post_endpoint");
+        api.sessionId = "s-1";
+        return { ctx, api, sockets, timers, clearedTimers, intervals, clearedIntervals, getEl };
+    };
+
+    // 1a. fallBackToWebSocketMedia(): throwing _closeWebRtcManager override that starts a replacement
+    //     session preserves the replacement WebRTC manager on both normal and throwing-transportMode paths.
+    for (const throwTransport of [false, true]) {
+        const { api } = makeHarness();
+        let newClosed = 0;
+        let oldClosed = 0;
+        api.transportMode = "webrtc";
+        if (throwTransport) {
+            Object.defineProperty(api, "transportMode", {
+                configurable: true,
+                get() {
+                    return "webrtc";
+                },
+                set() {
+                    throw new Error("transport setter boom");
+                },
+            });
+        }
+        api.webRtcManager = {
+            close() {
+                oldClosed++;
+            },
+        };
+        api._closeWebRtcManager = function () {
+            this.webRtcManager = {
+                close() {
+                    newClosed++;
+                },
+            };
+            this.setupWebSocketToService();
+            throw new Error("override boom");
+        };
+        if (throwTransport) {
+            assert.throws(() => api.fallBackToWebSocketMedia(), /transport setter boom/);
+        } else {
+            assert.equal(api.fallBackToWebSocketMedia(), undefined);
+        }
+        assert.equal(newClosed, 0, `fallBackToWebSocketMedia(throwTransport=${throwTransport}): replacement untouched`);
+        assert.equal(oldClosed, 0);
+    }
+
+    // 1b. fallBackToWebSocketMedia(): throwing _closeWebRtcManager override without supersession still falls back.
+    {
+        const { api } = makeHarness();
+        let closed = 0;
+        api.transportMode = "webrtc";
+        api.webRtcManager = {
+            close() {
+                closed++;
+            },
+        };
+        api._closeWebRtcManager = () => {
+            throw new Error("override boom");
+        };
+        api.fallBackToWebSocketMedia();
+        assert.equal(closed, 1);
+    }
+
+    // 2a. updateBandwidthUsage(): throwing _setBandwidthText override (upload or download) that calls
+    //     stopUpdateBandwidthUsage() or disconnect() skips prototype fallback and preserves reset text.
+    for (const [targetId, action] of [
+        ["upload-speed", "stop"],
+        ["download-speed", "stop"],
+        ["upload-speed", "disconnect"],
+    ]) {
+        const { api, intervals, getEl } = makeHarness();
+        api.bytesOut = 2048;
+        api.bytesIn = 4096;
+        api.updateBandwidthUsage();
+        let reentered = false;
+        api._setBandwidthText = function (id, text) {
+            if (!reentered && id === targetId) {
+                reentered = true;
+                if (action === "stop") {
+                    this.stopUpdateBandwidthUsage();
+                } else {
+                    this.disconnect();
+                }
+                throw new Error("setBandwidthText boom");
+            }
+            getEl(id).textContent = text;
+        };
+        intervals[0].fn();
+        assert.equal(reentered, true, `updateBandwidthUsage(${targetId}/${action}): reentered`);
+        assert.notEqual(getEl(targetId).textContent, targetId === "upload-speed" ? "1.00" : "2.00");
+    }
+
+    // 2b. updateBandwidthUsage(): throwing _setBandwidthText without supersession still updates via prototype.
+    {
+        const { api, intervals, getEl } = makeHarness();
+        api.bytesOut = 2048;
+        api.bytesIn = 4096;
+        api.updateBandwidthUsage();
+        api._setBandwidthText = () => {
+            throw new Error("setBandwidthText boom");
+        };
+        intervals[0].fn();
+        assert.equal(getEl("upload-speed").textContent, "1.00");
+        assert.equal(getEl("download-speed").textContent, "2.00");
+    }
+
+    // 3a. sendInitialSetupMessages(): re-entrant disconnect() or replacement setupWebSocketToService()
+    //     inside webRtcManager.initiateSession getter skips invoking initiateSession and sending setup.
+    for (const action of ["disconnect", "replace"]) {
+        const { api, sockets } = makeHarness();
+        api.transportMode = "webrtc";
+        api.setupWebSocketToService();
+        const ws1 = sockets[0];
+        let reentered = false;
+        let initiateCalls = 0;
+        api.webRtcManager = {
+            close() {},
+            get initiateSession() {
+                if (!reentered) {
+                    reentered = true;
+                    if (action === "disconnect") {
+                        api.disconnect();
+                    } else {
+                        api.setupWebSocketToService();
+                    }
+                }
+                return async () => {
+                    initiateCalls++;
+                    return "v=0";
+                };
+            },
+        };
+        await api.sendInitialSetupMessages(ws1);
+        assert.equal(reentered, true, `sendInitialSetupMessages(${action}): reentered`);
+        assert.equal(initiateCalls, 0, `sendInitialSetupMessages(${action}): initiateSession skipped`);
+        assert.equal(ws1.sent.length, 0);
+    }
+
+    // 3b. sendInitialSetupMessages(): non-function initiateSession without supersession still rejects with TypeError,
+    //     and re-entrant disconnect() inside post-await this.webSocket getter skips sending setup.
+    {
+        const { api, sockets } = makeHarness();
+        api.transportMode = "webrtc";
+        api.setupWebSocketToService();
+        api.webRtcManager = { close() {}, initiateSession: null };
+        await assert.rejects(() => api.sendInitialSetupMessages(sockets[0]), { name: "TypeError" });
+    }
+    {
+        const { api, sockets } = makeHarness();
+        api.transportMode = "webrtc";
+        api.setupWebSocketToService();
+        const ws1 = sockets[0];
+        let reentered = false;
+        api.webRtcManager = {
+            close() {},
+            async initiateSession() {
+                Object.defineProperty(api, "webSocket", {
+                    configurable: true,
+                    get() {
+                        if (!reentered) {
+                            reentered = true;
+                            api.disconnect();
+                        }
+                        return ws1;
+                    },
+                    set() {},
+                });
+                return "v=0";
+            },
+        };
+        await api.sendInitialSetupMessages(ws1);
+        assert.equal(reentered, true);
+        assert.equal(ws1.sent.length, 0);
+    }
+});
+
+test("onReceiveMessage() and setupWebSocketToService() onclose/onopen re-check lifecycle ownership across teardown and error-reporting fallbacks", async () => {
+    const makeHarness = () => {
+        const timers = [];
+        const clearedTimers = [];
+        const intervals = [];
+        const clearedIntervals = [];
+        const sockets = [];
+        let nextTimerId = 10;
+        let nextIntervalId = 100;
+        class FakeWebSocket {
+            constructor(url) {
+                this.url = url;
+                this.readyState = FakeWebSocket.OPEN;
+                this.closed = false;
+                this.sent = [];
+                sockets.push(this);
+            }
+            send(data) {
+                this.sent.push(data);
+            }
+            close() {
+                this.closed = true;
+                this.readyState = FakeWebSocket.CLOSED;
+            }
+        }
+        FakeWebSocket.CONNECTING = 0;
+        FakeWebSocket.OPEN = 1;
+        FakeWebSocket.CLOSING = 2;
+        FakeWebSocket.CLOSED = 3;
+        const ctx = loadScript("gemini-live-api.js", ["GeminiLiveAPI"], {
+            WebSocket: FakeWebSocket,
+            setTimeout: (fn, ms) => {
+                const id = ++nextTimerId;
+                timers.push({ id, fn, ms });
+                return id;
+            },
+            clearTimeout: (id) => clearedTimers.push(id),
+            setInterval: (fn, ms) => {
+                const id = ++nextIntervalId;
+                intervals.push({ id, fn, ms });
+                return id;
+            },
+            clearInterval: (id) => clearedIntervals.push(id),
+        });
+        const api = new ctx.GeminiLiveAPI("ws://localhost:18731/ws", "/api/control", "/api/post_endpoint");
+        api.sessionId = "s-1";
+        return { ctx, api, sockets, timers, clearedTimers, intervals, clearedIntervals };
+    };
+
+    // 1a. onReceiveMessage(): throwing clearSetupTimer override starting a replacement session
+    //     preserves the replacement setupTimer.
+    {
+        const { api, clearedTimers } = makeHarness();
+        api.setupWebSocketToService();
+        let reentered = false;
+        api.clearSetupTimer = function () {
+            if (!reentered) {
+                reentered = true;
+                this.setupWebSocketToService();
+                throw new Error("clearSetupTimer boom");
+            }
+        };
+        api.onReceiveMessage({ data: JSON.stringify({ setupComplete: {} }) });
+        assert.equal(reentered, true);
+        assert.equal(api.setupTimer, 12);
+        assert.deepEqual(clearedTimers, []);
+    }
+
+    // 1b. onReceiveMessage(): all 4 error paths (isSetupComplete setter, fallBackToWebSocketMedia,
+    //     completeSession, onConnectionStarted) preserve a replacement session started inside a
+    //     throwing _teardownSessionQuietly or _reportError override.
+    for (const pathName of ["isSetupComplete", "fallback", "completeSession", "onConnectionStarted"]) {
+        for (const hookName of ["_teardownSessionQuietly", "_reportError"]) {
+            const { api, sockets } = makeHarness();
+            const errors = [];
+            api.onErrorMessage = (msg) => errors.push(msg);
+            api.setupWebSocketToService();
+            let reentered = false;
+            api[hookName] = function () {
+                if (!reentered) {
+                    reentered = true;
+                    this.setupWebSocketToService();
+                    throw new Error(`${hookName} boom`);
+                }
+            };
+            let frame;
+            if (pathName === "isSetupComplete") {
+                let setupDone = false;
+                Object.defineProperty(api, "isSetupComplete", {
+                    configurable: true,
+                    get() {
+                        return setupDone;
+                    },
+                    set(val) {
+                        if (val === true) throw new Error("setup setter boom");
+                        setupDone = val;
+                    },
+                });
+                frame = { setupComplete: {} };
+            } else if (pathName === "fallback") {
+                api.transportMode = "webrtc";
+                api.fallBackToWebSocketMedia = () => {
+                    throw new Error("fallback boom");
+                };
+                frame = { setupComplete: {} };
+            } else if (pathName === "completeSession") {
+                api.transportMode = "webrtc";
+                api.webRtcManager = {
+                    close() {},
+                    completeSession() {
+                        throw new Error("complete boom");
+                    },
+                };
+                frame = { setupComplete: { rtcSetupComplete: { answerSdp: "v=0" } } };
+            } else {
+                api.onConnectionStarted = () => {
+                    throw new Error("started boom");
+                };
+                frame = { setupComplete: {} };
+            }
+            api.onReceiveMessage({ data: JSON.stringify(frame) });
+            assert.equal(reentered, true, `onReceiveMessage(${pathName}/${hookName}): reentered`);
+            assert.equal(sockets.length, 2, `onReceiveMessage(${pathName}/${hookName}): replacement created`);
+            assert.equal(sockets[1].closed, false, `onReceiveMessage(${pathName}/${hookName}): replacement open`);
+            assert.equal(api.webSocket, sockets[1], `onReceiveMessage(${pathName}/${hookName}): replacement kept`);
+            assert.deepEqual(errors, [], `onReceiveMessage(${pathName}/${hookName}): no stale error`);
+        }
+    }
+
+    // 2. setupWebSocketToService() entry clearSetupTimer: throwing override starting a replacement
+    //    preserves the replacement setupTimer and socket.
+    {
+        const { api, sockets, clearedTimers } = makeHarness();
+        let reentered = false;
+        api.clearSetupTimer = function () {
+            if (!reentered) {
+                reentered = true;
+                this.setupWebSocketToService();
+                throw new Error("entry clearSetupTimer boom");
+            }
+        };
+        api.setupWebSocketToService();
+        assert.equal(reentered, true);
+        assert.equal(sockets.length, 2);
+        assert.equal(sockets[0].closed, true);
+        assert.equal(sockets[1].closed, false);
+        assert.equal(api.webSocket, sockets[1]);
+        assert.equal(api.setupTimer, 11);
+        assert.deepEqual(clearedTimers, []);
+    }
+
+    // 3a. webSocket.onclose: throwing overrides starting a replacement session preserve replacement
+    //     timers, bandwidth interval, WebRTC manager, and skip stale abandon/error.
+    for (const hookName of [
+        "clearSetupTimer",
+        "stopUpdateBandwidthUsage",
+        "abandonSession",
+        "clearIdleTimer",
+        "_closeWebRtcManager",
+        "_reportError",
+    ]) {
+        const { api, sockets, clearedTimers, clearedIntervals } = makeHarness();
+        const errors = [];
+        const abandoned = [];
+        let newRtcClosed = 0;
+        api.transportMode = "websocket";
+        api.onErrorMessage = (msg) => errors.push(msg);
+        api.idleTimeoutMs = 5000;
+        api.startIdleTimer();
+        api.setupWebSocketToService();
+        const ws1 = sockets[0];
+        let reentered = false;
+        const origAbandon = api.abandonSession;
+        api.abandonSession = function (id) {
+            abandoned.push(id);
+            return origAbandon.call(this, id);
+        };
+        api[hookName] = function () {
+            if (!reentered) {
+                reentered = true;
+                this.webRtcManager = {
+                    close() {
+                        newRtcClosed++;
+                    },
+                };
+                this.setupWebSocketToService();
+                this.startIdleTimer();
+                throw new Error(`${hookName} boom`);
+            }
+        };
+        ws1.onclose({ code: 1006, reason: "" });
+        assert.equal(reentered, true, `onclose(${hookName}): reentered`);
+        assert.equal(sockets.length, 2, `onclose(${hookName}): replacement created`);
+        assert.equal(sockets[1].closed, false, `onclose(${hookName}): replacement open`);
+        assert.equal(api.webSocket, sockets[1], `onclose(${hookName}): replacement kept`);
+        assert.notEqual(api.setupTimer, null, `onclose(${hookName}): replacement setupTimer kept`);
+        assert.notEqual(api.idleTimer, null, `onclose(${hookName}): replacement idleTimer kept`);
+        assert.notEqual(api.intervalId, null, `onclose(${hookName}): replacement interval kept`);
+        assert.equal(newRtcClosed, 0, `onclose(${hookName}): replacement WebRTC untouched`);
+        assert.deepEqual(errors, [], `onclose(${hookName}): no stale error`);
+        assert.ok(!clearedTimers.includes(api.setupTimer), `onclose(${hookName}): new setupTimer not cleared`);
+        assert.ok(!clearedTimers.includes(api.idleTimer), `onclose(${hookName}): new idleTimer not cleared`);
+        assert.ok(!clearedIntervals.includes(api.intervalId), `onclose(${hookName}): new interval not cleared`);
+        if (hookName === "abandonSession") {
+            assert.deepEqual(abandoned, []);
+        }
+    }
+
+    // 3b. webSocket.onclose 1001 onReconnectNeeded error handler: throwing clearIdleTimer,
+    //     _closeWebRtcManager, or _reportError starting a replacement session preserves replacement.
+    for (const hookName of ["clearIdleTimer", "_closeWebRtcManager", "_reportError"]) {
+        const { api, sockets } = makeHarness();
+        const errors = [];
+        let newRtcClosed = 0;
+        api.onErrorMessage = (msg) => errors.push(msg);
+        api.enableSessionResumption = true;
+        api.latestResumptionHandle = "h-1";
+        api.idleTimeoutMs = 5000;
+        api.startIdleTimer();
+        api.setupWebSocketToService();
+        const ws1 = sockets[0];
+        api.isSetupComplete = true;
+        let reentered = false;
+        api.onReconnectNeeded = () => {
+            api[hookName] = function () {
+                if (!reentered) {
+                    reentered = true;
+                    this.webRtcManager = {
+                        close() {
+                            newRtcClosed++;
+                        },
+                    };
+                    this.setupWebSocketToService();
+                    this.startIdleTimer();
+                    throw new Error(`${hookName} boom`);
+                }
+            };
+            throw new Error("reconnect failed");
+        };
+        ws1.onclose({ code: 1001, reason: "" });
+        assert.equal(reentered, true, `onclose-reconnect(${hookName}): reentered`);
+        assert.equal(sockets.length, 2, `onclose-reconnect(${hookName}): replacement created`);
+        assert.equal(api.webSocket, sockets[1], `onclose-reconnect(${hookName}): replacement kept`);
+        assert.notEqual(api.idleTimer, null, `onclose-reconnect(${hookName}): replacement idleTimer kept`);
+        assert.equal(newRtcClosed, 0, `onclose-reconnect(${hookName}): replacement WebRTC untouched`);
+        assert.deepEqual(errors, [], `onclose-reconnect(${hookName}): no stale error`);
+    }
+
+    // 4. webSocket.onopen catch: throwing _teardownSessionQuietly or _reportError starting a
+    //    replacement session preserves the replacement socket and skips stale error delivery.
+    for (const hookName of ["_teardownSessionQuietly", "_reportError"]) {
+        const { api, sockets } = makeHarness();
+        const errors = [];
+        api.onErrorMessage = (msg) => errors.push(msg);
+        api.setupWebSocketToService();
+        const ws1 = sockets[0];
+        api.sendInitialSetupMessages = async () => {
+            throw new Error("setup send failed");
+        };
+        let reentered = false;
+        api[hookName] = function () {
+            if (!reentered) {
+                reentered = true;
+                this.setupWebSocketToService();
+                throw new Error(`${hookName} boom`);
+            }
+        };
+        await ws1.onopen();
+        assert.equal(reentered, true, `onopen(${hookName}): reentered`);
+        assert.equal(sockets.length, 2, `onopen(${hookName}): replacement created`);
+        assert.equal(sockets[1].closed, false, `onopen(${hookName}): replacement open`);
+        assert.equal(api.webSocket, sockets[1], `onopen(${hookName}): replacement kept`);
+        assert.deepEqual(errors, [], `onopen(${hookName}): no stale error`);
+    }
+});
