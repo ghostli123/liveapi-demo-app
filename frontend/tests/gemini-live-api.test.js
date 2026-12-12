@@ -25439,3 +25439,581 @@ test("onReceiveMessage() and setupWebSocketToService() onclose/onopen re-check l
         assert.deepEqual(errors, [], `onopen(${hookName}): no stale error`);
     }
 });
+
+test("webRtcManager.onConnectionFailed, onIdleTimeout, startIdleTimer() check(), and setupTimer timeout re-check lifecycle ownership across teardown and reporting fallbacks", () => {
+    const makeHarness = () => {
+        const sockets = [];
+        const timers = [];
+        const clearedTimers = [];
+        let nextTimerId = 10;
+        let nowMs = 1000;
+        class FakeWebSocket {
+            constructor(url) {
+                this.url = url;
+                this.readyState = FakeWebSocket.OPEN;
+                this.closed = false;
+                sockets.push(this);
+            }
+            send() {}
+            close() {
+                this.closed = true;
+                this.readyState = FakeWebSocket.CLOSED;
+            }
+        }
+        FakeWebSocket.CONNECTING = 0;
+        FakeWebSocket.OPEN = 1;
+        FakeWebSocket.CLOSING = 2;
+        FakeWebSocket.CLOSED = 3;
+        const ctx = loadScript("gemini-live-api.js", ["GeminiLiveAPI"], {
+            G3RtcWebRtcManager: class {
+                close() {}
+            },
+            WebSocket: FakeWebSocket,
+            performance: { now: () => nowMs },
+            setTimeout: (fn, ms) => {
+                const id = ++nextTimerId;
+                timers.push({ id, fn, ms });
+                return id;
+            },
+            clearTimeout: (id) => clearedTimers.push(id),
+            setInterval: () => 1,
+            clearInterval() {},
+            document: { getElementById: () => null },
+        });
+        const api = new ctx.GeminiLiveAPI("ws://localhost:18731/ws", "/api/control", "/api/post_endpoint");
+        api.sessionId = "s-1";
+        return {
+            api,
+            sockets,
+            timers,
+            clearedTimers,
+            setNow: (v) => {
+                nowMs = v;
+            },
+        };
+    };
+
+    // 1a. webRtcManager.onConnectionFailed: throwing disconnect or _reportError starting a
+    //     replacement session skips prototype fallback and preserves replacement socket.
+    for (const hookName of ["disconnect", "_reportError"]) {
+        const { api, sockets } = makeHarness();
+        const errors = [];
+        api.onErrorMessage = (msg) => errors.push(msg);
+        let reentered = false;
+        api[hookName] = function () {
+            if (!reentered) {
+                reentered = true;
+                this.setupWebSocketToService();
+                throw new Error(`${hookName} boom`);
+            }
+        };
+        api.webRtcManager.onConnectionFailed();
+        assert.equal(reentered, true, `onConnectionFailed(${hookName}): reentered`);
+        assert.equal(sockets.length, 1, `onConnectionFailed(${hookName}): replacement created`);
+        assert.equal(sockets[0].closed, false, `onConnectionFailed(${hookName}): replacement open`);
+        assert.equal(api.webSocket, sockets[0], `onConnectionFailed(${hookName}): replacement kept`);
+        assert.deepEqual(errors, [], `onConnectionFailed(${hookName}): no stale error`);
+    }
+
+    // 1b. webRtcManager.onConnectionFailed: throwing disconnect without supersession still falls back.
+    {
+        const { api, sockets } = makeHarness();
+        const errors = [];
+        api.onErrorMessage = (msg) => errors.push(msg);
+        api.setupWebSocketToService();
+        api.disconnect = () => {
+            throw new Error("disconnect boom");
+        };
+        api.webRtcManager.onConnectionFailed();
+        assert.equal(sockets[0].closed, true);
+        assert.equal(api.webSocket, null);
+        assert.equal(errors.length, 1);
+        assert.match(errors[0], /WebRTC connection failed/);
+    }
+
+    // 2. Default onIdleTimeout: throwing _reportError starting a replacement session or idle timer
+    //    skips prototype _reportError fallback.
+    for (const action of ["session", "idle"]) {
+        const { api, sockets } = makeHarness();
+        const errors = [];
+        api.onErrorMessage = (msg) => errors.push(msg);
+        api.idleTimeoutMs = 5000;
+        let reentered = false;
+        api._reportError = function () {
+            if (!reentered) {
+                reentered = true;
+                if (action === "session") {
+                    this.setupWebSocketToService();
+                } else {
+                    this.startIdleTimer();
+                }
+                throw new Error("reportError boom");
+            }
+        };
+        api.onIdleTimeout("Idle timeout");
+        assert.equal(reentered, true, `onIdleTimeout(${action}): reentered`);
+        assert.deepEqual(errors, [], `onIdleTimeout(${action}): no stale error`);
+        if (action === "session") {
+            assert.equal(sockets.length, 1);
+            assert.equal(sockets[0].closed, false);
+        } else {
+            assert.notEqual(api.idleTimer, null);
+        }
+    }
+
+    // 3a. startIdleTimer() check() timeout path: throwing disconnect or _reportIdleTimeout starting
+    //     a replacement session or idle timer skips prototype fallback and preserves replacement.
+    for (const [hookName, action] of [
+        ["disconnect", "session"],
+        ["disconnect", "idle"],
+        ["_reportIdleTimeout", "session"],
+        ["_reportIdleTimeout", "idle"],
+    ]) {
+        const { api, sockets, timers, clearedTimers, setNow } = makeHarness();
+        const idleMsgs = [];
+        api.onIdleTimeout = (msg) => idleMsgs.push(msg);
+        api.idleTimeoutMs = 5000;
+        api.startIdleTimer();
+        setNow(10000);
+        let reentered = false;
+        api[hookName] = function () {
+            if (!reentered) {
+                reentered = true;
+                if (action === "session") {
+                    this.setupWebSocketToService();
+                } else {
+                    this.startIdleTimer();
+                }
+                throw new Error(`${hookName} boom`);
+            }
+        };
+        timers[0].fn();
+        assert.equal(reentered, true, `idle-check(${hookName}/${action}): reentered`);
+        assert.deepEqual(idleMsgs, [], `idle-check(${hookName}/${action}): no stale idle notice`);
+        if (action === "session") {
+            assert.equal(sockets.length, 1, `idle-check(${hookName}/${action}): replacement created`);
+            assert.equal(sockets[0].closed, false, `idle-check(${hookName}/${action}): replacement open`);
+            assert.equal(api.webSocket, sockets[0], `idle-check(${hookName}/${action}): replacement kept`);
+        } else {
+            assert.notEqual(api.idleTimer, null, `idle-check(${hookName}/${action}): replacement idleTimer kept`);
+            assert.ok(!clearedTimers.includes(api.idleTimer));
+        }
+    }
+
+    // 3b. startIdleTimer() check() catch path: throwing disconnect or _reportError starting a
+    //     replacement session skips prototype fallback and preserves replacement.
+    for (const hookName of ["disconnect", "_reportError"]) {
+        const { api, sockets, timers } = makeHarness();
+        const errors = [];
+        api.onErrorMessage = (msg) => errors.push(msg);
+        api.idleTimeoutMs = 5000;
+        api.startIdleTimer();
+        Object.defineProperty(api, "idleTimeoutMs", {
+            configurable: true,
+            get() {
+                throw new Error("idleTimeoutMs getter boom");
+            },
+        });
+        let reentered = false;
+        api[hookName] = function () {
+            if (!reentered) {
+                reentered = true;
+                this.setupWebSocketToService();
+                throw new Error(`${hookName} boom`);
+            }
+        };
+        timers[0].fn();
+        assert.equal(reentered, true, `idle-check-catch(${hookName}): reentered`);
+        assert.equal(sockets.length, 1, `idle-check-catch(${hookName}): replacement created`);
+        assert.equal(sockets[0].closed, false, `idle-check-catch(${hookName}): replacement open`);
+        assert.equal(api.webSocket, sockets[0], `idle-check-catch(${hookName}): replacement kept`);
+        assert.deepEqual(errors, [], `idle-check-catch(${hookName}): no stale error`);
+    }
+
+    // 3c. startIdleTimer() check(): throwing disconnect without supersession still falls back.
+    {
+        const { api, sockets, timers, setNow } = makeHarness();
+        const idleMsgs = [];
+        api.onIdleTimeout = (msg) => idleMsgs.push(msg);
+        api.setupWebSocketToService();
+        api.idleTimeoutMs = 5000;
+        api.startIdleTimer();
+        setNow(10000);
+        api.disconnect = () => {
+            throw new Error("disconnect boom");
+        };
+        timers[timers.length - 1].fn();
+        assert.equal(sockets[0].closed, true);
+        assert.equal(api.webSocket, null);
+        assert.equal(idleMsgs.length, 1);
+    }
+
+    // 4a. setupTimer timeout callback: throwing _teardownSessionQuietly or _reportError starting
+    //     a replacement session skips prototype fallback and preserves replacement socket.
+    for (const hookName of ["_teardownSessionQuietly", "_reportError"]) {
+        const { api, sockets, timers } = makeHarness();
+        const errors = [];
+        api.onErrorMessage = (msg) => errors.push(msg);
+        api.setupWebSocketToService();
+        const setupTimeout = timers[0];
+        let reentered = false;
+        api[hookName] = function () {
+            if (!reentered) {
+                reentered = true;
+                this.setupWebSocketToService();
+                throw new Error(`${hookName} boom`);
+            }
+        };
+        setupTimeout.fn();
+        assert.equal(reentered, true, `setupTimer(${hookName}): reentered`);
+        assert.equal(sockets.length, 2, `setupTimer(${hookName}): replacement created`);
+        assert.equal(sockets[1].closed, false, `setupTimer(${hookName}): replacement open`);
+        assert.equal(api.webSocket, sockets[1], `setupTimer(${hookName}): replacement kept`);
+        assert.deepEqual(errors, [], `setupTimer(${hookName}): no stale error`);
+    }
+
+    // 4b. setupTimer timeout callback: throwing _teardownSessionQuietly without supersession still falls back.
+    {
+        const { api, sockets, timers } = makeHarness();
+        const errors = [];
+        api.onErrorMessage = (msg) => errors.push(msg);
+        api.setupWebSocketToService();
+        api._teardownSessionQuietly = () => {
+            throw new Error("teardown boom");
+        };
+        timers[0].fn();
+        assert.equal(sockets[0].closed, true);
+        assert.equal(api.webSocket, null);
+        assert.equal(errors.length, 1);
+        assert.match(errors[0], /Timed out waiting for the server/);
+    }
+});
+
+test("prepare(), openPreparedWebSocket(), _startIdleTimerForSession(), connect(), and resume() catch blocks re-check lifecycle ownership across teardown and reporting fallbacks", async () => {
+    const makeHarness = () => {
+        const sockets = [];
+        const timers = [];
+        const clearedTimers = [];
+        const intervals = [];
+        const clearedIntervals = [];
+        let nextTimerId = 10;
+        let nextIntervalId = 100;
+        class FakeWebSocket {
+            constructor(url) {
+                this.url = url;
+                this.readyState = FakeWebSocket.OPEN;
+                this.closed = false;
+                sockets.push(this);
+            }
+            send() {}
+            close() {
+                this.closed = true;
+                this.readyState = FakeWebSocket.CLOSED;
+            }
+        }
+        FakeWebSocket.CONNECTING = 0;
+        FakeWebSocket.OPEN = 1;
+        FakeWebSocket.CLOSING = 2;
+        FakeWebSocket.CLOSED = 3;
+        const ctx = loadScript("gemini-live-api.js", ["GeminiLiveAPI"], {
+            WebSocket: FakeWebSocket,
+            performance: { now: () => 1000 },
+            setTimeout: (fn, ms) => {
+                const id = ++nextTimerId;
+                timers.push({ id, fn, ms });
+                return id;
+            },
+            clearTimeout: (id) => clearedTimers.push(id),
+            setInterval: (fn, ms) => {
+                const id = ++nextIntervalId;
+                intervals.push({ id, fn, ms });
+                return id;
+            },
+            clearInterval: (id) => clearedIntervals.push(id),
+            document: { getElementById: () => null },
+        });
+        const api = new ctx.GeminiLiveAPI("ws://localhost:18731/ws", "/api/control", "/api/post_endpoint");
+        api.sessionId = "s-1";
+        api.abandonSession = () => {};
+        return { api, sockets, timers, clearedTimers, intervals, clearedIntervals };
+    };
+
+    // 1. prepare() catch: throwing _teardownSessionQuietly or _reportError starting a replacement
+    //    session preserves the replacement socket and skips stale error reporting.
+    for (const hookName of ["_teardownSessionQuietly", "_reportError"]) {
+        const { api, sockets } = makeHarness();
+        const errors = [];
+        api.onErrorMessage = (msg) => errors.push(msg);
+        api.initBackendService = async () => {
+            throw new Error("init fail");
+        };
+        let reentered = false;
+        api[hookName] = function () {
+            if (!reentered) {
+                reentered = true;
+                this.setupWebSocketToService();
+                throw new Error(`${hookName} boom`);
+            }
+        };
+        if (hookName === "_teardownSessionQuietly") {
+            assert.equal(await api.prepare(), false, "prepare(_teardownSessionQuietly): superseded returns false");
+        } else {
+            await assert.rejects(() => api.prepare(), /init fail/);
+        }
+        assert.equal(reentered, true, `prepare(${hookName}): reentered`);
+        assert.equal(sockets.length, 1, `prepare(${hookName}): replacement created`);
+        assert.equal(sockets[0].closed, false, `prepare(${hookName}): replacement open`);
+        assert.equal(api.webSocket, sockets[0], `prepare(${hookName}): replacement kept`);
+        assert.deepEqual(errors, [], `prepare(${hookName}): no stale error`);
+    }
+
+    // 2. openPreparedWebSocket() catch: throwing _teardownSessionQuietly or _reportError starting
+    //    a replacement session preserves the replacement socket and skips stale error reporting.
+    for (const hookName of ["_teardownSessionQuietly", "_reportError"]) {
+        const { api, sockets } = makeHarness();
+        const errors = [];
+        api.onErrorMessage = (msg) => errors.push(msg);
+        let firstSetup = true;
+        api.setupWebSocketToService = function () {
+            if (firstSetup) {
+                firstSetup = false;
+                throw new Error("ws setup boom");
+            }
+            return Object.getPrototypeOf(this).setupWebSocketToService.call(this);
+        };
+        let reentered = false;
+        api[hookName] = function () {
+            if (!reentered) {
+                reentered = true;
+                this.setupWebSocketToService();
+                throw new Error(`${hookName} boom`);
+            }
+        };
+        assert.throws(() => api.openPreparedWebSocket("s-open"), /ws setup boom/);
+        assert.equal(reentered, true, `openPreparedWebSocket(${hookName}): reentered`);
+        assert.equal(sockets.length, 1, `openPreparedWebSocket(${hookName}): replacement created`);
+        assert.equal(sockets[0].closed, false, `openPreparedWebSocket(${hookName}): replacement open`);
+        assert.equal(api.webSocket, sockets[0], `openPreparedWebSocket(${hookName}): replacement kept`);
+        assert.deepEqual(errors, [], `openPreparedWebSocket(${hookName}): no stale error`);
+    }
+
+    // 3. _startIdleTimerForSession() catch: throwing _teardownSessionQuietly or _reportError
+    //    starting a replacement session or idle timer preserves replacement resources.
+    for (const [hookName, action] of [
+        ["_teardownSessionQuietly", "session"],
+        ["_teardownSessionQuietly", "idle"],
+        ["_reportError", "session"],
+        ["_reportError", "idle"],
+    ]) {
+        const { api, sockets, clearedTimers } = makeHarness();
+        const errors = [];
+        api.onErrorMessage = (msg) => errors.push(msg);
+        api.idleTimeoutMs = 5000;
+        let firstStart = true;
+        api.startIdleTimer = function () {
+            if (firstStart) {
+                firstStart = false;
+                throw new Error("idle start boom");
+            }
+            return Object.getPrototypeOf(this).startIdleTimer.call(this);
+        };
+        let reentered = false;
+        api[hookName] = function () {
+            if (!reentered) {
+                reentered = true;
+                if (action === "session") {
+                    this.setupWebSocketToService();
+                } else {
+                    this.startIdleTimer();
+                }
+                throw new Error(`${hookName} boom`);
+            }
+        };
+        assert.throws(() => api._startIdleTimerForSession("s-idle"), /idle start boom/);
+        assert.equal(reentered, true, `_startIdleTimerForSession(${hookName}/${action}): reentered`);
+        assert.deepEqual(errors, [], `_startIdleTimerForSession(${hookName}/${action}): no stale error`);
+        if (action === "session") {
+            assert.equal(sockets.length, 1);
+            assert.equal(sockets[0].closed, false);
+            assert.equal(api.webSocket, sockets[0]);
+        } else {
+            assert.notEqual(api.idleTimer, null);
+            assert.ok(!clearedTimers.includes(api.idleTimer));
+        }
+    }
+
+    // 4. connect() catch: throwing _teardownSessionQuietly, _closeWebRtcManager (when teardown
+    //    returns false), or _reportError starting a replacement session preserves replacement.
+    for (const hookName of ["_teardownSessionQuietly", "_closeWebRtcManager", "_reportError"]) {
+        const { api, sockets } = makeHarness();
+        const errors = [];
+        let newRtcClosed = 0;
+        api.onErrorMessage = (msg) => errors.push(msg);
+        Object.defineProperty(api, "latestResumptionHandle", {
+            configurable: true,
+            get() {
+                return "";
+            },
+            set() {
+                throw new Error("handle setter boom");
+            },
+        });
+        if (hookName === "_closeWebRtcManager") {
+            api._teardownSessionQuietly = () => false;
+        }
+        let reentered = false;
+        api[hookName] = function () {
+            if (!reentered) {
+                reentered = true;
+                this.webRtcManager = {
+                    close() {
+                        newRtcClosed++;
+                    },
+                };
+                this.setupWebSocketToService();
+                throw new Error(`${hookName} boom`);
+            }
+        };
+        await api.connect();
+        assert.equal(reentered, true, `connect-catch(${hookName}): reentered`);
+        assert.equal(sockets.length, 1, `connect-catch(${hookName}): replacement created`);
+        assert.equal(sockets[0].closed, false, `connect-catch(${hookName}): replacement open`);
+        assert.equal(api.webSocket, sockets[0], `connect-catch(${hookName}): replacement kept`);
+        assert.equal(newRtcClosed, 0, `connect-catch(${hookName}): replacement WebRTC untouched`);
+        assert.deepEqual(errors, [], `connect-catch(${hookName}): no stale error`);
+    }
+
+    // 5a. resume() catch: throwing finishTeardownStep helpers, clearIdleTimer, or _reportError
+    //     starting a replacement session or idle timer preserves replacement resources.
+    for (const hookName of [
+        "clearSetupTimer",
+        "stopUpdateBandwidthUsage",
+        "_closeWebRtcManager",
+        "cancelPrepare",
+        "clearIdleTimer",
+        "_reportError",
+    ]) {
+        const { api, sockets, clearedTimers, clearedIntervals } = makeHarness();
+        const errors = [];
+        let newRtcClosed = 0;
+        api.onErrorMessage = (msg) => errors.push(msg);
+        api.idleTimeoutMs = 60000;
+        if (hookName === "clearSetupTimer" || hookName === "stopUpdateBandwidthUsage") {
+            // Fail before clearSetupTimer / stopUpdateBandwidthUsage in try.
+            let failOnce = true;
+            let setupCompleteVal = false;
+            Object.defineProperty(api, "isSetupComplete", {
+                configurable: true,
+                get() {
+                    return setupCompleteVal;
+                },
+                set(v) {
+                    if (failOnce) {
+                        failOnce = false;
+                        throw new Error("isSetupComplete setter boom");
+                    }
+                    setupCompleteVal = v;
+                },
+            });
+        } else if (hookName === "cancelPrepare") {
+            let failOnce = true;
+            let sessionIdVal = "s-1";
+            Object.defineProperty(api, "sessionId", {
+                configurable: true,
+                get() {
+                    return sessionIdVal;
+                },
+                set(v) {
+                    if (failOnce) {
+                        failOnce = false;
+                        throw new Error("sessionId setter boom");
+                    }
+                    sessionIdVal = v;
+                },
+            });
+        } else {
+            // Fail at connectAttempt after try's clearSetupTimer/stopUpdateBandwidthUsage/_closeWebRtcManager/cancelPrepare.
+            let failOnce = true;
+            let attemptVal = 0;
+            Object.defineProperty(api, "connectAttempt", {
+                configurable: true,
+                get() {
+                    if (failOnce) {
+                        failOnce = false;
+                        throw new Error("attempt getter boom");
+                    }
+                    return attemptVal;
+                },
+                set(v) {
+                    attemptVal = v;
+                },
+            });
+        }
+        let reentered = false;
+        api[hookName] = function (opts) {
+            if (hookName === "_closeWebRtcManager" && opts && opts.keepLocalMedia) {
+                return;
+            }
+            if (!reentered) {
+                reentered = true;
+                this.webRtcManager = {
+                    close() {
+                        newRtcClosed++;
+                    },
+                };
+                if (hookName === "clearIdleTimer") {
+                    this.startIdleTimer();
+                } else {
+                    this.transportMode = "websocket";
+                    this.setupWebSocketToService();
+                    this.startIdleTimer();
+                }
+                throw new Error(`${hookName} boom`);
+            }
+        };
+        if (hookName === "_reportError") {
+            await assert.rejects(() => api.resume("h-1"), /attempt getter boom/);
+        } else {
+            await api.resume("h-1");
+        }
+        assert.equal(reentered, true, `resume-catch(${hookName}): reentered`);
+        assert.deepEqual(errors, [], `resume-catch(${hookName}): no stale error`);
+        assert.equal(newRtcClosed, 0, `resume-catch(${hookName}): replacement WebRTC untouched`);
+        assert.notEqual(api.idleTimer, null, `resume-catch(${hookName}): replacement idleTimer kept`);
+        assert.ok(!clearedTimers.includes(api.idleTimer), `resume-catch(${hookName}): replacement idleTimer not cleared`);
+        if (hookName !== "clearIdleTimer") {
+            assert.equal(sockets.length, 1, `resume-catch(${hookName}): replacement socket created`);
+            assert.equal(sockets[0].closed, false, `resume-catch(${hookName}): replacement socket open`);
+            assert.equal(api.webSocket, sockets[0], `resume-catch(${hookName}): replacement socket kept`);
+            assert.notEqual(api.setupTimer, null, `resume-catch(${hookName}): replacement setupTimer kept`);
+            assert.ok(!clearedTimers.includes(api.setupTimer));
+            assert.notEqual(api.intervalId, null, `resume-catch(${hookName}): replacement intervalId kept`);
+            assert.ok(!clearedIntervals.includes(api.intervalId));
+        }
+    }
+
+    // 5b. resume() catch: throwing clearIdleTimer without supersession still clears idleTimer and reports error.
+    {
+        const { api, clearedTimers } = makeHarness();
+        const errors = [];
+        api.onErrorMessage = (msg) => errors.push(msg);
+        api.idleTimeoutMs = 60000;
+        api.startIdleTimer();
+        const timerId = api.idleTimer;
+        Object.defineProperty(api, "connectAttempt", {
+            configurable: true,
+            get() {
+                throw new Error("attempt getter boom");
+            },
+            set() {},
+        });
+        api.clearIdleTimer = () => {
+            throw new Error("clearIdleTimer boom");
+        };
+        await assert.rejects(() => api.resume("h-1"), /attempt getter boom/);
+        assert.equal(api.idleTimer, null);
+        assert.ok(clearedTimers.includes(timerId));
+        assert.equal(errors.length, 1);
+        assert.match(errors[0], /Could not resume the session/);
+    }
+});
