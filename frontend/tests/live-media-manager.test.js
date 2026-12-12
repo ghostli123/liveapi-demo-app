@@ -40935,3 +40935,401 @@ test("LiveVideoOutputManager.initMediaSource() re-checks replacement ownership a
         assert.equal(blockedCalls, 0);
     }
 });
+
+test("LiveAudioOutputManager.reportFailure() and LiveVideoOutputManager.failPlayback() suppress stale error callbacks on re-entrant getters", () => {
+    const load = (extra = {}) =>
+        loadScript(
+            "live-media-manager.js",
+            ["LiveAudioOutputManager", "LiveVideoOutputManager"],
+            {
+                window: {},
+                document: { getElementById: () => null },
+                console: { log() {}, warn() {}, error() {} },
+                ...extra,
+            }
+        );
+
+    // 1. reportFailure(): re-entrant close() inside onPlayerError getter suppresses callback.
+    {
+        const { LiveAudioOutputManager } = load();
+        const mgr = new LiveAudioOutputManager();
+        let reentered = false;
+        let calls = 0;
+        Object.defineProperty(mgr, "onPlayerError", {
+            configurable: true,
+            get() {
+                if (!reentered) {
+                    reentered = true;
+                    mgr.close();
+                }
+                return () => {
+                    calls++;
+                };
+            },
+        });
+        mgr.reportFailure("boom");
+        assert.equal(reentered, true);
+        assert.equal(calls, 0);
+        assert.equal(mgr.crashReported, false);
+    }
+
+    // 2. reportFailure(): re-entrant resume() inside onPlayerError getter suppresses callback.
+    {
+        const { LiveAudioOutputManager } = load();
+        const mgr = new LiveAudioOutputManager();
+        let reentered = false;
+        let calls = 0;
+        Object.defineProperty(mgr, "onPlayerError", {
+            configurable: true,
+            get() {
+                if (!reentered) {
+                    reentered = true;
+                    mgr.resume();
+                }
+                return () => {
+                    calls++;
+                };
+            },
+        });
+        mgr.reportFailure("boom");
+        assert.equal(reentered, true);
+        assert.equal(calls, 0);
+        assert.equal(mgr.crashReported, false);
+    }
+
+    // 3. failPlayback(): re-entrant resetPlayer() inside onPlaybackError getter suppresses callback.
+    {
+        const { LiveVideoOutputManager } = load();
+        const mgr = new LiveVideoOutputManager();
+        let reentered = false;
+        let calls = 0;
+        Object.defineProperty(mgr, "onPlaybackError", {
+            configurable: true,
+            get() {
+                if (!reentered) {
+                    reentered = true;
+                    mgr.resetPlayer();
+                }
+                return () => {
+                    calls++;
+                };
+            },
+        });
+        mgr.failPlayback("detail", "user msg");
+        assert.equal(reentered, true);
+        assert.equal(calls, 0);
+        assert.equal(mgr.playbackFailed, false);
+    }
+
+    // 4. failPlayback(): re-entrant initMediaSource() inside onPlaybackError getter suppresses callback,
+    //    and re-entrant resetPlayer() inside playbackFailed setter rolls back playbackFailed.
+    {
+        class FakeMediaSource {
+            constructor() {
+                this.readyState = "closed";
+            }
+            addEventListener() {}
+        }
+        FakeMediaSource.isTypeSupported = () => true;
+        const videoEl = {
+            src: "",
+            addEventListener() {},
+            removeAttribute() {},
+            getAttribute() {
+                return null;
+            },
+            play() {
+                return Promise.resolve();
+            },
+        };
+        const { LiveVideoOutputManager } = load({
+            window: { MediaSource: FakeMediaSource },
+            document: { getElementById: (id) => (id === "video_player" ? videoEl : null) },
+            MediaSource: FakeMediaSource,
+            URL: { createObjectURL: () => "blob:test-1", revokeObjectURL() {} },
+        });
+        const mgr = new LiveVideoOutputManager();
+        let reentered = false;
+        let calls = 0;
+        Object.defineProperty(mgr, "onPlaybackError", {
+            configurable: true,
+            get() {
+                if (!reentered) {
+                    reentered = true;
+                    mgr.initMediaSource();
+                }
+                return () => {
+                    calls++;
+                };
+            },
+        });
+        mgr.failPlayback("detail", "user msg");
+        assert.equal(reentered, true);
+        assert.equal(calls, 0);
+        assert.equal(mgr.playbackFailed, false);
+
+        const mgr2 = new LiveVideoOutputManager();
+        let failedVal = false;
+        let setterReentered = false;
+        let calls2 = 0;
+        mgr2.onPlaybackError = () => {
+            calls2++;
+        };
+        Object.defineProperty(mgr2, "playbackFailed", {
+            configurable: true,
+            get: () => failedVal,
+            set(v) {
+                if (!setterReentered && v === true) {
+                    setterReentered = true;
+                    mgr2.resetPlayer();
+                }
+                failedVal = v;
+            },
+        });
+        mgr2.failPlayback("detail", "user msg");
+        assert.equal(setterReentered, true);
+        assert.equal(calls2, 0);
+        assert.equal(mgr2.playbackFailed, false);
+    }
+});
+
+test("LiveVideoOutputManager.recordChunk()/_finishRecording(), LiveFrameSource.startSendingFrames(), and LiveAudioInputManager.recordChunk() re-check ownership across re-entrant getters", () => {
+    const load = (extra = {}) =>
+        loadScript(
+            "live-media-manager.js",
+            ["LiveAudioInputManager", "LiveFrameSource", "LiveVideoOutputManager"],
+            {
+                window: {
+                    atob: (s) => Buffer.from(s, "base64").toString("binary"),
+                    btoa: (s) => Buffer.from(s, "binary").toString("base64"),
+                },
+                document: { getElementById: () => null },
+                console: { log() {}, warn() {}, error() {} },
+                Blob,
+                setInterval,
+                clearInterval,
+                ...extra,
+            }
+        );
+
+    // 1. LiveVideoOutputManager.recordChunk(): re-entrant recordChunk() inside recordedBytes getter
+    //    preserves the inner call's recordedBytes and recordedChunks; limit branch still fires onRecordingLimit
+    //    normally and suppresses it if onRecordingLimit getter triggers _finishRecording().
+    {
+        const { LiveVideoOutputManager } = load();
+        const mgr = new LiveVideoOutputManager();
+        let bytes = 0;
+        let reentered = false;
+        Object.defineProperty(mgr, "recordedBytes", {
+            configurable: true,
+            get() {
+                if (!reentered) {
+                    reentered = true;
+                    mgr.recordChunk(new ArrayBuffer(100));
+                    return 0;
+                }
+                return bytes;
+            },
+            set(v) {
+                bytes = v;
+            },
+        });
+        mgr.recordChunk(new ArrayBuffer(50));
+        assert.equal(reentered, true);
+        assert.equal(bytes, 100);
+        assert.equal(mgr.recordedChunks.length, 1);
+
+        // Normal recording limit still invokes onRecordingLimit after finishRecording().
+        const mgrLimit = new LiveVideoOutputManager();
+        mgrLimit.maxRecordedBytes = 64;
+        const limitMessages = [];
+        mgrLimit.onRecordingLimit = (msg) => limitMessages.push(msg);
+        mgrLimit.recordChunk(new ArrayBuffer(40));
+        mgrLimit.recordChunk(new ArrayBuffer(40));
+        assert.equal(limitMessages.length, 1);
+        assert.equal(mgrLimit.finishedRecordings.length, 1);
+
+        // Re-entrant _finishRecording() inside onRecordingLimit getter suppresses callback.
+        const mgrLimitSup = new LiveVideoOutputManager();
+        mgrLimitSup.maxRecordedBytes = 64;
+        mgrLimitSup.recordChunk(new ArrayBuffer(40));
+        let limitReentered = false;
+        let limitCalls = 0;
+        Object.defineProperty(mgrLimitSup, "onRecordingLimit", {
+            configurable: true,
+            get() {
+                if (!limitReentered) {
+                    limitReentered = true;
+                    mgrLimitSup._finishRecording();
+                }
+                return () => {
+                    limitCalls++;
+                };
+            },
+        });
+        mgrLimitSup.recordChunk(new ArrayBuffer(40));
+        assert.equal(limitReentered, true);
+        assert.equal(limitCalls, 0);
+    }
+
+    // 2. LiveVideoOutputManager._finishRecording(): re-entrant _finishRecording() inside recordedChunks getter
+    //    does not duplicate the finalized Blob; re-entrant recordChunk() preserves the newly recorded chunk.
+    {
+        const { LiveVideoOutputManager } = load();
+        const mgr = new LiveVideoOutputManager();
+        let backingChunks = [new ArrayBuffer(16)];
+        let reenteredFinish = false;
+        Object.defineProperty(mgr, "recordedChunks", {
+            configurable: true,
+            get() {
+                if (!reenteredFinish) {
+                    reenteredFinish = true;
+                    const copy = backingChunks.slice();
+                    mgr._finishRecording();
+                    return copy;
+                }
+                return backingChunks;
+            },
+            set(v) {
+                backingChunks = v;
+            },
+        });
+        const outerResult = mgr._finishRecording();
+        assert.equal(reenteredFinish, true);
+        assert.equal(outerResult, null);
+        assert.equal(mgr.finishedRecordings.length, 1);
+
+        const mgr2 = new LiveVideoOutputManager();
+        let backingChunks2 = [new ArrayBuffer(16)];
+        let reenteredRecord = false;
+        Object.defineProperty(mgr2, "recordedChunks", {
+            configurable: true,
+            get() {
+                if (!reenteredRecord) {
+                    reenteredRecord = true;
+                    const copy = backingChunks2.slice();
+                    mgr2.recordChunk(new ArrayBuffer(32));
+                    return copy;
+                }
+                return backingChunks2;
+            },
+            set(v) {
+                backingChunks2 = v;
+            },
+        });
+        const outerResult2 = mgr2._finishRecording();
+        assert.equal(reenteredRecord, true);
+        assert.equal(outerResult2, null);
+        assert.equal(mgr2.finishedRecordings.length, 0);
+        assert.equal(backingChunks2.length, 2);
+        assert.equal(mgr2.recordedBytes, 32);
+    }
+
+    // 3. LiveFrameSource.startSendingFrames(): re-entrant startSendingFrames() inside interval or stream getter
+    //    does not arm a second interval or leak the first.
+    {
+        let nextId = 1;
+        const activeTimers = new Set();
+        const { LiveFrameSource } = load({
+            setInterval() {
+                const id = nextId++;
+                activeTimers.add(id);
+                return id;
+            },
+            clearInterval(id) {
+                activeTimers.delete(id);
+            },
+        });
+        const src = new LiveFrameSource(null, null);
+        src.stream = { getTracks: () => [] };
+        let backingInterval = null;
+        let reenteredInterval = false;
+        Object.defineProperty(src, "interval", {
+            configurable: true,
+            get() {
+                if (!reenteredInterval) {
+                    reenteredInterval = true;
+                    src.startSendingFrames();
+                    return null;
+                }
+                return backingInterval;
+            },
+            set(v) {
+                backingInterval = v;
+            },
+        });
+        src.startSendingFrames();
+        assert.equal(reenteredInterval, true);
+        assert.equal(activeTimers.size, 1);
+        assert.equal(backingInterval, 1);
+
+        const src2 = new LiveFrameSource(null, null);
+        const backingStream = { getTracks: () => [] };
+        let reenteredStream = false;
+        Object.defineProperty(src2, "stream", {
+            configurable: true,
+            get() {
+                if (!reenteredStream) {
+                    reenteredStream = true;
+                    src2.startSendingFrames();
+                }
+                return backingStream;
+            },
+        });
+        src2.startSendingFrames();
+        assert.equal(reenteredStream, true);
+        assert.equal(activeTimers.size, 2);
+        assert.equal(src2.interval, 2);
+    }
+
+    // 4. LiveAudioInputManager.recordChunk() & newAudioRecording(): re-entrant recordChunk() inside pcmData
+    //    getter does not duplicate audio or wipe newly arrived samples; re-entrant connectMicrophone() inside
+    //    pcmData or onNewAudioRecordingChunk getter aborts stale send.
+    {
+        const { LiveAudioInputManager } = load();
+        const mgr = new LiveAudioInputManager();
+        const sent = [];
+        mgr.onNewAudioRecordingChunk = (b64) => sent.push(b64);
+        let backingPcm = [1000, 2000];
+        let reentered = false;
+        Object.defineProperty(mgr, "pcmData", {
+            configurable: true,
+            get() {
+                if (!reentered) {
+                    reentered = true;
+                    mgr.recordChunk();
+                    backingPcm = [9999];
+                    return [1000, 2000];
+                }
+                return backingPcm;
+            },
+            set(v) {
+                backingPcm = v;
+            },
+        });
+        mgr.recordChunk();
+        assert.equal(reentered, true);
+        assert.equal(sent.length, 1);
+        assert.deepStrictEqual(backingPcm, [9999]);
+
+        // Re-entrant connectMicrophone() inside onNewAudioRecordingChunk getter suppresses stale callback.
+        const mgr2 = new LiveAudioInputManager();
+        let cbReentered = false;
+        let cbCalls = 0;
+        Object.defineProperty(mgr2, "onNewAudioRecordingChunk", {
+            configurable: true,
+            get() {
+                if (!cbReentered) {
+                    cbReentered = true;
+                    mgr2.connectMicrophone().catch(() => {});
+                }
+                return () => {
+                    cbCalls++;
+                };
+            },
+        });
+        mgr2.newAudioRecording("AAAA");
+        assert.equal(cbReentered, true);
+        assert.equal(cbCalls, 0);
+    }
+});

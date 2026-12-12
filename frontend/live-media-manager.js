@@ -1920,9 +1920,10 @@ class LiveAudioOutputManager {
             }
             return;
         }
-        invokeMediaCallback(
+        invokeMediaCallbackIf(
             this,
             "onPlayerError",
+            () => !isSuperseded(),
             `${reason} It restarts on its own; if the model stays silent, disconnect and connect again.`
         );
     }
@@ -2294,6 +2295,14 @@ const audioInputDisconnectCounts = new WeakMap();
  * @type {WeakMap<object, number>}
  */
 const audioInputConnectCounts = new WeakMap();
+
+/**
+ * Counts recordChunk() entries per LiveAudioInputManager so a re-entrant
+ * recordChunk() inside `pcmData` or element/codec getters supersedes an outer
+ * call cleanly instead of duplicating audio or wiping newer samples.
+ * @type {WeakMap<object, number>}
+ */
+const audioInputRecordChunkCounts = new WeakMap();
 
 /**
  * Records the latest non-null interval cleared by prototype
@@ -3028,19 +3037,28 @@ class LiveAudioInputManager {
 
     newAudioRecording(b64AudioData) {
         const disconnectCount = audioInputDisconnectCounts.get(this) || 0;
+        const connectCount = audioInputConnectCounts.get(this) || 0;
         invokeMediaCallbackIf(
             this,
             "onNewAudioRecordingChunk",
-            () => (audioInputDisconnectCounts.get(this) || 0) === disconnectCount,
+            () =>
+                (audioInputDisconnectCounts.get(this) || 0) === disconnectCount &&
+                (audioInputConnectCounts.get(this) || 0) === connectCount,
             b64AudioData
         );
     }
 
     recordChunk() {
+        const recordChunkCount = (audioInputRecordChunkCounts.get(this) || 0) + 1;
+        audioInputRecordChunkCounts.set(this, recordChunkCount);
         const disconnectCount = audioInputDisconnectCounts.get(this) || 0;
-        const isDisconnected = () => (audioInputDisconnectCounts.get(this) || 0) !== disconnectCount;
+        const connectCount = audioInputConnectCounts.get(this) || 0;
+        const isSuperseded = () =>
+            (audioInputDisconnectCounts.get(this) || 0) !== disconnectCount ||
+            (audioInputConnectCounts.get(this) || 0) !== connectCount ||
+            (audioInputRecordChunkCounts.get(this) || 0) !== recordChunkCount;
         const pcmData = readTeardownField(() => this.pcmData);
-        if (isDisconnected()) return;
+        if (isSuperseded()) return;
         if (!pcmData || !isArrayValue(pcmData)) {
             writeTeardownField(() => {
                 this.pcmData = [];
@@ -3048,7 +3066,7 @@ class LiveAudioInputManager {
             return;
         }
         const length = readArrayLength(pcmData);
-        if (isDisconnected()) return;
+        if (isSuperseded()) return;
         if (length === null) {
             writeTeardownField(() => {
                 this.pcmData = [];
@@ -3061,13 +3079,13 @@ class LiveAudioInputManager {
             this.pcmData = [];
             cleared = true;
         });
-        if (isDisconnected()) return;
+        if (isSuperseded()) return;
         /** @type {ArrayBuffer} */
         let buffer;
         try {
             buffer = new ArrayBuffer(length * 2);
         } catch (error) {
-            if (!cleared && !isDisconnected()) {
+            if (!cleared && !isSuperseded()) {
                 writeTeardownField(() => {
                     pcmData.length = 0;
                 });
@@ -3075,27 +3093,27 @@ class LiveAudioInputManager {
             console.error("Error allocating microphone audio buffer:", error);
             return;
         }
-        if (isDisconnected()) return;
+        if (isSuperseded()) return;
         const view = new DataView(buffer);
         for (let i = 0; i < length; i++) {
             try {
                 if (i in pcmData) {
-                    if (isDisconnected()) return;
+                    if (isSuperseded()) return;
                     const sample = pcmData[i];
-                    if (isDisconnected()) return;
+                    if (isSuperseded()) return;
                     view.setInt16(i * 2, sample, true);
                 }
             } catch {
                 // Leave unreadable sample slot as silence (0).
             }
-            if (isDisconnected()) return;
+            if (isSuperseded()) return;
         }
-        if (!cleared && !isDisconnected()) {
+        if (!cleared && !isSuperseded()) {
             writeTeardownField(() => {
                 pcmData.length = 0;
             });
         }
-        if (isDisconnected()) return;
+        if (isSuperseded()) return;
 
         const uint8Array = new Uint8Array(buffer);
         let binaryString = "";
@@ -3106,8 +3124,8 @@ class LiveAudioInputManager {
         }
 
         const base64 = encodeBinaryStringToBase64(binaryString);
-        if (isDisconnected()) return;
-        invokeMediaCallbackIf(this, "newAudioRecording", () => !isDisconnected(), base64);
+        if (isSuperseded()) return;
+        invokeMediaCallbackIf(this, "newAudioRecording", () => !isSuperseded(), base64);
     }
 
     /**
@@ -4118,17 +4136,17 @@ class LiveFrameSource {
     startSendingFrames() {
         const detachCount = frameSourceDetachCounts.get(this) || 0;
         const attachCount = frameSourceAttachCounts.get(this) || 0;
+        const armBefore = frameSourceTimerArmCounts.get(this) || 0;
+        const isEntrySuperseded = () =>
+            (frameSourceDetachCounts.get(this) || 0) !== detachCount ||
+            (frameSourceAttachCounts.get(this) || 0) !== attachCount ||
+            (frameSourceTimerArmCounts.get(this) || 0) !== armBefore;
         const stream = this.stream;
-        if (!stream) return;
+        if (!stream || isEntrySuperseded()) return;
         const interval = this.interval;
         if (interval !== null && interval !== undefined) return;
-        if (
-            (frameSourceDetachCounts.get(this) || 0) !== detachCount ||
-            (frameSourceAttachCounts.get(this) || 0) !== attachCount
-        ) {
-            return;
-        }
-        const armCount = (frameSourceTimerArmCounts.get(this) || 0) + 1;
+        if (isEntrySuperseded()) return;
+        const armCount = armBefore + 1;
         frameSourceTimerArmCounts.set(this, armCount);
         const isOwned = () =>
             (frameSourceDetachCounts.get(this) || 0) === detachCount &&
@@ -4149,11 +4167,13 @@ class LiveFrameSource {
             );
             const streamState = readOwnedFieldState(() => this.stream, stream);
             const replacedByNewAttach = (frameSourceAttachCounts.get(this) || 0) !== attachCount;
+            const replacedByNewArm = (frameSourceTimerArmCounts.get(this) || 0) !== armCount;
             if (
                 intervalState === "match" ||
                 (intervalState === "unreadable" &&
                     streamState !== "replaced" &&
                     !replacedByNewAttach &&
+                    !replacedByNewArm &&
                     !alreadyCleared)
             ) {
                 writeTeardownField(() => {
@@ -4894,6 +4914,20 @@ const videoOutputFailCounts = new WeakMap();
 const videoOutputRecordClearCounts = new WeakMap();
 
 /**
+ * Counts recordChunk() entries per LiveVideoOutputManager so re-entrant
+ * recording calls supersede an outer call cleanly even on frozen instances.
+ * @type {WeakMap<object, number>}
+ */
+const videoOutputRecordChunkCounts = new WeakMap();
+
+/**
+ * Counts _finishRecording() entries per LiveVideoOutputManager so re-entrant
+ * finalization calls do not duplicate finalized Blobs or clobber newer chunks.
+ * @type {WeakMap<object, number>}
+ */
+const videoOutputFinishRecordingCounts = new WeakMap();
+
+/**
  * Counts JPEG/image avatar frame renders per LiveVideoOutputManager so
  * resetPlayer() and hideAvatarFrame() do not wipe a newer frame started
  * re-entrantly during teardown.
@@ -4980,6 +5014,7 @@ function runVideoOutputMethod(manager, methodName, options = {}) {
     const beforeInitCount = videoOutputInitCounts.get(manager) || 0;
     const beforeFailCount = videoOutputFailCounts.get(manager) || 0;
     const beforeClearCount = videoOutputRecordClearCounts.get(manager) || 0;
+    const beforeFinishCount = videoOutputFinishRecordingCounts.get(manager) || 0;
     const beforeFrameCount = videoOutputFrameCounts.get(manager) || 0;
     /** @type {unknown} */
     let called = null;
@@ -5011,7 +5046,9 @@ function runVideoOutputMethod(manager, methodName, options = {}) {
             ((methodName === "failPlayback" || methodName === "markUnplayable") &&
                 (resetOrInitChanged || (videoOutputFailCounts.get(manager) || 0) !== beforeFailCount)) ||
             ((methodName === "finishRecording" || methodName === "_finishRecording") &&
-                (resetOrInitChanged || (videoOutputRecordClearCounts.get(manager) || 0) !== beforeClearCount)) ||
+                (resetOrInitChanged ||
+                    (videoOutputRecordClearCounts.get(manager) || 0) !== beforeClearCount ||
+                    (videoOutputFinishRecordingCounts.get(manager) || 0) !== beforeFinishCount)) ||
             (methodName === "clearRecordedChunks" && resetOrInitChanged) ||
             (methodName === "hideAvatarFrame" &&
                 (resetOrInitChanged || (videoOutputFrameCounts.get(manager) || 0) !== beforeFrameCount));
@@ -5742,7 +5779,8 @@ class LiveVideoOutputManager {
      * @param {?string} userMessage - Passed to onPlaybackError, if set.
      */
     failPlayback(detail, userMessage) {
-        videoOutputFailCounts.set(this, (videoOutputFailCounts.get(this) || 0) + 1);
+        const failCount = (videoOutputFailCounts.get(this) || 0) + 1;
+        videoOutputFailCounts.set(this, failCount);
         const isSuperseded = trackVideoOutputLifecycle(this);
         try {
             this.chunkQueue = [];
@@ -5765,10 +5803,20 @@ class LiveVideoOutputManager {
         writeTeardownField(() => {
             this.playbackFailed = true;
         });
-        if (isSuperseded()) return;
+        if (isSuperseded()) {
+            if (
+                (videoOutputFailCounts.get(this) || 0) === failCount &&
+                readTeardownField(() => this.playbackFailed) === true
+            ) {
+                writeTeardownField(() => {
+                    this.playbackFailed = false;
+                });
+            }
+            return;
+        }
         console.error(detail);
         if (userMessage) {
-            invokeMediaCallback(this, "onPlaybackError", userMessage);
+            invokeMediaCallbackIf(this, "onPlaybackError", () => !isSuperseded(), userMessage);
         }
     }
 
@@ -6043,13 +6091,20 @@ class LiveVideoOutputManager {
      */
     recordChunk(chunk) {
         if (!chunk) return;
+        const recordChunkCount = (videoOutputRecordChunkCounts.get(this) || 0) + 1;
+        videoOutputRecordChunkCounts.set(this, recordChunkCount);
         const resetBefore = videoOutputResetCounts.get(this) || 0;
         const clearBefore = videoOutputRecordClearCounts.get(this) || 0;
         const initBefore = videoOutputInitCounts.get(this) || 0;
-        const isRecordingSuperseded = () =>
+        const finishBefore = videoOutputFinishRecordingCounts.get(this) || 0;
+        const isLifecycleOrChunkSuperseded = () =>
             (videoOutputResetCounts.get(this) || 0) !== resetBefore ||
             (videoOutputRecordClearCounts.get(this) || 0) !== clearBefore ||
-            (videoOutputInitCounts.get(this) || 0) !== initBefore;
+            (videoOutputInitCounts.get(this) || 0) !== initBefore ||
+            (videoOutputRecordChunkCounts.get(this) || 0) !== recordChunkCount;
+        const isRecordingSuperseded = () =>
+            isLifecycleOrChunkSuperseded() ||
+            (videoOutputFinishRecordingCounts.get(this) || 0) !== finishBefore;
 
         const byteLength = chunk.byteLength;
         if (isRecordingSuperseded()) return;
@@ -6068,12 +6123,16 @@ class LiveVideoOutputManager {
             // Ends the file like Disconnect does, between two chunks; this
             // stream's later chunks are all left out.
             runVideoOutputMethod(this, "finishRecording");
-            if (isRecordingSuperseded()) return;
+            if (isLifecycleOrChunkSuperseded()) return;
+            const finishAfter = videoOutputFinishRecordingCounts.get(this) || 0;
+            const isLimitCallbackSuperseded = () =>
+                isLifecycleOrChunkSuperseded() ||
+                (videoOutputFinishRecordingCounts.get(this) || 0) !== finishAfter;
             const megabytes = Math.round(maxRecordedBytes / (1024 * 1024));
             invokeMediaCallbackIf(
                 this,
                 "onRecordingLimit",
-                () => !isRecordingSuperseded(),
+                () => !isLimitCallbackSuperseded(),
                 `Stopped saving the avatar video at ${megabytes} MB to keep the page from running out of ` +
                     "memory. The video so far is saved when you disconnect."
             );
@@ -6109,9 +6168,21 @@ class LiveVideoOutputManager {
      * @returns {Blob[] | null}
      */
     _finishRecording() {
-        const isRecordingCleared = trackVideoOutputRecordingClear(this);
+        const finishCount = (videoOutputFinishRecordingCounts.get(this) || 0) + 1;
+        videoOutputFinishRecordingCounts.set(this, finishCount);
+        const resetBefore = videoOutputResetCounts.get(this) || 0;
+        const clearBefore = videoOutputRecordClearCounts.get(this) || 0;
+        const initBefore = videoOutputInitCounts.get(this) || 0;
+        const recordChunkBefore = videoOutputRecordChunkCounts.get(this) || 0;
+        const isFinishSuperseded = () =>
+            (videoOutputResetCounts.get(this) || 0) !== resetBefore ||
+            (videoOutputRecordClearCounts.get(this) || 0) !== clearBefore ||
+            (videoOutputInitCounts.get(this) || 0) !== initBefore ||
+            (videoOutputFinishRecordingCounts.get(this) || 0) !== finishCount;
+        const isPreClearSuperseded = () =>
+            isFinishSuperseded() || (videoOutputRecordChunkCounts.get(this) || 0) !== recordChunkBefore;
         const chunks = readTeardownField(() => this.recordedChunks);
-        if (isRecordingCleared()) return null;
+        if (isPreClearSuperseded()) return null;
         if (!chunks || !isArrayValue(chunks)) {
             writeTeardownField(() => {
                 this.recordedChunks = [];
@@ -6119,7 +6190,7 @@ class LiveVideoOutputManager {
             return null;
         }
         const chunkCount = readArrayLength(chunks);
-        if (isRecordingCleared()) return null;
+        if (isPreClearSuperseded()) return null;
         if (chunkCount === null) {
             writeTeardownField(() => {
                 this.recordedChunks = [];
@@ -6128,52 +6199,52 @@ class LiveVideoOutputManager {
         }
         if (chunkCount === 0) return null;
         const safeChunks = copyArrayItems(chunks, chunkCount);
-        if (isRecordingCleared()) return null;
+        if (isPreClearSuperseded()) return null;
         try {
             this.recordedChunks = [];
         } catch {
-            if (isRecordingCleared()) return null;
+            if (isPreClearSuperseded()) return null;
             writeTeardownField(() => {
                 chunks.length = 0;
             });
         }
-        if (isRecordingCleared()) return null;
+        if (isFinishSuperseded()) return null;
         try {
             if (safeChunks.length === 0) return null;
             const recording = new Blob(safeChunks, { type: "video/mp4" });
-            if (isRecordingCleared()) return null;
+            if (isFinishSuperseded()) return null;
             const rawFinished = readTeardownField(() => this.finishedRecordings);
-            if (isRecordingCleared()) return null;
+            if (isFinishSuperseded()) return null;
             /** @type {Blob[]} */
             let finishedRecordings;
             const finishedLen =
                 rawFinished && isArrayValue(rawFinished) ? readArrayLength(rawFinished) : null;
-            if (isRecordingCleared()) return null;
+            if (isFinishSuperseded()) return null;
             if (!rawFinished || finishedLen === null) {
                 const emptyFinished = /** @type {Blob[]} */ ([]);
                 finishedRecordings = emptyFinished;
                 writeTeardownField(() => {
                     this.finishedRecordings = emptyFinished;
                 });
-                if (isRecordingCleared()) return null;
+                if (isFinishSuperseded()) return null;
             } else {
                 finishedRecordings = rawFinished;
             }
             try {
                 finishedRecordings.push(recording);
             } catch {
-                if (isRecordingCleared()) return null;
+                if (isFinishSuperseded()) return null;
                 const priorLen = readArrayLength(finishedRecordings);
-                if (isRecordingCleared()) return null;
+                if (isFinishSuperseded()) return null;
                 const nextFinished =
                     priorLen === null ? [recording] : [...copyArrayItems(finishedRecordings, priorLen), recording];
-                if (isRecordingCleared()) return null;
+                if (isFinishSuperseded()) return null;
                 finishedRecordings = nextFinished;
                 writeTeardownField(() => {
                     this.finishedRecordings = nextFinished;
                 });
             }
-            if (isRecordingCleared()) return null;
+            if (isFinishSuperseded()) return null;
             return finishedRecordings;
         } catch (error) {
             console.error("Error finalizing avatar video recording:", error);
