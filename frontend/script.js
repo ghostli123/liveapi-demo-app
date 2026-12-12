@@ -1159,23 +1159,33 @@ function initDOMEventListeners() {
     initMetricsDisclosure();
 }
 
+let metricsOpenGeneration = 0;
+
 /** Opens or closes the metrics panel and tells assistive technology which. */
 function setMetricsOpen(open) {
     const isOpen = Boolean(open);
+    const metricsGen = ++metricsOpenGeneration;
+    const isStillOwned = () => metricsOpenGeneration === metricsGen;
     const panel = AppUI.getElement("metrics-panel");
+    if (!isStillOwned()) return;
     const classMethod = isOpen ? "add" : "remove";
     try {
         const classList = panel?.classList;
+        if (!isStillOwned()) return;
         const mutateClass = classList?.[classMethod];
+        if (!isStillOwned()) return;
         if (typeof mutateClass === "function") {
             mutateClass.call(classList, "open");
         }
     } catch {
         // Partial or hostile DOM nodes may throw on classList access or mutation.
     }
+    if (!isStillOwned()) return;
     const icon = AppUI.getElement("metrics-icon");
+    if (!isStillOwned()) return;
     try {
         const setAttribute = icon?.setAttribute;
+        if (!isStillOwned()) return;
         if (typeof setAttribute === "function") {
             setAttribute.call(icon, "aria-expanded", String(isOpen));
         }
@@ -1330,13 +1340,24 @@ function syncTransportForEnvironment(envVal) {
 // supports WebRTC; gemini-3.1 models go to "genai-rapid", which does not.
 const PROD_US_REP_MODEL = "gemini-3.8-live";
 
+let environmentChangeGeneration = 0;
+let modelChangeGeneration = 0;
+let modelEnvRewriteGeneration = 0;
+
 function handleEnvironmentChange() {
+    const envGen = ++environmentChangeGeneration;
+    const modelRewriteAtStart = modelEnvRewriteGeneration;
+    const isStillOwned = () =>
+        environmentChangeGeneration === envGen && modelEnvRewriteGeneration === modelRewriteAtStart;
     const envVal = AppUI.getValue("envApiHost");
+    if (!isStillOwned()) return;
     const modelSelect = AppUI.getControl("liveApiModel");
+    if (!isStillOwned()) return;
     if (modelSelect) {
         try {
             const isCommon = isCommonEnvironment(envVal);
             const rawModel = modelSelect.value;
+            if (!isStillOwned()) return;
             const currentModel = typeof rawModel === "string" ? rawModel : "";
             if (envVal === "prod-us-rep") {
                 modelSelect.value = PROD_US_REP_MODEL;
@@ -1353,33 +1374,46 @@ function handleEnvironmentChange() {
         } catch (error) {
             console.error("Failed to update model for environment:", error);
         }
+        if (!isStillOwned()) return;
     }
     syncTransportForEnvironment(envVal);
+    if (!isStillOwned()) return;
     saveSettings(); // Programmatic changes don't fire change events.
 }
 
 function handleModelChange() {
+    const modelGen = ++modelChangeGeneration;
+    const envGenAtStart = environmentChangeGeneration;
+    const isStillOwned = () =>
+        modelChangeGeneration === modelGen && environmentChangeGeneration === envGenAtStart;
     const selectedModel = AppUI.getValue("liveApiModel");
-    if (!US_CENTRAL1_REGIONAL_ONLY_MODELS.has(selectedModel)) {
+    if (!isStillOwned() || !US_CENTRAL1_REGIONAL_ONLY_MODELS.has(selectedModel)) {
         return;
     }
+    modelEnvRewriteGeneration++;
 
     const locationInput = AppUI.getControl("location");
+    if (!isStillOwned()) return;
     if (locationInput) {
         try {
-            if (locationInput.value !== "us-central1") {
+            const currentLocation = locationInput.value;
+            if (!isStillOwned()) return;
+            if (currentLocation !== "us-central1") {
                 locationInput.value = "us-central1";
             }
         } catch (error) {
             console.error("Failed to update location for model:", error);
         }
+        if (!isStillOwned()) return;
     }
 
     const envSelect = AppUI.getControl("envApiHost");
+    if (!isStillOwned()) return;
     if (envSelect) {
         let nextEnv = "";
         try {
             const rawEnv = envSelect.value;
+            if (!isStillOwned()) return;
             const envVal = typeof rawEnv === "string" ? rawEnv : "";
             nextEnv = envVal;
             let targetEnv = "";
@@ -1397,7 +1431,9 @@ function handleModelChange() {
         } catch (error) {
             console.error("Failed to update environment for model:", error);
         }
+        if (!isStillOwned()) return;
         syncTransportForEnvironment(nextEnv);
+        if (!isStillOwned()) return;
     }
     saveSettings(); // Programmatic changes don't fire change events.
 }
@@ -3311,6 +3347,8 @@ const transcriptLinesFallback = {
     input: { active: false, value: /** @type {HTMLElement | null} */ (null) },
     output: { active: false, value: /** @type {HTMLElement | null} */ (null) },
 };
+/** @type {{input: number, output: number}} */
+const transcriptStreamGeneration = { input: 0, output: 0 };
 /** @type {{input: HTMLElement | null, output: HTMLElement | null}} */
 const fallbackTranscriptLines = Object.freeze({ input: null, output: null });
 
@@ -3534,27 +3572,41 @@ function ensureTranscriptLines() {
  */
 function setTranscriptLine(lines, stream, line) {
     "use strict";
+    const streamGen = transcriptStreamGeneration[stream];
+    const sessionAtStart = endSessionCount;
+    const connectAtStart = connectAttempt;
+    const resumeAtStart = resumeAttempt;
+    const isStillOwned = () =>
+        transcriptStreamGeneration[stream] === streamGen &&
+        endSessionCount === sessionAtStart &&
+        connectAttempt === connectAtStart &&
+        resumeAttempt === resumeAtStart;
     if (lines !== fallbackTranscriptLines) {
         try {
             lines[stream] = line;
+            if (!isStillOwned()) return;
             clearTranscriptLinesFallback(stream);
             return;
         } catch {
             // Fall back to replacing frozen/read-only/revoked transcriptLines below.
         }
+        if (!isStillOwned()) return;
         const otherStream = stream === "input" ? "output" : "input";
         const otherLine = readTranscriptLine(lines, otherStream);
+        if (!isStillOwned()) return;
         /** @type {{input: HTMLElement | null, output: HTMLElement | null}} */
         const fresh = { input: null, output: null };
         fresh[otherStream] = otherLine;
         fresh[stream] = line;
         try {
             ChatState.transcriptLines = fresh;
+            if (!isStillOwned()) return;
             clearTranscriptLinesFallback();
             return;
         } catch (error) {
             console.error("Failed to update transcript line state:", error);
         }
+        if (!isStillOwned()) return;
     }
     transcriptLinesFallback[stream].active = true;
     transcriptLinesFallback[stream].value = line;
@@ -3568,8 +3620,18 @@ function setTranscriptLine(lines, stream, line) {
  *     transcript fragments sometimes omit after a sentence.
  */
 function appendTranscript(stream, text, options = {}) {
+    if ((stream !== "input" && stream !== "output") || typeof text !== "string" || !text) return;
+    const streamGen = ++transcriptStreamGeneration[stream];
+    const sessionAtStart = endSessionCount;
+    const connectAtStart = connectAttempt;
+    const resumeAtStart = resumeAttempt;
+    const isStillOwned = () =>
+        transcriptStreamGeneration[stream] === streamGen &&
+        endSessionCount === sessionAtStart &&
+        connectAttempt === connectAtStart &&
+        resumeAttempt === resumeAtStart;
     const textChat = AppUI.getElement("text-chat");
-    if ((stream !== "input" && stream !== "output") || typeof text !== "string" || !text || !textChat) return;
+    if (!textChat || !isStillOwned()) return;
     let fixSpacing = true;
     if (options) {
         try {
@@ -3577,9 +3639,12 @@ function appendTranscript(stream, text, options = {}) {
         } catch (error) {
             console.error("Failed to read transcript options:", error);
         }
+        if (!isStillOwned()) return;
     }
     const lines = ensureTranscriptLines();
+    if (!isStillOwned()) return;
     let line = readTranscriptLine(lines, stream);
+    if (!isStillOwned()) return;
     let connected = false;
     if (line) {
         try {
@@ -3587,15 +3652,20 @@ function appendTranscript(stream, text, options = {}) {
         } catch (error) {
             console.error("Failed to check transcript line connection:", error);
         }
+        if (!isStillOwned()) return;
     }
     if (!line || !connected) {
         line = addMessageToChat(TRANSCRIPT_LABELS[stream], stream === "input" ? "user" : "model");
+        if (!isStillOwned()) return;
         setTranscriptLine(lines, stream, line);
+        if (!isStillOwned()) return;
     }
     if (!line) return;
     const atBottom = isScrolledToBottom(textChat);
+    if (!isStillOwned()) return;
     try {
         const rawExisting = line.textContent;
+        if (!isStillOwned()) return;
         const existingText = typeof rawExisting === "string" ? rawExisting : "";
         // Fragments don't always carry the space after a sentence ("dog.She").
         if (fixSpacing && /[.!?]$/.test(existingText) && /^\p{L}/u.test(text)) {
@@ -3606,6 +3676,7 @@ function appendTranscript(stream, text, options = {}) {
         console.error("Failed to update transcript line:", error);
         return;
     }
+    if (!isStillOwned()) return;
     if (atBottom) {
         scrollToBottom(textChat);
     }
@@ -3614,7 +3685,18 @@ function appendTranscript(stream, text, options = {}) {
 /** Ends the current utterance, so the next transcript text starts a new line. */
 function closeTranscriptLine(stream) {
     if (stream !== "input" && stream !== "output") return;
-    setTranscriptLine(ensureTranscriptLines(), stream, null);
+    const streamGen = ++transcriptStreamGeneration[stream];
+    const sessionAtStart = endSessionCount;
+    const connectAtStart = connectAttempt;
+    const resumeAtStart = resumeAttempt;
+    const isStillOwned = () =>
+        transcriptStreamGeneration[stream] === streamGen &&
+        endSessionCount === sessionAtStart &&
+        connectAttempt === connectAtStart &&
+        resumeAttempt === resumeAtStart;
+    const lines = ensureTranscriptLines();
+    if (!isStillOwned()) return;
+    setTranscriptLine(lines, stream, null);
 }
 
 /**
@@ -3710,14 +3792,59 @@ function isCameraOn() {
     return !AppUI.isHidden("cameraBtn");
 }
 
+let micStateGeneration = 0;
+let cameraStateGeneration = 0;
+
 function showMicState(on) {
-    AppUI.setHidden("micBtn", !on);
-    AppUI.setHidden("micOffBtn", on);
+    const isOn = Boolean(on);
+    const micStateGen = ++micStateGeneration;
+    const sessionAtStart = endSessionCount;
+    const isStillOwned = () => micStateGeneration === micStateGen && endSessionCount === sessionAtStart;
+    const micBtn = AppUI.getElement("micBtn");
+    if (!isStillOwned()) return;
+    if (micBtn) {
+        try {
+            micBtn.hidden = !isOn;
+        } catch (error) {
+            console.error("Failed to update hidden state for #micBtn:", error);
+        }
+        if (!isStillOwned()) return;
+    }
+    const micOffBtn = AppUI.getElement("micOffBtn");
+    if (!isStillOwned()) return;
+    if (micOffBtn) {
+        try {
+            micOffBtn.hidden = isOn;
+        } catch (error) {
+            console.error("Failed to update hidden state for #micOffBtn:", error);
+        }
+    }
 }
 
 function showCameraState(on) {
-    AppUI.setHidden("cameraBtn", !on);
-    AppUI.setHidden("cameraOffBtn", on);
+    const isOn = Boolean(on);
+    const cameraStateGen = ++cameraStateGeneration;
+    const sessionAtStart = endSessionCount;
+    const isStillOwned = () => cameraStateGeneration === cameraStateGen && endSessionCount === sessionAtStart;
+    const cameraBtn = AppUI.getElement("cameraBtn");
+    if (!isStillOwned()) return;
+    if (cameraBtn) {
+        try {
+            cameraBtn.hidden = !isOn;
+        } catch (error) {
+            console.error("Failed to update hidden state for #cameraBtn:", error);
+        }
+        if (!isStillOwned()) return;
+    }
+    const cameraOffBtn = AppUI.getElement("cameraOffBtn");
+    if (!isStillOwned()) return;
+    if (cameraOffBtn) {
+        try {
+            cameraOffBtn.hidden = isOn;
+        } catch (error) {
+            console.error("Failed to update hidden state for #cameraOffBtn:", error);
+        }
+    }
 }
 
 /**
@@ -4874,28 +5001,43 @@ async function getAvailableDevices(deviceType, fallbackName) {
     }
 }
 
+/** @type {WeakMap<object, number>} */
+const materialSelectGeneration = new WeakMap();
+
 function setMaterialSelect(allOptions, selectElement) {
-    if (!selectElement) return;
+    if (!selectElement || (typeof selectElement !== "object" && typeof selectElement !== "function")) return;
+    const selectGen = (materialSelectGeneration.get(selectElement) || 0) + 1;
+    materialSelectGeneration.set(selectElement, selectGen);
+    const isStillOwned = () => materialSelectGeneration.get(selectElement) === selectGen;
     /** @type {{id: string, name: string}[]} */
     const options = [];
     if (isArrayValue(allOptions)) {
         const optionCount = arrayLength(allOptions);
+        if (!isStillOwned()) return;
         for (let i = 0; i < optionCount; i++) {
             let o;
             try {
                 o = allOptions[i];
             } catch (error) {
                 console.error("Failed to read select option:", error);
+                if (!isStillOwned()) return;
                 continue;
             }
+            if (!isStillOwned()) return;
             if (!o || typeof o !== "object") continue;
             try {
-                options.push({ id: o.id, name: o.name });
+                const id = o.id;
+                if (!isStillOwned()) return;
+                const name = o.name;
+                if (!isStillOwned()) return;
+                options.push({ id, name });
             } catch (error) {
                 console.error("Failed to read select option:", error);
+                if (!isStillOwned()) return;
             }
         }
     }
+    if (!isStillOwned()) return;
     // Keep the current choice if it still exists; otherwise show the first.
     let previousValue;
     try {
@@ -4903,6 +5045,7 @@ function setMaterialSelect(allOptions, selectElement) {
     } catch (error) {
         console.error("Failed to read select value:", error);
     }
+    if (!isStillOwned()) return;
     const selectedId = options.some((o) => o.id === previousValue)
         ? previousValue
         : options.length > 0
@@ -4910,38 +5053,52 @@ function setMaterialSelect(allOptions, selectElement) {
             : "";
     try {
         const replaceChildren = selectElement.replaceChildren;
+        if (!isStillOwned()) return;
         if (typeof replaceChildren === "function") {
             replaceChildren.call(selectElement); // Clean old options securely
         }
     } catch (error) {
         console.error("Failed to clear select options:", error);
     }
+    if (!isStillOwned()) return;
     try {
         const doc = globalThis.document;
+        if (!isStillOwned()) return;
         const createElement = doc ? doc.createElement : null;
+        if (!isStillOwned()) return;
         const appendChild = typeof createElement === "function" ? selectElement.appendChild : null;
+        if (!isStillOwned()) return;
         if (doc && typeof createElement === "function" && typeof appendChild === "function") {
             for (const optionData of options) {
                 const option = /** @type {FormControl | null} */ (createElement.call(doc, "md-select-option"));
+                if (!isStillOwned()) return;
                 if (!option || typeof option !== "object") continue;
                 option.value = optionData.id;
+                if (!isStillOwned()) return;
 
                 const slotDiv = createElement.call(doc, "div");
+                if (!isStillOwned()) return;
                 if (slotDiv && typeof slotDiv === "object") {
                     const optionAppendChild = option.appendChild;
+                    if (!isStillOwned()) return;
                     if (typeof optionAppendChild === "function") {
                         slotDiv.slot = "headline";
+                        if (!isStillOwned()) return;
                         slotDiv.textContent = optionData.name; // Secure against XSS
+                        if (!isStillOwned()) return;
                         optionAppendChild.call(option, slotDiv);
+                        if (!isStillOwned()) return;
                     }
                 }
 
                 appendChild.call(selectElement, option);
+                if (!isStillOwned()) return;
             }
         }
     } catch (error) {
         console.error("Failed to populate select options:", error);
     }
+    if (!isStillOwned()) return;
     // The select registers new options asynchronously; setting its value
     // after that updates the displayed text too.
     try {
@@ -4950,12 +5107,17 @@ function setMaterialSelect(allOptions, selectElement) {
         console.error("Failed to set select value:", error);
         return;
     }
+    if (!isStillOwned()) return;
     try {
         const raf = globalThis.requestAnimationFrame;
+        if (!isStillOwned()) return;
         if (typeof raf === "function") {
             raf.call(globalThis, () => {
+                if (!isStillOwned()) return;
                 try {
-                    if (selectElement.value === selectedId) selectElement.value = selectedId;
+                    const currentValue = selectElement.value;
+                    if (!isStillOwned()) return;
+                    if (currentValue === selectedId) selectElement.value = selectedId;
                 } catch (error) {
                     console.error("Failed to sync select value:", error);
                 }

@@ -34135,3 +34135,1020 @@ test("handleReceiveResponse() FUNCTION_CALL, FUNCTION_CALL_CANCELLATION, USAGE, 
         }
     }
 });
+
+test("appendTranscript(), closeTranscriptLine(), setMetricsOpen(), showMicState(), and showCameraState() re-check ownership across re-entrant callbacks", () => {
+    // 1. appendTranscript(): re-entrant endSession() + new transcript, closeTranscriptLine(),
+    //    nested appendTranscript(), or handleSessionResumptionReconnect() across getElement,
+    //    options.fixSpacing, ChatState.transcriptLines, line.isConnected, appendChild,
+    //    setTranscriptLine, isScrolledToBottom, and line.textContent does not overwrite
+    //    ChatState.transcriptLines or glue trailing text onto stale lines.
+    for (const action of ["endAndNew", "closeSame", "nestedSame", "resume"]) {
+        for (const site of [
+            "getElement",
+            "optionsGetter",
+            "optionsThrow",
+            "transcriptLinesGetter",
+            "isConnected",
+            "appendChild",
+            "appendChildFrozen",
+            "setLineSetter",
+            "setLineThrowFallback",
+            "scrollHeight",
+            "textContentGetter",
+            "textContentSetter",
+        ]) {
+            const { context, element, document, api } = loadSession();
+            const { ChatState } = context;
+            api.latestResumptionHandle = "h-tx";
+            api.resume = () => new Promise(() => {});
+            const textChat = element("text-chat");
+            const chatChildren = [];
+            let scrollTopWrites = 0;
+            textChat.scrollHeight = 100;
+            textChat.clientHeight = 100;
+            let scrollTopVal = 0;
+            Object.defineProperty(textChat, "scrollTop", {
+                configurable: true,
+                get() {
+                    return scrollTopVal;
+                },
+                set(v) {
+                    scrollTopVal = v;
+                    scrollTopWrites++;
+                },
+            });
+            const origCreate = document.createElement;
+            document.createElement = (tag) => {
+                const node = origCreate(tag);
+                node.isConnected = true;
+                node.textContent = "";
+                return node;
+            };
+            const baseAppendChild = (node) => {
+                chatChildren.push(node);
+                return node;
+            };
+            textChat.appendChild = baseAppendChild;
+
+            let reentered = false;
+            const trigger = () => {
+                if (reentered) return;
+                reentered = true;
+                if (action === "endAndNew") {
+                    context.endSession();
+                    context.setAppStatus("connected");
+                    context.appendTranscript("output", "new-session");
+                } else if (action === "closeSame") {
+                    context.closeTranscriptLine("output");
+                } else if (action === "nestedSame") {
+                    context.appendTranscript("output", "newer");
+                } else {
+                    context.handleSessionResumptionReconnect();
+                }
+            };
+
+            // Seed an existing line for sites that inspect or update an already-open line.
+            const needsExistingLine =
+                site === "isConnected" ||
+                site === "scrollHeight" ||
+                site === "textContentGetter" ||
+                site === "textContentSetter";
+            let existingLine = null;
+            if (needsExistingLine) {
+                context.appendTranscript("output", "start");
+                existingLine = chatChildren[0];
+                scrollTopWrites = 0;
+            }
+
+            let options = {};
+            if (site === "getElement") {
+                const origGet = document.getElementById;
+                document.getElementById = (id) => {
+                    const el = origGet(id);
+                    if (id === "text-chat") trigger();
+                    return el;
+                };
+            } else if (site === "optionsGetter" || site === "optionsThrow") {
+                options = {};
+                Object.defineProperty(options, "fixSpacing", {
+                    configurable: true,
+                    get() {
+                        trigger();
+                        if (site === "optionsThrow") throw new Error("boom-options");
+                        return true;
+                    },
+                });
+            } else if (site === "transcriptLinesGetter") {
+                let backing = ChatState.transcriptLines;
+                Object.defineProperty(ChatState, "transcriptLines", {
+                    configurable: true,
+                    get() {
+                        trigger();
+                        return backing;
+                    },
+                    set(v) {
+                        backing = v;
+                    },
+                });
+            } else if (site === "isConnected") {
+                Object.defineProperty(existingLine, "isConnected", {
+                    configurable: true,
+                    get() {
+                        trigger();
+                        return true;
+                    },
+                });
+            } else if (site === "appendChild" || site === "appendChildFrozen") {
+                textChat.appendChild = (node) => {
+                    baseAppendChild(node);
+                    trigger();
+                    return node;
+                };
+                if (site === "appendChildFrozen") {
+                    Object.freeze(ChatState.transcriptLines);
+                    Object.freeze(ChatState);
+                }
+            } else if (site === "setLineSetter" || site === "setLineThrowFallback") {
+                let slot = null;
+                Object.defineProperty(ChatState.transcriptLines, "output", {
+                    configurable: true,
+                    get() {
+                        return slot;
+                    },
+                    set(v) {
+                        slot = v;
+                        if (!reentered && v) {
+                            trigger();
+                            if (site === "setLineThrowFallback") throw new Error("boom-slot");
+                        }
+                    },
+                });
+            } else if (site === "scrollHeight") {
+                Object.defineProperty(textChat, "scrollHeight", {
+                    configurable: true,
+                    get() {
+                        trigger();
+                        return 100;
+                    },
+                });
+            } else if (site === "textContentGetter") {
+                let txt = existingLine.textContent;
+                Object.defineProperty(existingLine, "textContent", {
+                    configurable: true,
+                    get() {
+                        trigger();
+                        return txt;
+                    },
+                    set(v) {
+                        txt = v;
+                    },
+                });
+            } else if (site === "textContentSetter") {
+                let txt = existingLine.textContent;
+                Object.defineProperty(existingLine, "textContent", {
+                    configurable: true,
+                    get() {
+                        return txt;
+                    },
+                    set(v) {
+                        txt = v;
+                        trigger();
+                    },
+                });
+            }
+
+            const scrollsBefore = scrollTopWrites;
+            context.appendTranscript("output", " old-chunk", options);
+            assert.equal(reentered, true, `action=${action} site=${site}: re-entered`);
+
+            if (action === "endAndNew") {
+                context.appendTranscript("output", " tail");
+                const texts = chatChildren.map((c) => c.textContent);
+                assert.equal(
+                    texts.some((t) => t.includes("new-session tail")),
+                    true,
+                    `action=${action} site=${site}: follow-up chunk merges into new session line (${JSON.stringify(texts)})`
+                );
+                assert.equal(
+                    texts.some((t) => t.includes("old-chunk tail")),
+                    false,
+                    `action=${action} site=${site}: stale line must not hijack follow-up chunk`
+                );
+            } else if (action === "closeSame") {
+                // Next chunk must open a brand-new line instead of reusing a stale line.
+                const countBefore = chatChildren.length;
+                context.appendTranscript("output", "fresh");
+                assert.equal(
+                    chatChildren.length,
+                    countBefore + 1,
+                    `action=${action} site=${site}: closeTranscriptLine stayed closed`
+                );
+                assert.equal(
+                    chatChildren[chatChildren.length - 1].textContent,
+                    "Gemini: fresh",
+                    `action=${action} site=${site}: fresh line created after close`
+                );
+            } else if (action === "nestedSame") {
+                if (site !== "textContentSetter") {
+                    assert.equal(
+                        chatChildren.some((c) => c.textContent.includes("old-chunk")),
+                        false,
+                        `action=${action} site=${site}: stale old-chunk was not written`
+                    );
+                }
+            } else if (action === "resume") {
+                if (site === "textContentSetter") {
+                    // scrollToBottom after textContent write must be skipped once superseded.
+                    assert.equal(
+                        scrollTopWrites,
+                        scrollsBefore,
+                        `action=${action} site=${site}: skipped stale scrollToBottom`
+                    );
+                } else {
+                    assert.equal(
+                        chatChildren.some((c) => c.textContent.includes("old-chunk")),
+                        false,
+                        `action=${action} site=${site}: skipped stale old-chunk after resume`
+                    );
+                }
+            }
+        }
+    }
+
+    // 1b. Cross-stream isolation: re-entrant appendTranscript("input", ...) inside
+    //     appendTranscript("output", ...) does not cancel the "output" append.
+    {
+        const { context, element, document } = loadSession();
+        const textChat = element("text-chat");
+        const chatChildren = [];
+        const origCreate = document.createElement;
+        document.createElement = (tag) => {
+            const node = origCreate(tag);
+            node.isConnected = true;
+            node.textContent = "";
+            return node;
+        };
+        let reentered = false;
+        textChat.appendChild = (node) => {
+            chatChildren.push(node);
+            if (!reentered) {
+                reentered = true;
+                context.appendTranscript("input", "user-line");
+            }
+            return node;
+        };
+        context.appendTranscript("output", "model-line");
+        assert.equal(reentered, true);
+        assert.deepEqual(
+            chatChildren.map((c) => c.textContent),
+            ["Gemini: model-line", "You: user-line"]
+        );
+    }
+
+    // 1c. closeTranscriptLine(): re-entrant appendTranscript(stream, ...) inside
+    //     ChatState.transcriptLines getter does not wipe the newly created line.
+    {
+        const { context, element, document } = loadSession();
+        const { ChatState } = context;
+        const textChat = element("text-chat");
+        const chatChildren = [];
+        const origCreate = document.createElement;
+        document.createElement = (tag) => {
+            const node = origCreate(tag);
+            node.isConnected = true;
+            node.textContent = "";
+            return node;
+        };
+        textChat.appendChild = (node) => {
+            chatChildren.push(node);
+            return node;
+        };
+        let backing = ChatState.transcriptLines;
+        let reentered = false;
+        Object.defineProperty(ChatState, "transcriptLines", {
+            configurable: true,
+            get() {
+                if (!reentered) {
+                    reentered = true;
+                    context.appendTranscript("output", "kept");
+                }
+                return backing;
+            },
+            set(v) {
+                backing = v;
+            },
+        });
+        context.closeTranscriptLine("output");
+        context.appendTranscript("output", " more");
+        assert.equal(reentered, true);
+        assert.deepEqual(
+            chatChildren.map((c) => c.textContent),
+            ["Gemini: kept more"]
+        );
+    }
+
+    // 2. setMetricsOpen(): re-entrant setMetricsOpen(!open) across panel lookup,
+    //    panel.classList getter, classList.add/remove getter & call (normal + throw),
+    //    icon lookup, and icon.setAttribute getter keeps panel class & aria-expanded in sync.
+    for (const initialOpen of [true, false]) {
+        for (const site of [
+            "panelLookup",
+            "classListGetter",
+            "classMethodGetter",
+            "classMethodCall",
+            "classMethodThrow",
+            "iconLookup",
+            "setAttributeGetter",
+        ]) {
+            const { context, element, document } = loadApp();
+            const panel = element("metrics-panel");
+            const icon = element("metrics-icon");
+            const classes = new Set(initialOpen ? [] : ["open"]);
+            let ariaExpanded = initialOpen ? "false" : "true";
+            let setAttrCalls = 0;
+            let reentered = false;
+            const trigger = () => {
+                if (reentered) return;
+                reentered = true;
+                context.setMetricsOpen(!initialOpen);
+            };
+            const baseClassList = {
+                add(cls) {
+                    classes.add(cls);
+                    if (site === "classMethodCall" || site === "classMethodThrow") {
+                        trigger();
+                        if (site === "classMethodThrow") throw new Error("boom-add");
+                    }
+                },
+                remove(cls) {
+                    classes.delete(cls);
+                    if (site === "classMethodCall" || site === "classMethodThrow") {
+                        trigger();
+                        if (site === "classMethodThrow") throw new Error("boom-remove");
+                    }
+                },
+                contains(cls) {
+                    return classes.has(cls);
+                },
+            };
+            if (site === "classMethodGetter") {
+                const methodName = initialOpen ? "add" : "remove";
+                const origMethod = baseClassList[methodName];
+                Object.defineProperty(baseClassList, methodName, {
+                    configurable: true,
+                    get() {
+                        trigger();
+                        return origMethod;
+                    },
+                });
+            }
+            if (site === "classListGetter") {
+                Object.defineProperty(panel, "classList", {
+                    configurable: true,
+                    get() {
+                        trigger();
+                        return baseClassList;
+                    },
+                });
+            } else {
+                panel.classList = baseClassList;
+            }
+            const baseSetAttr = (k, v) => {
+                if (k === "aria-expanded") {
+                    ariaExpanded = v;
+                    setAttrCalls++;
+                }
+            };
+            if (site === "setAttributeGetter") {
+                Object.defineProperty(icon, "setAttribute", {
+                    configurable: true,
+                    get() {
+                        trigger();
+                        return baseSetAttr;
+                    },
+                });
+            } else {
+                icon.setAttribute = baseSetAttr;
+            }
+            if (site === "panelLookup" || site === "iconLookup") {
+                const origGet = document.getElementById;
+                const targetId = site === "panelLookup" ? "metrics-panel" : "metrics-icon";
+                document.getElementById = (id) => {
+                    const el = origGet(id);
+                    if (id === targetId) trigger();
+                    return el;
+                };
+            }
+
+            context.setMetricsOpen(initialOpen);
+            assert.equal(reentered, true, `open=${initialOpen} site=${site}: re-entered`);
+            assert.equal(
+                classes.has("open"),
+                !initialOpen,
+                `open=${initialOpen} site=${site}: panel class matches inner call`
+            );
+            assert.equal(
+                ariaExpanded,
+                String(!initialOpen),
+                `open=${initialOpen} site=${site}: aria-expanded matches inner call`
+            );
+            assert.equal(setAttrCalls, 1, `open=${initialOpen} site=${site}: outer did not overwrite aria-expanded`);
+        }
+    }
+
+    // 3. showMicState() and showCameraState(): re-entrant state flip or endSession()
+    //    across btn lookup, btn.hidden setter (normal + throw), and offBtn lookup never
+    //    leaves both buttons hidden or both visible.
+    for (const kind of ["mic", "camera"]) {
+        const fnName = kind === "mic" ? "showMicState" : "showCameraState";
+        const onId = kind === "mic" ? "micBtn" : "cameraBtn";
+        const offId = kind === "mic" ? "micOffBtn" : "cameraOffBtn";
+        for (const action of ["flip", "endSession"]) {
+            for (const site of ["onLookup", "onSetter", "onSetterThrow", "offLookup"]) {
+                const { context, element, document } = loadSession();
+                const onBtn = element(onId);
+                const offBtn = element(offId);
+                onBtn.hidden = true;
+                offBtn.hidden = false;
+                let reentered = false;
+                const trigger = () => {
+                    if (reentered) return;
+                    reentered = true;
+                    if (action === "flip") {
+                        context[fnName](false);
+                    } else {
+                        context.endSession();
+                    }
+                };
+                if (site === "onLookup" || site === "offLookup") {
+                    const origGet = document.getElementById;
+                    const targetId = site === "onLookup" ? onId : offId;
+                    document.getElementById = (id) => {
+                        const el = origGet(id);
+                        if (id === targetId) trigger();
+                        return el;
+                    };
+                } else {
+                    let onHid = true;
+                    Object.defineProperty(onBtn, "hidden", {
+                        configurable: true,
+                        get() {
+                            return onHid;
+                        },
+                        set(v) {
+                            onHid = v;
+                            if (!reentered && v === false) {
+                                trigger();
+                                if (site === "onSetterThrow") throw new Error("boom-hidden");
+                            }
+                        },
+                    });
+                }
+
+                context[fnName](true);
+                assert.equal(reentered, true, `${kind} action=${action} site=${site}: re-entered`);
+                assert.equal(onBtn.hidden, true, `${kind} action=${action} site=${site}: ${onId} stays hidden`);
+                assert.equal(offBtn.hidden, false, `${kind} action=${action} site=${site}: ${offId} stays visible`);
+            }
+        }
+    }
+});
+
+test("handleEnvironmentChange(), handleModelChange(), and setMaterialSelect() re-check ownership across re-entrant callbacks", () => {
+    // 1. handleEnvironmentChange(): re-entrant handleEnvironmentChange() across #envApiHost
+    //    value getter, #liveApiModel lookup, modelSelect.value getter/setter (normal + throw),
+    //    and syncTransportForEnvironment() skips stale model, transport, and saveSettings writes.
+    for (const site of [
+        "envValueGetter",
+        "modelLookup",
+        "modelValueGetter",
+        "modelValueSetter",
+        "modelValueSetterThrow",
+        "transportValueSetter",
+    ]) {
+        const items = {};
+        const { context, element, document } = loadApp({ localStorage: fakeStorage(items) });
+        const envEl = element("envApiHost");
+        const modelEl = element("liveApiModel");
+        const transportEl = element("transportMode");
+        envEl.value = "prod";
+        modelEl.value = "live_avatar_v2_rev25_rc2";
+        transportEl.value = "webrtc";
+        let reentered = false;
+        let saveCalls = 0;
+        const origSetItem = context.localStorage.setItem;
+        context.localStorage.setItem = (k, v) => {
+            saveCalls++;
+            return origSetItem(k, v);
+        };
+        const switchToProdUsRep = () => {
+            if (reentered) return;
+            reentered = true;
+            envEl.value = "prod-us-rep";
+            context.handleEnvironmentChange();
+        };
+
+        if (site === "envValueGetter") {
+            let envVal = "prod";
+            Object.defineProperty(envEl, "value", {
+                configurable: true,
+                get() {
+                    if (!reentered) {
+                        reentered = true;
+                        envVal = "prod-us-rep";
+                        context.handleEnvironmentChange();
+                        return "prod";
+                    }
+                    return envVal;
+                },
+                set(v) {
+                    envVal = v;
+                },
+            });
+        } else if (site === "modelLookup") {
+            const origGet = document.getElementById;
+            document.getElementById = (id) => {
+                const el = origGet(id);
+                if (id === "liveApiModel") switchToProdUsRep();
+                return el;
+            };
+        } else if (site === "modelValueGetter") {
+            let mVal = "live_avatar_v2_rev25_rc2";
+            Object.defineProperty(modelEl, "value", {
+                configurable: true,
+                get() {
+                    if (!reentered) {
+                        switchToProdUsRep();
+                        return "live_avatar_v2_rev25_rc2";
+                    }
+                    return mVal;
+                },
+                set(v) {
+                    mVal = v;
+                },
+            });
+        } else if (site === "modelValueSetter" || site === "modelValueSetterThrow") {
+            let mVal = "live_avatar_v2_rev25_rc2";
+            Object.defineProperty(modelEl, "value", {
+                configurable: true,
+                get() {
+                    return mVal;
+                },
+                set(v) {
+                    mVal = v;
+                    if (!reentered) {
+                        switchToProdUsRep();
+                        if (site === "modelValueSetterThrow") throw new Error("boom-model");
+                    }
+                },
+            });
+        } else if (site === "transportValueSetter") {
+            let tVal = "webrtc";
+            Object.defineProperty(transportEl, "value", {
+                configurable: true,
+                get() {
+                    return tVal;
+                },
+                set(v) {
+                    tVal = v;
+                    if (!reentered) {
+                        switchToProdUsRep();
+                    }
+                },
+            });
+        }
+
+        context.handleEnvironmentChange();
+        assert.equal(reentered, true, `handleEnvironmentChange site=${site}: re-entered`);
+        assert.equal(envEl.value, "prod-us-rep", `handleEnvironmentChange site=${site}: env stayed prod-us-rep`);
+        assert.equal(modelEl.value, "gemini-3.8-live", `handleEnvironmentChange site=${site}: model stayed gemini-3.8-live`);
+        assert.equal(transportEl.value, "webrtc", `handleEnvironmentChange site=${site}: transport stayed webrtc`);
+        assert.equal(saveCalls, 1, `handleEnvironmentChange site=${site}: outer skipped duplicate saveSettings()`);
+    }
+
+    // 1b. Cross-re-entrancy from handleEnvironmentChange() -> handleModelChange():
+    //     a regional-only handleModelChange() supersedes the outer handleEnvironmentChange(),
+    //     while a non-regional-only no-op handleModelChange() lets handleEnvironmentChange() finish.
+    {
+        const items = {};
+        const { context, element } = loadApp({ localStorage: fakeStorage(items) });
+        const envEl = element("envApiHost");
+        const modelEl = element("liveApiModel");
+        const locEl = element("location");
+        const transportEl = element("transportMode");
+        envEl.value = "prod-us-rep";
+        locEl.value = "us";
+        transportEl.value = "webrtc";
+        let mVal = "gemini-3.1-flash-live-preview-04-2026";
+        let reentered = false;
+        let saveCalls = 0;
+        const origSetItem = context.localStorage.setItem;
+        context.localStorage.setItem = (k, v) => {
+            saveCalls++;
+            return origSetItem(k, v);
+        };
+        Object.defineProperty(modelEl, "value", {
+            configurable: true,
+            get() {
+                return mVal;
+            },
+            set(v) {
+                mVal = v;
+                if (!reentered) {
+                    reentered = true;
+                    // Switch to a regional-only model and trigger handleModelChange().
+                    mVal = "gemini-3.5-live-early-exp";
+                    context.handleModelChange();
+                }
+            },
+        });
+        context.handleEnvironmentChange();
+        assert.equal(reentered, true);
+        assert.equal(envEl.value, "prod", "regional-only handleModelChange updated env to prod");
+        assert.equal(locEl.value, "us-central1", "regional-only handleModelChange updated location");
+        assert.equal(transportEl.value, "websocket", "outer handleEnvironmentChange did not restore webrtc");
+        assert.equal(saveCalls, 1, "outer handleEnvironmentChange skipped duplicate saveSettings()");
+    }
+    {
+        const items = {};
+        const { context, element } = loadApp({ localStorage: fakeStorage(items) });
+        const envEl = element("envApiHost");
+        const modelEl = element("liveApiModel");
+        const transportEl = element("transportMode");
+        envEl.value = "prod";
+        transportEl.value = "webrtc";
+        let mVal = "live_avatar_v2_rev25_rc2";
+        let reentered = false;
+        let saveCalls = 0;
+        const origSetItem = context.localStorage.setItem;
+        context.localStorage.setItem = (k, v) => {
+            saveCalls++;
+            return origSetItem(k, v);
+        };
+        Object.defineProperty(modelEl, "value", {
+            configurable: true,
+            get() {
+                return mVal;
+            },
+            set(v) {
+                mVal = v;
+                if (!reentered) {
+                    reentered = true;
+                    // Non-regional model: handleModelChange() is a no-op and must not cancel handleEnvironmentChange().
+                    context.handleModelChange();
+                }
+            },
+        });
+        context.handleEnvironmentChange();
+        assert.equal(reentered, true);
+        assert.equal(transportEl.value, "websocket", "no-op handleModelChange did not cancel transport sync");
+        assert.equal(saveCalls, 1, "no-op handleModelChange did not cancel saveSettings()");
+    }
+
+    // 2. handleModelChange(): re-entrant handleModelChange() (non-regional) or
+    //    handleEnvironmentChange() across model getter, location lookup/getter/setter,
+    //    env lookup/getter/setter, and syncTransportForEnvironment() skips stale writes.
+    for (const action of ["switchNonRegionalModel", "switchEnv"]) {
+        for (const site of [
+            "modelGetter",
+            "locationLookup",
+            "locationGetter",
+            "locationSetter",
+            "envLookup",
+            "envGetter",
+            "envSetter",
+            "transportSetter",
+        ]) {
+            const items = {};
+            const { context, element, document } = loadApp({ localStorage: fakeStorage(items) });
+            const envEl = element("envApiHost");
+            const modelEl = element("liveApiModel");
+            const locEl = element("location");
+            const transportEl = element("transportMode");
+            envEl.value = "prod-us-rep";
+            modelEl.value = "gemini-3.5-live-early-exp";
+            locEl.value = "us";
+            transportEl.value = "webrtc";
+            let reentered = false;
+            let saveCalls = 0;
+            const origSetItem = context.localStorage.setItem;
+            context.localStorage.setItem = (k, v) => {
+                saveCalls++;
+                return origSetItem(k, v);
+            };
+            const trigger = () => {
+                if (reentered) return;
+                reentered = true;
+                if (action === "switchNonRegionalModel") {
+                    modelEl.value = "gemini-3.8-live";
+                    context.handleModelChange();
+                } else {
+                    envEl.value = "prod-us-rep";
+                    context.handleEnvironmentChange();
+                }
+            };
+
+            if (site === "modelGetter") {
+                let mVal = "gemini-3.5-live-early-exp";
+                Object.defineProperty(modelEl, "value", {
+                    configurable: true,
+                    get() {
+                        if (!reentered) {
+                            reentered = true;
+                            if (action === "switchNonRegionalModel") {
+                                mVal = "gemini-3.8-live";
+                                context.handleModelChange();
+                            } else {
+                                envEl.value = "prod-us-rep";
+                                context.handleEnvironmentChange();
+                            }
+                            return "gemini-3.5-live-early-exp";
+                        }
+                        return mVal;
+                    },
+                    set(v) {
+                        mVal = v;
+                    },
+                });
+            } else if (site === "locationLookup" || site === "envLookup") {
+                const origGet = document.getElementById;
+                const targetId = site === "locationLookup" ? "location" : "envApiHost";
+                document.getElementById = (id) => {
+                    const el = origGet(id);
+                    if (id === targetId) trigger();
+                    return el;
+                };
+            } else if (site === "locationGetter" || site === "locationSetter") {
+                let lVal = "us";
+                Object.defineProperty(locEl, "value", {
+                    configurable: true,
+                    get() {
+                        if (site === "locationGetter") trigger();
+                        return lVal;
+                    },
+                    set(v) {
+                        lVal = v;
+                        if (site === "locationSetter") trigger();
+                    },
+                });
+            } else if (site === "envGetter" || site === "envSetter") {
+                let eVal = "prod-us-rep";
+                Object.defineProperty(envEl, "value", {
+                    configurable: true,
+                    get() {
+                        if (site === "envGetter") {
+                            trigger();
+                            return "prod-us-rep";
+                        }
+                        return eVal;
+                    },
+                    set(v) {
+                        eVal = v;
+                        if (site === "envSetter") trigger();
+                    },
+                });
+            } else if (site === "transportSetter") {
+                let tVal = "webrtc";
+                Object.defineProperty(transportEl, "value", {
+                    configurable: true,
+                    get() {
+                        return tVal;
+                    },
+                    set(v) {
+                        tVal = v;
+                        if (!reentered) {
+                            trigger();
+                        }
+                    },
+                });
+            }
+
+            context.handleModelChange();
+            assert.equal(reentered, true, `handleModelChange action=${action} site=${site}: re-entered`);
+            if (action === "switchNonRegionalModel") {
+                assert.equal(saveCalls, 0, `handleModelChange action=${action} site=${site}: skipped stale saveSettings()`);
+                if (site !== "envSetter" && site !== "transportSetter") {
+                    assert.equal(envEl.value, "prod-us-rep", `handleModelChange action=${action} site=${site}: env untouched`);
+                    assert.equal(transportEl.value, "webrtc", `handleModelChange action=${action} site=${site}: transport untouched`);
+                }
+            } else {
+                assert.equal(saveCalls, 1, `handleModelChange action=${action} site=${site}: skipped duplicate saveSettings()`);
+                assert.equal(envEl.value, "prod-us-rep", `handleModelChange action=${action} site=${site}: kept prod-us-rep`);
+                assert.equal(transportEl.value, "webrtc", `handleModelChange action=${action} site=${site}: kept webrtc`);
+            }
+        }
+    }
+
+    // 3. setMaterialSelect(): re-entrant setMaterialSelect() on the same select across
+    //    allOptions.length, option slot/id/name getters, selectElement.value getter,
+    //    replaceChildren getter & call (normal + throw), createElement, option.appendChild,
+    //    selectElement.appendChild, selectElement.value setter, requestAnimationFrame getter,
+    //    and rAF callback keeps only the newer options and selected value.
+    for (const site of [
+        "optionsLength",
+        "optionSlot",
+        "optionId",
+        "optionName",
+        "valueGetter",
+        "replaceChildrenGetter",
+        "replaceChildrenCall",
+        "replaceChildrenThrow",
+        "createElement",
+        "optionAppendChild",
+        "selectAppendChild",
+        "valueSetter",
+        "rafGetter",
+        "rafSupersededBeforeFire",
+        "rafReenteredInValueGetter",
+    ]) {
+        const rafQueue = [];
+        const { context, document } = loadApp({
+            requestAnimationFrame: (cb) => {
+                rafQueue.push(cb);
+                return rafQueue.length;
+            },
+        });
+        const children = [];
+        let selValue = "";
+        let valueWrites = [];
+        let reentered = false;
+        const select = {
+            get value() {
+                if (site === "valueGetter") trigger();
+                if (site === "rafReenteredInValueGetter" && inRaf) trigger();
+                return selValue;
+            },
+            set value(v) {
+                selValue = v;
+                valueWrites.push(v);
+                if (site === "valueSetter") trigger();
+            },
+            replaceChildren(...args) {
+                children.length = 0;
+                children.push(...args);
+                if (site === "replaceChildrenCall" || site === "replaceChildrenThrow") {
+                    trigger();
+                    if (site === "replaceChildrenThrow") throw new Error("boom-replace");
+                }
+            },
+            appendChild(node) {
+                children.push(node);
+                if (site === "selectAppendChild") trigger();
+                return node;
+            },
+        };
+        let inRaf = false;
+        const trigger = () => {
+            if (reentered) return;
+            reentered = true;
+            context.setMaterialSelect([{ id: "mic-new", name: "New Mic" }], select);
+        };
+
+        const origCreate = document.createElement;
+        document.createElement = (tag) => {
+            const node = origCreate(tag);
+            const nodeChildren = [];
+            node.appendChild = (child) => {
+                nodeChildren.push(child);
+                if (site === "optionAppendChild" && tag === "md-select-option") trigger();
+                return child;
+            };
+            if (site === "createElement" && tag === "md-select-option") trigger();
+            return node;
+        };
+
+        if (site === "replaceChildrenGetter") {
+            const origReplace = select.replaceChildren;
+            Object.defineProperty(select, "replaceChildren", {
+                configurable: true,
+                get() {
+                    trigger();
+                    return origReplace;
+                },
+            });
+        }
+        if (site === "rafGetter") {
+            const origRaf = context.globalThis.requestAnimationFrame;
+            Object.defineProperty(context.globalThis, "requestAnimationFrame", {
+                configurable: true,
+                get() {
+                    trigger();
+                    return origRaf;
+                },
+            });
+        }
+
+        let oldOptions = [{ id: "mic-old", name: "Old Mic" }];
+        if (site === "optionsLength") {
+            oldOptions = new Proxy([{ id: "mic-old", name: "Old Mic" }], {
+                get(target, prop, receiver) {
+                    if (prop === "length") trigger();
+                    return Reflect.get(target, prop, receiver);
+                },
+            });
+        } else if (site === "optionSlot") {
+            oldOptions = new Proxy([{ id: "mic-old", name: "Old Mic" }], {
+                get(target, prop, receiver) {
+                    if (prop === "0") trigger();
+                    return Reflect.get(target, prop, receiver);
+                },
+            });
+        } else if (site === "optionId" || site === "optionName") {
+            const opt = {};
+            Object.defineProperty(opt, "id", {
+                configurable: true,
+                get() {
+                    if (site === "optionId") trigger();
+                    return "mic-old";
+                },
+            });
+            Object.defineProperty(opt, "name", {
+                configurable: true,
+                get() {
+                    if (site === "optionName") trigger();
+                    return "Old Mic";
+                },
+            });
+            oldOptions = [opt];
+        }
+
+        context.setMaterialSelect(oldOptions, select);
+
+        if (site === "rafSupersededBeforeFire") {
+            // Supersede before the first rAF runs; firing the stale rAF must not touch select.value.
+            trigger();
+            valueWrites = [];
+            rafQueue[0]();
+            assert.deepEqual(valueWrites, [], "superseded rAF did not write select.value");
+            rafQueue[1]();
+            assert.deepEqual(valueWrites, ["mic-new"], "current rAF synced newer value");
+        } else if (site === "rafReenteredInValueGetter") {
+            // First rAF re-enters setMaterialSelect() inside select.value getter; must not overwrite.
+            valueWrites = [];
+            inRaf = true;
+            rafQueue[0]();
+            inRaf = false;
+            assert.equal(reentered, true, "rafReenteredInValueGetter re-entered");
+            assert.equal(select.value, "mic-new", "rAF did not overwrite newer value with mic-old");
+            assert.deepEqual(
+                children.map((c) => c.value),
+                ["mic-new"],
+                "select kept only newer options"
+            );
+        } else {
+            assert.equal(reentered, true, `setMaterialSelect site=${site}: re-entered`);
+            assert.equal(select.value, "mic-new", `setMaterialSelect site=${site}: kept mic-new value`);
+            assert.deepEqual(
+                children.map((c) => c.value),
+                ["mic-new"],
+                `setMaterialSelect site=${site}: kept only mic-new option`
+            );
+            assert.equal(rafQueue.length, 1, `setMaterialSelect site=${site}: only inner call scheduled rAF`);
+        }
+    }
+
+    // 3b. Cross-element isolation: re-entrant setMaterialSelect() on a different select
+    //     does not cancel the outer select's population.
+    {
+        const { context } = loadApp();
+        const camChildren = [];
+        const micChildren = [];
+        const micSelect = {
+            value: "",
+            replaceChildren() {
+                micChildren.length = 0;
+            },
+            appendChild(node) {
+                micChildren.push(node);
+                return node;
+            },
+        };
+        let reentered = false;
+        const camSelect = {
+            value: "",
+            replaceChildren() {
+                camChildren.length = 0;
+                if (!reentered) {
+                    reentered = true;
+                    context.setMaterialSelect([{ id: "mic-1", name: "Mic 1" }], micSelect);
+                }
+            },
+            appendChild(node) {
+                camChildren.push(node);
+                return node;
+            },
+        };
+        context.setMaterialSelect([{ id: "cam-1", name: "Cam 1" }], camSelect);
+        assert.equal(reentered, true);
+        assert.equal(camSelect.value, "cam-1");
+        assert.deepEqual(
+            camChildren.map((c) => c.value),
+            ["cam-1"]
+        );
+        assert.equal(micSelect.value, "mic-1");
+        assert.deepEqual(
+            micChildren.map((c) => c.value),
+            ["mic-1"]
+        );
+    }
+});
