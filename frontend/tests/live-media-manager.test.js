@@ -40429,3 +40429,509 @@ test("G3RtcWebRtcManager._failConnection() and close() re-check replacement owne
         assert.equal(els["webrtc-state"].textContent, "negotiating");
     }
 });
+
+test("G3RtcWebRtcManager.stopMicrophone(), detachVideoStream(), stopStatsPolling(), and clearConnectTimer() re-check replacement ownership across re-entrant callbacks", async () => {
+    // 1a. stopMicrophone(): re-entrant startMicrophone() inside micGeneration setter, micStream getter/setter,
+    //     and audioSender getter preserves replacement mic and avoids redundant audioSender clearing.
+    {
+        let newTrackStopped = false;
+        const newTrack = {
+            kind: "audio",
+            readyState: "live",
+            stop() {
+                newTrackStopped = true;
+                this.readyState = "ended";
+            },
+            addEventListener() {},
+        };
+        const newStream = { getTracks: () => [newTrack], getAudioTracks: () => [newTrack] };
+        const { G3RtcWebRtcManager } = loadScript("live-media-manager.js", ["G3RtcWebRtcManager"], {
+            navigator: { mediaDevices: { getUserMedia: () => Promise.resolve(newStream) } },
+            document: { getElementById: () => null },
+            console: { log() {}, warn() {}, error() {} },
+        });
+        const mgr = new G3RtcWebRtcManager();
+        const sentTracks = [];
+        mgr.audioSender = {
+            replaceTrack(t) {
+                sentTracks.push(t);
+                return Promise.resolve();
+            },
+        };
+        let genVal = 0;
+        let reentered = false;
+        let startPromise = null;
+        Object.defineProperty(mgr, "micGeneration", {
+            configurable: true,
+            get: () => genVal,
+            set(v) {
+                genVal = v;
+                if (!reentered) {
+                    reentered = true;
+                    startPromise = mgr.startMicrophone(null);
+                }
+            },
+        });
+        mgr.stopMicrophone();
+        await startPromise;
+        assert.equal(reentered, true);
+        assert.equal(newTrackStopped, false);
+        assert.equal(mgr.micStream, newStream);
+        assert.deepStrictEqual(sentTracks, [null, newTrack]);
+    }
+    {
+        let oldTrackStopped = false;
+        let newTrackStopped = false;
+        const oldTrack = {
+            kind: "audio",
+            readyState: "live",
+            stop() {
+                oldTrackStopped = true;
+                this.readyState = "ended";
+            },
+            addEventListener() {},
+        };
+        const newTrack = {
+            kind: "audio",
+            readyState: "live",
+            stop() {
+                newTrackStopped = true;
+                this.readyState = "ended";
+            },
+            addEventListener() {},
+        };
+        const oldStream = { getTracks: () => [oldTrack], getAudioTracks: () => [oldTrack] };
+        const newStream = { getTracks: () => [newTrack], getAudioTracks: () => [newTrack] };
+        const { G3RtcWebRtcManager } = loadScript("live-media-manager.js", ["G3RtcWebRtcManager"], {
+            navigator: { mediaDevices: { getUserMedia: () => Promise.resolve(newStream) } },
+            document: { getElementById: () => null },
+            console: { log() {}, warn() {}, error() {} },
+        });
+        const mgr = new G3RtcWebRtcManager();
+        const sentTracks = [];
+        mgr.audioSender = {
+            replaceTrack(t) {
+                sentTracks.push(t);
+                return Promise.resolve();
+            },
+        };
+        let streamVal = oldStream;
+        let reentered = false;
+        let startPromise = null;
+        Object.defineProperty(mgr, "micStream", {
+            configurable: true,
+            get: () => streamVal,
+            set(v) {
+                streamVal = v;
+                if (!reentered && v === null) {
+                    reentered = true;
+                    startPromise = mgr.startMicrophone(null);
+                }
+            },
+        });
+        mgr.stopMicrophone();
+        await startPromise;
+        assert.equal(reentered, true);
+        assert.equal(oldTrackStopped, true);
+        assert.equal(newTrackStopped, false);
+        assert.equal(mgr.micStream, newStream);
+        assert.deepStrictEqual(sentTracks, [null, newTrack]);
+    }
+    {
+        let newTrackStopped = false;
+        const newTrack = {
+            kind: "audio",
+            readyState: "live",
+            stop() {
+                newTrackStopped = true;
+                this.readyState = "ended";
+            },
+            addEventListener() {},
+        };
+        const newStream = { getTracks: () => [newTrack], getAudioTracks: () => [newTrack] };
+        const { G3RtcWebRtcManager } = loadScript("live-media-manager.js", ["G3RtcWebRtcManager"], {
+            navigator: { mediaDevices: { getUserMedia: () => Promise.resolve(newStream) } },
+            document: { getElementById: () => null },
+            console: { log() {}, warn() {}, error() {} },
+        });
+        const mgr = new G3RtcWebRtcManager();
+        const sentTracks = [];
+        const sender = {
+            replaceTrack(t) {
+                sentTracks.push(t);
+                return Promise.resolve();
+            },
+        };
+        let reentered = false;
+        let startPromise = null;
+        Object.defineProperty(mgr, "audioSender", {
+            configurable: true,
+            get() {
+                if (!reentered) {
+                    reentered = true;
+                    startPromise = mgr.startMicrophone(null);
+                }
+                return sender;
+            },
+        });
+        mgr.stopMicrophone();
+        await startPromise;
+        assert.equal(reentered, true);
+        assert.equal(newTrackStopped, false);
+        assert.equal(mgr.micStream, newStream);
+        assert.deepStrictEqual(sentTracks, [null, newTrack]);
+    }
+
+    // 1b. detachVideoStream(): re-entrant attachVideoStream() inside videoGeneration setter, videoTrack setter,
+    //     or videoSender getter preserves the replacement videoTrack and sender track.
+    for (const hook of ["videoGeneration", "videoTrack", "videoSender"]) {
+        const { G3RtcWebRtcManager } = loadScript("live-media-manager.js", ["G3RtcWebRtcManager"], {
+            document: { getElementById: () => null },
+            console: { log() {}, warn() {}, error() {} },
+        });
+        const mgr = new G3RtcWebRtcManager();
+        const newTrack = { kind: "video", readyState: "live" };
+        const newStream = { getVideoTracks: () => [newTrack] };
+        const replaceCalls = [];
+        const sender = {
+            replaceTrack(t) {
+                replaceCalls.push(t);
+                return Promise.resolve();
+            },
+        };
+        let reentered = false;
+        let attachPromise = null;
+        if (hook === "videoGeneration") {
+            mgr.videoSender = sender;
+            let genVal = 0;
+            Object.defineProperty(mgr, "videoGeneration", {
+                configurable: true,
+                get: () => genVal,
+                set(v) {
+                    genVal = v;
+                    if (!reentered) {
+                        reentered = true;
+                        attachPromise = mgr.attachVideoStream(newStream);
+                    }
+                },
+            });
+        } else if (hook === "videoTrack") {
+            mgr.videoSender = sender;
+            let trackVal = null;
+            Object.defineProperty(mgr, "videoTrack", {
+                configurable: true,
+                get: () => trackVal,
+                set(v) {
+                    trackVal = v;
+                    if (!reentered && v === null) {
+                        reentered = true;
+                        attachPromise = mgr.attachVideoStream(newStream);
+                    }
+                },
+            });
+        } else {
+            Object.defineProperty(mgr, "videoSender", {
+                configurable: true,
+                get() {
+                    if (!reentered) {
+                        reentered = true;
+                        attachPromise = mgr.attachVideoStream(newStream);
+                    }
+                    return sender;
+                },
+            });
+        }
+        mgr.detachVideoStream();
+        await attachPromise;
+        assert.equal(reentered, true, hook);
+        assert.equal(mgr.videoTrack, newTrack, hook);
+        assert.deepStrictEqual(replaceCalls, [newTrack], hook);
+    }
+
+    // 1c. stopStatsPolling(): re-entrant startStatsPolling() inside statsInterval getter preserves new interval;
+    //     re-entrant startStatsPolling() inside statsInterval setter clears old interval while keeping new interval.
+    {
+        let nextId = 100;
+        const cleared = [];
+        const { G3RtcWebRtcManager } = loadScript("live-media-manager.js", ["G3RtcWebRtcManager"], {
+            document: { getElementById: () => null },
+            performance: { now: () => 1000 },
+            setInterval: () => ++nextId,
+            clearInterval: (id) => cleared.push(id),
+            console: { log() {}, warn() {}, error() {} },
+        });
+        const mgr = new G3RtcWebRtcManager();
+        let intervalVal = 1;
+        let reentered = false;
+        Object.defineProperty(mgr, "statsInterval", {
+            configurable: true,
+            get() {
+                if (!reentered) {
+                    reentered = true;
+                    mgr.startStatsPolling();
+                }
+                return intervalVal;
+            },
+            set(v) {
+                intervalVal = v;
+            },
+        });
+        mgr.stopStatsPolling();
+        assert.equal(reentered, true);
+        assert.equal(intervalVal, 101);
+        assert.deepStrictEqual(cleared, [1]);
+    }
+    {
+        let nextId = 200;
+        const cleared = [];
+        const { G3RtcWebRtcManager } = loadScript("live-media-manager.js", ["G3RtcWebRtcManager"], {
+            document: { getElementById: () => null },
+            performance: { now: () => 1000 },
+            setInterval: () => ++nextId,
+            clearInterval: (id) => cleared.push(id),
+            console: { log() {}, warn() {}, error() {} },
+        });
+        const mgr = new G3RtcWebRtcManager();
+        let intervalVal = 5;
+        let reentered = false;
+        Object.defineProperty(mgr, "statsInterval", {
+            configurable: true,
+            get: () => intervalVal,
+            set(v) {
+                intervalVal = v;
+                if (!reentered && v === null) {
+                    reentered = true;
+                    mgr.startStatsPolling();
+                }
+            },
+        });
+        mgr.stopStatsPolling();
+        assert.equal(reentered, true);
+        assert.equal(intervalVal, 201);
+        assert.deepStrictEqual(cleared, [5]);
+    }
+
+    // 1d. clearConnectTimer(): re-entrant replacement inside connectTimer getter preserves new timer;
+    //     re-entrant replacement inside connectTimer setter cancels old timer while preserving new timer.
+    {
+        const cleared = [];
+        const { G3RtcWebRtcManager } = loadScript("live-media-manager.js", ["G3RtcWebRtcManager"], {
+            clearTimeout: (id) => cleared.push(id),
+            console: { log() {}, warn() {}, error() {} },
+        });
+        const mgr = new G3RtcWebRtcManager();
+        let timerVal = 10;
+        let reentered = false;
+        Object.defineProperty(mgr, "connectTimer", {
+            configurable: true,
+            get() {
+                if (!reentered) {
+                    reentered = true;
+                    timerVal = 99;
+                    mgr.clearConnectTimer();
+                    timerVal = 99;
+                    return 10;
+                }
+                return timerVal;
+            },
+            set(v) {
+                timerVal = v;
+            },
+        });
+        mgr.clearConnectTimer();
+        assert.equal(reentered, true);
+        assert.equal(timerVal, 99);
+        assert.deepStrictEqual(cleared, [99]);
+    }
+    {
+        const cleared = [];
+        let nextTimerId = 500;
+        const { G3RtcWebRtcManager } = loadScript("live-media-manager.js", ["G3RtcWebRtcManager"], {
+            document: { getElementById: () => null },
+            performance: { now: () => 1000 },
+            setTimeout: () => ++nextTimerId,
+            clearTimeout: (id) => cleared.push(id),
+            setInterval: () => 1,
+            clearInterval() {},
+            console: { log() {}, warn() {}, error() {} },
+        });
+        const mgr = new G3RtcWebRtcManager();
+        const fakePc = {
+            connectionState: "connecting",
+            setRemoteDescription: () => Promise.resolve(),
+        };
+        mgr.pc = fakePc;
+        let timerVal = 12;
+        let reentered = false;
+        let completePromise = null;
+        Object.defineProperty(mgr, "connectTimer", {
+            configurable: true,
+            get: () => timerVal,
+            set(v) {
+                timerVal = v;
+                if (!reentered && v === null) {
+                    reentered = true;
+                    completePromise = mgr.completeSession("v=0\r\n");
+                }
+            },
+        });
+        mgr.clearConnectTimer();
+        await completePromise;
+        assert.equal(reentered, true);
+        assert.equal(timerVal, 501);
+        assert.deepStrictEqual(cleared, [12]);
+    }
+});
+
+test("LiveVideoOutputManager.initMediaSource() re-checks replacement ownership across re-entrant teardown and autoplay callbacks", async () => {
+    const makeMseEnv = () => {
+        let urlCounter = 0;
+        const revoked = [];
+        const videoEl = {
+            src: "",
+            style: {},
+            play: () => Promise.resolve(),
+            load() {},
+            removeAttribute(attr) {
+                if (attr === "src") this.src = "";
+            },
+            getAttribute(attr) {
+                return attr === "src" ? this.src : null;
+            },
+            addEventListener() {},
+        };
+        class FakeMediaSource {
+            constructor() {
+                this.readyState = "closed";
+                this.listeners = {};
+            }
+            static isTypeSupported() {
+                return true;
+            }
+            addEventListener(type, fn) {
+                this.listeners[type] = fn;
+            }
+        }
+        const { LiveVideoOutputManager } = loadScript("live-media-manager.js", ["LiveVideoOutputManager"], {
+            document: { getElementById: (id) => (id === "video_player" ? videoEl : null) },
+            MediaSource: FakeMediaSource,
+            URL: {
+                createObjectURL: () => `blob:test-${++urlCounter}`,
+                revokeObjectURL: (u) => revoked.push(u),
+            },
+            console: { log() {}, warn() {}, error() {} },
+        });
+        return { LiveVideoOutputManager, FakeMediaSource, videoEl, revoked };
+    };
+
+    // 1. Re-entrant initMediaSource() inside chunkQueue setter preserves replacement mediaSource, objectUrl, and video.src.
+    {
+        const { LiveVideoOutputManager, FakeMediaSource, videoEl, revoked } = makeMseEnv();
+        const mgr = new LiveVideoOutputManager();
+        let queueVal = [];
+        let reentered = false;
+        Object.defineProperty(mgr, "chunkQueue", {
+            configurable: true,
+            get: () => queueVal,
+            set(v) {
+                queueVal = v;
+                if (!reentered) {
+                    reentered = true;
+                    mgr.initMediaSource();
+                }
+            },
+        });
+        mgr.initMediaSource();
+        assert.equal(reentered, true);
+        assert.ok(mgr.mediaSource instanceof FakeMediaSource);
+        assert.equal(mgr.objectUrl, "blob:test-1");
+        assert.equal(videoEl.src, "blob:test-1");
+        assert.deepStrictEqual(revoked, []);
+    }
+
+    // 2. Re-entrant initMediaSource() inside objectUrl getter preserves replacement objectUrl without revoking it.
+    {
+        const { LiveVideoOutputManager, FakeMediaSource, videoEl, revoked } = makeMseEnv();
+        const mgr = new LiveVideoOutputManager();
+        let urlVal = null;
+        let reentered = false;
+        Object.defineProperty(mgr, "objectUrl", {
+            configurable: true,
+            get() {
+                if (!reentered) {
+                    reentered = true;
+                    mgr.initMediaSource();
+                }
+                return urlVal;
+            },
+            set(v) {
+                urlVal = v;
+            },
+        });
+        mgr.initMediaSource();
+        assert.equal(reentered, true);
+        assert.ok(mgr.mediaSource instanceof FakeMediaSource);
+        assert.equal(mgr.objectUrl, "blob:test-1");
+        assert.equal(videoEl.src, "blob:test-1");
+        assert.deepStrictEqual(revoked, []);
+    }
+
+    // 3. Re-entrant initMediaSource() inside objectUrl setter still revokes already-captured previousObjectUrl
+    //    while preserving the replacement stream and skipping stale hideAvatarFrame().
+    {
+        const { LiveVideoOutputManager, FakeMediaSource, videoEl, revoked } = makeMseEnv();
+        const mgr = new LiveVideoOutputManager();
+        let hideCalls = 0;
+        mgr.hideAvatarFrame = () => {
+            hideCalls++;
+        };
+        let urlVal = "blob:old-0";
+        videoEl.src = "blob:old-0";
+        let reentered = false;
+        Object.defineProperty(mgr, "objectUrl", {
+            configurable: true,
+            get: () => urlVal,
+            set(v) {
+                urlVal = v;
+                if (!reentered && v === null) {
+                    reentered = true;
+                    mgr.initMediaSource();
+                }
+            },
+        });
+        mgr.initMediaSource();
+        assert.equal(reentered, true);
+        assert.equal(hideCalls, 1);
+        assert.ok(mgr.mediaSource instanceof FakeMediaSource);
+        assert.equal(mgr.objectUrl, "blob:test-1");
+        assert.equal(videoEl.src, "blob:test-1");
+        assert.deepStrictEqual(revoked, ["blob:old-0"]);
+    }
+
+    // 4. playVideoElement NotAllowedError callback suppresses onAutoplayBlocked if getter triggers resetPlayer().
+    {
+        const { LiveVideoOutputManager, videoEl } = makeMseEnv();
+        const playErr = new Error("blocked");
+        playErr.name = "NotAllowedError";
+        videoEl.play = () => Promise.reject(playErr);
+        const mgr = new LiveVideoOutputManager();
+        let blockedCalls = 0;
+        let getterRan = false;
+        Object.defineProperty(mgr, "onAutoplayBlocked", {
+            configurable: true,
+            get() {
+                if (!getterRan) {
+                    getterRan = true;
+                    mgr.resetPlayer();
+                }
+                return () => {
+                    blockedCalls++;
+                };
+            },
+        });
+        mgr.initMediaSource();
+        await new Promise((r) => setTimeout(r, 0));
+        assert.equal(getterRan, true);
+        assert.equal(blockedCalls, 0);
+    }
+});

@@ -5113,34 +5113,44 @@ class LiveVideoOutputManager {
             errorLabel: "Error finishing avatar video recording:",
         });
         if (isSuperseded()) return;
-        writeTeardownField(() => {
-            this.chunkQueue = [];
-        });
-        writeTeardownField(() => {
-            this.queuedBytes = 0;
-        });
-        writeTeardownField(() => {
-            this.mediaSource = null;
-        });
-        writeTeardownField(() => {
-            this.sourceBuffer = null;
-        });
-        writeTeardownField(() => {
-            this.initialized = false;
-        });
-        writeTeardownField(() => {
-            this.playbackFailed = false;
-        });
-        writeTeardownField(() => {
-            this.unplayableDetail = null;
-        });
+        const teardownWrites = [
+            () => {
+                this.chunkQueue = [];
+            },
+            () => {
+                this.queuedBytes = 0;
+            },
+            () => {
+                this.mediaSource = null;
+            },
+            () => {
+                this.sourceBuffer = null;
+            },
+            () => {
+                this.initialized = false;
+            },
+            () => {
+                this.playbackFailed = false;
+            },
+            () => {
+                this.unplayableDetail = null;
+            },
+        ];
+        for (const write of teardownWrites) {
+            if (isSuperseded()) return;
+            writeTeardownField(write);
+        }
+        if (isSuperseded()) return;
         const previousObjectUrl = readTeardownField(() => this.objectUrl);
+        if (isSuperseded()) return;
         writeTeardownField(() => {
             this.objectUrl = null;
         });
-        runVideoOutputMethod(this, "hideAvatarFrame");
+        if (!isSuperseded()) {
+            runVideoOutputMethod(this, "hideAvatarFrame");
+        }
 
-        const video = getAvatarVideoElement();
+        const video = !isSuperseded() || previousObjectUrl ? getAvatarVideoElement() : null;
         clearMatchingVideoSrc(video, previousObjectUrl, false, "initMediaSource");
         markRevokedVideoObjectUrl(this, previousObjectUrl);
         revokeObjectUrl(previousObjectUrl);
@@ -5383,8 +5393,9 @@ class LiveVideoOutputManager {
                 console.warn("playVideoElement state check warning:", readErr);
                 return;
             }
-            if (mediaErrorName(err) === "NotAllowedError") {
-                invokeMediaCallback(this, "onAutoplayBlocked");
+            if (isSuperseded()) return;
+            if (mediaErrorName(err) === "NotAllowedError" && !isSuperseded()) {
+                invokeMediaCallbackIf(this, "onAutoplayBlocked", () => !isSuperseded());
             }
         });
     }
@@ -7828,23 +7839,38 @@ class G3RtcWebRtcManager {
     }
 
     stopMicrophone() {
-        g3RtcMicStopCounts.set(this, (g3RtcMicStopCounts.get(this) || 0) + 1);
+        const stopCount = (g3RtcMicStopCounts.get(this) || 0) + 1;
+        g3RtcMicStopCounts.set(this, stopCount);
+        const startCount = g3RtcMicStartCounts.get(this) || 0;
+        const isSuperseded = () =>
+            (g3RtcMicStopCounts.get(this) || 0) !== stopCount ||
+            (g3RtcMicStartCounts.get(this) || 0) !== startCount;
         writeTeardownField(() => {
             this.micGeneration++; // Abandons a startMicrophone() still in flight.
         });
-        const micStream = readTeardownField(() => this.micStream);
-        writeTeardownField(() => {
-            this.micStream = null;
-        });
+        if (isSuperseded()) return;
+        /** @type {MediaStream | null} */
+        let micStream = null;
+        const readMicStream = readTeardownField(() => this.micStream);
+        if (!isSuperseded()) {
+            micStream = readMicStream;
+        }
+        if (!isSuperseded()) {
+            writeTeardownField(() => {
+                this.micStream = null;
+            });
+        }
         if (micStream) {
             for (const start of activeG3RtcMicStarts) {
                 if (start.manager === this) {
                     start.stoppedStreams.add(micStream);
                 }
             }
+            stopStreamTracks(micStream, "microphone");
         }
-        stopStreamTracks(micStream, "microphone");
+        if (isSuperseded()) return;
         const audioSender = readTeardownField(() => this.audioSender);
+        if (isSuperseded()) return;
         runWebRtcTeardownMethod(this, "_clearSenderTrack", { args: [audioSender] });
     }
 
@@ -8016,14 +8042,22 @@ class G3RtcWebRtcManager {
     }
 
     detachVideoStream() {
-        g3RtcVideoDetachCounts.set(this, (g3RtcVideoDetachCounts.get(this) || 0) + 1);
+        const detachCount = (g3RtcVideoDetachCounts.get(this) || 0) + 1;
+        g3RtcVideoDetachCounts.set(this, detachCount);
+        const attachCount = g3RtcVideoAttachCounts.get(this) || 0;
+        const isSuperseded = () =>
+            (g3RtcVideoDetachCounts.get(this) || 0) !== detachCount ||
+            (g3RtcVideoAttachCounts.get(this) || 0) !== attachCount;
         writeTeardownField(() => {
             this.videoGeneration++;
         });
+        if (isSuperseded()) return;
         writeTeardownField(() => {
             this.videoTrack = null;
         });
+        if (isSuperseded()) return;
         const videoSender = readTeardownField(() => this.videoSender);
+        if (isSuperseded()) return;
         runWebRtcTeardownMethod(this, "_clearSenderTrack", { args: [videoSender] });
     }
 
@@ -8272,18 +8306,28 @@ class G3RtcWebRtcManager {
     }
 
     stopStatsPolling() {
-        g3RtcStatsStopCounts.set(this, (g3RtcStatsStopCounts.get(this) || 0) + 1);
+        const stopCount = (g3RtcStatsStopCounts.get(this) || 0) + 1;
+        g3RtcStatsStopCounts.set(this, stopCount);
+        const startCount = g3RtcStatsStartCounts.get(this) || 0;
+        const isSuperseded = () =>
+            (g3RtcStatsStopCounts.get(this) || 0) !== stopCount ||
+            (g3RtcStatsStartCounts.get(this) || 0) !== startCount;
         /** @type {unknown} */
         let interval = null;
         try {
-            interval = this.statsInterval;
+            const readInterval = this.statsInterval;
+            if (!isSuperseded()) {
+                interval = readInterval;
+            }
         } catch {
             // Best effort; continue teardown even if reading this.statsInterval throws.
         }
-        try {
-            this.statsInterval = null;
-        } catch {
-            // Best effort; continue teardown even if clearing this.statsInterval throws.
+        if (!isSuperseded()) {
+            try {
+                this.statsInterval = null;
+            } catch {
+                // Best effort; continue teardown even if clearing this.statsInterval throws.
+            }
         }
         if (interval !== null && interval !== undefined) {
             for (const arm of activeG3RtcStatsArms) {
@@ -8291,26 +8335,33 @@ class G3RtcWebRtcManager {
                     arm.clearedIntervals.add(interval);
                 }
             }
+            clearIntervalQuietly(interval);
         }
-        clearIntervalQuietly(interval);
     }
 
     clearConnectTimer() {
-        g3RtcConnectTimerClearCounts.set(
-            this,
-            (g3RtcConnectTimerClearCounts.get(this) || 0) + 1
-        );
+        const clearCount = (g3RtcConnectTimerClearCounts.get(this) || 0) + 1;
+        g3RtcConnectTimerClearCounts.set(this, clearCount);
+        const armCount = g3RtcConnectTimerArmCounts.get(this) || 0;
+        const isSuperseded = () =>
+            (g3RtcConnectTimerClearCounts.get(this) || 0) !== clearCount ||
+            (g3RtcConnectTimerArmCounts.get(this) || 0) !== armCount;
         /** @type {unknown} */
         let timer = null;
         try {
-            timer = this.connectTimer;
+            const readTimer = this.connectTimer;
+            if (!isSuperseded()) {
+                timer = readTimer;
+            }
         } catch {
             // Best effort; continue teardown even if reading this.connectTimer throws.
         }
-        try {
-            this.connectTimer = null;
-        } catch {
-            // Best effort; continue teardown even if clearing this.connectTimer throws.
+        if (!isSuperseded()) {
+            try {
+                this.connectTimer = null;
+            } catch {
+                // Best effort; continue teardown even if clearing this.connectTimer throws.
+            }
         }
         if (timer !== null && timer !== undefined) {
             for (const arm of activeG3RtcConnectTimerArms) {
@@ -8318,8 +8369,8 @@ class G3RtcWebRtcManager {
                     arm.clearedTimers.add(timer);
                 }
             }
+            clearTimeoutQuietly(timer);
         }
-        clearTimeoutQuietly(timer);
     }
 
     /**
