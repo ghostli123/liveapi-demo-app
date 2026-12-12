@@ -22593,3 +22593,434 @@ test("stopUpdateBandwidthUsage() and _setBandwidthText() re-check replacement an
         assert.deepEqual(warnings, []);
     }
 });
+
+test("_closeWebRtcManager(), noteActivity(), and takeAutoResume() re-check lifecycle ownership across re-entrant callbacks", () => {
+    // 1. _closeWebRtcManager(): re-entrant setupWebSocketToService(), connect(), resume(),
+    //    _closeWebRtcManager(), or disconnect() inside this.webRtcManager or manager.close getter
+    //    never closes a replacement manager or double-closes.
+    for (const hook of ["manager-getter", "close-getter"]) {
+        for (const trigger of ["setupWs", "connect", "closeAgain", "disconnect"]) {
+            let newClosed = 0;
+            let innerClosed = 0;
+            let reentered = false;
+            const ctx = loadScript("gemini-live-api.js", ["GeminiLiveAPI"], {
+                WebSocket: class {
+                    static OPEN = 1;
+                    static CONNECTING = 0;
+                    constructor() {
+                        this.readyState = 1;
+                    }
+                    close() {}
+                    send() {}
+                },
+                fetch: () => new Promise(() => {}),
+                AbortController,
+                setTimeout: () => 1,
+                clearTimeout() {},
+                setInterval: () => 1,
+                clearInterval() {},
+                document: { getElementById: () => null },
+                console: { log() {}, warn() {}, error() {} },
+            });
+            const api = new ctx.GeminiLiveAPI("ws://x/ws", "/api/control", "/api/post_endpoint");
+            const innerMgr = { close() { innerClosed++; } };
+            const targetMgr = {};
+            const doTrigger = () => {
+                if (trigger === "setupWs") {
+                    api.setupWebSocketToService("replacement-session");
+                } else if (trigger === "connect") {
+                    api.connect().catch(() => {});
+                } else if (trigger === "closeAgain") {
+                    api._closeWebRtcManager({ markClosed: true });
+                } else if (trigger === "disconnect") {
+                    api.disconnect();
+                }
+            };
+            Object.defineProperty(targetMgr, "close", {
+                configurable: true,
+                get() {
+                    if (!reentered && hook === "close-getter") {
+                        reentered = true;
+                        doTrigger();
+                    }
+                    return function () {
+                        newClosed++;
+                    };
+                },
+            });
+            Object.defineProperty(api, "webRtcManager", {
+                configurable: true,
+                get() {
+                    if (!reentered && hook === "manager-getter") {
+                        reentered = true;
+                        doTrigger();
+                        return targetMgr;
+                    }
+                    return reentered ? innerMgr : targetMgr;
+                },
+                set() {},
+            });
+            api._closeWebRtcManager({ markClosed: false });
+            assert.equal(reentered, true, `${hook}/${trigger}: reentered`);
+            assert.equal(newClosed, 0, `${hook}/${trigger}: superseded manager not closed`);
+            if (trigger === "closeAgain" || trigger === "disconnect" || trigger === "connect") {
+                assert.equal(innerClosed, 1, `${hook}/${trigger}: inner teardown ran once`);
+            }
+        }
+    }
+
+    // 2. noteActivity() and _noteActivityQuietly(): re-entrant disconnect(), noteActivity(),
+    //    setupWebSocketToService(), or clearIdleTimer() inside performance.now() or
+    //    this.noteActivity getter does not resurrect or overwrite lastActivityAt.
+    for (const trigger of ["disconnect", "noteAgain", "setupWs", "clearIdle", "quietGetter"]) {
+        let nowVal = 12345;
+        let reentered = false;
+        let api;
+        let noteBodyCalls = 0;
+        const ctx = loadScript("gemini-live-api.js", ["GeminiLiveAPI"], {
+            WebSocket: class {
+                static OPEN = 1;
+                static CONNECTING = 0;
+                constructor() {
+                    this.readyState = 1;
+                }
+                close() {}
+                send() {}
+            },
+            performance: {
+                now() {
+                    if (!reentered && api && trigger !== "quietGetter") {
+                        reentered = true;
+                        if (trigger === "disconnect") {
+                            api.disconnect();
+                        } else if (trigger === "noteAgain") {
+                            nowVal = 99999;
+                            api.noteActivity();
+                        } else if (trigger === "setupWs") {
+                            api.setupWebSocketToService("new-sid");
+                            api.lastActivityAt = null;
+                        } else if (trigger === "clearIdle") {
+                            api.clearIdleTimer();
+                            api.lastActivityAt = null;
+                        }
+                    }
+                    return nowVal;
+                },
+            },
+            setTimeout: () => 1,
+            clearTimeout() {},
+            setInterval: () => 1,
+            clearInterval() {},
+            document: { getElementById: () => null },
+            console: { log() {}, warn() {}, error() {} },
+        });
+        api = new ctx.GeminiLiveAPI("ws://x/ws", "/api/control", "/api/post_endpoint");
+        api.lastActivityAt = 500;
+        if (trigger === "quietGetter") {
+            Object.defineProperty(api, "noteActivity", {
+                configurable: true,
+                get() {
+                    if (!reentered) {
+                        reentered = true;
+                        api.disconnect();
+                    }
+                    return function () {
+                        noteBodyCalls++;
+                        this.lastActivityAt = 77777;
+                    };
+                },
+            });
+            api._noteActivityQuietly();
+            assert.equal(reentered, true, trigger);
+            assert.equal(noteBodyCalls, 0, `${trigger}: stale noteActivity not invoked`);
+            assert.equal(api.lastActivityAt, null, `${trigger}: lastActivityAt stays null`);
+        } else {
+            api.noteActivity();
+            assert.equal(reentered, true, trigger);
+            if (trigger === "noteAgain") {
+                assert.equal(api.lastActivityAt, 99999, `${trigger}: newer inner timestamp preserved`);
+            } else {
+                assert.equal(api.lastActivityAt, null, `${trigger}: lastActivityAt not resurrected`);
+            }
+        }
+    }
+
+    // 3. takeAutoResume(): re-entrant takeAutoResume(), connect(), disconnect(), or setupWs
+    //    inside performance.now(), autoResumeTimes getter, array Proxy item getter, or setter
+    //    returns false from the outer call and preserves newer autoResumeTimes.
+    for (const mode of ["perf-nested", "getter-nested", "getter-connect", "getter-disconnect", "proxy-nested", "setter-disconnect"]) {
+        let nowVal = 1000;
+        let stored = [];
+        let reentered = false;
+        let api;
+        const ctx = loadScript("gemini-live-api.js", ["GeminiLiveAPI"], {
+            performance: {
+                now() {
+                    if (!reentered && api && mode === "perf-nested") {
+                        reentered = true;
+                        nowVal = 2000;
+                        api.takeAutoResume();
+                        return 1000;
+                    }
+                    return nowVal;
+                },
+            },
+            fetch: () => new Promise(() => {}),
+            AbortController,
+            setTimeout: () => 1,
+            clearTimeout() {},
+            setInterval: () => 1,
+            clearInterval() {},
+            document: { getElementById: () => null },
+            console: { log() {}, warn() {}, error() {} },
+        });
+        api = new ctx.GeminiLiveAPI("ws://x/ws", "/api/control", "/api/post_endpoint");
+        const proxyArr = new Proxy([500], {
+            get(target, prop, receiver) {
+                if (prop === "0" && !reentered && mode === "proxy-nested") {
+                    reentered = true;
+                    nowVal = 2000;
+                    api.takeAutoResume();
+                }
+                return Reflect.get(target, prop, receiver);
+            },
+        });
+        Object.defineProperty(api, "autoResumeTimes", {
+            configurable: true,
+            get() {
+                if (!reentered && mode === "getter-nested") {
+                    reentered = true;
+                    nowVal = 2000;
+                    api.takeAutoResume();
+                    return [];
+                }
+                if (!reentered && mode === "getter-connect") {
+                    reentered = true;
+                    api.connect().catch(() => {});
+                    return [900];
+                }
+                if (!reentered && mode === "getter-disconnect") {
+                    reentered = true;
+                    api.disconnect();
+                    return [];
+                }
+                if (!reentered && mode === "proxy-nested") {
+                    return proxyArr;
+                }
+                return stored;
+            },
+            set(v) {
+                if (!reentered && mode === "setter-disconnect") {
+                    reentered = true;
+                    api.disconnect();
+                    stored = [];
+                    return;
+                }
+                stored = v;
+            },
+        });
+        const allowed = api.takeAutoResume();
+        assert.equal(reentered, true, mode);
+        assert.equal(allowed, false, `${mode}: superseded outer takeAutoResume returns false`);
+        if (mode === "perf-nested" || mode === "getter-nested" || mode === "proxy-nested") {
+            assert.deepEqual(plain(stored), [2000], `${mode}: inner autoResumeTimes preserved`);
+        } else {
+            assert.deepEqual(plain(stored), [], `${mode}: reset/disconnected autoResumeTimes preserved`);
+        }
+    }
+});
+
+test("sendMessage(), sendTextMessage(), and sendVoiceActivityMessage() re-check lifecycle ownership across re-entrant callbacks", () => {
+    // 1. sendMessage(): re-entrant disconnect() or setupWebSocketToService() inside
+    //    this.webSocket getter, WebSocket.OPEN getter, webSocket.readyState getter,
+    //    message toJSON(), or webSocket.send getter aborts before calling send() and returns false.
+    for (const hook of ["ws-getter", "open-getter", "readyState-getter", "toJSON", "send-getter"]) {
+        for (const trigger of ["disconnect", "setupWs"]) {
+            let sendCalls = 0;
+            let reentered = false;
+            let api;
+            let openVal = 1;
+            class FakeWs {
+                constructor() {
+                    this.readyState = 1;
+                }
+                close() {}
+                send() {}
+            }
+            Object.defineProperty(FakeWs, "OPEN", {
+                configurable: true,
+                get() {
+                    if (!reentered && api && hook === "open-getter") {
+                        reentered = true;
+                        if (trigger === "disconnect") api.disconnect();
+                        else api.setupWebSocketToService("new-sid");
+                    }
+                    return openVal;
+                },
+            });
+            Object.defineProperty(FakeWs, "CONNECTING", { configurable: true, value: 0 });
+            const ctx = loadScript("gemini-live-api.js", ["GeminiLiveAPI"], {
+                WebSocket: FakeWs,
+                setTimeout: () => 1,
+                clearTimeout() {},
+                setInterval: () => 1,
+                clearInterval() {},
+                document: { getElementById: () => null },
+                console: { log() {}, warn() {}, error() {} },
+            });
+            api = new ctx.GeminiLiveAPI("ws://x/ws", "/api/control", "/api/post_endpoint");
+            const doTrigger = () => {
+                if (trigger === "disconnect") api.disconnect();
+                else api.setupWebSocketToService("new-sid");
+            };
+            const ws = {
+                close() {},
+                get readyState() {
+                    if (!reentered && hook === "readyState-getter") {
+                        reentered = true;
+                        doTrigger();
+                    }
+                    return 1;
+                },
+                get send() {
+                    if (!reentered && hook === "send-getter") {
+                        reentered = true;
+                        doTrigger();
+                    }
+                    return function () {
+                        sendCalls++;
+                    };
+                },
+            };
+            if (hook === "ws-getter") {
+                Object.defineProperty(api, "webSocket", {
+                    configurable: true,
+                    get() {
+                        if (!reentered) {
+                            reentered = true;
+                            doTrigger();
+                        }
+                        return ws;
+                    },
+                    set() {},
+                });
+            } else {
+                api.webSocket = ws;
+            }
+            const msg =
+                hook === "toJSON"
+                    ? {
+                          toJSON() {
+                              if (!reentered) {
+                                  reentered = true;
+                                  doTrigger();
+                              }
+                              return { ok: true };
+                          },
+                      }
+                    : { ok: true };
+            const sent = api.sendMessage(msg);
+            assert.equal(reentered, true, `${hook}/${trigger}: reentered`);
+            assert.equal(sent, false, `${hook}/${trigger}: returns false`);
+            assert.equal(sendCalls, 0, `${hook}/${trigger}: send not called`);
+        }
+    }
+
+    // 2. sendTextMessage() and sendVoiceActivityMessage(): re-entrant disconnect() or
+    //    setupWebSocketToService() inside this.isSetupComplete or this.sendMessage getter aborts
+    //    without sending; re-entrant disconnect(), clearIdleTimer(), or noteActivity() inside
+    //    sendMessage() preserves the inner lastActivityAt without resurrecting or clobbering it.
+    for (const method of ["sendTextMessage", "sendVoiceActivityMessage"]) {
+        for (const mode of [
+            "setupComplete-disconnect",
+            "sendMessage-getter-disconnect",
+            "send-disconnect",
+            "send-clearIdle",
+            "send-noteActivity",
+        ]) {
+            let nowVal = 9999;
+            let sendCalls = 0;
+            let reentered = false;
+            const ctx = loadScript("gemini-live-api.js", ["GeminiLiveAPI"], {
+                WebSocket: class {
+                    static OPEN = 1;
+                    static CONNECTING = 0;
+                    constructor() {
+                        this.readyState = 1;
+                    }
+                    close() {}
+                    send() {}
+                },
+                performance: { now: () => nowVal },
+                setTimeout: () => 1,
+                clearTimeout() {},
+                setInterval: () => 1,
+                clearInterval() {},
+                document: { getElementById: () => null },
+                console: { log() {}, warn() {}, error() {} },
+            });
+            const api = new ctx.GeminiLiveAPI("ws://x/ws", "/api/control", "/api/post_endpoint");
+            api.isSetupComplete = true;
+            api.webSocket = {
+                readyState: 1,
+                close() {},
+                send() {
+                    sendCalls++;
+                    if (!reentered && mode === "send-disconnect") {
+                        reentered = true;
+                        api.disconnect();
+                    } else if (!reentered && mode === "send-clearIdle") {
+                        reentered = true;
+                        api.clearIdleTimer();
+                        api.lastActivityAt = null;
+                    } else if (!reentered && mode === "send-noteActivity") {
+                        reentered = true;
+                        nowVal = 54321;
+                        api.noteActivity();
+                        nowVal = 9999;
+                    }
+                },
+            };
+            if (mode === "setupComplete-disconnect") {
+                Object.defineProperty(api, "isSetupComplete", {
+                    configurable: true,
+                    get() {
+                        if (!reentered) {
+                            reentered = true;
+                            api.disconnect();
+                        }
+                        return true;
+                    },
+                    set() {},
+                });
+            } else if (mode === "sendMessage-getter-disconnect") {
+                const origSendMessage = api.sendMessage;
+                Object.defineProperty(api, "sendMessage", {
+                    configurable: true,
+                    get() {
+                        if (!reentered) {
+                            reentered = true;
+                            api.disconnect();
+                        }
+                        return origSendMessage;
+                    },
+                });
+            }
+            const ok = method === "sendTextMessage" ? api.sendTextMessage("hello") : api.sendVoiceActivityMessage(true);
+            assert.equal(reentered, true, `${method}/${mode}: reentered`);
+            if (mode.startsWith("send-")) {
+                assert.equal(ok, true, `${method}/${mode}: returns true after send`);
+                assert.equal(sendCalls, 1, `${method}/${mode}: sent once`);
+                assert.equal(
+                    api.lastActivityAt,
+                    mode === "send-noteActivity" ? 54321 : null,
+                    `${method}/${mode}: lastActivityAt preserved`
+                );
+            } else {
+                assert.equal(ok, false, `${method}/${mode}: aborted before send`);
+                assert.equal(sendCalls, 0, `${method}/${mode}: never sent`);
+                assert.equal(api.lastActivityAt, null, `${method}/${mode}: lastActivityAt stays null`);
+            }
+        }
+    }
+});

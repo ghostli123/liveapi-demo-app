@@ -929,6 +929,21 @@ const idleTimerStartCounts = new WeakMap();
 const idleTimerArmCounts = new WeakMap();
 
 /**
+ * Counts `noteActivity()` invocations per instance so a re-entrant `noteActivity()`
+ * or teardown inside `performance.now()` is not overwritten by an outer call.
+ * @type {WeakMap<object, number>}
+ */
+const activityNoteCounts = new WeakMap();
+
+/**
+ * Counts `takeAutoResume()` invocations per instance so a re-entrant
+ * `takeAutoResume()` or session reset inside `autoResumeTimes` / `performance.now()`
+ * is not overwritten by an outer call.
+ * @type {WeakMap<object, number>}
+ */
+const autoResumeAttemptCounts = new WeakMap();
+
+/**
  * Counts `stopUpdateBandwidthUsage()` runs per instance.
  * @type {WeakMap<object, number>}
  */
@@ -2019,11 +2034,22 @@ class GeminiLiveAPI {
      */
     _closeWebRtcManager(options) {
         recordWebRtcClose(this);
+        const closeGen = getWebRtcCloseCount(this);
+        const startBefore = getApiCounter(sessionStartCounts, this);
+        const setupWsBefore = getApiCounter(setupWsAttemptCounts, this);
+        const teardownBefore = getApiCounter(sessionTeardownCounts, this);
+        const disconnectBefore = getApiCounter(disconnectCounts, this);
+        const isSuperseded = () =>
+            getWebRtcCloseCount(this) !== closeGen ||
+            getApiCounter(sessionStartCounts, this) !== startBefore ||
+            getApiCounter(setupWsAttemptCounts, this) !== setupWsBefore ||
+            getApiCounter(sessionTeardownCounts, this) !== teardownBefore ||
+            getApiCounter(disconnectCounts, this) !== disconnectBefore;
         try {
             const manager = this.webRtcManager;
-            if (!manager) return;
+            if (!manager || isSuperseded()) return;
             const close = manager.close;
-            if (typeof close !== "function") return;
+            if (typeof close !== "function" || isSuperseded()) return;
             if (options === undefined) {
                 close.call(manager);
             } else {
@@ -2528,13 +2554,28 @@ class GeminiLiveAPI {
      * @returns {boolean} Whether another automatic resume is allowed now.
      */
     takeAutoResume() {
+        const attemptGen = bumpApiCounter(autoResumeAttemptCounts, this);
+        const startBefore = getApiCounter(sessionStartCounts, this);
+        const teardownBefore = getApiCounter(sessionTeardownCounts, this);
+        const disconnectBefore = getApiCounter(disconnectCounts, this);
+        const setupWsBefore = getApiCounter(setupWsAttemptCounts, this);
+        const wsCloseBefore = getApiCounter(wsCloseCounts, this);
+        const isSuperseded = () =>
+            getApiCounter(autoResumeAttemptCounts, this) !== attemptGen ||
+            getApiCounter(sessionStartCounts, this) !== startBefore ||
+            getApiCounter(sessionTeardownCounts, this) !== teardownBefore ||
+            getApiCounter(disconnectCounts, this) !== disconnectBefore ||
+            getApiCounter(setupWsAttemptCounts, this) !== setupWsBefore ||
+            getApiCounter(wsCloseCounts, this) !== wsCloseBefore;
         const now = readApiPerformanceNow();
-        if (!Number.isFinite(now)) {
-            // Cannot measure the sliding window; fail closed against reconnect loops.
+        if (!Number.isFinite(now) || isSuperseded()) {
+            // Cannot measure the sliding window (or superseded); fail closed against reconnect loops.
             return false;
         }
         const rawTimes = readErrorProp(this, "autoResumeTimes");
+        if (isSuperseded()) return false;
         const times = isSafeArray(rawTimes) ? safeArrayItems(rawTimes) : [];
+        if (isSuperseded()) return false;
         const recent = times.filter(
             (t) => typeof t === "number" && Number.isFinite(t) && now - t < 60000
         );
@@ -2553,7 +2594,7 @@ class GeminiLiveAPI {
             // Cannot record the resume timestamp; refuse auto-resume to avoid a reconnect loop.
             return false;
         }
-        return true;
+        return !isSuperseded();
     }
 
     /**
@@ -3192,7 +3233,27 @@ class GeminiLiveAPI {
      * postpones the idle timeout.
      */
     noteActivity() {
+        const noteGen = bumpApiCounter(activityNoteCounts, this);
+        const teardownBefore = getApiCounter(sessionTeardownCounts, this);
+        const disconnectBefore = getApiCounter(disconnectCounts, this);
+        const startBefore = getApiCounter(sessionStartCounts, this);
+        const setupWsBefore = getApiCounter(setupWsAttemptCounts, this);
+        const wsCloseBefore = getApiCounter(wsCloseCounts, this);
+        const idleClearBefore = getApiCounter(idleTimerClearCounts, this);
+        const idleStartBefore = getApiCounter(idleTimerStartCounts, this);
         const now = readApiPerformanceNow();
+        if (
+            getApiCounter(activityNoteCounts, this) !== noteGen ||
+            getApiCounter(sessionTeardownCounts, this) !== teardownBefore ||
+            getApiCounter(disconnectCounts, this) !== disconnectBefore ||
+            getApiCounter(sessionStartCounts, this) !== startBefore ||
+            getApiCounter(setupWsAttemptCounts, this) !== setupWsBefore ||
+            getApiCounter(wsCloseCounts, this) !== wsCloseBefore ||
+            getApiCounter(idleTimerClearCounts, this) !== idleClearBefore ||
+            getApiCounter(idleTimerStartCounts, this) !== idleStartBefore
+        ) {
+            return;
+        }
         this.lastActivityAt = Number.isFinite(now) ? now : null;
     }
 
@@ -3203,8 +3264,29 @@ class GeminiLiveAPI {
      * into a failure.
      */
     _noteActivityQuietly() {
+        const teardownBefore = getApiCounter(sessionTeardownCounts, this);
+        const disconnectBefore = getApiCounter(disconnectCounts, this);
+        const startBefore = getApiCounter(sessionStartCounts, this);
+        const setupWsBefore = getApiCounter(setupWsAttemptCounts, this);
+        const wsCloseBefore = getApiCounter(wsCloseCounts, this);
+        const idleClearBefore = getApiCounter(idleTimerClearCounts, this);
+        const idleStartBefore = getApiCounter(idleTimerStartCounts, this);
         try {
-            this.noteActivity();
+            const noteActivity = this.noteActivity;
+            if (
+                getApiCounter(sessionTeardownCounts, this) !== teardownBefore ||
+                getApiCounter(disconnectCounts, this) !== disconnectBefore ||
+                getApiCounter(sessionStartCounts, this) !== startBefore ||
+                getApiCounter(setupWsAttemptCounts, this) !== setupWsBefore ||
+                getApiCounter(wsCloseCounts, this) !== wsCloseBefore ||
+                getApiCounter(idleTimerClearCounts, this) !== idleClearBefore ||
+                getApiCounter(idleTimerStartCounts, this) !== idleStartBefore
+            ) {
+                return;
+            }
+            if (typeof noteActivity === "function") {
+                noteActivity.call(this);
+            }
         } catch {
             // Best-effort idle-timer activity tracking.
         }
@@ -3405,19 +3487,34 @@ class GeminiLiveAPI {
      * @returns {boolean} Whether the message was sent.
      */
     sendMessage(message) {
+        const teardownBefore = getApiCounter(sessionTeardownCounts, this);
+        const disconnectBefore = getApiCounter(disconnectCounts, this);
+        const startBefore = getApiCounter(sessionStartCounts, this);
+        const setupWsBefore = getApiCounter(setupWsAttemptCounts, this);
+        const wsCloseBefore = getApiCounter(wsCloseCounts, this);
+        const isSuperseded = () =>
+            getApiCounter(sessionTeardownCounts, this) !== teardownBefore ||
+            getApiCounter(disconnectCounts, this) !== disconnectBefore ||
+            getApiCounter(sessionStartCounts, this) !== startBefore ||
+            getApiCounter(setupWsAttemptCounts, this) !== setupWsBefore ||
+            getApiCounter(wsCloseCounts, this) !== wsCloseBefore;
         let webSocket;
         let isOpen = false;
         try {
             webSocket = this.webSocket;
+            if (isSuperseded()) return false;
             const wsCtor = WebSocket;
+            if (isSuperseded()) return false;
             if (webSocket && typeof webSocket === "object" && wsCtor) {
                 const openState = wsCtor.OPEN;
+                if (isSuperseded()) return false;
                 isOpen = typeof openState === "number" && webSocket.readyState === openState;
             }
         } catch (error) {
             console.error("sendMessage(): Failed to check WebSocket state:", error);
             return false;
         }
+        if (isSuperseded()) return false;
         if (!webSocket || !isOpen) {
             console.warn("sendMessage(): WebSocket is not open. Cannot send message:", message);
             return false;
@@ -3429,12 +3526,14 @@ class GeminiLiveAPI {
             console.error("sendMessage(): Failed to serialize message:", error);
             return false;
         }
+        if (isSuperseded()) return false;
         if (typeof payload !== "string") {
             console.warn("sendMessage(): Message is not JSON-serializable:", message);
             return false;
         }
         try {
             const send = webSocket.send;
+            if (isSuperseded()) return false;
             if (typeof send !== "function") {
                 console.warn("sendMessage(): WebSocket.send is not a function.");
                 return false;
@@ -4728,7 +4827,18 @@ class GeminiLiveAPI {
      * @returns {boolean} Whether it was sent; see sendVoiceActivityMessage().
      */
     sendTextMessage(text) {
-        if (!this.isSetupComplete) return false;
+        const teardownBefore = getApiCounter(sessionTeardownCounts, this);
+        const disconnectBefore = getApiCounter(disconnectCounts, this);
+        const startBefore = getApiCounter(sessionStartCounts, this);
+        const setupWsBefore = getApiCounter(setupWsAttemptCounts, this);
+        const wsCloseBefore = getApiCounter(wsCloseCounts, this);
+        const isSuperseded = () =>
+            getApiCounter(sessionTeardownCounts, this) !== teardownBefore ||
+            getApiCounter(disconnectCounts, this) !== disconnectBefore ||
+            getApiCounter(sessionStartCounts, this) !== startBefore ||
+            getApiCounter(setupWsAttemptCounts, this) !== setupWsBefore ||
+            getApiCounter(wsCloseCounts, this) !== wsCloseBefore;
+        if (!this.isSetupComplete || isSuperseded()) return false;
         if (!normalizeTrimmedString(text)) return false;
         const textMessage = {
             client_content: {
@@ -4741,8 +4851,20 @@ class GeminiLiveAPI {
                 turn_complete: true,
             },
         };
-        if (!this.sendMessage(textMessage)) return false;
-        this._noteActivityQuietly();
+        const send = this.sendMessage;
+        if (typeof send !== "function" || isSuperseded()) return false;
+        const idleClearBefore = getApiCounter(idleTimerClearCounts, this);
+        const idleStartBefore = getApiCounter(idleTimerStartCounts, this);
+        const activityNoteBefore = getApiCounter(activityNoteCounts, this);
+        if (!send.call(this, textMessage)) return false;
+        if (
+            !isSuperseded() &&
+            getApiCounter(idleTimerClearCounts, this) === idleClearBefore &&
+            getApiCounter(idleTimerStartCounts, this) === idleStartBefore &&
+            getApiCounter(activityNoteCounts, this) === activityNoteBefore
+        ) {
+            this._noteActivityQuietly();
+        }
         return true;
     }
 
@@ -4755,12 +4877,35 @@ class GeminiLiveAPI {
      *     no connection to send it on, and the server may not accept input.
      */
     sendVoiceActivityMessage(start) {
-        if (!this.isSetupComplete) return false;
+        const teardownBefore = getApiCounter(sessionTeardownCounts, this);
+        const disconnectBefore = getApiCounter(disconnectCounts, this);
+        const startBefore = getApiCounter(sessionStartCounts, this);
+        const setupWsBefore = getApiCounter(setupWsAttemptCounts, this);
+        const wsCloseBefore = getApiCounter(wsCloseCounts, this);
+        const isSuperseded = () =>
+            getApiCounter(sessionTeardownCounts, this) !== teardownBefore ||
+            getApiCounter(disconnectCounts, this) !== disconnectBefore ||
+            getApiCounter(sessionStartCounts, this) !== startBefore ||
+            getApiCounter(setupWsAttemptCounts, this) !== setupWsBefore ||
+            getApiCounter(wsCloseCounts, this) !== wsCloseBefore;
+        if (!this.isSetupComplete || isSuperseded()) return false;
         const activityMessage = {
             realtime_input: start ? { activity_start: {} } : { activity_end: {} },
         };
-        if (!this.sendMessage(activityMessage)) return false;
-        this._noteActivityQuietly();
+        const send = this.sendMessage;
+        if (typeof send !== "function" || isSuperseded()) return false;
+        const idleClearBefore = getApiCounter(idleTimerClearCounts, this);
+        const idleStartBefore = getApiCounter(idleTimerStartCounts, this);
+        const activityNoteBefore = getApiCounter(activityNoteCounts, this);
+        if (!send.call(this, activityMessage)) return false;
+        if (
+            !isSuperseded() &&
+            getApiCounter(idleTimerClearCounts, this) === idleClearBefore &&
+            getApiCounter(idleTimerStartCounts, this) === idleStartBefore &&
+            getApiCounter(activityNoteCounts, this) === activityNoteBefore
+        ) {
+            this._noteActivityQuietly();
+        }
         return true;
     }
 
