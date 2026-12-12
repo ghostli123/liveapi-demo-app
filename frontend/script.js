@@ -35,6 +35,18 @@ const AppConfig = {
  * }} FormControl
  */
 
+let selectDisabledCounter = 0;
+/** @type {Map<unknown, number>} */
+const activeSelectDisabledById = new Map();
+/** @type {WeakMap<object, number>} */
+const selectDisabledGenerationByElement = new WeakMap();
+
+let buttonWithIconCounter = 0;
+/** @type {Map<unknown, number>} */
+const activeButtonWithIconById = new Map();
+/** @type {WeakMap<object, number>} */
+const buttonWithIconGenerationByElement = new WeakMap();
+
 const AppUI = {
     getElement(id) {
         try {
@@ -85,21 +97,38 @@ const AppUI = {
      * label of an inactive select isn't reported as low contrast.
      */
     setSelectDisabled(id, disabled) {
-        const el = this.getControl(id);
-        if (!el) return;
-        const isDisabled = Boolean(disabled);
+        const gen = ++selectDisabledCounter;
+        activeSelectDisabledById.set(id, gen);
         try {
-            el.disabled = isDisabled;
-        } catch (error) {
-            console.error(`Failed to update disabled state for #${id}:`, error);
-        }
-        try {
-            const setAttribute = el.setAttribute;
-            if (typeof setAttribute === "function") {
-                setAttribute.call(el, "aria-disabled", String(isDisabled));
+            const el = this.getControl(id);
+            if (!el || activeSelectDisabledById.get(id) !== gen) return;
+            const trackEl = typeof el === "object" || typeof el === "function";
+            if (trackEl) selectDisabledGenerationByElement.set(el, gen);
+            const isStillOwned = () =>
+                activeSelectDisabledById.get(id) === gen &&
+                (!trackEl || selectDisabledGenerationByElement.get(el) === gen);
+            const isDisabled = Boolean(disabled);
+            try {
+                el.disabled = isDisabled;
+            } catch (error) {
+                if (!isStillOwned()) return;
+                console.error(`Failed to update disabled state for #${id}:`, error);
             }
-        } catch (error) {
-            console.error(`Failed to update aria-disabled for #${id}:`, error);
+            if (!isStillOwned()) return;
+            try {
+                const setAttribute = el.setAttribute;
+                if (!isStillOwned()) return;
+                if (typeof setAttribute === "function") {
+                    setAttribute.call(el, "aria-disabled", String(isDisabled));
+                }
+            } catch (error) {
+                if (!isStillOwned()) return;
+                console.error(`Failed to update aria-disabled for #${id}:`, error);
+            }
+        } finally {
+            if (activeSelectDisabledById.get(id) === gen) {
+                activeSelectDisabledById.delete(id);
+            }
         }
     },
     setText(id, text) {
@@ -154,43 +183,76 @@ const AppUI = {
         }
     },
     setButtonWithIcon(id, iconName, text) {
-        const button = this.getElement(id);
-        if (!button) return;
+        const gen = ++buttonWithIconCounter;
+        activeButtonWithIconById.set(id, gen);
         try {
-            const label = text == null ? "" : String(text);
-            const replaceChildren = button.replaceChildren;
-            if (typeof replaceChildren === "function") {
-                replaceChildren.call(button); // Safe DOM construction
-            }
-            const appendChild = button.appendChild;
-            const doc = typeof appendChild === "function" ? globalThis.document : null;
-            const createTextNode = doc ? doc.createTextNode : null;
-            if (typeof appendChild !== "function" || !doc || typeof createTextNode !== "function") {
-                button.textContent = label;
-                return;
-            }
-            if (iconName) {
-                try {
-                    const createElement = doc.createElement;
-                    if (typeof createElement === "function") {
-                        const span = createElement.call(doc, "span");
-                        if (span) {
-                            span.className = "material-icons";
-                            const setAttribute = span.setAttribute;
-                            if (typeof setAttribute === "function") {
-                                setAttribute.call(span, "aria-hidden", "true"); // The ligature name isn't a label.
-                            }
-                            span.textContent = String(iconName);
-                            appendChild.call(button, span);
-                        }
-                    }
-                } catch (error) {
-                    console.error(`Failed to render icon for #${id}:`, error);
+            const button = this.getElement(id);
+            if (!button || activeButtonWithIconById.get(id) !== gen) return;
+            const trackButton = typeof button === "object" || typeof button === "function";
+            if (trackButton) buttonWithIconGenerationByElement.set(button, gen);
+            const isStillOwned = () =>
+                activeButtonWithIconById.get(id) === gen &&
+                (!trackButton || buttonWithIconGenerationByElement.get(button) === gen);
+            try {
+                const label = text == null ? "" : String(text);
+                if (!isStillOwned()) return;
+                const replaceChildren = button.replaceChildren;
+                if (!isStillOwned()) return;
+                if (typeof replaceChildren === "function") {
+                    replaceChildren.call(button); // Safe DOM construction
+                    if (!isStillOwned()) return;
                 }
+                const appendChild = button.appendChild;
+                if (!isStillOwned()) return;
+                const doc = typeof appendChild === "function" ? globalThis.document : null;
+                if (!isStillOwned()) return;
+                const createTextNode = doc ? doc.createTextNode : null;
+                if (!isStillOwned()) return;
+                if (typeof appendChild !== "function" || !doc || typeof createTextNode !== "function") {
+                    button.textContent = label;
+                    return;
+                }
+                if (iconName) {
+                    try {
+                        const createElement = doc.createElement;
+                        if (!isStillOwned()) return;
+                        if (typeof createElement === "function") {
+                            const span = createElement.call(doc, "span");
+                            if (!isStillOwned()) return;
+                            if (span) {
+                                span.className = "material-icons";
+                                if (!isStillOwned()) return;
+                                const setAttribute = span.setAttribute;
+                                if (!isStillOwned()) return;
+                                if (typeof setAttribute === "function") {
+                                    setAttribute.call(span, "aria-hidden", "true"); // The ligature name isn't a label.
+                                    if (!isStillOwned()) return;
+                                }
+                                const iconLabel = String(iconName);
+                                if (!isStillOwned()) return;
+                                span.textContent = iconLabel;
+                                if (!isStillOwned()) return;
+                                appendChild.call(button, span);
+                                if (!isStillOwned()) return;
+                            }
+                        }
+                    } catch (error) {
+                        if (!isStillOwned()) return;
+                        console.error(`Failed to render icon for #${id}:`, error);
+                    }
+                }
+                if (!isStillOwned()) return;
+                const textNode = createTextNode.call(doc, " " + label);
+                if (!isStillOwned()) return;
+                appendChild.call(button, textNode);
+            } catch (error) {
+                if (!isStillOwned()) return;
+                console.error(`Failed to update button #${id}:`, error);
             }
-            appendChild.call(button, createTextNode.call(doc, " " + label));
-        } catch (error) {
-            console.error(`Failed to update button #${id}:`, error);
+        } finally {
+            if (activeButtonWithIconById.get(id) === gen) {
+                activeButtonWithIconById.delete(id);
+            }
         }
     },
 };
@@ -633,56 +695,82 @@ function loadSavedSettings() {
     return saved;
 }
 
+let saveSettingsGeneration = 0;
+let restoreSettingsGeneration = 0;
+
 function saveSettings() {
+    const saveGen = ++saveSettingsGeneration;
+    const restoreAtStart = restoreSettingsGeneration;
+    const isStillOwned = () =>
+        saveSettingsGeneration === saveGen && restoreSettingsGeneration === restoreAtStart;
     const settings = {};
     for (const id of PERSISTED_FIELDS) {
+        if (!isStillOwned()) return;
         const element = AppUI.getControl(id);
+        if (!isStillOwned()) return;
         if (!element) continue;
         try {
             const value = element.value;
+            if (!isStillOwned()) return;
             if (typeof value === "string") settings[id] = value;
         } catch (error) {
+            if (!isStillOwned()) return;
             console.warn(`Could not read setting "${id}":`, error);
         }
     }
     for (const id of PERSISTED_CHECKBOXES) {
+        if (!isStillOwned()) return;
         const element = AppUI.getControl(id);
+        if (!isStillOwned()) return;
         if (!element) continue;
         try {
             const checked = element.checked;
+            if (!isStillOwned()) return;
             if (typeof checked === "boolean") settings[id] = checked;
         } catch (error) {
+            if (!isStillOwned()) return;
             console.warn(`Could not read setting "${id}":`, error);
         }
     }
+    if (!isStillOwned()) return;
     try {
-        settings.responseModality = getSelectedResponseModality();
+        const modality = getSelectedResponseModality();
+        if (!isStillOwned()) return;
+        settings.responseModality = modality;
     } catch (error) {
+        if (!isStillOwned()) return;
         console.warn("Could not read response modality:", error);
     }
     // Kept apart from transportMode, which a WebSocket-only environment overrides.
+    if (!isStillOwned()) return;
     try {
         const preferredTransport = AppStateFallback.preferredTransport.active
             ? AppStateFallback.preferredTransport.value
             : AppState.preferredTransport;
+        if (!isStillOwned()) return;
         if (typeof preferredTransport === "string" && preferredTransport) {
             settings.preferredTransport = preferredTransport;
         }
     } catch (error) {
+        if (!isStillOwned()) return;
         console.warn("Could not read preferred transport:", error);
     }
+    if (!isStillOwned()) return;
     try {
         const storage = globalThis.localStorage;
+        if (!isStillOwned()) return;
         const setItem = storage ? storage.setItem : null;
+        if (!isStillOwned()) return;
         if (storage && typeof setItem === "function") {
-            setItem.call(storage, SETTINGS_KEY, JSON.stringify(settings));
+            const serialized = JSON.stringify(settings);
+            if (!isStillOwned()) return;
+            setItem.call(storage, SETTINGS_KEY, serialized);
         }
     } catch (error) {
+        if (!isStillOwned()) return;
         console.warn("Could not save settings:", error);
     }
 }
-
-let restoreSettingsGeneration = 0;
 
 async function restoreSettings() {
     const restoreGen = ++restoreSettingsGeneration;
@@ -2879,16 +2967,19 @@ function stopConnectionTimer() {
  * @param {Record<string, unknown>} usage
  * @param {string} camelKey
  * @param {string} snakeKey
+ * @param {(() => boolean) | undefined} [isStillOwned]
  * @returns {number}
  */
-function readUsageCount(usage, camelKey, snakeKey) {
+function readUsageCount(usage, camelKey, snakeKey, isStillOwned) {
     for (const key of [camelKey, snakeKey]) {
+        if (isStillOwned && !isStillOwned()) return 0;
         let value;
         try {
             value = usage[key];
         } catch {
             continue;
         }
+        if (isStillOwned && !isStillOwned()) return 0;
         if (value != null) {
             return typeof value === "number" && Number.isFinite(value) && value > 0 ? value : 0;
         }
@@ -2896,11 +2987,33 @@ function readUsageCount(usage, camelKey, snakeKey) {
     return 0;
 }
 
+let usageDisplayGeneration = 0;
+
 function showUsage(usage) {
     if (!isNonArrayObject(usage)) return;
-    const prompt = readUsageCount(usage, "promptTokenCount", "prompt_token_count");
-    const total = readUsageCount(usage, "totalTokenCount", "total_token_count");
-    AppUI.setText("usage-tokens", `${prompt.toLocaleString()} in / ${total.toLocaleString()} total`);
+    const sessionAtStart = endSessionCount;
+    const connectAtStart = connectAttempt;
+    const resumeAtStart = resumeAttempt;
+    const usageGen = ++usageDisplayGeneration;
+    const isStillOwned = () =>
+        usageDisplayGeneration === usageGen &&
+        endSessionCount === sessionAtStart &&
+        connectAttempt === connectAtStart &&
+        resumeAttempt === resumeAtStart;
+    const prompt = readUsageCount(usage, "promptTokenCount", "prompt_token_count", isStillOwned);
+    if (!isStillOwned()) return;
+    const total = readUsageCount(usage, "totalTokenCount", "total_token_count", isStillOwned);
+    if (!isStillOwned()) return;
+    const text = `${prompt.toLocaleString()} in / ${total.toLocaleString()} total`;
+    if (!isStillOwned()) return;
+    const el = AppUI.getElement("usage-tokens");
+    if (!el || !isStillOwned()) return;
+    try {
+        el.textContent = text; // Secure against XSS
+    } catch (error) {
+        if (!isStillOwned()) return;
+        console.error("Failed to update text for #usage-tokens:", error);
+    }
 }
 
 async function handleSessionResumptionReconnect() {
@@ -5886,6 +5999,7 @@ function connectBtnClick() {
             }
             if (!isCurrentConnect()) return;
         }
+        usageDisplayGeneration++;
         AppUI.setText("usage-tokens", "--");
         if (!isCurrentConnect()) return;
         AppUI.setText("response-latency", "--");
@@ -6443,14 +6557,42 @@ function openModal() {
     resetRecordButton();
 }
 
+let recordButtonUiGeneration = 0;
+
 /** Shows the Record button ready for a new take. */
 function resetRecordButton() {
-    runCleanupStep("enable recordButton", () => AppUI.setDisabled("recordButton", false));
+    const uiGen = ++recordButtonUiGeneration;
+    const modalGenAtStart = modalStateChangeCount;
+    const takeTokenAtStart = recordingTakeToken;
+    const abandonCountAtStart = recordingAbandonCount;
+    const recordingRecord = snapshotAttempt("recordingAttempt");
+    const isStillOwned = () =>
+        recordButtonUiGeneration === uiGen &&
+        modalStateChangeCount === modalGenAtStart &&
+        recordingTakeToken === takeTokenAtStart &&
+        recordingAbandonCount === abandonCountAtStart &&
+        !isAttemptRecordSuperseded("recordingAttempt", recordingRecord);
+    runCleanupStep("enable recordButton", () => {
+        const el = AppUI.getControl("recordButton");
+        if (!el || !isStillOwned()) return;
+        el.disabled = false;
+    });
+    if (!isStillOwned()) return;
     runCleanupStep("reset recordButton label", () =>
         AppUI.setButtonWithIcon("recordButton", "mic", "Record reference voice")
     );
-    runCleanupStep("clear recordStatus", () => AppUI.setText("recordStatus", ""));
-    runCleanupStep("hide processingSpinner", () => AppUI.setHidden("processingSpinner", true));
+    if (!isStillOwned()) return;
+    runCleanupStep("clear recordStatus", () => {
+        const el = AppUI.getElement("recordStatus");
+        if (!el || !isStillOwned()) return;
+        el.textContent = "";
+    });
+    if (!isStillOwned()) return;
+    runCleanupStep("hide processingSpinner", () => {
+        const el = AppUI.getElement("processingSpinner");
+        if (!el || !isStillOwned()) return;
+        el.hidden = true;
+    });
 }
 
 function closeModal() {
@@ -6773,6 +6915,7 @@ async function handleRecordClick() {
             }
             if (!isTakeStillRecording()) return;
 
+            recordButtonUiGeneration++;
             AppUI.setButtonWithIcon("recordButton", "stop", "Stop Recording");
             if (recordingStopCount !== stopCountAtStart) return;
             if (isTakeSuperseded() || cleanedUp) {
@@ -6955,12 +7098,39 @@ function stopRecording() {
  * @param {boolean} [skipClearIsRecording=false]
  */
 function showRecordingProcessing(skipClearIsRecording = false) {
+    const uiGen = ++recordButtonUiGeneration;
+    const modalGenAtStart = modalStateChangeCount;
+    const takeTokenAtStart = recordingTakeToken;
+    const abandonCountAtStart = recordingAbandonCount;
+    const recordingRecord = snapshotAttempt("recordingAttempt");
+    const isStillOwned = () =>
+        recordButtonUiGeneration === uiGen &&
+        modalStateChangeCount === modalGenAtStart &&
+        recordingTakeToken === takeTokenAtStart &&
+        recordingAbandonCount === abandonCountAtStart &&
+        !isAttemptRecordSuperseded("recordingAttempt", recordingRecord);
     if (!skipClearIsRecording) {
         writeAppStateWithFallback("isRecording", false, "clear isRecording");
+        if (!isStillOwned()) return;
     }
-    runCleanupStep("disable recordButton", () => AppUI.setDisabled("recordButton", true));
-    runCleanupStep("set processing recordStatus", () => AppUI.setText("recordStatus", "Processing recorded sample..."));
-    runCleanupStep("show processingSpinner", () => AppUI.setHidden("processingSpinner", false));
+    runCleanupStep("disable recordButton", () => {
+        const el = AppUI.getControl("recordButton");
+        if (!el || !isStillOwned()) return;
+        el.disabled = true;
+    });
+    if (!isStillOwned()) return;
+    runCleanupStep("set processing recordStatus", () => {
+        const el = AppUI.getElement("recordStatus");
+        if (!el || !isStillOwned()) return;
+        el.textContent = "Processing recorded sample...";
+    });
+    if (!isStillOwned()) return;
+    runCleanupStep("show processingSpinner", () => {
+        const el = AppUI.getElement("processingSpinner");
+        if (!el || !isStillOwned()) return;
+        el.hidden = false;
+    });
+    if (!isStillOwned()) return;
     runCleanupStep("set processing recordButton label", () =>
         AppUI.setButtonWithIcon("recordButton", "hourglass_empty", "Processing...")
     );

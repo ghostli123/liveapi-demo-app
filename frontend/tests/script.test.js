@@ -35963,3 +35963,597 @@ test("markUserTurnEnd(), markModelResponse(), setModelSpeaking(), and setMediaBu
         }
     }
 });
+
+test("resetRecordButton(), showRecordingProcessing(), and saveSettings() re-check ownership across re-entrant callbacks", () => {
+    const trackChildren = (el, doc) => {
+        el.children = [];
+        el.replaceChildren = (...nodes) => {
+            el.children = [...nodes];
+        };
+        el.appendChild = (node) => {
+            el.children.push(node);
+            return node;
+        };
+        if (doc) {
+            doc.createTextNode = (text) => ({ textContent: String(text) });
+        }
+        return el;
+    };
+    const childText = (node) => (typeof node === "string" ? node : node.textContent || "");
+
+    // 1. resetRecordButton(): re-entrant showRecordingProcessing() (or closeModal/abandonActiveRecording) across
+    //    recordButton lookup/disabled, setButtonWithIcon, recordStatus, and processingSpinner leaves inner state intact.
+    for (const site of ["recordButtonLookup", "recordButtonDisabled", "setButtonWithIcon", "recordStatusSetter"]) {
+        const { context, element, document } = loadApp();
+        const btn = trackChildren(element("recordButton"), document);
+        const status = element("recordStatus");
+        const spinner = element("processingSpinner");
+        let reentered = false;
+        const trigger = () => {
+            if (reentered) return;
+            reentered = true;
+            context.showRecordingProcessing();
+        };
+
+        if (site === "recordButtonLookup") {
+            const origGet = document.getElementById;
+            document.getElementById = (id) => {
+                const el = origGet(id);
+                if (id === "recordButton") trigger();
+                return el;
+            };
+        } else if (site === "recordButtonDisabled") {
+            let disabled = true;
+            Object.defineProperty(btn, "disabled", {
+                configurable: true,
+                get: () => disabled,
+                set(v) {
+                    disabled = v;
+                    if (!v) trigger();
+                },
+            });
+        } else if (site === "setButtonWithIcon") {
+            const origSetBtn = context.AppUI.setButtonWithIcon;
+            context.AppUI.setButtonWithIcon = function (id, icon, text) {
+                origSetBtn.call(this, id, icon, text);
+                if (id === "recordButton" && icon === "mic") trigger();
+            };
+        } else {
+            let text = "";
+            Object.defineProperty(status, "textContent", {
+                configurable: true,
+                get: () => text,
+                set(v) {
+                    text = v;
+                    if (v === "") trigger();
+                },
+            });
+        }
+
+        context.resetRecordButton();
+        assert.equal(reentered, true, `resetRecordButton ${site}: re-entered`);
+        assert.equal(btn.disabled, true, `resetRecordButton ${site}: kept disabled=true`);
+        assert.equal(status.textContent, "Processing recorded sample...", `resetRecordButton ${site}: kept status`);
+        assert.equal(spinner.hidden, false, `resetRecordButton ${site}: kept spinner visible`);
+        assert.equal(
+            btn.children.map(childText).join(""),
+            "hourglass_empty Processing...",
+            `resetRecordButton ${site}: kept processing label`
+        );
+    }
+
+    // 2. showRecordingProcessing(): re-entrant resetRecordButton() or abandonActiveRecording() across
+    //    isRecording, recordButton, recordStatus, and processingSpinner leaves inner state intact.
+    for (const action of ["resetRecordButton", "abandonActiveRecording"]) {
+        for (const site of ["isRecordingSetter", "recordButtonDisabled", "recordStatusSetter", "spinnerHiddenSetter"]) {
+            const { context, element, document } = loadApp();
+            const btn = trackChildren(element("recordButton"), document);
+            const status = element("recordStatus");
+            const spinner = element("processingSpinner");
+            let reentered = false;
+            const trigger = () => {
+                if (reentered) return;
+                reentered = true;
+                if (action === "resetRecordButton") {
+                    context.resetRecordButton();
+                } else {
+                    context.abandonActiveRecording();
+                    btn.disabled = false;
+                    status.textContent = "abandoned";
+                    spinner.hidden = true;
+                    btn.children = [{ textContent: "abandoned-btn" }];
+                }
+            };
+
+            if (site === "isRecordingSetter") {
+                let rec = true;
+                Object.defineProperty(context.AppState, "isRecording", {
+                    configurable: true,
+                    get: () => rec,
+                    set(v) {
+                        rec = v;
+                        if (!v) trigger();
+                    },
+                });
+            } else if (site === "recordButtonDisabled") {
+                let disabled = false;
+                Object.defineProperty(btn, "disabled", {
+                    configurable: true,
+                    get: () => disabled,
+                    set(v) {
+                        disabled = v;
+                        if (v) trigger();
+                    },
+                });
+            } else if (site === "recordStatusSetter") {
+                let text = "";
+                Object.defineProperty(status, "textContent", {
+                    configurable: true,
+                    get: () => text,
+                    set(v) {
+                        text = v;
+                        if (v === "Processing recorded sample...") trigger();
+                    },
+                });
+            } else {
+                let hidden = true;
+                Object.defineProperty(spinner, "hidden", {
+                    configurable: true,
+                    get: () => hidden,
+                    set(v) {
+                        hidden = v;
+                        if (!v) trigger();
+                    },
+                });
+            }
+
+            context.showRecordingProcessing(false);
+            assert.equal(reentered, true, `showRecordingProcessing ${action}/${site}: re-entered`);
+            assert.equal(btn.disabled, false, `showRecordingProcessing ${action}/${site}: kept disabled=false`);
+            assert.equal(spinner.hidden, true, `showRecordingProcessing ${action}/${site}: kept spinner hidden`);
+            if (action === "resetRecordButton") {
+                assert.equal(status.textContent, "", `showRecordingProcessing ${action}/${site}: kept cleared status`);
+                assert.equal(
+                    btn.children.map(childText).join(""),
+                    "mic Record reference voice",
+                    `showRecordingProcessing ${action}/${site}: kept reset label`
+                );
+            } else {
+                assert.equal(status.textContent, "abandoned", `showRecordingProcessing ${action}/${site}: kept abandoned status`);
+                assert.equal(
+                    btn.children.map(childText).join(""),
+                    "abandoned-btn",
+                    `showRecordingProcessing ${action}/${site}: kept abandoned button`
+                );
+            }
+        }
+    }
+
+    // 3. saveSettings(): re-entrant newer saveSettings() or restoreSettings() across field, checkbox, radio,
+    //    preferredTransport, and localStorage.setItem getters does not overwrite localStorage with the stale outer snapshot.
+    for (const site of ["fieldGetter", "checkboxGetter", "radioGetter", "preferredTransportGetter", "localStorageSetItemGetter"]) {
+        const items = new Map();
+        const storage = fakeStorage(items);
+        const radios = [
+            { value: "AUDIO", checked: true },
+            { value: "TEXT", checked: false },
+        ];
+        const { context, element } = loadApp({ localStorage: storage }, { radios });
+        const envEl = element("envApiHost");
+        const locEl = element("location");
+        const avatarCb = element("enableAvatarMode");
+        envEl.value = "prod";
+        let locVal = "us-central1";
+        locEl.value = locVal;
+        let avatarVal = false;
+        avatarCb.checked = avatarVal;
+        let prefVal = "websocket";
+        context.AppState.preferredTransport = prefVal;
+
+        let reentered = false;
+        const triggerNewerSave = () => {
+            if (reentered) return;
+            reentered = true;
+            envEl.value = "prod-us-rep";
+            locVal = "us";
+            locEl.value = "us";
+            avatarVal = true;
+            avatarCb.checked = true;
+            radios[0].checked = false;
+            radios[1].checked = true;
+            prefVal = "webrtc";
+            context.AppState.preferredTransport = "webrtc";
+            context.saveSettings();
+        };
+
+        if (site === "fieldGetter") {
+            Object.defineProperty(locEl, "value", {
+                configurable: true,
+                get() {
+                    if (!reentered) {
+                        triggerNewerSave();
+                        return "us-central1";
+                    }
+                    return locVal;
+                },
+                set(v) {
+                    locVal = v;
+                },
+            });
+        } else if (site === "checkboxGetter") {
+            Object.defineProperty(avatarCb, "checked", {
+                configurable: true,
+                get() {
+                    if (!reentered) {
+                        triggerNewerSave();
+                        return false;
+                    }
+                    return avatarVal;
+                },
+                set(v) {
+                    avatarVal = v;
+                },
+            });
+        } else if (site === "radioGetter") {
+            Object.defineProperty(radios[0], "checked", {
+                configurable: true,
+                get() {
+                    if (!reentered) {
+                        triggerNewerSave();
+                        return true;
+                    }
+                    return false;
+                },
+                set() {},
+            });
+        } else if (site === "preferredTransportGetter") {
+            Object.defineProperty(context.AppState, "preferredTransport", {
+                configurable: true,
+                get() {
+                    if (!reentered) {
+                        triggerNewerSave();
+                        return "websocket";
+                    }
+                    return prefVal;
+                },
+                set(v) {
+                    prefVal = v;
+                },
+            });
+        } else {
+            const origSetItem = storage.setItem;
+            Object.defineProperty(storage, "setItem", {
+                configurable: true,
+                get() {
+                    if (!reentered) triggerNewerSave();
+                    return origSetItem;
+                },
+            });
+        }
+
+        context.saveSettings();
+        assert.equal(reentered, true, `saveSettings ${site}: re-entered`);
+        const saved = JSON.parse(items.get("liveapi-demo-settings") || "{}");
+        assert.equal(saved.envApiHost, "prod-us-rep", `saveSettings ${site}: kept newer envApiHost`);
+        assert.equal(saved.location, "us", `saveSettings ${site}: kept newer location`);
+        assert.equal(saved.enableAvatarMode, true, `saveSettings ${site}: kept newer checkbox`);
+        assert.equal(saved.responseModality, "TEXT", `saveSettings ${site}: kept newer responseModality`);
+        assert.equal(saved.preferredTransport, "webrtc", `saveSettings ${site}: kept newer preferredTransport`);
+    }
+
+    // 4. saveSettings(): re-entrant restoreSettings() inside a field getter prevents the outer save from overwriting localStorage.
+    {
+        const items = new Map([
+            ["liveapi-demo-settings", JSON.stringify({ envApiHost: "saved-env", location: "eu" })],
+        ]);
+        const { context, element } = loadApp({ localStorage: fakeStorage(items) });
+        const envEl = element("envApiHost");
+        const locEl = element("location");
+        envEl.value = "stale-env";
+        let reentered = false;
+        Object.defineProperty(locEl, "value", {
+            configurable: true,
+            get() {
+                if (!reentered) {
+                    reentered = true;
+                    // Start restoreSettings synchronously; its first step bumps restoreSettingsGeneration.
+                    void context.restoreSettings();
+                }
+                return "stale-loc";
+            },
+        });
+        context.saveSettings();
+        assert.equal(reentered, true);
+        const saved = JSON.parse(items.get("liveapi-demo-settings") || "{}");
+        assert.equal(saved.envApiHost, "saved-env");
+        assert.equal(saved.location, "eu");
+    }
+});
+
+test("showUsage(), AppUI.setSelectDisabled(), and AppUI.setButtonWithIcon() re-check ownership across re-entrant callbacks", () => {
+    const trackChildren = (el, doc) => {
+        el.children = [];
+        el.replaceChildren = (...nodes) => {
+            el.children = [...nodes];
+        };
+        el.appendChild = (node) => {
+            el.children.push(node);
+            return node;
+        };
+        if (doc) {
+            doc.createTextNode = (text) => ({ textContent: String(text) });
+        }
+        return el;
+    };
+    const childText = (node) => (typeof node === "string" ? node : node.textContent || "");
+
+    // 1. showUsage(): re-entrant endSession(), newer showUsage(), or connectBtnClick() inside usage getters
+    //    or #usage-tokens lookup skips stale updates and stops reading subsequent getters.
+    for (const action of ["endSession", "newerShowUsage"]) {
+        for (const site of ["promptGetter", "totalGetter", "elementLookup"]) {
+            const { context, element, document } = loadApp();
+            element("usage-tokens").textContent = "0 in / 0 total";
+            let reentered = false;
+            let totalReads = 0;
+            const trigger = () => {
+                if (reentered) return;
+                reentered = true;
+                if (action === "endSession") {
+                    context.endSession();
+                } else {
+                    context.showUsage({ promptTokenCount: 7, totalTokenCount: 9 });
+                }
+            };
+
+            const usage = {};
+            if (site === "promptGetter") {
+                Object.defineProperty(usage, "promptTokenCount", {
+                    get() {
+                        trigger();
+                        return 123;
+                    },
+                });
+                Object.defineProperty(usage, "totalTokenCount", {
+                    get() {
+                        totalReads++;
+                        return 456;
+                    },
+                });
+            } else if (site === "totalGetter") {
+                usage.promptTokenCount = 123;
+                Object.defineProperty(usage, "totalTokenCount", {
+                    get() {
+                        totalReads++;
+                        trigger();
+                        return 456;
+                    },
+                });
+            } else {
+                usage.promptTokenCount = 123;
+                usage.totalTokenCount = 456;
+                const origGet = document.getElementById;
+                document.getElementById = (id) => {
+                    const el = origGet(id);
+                    if (id === "usage-tokens") trigger();
+                    return el;
+                };
+            }
+
+            context.showUsage(usage);
+            assert.equal(reentered, true, `showUsage ${action}/${site}: re-entered`);
+            const expected = action === "endSession" ? "0 in / 0 total" : "7 in / 9 total";
+            assert.equal(element("usage-tokens").textContent, expected, `showUsage ${action}/${site}: preserved usage text`);
+            if (site === "promptGetter") {
+                assert.equal(totalReads, 0, `showUsage ${action}/${site}: skipped reading totalTokenCount after supersession`);
+            }
+        }
+    }
+
+    // 1b. showUsage(): non-object no-op showUsage(null) inside a getter does not invalidate the active showUsage().
+    {
+        const { context, element } = loadApp();
+        context.showUsage({
+            get promptTokenCount() {
+                context.showUsage(null);
+                return 42;
+            },
+            totalTokenCount: 99,
+        });
+        assert.equal(element("usage-tokens").textContent, "42 in / 99 total");
+    }
+
+    // 2. AppUI.setSelectDisabled(): re-entrant flip inside getElement, disabled setter, or setAttribute getter
+    //    keeps disabled and aria-disabled in sync, while unrelated select IDs remain independent.
+    for (const site of ["elementLookup", "disabledSetter", "setAttributeGetter", "sameElementDifferentId"]) {
+        const { context, element, document } = loadApp();
+        const sel = element("fcScheduling");
+        const attrs = {};
+        sel.setAttribute = (k, v) => {
+            attrs[k] = v;
+        };
+        let disabled = false;
+        let reentered = false;
+        const trigger = () => {
+            if (reentered) return;
+            reentered = true;
+            if (site === "sameElementDifferentId") {
+                context.AppUI.setSelectDisabled("fcSchedulingAlias", false);
+            } else {
+                context.AppUI.setSelectDisabled("fcScheduling", false);
+            }
+        };
+
+        if (site === "elementLookup") {
+            const origGet = document.getElementById;
+            document.getElementById = (id) => {
+                const el = origGet(id);
+                if (id === "fcScheduling") trigger();
+                return el;
+            };
+        } else if (site === "disabledSetter" || site === "sameElementDifferentId") {
+            if (site === "sameElementDifferentId") {
+                const origGet = document.getElementById;
+                document.getElementById = (id) => (id === "fcSchedulingAlias" ? sel : origGet(id));
+            }
+            Object.defineProperty(sel, "disabled", {
+                configurable: true,
+                get: () => disabled,
+                set(v) {
+                    disabled = v;
+                    if (v) trigger();
+                },
+            });
+        } else {
+            const origSetAttr = sel.setAttribute;
+            Object.defineProperty(sel, "setAttribute", {
+                configurable: true,
+                get() {
+                    if (!reentered) trigger();
+                    return origSetAttr;
+                },
+            });
+        }
+
+        context.AppUI.setSelectDisabled("fcScheduling", true);
+        assert.equal(reentered, true, `setSelectDisabled ${site}: re-entered`);
+        assert.equal(sel.disabled, false, `setSelectDisabled ${site}: disabled stayed false`);
+        assert.equal(attrs["aria-disabled"], "false", `setSelectDisabled ${site}: aria-disabled stayed "false"`);
+    }
+
+    // 2b. AppUI.setSelectDisabled(): re-entrant update to a different select does not cancel the outer select.
+    {
+        const { context, element } = loadApp();
+        const sel1 = element("fcScheduling");
+        const sel2 = element("s2stTargetLanguage");
+        const attrs1 = {};
+        const attrs2 = {};
+        sel1.setAttribute = (k, v) => {
+            attrs1[k] = v;
+        };
+        sel2.setAttribute = (k, v) => {
+            attrs2[k] = v;
+        };
+        let d1 = false;
+        let reentered = false;
+        Object.defineProperty(sel1, "disabled", {
+            configurable: true,
+            get: () => d1,
+            set(v) {
+                d1 = v;
+                if (v && !reentered) {
+                    reentered = true;
+                    context.AppUI.setSelectDisabled("s2stTargetLanguage", true);
+                }
+            },
+        });
+        context.AppUI.setSelectDisabled("fcScheduling", true);
+        assert.equal(reentered, true);
+        assert.equal(sel1.disabled, true);
+        assert.equal(attrs1["aria-disabled"], "true");
+        assert.equal(sel2.disabled, true);
+        assert.equal(attrs2["aria-disabled"], "true");
+    }
+
+    // 3. AppUI.setButtonWithIcon(): re-entrant setButtonWithIcon() across lookup, text.toString, replaceChildren,
+    //    createElement, iconName.toString, appendChild, and createTextNode drops stale outer children, while distinct
+    //    buttons remain independent.
+    for (const site of [
+        "elementLookup",
+        "textToString",
+        "replaceChildren",
+        "createElement",
+        "iconToString",
+        "appendSpan",
+        "createTextNode",
+    ]) {
+        const { context, element, document } = loadApp();
+        const btn = trackChildren(element("recordButton"), document);
+        let reentered = false;
+        const trigger = () => {
+            if (reentered) return;
+            reentered = true;
+            context.AppUI.setButtonWithIcon("recordButton", "stop", "Stop recording");
+        };
+
+        let iconArg = "mic";
+        let textArg = "Record reference voice";
+
+        if (site === "elementLookup") {
+            const origGet = document.getElementById;
+            document.getElementById = (id) => {
+                const el = origGet(id);
+                if (id === "recordButton") trigger();
+                return el;
+            };
+        } else if (site === "textToString") {
+            textArg = {
+                toString() {
+                    trigger();
+                    return "Record reference voice";
+                },
+            };
+        } else if (site === "replaceChildren") {
+            const origReplace = btn.replaceChildren.bind(btn);
+            btn.replaceChildren = (...nodes) => {
+                origReplace(...nodes);
+                trigger();
+            };
+        } else if (site === "createElement") {
+            const origCreate = document.createElement.bind(document);
+            document.createElement = (tag) => {
+                const el = origCreate(tag);
+                if (tag === "span") trigger();
+                return el;
+            };
+        } else if (site === "iconToString") {
+            iconArg = {
+                toString() {
+                    trigger();
+                    return "mic";
+                },
+            };
+        } else if (site === "appendSpan") {
+            const origAppend = btn.appendChild.bind(btn);
+            btn.appendChild = (node) => {
+                origAppend(node);
+                if (node && node.className === "material-icons") trigger();
+                return node;
+            };
+        } else {
+            const origTextNode = document.createTextNode.bind(document);
+            document.createTextNode = (text) => {
+                const node = origTextNode(text);
+                if (text === " Record reference voice") trigger();
+                return node;
+            };
+        }
+
+        context.AppUI.setButtonWithIcon("recordButton", iconArg, textArg);
+        assert.equal(reentered, true, `setButtonWithIcon ${site}: re-entered`);
+        assert.deepEqual(
+            btn.children.map(childText),
+            ["stop", " Stop recording"],
+            `setButtonWithIcon ${site}: preserved only inner children`
+        );
+    }
+
+    // 3b. AppUI.setButtonWithIcon(): re-entrant update on a distinct button does not cancel the outer button.
+    {
+        const { context, element, document } = loadApp();
+        const btn1 = trackChildren(element("recordButton"), document);
+        const btn2 = trackChildren(element("turnBtn"), document);
+        let reentered = false;
+        const origReplace = btn1.replaceChildren.bind(btn1);
+        btn1.replaceChildren = (...nodes) => {
+            origReplace(...nodes);
+            if (!reentered) {
+                reentered = true;
+                context.AppUI.setButtonWithIcon("turnBtn", "stop", "Done speaking");
+            }
+        };
+        context.AppUI.setButtonWithIcon("recordButton", "mic", "Record reference voice");
+        assert.equal(reentered, true);
+        assert.deepEqual(btn1.children.map(childText), ["mic", " Record reference voice"]);
+        assert.deepEqual(btn2.children.map(childText), ["stop", " Done speaking"]);
+    }
+});
