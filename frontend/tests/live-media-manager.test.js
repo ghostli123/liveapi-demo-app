@@ -41556,3 +41556,432 @@ test("G3RtcWebRtcManager.completeSession() and LiveAudioInputManager.connectMicr
         assert.equal(tracks[1].stopped, 1);
     }
 });
+
+test("LiveFrameSource._attach(), onTrackEnded, and runFrameSourceDetach() re-check ownership across re-entrant callbacks and throwing overrides", () => {
+    const loadFrame = () =>
+        loadScript("live-media-manager.js", ["LiveFrameSource", "LiveVideoManager", "LiveScreenManager"], {
+            window: { setInterval, clearInterval, setTimeout, clearTimeout },
+            document: { getElementById: () => null },
+            console: { log() {}, warn() {}, error() {} },
+            setInterval: () => 2,
+            clearInterval() {},
+        });
+
+    // 1a. _attach() endedTrack branch: re-entrant _attach(liveStream) inside onEnded getter suppresses stale onEnded.
+    {
+        const { LiveFrameSource } = loadFrame();
+        const src = new LiveFrameSource(null);
+        const endedTrack = { readyState: "ended", stop() {}, addEventListener() {} };
+        const liveTrack = { readyState: "live", stopped: 0, stop() { this.stopped++; }, addEventListener() {} };
+        const liveStream = { getTracks: () => [liveTrack], getVideoTracks: () => [liveTrack] };
+        const endedStream = { getTracks: () => [endedTrack], getVideoTracks: () => [endedTrack] };
+        let onEndedCalls = 0;
+        let reentered = false;
+        Object.defineProperty(src, "onEnded", {
+            configurable: true,
+            get() {
+                if (!reentered) {
+                    reentered = true;
+                    src._attach(liveStream, false);
+                }
+                return () => {
+                    onEndedCalls++;
+                };
+            },
+        });
+        assert.equal(src._attach(endedStream, false), false);
+        assert.equal(reentered, true);
+        assert.equal(onEndedCalls, 0);
+        assert.equal(src.stream, liveStream);
+        assert.equal(liveTrack.stopped, 0);
+    }
+
+    // 1b. _attach() endedTrack branch: throwing _detach() override that re-entrantly attaches liveStream
+    //     skips prototype _detach() fallback and suppresses stale onEnded.
+    {
+        const { LiveFrameSource } = loadFrame();
+        const src = new LiveFrameSource(null);
+        const endedTrack = { readyState: "ended", stopped: 0, stop() { this.stopped++; }, addEventListener() {} };
+        const liveTrack = { readyState: "live", stopped: 0, stop() { this.stopped++; }, addEventListener() {} };
+        const liveStream = { getTracks: () => [liveTrack], getVideoTracks: () => [liveTrack] };
+        const endedStream = { getTracks: () => [endedTrack], getVideoTracks: () => [endedTrack] };
+        const origDetach = LiveFrameSource.prototype._detach;
+        let onEndedCalls = 0;
+        let reentered = false;
+        src.onEnded = () => {
+            onEndedCalls++;
+        };
+        src._detach = function () {
+            if (!reentered) {
+                reentered = true;
+                src._detach = origDetach;
+                src._attach(liveStream, false);
+                throw new Error("endedTrack detach boom");
+            }
+            return origDetach.call(this);
+        };
+        assert.equal(src._attach(endedStream, false), false);
+        assert.equal(reentered, true);
+        assert.equal(onEndedCalls, 0);
+        assert.equal(src.stream, liveStream);
+        assert.equal(liveTrack.stopped, 0);
+        assert.equal(endedTrack.stopped, 1);
+    }
+
+    // 1c. _attach() onTrackEnded callback: re-entrant _attach(newStream) inside onEnded getter suppresses stale onEnded.
+    {
+        const { LiveFrameSource } = loadFrame();
+        const src = new LiveFrameSource(null);
+        let endedListener = null;
+        const oldTrack = {
+            readyState: "live",
+            stop() {},
+            addEventListener(type, fn) {
+                if (type === "ended") endedListener = fn;
+            },
+        };
+        const newTrack = { readyState: "live", stopped: 0, stop() { this.stopped++; }, addEventListener() {} };
+        const oldStream = { getTracks: () => [oldTrack], getVideoTracks: () => [oldTrack] };
+        const newStream = { getTracks: () => [newTrack], getVideoTracks: () => [newTrack] };
+        let onEndedCalls = 0;
+        let reentered = false;
+        Object.defineProperty(src, "onEnded", {
+            configurable: true,
+            get() {
+                if (!reentered) {
+                    reentered = true;
+                    src._attach(newStream, false);
+                }
+                return () => {
+                    onEndedCalls++;
+                };
+            },
+        });
+        assert.equal(src._attach(oldStream, false), true);
+        endedListener();
+        assert.equal(reentered, true);
+        assert.equal(onEndedCalls, 0);
+        assert.equal(src.stream, newStream);
+        assert.equal(newTrack.stopped, 0);
+    }
+
+    // 1d. runFrameSourceDetach() in onTrackEnded and stopWebcam()/stopCapture(): throwing _detach() override
+    //     that re-entrantly attaches newStream skips prototype _detach() fallback and preserves newStream.
+    {
+        const { LiveFrameSource, LiveVideoManager, LiveScreenManager } = loadFrame();
+        const src = new LiveFrameSource(null);
+        let endedListener = null;
+        const oldTrack = {
+            readyState: "live",
+            stop() {},
+            addEventListener(type, fn) {
+                if (type === "ended") endedListener = fn;
+            },
+        };
+        const newTrack = { readyState: "live", stopped: 0, stop() { this.stopped++; }, addEventListener() {} };
+        const oldStream = { getTracks: () => [oldTrack], getVideoTracks: () => [oldTrack] };
+        const newStream = { getTracks: () => [newTrack], getVideoTracks: () => [newTrack] };
+        const origDetach = LiveFrameSource.prototype._detach;
+        let onEndedCalls = 0;
+        let reentered = false;
+        src.onEnded = () => {
+            onEndedCalls++;
+        };
+        src._detach = function () {
+            if (!reentered) {
+                reentered = true;
+                src._detach = origDetach;
+                src._attach(newStream, false);
+                throw new Error("detach boom");
+            }
+            return origDetach.call(this);
+        };
+        assert.equal(src._attach(oldStream, false), true);
+        endedListener();
+        assert.equal(reentered, true);
+        assert.equal(onEndedCalls, 0);
+        assert.equal(newTrack.stopped, 0);
+        assert.equal(src.stream, newStream);
+
+        for (const [Ctor, stopMethod] of [
+            [LiveVideoManager, "stopWebcam"],
+            [LiveScreenManager, "stopCapture"],
+        ]) {
+            const mgr = new Ctor(null, null);
+            const repTrack = { readyState: "live", stopped: 0, stop() { this.stopped++; }, addEventListener() {} };
+            const repStream = { getTracks: () => [repTrack], getVideoTracks: () => [repTrack] };
+            let reenteredStop = false;
+            mgr._detach = function () {
+                if (!reenteredStop) {
+                    reenteredStop = true;
+                    mgr._detach = origDetach;
+                    mgr._attach(repStream, false);
+                    throw new Error(`${stopMethod} detach boom`);
+                }
+                return origDetach.call(this);
+            };
+            mgr[stopMethod]();
+            assert.equal(reenteredStop, true);
+            assert.equal(repTrack.stopped, 0);
+            assert.equal(mgr.stream, repStream);
+        }
+    }
+
+    // 1e. runFrameSourceDetach(): non-throwing _detach() override that re-entrantly attaches newStream
+    //     does not falsely bump frameSourceDetachCounts and break newStream's own onTrackEnded later.
+    {
+        const { LiveFrameSource } = loadFrame();
+        const src = new LiveFrameSource(null);
+        let oldEnded = null;
+        let newEnded = null;
+        const oldTrack = {
+            readyState: "live",
+            stop() {},
+            addEventListener(type, fn) {
+                if (type === "ended") oldEnded = fn;
+            },
+        };
+        const newTrack = {
+            readyState: "live",
+            stopped: 0,
+            stop() {
+                this.stopped++;
+            },
+            addEventListener(type, fn) {
+                if (type === "ended") newEnded = fn;
+            },
+        };
+        const oldStream = { getTracks: () => [oldTrack], getVideoTracks: () => [oldTrack] };
+        const newStream = { getTracks: () => [newTrack], getVideoTracks: () => [newTrack] };
+        const origDetach = LiveFrameSource.prototype._detach;
+        const endedTracks = [];
+        src.onEnded = (track) => endedTracks.push(track);
+        let reentered = false;
+        src._detach = function () {
+            if (!reentered) {
+                reentered = true;
+                src._detach = origDetach;
+                src._attach(newStream, false);
+                return;
+            }
+            return origDetach.call(this);
+        };
+        assert.equal(src._attach(oldStream, false), true);
+        oldEnded();
+        assert.equal(reentered, true);
+        assert.equal(src.stream, newStream);
+        assert.deepEqual(endedTracks, []);
+
+        newEnded();
+        assert.equal(src.stream, null);
+        assert.equal(newTrack.stopped, 1);
+        assert.deepEqual(endedTracks, [newTrack]);
+    }
+});
+
+test("G3RtcWebRtcManager.completeSession() onAutoplayBlocked and runWebRtcTeardownMethod() re-check ownership across re-entrant callbacks and throwing overrides", async () => {
+    const loadRtc = (extraGlobals = {}) =>
+        loadScript("live-media-manager.js", ["G3RtcWebRtcManager"], {
+            window: { setInterval, clearInterval, setTimeout, clearTimeout },
+            document: { getElementById: () => null },
+            console: { log() {}, warn() {}, error() {} },
+            performance: { now: () => 1000 },
+            setTimeout: () => 1,
+            clearTimeout() {},
+            setInterval: () => 2,
+            clearInterval() {},
+            ...extraGlobals,
+        });
+
+    // 2a. completeSession() playVideoElement error callback: re-entrant close() inside onAutoplayBlocked getter
+    //     suppresses onAutoplayBlocked.
+    {
+        const { G3RtcWebRtcManager } = loadRtc();
+        let rejectPlay;
+        const videoEl = {
+            srcObject: null,
+            play: () =>
+                new Promise((_, rej) => {
+                    rejectPlay = rej;
+                }),
+        };
+        const mgr = new G3RtcWebRtcManager(videoEl);
+        mgr.pc = {
+            setRemoteDescription: async () => {},
+            connectionState: "connected",
+            close() {},
+            getSenders: () => [],
+        };
+        mgr.remoteStream = { id: "rs1", getTracks: () => [] };
+        let blockedCalls = 0;
+        let reentered = false;
+        Object.defineProperty(mgr, "onAutoplayBlocked", {
+            configurable: true,
+            get() {
+                if (!reentered) {
+                    reentered = true;
+                    mgr.close();
+                }
+                return () => {
+                    blockedCalls++;
+                };
+            },
+        });
+        await mgr.completeSession("v=0\r\n");
+        rejectPlay({ name: "NotAllowedError" });
+        await settle();
+        assert.equal(reentered, true);
+        assert.equal(blockedCalls, 0);
+    }
+
+    // 2b. completeSession() playVideoElement error callback: re-entrant close() inside err.name getter
+    //     suppresses onAutoplayBlocked before reading this.onAutoplayBlocked.
+    {
+        const { G3RtcWebRtcManager } = loadRtc();
+        let rejectPlay;
+        const videoEl = {
+            srcObject: null,
+            play: () =>
+                new Promise((_, rej) => {
+                    rejectPlay = rej;
+                }),
+        };
+        const mgr = new G3RtcWebRtcManager(videoEl);
+        mgr.pc = {
+            setRemoteDescription: async () => {},
+            connectionState: "connected",
+            close() {},
+            getSenders: () => [],
+        };
+        mgr.remoteStream = { id: "rs1", getTracks: () => [] };
+        let getterReads = 0;
+        let blockedCalls = 0;
+        let reentered = false;
+        Object.defineProperty(mgr, "onAutoplayBlocked", {
+            configurable: true,
+            get() {
+                getterReads++;
+                return () => {
+                    blockedCalls++;
+                };
+            },
+        });
+        await mgr.completeSession("v=0\r\n");
+        const err = {};
+        Object.defineProperty(err, "name", {
+            get() {
+                if (!reentered) {
+                    reentered = true;
+                    mgr.close();
+                }
+                return "NotAllowedError";
+            },
+        });
+        rejectPlay(err);
+        await settle();
+        assert.equal(reentered, true);
+        assert.equal(getterReads, 0);
+        assert.equal(blockedCalls, 0);
+    }
+
+    // 2c. runWebRtcTeardownMethod() in completeSession(): throwing stopStatsPolling override that
+    //     re-entrantly starts replacement polling skips prototype stopStatsPolling fallback.
+    {
+        let nextInterval = 20;
+        const clearedIntervals = [];
+        const { G3RtcWebRtcManager } = loadRtc({
+            window: {
+                setInterval: () => ++nextInterval,
+                clearInterval: (id) => clearedIntervals.push(id),
+                setTimeout: () => 1,
+                clearTimeout() {},
+            },
+            setInterval: () => ++nextInterval,
+            clearInterval: (id) => clearedIntervals.push(id),
+        });
+        const mgr = new G3RtcWebRtcManager(null);
+        mgr.pc = {
+            setRemoteDescription: async () => {},
+            connectionState: "failed",
+            close() {},
+            getSenders: () => [],
+        };
+        const origStop = G3RtcWebRtcManager.prototype.stopStatsPolling;
+        let reentered = false;
+        mgr.stopStatsPolling = function () {
+            if (!reentered) {
+                reentered = true;
+                mgr.stopStatsPolling = origStop;
+                mgr.startStatsPolling();
+                throw new Error("stopStatsPolling boom");
+            }
+            return origStop.call(this);
+        };
+        await mgr.completeSession("v=0\r\n");
+        assert.equal(reentered, true);
+        assert.equal(mgr.statsInterval, 21);
+        assert.deepEqual(clearedIntervals, []);
+        mgr.stopStatsPolling();
+        assert.deepEqual(clearedIntervals, [21]);
+    }
+
+    // 2d. runWebRtcTeardownMethod() in completeSession() clearConnectTimer and close() stopStatsPolling:
+    //     throwing override that re-entrantly replaces the session or starts polling skips prototype fallback.
+    {
+        let nextInterval = 30;
+        const clearedIntervals = [];
+        const clearedTimeouts = [];
+        const { G3RtcWebRtcManager } = loadRtc({
+            window: {
+                setInterval: () => ++nextInterval,
+                clearInterval: (id) => clearedIntervals.push(id),
+                setTimeout: () => 41,
+                clearTimeout: (id) => clearedTimeouts.push(id),
+            },
+            setInterval: () => ++nextInterval,
+            clearInterval: (id) => clearedIntervals.push(id),
+            setTimeout: () => 41,
+            clearTimeout: (id) => clearedTimeouts.push(id),
+        });
+        const mgr = new G3RtcWebRtcManager(null);
+        mgr.pc = {
+            setRemoteDescription: async () => {},
+            connectionState: "connecting",
+            close() {},
+            getSenders: () => [],
+        };
+        mgr.connectTimer = 99;
+        const origClear = G3RtcWebRtcManager.prototype.clearConnectTimer;
+        let reenteredClear = false;
+        mgr.clearConnectTimer = function () {
+            if (!reenteredClear) {
+                reenteredClear = true;
+                mgr.clearConnectTimer = origClear;
+                mgr.close();
+                mgr.connectTimer = 100;
+                throw new Error("clearConnectTimer boom");
+            }
+            return origClear.call(this);
+        };
+        await mgr.completeSession("v=0\r\n");
+        assert.equal(reenteredClear, true);
+        assert.equal(mgr.connectTimer, 100);
+        assert.deepEqual(clearedTimeouts, [99]);
+
+        const origStop = G3RtcWebRtcManager.prototype.stopStatsPolling;
+        let reenteredCloseStop = false;
+        mgr.stopStatsPolling = function () {
+            if (!reenteredCloseStop) {
+                reenteredCloseStop = true;
+                mgr.stopStatsPolling = origStop;
+                mgr.startStatsPolling();
+                throw new Error("close stopStatsPolling boom");
+            }
+            return origStop.call(this);
+        };
+        mgr.close({ keepLocalMedia: true });
+        assert.equal(reenteredCloseStop, true);
+        assert.equal(mgr.statsInterval, 31);
+        assert.deepEqual(clearedIntervals, []);
+    }
+});

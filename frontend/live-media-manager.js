@@ -3924,12 +3924,16 @@ function runFrameSourceAttach(source, stream, sendFrames, label) {
 /**
  * Detaches a frame source, falling back to `LiveFrameSource.prototype._detach`
  * if an instance `_detach` getter/override throws or is not a function, without
- * running the prototype implementation twice.
+ * running the prototype implementation twice. When `shouldRun` is provided,
+ * aborts before invoking `_detach`, bumping the fallback counter, or running
+ * the prototype fallback if `shouldRun()` becomes false.
  * @param {LiveFrameSource} source
  * @param {FrameSourceDetachOutcome | null} [outcome]
+ * @param {(() => boolean) | null} [shouldRun]
  * @returns {boolean}
  */
-function runFrameSourceDetach(source, outcome = null) {
+function runFrameSourceDetach(source, outcome = null, shouldRun = null) {
+    if (shouldRun && !shouldRun()) return false;
     const fallback = LiveFrameSource.prototype._detach;
     const beforeDetachCount = frameSourceDetachCounts.get(source) || 0;
     /** @type {unknown} */
@@ -3941,16 +3945,18 @@ function runFrameSourceDetach(source, outcome = null) {
     try {
         try {
             const method = /** @type {any} */ (source)._detach;
+            if (shouldRun && !shouldRun()) return false;
             if (typeof method !== "function") {
                 throw new TypeError("_detach is not a function");
             }
             called = method;
             method.call(source);
-            if ((frameSourceDetachCounts.get(source) || 0) === beforeDetachCount) {
+            if ((!shouldRun || shouldRun()) && (frameSourceDetachCounts.get(source) || 0) === beforeDetachCount) {
                 frameSourceDetachCounts.set(source, beforeDetachCount + 1);
             }
             return true;
         } catch {
+            if (shouldRun && !shouldRun()) return false;
             if (called !== fallback && typeof fallback === "function") {
                 try {
                     fallback.call(source);
@@ -4008,6 +4014,9 @@ class LiveFrameSource {
      *     or if the source was detached or replaced during attachment.
      */
     _attach(stream, sendFrames) {
+        const initialAttachCount = frameSourceAttachCounts.get(this) || 0;
+        const initialDetachCount = frameSourceDetachCounts.get(this) || 0;
+        const initialStopCount = frameSourceStopCounts.get(this) || 0;
         let videoTracks;
         let endedTrack;
         try {
@@ -4018,17 +4027,41 @@ class LiveFrameSource {
             throw error;
         }
         if (endedTrack) {
-            runFrameSourceDetach(this);
+            const isSupersededBeforeEnded = () =>
+                (frameSourceAttachCounts.get(this) || 0) !== initialAttachCount ||
+                (frameSourceStopCounts.get(this) || 0) !== initialStopCount;
+            if (
+                !isSupersededBeforeEnded() &&
+                (frameSourceDetachCounts.get(this) || 0) === initialDetachCount
+            ) {
+                runFrameSourceDetach(
+                    this,
+                    null,
+                    () =>
+                        !isSupersededBeforeEnded() &&
+                        (frameSourceDetachCounts.get(this) || 0) === initialDetachCount
+                );
+            }
+            const detachCountAfterEnded = frameSourceDetachCounts.get(this) || 0;
             stopStreamTracks(stream, "video");
-            invokeMediaCallback(this, "onEnded", endedTrack);
+            invokeMediaCallbackIf(
+                this,
+                "onEnded",
+                () =>
+                    !isSupersededBeforeEnded() &&
+                    (frameSourceDetachCounts.get(this) || 0) === detachCountAfterEnded,
+                endedTrack
+            );
             return false;
         }
         const attachCount = (frameSourceAttachCounts.get(this) || 0) + 1;
         frameSourceAttachCounts.set(this, attachCount);
         const detachCount = frameSourceDetachCounts.get(this) || 0;
+        const stopCount = frameSourceStopCounts.get(this) || 0;
         const isSupersededOrDetached = () =>
             (frameSourceDetachCounts.get(this) || 0) !== detachCount ||
-            (frameSourceAttachCounts.get(this) || 0) !== attachCount;
+            (frameSourceAttachCounts.get(this) || 0) !== attachCount ||
+            (frameSourceStopCounts.get(this) || 0) !== stopCount;
         /** @type {{ source: LiveFrameSource, stoppedStreams: Set<unknown>, clearedPreviews: Map<unknown, Set<unknown>> }} */
         const attachRecord = { source: this, stoppedStreams: new Set(), clearedPreviews: new Map() };
         activeFrameSourceAttaches.push(attachRecord);
@@ -4082,9 +4115,24 @@ class LiveFrameSource {
                 }
             }
             onTrackEnded(videoTracks, (track) => {
-                if (isSupersededOrDetached() || readTeardownField(() => this.stream) !== stream) return; // Already replaced or stopped.
-                runFrameSourceDetach(this);
-                invokeMediaCallback(this, "onEnded", track);
+                if (
+                    isSupersededOrDetached() ||
+                    readTeardownField(() => this.stream) !== stream ||
+                    isSupersededOrDetached()
+                ) {
+                    return; // Already replaced or stopped.
+                }
+                runFrameSourceDetach(this, null, () => !isSupersededOrDetached());
+                const detachCountAfterEnded = frameSourceDetachCounts.get(this) || 0;
+                invokeMediaCallbackIf(
+                    this,
+                    "onEnded",
+                    () =>
+                        (frameSourceAttachCounts.get(this) || 0) === attachCount &&
+                        (frameSourceDetachCounts.get(this) || 0) === detachCountAfterEnded &&
+                        (frameSourceStopCounts.get(this) || 0) === stopCount,
+                    track
+                );
             });
             if (isSupersededOrDetached()) {
                 cleanupSuperseded();
@@ -4092,7 +4140,7 @@ class LiveFrameSource {
             }
             const streamStateAfterAttach = readOwnedFieldState(() => this.stream, stream);
             if (streamStateAfterAttach === "empty") {
-                runFrameSourceDetach(this);
+                runFrameSourceDetach(this, null, () => !isSupersededOrDetached());
                 cleanupSuperseded();
                 return false;
             }
@@ -4118,16 +4166,26 @@ class LiveFrameSource {
             const outcome = { protoRan: false, stoppedStream: null, clearedPreview: null };
             let stoppedByDetach = false;
             if (shouldDetach) {
-                const detached = runFrameSourceDetach(this, outcome);
-                if (!detached) {
+                const detachCountInCatch = frameSourceDetachCounts.get(this) || 0;
+                const stopCountInCatch = frameSourceStopCounts.get(this) || 0;
+                const isCatchDetachOwned = () =>
+                    (frameSourceAttachCounts.get(this) || 0) === attachCount &&
+                    (frameSourceDetachCounts.get(this) || 0) === detachCountInCatch &&
+                    (frameSourceStopCounts.get(this) || 0) === stopCountInCatch;
+                const detached = runFrameSourceDetach(this, outcome, isCatchDetachOwned);
+                if (!detached && isCatchDetachOwned()) {
                     const interval = readTeardownField(() => /** @type {unknown} */ (this.interval));
-                    writeTeardownField(() => {
-                        this.interval = null;
-                    });
+                    if (isCatchDetachOwned()) {
+                        writeTeardownField(() => {
+                            this.interval = null;
+                        });
+                    }
                     clearIntervalQuietly(interval);
-                    writeTeardownField(() => {
-                        this.stream = null;
-                    });
+                    if (isCatchDetachOwned()) {
+                        writeTeardownField(() => {
+                            this.stream = null;
+                        });
+                    }
                 }
                 stoppedByDetach = outcome.protoRan
                     ? outcome.stoppedStream === stream
@@ -4140,7 +4198,9 @@ class LiveFrameSource {
                 const previewClearedByDetach = Boolean(
                     attachRecord.clearedPreviews.get(stream)?.has(previewVideoElement)
                 );
-                clearPreviewSrcObject(previewVideoElement, stream, !streamReplaced && !previewClearedByDetach);
+                const replacedAfterDetach =
+                    streamReplaced || (frameSourceAttachCounts.get(this) || 0) !== attachCount;
+                clearPreviewSrcObject(previewVideoElement, stream, !replacedAfterDetach && !previewClearedByDetach);
             }
             if (!stoppedByDetach && !attachRecord.stoppedStreams.has(stream)) {
                 stopStreamTracks(stream, "video");
@@ -4483,11 +4543,21 @@ class LiveVideoManager extends LiveFrameSource {
     }
 
     stopWebcam() {
-        frameSourceStopCounts.set(this, (frameSourceStopCounts.get(this) || 0) + 1);
+        const stopCount = (frameSourceStopCounts.get(this) || 0) + 1;
+        frameSourceStopCounts.set(this, stopCount);
+        const attachCount = frameSourceAttachCounts.get(this) || 0;
+        const detachCount = frameSourceDetachCounts.get(this) || 0;
         writeTeardownField(() => {
             this.generation++;
         });
-        runFrameSourceDetach(this);
+        runFrameSourceDetach(
+            this,
+            null,
+            () =>
+                (frameSourceStopCounts.get(this) || 0) === stopCount &&
+                (frameSourceAttachCounts.get(this) || 0) === attachCount &&
+                (frameSourceDetachCounts.get(this) || 0) === detachCount
+        );
     }
 }
 
@@ -4598,11 +4668,21 @@ class LiveScreenManager extends LiveFrameSource {
     }
 
     stopCapture() {
-        frameSourceStopCounts.set(this, (frameSourceStopCounts.get(this) || 0) + 1);
+        const stopCount = (frameSourceStopCounts.get(this) || 0) + 1;
+        frameSourceStopCounts.set(this, stopCount);
+        const attachCount = frameSourceAttachCounts.get(this) || 0;
+        const detachCount = frameSourceDetachCounts.get(this) || 0;
         writeTeardownField(() => {
             this.generation++; // Abandons a startCapture() still in the picker.
         });
-        runFrameSourceDetach(this);
+        runFrameSourceDetach(
+            this,
+            null,
+            () =>
+                (frameSourceStopCounts.get(this) || 0) === stopCount &&
+                (frameSourceAttachCounts.get(this) || 0) === attachCount &&
+                (frameSourceDetachCounts.get(this) || 0) === detachCount
+        );
     }
 }
 
@@ -4683,37 +4763,9 @@ function parseByteLimit(value, fallback) {
 /**
  * Reads and invokes an optional manager callback property on `receiver`,
  * logging and suppressing throwing getters, synchronous throws, or rejected
- * promises so media playback continues cleanly if a handler fails.
- * @param {object} receiver
- * @param {string} propertyName
- * @param {...*} args
- */
-function invokeMediaCallback(receiver, propertyName, ...args) {
-    let handled = false;
-    /** @param {unknown} error */
-    const logOnce = (error) => {
-        if (handled) return;
-        handled = true;
-        console.error(`Error in ${propertyName} callback:`, error);
-    };
-    try {
-        const callback = /** @type {Record<string, unknown>} */ (receiver)[propertyName];
-        if (typeof callback !== "function") return;
-        const result = callback.apply(receiver, args);
-        if (result && (typeof result === "object" || typeof result === "function")) {
-            const then = /** @type {{then?: unknown}} */ (result).then;
-            if (typeof then === "function") {
-                then.call(result, undefined, logOnce);
-            }
-        }
-    } catch (error) {
-        logOnce(error);
-    }
-}
-
-/**
- * Like `invokeMediaCallback()`, but aborts before invoking the callback if
- * `shouldRun()` becomes false before or while reading `receiver[propertyName]`.
+ * promises so media playback continues cleanly if a handler fails. Aborts
+ * before invoking the callback if `shouldRun()` becomes false before or while
+ * reading `receiver[propertyName]`.
  * @param {object} receiver
  * @param {string} propertyName
  * @param {() => boolean} shouldRun
@@ -6577,14 +6629,17 @@ const g3RtcTeardownCounters = {
  * Runs a G3RtcWebRtcManager teardown or failure helper in isolation, falling
  * back to the prototype method if the property getter throws, is not a
  * function, or throws during execution (without double-running when the
- * prototype itself ran).
+ * prototype itself ran). When `options.shouldRun` is provided, aborts before
+ * invoking the method, bumping the fallback counter, or running the prototype
+ * fallback if `shouldRun()` becomes false.
  * @param {G3RtcWebRtcManager} manager
  * @param {"close" | "stopStatsPolling" | "clearConnectTimer" | "_failConnection" | "stopMicrophone" | "detachVideoStream" | "_clearSenderTrack"} methodName
- * @param {{ args?: any[], warnLabel?: string }} [options]
+ * @param {{ args?: any[], warnLabel?: string, shouldRun?: (() => boolean) | null }} [options]
  * @returns {boolean}
  */
 function runWebRtcTeardownMethod(manager, methodName, options = {}) {
-    const { args = [], warnLabel } = options;
+    const { args = [], warnLabel, shouldRun = null } = options;
+    if (shouldRun && !shouldRun()) return false;
     const fallback = /** @type {(...a: any[]) => any} */ (G3RtcWebRtcManager.prototype[methodName]);
     const counterMap = Object.prototype.hasOwnProperty.call(g3RtcTeardownCounters, methodName)
         ? g3RtcTeardownCounters[methodName]
@@ -6594,16 +6649,27 @@ function runWebRtcTeardownMethod(manager, methodName, options = {}) {
     let called = null;
     try {
         const method = /** @type {unknown} */ (manager[methodName]);
+        if (shouldRun && !shouldRun()) return false;
         if (typeof method !== "function") {
             throw new TypeError(`${methodName} is not a function`);
         }
         called = method;
         /** @type {(...a: any[]) => any} */ (method).apply(manager, args);
-        if (counterMap && (counterMap.get(manager) || 0) === beforeCount) {
+        if (
+            (!shouldRun || shouldRun()) &&
+            counterMap &&
+            (counterMap.get(manager) || 0) === beforeCount
+        ) {
             counterMap.set(manager, beforeCount + 1);
         }
         return true;
     } catch (error) {
+        if (shouldRun && !shouldRun()) {
+            if (called !== null && warnLabel) {
+                console.warn(warnLabel, error);
+            }
+            return false;
+        }
         if (warnLabel) {
             console.warn(warnLabel, error);
         }
@@ -6723,7 +6789,14 @@ class G3RtcWebRtcManager {
     async initiateSession(options = {}) {
         const wantsVideo = readBooleanOption(options, "wantsVideo", true);
         // Session resumption renegotiates; keep sending the same mic and camera.
-        runWebRtcTeardownMethod(this, "close", { args: [{ keepLocalMedia: true }] });
+        const closeCountBeforeEntry = g3RtcCloseCounts.get(this) || 0;
+        const initiateCountBeforeEntry = g3RtcInitiateCounts.get(this) || 0;
+        runWebRtcTeardownMethod(this, "close", {
+            args: [{ keepLocalMedia: true }],
+            shouldRun: () =>
+                (g3RtcCloseCounts.get(this) || 0) === closeCountBeforeEntry &&
+                (g3RtcInitiateCounts.get(this) || 0) === initiateCountBeforeEntry,
+        });
 
         const closeCount = g3RtcCloseCounts.get(this) || 0;
         const initiateCount = (g3RtcInitiateCounts.get(this) || 0) + 1;
@@ -6798,9 +6871,17 @@ class G3RtcWebRtcManager {
                 if (isSuperseded() || readTeardownField(() => this.pc) !== pc) return; // A newer session replaced this one.
                 if (state === "failed") {
                     failed = true;
-                    runWebRtcTeardownMethod(this, "clearConnectTimer");
+                    const connectTimerArmCount = g3RtcConnectTimerArmCounts.get(this) || 0;
+                    const connectTimerClearCount = g3RtcConnectTimerClearCounts.get(this) || 0;
+                    runWebRtcTeardownMethod(this, "clearConnectTimer", {
+                        shouldRun: () =>
+                            !isSuperseded() &&
+                            (g3RtcConnectTimerArmCounts.get(this) || 0) === connectTimerArmCount &&
+                            (g3RtcConnectTimerClearCounts.get(this) || 0) === connectTimerClearCount,
+                    });
                     runWebRtcTeardownMethod(this, "_failConnection", {
                         warnLabel: "[WebRTC] connectionState failure handler error:",
+                        shouldRun: () => !isSuperseded(),
                     });
                     return;
                 }
@@ -6812,7 +6893,14 @@ class G3RtcWebRtcManager {
                     // The connect timeout only covers getting connected. A later
                     // drop shows as "disconnected", which can recover, and then
                     // "failed" if it doesn't.
-                    runWebRtcTeardownMethod(this, "clearConnectTimer");
+                    const connectTimerArmCount = g3RtcConnectTimerArmCounts.get(this) || 0;
+                    const connectTimerClearCount = g3RtcConnectTimerClearCounts.get(this) || 0;
+                    runWebRtcTeardownMethod(this, "clearConnectTimer", {
+                        shouldRun: () =>
+                            !isSuperseded() &&
+                            (g3RtcConnectTimerArmCounts.get(this) || 0) === connectTimerArmCount &&
+                            (g3RtcConnectTimerClearCounts.get(this) || 0) === connectTimerClearCount,
+                    });
                 }
             };
             ensureOpen();
@@ -7013,6 +7101,7 @@ class G3RtcWebRtcManager {
                 }
                 pcClosedByClose = runWebRtcTeardownMethod(this, "close", {
                     args: [{ keepLocalMedia: true, markClosed: !failed }],
+                    shouldRun: () => !isSuperseded(),
                 });
                 if (pcClosedByClose) {
                     if (createdDataChannel && dataChannelAssigned && !closeWillSeeDataChannel) {
@@ -7021,9 +7110,16 @@ class G3RtcWebRtcManager {
                     if (!closeWillSeePc) {
                         closeResourceOnce(pc);
                     }
+                } else if (isSuperseded()) {
+                    if (createdDataChannel && dataChannelAssigned) {
+                        clearOwnedField("dataChannel", createdDataChannel);
+                        closeResourceOnce(createdDataChannel);
+                    }
+                    clearOwnedField("pc", pc);
+                    closeResourceOnce(pc);
                 }
             }
-            if (ownsPc && !pcClosedByClose) {
+            if (ownsPc && !pcClosedByClose && !isSuperseded()) {
                 if (createdDataChannel && dataChannelAssigned) {
                     let stillOwnsDataChannel = true;
                     let clearDataChannelField = true;
@@ -7268,13 +7364,16 @@ class G3RtcWebRtcManager {
         }
         const closeCount = g3RtcCloseCounts.get(this) || 0;
         const initiateCount = g3RtcInitiateCounts.get(this) || 0;
+        const isSessionOwned = () =>
+            (g3RtcCloseCounts.get(this) || 0) === closeCount &&
+            (g3RtcInitiateCounts.get(this) || 0) === initiateCount;
         await pc.setRemoteDescription({
             type: "answer",
             sdp: G3RtcWebRtcManager.fixAnswerSdp(answerSdp),
         });
         // close() (e.g. Disconnect) or a newer session ran meanwhile; don't
         // start polling or a connect timer for a connection that's gone.
-        if ((g3RtcCloseCounts.get(this) || 0) !== closeCount || this.pc !== pc) return;
+        if (!isSessionOwned() || this.pc !== pc) return;
 
         /** @type {HTMLVideoElement | null} */
         let videoEl = null;
@@ -7296,7 +7395,7 @@ class G3RtcWebRtcManager {
                 console.warn("[WebRTC] Error reading remoteStream:", error);
             }
         }
-        if ((g3RtcCloseCounts.get(this) || 0) !== closeCount || this.pc !== pc) return;
+        if (!isSessionOwned() || this.pc !== pc) return;
         if (videoEl && remoteStream) {
             try {
                 // Not `src = ""`, which makes Firefox try to load the page as media.
@@ -7307,7 +7406,7 @@ class G3RtcWebRtcManager {
             } catch (error) {
                 console.warn("[WebRTC] Error removing video src attribute:", error);
             }
-            if ((g3RtcCloseCounts.get(this) || 0) !== closeCount || this.pc !== pc) return;
+            if (!isSessionOwned() || this.pc !== pc) return;
             let attachedStream = false;
             try {
                 videoEl.srcObject = remoteStream;
@@ -7315,54 +7414,64 @@ class G3RtcWebRtcManager {
             } catch (error) {
                 console.warn("[WebRTC] Error setting video srcObject:", error);
             }
-            if ((g3RtcCloseCounts.get(this) || 0) !== closeCount || this.pc !== pc) return;
+            if (!isSessionOwned() || this.pc !== pc) return;
             if (attachedStream) {
                 // Leave `muted` alone: Connect unmutes in its click (script.js),
                 // and a resume renegotiates, so unmuting here would undo a mute
                 // the user set from the player's controls.
                 playVideoElement(videoEl, (err) => {
-                    if (
-                        (g3RtcCloseCounts.get(this) || 0) !== closeCount ||
-                        readTeardownField(() => this.pc) !== pc
-                    ) {
+                    if (!isSessionOwned() || readTeardownField(() => this.pc) !== pc || !isSessionOwned()) {
                         return;
                     }
                     console.warn("[WebRTC] Auto-play warning on video_player:", err);
-                    if (mediaErrorName(err) === "NotAllowedError") {
-                        invokeMediaCallback(this, "onAutoplayBlocked");
+                    if (mediaErrorName(err) === "NotAllowedError" && isSessionOwned()) {
+                        invokeMediaCallbackIf(this, "onAutoplayBlocked", isSessionOwned);
                     }
                 });
                 // A synchronous videoEl.play() throw can invoke onAutoplayBlocked
                 // synchronously, which may close() or replace this session.
-                if ((g3RtcCloseCounts.get(this) || 0) !== closeCount || this.pc !== pc) return;
+                if (!isSessionOwned() || this.pc !== pc) return;
             }
         }
+        const stopOwnedStatsPolling = () => {
+            const statsStartCount = g3RtcStatsStartCounts.get(this) || 0;
+            const statsStopCount = g3RtcStatsStopCounts.get(this) || 0;
+            return runWebRtcTeardownMethod(this, "stopStatsPolling", {
+                shouldRun: () =>
+                    isSessionOwned() &&
+                    (g3RtcStatsStartCounts.get(this) || 0) === statsStartCount &&
+                    (g3RtcStatsStopCounts.get(this) || 0) === statsStopCount,
+            });
+        };
+        const clearOwnedConnectTimer = () => {
+            const connectTimerArmCount = g3RtcConnectTimerArmCounts.get(this) || 0;
+            const connectTimerClearCount = g3RtcConnectTimerClearCounts.get(this) || 0;
+            return runWebRtcTeardownMethod(this, "clearConnectTimer", {
+                shouldRun: () =>
+                    isSessionOwned() &&
+                    (g3RtcConnectTimerArmCounts.get(this) || 0) === connectTimerArmCount &&
+                    (g3RtcConnectTimerClearCounts.get(this) || 0) === connectTimerClearCount,
+            });
+        };
         let connectionState;
         try {
             connectionState = pc.connectionState ?? null;
         } catch (error) {
             console.warn("[WebRTC] Error reading connectionState:", error);
-            const stillOwnedSession = () =>
-                (g3RtcCloseCounts.get(this) || 0) === closeCount &&
-                (g3RtcInitiateCounts.get(this) || 0) === initiateCount &&
-                readTeardownField(() => this.pc) === pc;
+            const stillOwnedSession = () => isSessionOwned() && readTeardownField(() => this.pc) === pc && isSessionOwned();
             if (stillOwnedSession()) {
-                runWebRtcTeardownMethod(this, "stopStatsPolling");
+                stopOwnedStatsPolling();
             }
             if (stillOwnedSession()) {
-                runWebRtcTeardownMethod(this, "clearConnectTimer");
+                clearOwnedConnectTimer();
             }
             return;
         }
-        if ((g3RtcCloseCounts.get(this) || 0) !== closeCount || this.pc !== pc) return;
+        if (!isSessionOwned() || this.pc !== pc) return;
         if (connectionState === "failed" || connectionState === "closed") {
-            runWebRtcTeardownMethod(this, "stopStatsPolling");
-            if (
-                (g3RtcCloseCounts.get(this) || 0) === closeCount &&
-                (g3RtcInitiateCounts.get(this) || 0) === initiateCount &&
-                readTeardownField(() => this.pc) === pc
-            ) {
-                runWebRtcTeardownMethod(this, "clearConnectTimer");
+            stopOwnedStatsPolling();
+            if (isSessionOwned() && readTeardownField(() => this.pc) === pc && isSessionOwned()) {
+                clearOwnedConnectTimer();
             }
             return;
         }
@@ -7370,12 +7479,8 @@ class G3RtcWebRtcManager {
         // without ever reaching "failed", so give up after a timeout. Cleared
         // once connected (see onconnectionstatechange above), and skipped if
         // the connection already connected or ended during setRemoteDescription.
-        runWebRtcTeardownMethod(this, "clearConnectTimer");
-        if (
-            (g3RtcCloseCounts.get(this) || 0) !== closeCount ||
-            (g3RtcInitiateCounts.get(this) || 0) !== initiateCount ||
-            this.pc !== pc
-        ) {
+        clearOwnedConnectTimer();
+        if (!isSessionOwned() || this.pc !== pc) {
             return;
         }
         const statsStartCountBeforeStart = g3RtcStatsStartCounts.get(this) || 0;
@@ -7386,11 +7491,7 @@ class G3RtcWebRtcManager {
         } catch (error) {
             console.warn("[WebRTC] Could not start stats polling:", error);
         }
-        if (
-            (g3RtcCloseCounts.get(this) || 0) !== closeCount ||
-            (g3RtcInitiateCounts.get(this) || 0) !== initiateCount ||
-            this.pc !== pc
-        ) {
+        if (!isSessionOwned() || this.pc !== pc) {
             return;
         }
         let statsPollingInvoked = false;
@@ -7422,13 +7523,9 @@ class G3RtcWebRtcManager {
         };
 
         try {
-            if (
-                (g3RtcCloseCounts.get(this) || 0) !== closeCount ||
-                (g3RtcInitiateCounts.get(this) || 0) !== initiateCount ||
-                this.pc !== pc
-            ) {
+            if (!isSessionOwned() || this.pc !== pc) {
                 if (shouldStopOwnedStats()) {
-                    runWebRtcTeardownMethod(this, "stopStatsPolling");
+                    runWebRtcTeardownMethod(this, "stopStatsPolling", { shouldRun: shouldStopOwnedStats });
                 }
                 return;
             }
@@ -7436,13 +7533,9 @@ class G3RtcWebRtcManager {
             const armCount = (g3RtcConnectTimerArmCounts.get(this) || 0) + 1;
             g3RtcConnectTimerArmCounts.set(this, armCount);
             if (connectionState !== "connected" && !this.hasConnected) {
-                if (
-                    (g3RtcCloseCounts.get(this) || 0) !== closeCount ||
-                    (g3RtcInitiateCounts.get(this) || 0) !== initiateCount ||
-                    this.pc !== pc
-                ) {
+                if (!isSessionOwned() || this.pc !== pc) {
                     if (shouldStopOwnedStats()) {
-                        runWebRtcTeardownMethod(this, "stopStatsPolling");
+                        runWebRtcTeardownMethod(this, "stopStatsPolling", { shouldRun: shouldStopOwnedStats });
                     }
                     return;
                 }
@@ -7551,6 +7644,7 @@ class G3RtcWebRtcManager {
                         console.warn("[WebRTC] Not connected after", WEBRTC_CONNECT_TIMEOUT_MS, "ms");
                         runWebRtcTeardownMethod(this, "_failConnection", {
                             warnLabel: "[WebRTC] connect timeout failure handler error:",
+                            shouldRun: () => !isTimerSuperseded(),
                         });
                     }, WEBRTC_CONNECT_TIMEOUT_MS);
                     if (connectTimerFired || !isStillOwned()) {
@@ -7559,7 +7653,7 @@ class G3RtcWebRtcManager {
                             clearTimeoutQuietly(timer);
                         }
                         if (shouldStopOwnedStats() && !pcStillMatches()) {
-                            runWebRtcTeardownMethod(this, "stopStatsPolling");
+                            runWebRtcTeardownMethod(this, "stopStatsPolling", { shouldRun: shouldStopOwnedStats });
                         }
                         return;
                     }
@@ -7573,7 +7667,7 @@ class G3RtcWebRtcManager {
                     if (!isStillOwned()) {
                         rollbackConnectTimer(timer);
                         if (shouldStopOwnedStats() && !pcStillMatches()) {
-                            runWebRtcTeardownMethod(this, "stopStatsPolling");
+                            runWebRtcTeardownMethod(this, "stopStatsPolling", { shouldRun: shouldStopOwnedStats });
                         }
                     }
                 } finally {
@@ -7583,7 +7677,7 @@ class G3RtcWebRtcManager {
             }
         } catch (error) {
             if (shouldStopOwnedStats()) {
-                runWebRtcTeardownMethod(this, "stopStatsPolling");
+                runWebRtcTeardownMethod(this, "stopStatsPolling", { shouldRun: shouldStopOwnedStats });
             }
             throw error;
         }
@@ -7591,7 +7685,13 @@ class G3RtcWebRtcManager {
 
     /** @param {string | null} [deviceId] - The microphone to use; null for the default. */
     async startMicrophone(deviceId = null) {
-        runWebRtcTeardownMethod(this, "stopMicrophone");
+        const micStartCountBeforeEntry = g3RtcMicStartCounts.get(this) || 0;
+        const micStopCountBeforeEntry = g3RtcMicStopCounts.get(this) || 0;
+        runWebRtcTeardownMethod(this, "stopMicrophone", {
+            shouldRun: () =>
+                (g3RtcMicStartCounts.get(this) || 0) === micStartCountBeforeEntry &&
+                (g3RtcMicStopCounts.get(this) || 0) === micStopCountBeforeEntry,
+        });
         const stopCount = g3RtcMicStopCounts.get(this) || 0;
         const micStartCount = (g3RtcMicStartCounts.get(this) || 0) + 1;
         g3RtcMicStartCounts.set(this, micStartCount);
@@ -7832,6 +7932,18 @@ class G3RtcWebRtcManager {
                     throw error;
                 }
                 if (audioSender) {
+                    const clearOwnedAudioSender = () => {
+                        const micStartCountAtClear = g3RtcMicStartCounts.get(this) || 0;
+                        const closeCountAtClear = g3RtcCloseCounts.get(this) || 0;
+                        const initiateCountAtClear = g3RtcInitiateCounts.get(this) || 0;
+                        runWebRtcTeardownMethod(this, "_clearSenderTrack", {
+                            args: [audioSender],
+                            shouldRun: () =>
+                                (g3RtcMicStartCounts.get(this) || 0) === micStartCountAtClear &&
+                                (g3RtcCloseCounts.get(this) || 0) === closeCountAtClear &&
+                                (g3RtcInitiateCounts.get(this) || 0) === initiateCountAtClear,
+                        });
+                    };
                     let postReplaceGeneration;
                     try {
                         postReplaceGeneration = this.micGeneration;
@@ -7840,7 +7952,7 @@ class G3RtcWebRtcManager {
                             releaseIfStillOwned() &&
                             readTeardownField(() => this.audioSender) === audioSender
                         ) {
-                            runWebRtcTeardownMethod(this, "_clearSenderTrack", { args: [audioSender] });
+                            clearOwnedAudioSender();
                         }
                         throw error;
                     }
@@ -7849,7 +7961,7 @@ class G3RtcWebRtcManager {
                             releaseIfStillOwned() &&
                             readTeardownField(() => this.audioSender) === audioSender
                         ) {
-                            runWebRtcTeardownMethod(this, "_clearSenderTrack", { args: [audioSender] });
+                            clearOwnedAudioSender();
                         }
                         if (isStopped() || isSupersededByNewerStart()) {
                             stopStreamOnce();
@@ -7997,7 +8109,15 @@ class G3RtcWebRtcManager {
         if (isSuperseded()) return;
         const audioSender = readTeardownField(() => this.audioSender);
         if (isSuperseded()) return;
-        runWebRtcTeardownMethod(this, "_clearSenderTrack", { args: [audioSender] });
+        const closeCountAtClear = g3RtcCloseCounts.get(this) || 0;
+        const initiateCountAtClear = g3RtcInitiateCounts.get(this) || 0;
+        runWebRtcTeardownMethod(this, "_clearSenderTrack", {
+            args: [audioSender],
+            shouldRun: () =>
+                !isSuperseded() &&
+                (g3RtcCloseCounts.get(this) || 0) === closeCountAtClear &&
+                (g3RtcInitiateCounts.get(this) || 0) === initiateCountAtClear,
+        });
     }
 
     async attachVideoStream(stream) {
@@ -8143,6 +8263,18 @@ class G3RtcWebRtcManager {
             throw error;
         }
         if (videoSender) {
+            const clearOwnedVideoSender = () => {
+                const videoAttachCountAtClear = g3RtcVideoAttachCounts.get(this) || 0;
+                const closeCountAtClear = g3RtcCloseCounts.get(this) || 0;
+                const initiateCountAtClear = g3RtcInitiateCounts.get(this) || 0;
+                runWebRtcTeardownMethod(this, "_clearSenderTrack", {
+                    args: [videoSender],
+                    shouldRun: () =>
+                        (g3RtcVideoAttachCounts.get(this) || 0) === videoAttachCountAtClear &&
+                        (g3RtcCloseCounts.get(this) || 0) === closeCountAtClear &&
+                        (g3RtcInitiateCounts.get(this) || 0) === initiateCountAtClear,
+                });
+            };
             let postReplaceGeneration;
             try {
                 postReplaceGeneration = this.videoGeneration;
@@ -8151,7 +8283,7 @@ class G3RtcWebRtcManager {
                     releaseIfStillOwned() &&
                     readTeardownField(() => this.videoSender) === videoSender
                 ) {
-                    runWebRtcTeardownMethod(this, "_clearSenderTrack", { args: [videoSender] });
+                    clearOwnedVideoSender();
                 }
                 throw error;
             }
@@ -8160,7 +8292,7 @@ class G3RtcWebRtcManager {
                     releaseIfStillOwned() &&
                     readTeardownField(() => this.videoSender) === videoSender
                 ) {
-                    runWebRtcTeardownMethod(this, "_clearSenderTrack", { args: [videoSender] });
+                    clearOwnedVideoSender();
                 }
                 return;
             }
@@ -8184,11 +8316,29 @@ class G3RtcWebRtcManager {
         if (isSuperseded()) return;
         const videoSender = readTeardownField(() => this.videoSender);
         if (isSuperseded()) return;
-        runWebRtcTeardownMethod(this, "_clearSenderTrack", { args: [videoSender] });
+        const closeCountAtClear = g3RtcCloseCounts.get(this) || 0;
+        const initiateCountAtClear = g3RtcInitiateCounts.get(this) || 0;
+        runWebRtcTeardownMethod(this, "_clearSenderTrack", {
+            args: [videoSender],
+            shouldRun: () =>
+                !isSuperseded() &&
+                (g3RtcCloseCounts.get(this) || 0) === closeCountAtClear &&
+                (g3RtcInitiateCounts.get(this) || 0) === initiateCountAtClear,
+        });
     }
 
     startStatsPolling() {
-        runWebRtcTeardownMethod(this, "stopStatsPolling");
+        const statsStartCountBeforeEntry = g3RtcStatsStartCounts.get(this) || 0;
+        const statsStopCountBeforeEntry = g3RtcStatsStopCounts.get(this) || 0;
+        const closeCountBeforeEntry = g3RtcCloseCounts.get(this) || 0;
+        const initiateCountBeforeEntry = g3RtcInitiateCounts.get(this) || 0;
+        runWebRtcTeardownMethod(this, "stopStatsPolling", {
+            shouldRun: () =>
+                (g3RtcStatsStartCounts.get(this) || 0) === statsStartCountBeforeEntry &&
+                (g3RtcStatsStopCounts.get(this) || 0) === statsStopCountBeforeEntry &&
+                (g3RtcCloseCounts.get(this) || 0) === closeCountBeforeEntry &&
+                (g3RtcInitiateCounts.get(this) || 0) === initiateCountBeforeEntry,
+        });
         const closeCount = g3RtcCloseCounts.get(this) || 0;
         const stopCount = g3RtcStatsStopCounts.get(this) || 0;
         const startCount = (g3RtcStatsStartCounts.get(this) || 0) + 1;
@@ -8554,18 +8704,46 @@ class G3RtcWebRtcManager {
         if (isSuperseded()) return;
         const markClosed = readBooleanOption(options, "markClosed", true);
         if (isSuperseded()) return;
-        runWebRtcTeardownMethod(this, "stopStatsPolling");
+        const statsStartCount = g3RtcStatsStartCounts.get(this) || 0;
+        const statsStopCount = g3RtcStatsStopCounts.get(this) || 0;
+        runWebRtcTeardownMethod(this, "stopStatsPolling", {
+            shouldRun: () =>
+                !isSuperseded() &&
+                (g3RtcStatsStartCounts.get(this) || 0) === statsStartCount &&
+                (g3RtcStatsStopCounts.get(this) || 0) === statsStopCount,
+        });
         if (isSuperseded()) return;
-        runWebRtcTeardownMethod(this, "clearConnectTimer");
+        const connectTimerArmCount = g3RtcConnectTimerArmCounts.get(this) || 0;
+        const connectTimerClearCount = g3RtcConnectTimerClearCounts.get(this) || 0;
+        runWebRtcTeardownMethod(this, "clearConnectTimer", {
+            shouldRun: () =>
+                !isSuperseded() &&
+                (g3RtcConnectTimerArmCounts.get(this) || 0) === connectTimerArmCount &&
+                (g3RtcConnectTimerClearCounts.get(this) || 0) === connectTimerClearCount,
+        });
         if (isSuperseded()) return;
         writeTeardownField(() => {
             this.hasConnected = false;
         });
         if (isSuperseded()) return;
         if (!keepLocalMedia) {
-            runWebRtcTeardownMethod(this, "stopMicrophone");
+            const micStartCount = g3RtcMicStartCounts.get(this) || 0;
+            const micStopCount = g3RtcMicStopCounts.get(this) || 0;
+            runWebRtcTeardownMethod(this, "stopMicrophone", {
+                shouldRun: () =>
+                    !isSuperseded() &&
+                    (g3RtcMicStartCounts.get(this) || 0) === micStartCount &&
+                    (g3RtcMicStopCounts.get(this) || 0) === micStopCount,
+            });
             if (isSuperseded()) return;
-            runWebRtcTeardownMethod(this, "detachVideoStream");
+            const videoAttachCount = g3RtcVideoAttachCounts.get(this) || 0;
+            const videoDetachCount = g3RtcVideoDetachCounts.get(this) || 0;
+            runWebRtcTeardownMethod(this, "detachVideoStream", {
+                shouldRun: () =>
+                    !isSuperseded() &&
+                    (g3RtcVideoAttachCounts.get(this) || 0) === videoAttachCount &&
+                    (g3RtcVideoDetachCounts.get(this) || 0) === videoDetachCount,
+            });
             if (isSuperseded()) return;
         }
         /** @type {RTCDataChannel | null} */
