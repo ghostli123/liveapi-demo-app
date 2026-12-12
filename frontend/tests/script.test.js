@@ -39147,3 +39147,281 @@ test("upload error-modal catch paths and setUserTurnActive() re-check ownership 
         }
     }
 });
+
+test("stopRecording(), handleRecordClick(), showRecordingProcessing(), resetRecordButton(), showUsage(), and markModelResponse() coordinate owned UI updates across re-entrancy", async () => {
+    // 1. 678-F1: stopRecording() preserves synchronous recorder.onstop error-path resetRecordButton().
+    {
+        const devices = fakeRecordingDevices({ deferStop: true });
+        let throwOnBlob = false;
+        function ThrowingBlob(...args) {
+            if (throwOnBlob) throw new Error("Blob construction failed");
+            return new Blob(...args);
+        }
+        const { context, element } = loadApp({
+            ...devices.globals,
+            Blob: ThrowingBlob,
+        });
+        context.openModal();
+        element("newVoiceName").value = "SyncOnStopError";
+        const click = context.handleRecordClick();
+        devices.prompts[0].grant();
+        await click;
+
+        const recorder = context.AppState.mediaRecorder;
+        recorder.ondataavailable({ data: { size: 64 } });
+        throwOnBlob = true;
+        recorder.stop = function () {
+            this.state = "inactive";
+            if (typeof this.onstop === "function") this.onstop();
+        };
+
+        context.stopRecording();
+        await new Promise((resolve) => setImmediate(resolve));
+
+        assert.equal(element("recordButton").disabled, false);
+        assert.equal(element("recordStatus").textContent, "");
+        assert.equal(element("processingSpinner").hidden, true);
+        assert.match(element("dialogMessage").textContent, /Blob construction failed/);
+    }
+
+    // 2. 678-F2: handleRecordClick() #recordStatus write does not overwrite showRecordingProcessing()
+    //    or resetRecordButton() triggered synchronously during getElementById("recordStatus").
+    for (const action of ["stopRecording", "resetRecordButton"]) {
+        const devices = fakeRecordingDevices({ deferStop: true });
+        const { context, element } = loadApp({
+            ...devices.globals,
+            Blob,
+        });
+        const statusEl = element("recordStatus");
+        const origGetById = context.document.getElementById;
+        let triggered = false;
+        context.document.getElementById = function (id) {
+            const el = origGetById.call(this, id);
+            if (id === "recordStatus" && !triggered && context.AppState.isRecording) {
+                triggered = true;
+                if (action === "stopRecording") {
+                    context.stopRecording();
+                } else {
+                    context.resetRecordButton();
+                }
+            }
+            return el;
+        };
+        context.openModal();
+        element("newVoiceName").value = "ReentrantStatus";
+        const click = context.handleRecordClick();
+        devices.prompts[0].grant();
+        await click;
+
+        assert.equal(triggered, true, `handleRecordClick ${action}: triggered`);
+        assert.equal(
+            statusEl.textContent,
+            action === "stopRecording" ? "Processing recorded sample..." : "",
+            `handleRecordClick ${action}: preserved inner #recordStatus`
+        );
+    }
+
+    // 3. 678-F2: showUsage() and markModelResponse() share setOwnedText() ownership with
+    //    AppUI.setText() on #usage-tokens and #response-latency.
+    {
+        const { context, element } = loadApp();
+        const origGetById = context.document.getElementById;
+        let reenteredUsage = false;
+        let reenteredLatency = false;
+        context.document.getElementById = function (id) {
+            const el = origGetById.call(this, id);
+            if (id === "usage-tokens" && !reenteredUsage) {
+                reenteredUsage = true;
+                context.showUsage({ promptTokenCount: 12, totalTokenCount: 34 });
+            } else if (id === "response-latency" && !reenteredLatency) {
+                reenteredLatency = true;
+                context.markUserTurnEnd("text", { force: true });
+                context.markModelResponse("audio");
+            }
+            return el;
+        };
+        context.AppUI.setText("usage-tokens", "--");
+        context.AppUI.setText("response-latency", "--");
+
+        assert.equal(reenteredUsage, true);
+        assert.equal(element("usage-tokens").textContent, "12 in / 34 total");
+        assert.equal(reenteredLatency, true);
+        assert.match(element("response-latency").textContent, /ms after text \(to audio\)$/);
+    }
+});
+
+test("handleRecordClick(), startCameraCapture(), startScreenCapture(), turnBtnClick(), newUserMessage(), and connectBtnClick() guard re-entrant supersession across attempt throws, sendTextMessage, disconnect, and onConnectionStarted", async () => {
+    // 1. 678-F3a: handleRecordClick() suppresses stale modal when throwing recordingAttempt
+    //    setter closes modal, while still reporting a plain frozen AppState failure.
+    {
+        const devices = fakeRecordingDevices({ deferStop: true });
+        const { context, element } = loadApp({ ...devices.globals, Blob });
+        const modals = [];
+        context.AppUI.showModal = (msg) => modals.push(msg);
+        context.openModal();
+        element("newVoiceName").value = "SupersededThrow";
+        Object.defineProperty(context.AppState, "recordingAttempt", {
+            configurable: true,
+            get() {
+                return 0;
+            },
+            set() {
+                context.closeModal();
+                throw new Error("recordingAttempt setter threw");
+            },
+        });
+        await context.handleRecordClick();
+        assert.deepEqual(modals, []);
+    }
+
+    // 2. 678-F3b: startCameraCapture() and startScreenCapture() suppress stale modals when
+    //    throwing videoAttempt setter is superseded by cameraBtnClick().
+    {
+        const { context } = loadApp();
+        const modals = [];
+        context.AppUI.showModal = (msg) => modals.push(msg);
+        Object.defineProperty(context.AppState, "videoAttempt", {
+            configurable: true,
+            get() {
+                return 0;
+            },
+            set() {
+                context.cameraBtnClick();
+                throw new Error("videoAttempt setter threw");
+            },
+        });
+        await context.startCameraCapture();
+        assert.deepEqual(modals, [], "startCameraCapture suppressed stale modal");
+
+        context.AppState.liveScreenManager = {
+            intervalMs: 1000,
+            stream: {},
+            startCapture: async () => true,
+            stopCapture: () => {},
+            startSendingFrames: () => {},
+        };
+        await context.startScreenCapture();
+        assert.deepEqual(modals, [], "startScreenCapture suppressed stale modal");
+    }
+
+    // 3. 678-F3c: turnBtnClick() suppresses stale modal when throwing turnAttempt setter
+    //    is superseded by cancelTurnStart().
+    {
+        const { context } = loadApp();
+        const modals = [];
+        context.AppUI.showModal = (msg) => modals.push(msg);
+        context.AppState.geminiLiveApi.isSetupComplete = true;
+        Object.defineProperty(context.AppState, "turnAttempt", {
+            configurable: true,
+            get() {
+                return 0;
+            },
+            set() {
+                context.cancelTurnStart();
+                throw new Error("turnAttempt setter threw");
+            },
+        });
+        await context.turnBtnClick();
+        assert.deepEqual(modals, []);
+    }
+
+    // 4. 678-F4: newUserMessage() suppresses out-of-order chat append and draft clearing
+    //    when api.sendTextMessage() triggers a nested newUserMessage().
+    {
+        const { context, element } = loadApp();
+        const chat = [];
+        element("text-chat").appendChild = (node) => chat.push(node.textContent);
+        const input = element("text-message");
+        input.value = "first";
+        let calls = 0;
+        context.AppState.geminiLiveApi.sendTextMessage = () => {
+            calls++;
+            if (calls === 1) {
+                input.value = "second";
+                context.newUserMessage();
+                input.value = "draft-after";
+            }
+            return true;
+        };
+        context.newUserMessage();
+        assert.deepEqual(chat, ["You: second"]);
+        assert.equal(input.value, "draft-after");
+    }
+
+    const makeConnectApp = () =>
+        loadApp({
+            getAvatarVideoElement: () => null,
+            GeminiLiveAPI: class extends FakeGeminiLiveAPI {
+                constructor(...args) {
+                    super(...args);
+                    this.transportMode = "websocket";
+                    this.disableDetection = false;
+                    return new Proxy(this, {
+                        get(target, prop) {
+                            if (prop in target) return target[prop];
+                            return () => {};
+                        },
+                    });
+                }
+            },
+        });
+
+    // 5. 678-F5a: connectBtnClick() reportConnectFailure() suppresses stale error modal
+    //    and chat line when a nested endSession() runs inside api.disconnect().
+    {
+        const { context, element } = makeConnectApp();
+        const modals = [];
+        const chat = [];
+        element("text-chat").appendChild = (node) => chat.push(node.textContent);
+        context.AppUI.showModal = (msg) => modals.push(msg);
+        const api = context.AppState.geminiLiveApi;
+        let disconnectedOnce = false;
+        api.disconnect = () => {
+            if (!disconnectedOnce) {
+                disconnectedOnce = true;
+                context.endSession();
+                context.AppUI.showModal("inner endSession notice");
+            }
+        };
+        api.connect = () => {
+            throw new Error("outer connect fail");
+        };
+        context.connectBtnClick();
+        assert.deepEqual(modals, ["inner endSession notice"]);
+        assert.deepEqual(chat, []);
+    }
+
+    // 6. 678-F5b: connectBtnClick() api.onConnectionStarted preserves "connecting" when
+    //    handleSessionResumptionReconnect() runs mid-callback, while still setting
+    //    "connected" when the resumed session's own onConnectionStarted() completes.
+    {
+        const { context, element } = makeConnectApp();
+        const api = context.AppState.geminiLiveApi;
+        api.transportMode = "websocket";
+        api.latestResumptionHandle = "h-678";
+        api.resume = () => new Promise(() => {});
+        api.connect = () => Promise.resolve();
+        context.connectBtnClick();
+
+        let triggeredResume = false;
+        const micOffBtn = element("micOffBtn");
+        const origQuerySelector = micOffBtn.querySelector;
+        micOffBtn.querySelector = function (sel) {
+            if (!triggeredResume) {
+                triggeredResume = true;
+                context.handleSessionResumptionReconnect();
+            }
+            return origQuerySelector.call(this, sel);
+        };
+
+        api.onConnectionStarted();
+        assert.equal(triggeredResume, true);
+        assert.equal(element("connecting").hidden, false);
+        assert.equal(element("connected").hidden, true);
+
+        // A subsequent onConnectionStarted() for the resumed session sets "connected".
+        api.onConnectionStarted();
+        assert.equal(element("connecting").hidden, true);
+        assert.equal(element("connected").hidden, false);
+    }
+});

@@ -3262,13 +3262,8 @@ function markModelResponse(what = "") {
     const source = typeof rawSource === "string" ? rawSource : "";
     const after = Object.hasOwn(TURN_END_LABELS, source) ? TURN_END_LABELS[source] : "";
     const whatText = typeof what === "string" ? what : "";
-    const latencyEl = AppUI.getElement("response-latency");
-    if (!latencyEl || !isStillOwned()) return;
-    try {
-        latencyEl.textContent = `${ms.toLocaleString()} ms${after ? ` ${after}` : ""}${whatText ? ` (to ${whatText})` : ""}`;
-    } catch (error) {
-        console.error("Failed to update text for #response-latency:", error);
-    }
+    const text = `${ms.toLocaleString()} ms${after ? ` ${after}` : ""}${whatText ? ` (to ${whatText})` : ""}`;
+    setOwnedText(AppUI, "response-latency", text, isStillOwned);
 }
 
 function resetLatencyTurn() {
@@ -3427,14 +3422,7 @@ function showUsage(usage) {
     if (!isStillOwned()) return;
     const text = `${prompt.toLocaleString()} in / ${total.toLocaleString()} total`;
     if (!isStillOwned()) return;
-    const el = AppUI.getElement("usage-tokens");
-    if (!el || !isStillOwned()) return;
-    try {
-        el.textContent = text; // Secure against XSS
-    } catch (error) {
-        if (!isStillOwned()) return;
-        console.error("Failed to update text for #usage-tokens:", error);
-    }
+    setOwnedText(AppUI, "usage-tokens", text, isStillOwned);
 }
 
 async function handleSessionResumptionReconnect() {
@@ -4409,9 +4397,9 @@ function notReadyMessage(action) {
 let userMessageGeneration = 0;
 
 function newUserMessage() {
-    userMessageGeneration += 1;
+    const msgGen = ++userMessageGeneration;
     const textMessage = AppUI.getControl("text-message");
-    if (!textMessage) return;
+    if (!textMessage || userMessageGeneration !== msgGen) return;
 
     let rawValue;
     try {
@@ -4420,12 +4408,16 @@ function newUserMessage() {
         console.error("Failed to read message input:", error);
         return;
     }
+    if (userMessageGeneration !== msgGen) return;
     const val = typeof rawValue === "string" ? rawValue : "";
     if (val.trim() === "") return;
 
     const sessionAtStart = endSessionCount;
     const resumeAtStart = resumeAttempt;
-    const isSameSession = () => endSessionCount === sessionAtStart && resumeAttempt === resumeAtStart;
+    const isSameSession = () =>
+        userMessageGeneration === msgGen &&
+        endSessionCount === sessionAtStart &&
+        resumeAttempt === resumeAtStart;
     const api = /** @type {GeminiLiveAPI | null | undefined} */ (readProp(AppState, "geminiLiveApi"));
     if (!isSameSession()) return;
     let sent = false;
@@ -4439,14 +4431,19 @@ function newUserMessage() {
         } catch (error) {
             console.error("Failed to send text message:", error);
             if (isSameSession()) {
-                AppUI.showModal(`Could not send message: ${errorReason(error)}`);
+                const reason = errorReason(error);
+                if (isSameSession()) {
+                    AppUI.showModal(`Could not send message: ${reason}`);
+                }
             }
             return; // The text stays in the box to send later.
         }
     }
     if (!isSameSession()) return;
     if (!sent) {
-        AppUI.showModal(notReadyMessage("sending a message"));
+        const message = notReadyMessage("sending a message");
+        if (!isSameSession()) return;
+        AppUI.showModal(message);
         return; // The text stays in the box to send later.
     }
     closeTranscriptLine("input");
@@ -5161,9 +5158,15 @@ async function turnBtnClick() {
         return;
     }
     if (endSessionCount !== sessionAtStart) return;
+    const expectedAttemptCount = AppStateAttemptCounts.turnAttempt + 1;
     let attempt = 0;
     let attemptCount = 0;
     let hasAttempt = false;
+    const isCatchSuperseded = () =>
+        endSessionCount !== sessionAtStart ||
+        (hasAttempt
+            ? isAttemptSuperseded("turnAttempt", attempt, attemptCount)
+            : AppStateAttemptCounts.turnAttempt !== expectedAttemptCount);
     /** @type {GeminiLiveAPI | null | undefined} */
     let activeApi = initialApi;
     /** @type {((active: boolean) => unknown) | null} */
@@ -5249,10 +5252,7 @@ async function turnBtnClick() {
         }
         markUserSpeechStart(); // Also over the model; the server's echo may lag.
     } catch (err) {
-        if (
-            hasAttempt &&
-            (endSessionCount !== sessionAtStart || isAttemptSuperseded("turnAttempt", attempt, attemptCount))
-        ) {
+        if (isCatchSuperseded()) {
             return;
         }
         if (activityStarted) {
@@ -5263,8 +5263,11 @@ async function turnBtnClick() {
             });
             setUserTurnActive(false);
         }
+        if (isCatchSuperseded()) return;
         console.error("Failed to start speaking turn:", err);
-        AppUI.showModal(`Could not start speaking: ${errorReason(err)}`);
+        const reason = errorReason(err);
+        if (isCatchSuperseded()) return;
+        AppUI.showModal(`Could not start speaking: ${reason}`);
     } finally {
         if (
             hasAttempt &&
@@ -5346,6 +5349,7 @@ function showIntervalUsed(field, limits) {
 
 async function startCameraCapture() {
     const sessionAtStart = endSessionCount;
+    const expectedAttemptCount = AppStateAttemptCounts.videoAttempt + 1;
     let attempt = 0;
     let attemptCount = 0;
     let hasAttempt = false;
@@ -5356,7 +5360,9 @@ async function startCameraCapture() {
         endSessionCount !== sessionAtStart || isAttemptStale("videoAttempt", attempt, attemptCount);
     const isSuperseded = () =>
         endSessionCount !== sessionAtStart ||
-        (hasAttempt && isAttemptSuperseded("videoAttempt", attempt, attemptCount));
+        (hasAttempt
+            ? isAttemptSuperseded("videoAttempt", attempt, attemptCount)
+            : AppStateAttemptCounts.videoAttempt !== expectedAttemptCount);
     try {
         ({ attempt, count: attemptCount } = nextAttempt("videoAttempt"));
         hasAttempt = true;
@@ -5451,7 +5457,9 @@ async function startCameraCapture() {
             }
         });
         if (isSuperseded()) return;
-        AppUI.showModal(`Could not start the camera: ${deviceErrorReason(err)}`);
+        const reason = deviceErrorReason(err);
+        if (isSuperseded()) return;
+        AppUI.showModal(`Could not start the camera: ${reason}`);
     }
 }
 
@@ -5491,6 +5499,7 @@ async function startScreenCapture() {
         }
         return;
     }
+    const expectedAttemptCount = AppStateAttemptCounts.videoAttempt + 1;
     let attempt = 0;
     let attemptCount = 0;
     let hasAttempt = false;
@@ -5498,7 +5507,9 @@ async function startScreenCapture() {
         endSessionCount !== sessionAtStart || isAttemptStale("videoAttempt", attempt, attemptCount);
     const isSuperseded = () =>
         endSessionCount !== sessionAtStart ||
-        (hasAttempt && isAttemptSuperseded("videoAttempt", attempt, attemptCount));
+        (hasAttempt
+            ? isAttemptSuperseded("videoAttempt", attempt, attemptCount)
+            : AppStateAttemptCounts.videoAttempt !== expectedAttemptCount);
     try {
         // Claim video ownership only after the user picks a screen, so cancelling
         // the picker doesn't invalidate a camera start already in flight.
@@ -5555,7 +5566,9 @@ async function startScreenCapture() {
             }
         });
         if (isSuperseded()) return;
-        AppUI.showModal(`Could not share the screen: ${deviceErrorReason(err)}`);
+        const reason = deviceErrorReason(err);
+        if (isSuperseded()) return;
+        AppUI.showModal(`Could not share the screen: ${reason}`);
     }
 }
 
@@ -6546,13 +6559,19 @@ function connectBtnClick() {
     const isCurrentConnect = () => endSessionCount === sessionAtConnect && attempt === connectAttempt;
     const reportConnectFailure = (/** @type {unknown} */ error) => {
         if (!isCurrentConnect()) return;
+        const resumeAtStart = resumeAttempt;
+        const isCurrentFailure = () => isCurrentConnect() && resumeAttempt === resumeAtStart;
         console.error("Failed to start session:", error);
         const message = `Could not start the session: ${errorReason(error)}`;
-        if (!isCurrentConnect()) return;
+        if (!isCurrentFailure()) return;
         endSession();
-        if (attempt !== connectAttempt) return;
+        const isPostEndOwned = () =>
+            endSessionCount === sessionAtConnect + 1 &&
+            attempt === connectAttempt &&
+            resumeAttempt === resumeAtStart;
+        if (!isPostEndOwned()) return;
         runCleanupStep("report connect error in chat", () => newErrorMessage(message));
-        if (attempt !== connectAttempt) return;
+        if (!isPostEndOwned()) return;
         AppUI.showModal(message);
     };
 
@@ -6621,11 +6640,11 @@ function connectBtnClick() {
             if (!isCurrentConnect()) return;
         }
         usageDisplayGeneration++;
-        AppUI.setText("usage-tokens", "--");
+        setOwnedText(AppUI, "usage-tokens", "--", isCurrentConnect);
         if (!isCurrentConnect()) return;
-        AppUI.setText("response-latency", "--");
+        setOwnedText(AppUI, "response-latency", "--", isCurrentConnect);
         if (!isCurrentConnect()) return;
-        AppUI.setText("server-session-id", "--");
+        setOwnedText(AppUI, "server-session-id", "--", isCurrentConnect);
         if (!isCurrentConnect()) return;
         resetLatencyTurn();
         if (!isCurrentConnect()) return;
@@ -6785,12 +6804,14 @@ function connectBtnClick() {
 
         api.onConnectionStarted = () => {
             if (!isCurrentConnect()) return;
+            const resumeAtStart = resumeAttempt;
+            const isCallbackOwned = () => isCurrentConnect() && resumeAttempt === resumeAtStart;
             setMediaButtonsEnabled(true);
-            if (!isCurrentConnect()) return;
+            if (!isCallbackOwned()) return;
             const hideTurnBtn = !readProp(api, "disableDetection");
-            if (!isCurrentConnect()) return;
-            AppUI.setHidden("turnBtnWrap", hideTurnBtn);
-            if (!isCurrentConnect()) return;
+            if (!isCallbackOwned()) return;
+            setOwnedHidden(AppUI, "turnBtnWrap", hideTurnBtn, isCallbackOwned);
+            if (!isCallbackOwned()) return;
             setAppStatus("connected");
         };
         if (!isCurrentConnect()) return;
@@ -7205,27 +7226,17 @@ function resetRecordButton() {
         recordingTakeToken === takeTokenAtStart &&
         recordingAbandonCount === abandonCountAtStart &&
         !isAttemptRecordSuperseded("recordingAttempt", recordingRecord);
-    runCleanupStep("enable recordButton", () => {
-        const el = AppUI.getControl("recordButton");
-        if (!el || !isStillOwned()) return;
-        el.disabled = false;
-    });
+    runCleanupStep("enable recordButton", () => setOwnedDisabled(AppUI, "recordButton", false, isStillOwned));
     if (!isStillOwned()) return;
     runCleanupStep("reset recordButton label", () =>
         AppUI.setButtonWithIcon("recordButton", "mic", "Record reference voice")
     );
     if (!isStillOwned()) return;
-    runCleanupStep("clear recordStatus", () => {
-        const el = AppUI.getElement("recordStatus");
-        if (!el || !isStillOwned()) return;
-        el.textContent = "";
-    });
+    runCleanupStep("clear recordStatus", () => setOwnedText(AppUI, "recordStatus", "", isStillOwned));
     if (!isStillOwned()) return;
-    runCleanupStep("hide processingSpinner", () => {
-        const el = AppUI.getElement("processingSpinner");
-        if (!el || !isStillOwned()) return;
-        el.hidden = true;
-    });
+    runCleanupStep("hide processingSpinner", () =>
+        setOwnedHidden(AppUI, "processingSpinner", true, isStillOwned)
+    );
 }
 
 function closeModal() {
@@ -7302,6 +7313,7 @@ async function handleRecordClick() {
             }
         };
         // A second click while the first waits for the microphone supersedes it.
+        const expectedAttemptCount = AppStateAttemptCounts.recordingAttempt + 1;
         let attempt = 0;
         let attemptCount = 0;
         let hasAttempt = false;
@@ -7311,7 +7323,9 @@ async function handleRecordClick() {
             recordingAbandonCount !== abandonCountAtStart ||
             (takeToken !== 0 && !isCurrentTake()) ||
             (modalWasOpen && !isModalOpen()) ||
-            isAttemptSuperseded("recordingAttempt", attempt, attemptCount);
+            (hasAttempt
+                ? isAttemptSuperseded("recordingAttempt", attempt, attemptCount)
+                : AppStateAttemptCounts.recordingAttempt !== expectedAttemptCount);
         const clearOwnedRecordingFields = () => {
             if (cancelRecordingAttempted) {
                 clearOwnedAppStateField("cancelRecording", cancel, isCurrentTake);
@@ -7559,9 +7573,16 @@ async function handleRecordClick() {
                 return;
             }
             if (!isTakeStillRecording()) return;
-            AppUI.setText(
+            const isRecordingUiOwned = () =>
+                recordingStopCount === stopCountAtStart &&
+                !isTakeSuperseded() &&
+                !cleanedUp &&
+                isTakeStillRecording();
+            setOwnedText(
+                AppUI,
                 "recordStatus",
-                `Recording... (Please speak for at least 10 seconds; it stops at ${formatMinutes(MAX_VOICE_SAMPLE_S)})`
+                `Recording... (Please speak for at least 10 seconds; it stops at ${formatMinutes(MAX_VOICE_SAMPLE_S)})`,
+                isRecordingUiOwned
             );
         } catch (error) {
             console.error("Could not start the reference voice recording:", error);
@@ -7584,22 +7605,26 @@ async function handleRecordClick() {
                 clearLimitTimer();
                 clearOwnedRecordingFields();
             }
+            const isCatchFallbackSuperseded = () =>
+                recordingAbandonCount !== abandonCountAtStart ||
+                (takeToken !== 0 && !isCurrentTake()) ||
+                (modalWasOpen && !isModalOpen()) ||
+                AppStateAttemptCounts.recordingAttempt !== (hasAttempt ? attemptCount : expectedAttemptCount);
             const superseded =
-                hasAttempt &&
-                (recordingAbandonCount !== abandonCountAtStart ||
-                    (takeToken !== 0 && !isCurrentTake()) ||
-                    (modalWasOpen && !isModalOpen()) ||
-                    isAttemptSuperseded("recordingAttempt", attempt, attemptCount));
+                isCatchFallbackSuperseded() ||
+                (hasAttempt && isAttemptSuperseded("recordingAttempt", attempt, attemptCount));
             if (hasAttempt && !superseded) {
                 writeAppStateWithFallback("isRecording", false, "clear isRecording");
             }
             if (superseded) return;
             if (recorderStarted) resetRecordButton();
-            AppUI.showModal(
+            if (isCatchFallbackSuperseded()) return;
+            const modalText =
                 errorName(error) === "NotAllowedError"
                     ? "Could not access the microphone. Please check your browser permissions."
-                    : `Could not start recording: ${deviceErrorReason(error)}`
-            );
+                    : `Could not start recording: ${deviceErrorReason(error)}`;
+            if (isCatchFallbackSuperseded()) return;
+            AppUI.showModal(modalText);
         }
     }
 }
@@ -7643,6 +7668,7 @@ function stopRecording() {
 
     let stopped = false;
     let clearedIsRecording = false;
+    let uiGenBeforeStop = recordButtonUiGeneration;
     if (!hasStopError && recorder) {
         try {
             const stop = recorder.stop;
@@ -7655,6 +7681,7 @@ function stopRecording() {
                 writeAppStateWithFallback("isRecording", false, "clear isRecording");
                 clearedIsRecording = true;
                 if (!isSameTake()) return;
+                uiGenBeforeStop = recordButtonUiGeneration;
                 stop.call(recorder);
                 stopped = true;
             } else {
@@ -7672,7 +7699,7 @@ function stopRecording() {
         return current.ok && current.value != null && current.value !== recorder;
     };
     if (stopped) {
-        if (!isSameTake() || isRecorderReplaced()) return;
+        if (!isSameTake() || isRecorderReplaced() || recordButtonUiGeneration !== uiGenBeforeStop) return;
         showRecordingProcessing(true);
         return;
     }
@@ -7792,23 +7819,15 @@ function showRecordingProcessing(skipClearIsRecording = false) {
         writeAppStateWithFallback("isRecording", false, "clear isRecording");
         if (!isStillOwned()) return;
     }
-    runCleanupStep("disable recordButton", () => {
-        const el = AppUI.getControl("recordButton");
-        if (!el || !isStillOwned()) return;
-        el.disabled = true;
-    });
+    runCleanupStep("disable recordButton", () => setOwnedDisabled(AppUI, "recordButton", true, isStillOwned));
     if (!isStillOwned()) return;
-    runCleanupStep("set processing recordStatus", () => {
-        const el = AppUI.getElement("recordStatus");
-        if (!el || !isStillOwned()) return;
-        el.textContent = "Processing recorded sample...";
-    });
+    runCleanupStep("set processing recordStatus", () =>
+        setOwnedText(AppUI, "recordStatus", "Processing recorded sample...", isStillOwned)
+    );
     if (!isStillOwned()) return;
-    runCleanupStep("show processingSpinner", () => {
-        const el = AppUI.getElement("processingSpinner");
-        if (!el || !isStillOwned()) return;
-        el.hidden = false;
-    });
+    runCleanupStep("show processingSpinner", () =>
+        setOwnedHidden(AppUI, "processingSpinner", false, isStillOwned)
+    );
     if (!isStillOwned()) return;
     runCleanupStep("set processing recordButton label", () =>
         AppUI.setButtonWithIcon("recordButton", "hourglass_empty", "Processing...")
