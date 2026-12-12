@@ -941,6 +941,17 @@ const bandwidthStopCounts = new WeakMap();
 const bandwidthArmCounts = new WeakMap();
 
 /**
+ * Monotonic generation counter and active per-ID / per-element ownership maps
+ * for `_setBandwidthText()`, so a stale outer DOM lookup never overwrites a
+ * newer re-entrant write to the same ID or element.
+ */
+let bandwidthTextUpdateCounter = 0;
+/** @type {Map<string, number>} */
+const activeBandwidthTextById = new Map();
+/** @type {WeakMap<object, number>} */
+const bandwidthTextGenerationByElement = new WeakMap();
+
+/**
  * Counts `cancelPrepare()` runs per instance so active `prepare()` and
  * `resume()` calls detect re-entrant cancellation even on frozen instances.
  * @type {WeakMap<object, number>}
@@ -1284,16 +1295,18 @@ const GEMINI_TEARDOWN_COUNTER_MAPS = {
 };
 
 /**
- * Invokes a teardown or bandwidth helper on `instance`, falling back to the
- * prototype implementation if the property has a throwing getter, is not a
- * function, or throws, so remaining teardown, bandwidth updates, and error
- * reporting still run.
+ * Invokes a teardown or bandwidth helper on `instance` while `shouldRun()`
+ * remains true, falling back to the prototype implementation if the property
+ * has a throwing getter, is not a function, or throws, unless `shouldRun()`
+ * flipped false during the lookup or call.
  * @param {GeminiLiveAPI} instance
  * @param {"clearSetupTimer" | "stopUpdateBandwidthUsage" | "clearIdleTimer" | "_closeWebRtcManager" | "cancelPrepare" | "_setBandwidthText" | "_teardownSession" | "_teardownSessionQuietly" | "disconnect" | "abandonSession" | "_reportError" | "_reportIdleTimeout"} methodName
+ * @param {(() => boolean) | null} shouldRun
  * @param {unknown[]} args
  * @returns {boolean} Whether the helper or its prototype fallback ran without throwing and did not return false.
  */
-function runGeminiTeardownMethod(instance, methodName, ...args) {
+function runGeminiTeardownMethodIf(instance, methodName, shouldRun, ...args) {
+    if (shouldRun && !shouldRun()) return false;
     const fallback = /** @type {any} */ (GeminiLiveAPI.prototype)[methodName];
     const counterMap = GEMINI_TEARDOWN_COUNTER_MAPS[methodName];
     const beforeCount = counterMap ? getApiCounter(counterMap, instance) : 0;
@@ -1303,6 +1316,7 @@ function runGeminiTeardownMethod(instance, methodName, ...args) {
     let called = null;
     try {
         const method = /** @type {any} */ (instance)[methodName];
+        if (shouldRun && !shouldRun()) return false;
         if (typeof method !== "function") {
             throw new TypeError(`${methodName} is not a function`);
         }
@@ -1322,11 +1336,26 @@ function runGeminiTeardownMethod(instance, methodName, ...args) {
         }
         return ok;
     } catch {
+        if (shouldRun && !shouldRun()) return false;
         if (called !== fallback) {
             return runGeminiTeardownFallback(instance, methodName, ...args);
         }
         return false;
     }
+}
+
+/**
+ * Invokes a teardown or bandwidth helper on `instance`, falling back to the
+ * prototype implementation if the property has a throwing getter, is not a
+ * function, or throws, so remaining teardown, bandwidth updates, and error
+ * reporting still run.
+ * @param {GeminiLiveAPI} instance
+ * @param {"clearSetupTimer" | "stopUpdateBandwidthUsage" | "clearIdleTimer" | "_closeWebRtcManager" | "cancelPrepare" | "_setBandwidthText" | "_teardownSession" | "_teardownSessionQuietly" | "disconnect" | "abandonSession" | "_reportError" | "_reportIdleTimeout"} methodName
+ * @param {unknown[]} args
+ * @returns {boolean} Whether the helper or its prototype fallback ran without throwing and did not return false.
+ */
+function runGeminiTeardownMethod(instance, methodName, ...args) {
+    return runGeminiTeardownMethodIf(instance, methodName, null, ...args);
 }
 
 /**
@@ -1912,19 +1941,42 @@ class GeminiLiveAPI {
 
     /** Aborts any in-flight prepare() POST or retry backoff. */
     cancelPrepare() {
-        bumpApiCounter(cancelPrepareCounts, this);
-        const controller = readErrorProp(this, "prepareController");
-        try {
-            this.prepareController = null;
-        } catch {
-            // Best effort; still abort any captured controller and cancel resume close.
+        const cancelGen = bumpApiCounter(cancelPrepareCounts, this);
+        const prepareBefore = getApiCounter(prepareAttemptCounts, this);
+        const startBefore = getApiCounter(sessionStartCounts, this);
+        const setupWsBefore = getApiCounter(setupWsAttemptCounts, this);
+        const isSuperseded = () =>
+            getApiCounter(cancelPrepareCounts, this) !== cancelGen ||
+            getApiCounter(prepareAttemptCounts, this) !== prepareBefore ||
+            getApiCounter(sessionStartCounts, this) !== startBefore ||
+            getApiCounter(setupWsAttemptCounts, this) !== setupWsBefore;
+        /** @type {unknown} */
+        let controller = null;
+        const readController = readErrorProp(this, "prepareController");
+        if (!isSuperseded()) {
+            controller = readController;
+        }
+        if (!isSuperseded()) {
+            try {
+                this.prepareController = null;
+            } catch {
+                // Best effort; still abort any captured controller and cancel resume close.
+            }
         }
         abortControllerSafely(controller);
-        const cancelClose = readErrorProp(this, "cancelResumeClose");
-        try {
-            this.cancelResumeClose = null;
-        } catch {
-            // Best effort; still run any captured resume-close canceller.
+        if (isSuperseded()) return;
+        /** @type {unknown} */
+        let cancelClose = null;
+        const readCancelClose = readErrorProp(this, "cancelResumeClose");
+        if (!isSuperseded()) {
+            cancelClose = readCancelClose;
+        }
+        if (!isSuperseded()) {
+            try {
+                this.cancelResumeClose = null;
+            } catch {
+                // Best effort; still run any captured resume-close canceller.
+            }
         }
         if (typeof cancelClose === "function") {
             try {
@@ -3042,12 +3094,27 @@ class GeminiLiveAPI {
 
     /** Stops any pending setup timeout. */
     clearSetupTimer() {
-        bumpApiCounter(setupTimerClearCounts, this);
-        const timer = readErrorProp(this, "setupTimer");
-        try {
-            this.setupTimer = null;
-        } catch {
-            // Best effort; still clear any captured timer below.
+        const clearGen = bumpApiCounter(setupTimerClearCounts, this);
+        const armBefore = getApiCounter(setupTimerArmCounts, this);
+        const setupWsBefore = getApiCounter(setupWsAttemptCounts, this);
+        const startBefore = getApiCounter(sessionStartCounts, this);
+        const isSuperseded = () =>
+            getApiCounter(setupTimerClearCounts, this) !== clearGen ||
+            getApiCounter(setupTimerArmCounts, this) !== armBefore ||
+            getApiCounter(setupWsAttemptCounts, this) !== setupWsBefore ||
+            getApiCounter(sessionStartCounts, this) !== startBefore;
+        /** @type {unknown} */
+        let timer = null;
+        const readTimer = readErrorProp(this, "setupTimer");
+        if (!isSuperseded()) {
+            timer = readTimer;
+        }
+        if (!isSuperseded()) {
+            try {
+                this.setupTimer = null;
+            } catch {
+                // Best effort; still clear any captured timer below.
+            }
         }
         if (timer !== null && timer !== undefined) {
             markCancelledApiTimer(activeSetupWsRecords, this, timer);
@@ -3057,12 +3124,27 @@ class GeminiLiveAPI {
 
     /** Stops the idle-inactivity timer, if one is armed. */
     clearIdleTimer() {
-        bumpApiCounter(idleTimerClearCounts, this);
-        const timer = readErrorProp(this, "idleTimer");
-        try {
-            this.idleTimer = null;
-        } catch {
-            // Best effort; still clear any captured timer below.
+        const clearGen = bumpApiCounter(idleTimerClearCounts, this);
+        const startIdleBefore = getApiCounter(idleTimerStartCounts, this);
+        const armBefore = getApiCounter(idleTimerArmCounts, this);
+        const sessionStartBefore = getApiCounter(sessionStartCounts, this);
+        const isSuperseded = () =>
+            getApiCounter(idleTimerClearCounts, this) !== clearGen ||
+            getApiCounter(idleTimerStartCounts, this) !== startIdleBefore ||
+            getApiCounter(idleTimerArmCounts, this) !== armBefore ||
+            getApiCounter(sessionStartCounts, this) !== sessionStartBefore;
+        /** @type {unknown} */
+        let timer = null;
+        const readTimer = readErrorProp(this, "idleTimer");
+        if (!isSuperseded()) {
+            timer = readTimer;
+        }
+        if (!isSuperseded()) {
+            try {
+                this.idleTimer = null;
+            } catch {
+                // Best effort; still clear any captured timer below.
+            }
         }
         if (timer !== null && timer !== undefined) {
             markCancelledApiTimer(activeIdleTimerArms, this, timer);
@@ -4030,24 +4112,49 @@ class GeminiLiveAPI {
      */
     _setBandwidthText(id, text) {
         const stopBefore = getApiCounter(bandwidthStopCounts, this);
+        const armBefore = getApiCounter(bandwidthArmCounts, this);
+        const setupWsBefore = getApiCounter(setupWsAttemptCounts, this);
+        const startBefore = getApiCounter(sessionStartCounts, this);
         const teardownBefore = getApiCounter(sessionTeardownCounts, this);
+        const gen = ++bandwidthTextUpdateCounter;
+        activeBandwidthTextById.set(id, gen);
+        const isSuperseded = () =>
+            activeBandwidthTextById.get(id) !== gen ||
+            getApiCounter(bandwidthStopCounts, this) !== stopBefore ||
+            getApiCounter(bandwidthArmCounts, this) !== armBefore ||
+            getApiCounter(setupWsAttemptCounts, this) !== setupWsBefore ||
+            getApiCounter(sessionStartCounts, this) !== startBefore ||
+            getApiCounter(sessionTeardownCounts, this) !== teardownBefore;
+        /** @type {object | null} */
+        let trackedElement = null;
         try {
             const doc = globalThis.document;
-            if (!doc) return;
+            if (!doc || isSuperseded()) return;
             const getById = doc.getElementById;
-            if (typeof getById !== "function") return;
+            if (typeof getById !== "function" || isSuperseded()) return;
             const element = getById.call(doc, id);
+            if (!element || isSuperseded()) return;
+            if (typeof element === "object" || typeof element === "function") {
+                if ((bandwidthTextGenerationByElement.get(element) || 0) > gen) {
+                    return;
+                }
+                bandwidthTextGenerationByElement.set(element, gen);
+                trackedElement = element;
+            }
+            element.textContent = text;
+        } catch (error) {
             if (
-                getApiCounter(bandwidthStopCounts, this) !== stopBefore ||
-                getApiCounter(sessionTeardownCounts, this) !== teardownBefore
+                isSuperseded() ||
+                (trackedElement !== null &&
+                    bandwidthTextGenerationByElement.get(trackedElement) !== gen)
             ) {
                 return;
             }
-            if (element) {
-                element.textContent = text;
-            }
-        } catch (error) {
             console.warn(`Could not update #${id}:`, error);
+        } finally {
+            if (activeBandwidthTextById.get(id) === gen) {
+                activeBandwidthTextById.delete(id);
+            }
         }
     }
 
@@ -4224,22 +4331,41 @@ class GeminiLiveAPI {
      * figures on screen or in the next connection's first reading.
      */
     stopUpdateBandwidthUsage() {
-        bumpApiCounter(bandwidthStopCounts, this);
-        const interval = readErrorProp(this, "intervalId");
-        try {
-            this.intervalId = null;
-        } catch {
-            // Best effort; still clear any captured interval and reset DOM below.
+        const stopGen = bumpApiCounter(bandwidthStopCounts, this);
+        const armBefore = getApiCounter(bandwidthArmCounts, this);
+        const setupWsBefore = getApiCounter(setupWsAttemptCounts, this);
+        const startBefore = getApiCounter(sessionStartCounts, this);
+        const teardownBefore = getApiCounter(sessionTeardownCounts, this);
+        const isSuperseded = () =>
+            getApiCounter(bandwidthStopCounts, this) !== stopGen ||
+            getApiCounter(bandwidthArmCounts, this) !== armBefore ||
+            getApiCounter(setupWsAttemptCounts, this) !== setupWsBefore ||
+            getApiCounter(sessionStartCounts, this) !== startBefore ||
+            getApiCounter(sessionTeardownCounts, this) !== teardownBefore;
+        /** @type {unknown} */
+        let interval = null;
+        const readInterval = readErrorProp(this, "intervalId");
+        if (!isSuperseded()) {
+            interval = readInterval;
+        }
+        if (!isSuperseded()) {
+            try {
+                this.intervalId = null;
+            } catch {
+                // Best effort; still clear any captured interval and reset DOM below.
+            }
         }
         if (interval !== null && interval !== undefined) {
             markCancelledApiInterval(this, interval);
             clearIntervalQuietly(interval);
         }
+        if (isSuperseded()) return;
         for (const [key, value] of /** @type {const} */ ([
             ["bytesIn", 0],
             ["bytesOut", 0],
             ["history", []],
         ])) {
+            if (isSuperseded()) return;
             try {
                 /** @type {any} */ (this)[key] = value;
             } catch {
@@ -4247,7 +4373,8 @@ class GeminiLiveAPI {
             }
         }
         for (const id of ["upload-speed", "download-speed"]) {
-            runGeminiTeardownMethod(this, "_setBandwidthText", id, "0.00");
+            if (isSuperseded()) return;
+            runGeminiTeardownMethodIf(this, "_setBandwidthText", () => !isSuperseded(), id, "0.00");
         }
     }
 

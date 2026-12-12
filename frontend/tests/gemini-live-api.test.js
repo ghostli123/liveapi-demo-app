@@ -22121,3 +22121,475 @@ test("setupTimer callback re-checks isSetupTimerSuperseded() after clearing setu
         api.disconnect();
     }
 });
+
+test("cancelPrepare(), clearSetupTimer(), and clearIdleTimer() re-check replacement ownership across re-entrant callbacks", () => {
+    const makeApi = (extraGlobals = {}) => {
+        const ctx = loadScript("gemini-live-api.js", ["GeminiLiveAPI"], {
+            console: { log() {}, warn() {}, error() {} },
+            performance: { now: () => 1000 },
+            setTimeout,
+            clearTimeout,
+            setInterval,
+            clearInterval,
+            ...extraGlobals,
+        });
+        return new ctx.GeminiLiveAPI("ws://x/ws", "/api/control", "/api/post_endpoint");
+    };
+
+    // 1a. cancelPrepare(): re-entrant prepare() inside prepareController getter preserves new
+    //     prepareController (even if returned by getter) and new cancelResumeClose.
+    for (const returnNew of [false, true]) {
+        const api = makeApi();
+        let newControllerAborted = false;
+        let newCancelCloseCalls = 0;
+        const newController = {
+            abort() {
+                newControllerAborted = true;
+            },
+        };
+        const newCancelClose = () => {
+            newCancelCloseCalls++;
+        };
+        let reentered = false;
+        let ctrlSlot = null;
+        Object.defineProperty(api, "prepareController", {
+            configurable: true,
+            get() {
+                if (!reentered) {
+                    reentered = true;
+                    api.connectAttempt++;
+                    api.prepare(api.connectAttempt).catch(() => {});
+                    ctrlSlot = newController;
+                    api.cancelResumeClose = newCancelClose;
+                    return returnNew ? ctrlSlot : null;
+                }
+                return ctrlSlot;
+            },
+            set(v) {
+                ctrlSlot = v;
+            },
+        });
+        api.cancelPrepare();
+        assert.equal(reentered, true, `returnNew=${returnNew}`);
+        assert.equal(ctrlSlot, newController, `returnNew=${returnNew}: new controller preserved`);
+        assert.equal(newControllerAborted, false, `returnNew=${returnNew}: new controller not aborted`);
+        assert.equal(api.cancelResumeClose, newCancelClose, `returnNew=${returnNew}: new cancelClose preserved`);
+        assert.equal(newCancelCloseCalls, 0, `returnNew=${returnNew}: new cancelClose not called`);
+    }
+
+    // 1b. cancelPrepare(): re-entrant replacement inside prepareController = null setter or
+    //     oldController.abort() still aborts the captured old controller without wiping/calling new cancelResumeClose.
+    for (const trigger of ["setter", "abort"]) {
+        const api = makeApi();
+        let oldAborted = 0;
+        let newAborted = 0;
+        let newCancelCalls = 0;
+        const newController = {
+            abort() {
+                newAborted++;
+            },
+        };
+        const newCancelClose = () => {
+            newCancelCalls++;
+        };
+        const startReplacement = () => {
+            api.connectAttempt++;
+            api.prepare(api.connectAttempt).catch(() => {});
+            ctrlSlot = newController;
+            api.cancelResumeClose = newCancelClose;
+        };
+        const oldController = {
+            abort() {
+                oldAborted++;
+                if (trigger === "abort") startReplacement();
+            },
+        };
+        let ctrlSlot = oldController;
+        let setterTriggered = false;
+        Object.defineProperty(api, "prepareController", {
+            configurable: true,
+            get() {
+                return ctrlSlot;
+            },
+            set(v) {
+                ctrlSlot = v;
+                if (trigger === "setter" && !setterTriggered && v === null) {
+                    setterTriggered = true;
+                    startReplacement();
+                }
+            },
+        });
+        api.cancelPrepare();
+        assert.equal(oldAborted, 1, `${trigger}: old controller aborted`);
+        assert.equal(newAborted, 0, `${trigger}: new controller not aborted`);
+        assert.equal(ctrlSlot, newController, `${trigger}: new controller preserved`);
+        assert.equal(api.cancelResumeClose, newCancelClose, `${trigger}: new cancelResumeClose preserved`);
+        assert.equal(newCancelCalls, 0, `${trigger}: new cancelResumeClose not called`);
+    }
+
+    // 1c. cancelPrepare(): re-entrant replacement inside cancelResumeClose getter preserves new cancelResumeClose;
+    //     replacement inside cancelResumeClose = null setter still invokes the already-captured old cancelResumeClose.
+    for (const trigger of ["getter", "setter"]) {
+        const api = makeApi();
+        let oldCalls = 0;
+        let newCalls = 0;
+        const oldCancelClose = () => {
+            oldCalls++;
+        };
+        const newCancelClose = () => {
+            newCalls++;
+        };
+        let slot = oldCancelClose;
+        let reentered = false;
+        Object.defineProperty(api, "cancelResumeClose", {
+            configurable: true,
+            get() {
+                if (trigger === "getter" && !reentered) {
+                    reentered = true;
+                    api.connectAttempt++;
+                    api.prepare(api.connectAttempt).catch(() => {});
+                    slot = newCancelClose;
+                    return slot;
+                }
+                return slot;
+            },
+            set(v) {
+                slot = v;
+                if (trigger === "setter" && !reentered && v === null) {
+                    reentered = true;
+                    api.connectAttempt++;
+                    api.prepare(api.connectAttempt).catch(() => {});
+                    slot = newCancelClose;
+                }
+            },
+        });
+        api.cancelPrepare();
+        assert.equal(reentered, true, trigger);
+        assert.equal(slot, newCancelClose, `${trigger}: new cancelResumeClose preserved`);
+        assert.equal(newCalls, 0, `${trigger}: new cancelResumeClose not invoked`);
+        assert.equal(oldCalls, trigger === "setter" ? 1 : 0, `${trigger}: old cancelResumeClose call count`);
+    }
+
+    // 2. clearSetupTimer(): re-entrant setupWebSocketToService() inside setupTimer getter or setter
+    //    preserves newly armed setupTimer while cancelling the old timer; timer ID 0 still clears.
+    for (const mode of ["getter-old", "getter-new", "setter"]) {
+        let nextTimer = 10;
+        const timers = new Map();
+        const cleared = [];
+        class SimpleSocket {
+            constructor() {
+                this.readyState = 0;
+            }
+            send() {}
+            close() {}
+        }
+        const api = makeApi({
+            setTimeout: (fn) => {
+                const id = ++nextTimer;
+                timers.set(id, fn);
+                return id;
+            },
+            clearTimeout: (id) => {
+                cleared.push(id);
+                timers.delete(id);
+            },
+            setInterval: () => 99,
+            clearInterval: () => {},
+            WebSocket: SimpleSocket,
+        });
+        api.sessionId = "s-setup";
+        let timerSlot = 1;
+        timers.set(1, () => {});
+        let reentered = false;
+        Object.defineProperty(api, "setupTimer", {
+            configurable: true,
+            get() {
+                if (mode.startsWith("getter") && !reentered) {
+                    reentered = true;
+                    api.setupWebSocketToService();
+                    return mode === "getter-new" ? timerSlot : 1;
+                }
+                return timerSlot;
+            },
+            set(v) {
+                timerSlot = v;
+                if (mode === "setter" && !reentered && v === null) {
+                    reentered = true;
+                    api.setupWebSocketToService();
+                }
+            },
+        });
+        api.clearSetupTimer();
+        assert.equal(reentered, true, mode);
+        assert.equal(timerSlot, 11, `${mode}: new setupTimer preserved`);
+        assert.equal(timers.has(11), true, `${mode}: new setupTimer not cleared`);
+        assert.equal(cleared.includes(1), true, `${mode}: old setupTimer cleared`);
+        assert.equal(cleared.includes(11), false, `${mode}: new setupTimer never passed to clearTimeout`);
+    }
+    {
+        const cleared = [];
+        const api = makeApi({ clearTimeout: (id) => cleared.push(id) });
+        api.setupTimer = 0;
+        api.clearSetupTimer();
+        assert.equal(api.setupTimer, null);
+        assert.deepEqual(cleared, [0]);
+    }
+
+    // 3. clearIdleTimer(): re-entrant startIdleTimer() inside idleTimer getter or setter
+    //    preserves newly armed idleTimer while cancelling any captured old timer; timer ID 0 still clears.
+    for (const mode of ["getter-old", "getter-new", "setter"]) {
+        let nextTimer = 20;
+        const timers = new Map();
+        const cleared = [];
+        const api = makeApi({
+            setTimeout: (fn) => {
+                const id = ++nextTimer;
+                timers.set(id, fn);
+                return id;
+            },
+            clearTimeout: (id) => {
+                cleared.push(id);
+                timers.delete(id);
+            },
+        });
+        api.idleTimeoutMs = 60_000;
+        let timerSlot = 2;
+        timers.set(2, () => {});
+        let reentered = false;
+        Object.defineProperty(api, "idleTimer", {
+            configurable: true,
+            get() {
+                if (mode.startsWith("getter") && !reentered) {
+                    reentered = true;
+                    api.startIdleTimer();
+                    return mode === "getter-new" ? timerSlot : 2;
+                }
+                return timerSlot;
+            },
+            set(v) {
+                timerSlot = v;
+                if (mode === "setter" && !reentered && v === null) {
+                    reentered = true;
+                    api.startIdleTimer();
+                }
+            },
+        });
+        api.clearIdleTimer();
+        assert.equal(reentered, true, mode);
+        assert.equal(timerSlot, 21, `${mode}: new idleTimer preserved`);
+        assert.equal(timers.has(21), true, `${mode}: new idleTimer not cleared`);
+        assert.equal(cleared.includes(2), true, `${mode}: old idleTimer cleared`);
+        assert.equal(cleared.includes(21), false, `${mode}: new idleTimer never passed to clearTimeout`);
+    }
+    {
+        const cleared = [];
+        const api = makeApi({ clearTimeout: (id) => cleared.push(id) });
+        api.idleTimer = 0;
+        api.clearIdleTimer();
+        assert.equal(api.idleTimer, null);
+        assert.deepEqual(cleared, [0]);
+    }
+});
+
+test("stopUpdateBandwidthUsage() and _setBandwidthText() re-check replacement and per-ID ownership across re-entrant callbacks", () => {
+    // 1. stopUpdateBandwidthUsage(): re-entrant updateBandwidthUsage() inside intervalId getter/setter,
+    //    clearInterval(), bytesIn setter, or _setBandwidthText getter/throwing override preserves the new session's state.
+    for (const mode of [
+        "getter-old",
+        "getter-new",
+        "setter",
+        "clearInterval",
+        "bytesIn-setter",
+        "setText-getter",
+        "setText-throw",
+    ]) {
+        let nextInt = 30;
+        const cleared = [];
+        const uploadEl = { textContent: "old-up" };
+        const downloadEl = { textContent: "old-down" };
+        let api;
+        let intSlot = 3;
+        let reentered = false;
+        const startNewBandwidth = () => {
+            intSlot = null;
+            api.updateBandwidthUsage();
+            api.bytesIn = 4096;
+            api.bytesOut = 2048;
+            api.history = [{ uploadKbps: 2, downloadKbps: 4, totalKbps: 6 }];
+            uploadEl.textContent = "2.00";
+            downloadEl.textContent = "4.00";
+        };
+        const ctx = loadScript("gemini-live-api.js", ["GeminiLiveAPI"], {
+            console: { log() {}, warn() {}, error() {} },
+            performance: { now: () => 1000 },
+            setInterval: () => ++nextInt,
+            clearInterval: (id) => {
+                cleared.push(id);
+                if (mode === "clearInterval" && !reentered) {
+                    reentered = true;
+                    startNewBandwidth();
+                }
+            },
+            document: {
+                getElementById: (id) =>
+                    id === "upload-speed" ? uploadEl : id === "download-speed" ? downloadEl : null,
+            },
+        });
+        api = new ctx.GeminiLiveAPI("ws://x/ws", "/api/control", "/api/post_endpoint");
+        Object.defineProperty(api, "intervalId", {
+            configurable: true,
+            get() {
+                if (mode.startsWith("getter") && !reentered) {
+                    reentered = true;
+                    startNewBandwidth();
+                    return mode === "getter-new" ? intSlot : 3;
+                }
+                return intSlot;
+            },
+            set(v) {
+                intSlot = v;
+                if (mode === "setter" && !reentered && v === null) {
+                    reentered = true;
+                    startNewBandwidth();
+                }
+            },
+        });
+        if (mode === "bytesIn-setter") {
+            let bytesInSlot = 100;
+            Object.defineProperty(api, "bytesIn", {
+                configurable: true,
+                get: () => bytesInSlot,
+                set(v) {
+                    bytesInSlot = v;
+                    if (!reentered && v === 0) {
+                        reentered = true;
+                        startNewBandwidth();
+                    }
+                },
+            });
+        } else if (mode === "setText-getter") {
+            const protoSetText = ctx.GeminiLiveAPI.prototype._setBandwidthText;
+            Object.defineProperty(api, "_setBandwidthText", {
+                configurable: true,
+                get() {
+                    if (!reentered) {
+                        reentered = true;
+                        startNewBandwidth();
+                    }
+                    return protoSetText;
+                },
+            });
+        } else if (mode === "setText-throw") {
+            api._setBandwidthText = () => {
+                if (!reentered) {
+                    reentered = true;
+                    startNewBandwidth();
+                }
+                throw new Error("override boom after re-entry");
+            };
+        }
+        api.stopUpdateBandwidthUsage();
+        assert.equal(reentered, true, mode);
+        assert.equal(intSlot, 31, `${mode}: new intervalId preserved`);
+        assert.equal(cleared.includes(31), false, `${mode}: new interval never cancelled`);
+        if (!mode.startsWith("getter")) {
+            assert.equal(cleared.includes(3), true, `${mode}: old interval cancelled`);
+        }
+        assert.equal(api.bytesIn, 4096, `${mode}: bytesIn preserved`);
+        assert.equal(api.bytesOut, 2048, `${mode}: bytesOut preserved`);
+        assert.equal(api.history.length, 1, `${mode}: history preserved`);
+        assert.equal(uploadEl.textContent, "2.00", `${mode}: upload-speed preserved`);
+        assert.equal(downloadEl.textContent, "4.00", `${mode}: download-speed preserved`);
+    }
+
+    // 2. _setBandwidthText(): re-entrant _setBandwidthText() inside globalThis.document,
+    //    doc.getElementById getter, getElementById() call (same ID or aliased element), or
+    //    re-entrant updateBandwidthUsage() preserves the newer write.
+    for (const mode of ["document-getter", "getById-getter", "getById-sameId", "getById-aliasEl", "rearm"]) {
+        const uploadEl = { textContent: "init" };
+        let reentered = false;
+        let api;
+        const ctx = loadScript("gemini-live-api.js", ["globalThis", "GeminiLiveAPI"], {
+            console: { log() {}, warn() {}, error() {} },
+            performance: { now: () => 1000 },
+            setInterval: () => 77,
+            clearInterval: () => {},
+        });
+        api = new ctx.GeminiLiveAPI("ws://x/ws", "/api/control", "/api/post_endpoint");
+        const fakeDoc = {};
+        const getByIdFn = (id) => {
+            if (!reentered && mode === "getById-sameId" && id === "upload-speed") {
+                reentered = true;
+                api._setBandwidthText("upload-speed", "12.34");
+            } else if (!reentered && mode === "getById-aliasEl" && id === "upload-speed") {
+                reentered = true;
+                api._setBandwidthText("alias-upload", "9.99");
+            } else if (!reentered && mode === "rearm" && id === "upload-speed") {
+                reentered = true;
+                api.updateBandwidthUsage();
+                uploadEl.textContent = "7.77";
+            }
+            return id === "upload-speed" || id === "alias-upload" ? uploadEl : null;
+        };
+        Object.defineProperty(fakeDoc, "getElementById", {
+            configurable: true,
+            get() {
+                if (!reentered && mode === "getById-getter") {
+                    reentered = true;
+                    api._setBandwidthText("upload-speed", "12.34");
+                }
+                return getByIdFn;
+            },
+        });
+        Object.defineProperty(ctx.globalThis, "document", {
+            configurable: true,
+            get() {
+                if (!reentered && mode === "document-getter") {
+                    reentered = true;
+                    api._setBandwidthText("upload-speed", "12.34");
+                }
+                return fakeDoc;
+            },
+        });
+        api._setBandwidthText("upload-speed", "0.00");
+        assert.equal(reentered, true, mode);
+        const expected =
+            mode === "getById-aliasEl" ? "9.99" : mode === "rearm" ? "7.77" : "12.34";
+        assert.equal(uploadEl.textContent, expected, `${mode}: newer write preserved`);
+
+        // Subsequent non-re-entrant update still works cleanly (no leaked active ID lock).
+        api._setBandwidthText("upload-speed", "1.23");
+        assert.equal(uploadEl.textContent, "1.23", `${mode}: sequential update still works`);
+    }
+
+    // 3. _setBandwidthText(): throwing textContent setter that re-entrantly updates the same ID
+    //    suppresses the superseded outer warning, while a normal throw still warns.
+    {
+        const warnings = [];
+        let reentered = false;
+        let textSlot = "";
+        let api;
+        const uploadEl = {
+            get textContent() {
+                return textSlot;
+            },
+            set textContent(v) {
+                if (!reentered && v === "0.00") {
+                    reentered = true;
+                    api._setBandwidthText("upload-speed", "5.55");
+                    throw new Error("stale outer throw");
+                }
+                textSlot = v;
+            },
+        };
+        const ctx = loadScript("gemini-live-api.js", ["GeminiLiveAPI"], {
+            console: { log() {}, warn: (...args) => warnings.push(args.join(" ")), error() {} },
+            document: { getElementById: (id) => (id === "upload-speed" ? uploadEl : null) },
+        });
+        api = new ctx.GeminiLiveAPI("ws://x/ws", "/api/control", "/api/post_endpoint");
+        api._setBandwidthText("upload-speed", "0.00");
+        assert.equal(reentered, true);
+        assert.equal(textSlot, "5.55");
+        assert.deepEqual(warnings, []);
+    }
+});
