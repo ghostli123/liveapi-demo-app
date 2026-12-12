@@ -929,41 +929,84 @@ class LiveAudioOutputManager {
      * @param {AudioWorkletNode | null} [cachedWorkletNode] - Already-read this.workletNode, if available.
      */
     close(cachedAudioContext, cachedWorkletNode) {
-        audioOutputCloseCounts.set(this, (audioOutputCloseCounts.get(this) || 0) + 1);
+        const closeCount = (audioOutputCloseCounts.get(this) || 0) + 1;
+        audioOutputCloseCounts.set(this, closeCount);
+        const resumeCount = audioOutputResumeCounts.get(this) || 0;
+        const initCount = audioOutputInitCounts.get(this) || 0;
+        const crashCount = audioOutputCrashCounts.get(this) || 0;
+        const backOffCount = audioOutputBackOffCounts.get(this) || 0;
+        const reportCount = audioOutputReportCounts.get(this) || 0;
+        const isSuperseded = () =>
+            (audioOutputCloseCounts.get(this) || 0) !== closeCount ||
+            (audioOutputResumeCounts.get(this) || 0) !== resumeCount ||
+            (audioOutputInitCounts.get(this) || 0) !== initCount ||
+            (audioOutputCrashCounts.get(this) || 0) !== crashCount ||
+            (audioOutputBackOffCounts.get(this) || 0) !== backOffCount ||
+            (audioOutputReportCounts.get(this) || 0) !== reportCount;
         writeTeardownField(() => {
             this.generation++;
         });
-        const workletNode =
-            arguments.length >= 2 ? cachedWorkletNode || null : readTeardownField(() => this.workletNode);
-        const audioContext =
-            arguments.length >= 1 ? cachedAudioContext || null : readTeardownField(() => this.audioContext);
-        writeTeardownField(() => {
-            this.workletNode = null;
-        });
-        writeTeardownField(() => {
-            this.audioContext = null;
-        });
-        writeTeardownField(() => {
-            this.ready = null;
-        });
-        writeTeardownField(() => {
-            this.failed = null;
-        });
-        writeTeardownField(() => {
-            this.retryAt = 0;
-        });
-        writeTeardownField(() => {
-            this.retryDelayMs = 0;
-        });
-        writeTeardownField(() => {
-            this.crashDelayMs = 0;
-        });
-        writeTeardownField(() => {
-            this.startedAt = 0;
-        });
-        writeTeardownField(() => {
-            this.crashReported = false;
-        });
+        /** @type {AudioWorkletNode | null} */
+        let workletNode = arguments.length >= 2 ? cachedWorkletNode || null : null;
+        if (arguments.length < 2 && !isSuperseded()) {
+            const readWorklet = readTeardownField(() => this.workletNode);
+            if (!isSuperseded()) {
+                workletNode = readWorklet;
+            }
+        }
+        /** @type {AudioContext | null} */
+        let audioContext = arguments.length >= 1 ? cachedAudioContext || null : null;
+        if (arguments.length < 1 && !isSuperseded()) {
+            const readContext = readTeardownField(() => this.audioContext);
+            if (!isSuperseded()) {
+                audioContext = readContext;
+            }
+        }
+        if (!isSuperseded()) {
+            writeTeardownField(() => {
+                this.workletNode = null;
+            });
+        }
+        if (!isSuperseded()) {
+            writeTeardownField(() => {
+                this.audioContext = null;
+            });
+        }
+        if (!isSuperseded()) {
+            writeTeardownField(() => {
+                this.ready = null;
+            });
+        }
+        if (!isSuperseded()) {
+            writeTeardownField(() => {
+                this.failed = null;
+            });
+        }
+        if (!isSuperseded()) {
+            writeTeardownField(() => {
+                this.retryAt = 0;
+            });
+        }
+        if (!isSuperseded()) {
+            writeTeardownField(() => {
+                this.retryDelayMs = 0;
+            });
+        }
+        if (!isSuperseded()) {
+            writeTeardownField(() => {
+                this.crashDelayMs = 0;
+            });
+        }
+        if (!isSuperseded()) {
+            writeTeardownField(() => {
+                this.startedAt = 0;
+            });
+        }
+        if (!isSuperseded()) {
+            writeTeardownField(() => {
+                this.crashReported = false;
+            });
+        }
         const closeRecord = {
             audioContext,
             closed: false,
@@ -1003,7 +1046,10 @@ class LiveAudioOutputManager {
                     console.error("Error disconnecting audio output node:", error);
                 }
             }
-            if (!audioContext || !isAudioOutputContextClosed(this, audioContext)) {
+            const shouldCloseContext = audioContext
+                ? !isAudioOutputContextClosed(this, audioContext)
+                : !isSuperseded();
+            if (shouldCloseContext) {
                 if (audioContext) {
                     closeRecord.closed = true;
                     markAudioOutputContextClosed(this, audioContext);
@@ -3135,37 +3181,83 @@ class LiveAudioInputManager {
     disconnectMicrophone() {
         const nextDisconnectCount = (audioInputDisconnectCounts.get(this) || 0) + 1;
         audioInputDisconnectCounts.set(this, nextDisconnectCount);
+        const connectCount = audioInputConnectCounts.get(this) || 0;
+        const isSuperseded = () =>
+            (audioInputDisconnectCounts.get(this) || 0) !== nextDisconnectCount ||
+            (audioInputConnectCounts.get(this) || 0) !== connectCount;
         writeTeardownField(() => {
             this.generation++;
         });
-        const stream = readTeardownField(() => this.stream);
-        const processor = readTeardownField(() => this.processor);
-        const audioContext = readTeardownField(() => this.audioContext);
-        writeTeardownField(() => {
-            this.stream = null;
-        });
-        writeTeardownField(() => {
-            this.processor = null;
-        });
-        writeTeardownField(() => {
-            this.audioContext = null;
-        });
-        writeTeardownField(() => {
-            this.pcmData = [];
-        });
-
-        const interval = readTeardownField(() => /** @type {unknown} */ (this.interval));
-        writeTeardownField(() => {
-            this.interval = null;
-        });
-        if (interval !== null && interval !== undefined) {
-            audioInputClearedIntervals.set(this, { count: nextDisconnectCount, interval });
+        /** @type {MediaStream | null} */
+        let stream = null;
+        if (!isSuperseded()) {
+            const readStream = readTeardownField(() => this.stream);
+            if (!isSuperseded()) {
+                stream = readStream;
+            }
         }
-        clearIntervalQuietly(interval);
+        /** @type {AudioWorkletNode | null} */
+        let processor = null;
+        if (!isSuperseded()) {
+            const readProcessor = readTeardownField(() => this.processor);
+            if (!isSuperseded()) {
+                processor = readProcessor;
+            }
+        }
+        /** @type {AudioContext | null} */
+        let audioContext = null;
+        if (!isSuperseded()) {
+            const readAudioContext = readTeardownField(() => this.audioContext);
+            if (!isSuperseded()) {
+                audioContext = readAudioContext;
+            }
+        }
+        if (!isSuperseded()) {
+            writeTeardownField(() => {
+                this.stream = null;
+            });
+        }
+        if (!isSuperseded()) {
+            writeTeardownField(() => {
+                this.processor = null;
+            });
+        }
+        if (!isSuperseded()) {
+            writeTeardownField(() => {
+                this.audioContext = null;
+            });
+        }
+        if (!isSuperseded()) {
+            writeTeardownField(() => {
+                this.pcmData = [];
+            });
+        }
 
-        if (isWeakKey(stream)) releasedAudioInputResources.add(stream);
-        stopStreamTracks(stream, "microphone");
-        if (processor) {
+        /** @type {unknown} */
+        let interval = null;
+        if (!isSuperseded()) {
+            const readInterval = readTeardownField(() => /** @type {unknown} */ (this.interval));
+            if (!isSuperseded()) {
+                interval = readInterval;
+            }
+        }
+        if (!isSuperseded()) {
+            writeTeardownField(() => {
+                this.interval = null;
+            });
+        }
+        if (interval !== null && interval !== undefined) {
+            if (!isSuperseded()) {
+                audioInputClearedIntervals.set(this, { count: nextDisconnectCount, interval });
+            }
+            clearIntervalQuietly(interval);
+        }
+
+        if (stream && (!isWeakKey(stream) || !releasedAudioInputResources.has(stream))) {
+            if (isWeakKey(stream)) releasedAudioInputResources.add(stream);
+            stopStreamTracks(stream, "microphone");
+        }
+        if (processor && (!isWeakKey(processor) || !releasedAudioInputResources.has(processor))) {
             if (isWeakKey(processor)) releasedAudioInputResources.add(processor);
             // Messages the worklet posted before this are still queued; without
             // a handler they don't land in the next connection's pcmData.
@@ -3184,11 +3276,16 @@ class LiveAudioInputManager {
                 console.error("Error disconnecting microphone processor", error);
             }
         }
-        if (isWeakKey(audioContext)) releasedAudioInputResources.add(audioContext);
-        try {
-            this._closeAudioContext(audioContext);
-        } catch {
-            closeAudioContext(audioContext, "Error closing microphone audio context");
+        const shouldCloseContext = audioContext
+            ? !isWeakKey(audioContext) || !releasedAudioInputResources.has(audioContext)
+            : !isSuperseded();
+        if (shouldCloseContext) {
+            if (isWeakKey(audioContext)) releasedAudioInputResources.add(audioContext);
+            try {
+                this._closeAudioContext(audioContext);
+            } catch {
+                closeAudioContext(audioContext, "Error closing microphone audio context");
+            }
         }
     }
 }
@@ -3208,6 +3305,13 @@ const stoppingMicLevelMeters = new WeakSet();
  * @type {WeakMap<object, number>}
  */
 const micLevelMeterStopCounts = new WeakMap();
+
+/**
+ * Counts start() entries per MicLevelMeter so stop() can detect re-entrant
+ * start() calls across frame cancellation, context teardown, and _emitLevel(0).
+ * @type {WeakMap<object, number>}
+ */
+const micLevelMeterStartCounts = new WeakMap();
 
 /**
  * Counts requestAnimationFrame() arming entries per MicLevelMeter so a nested
@@ -3287,9 +3391,17 @@ class MicLevelMeter {
 
     /** Throws if the browser refuses the audio context or the stream; nothing is left running then. */
     start(stream) {
+        const startCount = (micLevelMeterStartCounts.get(this) || 0) + 1;
+        micLevelMeterStartCounts.set(this, startCount);
         const generation = ++this.generation;
         runMicLevelMeterStop(this);
-        if (!stream || this.generation !== generation) return;
+        if (
+            !stream ||
+            (micLevelMeterStartCounts.get(this) || 0) !== startCount ||
+            this.generation !== generation
+        ) {
+            return;
+        }
         const startStopCount = micLevelMeterStopCounts.get(this) || 0;
         /** @type {AudioContext | null} */
         let createdContext = null;
@@ -3517,10 +3629,26 @@ class MicLevelMeter {
     stop() {
         const nextStopCount = (micLevelMeterStopCounts.get(this) || 0) + 1;
         micLevelMeterStopCounts.set(this, nextStopCount);
-        const frame = readTeardownField(() => /** @type {unknown} */ (this.frame));
-        writeTeardownField(() => {
-            this.frame = null;
-        });
+        const startCount = micLevelMeterStartCounts.get(this) || 0;
+        const frameArmCount = micLevelMeterFrameArmCounts.get(this) || 0;
+        const isRestarted = () =>
+            (micLevelMeterStartCounts.get(this) || 0) !== startCount ||
+            (micLevelMeterFrameArmCounts.get(this) || 0) !== frameArmCount;
+        const isSuperseded = () =>
+            (micLevelMeterStopCounts.get(this) || 0) !== nextStopCount || isRestarted();
+        /** @type {unknown} */
+        let frame = null;
+        if (!isSuperseded()) {
+            const readFrame = readTeardownField(() => /** @type {unknown} */ (this.frame));
+            if (!isSuperseded()) {
+                frame = readFrame;
+            }
+        }
+        if (!isSuperseded()) {
+            writeTeardownField(() => {
+                this.frame = null;
+            });
+        }
         if (frame !== null && frame !== undefined) {
             for (const arm of activeMicLevelFrameArms) {
                 if (arm.meter === this) {
@@ -3529,6 +3657,7 @@ class MicLevelMeter {
             }
         }
         cancelAnimationFrameQuietly(frame);
+        if (isSuperseded()) return;
         /** @type {AudioContext | null} */
         let context = null;
         let contextReadFailed = false;
@@ -3537,16 +3666,19 @@ class MicLevelMeter {
         } catch {
             contextReadFailed = true;
         }
+        if (isSuperseded()) return;
         if (context || contextReadFailed) {
             writeTeardownField(() => {
                 this.context = null;
             });
         }
-        if (context) {
+        if (context && (!isWeakKey(context) || !closedMicLevelContexts.has(context))) {
             if (isWeakKey(context)) closedMicLevelContexts.add(context);
             closeAudioContext(context);
         }
+        if (isSuperseded()) return;
         if (stoppingMicLevelMeters.has(this) || readTeardownField(() => this.stopping)) return;
+        if (isSuperseded()) return;
         stoppingMicLevelMeters.add(this);
         writeTeardownField(() => {
             this.stopping = true;
@@ -3555,17 +3687,21 @@ class MicLevelMeter {
         /** @type {unknown} */
         let calledEmitLevel = null;
         try {
-            const emitLevel = /** @type {unknown} */ (this._emitLevel);
-            if (typeof emitLevel === "function") {
-                calledEmitLevel = emitLevel;
-                emitLevel.call(this, 0);
-            } else if (typeof fallbackEmitLevel === "function") {
-                calledEmitLevel = fallbackEmitLevel;
-                fallbackEmitLevel.call(this, 0);
+            if (!isSuperseded()) {
+                const emitLevel = /** @type {unknown} */ (this._emitLevel);
+                if (!isSuperseded()) {
+                    if (typeof emitLevel === "function") {
+                        calledEmitLevel = emitLevel;
+                        emitLevel.call(this, 0);
+                    } else if (typeof fallbackEmitLevel === "function") {
+                        calledEmitLevel = fallbackEmitLevel;
+                        fallbackEmitLevel.call(this, 0);
+                    }
+                }
             }
         } catch (error) {
             console.error("Error in MicLevelMeter stop:", error);
-            if (calledEmitLevel !== fallbackEmitLevel && typeof fallbackEmitLevel === "function") {
+            if (!isRestarted() && calledEmitLevel !== fallbackEmitLevel && typeof fallbackEmitLevel === "function") {
                 try {
                     fallbackEmitLevel.call(this, 0);
                 } catch (fallbackError) {
@@ -4055,6 +4191,12 @@ class LiveFrameSource {
     _detach() {
         const nextDetachCount = (frameSourceDetachCounts.get(this) || 0) + 1;
         frameSourceDetachCounts.set(this, nextDetachCount);
+        const attachCount = frameSourceAttachCounts.get(this) || 0;
+        const timerArmCount = frameSourceTimerArmCounts.get(this) || 0;
+        const isSuperseded = () =>
+            (frameSourceDetachCounts.get(this) || 0) !== nextDetachCount ||
+            (frameSourceAttachCounts.get(this) || 0) !== attachCount ||
+            (frameSourceTimerArmCounts.get(this) || 0) !== timerArmCount;
         /** @type {FrameSourceDetachOutcome | null} */
         let activeOutcome = null;
         for (let i = activeFrameSourceDetaches.length - 1; i >= 0; i--) {
@@ -4064,10 +4206,19 @@ class LiveFrameSource {
                 break;
             }
         }
-        const interval = readTeardownField(() => /** @type {unknown} */ (this.interval));
-        writeTeardownField(() => {
-            this.interval = null;
-        });
+        /** @type {unknown} */
+        let interval = null;
+        if (!isSuperseded()) {
+            const readInterval = readTeardownField(() => /** @type {unknown} */ (this.interval));
+            if (!isSuperseded()) {
+                interval = readInterval;
+            }
+        }
+        if (!isSuperseded()) {
+            writeTeardownField(() => {
+                this.interval = null;
+            });
+        }
         if (interval !== null && interval !== undefined) {
             for (const arm of activeFrameSourceTimerArms) {
                 if (arm.source === this) {
@@ -4076,13 +4227,23 @@ class LiveFrameSource {
             }
         }
         clearIntervalQuietly(interval);
-        const stream = readTeardownField(() => this.stream);
-        writeTeardownField(() => {
-            this.stream = null;
-        });
+        if (isSuperseded()) return;
+        /** @type {MediaStream | null} */
+        let stream = null;
+        const readStream = readTeardownField(() => this.stream);
+        if (!isSuperseded()) {
+            stream = readStream;
+        }
+        if (!isSuperseded()) {
+            writeTeardownField(() => {
+                this.stream = null;
+            });
+        }
         if (!stream) return;
-        const previewVideoElement = readTeardownField(() => this.previewVideoElement);
-        if (previewVideoElement) {
+        const previewVideoElement = isSuperseded()
+            ? null
+            : readTeardownField(() => this.previewVideoElement);
+        if (previewVideoElement && !isSuperseded()) {
             clearPreviewSrcObject(previewVideoElement, stream, true);
             for (const attach of activeFrameSourceAttaches) {
                 if (attach.source === this) {
@@ -8166,14 +8327,20 @@ class G3RtcWebRtcManager {
      * letting synchronous teardown close() calls overwrite "failed" with "closed".
      */
     _failConnection() {
-        G3RtcWebRtcManager.showState("failed");
+        const closeCount = g3RtcCloseCounts.get(this) || 0;
+        const initiateCount = g3RtcInitiateCounts.get(this) || 0;
+        const isSuperseded = () =>
+            (g3RtcCloseCounts.get(this) || 0) !== closeCount ||
+            (g3RtcInitiateCounts.get(this) || 0) !== initiateCount;
+        G3RtcWebRtcManager.showState("failed", () => !isSuperseded());
+        if (isSuperseded()) return;
         const previousDepth = connectionFailureDepths.get(this) || 0;
         connectionFailureDepths.set(this, previousDepth + 1);
         writeTeardownField(() => {
             this.inConnectionFailed = true;
         });
         try {
-            invokeMediaCallback(this, "onConnectionFailed");
+            invokeMediaCallbackIf(this, "onConnectionFailed", () => !isSuperseded());
         } finally {
             if (previousDepth === 0) {
                 connectionFailureDepths.delete(this);
@@ -8195,27 +8362,46 @@ class G3RtcWebRtcManager {
      *     shows "n/a" there.
      */
     close(options = {}) {
-        g3RtcCloseCounts.set(this, (g3RtcCloseCounts.get(this) || 0) + 1);
+        const closeCount = (g3RtcCloseCounts.get(this) || 0) + 1;
+        g3RtcCloseCounts.set(this, closeCount);
+        const initiateCount = g3RtcInitiateCounts.get(this) || 0;
+        const isSuperseded = () =>
+            (g3RtcCloseCounts.get(this) || 0) !== closeCount ||
+            (g3RtcInitiateCounts.get(this) || 0) !== initiateCount;
         for (const init of activeG3RtcInitiates) {
             if (init.manager === this) {
                 init.protoClosed = true;
             }
         }
         const keepLocalMedia = readBooleanOption(options, "keepLocalMedia", false);
+        if (isSuperseded()) return;
         const markClosed = readBooleanOption(options, "markClosed", true);
+        if (isSuperseded()) return;
         runWebRtcTeardownMethod(this, "stopStatsPolling");
+        if (isSuperseded()) return;
         runWebRtcTeardownMethod(this, "clearConnectTimer");
+        if (isSuperseded()) return;
         writeTeardownField(() => {
             this.hasConnected = false;
         });
+        if (isSuperseded()) return;
         if (!keepLocalMedia) {
             runWebRtcTeardownMethod(this, "stopMicrophone");
+            if (isSuperseded()) return;
             runWebRtcTeardownMethod(this, "detachVideoStream");
+            if (isSuperseded()) return;
         }
-        const dataChannel = readTeardownField(() => this.dataChannel);
-        writeTeardownField(() => {
-            this.dataChannel = null;
-        });
+        /** @type {RTCDataChannel | null} */
+        let dataChannel = null;
+        const readDataChannel = readTeardownField(() => this.dataChannel);
+        if (!isSuperseded()) {
+            dataChannel = readDataChannel;
+        }
+        if (!isSuperseded()) {
+            writeTeardownField(() => {
+                this.dataChannel = null;
+            });
+        }
         if (dataChannel) {
             for (const init of activeG3RtcInitiates) {
                 if (init.manager === this) {
@@ -8224,10 +8410,18 @@ class G3RtcWebRtcManager {
             }
         }
         G3RtcWebRtcManager._closeQuietly(dataChannel);
-        const pc = readTeardownField(() => this.pc);
-        writeTeardownField(() => {
-            this.pc = null;
-        });
+        if (isSuperseded()) return;
+        /** @type {RTCPeerConnection | null} */
+        let pc = null;
+        const readPc = readTeardownField(() => this.pc);
+        if (!isSuperseded()) {
+            pc = readPc;
+        }
+        if (!isSuperseded()) {
+            writeTeardownField(() => {
+                this.pc = null;
+            });
+        }
         if (pc) {
             for (const init of activeG3RtcInitiates) {
                 if (init.manager === this) {
@@ -8236,12 +8430,15 @@ class G3RtcWebRtcManager {
             }
         }
         G3RtcWebRtcManager._closeQuietly(pc);
+        if (isSuperseded()) return;
         writeTeardownField(() => {
             this.audioSender = null;
         });
+        if (isSuperseded()) return;
         writeTeardownField(() => {
             this.videoSender = null;
         });
+        if (isSuperseded()) return;
         /** @type {unknown} */
         let onSendersDropped = null;
         try {
@@ -8249,6 +8446,7 @@ class G3RtcWebRtcManager {
         } catch (error) {
             console.warn("[WebRTC] Error reading onSendersDropped:", error);
         }
+        if (isSuperseded()) return;
         /** @type {unknown[]} */
         const droppedCallbacks = [];
         if (
@@ -8260,14 +8458,15 @@ class G3RtcWebRtcManager {
                     /** @type {{ [Symbol.iterator]?: unknown }} */ (onSendersDropped)[
                         Symbol.iterator
                     ];
-                if (typeof getIterator === "function") {
+                if (!isSuperseded() && typeof getIterator === "function") {
                     const iter = getIterator.call(onSendersDropped);
-                    if (iter && (typeof iter === "object" || typeof iter === "function")) {
+                    if (!isSuperseded() && iter && (typeof iter === "object" || typeof iter === "function")) {
                         const next = /** @type {{ next?: unknown }} */ (iter).next;
-                        if (typeof next === "function") {
-                            while (true) {
+                        if (!isSuperseded() && typeof next === "function") {
+                            while (!isSuperseded()) {
                                 const step = next.call(iter);
                                 if (
+                                    isSuperseded() ||
                                     !step ||
                                     (typeof step !== "object" && typeof step !== "function") ||
                                     step.done
@@ -8282,18 +8481,22 @@ class G3RtcWebRtcManager {
             } catch (error) {
                 console.warn("[WebRTC] Error reading sender-dropped callbacks:", error);
             }
-            try {
-                const clear = /** @type {{ clear?: unknown }} */ (onSendersDropped).clear;
-                if (typeof clear === "function") {
-                    clear.call(onSendersDropped);
+            if (!isSuperseded()) {
+                try {
+                    const clear = /** @type {{ clear?: unknown }} */ (onSendersDropped).clear;
+                    if (!isSuperseded() && typeof clear === "function") {
+                        clear.call(onSendersDropped);
+                    }
+                } catch (error) {
+                    console.warn("[WebRTC] Error clearing onSendersDropped:", error);
                 }
-            } catch (error) {
-                console.warn("[WebRTC] Error clearing onSendersDropped:", error);
             }
         }
-        writeTeardownField(() => {
-            this.remoteStream = null;
-        });
+        if (!isSuperseded()) {
+            writeTeardownField(() => {
+                this.remoteStream = null;
+            });
+        }
         for (const markDropped of droppedCallbacks) {
             try {
                 if (typeof markDropped === "function") markDropped();
@@ -8301,26 +8504,34 @@ class G3RtcWebRtcManager {
                 console.warn("[WebRTC] Error in sender-dropped callback:", error);
             }
         }
+        if (isSuperseded()) return;
         try {
             const videoEl =
                 readTeardownField(() => this.videoPlayerElement) ||
-                /** @type {HTMLVideoElement | null} */ (
-                    G3RtcWebRtcManager._getElementById("video_player")
-                );
-            if (videoEl && videoEl.srcObject) {
+                (!isSuperseded()
+                    ? /** @type {HTMLVideoElement | null} */ (
+                          G3RtcWebRtcManager._getElementById("video_player")
+                      )
+                    : null);
+            if (!isSuperseded() && videoEl && videoEl.srcObject && !isSuperseded()) {
                 videoEl.srcObject = null;
             }
         } catch (error) {
             console.warn("[WebRTC] Error clearing video srcObject:", error);
         }
+        if (isSuperseded()) return;
         // The speed readouts are reset by GeminiLiveAPI, which owns them for
         // both transports; these two are WebRTC's alone.
-        G3RtcWebRtcManager._setElementText("webrtc-fps", "--");
-        G3RtcWebRtcManager._setElementText("webrtc-packet-loss", "0");
+        G3RtcWebRtcManager._setElementText("webrtc-fps", "--", () => !isSuperseded());
+        if (isSuperseded()) return;
+        G3RtcWebRtcManager._setElementText("webrtc-packet-loss", "0", () => !isSuperseded());
+        if (isSuperseded()) return;
         const inConnectionFailed =
             (connectionFailureDepths.get(this) || 0) > 0 ||
             Boolean(readTeardownField(() => this.inConnectionFailed));
-        if (markClosed && !inConnectionFailed) G3RtcWebRtcManager.showState("closed");
+        if (!isSuperseded() && markClosed && !inConnectionFailed) {
+            G3RtcWebRtcManager.showState("closed", () => !isSuperseded());
+        }
     }
 
     /**
@@ -8352,9 +8563,13 @@ class G3RtcWebRtcManager {
         }
     }
 
-    /** Shows the connection state in the metrics panel. */
-    static showState(state) {
-        G3RtcWebRtcManager._setElementText("webrtc-state", state);
+    /**
+     * Shows the connection state in the metrics panel.
+     * @param {string} state
+     * @param {(() => boolean) | undefined} [shouldWrite]
+     */
+    static showState(state, shouldWrite) {
+        G3RtcWebRtcManager._setElementText("webrtc-state", state, shouldWrite);
     }
 }
 

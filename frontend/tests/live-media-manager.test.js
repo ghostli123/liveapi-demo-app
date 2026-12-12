@@ -39713,3 +39713,719 @@ test("LiveAudioOutputManager, G3RtcWebRtcManager, MicLevelMeter, and LiveAudioIn
         assert.equal(ctxClosed, 1);
     }
 });
+
+test("LiveAudioOutputManager.close(), LiveAudioInputManager.disconnectMicrophone(), MicLevelMeter.stop(), and LiveFrameSource._detach() re-check replacement ownership across re-entrant callbacks", () => {
+    // 1a. LiveAudioOutputManager.close(): re-entrant resume() inside this.workletNode getter preserves new audioContext/ready.
+    {
+        const newCtx = {
+            closed: false,
+            state: "running",
+            audioWorklet: { addModule: () => new Promise(() => {}) },
+            destination: {},
+            close() {
+                this.closed = true;
+                this.state = "closed";
+                return Promise.resolve();
+            },
+        };
+        const { LiveAudioOutputManager } = loadScript("live-media-manager.js", ["LiveAudioOutputManager"], {
+            AudioContext: class {
+                constructor() {
+                    return newCtx;
+                }
+            },
+            AudioWorkletNode: class {
+                constructor() {
+                    this.port = { postMessage() {} };
+                }
+                connect() {}
+                disconnect() {}
+            },
+        });
+        const mgr = new LiveAudioOutputManager();
+        let reentered = false;
+        let workletVal = {
+            disconnected: false,
+            port: { postMessage() {} },
+            disconnect() {
+                this.disconnected = true;
+            },
+        };
+        Object.defineProperty(mgr, "workletNode", {
+            configurable: true,
+            get() {
+                if (!reentered) {
+                    reentered = true;
+                    mgr.resume();
+                }
+                return workletVal;
+            },
+            set(v) {
+                workletVal = v;
+            },
+        });
+        mgr.close();
+        assert.equal(reentered, true);
+        assert.equal(mgr.audioContext, newCtx);
+        assert.notEqual(mgr.ready, null);
+        assert.equal(newCtx.closed, false);
+    }
+
+    // 1b. LiveAudioOutputManager.close(): re-entrant resume() inside this.audioContext getter still releases already-captured old workletNode without touching new audioContext/ready.
+    {
+        const oldWorklet = {
+            disconnected: false,
+            onprocessorerror: () => {},
+            port: { postMessage() {} },
+            disconnect() {
+                this.disconnected = true;
+            },
+        };
+        const newCtx = {
+            closed: false,
+            state: "running",
+            audioWorklet: { addModule: () => new Promise(() => {}) },
+            destination: {},
+            close() {
+                this.closed = true;
+                this.state = "closed";
+                return Promise.resolve();
+            },
+        };
+        const { LiveAudioOutputManager } = loadScript("live-media-manager.js", ["LiveAudioOutputManager"], {
+            AudioContext: class {
+                constructor() {
+                    return newCtx;
+                }
+            },
+        });
+        const mgr = new LiveAudioOutputManager();
+        mgr.workletNode = oldWorklet;
+        let ctxVal = null;
+        let reentered = false;
+        Object.defineProperty(mgr, "audioContext", {
+            configurable: true,
+            get() {
+                if (!reentered) {
+                    reentered = true;
+                    mgr.resume();
+                }
+                return ctxVal;
+            },
+            set(v) {
+                ctxVal = v;
+            },
+        });
+        mgr.close();
+        assert.equal(reentered, true);
+        assert.equal(oldWorklet.disconnected, true);
+        assert.equal(oldWorklet.onprocessorerror, null);
+        assert.equal(mgr.audioContext, newCtx);
+        assert.notEqual(mgr.ready, null);
+        assert.equal(newCtx.closed, false);
+    }
+
+    // 1c. LiveAudioOutputManager.close(): re-entrant resume() inside field-clearing setter still releases old resources without wiping new fields.
+    {
+        const oldWorklet = {
+            disconnected: false,
+            onprocessorerror: () => {},
+            port: { postMessage() {} },
+            disconnect() {
+                this.disconnected = true;
+            },
+        };
+        const oldCtx = {
+            closed: false,
+            state: "running",
+            close() {
+                this.closed = true;
+                this.state = "closed";
+                return Promise.resolve();
+            },
+        };
+        const newCtx = {
+            closed: false,
+            state: "running",
+            audioWorklet: { addModule: () => new Promise(() => {}) },
+            destination: {},
+            close() {
+                this.closed = true;
+                this.state = "closed";
+                return Promise.resolve();
+            },
+        };
+        const { LiveAudioOutputManager } = loadScript("live-media-manager.js", ["LiveAudioOutputManager"], {
+            AudioContext: class {
+                constructor() {
+                    return newCtx;
+                }
+            },
+        });
+        const mgr = new LiveAudioOutputManager();
+        mgr.workletNode = oldWorklet;
+        mgr.audioContext = oldCtx;
+        let readyVal = null;
+        let reentered = false;
+        Object.defineProperty(mgr, "ready", {
+            configurable: true,
+            get() {
+                return readyVal;
+            },
+            set(v) {
+                readyVal = v;
+                if (v === null && !reentered) {
+                    reentered = true;
+                    mgr.resume();
+                }
+            },
+        });
+        mgr.close();
+        assert.equal(reentered, true);
+        assert.equal(oldWorklet.disconnected, true);
+        assert.equal(oldCtx.closed, true);
+        assert.equal(mgr.audioContext, newCtx);
+        assert.notEqual(mgr.ready, null);
+        assert.equal(newCtx.closed, false);
+    }
+
+    // 2a. LiveAudioInputManager.disconnectMicrophone(): re-entrant connectMicrophone() inside this.stream getter preserves new stream/audioContext/pcmData.
+    {
+        const newCtx = {
+            closed: false,
+            state: "running",
+            audioWorklet: { addModule: () => Promise.resolve() },
+            createMediaStreamSource: () => ({ connect() {} }),
+            close() {
+                this.closed = true;
+                this.state = "closed";
+                return Promise.resolve();
+            },
+        };
+        const newStream = {
+            stopped: false,
+            getTracks: () => [
+                {
+                    stop() {
+                        newStream.stopped = true;
+                    },
+                },
+            ],
+        };
+        const { LiveAudioInputManager } = loadScript("live-media-manager.js", ["LiveAudioInputManager"], {
+            AudioContext: class {
+                constructor() {
+                    return newCtx;
+                }
+            },
+            navigator: { mediaDevices: { getUserMedia: () => new Promise(() => {}) } },
+        });
+        const mgr = new LiveAudioInputManager();
+        let reentered = false;
+        let streamVal = { getTracks: () => [{ stop() {} }] };
+        Object.defineProperty(mgr, "stream", {
+            configurable: true,
+            get() {
+                if (!reentered) {
+                    reentered = true;
+                    mgr.connectMicrophone();
+                    streamVal = newStream;
+                }
+                return streamVal;
+            },
+            set(v) {
+                streamVal = v;
+            },
+        });
+        mgr.disconnectMicrophone();
+        assert.equal(reentered, true);
+        assert.equal(newStream.stopped, false);
+        assert.equal(newCtx.closed, false);
+        assert.equal(mgr.audioContext, newCtx);
+        assert.equal(mgr.stream, newStream);
+    }
+
+    // 2b. LiveAudioInputManager.disconnectMicrophone(): re-entrant connectMicrophone() inside this.processor getter still stops old stream without touching new context.
+    {
+        const oldStream = {
+            stopped: false,
+            getTracks: () => [
+                {
+                    stop() {
+                        oldStream.stopped = true;
+                    },
+                },
+            ],
+        };
+        const newCtx = {
+            closed: false,
+            state: "running",
+            audioWorklet: { addModule: () => Promise.resolve() },
+            close() {
+                this.closed = true;
+                this.state = "closed";
+                return Promise.resolve();
+            },
+        };
+        const { LiveAudioInputManager } = loadScript("live-media-manager.js", ["LiveAudioInputManager"], {
+            AudioContext: class {
+                constructor() {
+                    return newCtx;
+                }
+            },
+            navigator: { mediaDevices: { getUserMedia: () => new Promise(() => {}) } },
+        });
+        const mgr = new LiveAudioInputManager();
+        mgr.stream = oldStream;
+        let reentered = false;
+        let procVal = null;
+        Object.defineProperty(mgr, "processor", {
+            configurable: true,
+            get() {
+                if (!reentered) {
+                    reentered = true;
+                    mgr.connectMicrophone();
+                }
+                return procVal;
+            },
+            set(v) {
+                procVal = v;
+            },
+        });
+        mgr.disconnectMicrophone();
+        assert.equal(reentered, true);
+        assert.equal(oldStream.stopped, true);
+        assert.equal(newCtx.closed, false);
+        assert.equal(mgr.audioContext, newCtx);
+    }
+
+    // 3a. MicLevelMeter.stop(): re-entrant start() inside cancelAnimationFrame() preserves new context/frame and suppresses stale onLevel(0).
+    {
+        const levels = [];
+        const newCtx = {
+            closed: false,
+            state: "running",
+            createMediaStreamSource: () => ({ connect() {} }),
+            createAnalyser: () => ({
+                fftSize: 256,
+                getFloatTimeDomainData(buf) {
+                    buf.fill(0.5);
+                },
+            }),
+            close() {
+                this.closed = true;
+                this.state = "closed";
+                return Promise.resolve();
+            },
+        };
+        let meter;
+        let reentered = false;
+        let nextRaf = 10;
+        const { MicLevelMeter } = loadScript("live-media-manager.js", ["MicLevelMeter"], {
+            AudioContext: class {
+                constructor() {
+                    return newCtx;
+                }
+            },
+            requestAnimationFrame: () => ++nextRaf,
+            cancelAnimationFrame() {
+                if (!reentered) {
+                    reentered = true;
+                    meter.start({ getAudioTracks: () => [{ readyState: "live" }] });
+                }
+            },
+        });
+        meter = new MicLevelMeter((v) => levels.push(v));
+        meter.frame = 1;
+        meter.stop();
+        assert.equal(reentered, true);
+        assert.equal(newCtx.closed, false);
+        assert.equal(meter.context, newCtx);
+        assert.equal(meter.frame, 11);
+        assert.equal(levels.length, 2);
+        assert.equal(levels[0], 0);
+        assert.ok(levels[1] > 0);
+    }
+
+    // 3b. MicLevelMeter.stop(): re-entrant start() inside throwing _emitLevel override suppresses fallback prototype _emitLevel(0).
+    {
+        const levels = [];
+        const newCtx = {
+            closed: false,
+            state: "running",
+            createMediaStreamSource: () => ({ connect() {} }),
+            createAnalyser: () => ({
+                fftSize: 256,
+                getFloatTimeDomainData(buf) {
+                    buf.fill(0.5);
+                },
+            }),
+            close() {
+                this.closed = true;
+                this.state = "closed";
+                return Promise.resolve();
+            },
+        };
+        const { MicLevelMeter } = loadScript("live-media-manager.js", ["MicLevelMeter"], {
+            AudioContext: class {
+                constructor() {
+                    return newCtx;
+                }
+            },
+            requestAnimationFrame: () => 21,
+            cancelAnimationFrame: () => {},
+        });
+        const meter = new MicLevelMeter((v) => levels.push(v));
+        let reentered = false;
+        meter._emitLevel = function (v) {
+            if (!reentered) {
+                reentered = true;
+                this.start({ getAudioTracks: () => [{ readyState: "live" }] });
+                throw new Error("override threw after restart");
+            }
+            MicLevelMeter.prototype._emitLevel.call(this, v);
+        };
+        meter.stop();
+        assert.equal(reentered, true);
+        assert.equal(meter.context, newCtx);
+        assert.equal(newCtx.closed, false);
+        assert.equal(levels.length, 1);
+        assert.ok(levels[0] > 0);
+    }
+
+    // 4a. LiveFrameSource._detach(): re-entrant _attach(newStream) inside clearInterval() preserves new stream and preview.
+    {
+        let source;
+        let reentered = false;
+        const newStream = {
+            stopped: false,
+            getVideoTracks: () => [
+                {
+                    readyState: "live",
+                    addEventListener() {},
+                    stop() {
+                        newStream.stopped = true;
+                    },
+                },
+            ],
+            getTracks: () => [
+                {
+                    stop() {
+                        newStream.stopped = true;
+                    },
+                },
+            ],
+        };
+        const preview = { srcObject: null, play: () => Promise.resolve() };
+        const { LiveFrameSource } = loadScript("live-media-manager.js", ["LiveFrameSource"], {
+            clearInterval() {
+                if (!reentered) {
+                    reentered = true;
+                    source._attach(newStream, false);
+                }
+            },
+        });
+        source = new LiveFrameSource(preview, null);
+        source.interval = 5;
+        source._detach();
+        assert.equal(reentered, true);
+        assert.equal(newStream.stopped, false);
+        assert.equal(source.stream, newStream);
+        assert.equal(preview.srcObject, newStream);
+    }
+
+    // 4b. LiveFrameSource._detach(): re-entrant _attach(newStream) inside this.stream setter stops old stream without clearing new stream or preview.
+    {
+        const oldStream = {
+            stopped: false,
+            getTracks: () => [
+                {
+                    stop() {
+                        oldStream.stopped = true;
+                    },
+                },
+            ],
+        };
+        const newStream = {
+            stopped: false,
+            getVideoTracks: () => [
+                {
+                    readyState: "live",
+                    addEventListener() {},
+                    stop() {
+                        newStream.stopped = true;
+                    },
+                },
+            ],
+            getTracks: () => [
+                {
+                    stop() {
+                        newStream.stopped = true;
+                    },
+                },
+            ],
+        };
+        const preview = { srcObject: oldStream, play: () => Promise.resolve() };
+        const { LiveFrameSource } = loadScript("live-media-manager.js", ["LiveFrameSource"], {
+            clearInterval: () => {},
+        });
+        const source = new LiveFrameSource(preview, null);
+        let streamVal = oldStream;
+        let reentered = false;
+        Object.defineProperty(source, "stream", {
+            configurable: true,
+            get() {
+                return streamVal;
+            },
+            set(v) {
+                streamVal = v;
+                if (v === null && !reentered) {
+                    reentered = true;
+                    source._attach(newStream, false);
+                }
+            },
+        });
+        source._detach();
+        assert.equal(reentered, true);
+        assert.equal(oldStream.stopped, true);
+        assert.equal(newStream.stopped, false);
+        assert.equal(source.stream, newStream);
+        assert.equal(preview.srcObject, newStream);
+    }
+});
+
+test("G3RtcWebRtcManager._failConnection() and close() re-check replacement ownership across re-entrant callbacks", () => {
+    // 1a. _failConnection(): re-entrant close() inside showState("failed") suppresses onConnectionFailed.
+    {
+        const els = {
+            "webrtc-state": { textContent: "" },
+            "webrtc-fps": { textContent: "" },
+            "webrtc-packet-loss": { textContent: "" },
+            video_player: { srcObject: { id: "old" } },
+        };
+        let mgr;
+        let failReentered = false;
+        let failCallbackCalls = 0;
+        let stateText = "";
+        Object.defineProperty(els["webrtc-state"], "textContent", {
+            configurable: true,
+            get: () => stateText,
+            set(v) {
+                stateText = v;
+                if (v === "failed" && !failReentered) {
+                    failReentered = true;
+                    mgr.close();
+                }
+            },
+        });
+        const { G3RtcWebRtcManager } = loadScript("live-media-manager.js", ["G3RtcWebRtcManager"], {
+            document: { getElementById: (id) => els[id] || null },
+        });
+        mgr = new G3RtcWebRtcManager(els.video_player);
+        mgr.onConnectionFailed = () => {
+            failCallbackCalls++;
+        };
+        mgr._failConnection();
+        assert.equal(failReentered, true);
+        assert.equal(failCallbackCalls, 0);
+    }
+
+    // 1b. _failConnection(): re-entrant close() inside document.getElementById("webrtc-state") skips writing "failed" and suppresses onConnectionFailed.
+    {
+        const els = {
+            "webrtc-state": { textContent: "" },
+            "webrtc-fps": { textContent: "" },
+            "webrtc-packet-loss": { textContent: "" },
+            video_player: { srcObject: null },
+        };
+        let mgr;
+        let reentered = false;
+        let failCalls = 0;
+        const { G3RtcWebRtcManager } = loadScript("live-media-manager.js", ["G3RtcWebRtcManager"], {
+            document: {
+                getElementById(id) {
+                    if (id === "webrtc-state" && !reentered) {
+                        reentered = true;
+                        mgr.close();
+                    }
+                    return els[id] || null;
+                },
+            },
+        });
+        mgr = new G3RtcWebRtcManager(els.video_player);
+        mgr.onConnectionFailed = () => {
+            failCalls++;
+        };
+        mgr._failConnection();
+        assert.equal(reentered, true);
+        assert.equal(els["webrtc-state"].textContent, "closed");
+        assert.equal(failCalls, 0);
+    }
+
+    // 1c. _failConnection(): re-entrant close() inside this.onConnectionFailed getter suppresses invoking the callback.
+    {
+        const els = {
+            "webrtc-state": { textContent: "" },
+            "webrtc-fps": { textContent: "" },
+            "webrtc-packet-loss": { textContent: "" },
+            video_player: { srcObject: null },
+        };
+        const { G3RtcWebRtcManager } = loadScript("live-media-manager.js", ["G3RtcWebRtcManager"], {
+            document: { getElementById: (id) => els[id] || null },
+        });
+        const mgr = new G3RtcWebRtcManager(els.video_player);
+        let reentered = false;
+        let failCalls = 0;
+        Object.defineProperty(mgr, "onConnectionFailed", {
+            configurable: true,
+            get() {
+                if (!reentered) {
+                    reentered = true;
+                    mgr.close();
+                }
+                return () => {
+                    failCalls++;
+                };
+            },
+        });
+        mgr._failConnection();
+        assert.equal(reentered, true);
+        assert.equal(failCalls, 0);
+        assert.equal(mgr.inConnectionFailed, false);
+    }
+
+    // 2a. close(): re-entrant initiateSession() inside onSendersDropped preserves new video_player.srcObject,
+    //     #webrtc-state ("negotiating"), and metrics while still running remaining old droppedCallbacks.
+    {
+        const els = {
+            "webrtc-state": { textContent: "" },
+            "webrtc-fps": { textContent: "" },
+            "webrtc-packet-loss": { textContent: "" },
+            video_player: { srcObject: { id: "old" } },
+        };
+        const { G3RtcWebRtcManager } = loadScript("live-media-manager.js", ["G3RtcWebRtcManager"], {
+            randomId: () => "id-1",
+            MediaStream: class {
+                addTrack() {}
+            },
+            document: { getElementById: (id) => els[id] || null },
+            RTCPeerConnection: class {
+                constructor() {
+                    this.iceGatheringState = "complete";
+                }
+                addTransceiver() {
+                    return {
+                        sender: { replaceTrack: () => Promise.resolve() },
+                        receiver: { track: {} },
+                    };
+                }
+                createDataChannel() {
+                    return { close() {} };
+                }
+                createOffer() {
+                    return Promise.resolve({ type: "offer", sdp: "v=0\r\n" });
+                }
+                setLocalDescription() {
+                    return Promise.resolve();
+                }
+                close() {}
+            },
+        });
+        const mgr = new G3RtcWebRtcManager(els.video_player);
+        let closeReentered = false;
+        let secondDroppedCalls = 0;
+        mgr.onSendersDropped.add(() => {
+            if (!closeReentered) {
+                closeReentered = true;
+                mgr.initiateSession().catch(() => {});
+                els.video_player.srcObject = { id: "new-stream" };
+                els["webrtc-fps"].textContent = "24";
+                els["webrtc-packet-loss"].textContent = "1";
+            }
+        });
+        mgr.onSendersDropped.add(() => {
+            secondDroppedCalls++;
+        });
+        mgr.close();
+        assert.equal(closeReentered, true);
+        assert.equal(secondDroppedCalls, 1);
+        assert.deepStrictEqual(els.video_player.srcObject, { id: "new-stream" });
+        assert.equal(els["webrtc-state"].textContent, "negotiating");
+        assert.equal(els["webrtc-fps"].textContent, "24");
+        assert.equal(els["webrtc-packet-loss"].textContent, "1");
+    }
+
+    // 2b. close(): re-entrant initiateSession() inside this.pc getter closes already-captured old dataChannel
+    //     without closing or clearing the replacement pc.
+    {
+        const els = {
+            "webrtc-state": { textContent: "" },
+            "webrtc-fps": { textContent: "" },
+            "webrtc-packet-loss": { textContent: "" },
+            video_player: { srcObject: null },
+        };
+        const pcs = [];
+        const { G3RtcWebRtcManager } = loadScript("live-media-manager.js", ["G3RtcWebRtcManager"], {
+            randomId: () => "id-2",
+            MediaStream: class {
+                addTrack() {}
+            },
+            document: { getElementById: (id) => els[id] || null },
+            RTCPeerConnection: class {
+                constructor() {
+                    this.closed = false;
+                    this.iceGatheringState = "complete";
+                    pcs.push(this);
+                }
+                addTransceiver() {
+                    return {
+                        sender: { replaceTrack: () => Promise.resolve() },
+                        receiver: { track: {} },
+                    };
+                }
+                createDataChannel() {
+                    return { close() {} };
+                }
+                createOffer() {
+                    return Promise.resolve({ type: "offer", sdp: "v=0\r\n" });
+                }
+                setLocalDescription() {
+                    return Promise.resolve();
+                }
+                close() {
+                    this.closed = true;
+                }
+            },
+        });
+        const mgr = new G3RtcWebRtcManager(els.video_player);
+        const oldDc = {
+            closed: false,
+            close() {
+                this.closed = true;
+            },
+        };
+        mgr.dataChannel = oldDc;
+        let pcVal = null;
+        let reentered = false;
+        Object.defineProperty(mgr, "pc", {
+            configurable: true,
+            get() {
+                if (!reentered) {
+                    reentered = true;
+                    mgr.initiateSession().catch(() => {});
+                }
+                return pcVal;
+            },
+            set(v) {
+                pcVal = v;
+            },
+        });
+        mgr.close();
+        assert.equal(reentered, true);
+        assert.equal(oldDc.closed, true);
+        assert.equal(pcs.length, 1);
+        assert.equal(pcs[0].closed, false);
+        assert.equal(mgr.pc, pcs[0]);
+        assert.equal(els["webrtc-state"].textContent, "negotiating");
+    }
+});
