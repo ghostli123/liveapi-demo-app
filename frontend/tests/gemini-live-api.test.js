@@ -24420,3 +24420,520 @@ test("openPreparedWebSocket(), _startIdleTimerForSession(), onReceiveMessage() c
         }
     }
 });
+
+test("_teardownSessionQuietly(), _teardownSession(), and disconnect() re-check lifecycle ownership across re-entrant overrides and getters", async () => {
+    function makeEnv() {
+        const sockets = [];
+        let nextTimer = 10;
+        let nextInterval = 100;
+        const clearedTimeouts = [];
+        const clearedIntervals = [];
+        class FakeWS {
+            constructor(url) {
+                this.url = url;
+                this.readyState = FakeWS.OPEN;
+                this.closed = false;
+                this.sent = [];
+                this.onopen = null;
+                this.onclose = null;
+                this.onerror = null;
+                this.onmessage = null;
+                sockets.push(this);
+            }
+            send(data) {
+                this.sent.push(data);
+            }
+            close() {
+                this.closed = true;
+                this.readyState = FakeWS.CLOSED;
+            }
+        }
+        FakeWS.CONNECTING = 0;
+        FakeWS.OPEN = 1;
+        FakeWS.CLOSED = 3;
+        const ctx = loadScript("gemini-live-api.js", ["GeminiLiveAPI"], {
+            WebSocket: FakeWS,
+            AbortController,
+            performance: { now: () => 1000 },
+            setTimeout: () => ++nextTimer,
+            clearTimeout: (id) => clearedTimeouts.push(id),
+            setInterval: () => ++nextInterval,
+            clearInterval: (id) => clearedIntervals.push(id),
+        });
+        return { ctx, sockets, clearedTimeouts, clearedIntervals };
+    }
+
+    // 1. _teardownSessionQuietly(): re-entrant replacement in throwing override, returning getter,
+    //    or throwing getter skips prototype fallback and preserves replacement socket; non-replacement
+    //    throw still falls back to prototype teardown.
+    for (const mode of ["override-throw", "getter-return", "getter-throw", "plain-throw"]) {
+        const { ctx, sockets } = makeEnv();
+        const api = new ctx.GeminiLiveAPI("ws://localhost:18731/ws", "/api/control", "/api/post_endpoint");
+        api.sessionId = "s-quiet";
+        const oldWs = { readyState: 1, closed: false, close() { this.closed = true; } };
+        api.webSocket = oldWs;
+        let reentered = false;
+        let customInvoked = 0;
+        if (mode === "override-throw") {
+            api._teardownSession = () => {
+                reentered = true;
+                api.setupWebSocketToService();
+                throw new Error("override boom after replacement");
+            };
+        } else if (mode === "getter-return") {
+            const proto = ctx.GeminiLiveAPI.prototype._teardownSession;
+            Object.defineProperty(api, "_teardownSession", {
+                configurable: true,
+                get() {
+                    if (!reentered) {
+                        reentered = true;
+                        api.setupWebSocketToService();
+                    }
+                    return function (opts) {
+                        customInvoked++;
+                        return proto.call(this, opts);
+                    };
+                },
+            });
+        } else if (mode === "getter-throw") {
+            Object.defineProperty(api, "_teardownSession", {
+                configurable: true,
+                get() {
+                    if (!reentered) {
+                        reentered = true;
+                        api.setupWebSocketToService();
+                    }
+                    throw new Error("getter boom after replacement");
+                },
+            });
+        } else {
+            api._teardownSession = () => {
+                throw new Error("plain boom");
+            };
+        }
+        const ok = api._teardownSessionQuietly();
+        if (mode === "plain-throw") {
+            assert.equal(ok, true, "plain-throw: fallback succeeded");
+            assert.equal(oldWs.closed, true, "plain-throw: old socket closed");
+            assert.equal(api.webSocket, null, "plain-throw: webSocket cleared");
+        } else {
+            assert.equal(reentered, true, `_teardownSessionQuietly/${mode}: reentered`);
+            assert.equal(ok, false, `_teardownSessionQuietly/${mode}: returned false`);
+            assert.equal(customInvoked, 0, `_teardownSessionQuietly/${mode}: stale method skipped`);
+            assert.equal(sockets.length, 1, `_teardownSessionQuietly/${mode}: replacement created`);
+            assert.equal(sockets[0].closed, false, `_teardownSessionQuietly/${mode}: replacement kept open`);
+            assert.equal(api.webSocket, sockets[0], `_teardownSessionQuietly/${mode}: webSocket preserved`);
+        }
+    }
+
+    // 2. _teardownSession(): throwing overrides or getters that start a replacement session or re-arm
+    //    timers skip prototype fallbacks for clearSetupTimer, stopUpdateBandwidthUsage, clearIdleTimer,
+    //    _closeWebRtcManager, and abandonSession.
+    {
+        // 2a. clearSetupTimer override starts replacement setupWebSocketToService() and throws.
+        const { ctx, sockets, clearedTimeouts } = makeEnv();
+        const api = new ctx.GeminiLiveAPI("ws://localhost:18731/ws", "/api/control", "/api/post_endpoint");
+        api.sessionId = "s-td-setup";
+        let reentered = false;
+        api.clearSetupTimer = () => {
+            if (!reentered) {
+                reentered = true;
+                api.setupWebSocketToService();
+                throw new Error("clearSetupTimer boom");
+            }
+        };
+        api._teardownSession();
+        assert.equal(reentered, true);
+        assert.equal(api.webSocket, sockets[0]);
+        assert.equal(sockets[0].closed, false);
+        assert.equal(api.setupTimer, 11);
+        assert.deepEqual(clearedTimeouts, []);
+    }
+    {
+        // 2b. stopUpdateBandwidthUsage override re-arms updateBandwidthUsage() and throws.
+        const { ctx, clearedIntervals } = makeEnv();
+        const api = new ctx.GeminiLiveAPI("ws://localhost:18731/ws", "/api/control", "/api/post_endpoint");
+        let reentered = false;
+        api.stopUpdateBandwidthUsage = () => {
+            if (!reentered) {
+                reentered = true;
+                api.updateBandwidthUsage(1000);
+                throw new Error("stopUpdateBandwidthUsage boom");
+            }
+        };
+        api._teardownSession();
+        assert.equal(reentered, true);
+        assert.equal(api.intervalId, 101);
+        assert.deepEqual(clearedIntervals, []);
+    }
+    {
+        // 2c. clearIdleTimer override re-arms startIdleTimer() and throws; replacement timer & activity kept.
+        const { ctx, clearedTimeouts } = makeEnv();
+        const api = new ctx.GeminiLiveAPI("ws://localhost:18731/ws", "/api/control", "/api/post_endpoint");
+        api.idleTimeoutMs = 5000;
+        let reentered = false;
+        api.clearIdleTimer = () => {
+            if (!reentered) {
+                reentered = true;
+                api.startIdleTimer();
+                throw new Error("clearIdleTimer boom");
+            }
+        };
+        api._teardownSession();
+        assert.equal(reentered, true);
+        assert.equal(api.idleTimer, 11);
+        assert.equal(api.lastActivityAt, 1000);
+        assert.deepEqual(clearedTimeouts, []);
+    }
+    {
+        // 2d. _closeWebRtcManager override starts replacement setupWebSocketToService() and throws.
+        const { ctx, sockets } = makeEnv();
+        const api = new ctx.GeminiLiveAPI("ws://localhost:18731/ws", "/api/control", "/api/post_endpoint");
+        api.sessionId = "s-td-rtc";
+        let rtcClosed = 0;
+        const replacementRtc = { close() { rtcClosed++; } };
+        let reentered = false;
+        api._closeWebRtcManager = () => {
+            if (!reentered) {
+                reentered = true;
+                api.webRtcManager = replacementRtc;
+                api.setupWebSocketToService();
+                throw new Error("_closeWebRtcManager boom");
+            }
+        };
+        api._teardownSession({ closeWebRtc: true });
+        assert.equal(reentered, true);
+        assert.equal(rtcClosed, 0);
+        assert.equal(api.webSocket, sockets[0]);
+        assert.equal(sockets[0].closed, false);
+    }
+    {
+        // 2e. abandonSession override starts replacement setupWebSocketToService() and throws.
+        const { ctx, sockets } = makeEnv();
+        const api = new ctx.GeminiLiveAPI("ws://localhost:18731/ws", "/api/control", "/api/post_endpoint");
+        api.sessionId = "s-td-abandon";
+        api.webSocket = { readyState: 0, close() {} };
+        let postCalls = 0;
+        api.sendPostRequest = () => {
+            postCalls++;
+            return Promise.resolve();
+        };
+        let reentered = false;
+        api.abandonSession = () => {
+            if (!reentered) {
+                reentered = true;
+                api.setupWebSocketToService();
+                throw new Error("abandonSession boom");
+            }
+        };
+        api._teardownSession({ abandonConnecting: true });
+        assert.equal(reentered, true);
+        assert.equal(postCalls, 0);
+        assert.equal(api.webSocket, sockets[0]);
+        assert.equal(sockets[0].closed, false);
+    }
+
+    // 3. disconnect(): re-entrant replacement inside _teardownSessionQuietly or cancelPrepare
+    //    getters/throwing overrides preserves replacement session AND does not poison its
+    //    sessionTeardownCounts so onopen/onmessage still fire.
+    for (const mode of ["quietly-getter", "quietly-override-throw", "inner-teardown-throw"]) {
+        const { ctx, sockets } = makeEnv();
+        const api = new ctx.GeminiLiveAPI("ws://localhost:18731/ws", "/api/control", "/api/post_endpoint");
+        api.sessionId = "s-disc";
+        api.transportMode = "websocket";
+        api.setApiHost("prod");
+        let reentered = false;
+        let setupSent = 0;
+        let received = 0;
+        api.onReceiveMessage = () => received++;
+        const origSendInitial = api.sendInitialSetupMessages;
+        api.sendInitialSetupMessages = async function (ws) {
+            setupSent++;
+            return origSendInitial.call(this, ws);
+        };
+        if (mode === "quietly-getter") {
+            const proto = ctx.GeminiLiveAPI.prototype._teardownSessionQuietly;
+            Object.defineProperty(api, "_teardownSessionQuietly", {
+                configurable: true,
+                get() {
+                    if (!reentered) {
+                        reentered = true;
+                        api.setupWebSocketToService();
+                    }
+                    return proto;
+                },
+            });
+        } else if (mode === "quietly-override-throw") {
+            api._teardownSessionQuietly = () => {
+                if (!reentered) {
+                    reentered = true;
+                    api.setupWebSocketToService();
+                }
+                throw new Error("quietly boom");
+            };
+        } else {
+            api._teardownSession = () => {
+                if (!reentered) {
+                    reentered = true;
+                    api.setupWebSocketToService();
+                }
+                throw new Error("inner teardown boom");
+            };
+        }
+        api.disconnect();
+        assert.equal(reentered, true, `disconnect/${mode}: reentered`);
+        assert.equal(sockets.length, 1, `disconnect/${mode}: replacement socket created`);
+        assert.equal(sockets[0].closed, false, `disconnect/${mode}: replacement socket kept open`);
+        assert.equal(api.webSocket, sockets[0], `disconnect/${mode}: replacement webSocket preserved`);
+        await sockets[0].onopen();
+        sockets[0].onmessage({ data: "{}" });
+        assert.equal(setupSent, 1, `disconnect/${mode}: replacement onopen not poisoned`);
+        assert.equal(received, 1, `disconnect/${mode}: replacement onmessage not poisoned`);
+    }
+    for (const mode of ["cancel-getter", "cancel-override-throw"]) {
+        const { ctx } = makeEnv();
+        const api = new ctx.GeminiLiveAPI("ws://localhost:18731/ws", "/api/control", "/api/post_endpoint");
+        api.initBackendService = () => new Promise(() => {});
+        let reentered = false;
+        let teardownCalls = 0;
+        api._teardownSessionQuietly = () => {
+            teardownCalls++;
+            return true;
+        };
+        if (mode === "cancel-getter") {
+            const proto = ctx.GeminiLiveAPI.prototype.cancelPrepare;
+            Object.defineProperty(api, "cancelPrepare", {
+                configurable: true,
+                get() {
+                    if (!reentered) {
+                        reentered = true;
+                        api.prepare(api.connectAttempt).catch(() => {});
+                    }
+                    return proto;
+                },
+            });
+        } else {
+            api.cancelPrepare = () => {
+                if (!reentered) {
+                    reentered = true;
+                    api.prepare(api.connectAttempt).catch(() => {});
+                }
+                throw new Error("cancelPrepare boom");
+            };
+        }
+        api.disconnect();
+        assert.equal(reentered, true, `disconnect/${mode}: reentered`);
+        assert.ok(api.prepareController instanceof AbortController, `disconnect/${mode}: replacement controller kept`);
+        assert.equal(api.prepareController.signal.aborted, false, `disconnect/${mode}: replacement not aborted`);
+        assert.equal(teardownCalls, 0, `disconnect/${mode}: trailing teardown skipped`);
+    }
+});
+
+test("prepare() method getters and finally cleanup re-check lifecycle ownership across re-entrant callbacks", async () => {
+    const ctx = loadScript("gemini-live-api.js", ["GeminiLiveAPI"], {
+        AbortController,
+        performance: { now: () => 1000 },
+        setTimeout: () => 1,
+        clearTimeout: () => {},
+        setInterval: () => 2,
+        clearInterval: () => {},
+    });
+
+    // 1a. prepare() finally primary branch: re-entrant prepare() inside prepareController getter
+    //     (both returning stale controller and throwing) preserves replacement prepareController.
+    for (const mode of ["return-stale", "throw-after-replace"]) {
+        const api = new ctx.GeminiLiveAPI("ws://localhost:18731/ws", "/api/control", "/api/post_endpoint");
+        api.initBackendService = async () => ({ project_id: "p1", idle_timeout_s: 0 });
+        api.setupFuncDeclarationToService = async () => {};
+        let ctrlSlot = null;
+        let firstCtrl = null;
+        let replacementCtrl = null;
+        let reads = 0;
+        let reentered = false;
+        Object.defineProperty(api, "prepareController", {
+            configurable: true,
+            get() {
+                reads++;
+                if (reads === 2 && !reentered) {
+                    reentered = true;
+                    api.connectAttempt++;
+                    api.prepare(api.connectAttempt).catch(() => {});
+                    replacementCtrl = ctrlSlot;
+                    if (mode === "throw-after-replace") {
+                        throw new Error("getter boom after replacement");
+                    }
+                    return firstCtrl;
+                }
+                return ctrlSlot;
+            },
+            set(v) {
+                if (firstCtrl === null && v !== null) firstCtrl = v;
+                ctrlSlot = v;
+            },
+        });
+        await api.prepare(api.connectAttempt);
+        assert.equal(reentered, true, `finally-primary/${mode}: reentered`);
+        assert.ok(replacementCtrl && replacementCtrl !== firstCtrl, `finally-primary/${mode}: replacement created`);
+        assert.equal(ctrlSlot, replacementCtrl, `finally-primary/${mode}: replacement preserved`);
+    }
+
+    // 1b. prepare() finally else-if branch (prepareAttemptCounts already advanced by an overlapping
+    //     prepare() that didn't overwrite prepareController): re-entrant prepare() inside the getter
+    //     still preserves its replacement prepareController.
+    {
+        const api = new ctx.GeminiLiveAPI("ws://localhost:18731/ws", "/api/control", "/api/post_endpoint");
+        let resolveFirstInit;
+        let initCalls = 0;
+        api.initBackendService = () => {
+            initCalls++;
+            if (initCalls === 1) {
+                return new Promise((resolve) => {
+                    resolveFirstInit = resolve;
+                });
+            }
+            return new Promise(() => {});
+        };
+        api.setupFuncDeclarationToService = async () => {};
+        let ctrlSlot = null;
+        let firstCtrl = null;
+        let replacementCtrl = null;
+        let inElseIf = false;
+        let reentered = false;
+        Object.defineProperty(api, "prepareController", {
+            configurable: true,
+            get() {
+                if (inElseIf && !reentered) {
+                    reentered = true;
+                    // Start a third prepare() whose attempt matches connectAttempt so it installs a controller.
+                    api.prepare(api.connectAttempt).catch(() => {});
+                    replacementCtrl = ctrlSlot;
+                    return firstCtrl;
+                }
+                return ctrlSlot;
+            },
+            set(v) {
+                if (firstCtrl === null && v !== null) firstCtrl = v;
+                ctrlSlot = v;
+            },
+        });
+        const firstPrepare = api.prepare(api.connectAttempt);
+        // Start a second prepare() with a mismatched attempt so prepareAttemptCounts advances
+        // without overwriting prepareController.
+        await api.prepare(api.connectAttempt + 99);
+        assert.equal(ctrlSlot, firstCtrl);
+        inElseIf = true;
+        resolveFirstInit({ project_id: "p1", idle_timeout_s: 0 });
+        await firstPrepare;
+        assert.equal(reentered, true);
+        assert.ok(replacementCtrl && replacementCtrl !== firstCtrl);
+        assert.equal(ctrlSlot, replacementCtrl);
+    }
+
+    // 2. prepare() method getters: re-entrant disconnect() inside initBackendService, setProjectId,
+    //    or setupFuncDeclarationToService getter skips the call and returns false; created sessions
+    //    are abandoned while uncreated ones are not.
+    for (const target of ["initBackendService", "setProjectId", "setupFuncDeclarationToService"]) {
+        const api = new ctx.GeminiLiveAPI("ws://localhost:18731/ws", "/api/control", "/api/post_endpoint");
+        api.sessionId = `s-prep-${target}`;
+        const abandoned = [];
+        api.abandonSession = (id) => abandoned.push(id);
+        let initCalls = 0;
+        let projectCalls = 0;
+        let fcCalls = 0;
+        let reentered = false;
+
+        if (target === "initBackendService") {
+            Object.defineProperty(api, "initBackendService", {
+                configurable: true,
+                get() {
+                    if (!reentered) {
+                        reentered = true;
+                        api.disconnect();
+                    }
+                    return async () => {
+                        initCalls++;
+                        return { project_id: "p1", idle_timeout_s: 0 };
+                    };
+                },
+            });
+        } else {
+            api.initBackendService = async () => {
+                initCalls++;
+                return { project_id: "p1", idle_timeout_s: 0 };
+            };
+        }
+
+        if (target === "setProjectId") {
+            Object.defineProperty(api, "setProjectId", {
+                configurable: true,
+                get() {
+                    if (!reentered) {
+                        reentered = true;
+                        api.disconnect();
+                    }
+                    return () => {
+                        projectCalls++;
+                    };
+                },
+            });
+        } else {
+            api.setProjectId = () => {
+                projectCalls++;
+            };
+        }
+
+        if (target === "setupFuncDeclarationToService") {
+            Object.defineProperty(api, "setupFuncDeclarationToService", {
+                configurable: true,
+                get() {
+                    if (!reentered) {
+                        reentered = true;
+                        api.disconnect();
+                    }
+                    return async () => {
+                        fcCalls++;
+                    };
+                },
+            });
+        } else {
+            api.setupFuncDeclarationToService = async () => {
+                fcCalls++;
+            };
+        }
+
+        const ok = await api.prepare(api.connectAttempt);
+        assert.equal(reentered, true, `prepare/${target}: reentered`);
+        assert.equal(ok, false, `prepare/${target}: returned false`);
+        if (target === "initBackendService") {
+            assert.equal(initCalls, 0);
+            assert.equal(projectCalls, 0);
+            assert.equal(fcCalls, 0);
+            assert.deepEqual(abandoned, []);
+        } else if (target === "setProjectId") {
+            assert.equal(initCalls, 1);
+            assert.equal(projectCalls, 0);
+            assert.equal(fcCalls, 0);
+            assert.deepEqual(abandoned, ["s-prep-setProjectId"]);
+        } else {
+            assert.equal(initCalls, 1);
+            assert.equal(projectCalls, 1);
+            assert.equal(fcCalls, 0);
+            assert.deepEqual(abandoned, ["s-prep-setupFuncDeclarationToService"]);
+        }
+    }
+
+    // 3. Non-function method overrides without re-entrancy still reject with TypeError and report error.
+    for (const target of ["initBackendService", "setProjectId", "setupFuncDeclarationToService"]) {
+        const api = new ctx.GeminiLiveAPI("ws://localhost:18731/ws", "/api/control", "/api/post_endpoint");
+        api.sessionId = `s-nonfn-${target}`;
+        const errors = [];
+        api.onErrorMessage = (msg) => errors.push(msg);
+        api.abandonSession = () => {};
+        if (target !== "initBackendService") {
+            api.initBackendService = async () => ({ project_id: "p1", idle_timeout_s: 0 });
+        }
+        api[target] = null;
+        await assert.rejects(() => api.prepare(api.connectAttempt), { name: "TypeError" }, target);
+        assert.equal(errors.length, 1, `non-function/${target}: error reported`);
+    }
+});

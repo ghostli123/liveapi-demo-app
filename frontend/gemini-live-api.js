@@ -687,21 +687,24 @@ function abortControllerSafely(controller) {
 /**
  * Clears `target[key]` to `null` when its current value equals `expectedValue`
  * or cannot be read (throwing getter), while preserving readable replacement
- * values. Returns `true` when the slot no longer holds `expectedValue` (either
- * replaced or cleared without throwing) and `false` if clearing threw.
+ * values and skipping the write when `shouldClearAfterRead()` flipped false
+ * during the read. Returns `true` when the slot no longer holds
+ * `expectedValue` (either replaced, superseded, or cleared without throwing)
+ * and `false` if clearing threw.
  * @param {object} target
  * @param {string} key
  * @param {*} expectedValue
+ * @param {(() => boolean) | null} [shouldClearAfterRead=null]
  * @returns {boolean}
  */
-function clearOwnedApiField(target, key, expectedValue) {
+function clearOwnedApiField(target, key, expectedValue, shouldClearAfterRead = null) {
     let shouldClear = true;
     try {
         shouldClear = /** @type {Record<string, unknown>} */ (target)[key] === expectedValue;
     } catch {
         // Getter threw after an assignment attempt; clear the backing field best-effort.
     }
-    if (!shouldClear) return true;
+    if (!shouldClear || (shouldClearAfterRead && !shouldClearAfterRead())) return true;
     try {
         /** @type {Record<string, unknown>} */ (target)[key] = null;
         return true;
@@ -1342,17 +1345,19 @@ function runGeminiTeardownMethodIf(instance, methodName, shouldRun, ...args) {
         }
         called = method;
         const ok = method.apply(instance, args) !== false;
-        if (counterMap && getApiCounter(counterMap, instance) === beforeCount) {
-            bumpApiCounter(counterMap, instance);
-        }
-        if (
-            methodName === "disconnect" &&
-            getApiCounter(disconnectCounts, instance) === beforeDisconnectCount
-        ) {
-            bumpApiCounter(disconnectCounts, instance);
-        }
-        if (methodName === "abandonSession") {
-            markAbandonedSession(instance, args[0]);
+        if (!shouldRun || shouldRun()) {
+            if (counterMap && getApiCounter(counterMap, instance) === beforeCount) {
+                bumpApiCounter(counterMap, instance);
+            }
+            if (
+                methodName === "disconnect" &&
+                getApiCounter(disconnectCounts, instance) === beforeDisconnectCount
+            ) {
+                bumpApiCounter(disconnectCounts, instance);
+            }
+            if (methodName === "abandonSession") {
+                markAbandonedSession(instance, args[0]);
+            }
         }
         return ok;
     } catch {
@@ -1870,7 +1875,15 @@ class GeminiLiveAPI {
                 abortNextController();
             }
             console.log("prepare(): Initializing backend service...");
-            const control = await this.initBackendService(sessionId, isCurrent, signal);
+            const initBackendService = this.initBackendService;
+            if (isCancelledByCounter()) {
+                abortNextController();
+                return false;
+            }
+            if (typeof initBackendService !== "function") {
+                throw new TypeError("initBackendService is not a function");
+            }
+            const control = await initBackendService.call(this, sessionId, isCurrent, signal);
             created = true;
             if (!isCurrent()) {
                 abortNextController();
@@ -1885,7 +1898,16 @@ class GeminiLiveAPI {
                 return false;
             }
             if (projectId) {
-                this.setProjectId(projectId);
+                const setProjectId = this.setProjectId;
+                if (isCancelledByCounter()) {
+                    abortNextController();
+                    runGeminiTeardownMethod(this, "abandonSession", sessionId);
+                    return false;
+                }
+                if (typeof setProjectId !== "function") {
+                    throw new TypeError("setProjectId is not a function");
+                }
+                setProjectId.call(this, projectId);
                 if (isCancelledByCounter()) {
                     abortNextController();
                     runGeminiTeardownMethod(this, "abandonSession", sessionId);
@@ -1906,7 +1928,16 @@ class GeminiLiveAPI {
             }
 
             console.log("prepare(): Setting up function declarations...");
-            await this.setupFuncDeclarationToService(sessionId, signal);
+            const setupFuncDeclarationToService = this.setupFuncDeclarationToService;
+            if (isCancelledByCounter()) {
+                abortNextController();
+                runGeminiTeardownMethod(this, "abandonSession", sessionId);
+                return false;
+            }
+            if (typeof setupFuncDeclarationToService !== "function") {
+                throw new TypeError("setupFuncDeclarationToService is not a function");
+            }
+            await setupFuncDeclarationToService.call(this, sessionId, signal);
         } catch (error) {
             if (created) {
                 runGeminiTeardownMethod(this, "abandonSession", sessionId);
@@ -1926,9 +1957,18 @@ class GeminiLiveAPI {
         } finally {
             removeActiveRecord(activePrepareRecords, prepareRecord);
             if (prepareControllerAttempted && controller !== null) {
-                if (getApiCounter(prepareAttemptCounts, this) === prepareToken) {
-                    clearOwnedApiField(this, "prepareController", controller);
-                } else if (readErrorProp(this, "prepareController") === controller) {
+                const prepareCountBeforeFinally = getApiCounter(prepareAttemptCounts, this);
+                if (prepareCountBeforeFinally === prepareToken) {
+                    clearOwnedApiField(
+                        this,
+                        "prepareController",
+                        controller,
+                        () => getApiCounter(prepareAttemptCounts, this) === prepareToken
+                    );
+                } else if (
+                    readErrorProp(this, "prepareController") === controller &&
+                    getApiCounter(prepareAttemptCounts, this) === prepareCountBeforeFinally
+                ) {
                     try {
                         this.prepareController = null;
                     } catch {
@@ -2093,10 +2133,26 @@ class GeminiLiveAPI {
         const prevDepth = enterApiDepth(teardownDepths, this);
         bumpApiCounter(sessionTeardownCounts, this);
         const startBefore = getApiCounter(sessionStartCounts, this);
+        const prepareBefore = getApiCounter(prepareAttemptCounts, this);
         const setupWsBefore = getApiCounter(setupWsAttemptCounts, this);
+        const setupTimerArmBefore = getApiCounter(setupTimerArmCounts, this);
+        const bandwidthArmBefore = getApiCounter(bandwidthArmCounts, this);
+        const idleTimerStartBefore = getApiCounter(idleTimerStartCounts, this);
+        const idleTimerArmBefore = getApiCounter(idleTimerArmCounts, this);
+        const activityBefore = getApiCounter(activityNoteCounts, this);
         const isReplaced = () =>
             getApiCounter(sessionStartCounts, this) !== startBefore ||
+            getApiCounter(prepareAttemptCounts, this) !== prepareBefore ||
             getApiCounter(setupWsAttemptCounts, this) !== setupWsBefore;
+        const shouldContinue = () => !isReplaced();
+        const shouldClearSetupTimer = () =>
+            !isReplaced() && getApiCounter(setupTimerArmCounts, this) === setupTimerArmBefore;
+        const shouldStopBandwidth = () =>
+            !isReplaced() && getApiCounter(bandwidthArmCounts, this) === bandwidthArmBefore;
+        const shouldClearIdleTimer = () =>
+            !isReplaced() &&
+            getApiCounter(idleTimerStartCounts, this) === idleTimerStartBefore &&
+            getApiCounter(idleTimerArmCounts, this) === idleTimerArmBefore;
         try {
             const abandonConnectingOpt = readErrorProp(options, "abandonConnecting");
             const abandonConnecting =
@@ -2109,20 +2165,27 @@ class GeminiLiveAPI {
                     ? readErrorProp(this, "transportMode") === "webrtc"
                     : Boolean(markClosedOpt);
             if (isReplaced()) return;
-            runGeminiTeardownMethod(this, "clearSetupTimer");
+            runGeminiTeardownMethodIf(this, "clearSetupTimer", shouldClearSetupTimer);
             if (isReplaced()) return;
-            runGeminiTeardownMethod(this, "stopUpdateBandwidthUsage");
+            runGeminiTeardownMethodIf(this, "stopUpdateBandwidthUsage", shouldStopBandwidth);
             if (isReplaced()) return;
-            runGeminiTeardownMethod(this, "clearIdleTimer");
+            runGeminiTeardownMethodIf(this, "clearIdleTimer", shouldClearIdleTimer);
             if (isReplaced()) return;
-            try {
-                this.lastActivityAt = null;
-            } catch {
-                // Best effort on frozen/hostile instances.
+            if (
+                getApiCounter(activityNoteCounts, this) === activityBefore &&
+                getApiCounter(idleTimerStartCounts, this) === idleTimerStartBefore
+            ) {
+                try {
+                    this.lastActivityAt = null;
+                } catch {
+                    // Best effort on frozen/hostile instances.
+                }
             }
             if (isReplaced()) return;
             if (closeWebRtc) {
-                runGeminiTeardownMethod(this, "_closeWebRtcManager", { markClosed });
+                runGeminiTeardownMethodIf(this, "_closeWebRtcManager", shouldContinue, {
+                    markClosed,
+                });
                 if (isReplaced()) return;
             }
             const webSocket = readErrorProp(this, "webSocket");
@@ -2165,7 +2228,12 @@ class GeminiLiveAPI {
                     if (isConnecting && !isReplaced()) {
                         const sessionId = readErrorProp(this, "sessionId");
                         if (!isReplaced() && sessionId !== undefined) {
-                            runGeminiTeardownMethod(this, "abandonSession", sessionId);
+                            runGeminiTeardownMethodIf(
+                                this,
+                                "abandonSession",
+                                shouldContinue,
+                                sessionId
+                            );
                         }
                     }
                 }
@@ -2188,16 +2256,27 @@ class GeminiLiveAPI {
      * Best-effort session teardown for error paths so a throwing
      * `_teardownSession` override or getter cannot mask the original error,
      * escape out of timer/socket callbacks, or skip `_reportError()`. Falls
-     * back to `GeminiLiveAPI.prototype._teardownSession` on throw.
+     * back to `GeminiLiveAPI.prototype._teardownSession` on throw unless a
+     * replacement session was started re-entrantly.
      * @param {{abandonConnecting?: boolean, closeWebRtc?: boolean, markClosed?: boolean} | null} [options]
      * @returns {boolean} Whether teardown completed without throwing.
      */
     _teardownSessionQuietly(options = undefined) {
+        const startBefore = getApiCounter(sessionStartCounts, this);
+        const prepareBefore = getApiCounter(prepareAttemptCounts, this);
+        const setupWsBefore = getApiCounter(setupWsAttemptCounts, this);
+        const isReplaced = () =>
+            getApiCounter(sessionStartCounts, this) !== startBefore ||
+            getApiCounter(prepareAttemptCounts, this) !== prepareBefore ||
+            getApiCounter(setupWsAttemptCounts, this) !== setupWsBefore;
         const fallback = GeminiLiveAPI.prototype._teardownSession;
         /** @type {unknown} */
         let called = null;
         try {
             const method = this._teardownSession;
+            if (isReplaced()) {
+                return false;
+            }
             if (typeof method !== "function") {
                 throw new TypeError("_teardownSession is not a function");
             }
@@ -2209,7 +2288,7 @@ class GeminiLiveAPI {
             }
             return true;
         } catch {
-            if (called === fallback || typeof fallback !== "function") {
+            if (isReplaced() || called === fallback || typeof fallback !== "function") {
                 return false;
             }
             try {
@@ -3416,10 +3495,13 @@ class GeminiLiveAPI {
         bumpApiCounter(disconnectCounts, this);
         const teardownGen = bumpApiCounter(sessionTeardownCounts, this);
         const startBefore = getApiCounter(sessionStartCounts, this);
+        const prepareBefore = getApiCounter(prepareAttemptCounts, this);
         const setupWsBefore = getApiCounter(setupWsAttemptCounts, this);
         const isReplaced = () =>
             getApiCounter(sessionStartCounts, this) !== startBefore ||
+            getApiCounter(prepareAttemptCounts, this) !== prepareBefore ||
             getApiCounter(setupWsAttemptCounts, this) !== setupWsBefore;
+        const shouldContinue = () => !isReplaced();
         try {
             try {
                 this.connectAttempt++; // Abandons a connect() or resume() in progress.
@@ -3431,12 +3513,12 @@ class GeminiLiveAPI {
             }
             if (isReplaced()) return;
             const teardownBeforeCancel = getApiCounter(sessionTeardownCounts, this);
-            runGeminiTeardownMethod(this, "cancelPrepare");
+            runGeminiTeardownMethodIf(this, "cancelPrepare", shouldContinue);
             if (getApiCounter(sessionTeardownCounts, this) !== teardownBeforeCancel) {
                 bumpApiCounter(reentrantTeardownCounts, this);
             }
             if (isReplaced()) return;
-            runGeminiTeardownMethod(this, "_teardownSessionQuietly");
+            runGeminiTeardownMethodIf(this, "_teardownSessionQuietly", shouldContinue);
         } finally {
             exitApiDepth(disconnectDepths, this, prevDepth);
         }
