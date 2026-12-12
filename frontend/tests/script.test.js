@@ -39425,3 +39425,239 @@ test("handleRecordClick(), startCameraCapture(), startScreenCapture(), turnBtnCl
         assert.equal(element("connected").hidden, false);
     }
 });
+
+test("handleRecordClick() recorder.onstop and catch re-check ownership across closeModal(), resetRecordButton(), and errorReason()", async () => {
+    const settle = () => new Promise((r) => setTimeout(r, 0));
+    const fakeTrack = () => ({
+        kind: "audio",
+        readyState: "live",
+        stop() {
+            this.readyState = "ended";
+        },
+    });
+    const makeOfflineCtx = (durationS) =>
+        class FakeOfflineAudioContext {
+            constructor(c, l, sr) {
+                this.length = l;
+                this.sampleRate = sr;
+                this.destination = {};
+            }
+            async decodeAudioData() {
+                const len = Math.max(1, Math.floor(24000 * durationS));
+                return {
+                    duration: durationS,
+                    numberOfChannels: 1,
+                    length: len,
+                    sampleRate: 24000,
+                    getChannelData: () => new Float32Array(len),
+                };
+            }
+            createBufferSource() {
+                return { buffer: null, connect() {}, start() {} };
+            }
+            async startRendering() {
+                const len = Math.max(1, Math.floor(24000 * durationS));
+                return {
+                    numberOfChannels: 1,
+                    length: len,
+                    sampleRate: 24000,
+                    getChannelData: () => new Float32Array(len),
+                };
+            }
+        };
+    class FakeFileReader {
+        readAsDataURL() {
+            this.result = "data:audio/wav;base64,UklGRg==";
+            this.onload?.();
+        }
+    }
+
+    // 1. Success path: opener.focus() inside closeModal() re-opening the modal or showing a newer dialog
+    //    prevents recorder.onstop from overwriting #dialogMessage; normal closeModal() still shows success.
+    for (const mode of ["reopen-and-show", "show-only", "normal"]) {
+        class FakeRecorder {
+            constructor(stream) {
+                this.stream = stream;
+                this.mimeType = "audio/webm";
+            }
+            start() {}
+            stop() {
+                this.onstop?.();
+            }
+        }
+        let nowMs = 1000;
+        const app = loadApp({
+            MediaRecorder: FakeRecorder,
+            OfflineAudioContext: makeOfflineCtx(12),
+            FileReader: FakeFileReader,
+            performance: { now: () => nowMs },
+            navigator: {
+                mediaDevices: {
+                    getUserMedia: async () => ({ getTracks: () => [fakeTrack()] }),
+                },
+            },
+            setTimeout: () => 1,
+            clearTimeout() {},
+        });
+        const openerBtn = {
+            focus() {
+                if (mode === "reopen-and-show") {
+                    app.context.openModal();
+                    app.context.AppUI.showModal("Replacement modal message");
+                } else if (mode === "show-only") {
+                    app.context.AppUI.showModal("Focus alert message");
+                }
+            },
+        };
+        app.document.activeElement = openerBtn;
+        app.context.openModal();
+        app.element("newVoiceName").value = "FocusVoice";
+        await app.context.handleRecordClick();
+        nowMs = 15000;
+        await app.context.handleRecordClick();
+        await settle();
+        await settle();
+
+        if (mode === "reopen-and-show") {
+            assert.equal(app.element("dialogMessage").textContent, "Replacement modal message");
+        } else if (mode === "show-only") {
+            assert.equal(app.element("dialogMessage").textContent, "Focus alert message");
+        } else {
+            assert.match(
+                app.element("dialogMessage").textContent,
+                /New branded voice "FocusVoice" has been created/
+            );
+        }
+    }
+
+    // 2. Short-mic-ended branch: resetRecordButton() triggering a newer modal/dialog suppresses stale alert.
+    {
+        let activeRecorder = null;
+        class FakeRecorder {
+            constructor(stream) {
+                this.stream = stream;
+                this.mimeType = "audio/webm";
+                activeRecorder = this;
+            }
+            start() {}
+            stop() {
+                this.onstop?.();
+            }
+        }
+        const app = loadApp({
+            MediaRecorder: FakeRecorder,
+            OfflineAudioContext: makeOfflineCtx(3),
+            FileReader: FakeFileReader,
+            performance: { now: () => 1000 },
+            navigator: {
+                mediaDevices: {
+                    getUserMedia: async () => ({ getTracks: () => [fakeTrack()] }),
+                },
+            },
+            setTimeout: () => 1,
+            clearTimeout() {},
+        });
+        app.context.openModal();
+        app.element("newVoiceName").value = "ShortMic";
+        await app.context.handleRecordClick();
+        let hooked = false;
+        const statusEl = app.element("recordStatus");
+        Object.defineProperty(statusEl, "textContent", {
+            configurable: true,
+            get() {
+                return this._t || "";
+            },
+            set(v) {
+                this._t = v;
+                if (!hooked && v === "") {
+                    hooked = true;
+                    app.context.AppUI.showModal("Newer short-branch dialog");
+                }
+            },
+        });
+        // Simulate microphone unplug stopping the recorder while isRecording is still true.
+        activeRecorder.onstop();
+        await settle();
+        await settle();
+        assert.equal(app.element("dialogMessage").textContent, "Newer short-branch dialog");
+    }
+
+    // 3. recorder.onstop catch branch: re-entrant modal/dialog during resetRecordButton() or errorReason()
+    //    suppresses the stale "Could not process the recording" dialog.
+    for (const mode of ["resetRecordButton", "errorReason"]) {
+        class FakeRecorder {
+            constructor(stream) {
+                this.stream = stream;
+                this.mimeType = "audio/webm";
+            }
+            start() {}
+            stop() {
+                this.onstop?.();
+            }
+        }
+        let app;
+        class FailingOfflineAudioContext {
+            constructor(c, l, sr) {
+                this.length = l;
+                this.sampleRate = sr;
+                this.destination = {};
+            }
+            async decodeAudioData() {
+                if (mode === "errorReason") {
+                    const err = {};
+                    Object.defineProperty(err, "message", {
+                        configurable: true,
+                        get() {
+                            app.context.AppUI.showModal("Newer errorReason dialog");
+                            return "bad audio";
+                        },
+                    });
+                    throw err;
+                }
+                throw new Error("bad audio");
+            }
+        }
+        let nowMs = 1000;
+        app = loadApp({
+            MediaRecorder: FakeRecorder,
+            OfflineAudioContext: FailingOfflineAudioContext,
+            performance: { now: () => nowMs },
+            navigator: {
+                mediaDevices: {
+                    getUserMedia: async () => ({ getTracks: () => [fakeTrack()] }),
+                },
+            },
+            setTimeout: () => 1,
+            clearTimeout() {},
+        });
+        app.context.openModal();
+        app.element("newVoiceName").value = "ErrVoice";
+        await app.context.handleRecordClick();
+        if (mode === "resetRecordButton") {
+            let hooked = false;
+            const statusEl = app.element("recordStatus");
+            Object.defineProperty(statusEl, "textContent", {
+                configurable: true,
+                get() {
+                    return this._t || "";
+                },
+                set(v) {
+                    this._t = v;
+                    if (!hooked && v === "") {
+                        hooked = true;
+                        app.context.openModal();
+                        app.context.AppUI.showModal("Newer modal after reset");
+                    }
+                },
+            });
+        }
+        nowMs = 15000;
+        await app.context.handleRecordClick();
+        await settle();
+        await settle();
+        assert.equal(
+            app.element("dialogMessage").textContent,
+            mode === "resetRecordButton" ? "Newer modal after reset" : "Newer errorReason dialog"
+        );
+    }
+});

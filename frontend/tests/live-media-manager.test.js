@@ -41333,3 +41333,226 @@ test("LiveVideoOutputManager.recordChunk()/_finishRecording(), LiveFrameSource.s
         assert.equal(cbCalls, 0);
     }
 });
+
+test("G3RtcWebRtcManager.completeSession() and LiveAudioInputManager.connectMicrophone() re-check ownership across startStatsPolling getter and AudioContext/AudioWorkletNode constructors", async () => {
+    const settle = () => new Promise((r) => setTimeout(r, 0));
+    const fakeTrack = (kind = "audio") => ({
+        kind,
+        readyState: "live",
+        stopped: 0,
+        stop() {
+            this.stopped++;
+            this.readyState = "ended";
+        },
+        addEventListener() {},
+        removeEventListener() {},
+    });
+
+    // 1a. 684-F1: startStatsPolling getter calling close() skips invoking startStatsPolling and connectTimer.
+    for (const mode of ["close", "close-and-throw", "replace-pc"]) {
+        let intervalsArmed = 0;
+        let intervalsCleared = 0;
+        let timeoutsArmed = 0;
+        let nextIntervalId = 100;
+        const { G3RtcWebRtcManager } = loadScript("live-media-manager.js", ["G3RtcWebRtcManager"], {
+            setInterval: () => {
+                intervalsArmed++;
+                return ++nextIntervalId;
+            },
+            clearInterval: () => {
+                intervalsCleared++;
+            },
+            setTimeout: () => {
+                timeoutsArmed++;
+                return 1;
+            },
+            clearTimeout() {},
+            document: { getElementById: () => null },
+            console: { log() {}, warn() {}, error() {} },
+        });
+
+        const rtc = new G3RtcWebRtcManager(null);
+        const pc1 = {
+            connectionState: "connecting",
+            setRemoteDescription: async () => {},
+        };
+        const pc2 = {
+            connectionState: "connecting",
+            setRemoteDescription: async () => {},
+        };
+        rtc.pc = pc1;
+        const protoStartStatsPolling = G3RtcWebRtcManager.prototype.startStatsPolling;
+        Object.defineProperty(rtc, "startStatsPolling", {
+            configurable: true,
+            get() {
+                if (mode === "close" || mode === "close-and-throw") {
+                    rtc.close();
+                } else {
+                    rtc.pc = pc2;
+                }
+                if (mode === "close-and-throw") {
+                    throw new Error("startStatsPolling getter boom");
+                }
+                return protoStartStatsPolling;
+            },
+        });
+
+        await rtc.completeSession("v=0\r\n");
+        assert.equal(intervalsArmed, 0, `${mode}: no statsInterval armed after superseded startStatsPolling getter`);
+        assert.equal(intervalsCleared, 0, `${mode}: no spurious clearInterval`);
+        assert.equal(timeoutsArmed, 0, `${mode}: no connectTimer armed`);
+        assert.equal(rtc.statsInterval, null, `${mode}: statsInterval remains null`);
+        assert.equal(rtc.pc, mode === "replace-pc" ? pc2 : null, `${mode}: pc state preserved`);
+    }
+
+    // 2a. 684-F2 (AudioContext ctor): re-entrant replacement connectMicrophone() inside new AudioContext()
+    //     keeps replacement ctx2 in this.audioContext and closes ctx1 without clearing this.audioContext.
+    {
+        const createdContexts = [];
+        const closedContexts = [];
+        let reentered = false;
+        let resolveGUM1;
+        let gumCall = 0;
+        let manager;
+
+        class FakeAudioContext {
+            constructor() {
+                this.id = createdContexts.length + 1;
+                this.state = "running";
+                this.audioWorklet = { addModule: async () => {} };
+                createdContexts.push(this);
+                if (!reentered) {
+                    reentered = true;
+                    void manager.connectMicrophone();
+                }
+            }
+            createMediaStreamSource() {
+                return { connect() {} };
+            }
+            close() {
+                this.state = "closed";
+                closedContexts.push(this.id);
+                return Promise.resolve();
+            }
+        }
+
+        const { LiveAudioInputManager } = loadScript("live-media-manager.js", ["LiveAudioInputManager"], {
+            AudioContext: FakeAudioContext,
+            AudioWorkletNode: class {
+                constructor() {
+                    this.port = { onmessage: null };
+                }
+                connect() {}
+                disconnect() {}
+            },
+            navigator: {
+                mediaDevices: {
+                    getUserMedia: () => {
+                        gumCall++;
+                        return new Promise((r) => {
+                            if (gumCall === 1) resolveGUM1 = r;
+                        });
+                    },
+                },
+            },
+            setInterval: () => 1,
+            clearInterval() {},
+            console: { log() {}, warn() {}, error() {} },
+        });
+
+        manager = new LiveAudioInputManager();
+        await manager.connectMicrophone();
+        assert.equal(createdContexts.length, 2);
+        assert.deepEqual(closedContexts, [1]);
+        assert.equal(manager.audioContext, createdContexts[1]);
+
+        manager.disconnectMicrophone();
+        assert.deepEqual(closedContexts, [1, 2]);
+        assert.equal(manager.audioContext, null);
+
+        const track = fakeTrack("audio");
+        resolveGUM1({ getTracks: () => [track], getAudioTracks: () => [track] });
+        await settle();
+        assert.equal(track.stopped, 1);
+    }
+
+    // 2b. 684-F2 (AudioWorkletNode ctor): re-entrant replacement connectMicrophone() inside new AudioWorkletNode()
+    //     disconnects proc1 and releases ctx1/stream1 without overwriting replacement this.processor/ctx2/stream2.
+    {
+        const createdContexts = [];
+        const closedContexts = [];
+        const createdProcessors = [];
+        const disconnectedProcessors = [];
+        const tracks = [];
+        let reentered = false;
+        let manager;
+
+        class FakeAudioContext {
+            constructor() {
+                this.id = createdContexts.length + 1;
+                this.state = "running";
+                this.audioWorklet = { addModule: async () => {} };
+                createdContexts.push(this);
+            }
+            createMediaStreamSource() {
+                return { connect() {} };
+            }
+            close() {
+                this.state = "closed";
+                closedContexts.push(this.id);
+                return Promise.resolve();
+            }
+        }
+
+        class FakeAudioWorkletNode {
+            constructor() {
+                this.id = createdProcessors.length + 1;
+                this.port = { onmessage: null };
+                createdProcessors.push(this);
+                if (!reentered) {
+                    reentered = true;
+                    void manager.connectMicrophone();
+                }
+            }
+            connect() {}
+            disconnect() {
+                disconnectedProcessors.push(this.id);
+            }
+        }
+
+        const { LiveAudioInputManager } = loadScript("live-media-manager.js", ["LiveAudioInputManager"], {
+            AudioContext: FakeAudioContext,
+            AudioWorkletNode: FakeAudioWorkletNode,
+            navigator: {
+                mediaDevices: {
+                    getUserMedia: async () => {
+                        const track = fakeTrack("audio");
+                        tracks.push(track);
+                        return { getTracks: () => [track], getAudioTracks: () => [track] };
+                    },
+                },
+            },
+            setInterval: () => createdContexts.length,
+            clearInterval() {},
+            console: { log() {}, warn() {}, error() {} },
+        });
+
+        manager = new LiveAudioInputManager();
+        await manager.connectMicrophone();
+        await settle();
+
+        assert.equal(createdContexts.length, 2);
+        assert.equal(createdProcessors.length, 2);
+        assert.deepEqual(closedContexts, [1]);
+        assert.deepEqual(disconnectedProcessors, [1]);
+        assert.equal(tracks[0].stopped, 1);
+        assert.equal(tracks[1].stopped, 0);
+        assert.equal(manager.audioContext, createdContexts[1]);
+        assert.equal(manager.processor, createdProcessors[1]);
+
+        manager.disconnectMicrophone();
+        assert.deepEqual(closedContexts, [1, 2]);
+        assert.deepEqual(disconnectedProcessors, [1, 2]);
+        assert.equal(tracks[1].stopped, 1);
+    }
+});

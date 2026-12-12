@@ -7241,6 +7241,8 @@ function resetRecordButton() {
 
 function closeModal() {
     const modalGenAtStart = modalStateChangeCount;
+    const modalOpenAtStart = modalOpenAttemptCount;
+    const dialogGenAtStart = showModalGeneration;
     const takeTokenAtStart = recordingTakeToken;
     const abandonCountAtStart = recordingAbandonCount;
     const recordingRecord = snapshotAttempt("recordingAttempt");
@@ -7248,15 +7250,30 @@ function closeModal() {
     const expectedModalGen = transitioned ? modalGenAtStart + 1 : modalGenAtStart;
     if (
         modalStateChangeCount !== expectedModalGen ||
+        modalOpenAttemptCount !== modalOpenAtStart ||
         recordingTakeToken !== takeTokenAtStart ||
         recordingAbandonCount !== abandonCountAtStart ||
         isAttemptRecordSuperseded("recordingAttempt", recordingRecord)
     ) {
-        return;
+        return false;
     }
     // Closing the dialog abandons a recording in progress, or one still
     // waiting for the microphone.
     abandonActiveRecording();
+    const expectedAttemptCount = recordingRecord.count + 1;
+    const expectedRecord =
+        AppStateAttemptLastBumped.recordingAttempt &&
+        AppStateAttemptLastBumped.recordingAttempt.count === expectedAttemptCount
+            ? AppStateAttemptLastBumped.recordingAttempt
+            : { count: expectedAttemptCount, attempt: undefined };
+    return (
+        modalStateChangeCount === expectedModalGen &&
+        modalOpenAttemptCount === modalOpenAtStart &&
+        showModalGeneration === dialogGenAtStart &&
+        recordingTakeToken === takeTokenAtStart &&
+        recordingAbandonCount === abandonCountAtStart + 1 &&
+        !isAttemptRecordSuperseded("recordingAttempt", expectedRecord)
+    );
 }
 
 async function handleRecordClick() {
@@ -7493,7 +7510,18 @@ async function handleRecordClick() {
                         : "";
                     if (micEnded && durationS < MIN_VOICE_SAMPLE_S) {
                         // Stop refuses takes this short too; keep the name for another take.
+                        const modalGenBeforeReset = modalStateChangeCount;
+                        const modalOpenBeforeReset = modalOpenAttemptCount;
+                        const dialogGenBeforeReset = showModalGeneration;
                         resetRecordButton();
+                        if (
+                            abandoned() ||
+                            modalStateChangeCount !== modalGenBeforeReset ||
+                            modalOpenAttemptCount !== modalOpenBeforeReset ||
+                            showModalGeneration !== dialogGenBeforeReset
+                        ) {
+                            return;
+                        }
                         AppUI.showModal(
                             micStopped +
                             `A recording of at least ${MIN_VOICE_SAMPLE_S} seconds is required, so this one ` +
@@ -7501,12 +7529,22 @@ async function handleRecordClick() {
                         );
                         return;
                     }
+                    const modalGenBeforeAdd = modalStateChangeCount;
+                    const modalOpenBeforeAdd = modalOpenAttemptCount;
+                    const dialogGenBeforeAdd = showModalGeneration;
                     if (!addBrandedVoice(voiceName, base64)) {
                         throw new Error("the voice menu is unavailable.");
                     }
-                    if (abandoned()) return;
+                    if (
+                        abandoned() ||
+                        modalStateChangeCount !== modalGenBeforeAdd ||
+                        modalOpenAttemptCount !== modalOpenBeforeAdd ||
+                        showModalGeneration !== dialogGenBeforeAdd
+                    ) {
+                        return;
+                    }
                     // Close first, so the message dialog returns focus to the page.
-                    closeModal();
+                    if (!closeModal()) return;
                     AppUI.showModal(
                         (reachedLimit ? `Recording stopped at the ${formatMinutes(MAX_VOICE_SAMPLE_S)} limit. ` : "") +
                         micStopped +
@@ -7516,8 +7554,19 @@ async function handleRecordClick() {
                 } catch (error) {
                     console.error("Could not process the recording:", error);
                     if (abandoned()) return;
+                    const modalGenBeforeReset = modalStateChangeCount;
+                    const modalOpenBeforeReset = modalOpenAttemptCount;
+                    const dialogGenBeforeReset = showModalGeneration;
+                    const isErrorUiSuperseded = () =>
+                        abandoned() ||
+                        modalStateChangeCount !== modalGenBeforeReset ||
+                        modalOpenAttemptCount !== modalOpenBeforeReset ||
+                        showModalGeneration !== dialogGenBeforeReset;
                     resetRecordButton();
-                    AppUI.showModal(`Could not process the recording: ${errorReason(error)}`);
+                    if (isErrorUiSuperseded()) return;
+                    const reason = errorReason(error);
+                    if (isErrorUiSuperseded()) return;
+                    AppUI.showModal(`Could not process the recording: ${reason}`);
                 }
             };
 
@@ -7617,13 +7666,21 @@ async function handleRecordClick() {
                 writeAppStateWithFallback("isRecording", false, "clear isRecording");
             }
             if (superseded) return;
+            const modalGenBeforeReset = modalStateChangeCount;
+            const modalOpenBeforeReset = modalOpenAttemptCount;
+            const dialogGenBeforeReset = showModalGeneration;
+            const isCatchUiSuperseded = () =>
+                isCatchFallbackSuperseded() ||
+                modalStateChangeCount !== modalGenBeforeReset ||
+                modalOpenAttemptCount !== modalOpenBeforeReset ||
+                showModalGeneration !== dialogGenBeforeReset;
             if (recorderStarted) resetRecordButton();
-            if (isCatchFallbackSuperseded()) return;
+            if (isCatchUiSuperseded()) return;
             const modalText =
                 errorName(error) === "NotAllowedError"
                     ? "Could not access the microphone. Please check your browser permissions."
                     : `Could not start recording: ${deviceErrorReason(error)}`;
-            if (isCatchFallbackSuperseded()) return;
+            if (isCatchUiSuperseded()) return;
             AppUI.showModal(modalText);
         }
     }

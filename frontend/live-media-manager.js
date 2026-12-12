@@ -2399,6 +2399,7 @@ class LiveAudioInputManager {
             }
         };
         const AudioContextCtor = getAudioContextConstructor();
+        if (isDisconnected()) return;
         if (!AudioContextCtor) {
             throw new Error("AudioContext is not supported in this browser");
         }
@@ -2589,7 +2590,17 @@ class LiveAudioInputManager {
             }
         };
         // Held before getUserMedia() so disconnectMicrophone() while the
-        // permission prompt is open closes it right away.
+        // permission prompt is open closes it right away. Re-check ownership
+        // first: a re-entrant connectMicrophone()/disconnectMicrophone() inside
+        // AudioContext construction may already own this.audioContext.
+        if (isDisconnected()) {
+            releaseLocalResources(audioContext, null, {
+                clearAudioContextField: false,
+                clearStreamField: false,
+                audioContextState: "empty",
+            });
+            return;
+        }
         try {
             audioContextAttempted = true;
             this.audioContext = audioContext;
@@ -2834,6 +2845,10 @@ class LiveAudioInputManager {
         }
         try {
             const intervalMs = parseIntervalMs(this.intervalMs, AUDIO_INTERVAL_MS);
+            if (isDisconnected()) {
+                releaseIfStillOwned();
+                return;
+            }
             this.intervalMs = intervalMs;
             if (isDisconnected() || generation !== this.generation || isDisconnected()) {
                 releaseIfStillOwned();
@@ -2841,11 +2856,19 @@ class LiveAudioInputManager {
             }
             const maxBufferedSamples = (2 * intervalMs * MIC_SAMPLE_RATE) / 1000;
             const source = audioContext.createMediaStreamSource(stream);
+            if (isDisconnected()) {
+                releaseIfStillOwned();
+                return;
+            }
 
             // Force mono downmix at the node input: input-processor.js reads only
             // channel 0, so a stereo mic whose left channel is silent would send
             // silence under the default channelCountMode ("max").
             const AudioWorkletNodeCtor = getAudioWorkletNodeConstructor();
+            if (isDisconnected()) {
+                releaseIfStillOwned();
+                return;
+            }
             if (!AudioWorkletNodeCtor) {
                 throw new Error("AudioWorkletNode is not supported in this browser");
             }
@@ -2854,6 +2877,10 @@ class LiveAudioInputManager {
                 channelCountMode: "explicit",
             });
             createdProcessor = processor;
+            if (isDisconnected()) {
+                releaseIfStillOwned();
+                return;
+            }
             processorAttempted = true;
             this.processor = processor;
             if (isDisconnected()) {
@@ -2958,10 +2985,7 @@ class LiveAudioInputManager {
             if (!genBeforeInterval.ok) {
                 throw genBeforeInterval.error;
             }
-            if (
-                generation !== genBeforeInterval.value ||
-                (audioInputDisconnectCounts.get(this) || 0) !== disconnectCount
-            ) {
+            if (generation !== genBeforeInterval.value || isDisconnected()) {
                 releaseIfStillOwned();
                 return;
             }
@@ -7347,11 +7371,32 @@ class G3RtcWebRtcManager {
         // once connected (see onconnectionstatechange above), and skipped if
         // the connection already connected or ended during setRemoteDescription.
         runWebRtcTeardownMethod(this, "clearConnectTimer");
-        if ((g3RtcCloseCounts.get(this) || 0) !== closeCount || this.pc !== pc) return;
+        if (
+            (g3RtcCloseCounts.get(this) || 0) !== closeCount ||
+            (g3RtcInitiateCounts.get(this) || 0) !== initiateCount ||
+            this.pc !== pc
+        ) {
+            return;
+        }
         const statsStartCountBeforeStart = g3RtcStatsStartCounts.get(this) || 0;
+        /** @type {unknown} */
+        let startStatsPolling = null;
         try {
-            const startStatsPolling = this.startStatsPolling;
+            startStatsPolling = this.startStatsPolling;
+        } catch (error) {
+            console.warn("[WebRTC] Could not start stats polling:", error);
+        }
+        if (
+            (g3RtcCloseCounts.get(this) || 0) !== closeCount ||
+            (g3RtcInitiateCounts.get(this) || 0) !== initiateCount ||
+            this.pc !== pc
+        ) {
+            return;
+        }
+        let statsPollingInvoked = false;
+        try {
             if (typeof startStatsPolling === "function") {
+                statsPollingInvoked = true;
                 startStatsPolling.call(this);
             }
         } catch (error) {
@@ -7363,7 +7408,9 @@ class G3RtcWebRtcManager {
         const statsStartedByBuiltIn = statsStartCountAfterStart !== statsStartCountBeforeStart;
         const shouldStopOwnedStats = () => {
             if (
+                !statsPollingInvoked ||
                 (g3RtcCloseCounts.get(this) || 0) !== closeCount ||
+                (g3RtcInitiateCounts.get(this) || 0) !== initiateCount ||
                 (g3RtcStatsStartCounts.get(this) || 0) !== statsStartCountAfterStart ||
                 (g3RtcStatsStopCounts.get(this) || 0) !== statsStopCountAfterStart
             ) {
@@ -7375,7 +7422,11 @@ class G3RtcWebRtcManager {
         };
 
         try {
-            if ((g3RtcCloseCounts.get(this) || 0) !== closeCount || this.pc !== pc) {
+            if (
+                (g3RtcCloseCounts.get(this) || 0) !== closeCount ||
+                (g3RtcInitiateCounts.get(this) || 0) !== initiateCount ||
+                this.pc !== pc
+            ) {
                 if (shouldStopOwnedStats()) {
                     runWebRtcTeardownMethod(this, "stopStatsPolling");
                 }
@@ -7385,7 +7436,11 @@ class G3RtcWebRtcManager {
             const armCount = (g3RtcConnectTimerArmCounts.get(this) || 0) + 1;
             g3RtcConnectTimerArmCounts.set(this, armCount);
             if (connectionState !== "connected" && !this.hasConnected) {
-                if ((g3RtcCloseCounts.get(this) || 0) !== closeCount || this.pc !== pc) {
+                if (
+                    (g3RtcCloseCounts.get(this) || 0) !== closeCount ||
+                    (g3RtcInitiateCounts.get(this) || 0) !== initiateCount ||
+                    this.pc !== pc
+                ) {
                     if (shouldStopOwnedStats()) {
                         runWebRtcTeardownMethod(this, "stopStatsPolling");
                     }
