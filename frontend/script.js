@@ -1097,6 +1097,7 @@ function addElementListener(element, type, handler, options) {
 let audioIntervalChangeGeneration = 0;
 let videoIntervalChangeGeneration = 0;
 let s2stChangeGeneration = 0;
+let textMessageEnterGeneration = 0;
 
 function initDOMEventListeners() {
     // index.html has no inline on* handlers: the Content-Security-Policy
@@ -1241,31 +1242,87 @@ function initDOMEventListeners() {
         // ancestor, the backdrop, and must not cancel a recording.
         let pressOnBackdrop = false;
         let releaseOnBackdrop = false;
+        let pressModalGen = 0;
+        let pressModalOpenAttempt = 0;
+        let releaseModalGen = 0;
+        let releaseModalOpenAttempt = 0;
+        let backdropPointerGen = 0;
         addElementListener(brandedVoiceModal, "pointerdown", (event) => {
+            const eventGen = ++backdropPointerGen;
+            const modalGenAtStart = modalStateChangeCount;
+            const modalOpenAtStart = modalOpenAttemptCount;
+            let onBackdrop;
             try {
-                pressOnBackdrop = Boolean(event && event.target === brandedVoiceModal);
+                onBackdrop = Boolean(event && event.target === brandedVoiceModal);
             } catch {
-                pressOnBackdrop = false;
+                onBackdrop = false;
             }
+            if (backdropPointerGen !== eventGen) return;
+            if (modalStateChangeCount !== modalGenAtStart || modalOpenAttemptCount !== modalOpenAtStart) {
+                pressOnBackdrop = releaseOnBackdrop = false;
+                return;
+            }
+            pressOnBackdrop = onBackdrop;
+            releaseOnBackdrop = false;
+            pressModalGen = modalGenAtStart;
+            pressModalOpenAttempt = modalOpenAtStart;
         });
         addElementListener(brandedVoiceModal, "pointerup", (event) => {
+            const eventGen = ++backdropPointerGen;
+            const modalGenAtStart = modalStateChangeCount;
+            const modalOpenAtStart = modalOpenAttemptCount;
+            let onBackdrop;
             try {
-                releaseOnBackdrop = Boolean(event && event.target === brandedVoiceModal);
+                onBackdrop = Boolean(event && event.target === brandedVoiceModal);
             } catch {
-                releaseOnBackdrop = false;
+                onBackdrop = false;
             }
+            if (backdropPointerGen !== eventGen) return;
+            if (
+                modalStateChangeCount !== modalGenAtStart ||
+                modalOpenAttemptCount !== modalOpenAtStart ||
+                !pressOnBackdrop ||
+                pressModalGen !== modalGenAtStart ||
+                pressModalOpenAttempt !== modalOpenAtStart
+            ) {
+                releaseOnBackdrop = false;
+                return;
+            }
+            releaseOnBackdrop = onBackdrop;
+            releaseModalGen = modalGenAtStart;
+            releaseModalOpenAttempt = modalOpenAtStart;
         });
         addElementListener(brandedVoiceModal, "click", (event) => {
+            const eventGen = ++backdropPointerGen;
+            const modalGenAtStart = modalStateChangeCount;
+            const modalOpenAtStart = modalOpenAttemptCount;
+            const takeTokenAtStart = recordingTakeToken;
+            const abandonCountAtStart = recordingAbandonCount;
+            const recordingRecord = snapshotAttempt("recordingAttempt");
+            const isStillSameModal = () =>
+                backdropPointerGen === eventGen &&
+                modalStateChangeCount === modalGenAtStart &&
+                modalOpenAttemptCount === modalOpenAtStart &&
+                recordingTakeToken === takeTokenAtStart &&
+                recordingAbandonCount === abandonCountAtStart &&
+                !isAttemptRecordSuperseded("recordingAttempt", recordingRecord);
+            const sameGesture =
+                pressOnBackdrop &&
+                releaseOnBackdrop &&
+                pressModalGen === modalGenAtStart &&
+                pressModalOpenAttempt === modalOpenAtStart &&
+                releaseModalGen === modalGenAtStart &&
+                releaseModalOpenAttempt === modalOpenAtStart;
             let close;
             try {
-                close = Boolean(
-                    event && event.target === brandedVoiceModal && pressOnBackdrop && releaseOnBackdrop
-                );
+                close = Boolean(event && event.target === brandedVoiceModal && sameGesture);
             } catch {
                 close = false;
             }
-            pressOnBackdrop = releaseOnBackdrop = false;
-            if (close) closeModal();
+            if (backdropPointerGen === eventGen) {
+                pressOnBackdrop = releaseOnBackdrop = false;
+            }
+            if (close && isStillSameModal()) closeModal();
         });
         // Escape in the message dialog on top of it doesn't reach here.
         addElementListener(brandedVoiceModal, "keydown", (event) => {
@@ -1340,6 +1397,30 @@ function initDOMEventListeners() {
     const textMessage = AppUI.getControl("text-message");
     if (textMessage) {
         addElementListener(textMessage, "keydown", (event) => {
+            const enterGen = ++textMessageEnterGeneration;
+            const userMsgGenAtStart = userMessageGeneration;
+            const sessionAtStart = endSessionCount;
+            const connectAtStart = connectAttempt;
+            const resumeAtStart = resumeAttempt;
+            const isSameContext = () =>
+                textMessageEnterGeneration === enterGen &&
+                userMessageGeneration === userMsgGenAtStart &&
+                endSessionCount === sessionAtStart &&
+                connectAttempt === connectAtStart &&
+                resumeAttempt === resumeAtStart;
+            const initialValueRead = tryReadProp(textMessage, "value");
+            if (!isSameContext()) return;
+            const isStillOwned = () => {
+                if (!isSameContext()) return false;
+                if (initialValueRead.ok) {
+                    const currentValueRead = tryReadProp(textMessage, "value");
+                    if (!isSameContext()) return false;
+                    if (!currentValueRead.ok || currentValueRead.value !== initialValueRead.value) {
+                        return false;
+                    }
+                }
+                return true;
+            };
             let shouldSend;
             try {
                 shouldSend = Boolean(
@@ -1348,15 +1429,16 @@ function initDOMEventListeners() {
             } catch {
                 return;
             }
-            if (shouldSend) {
-                try {
-                    const preventDefault = event.preventDefault;
-                    if (typeof preventDefault === "function") preventDefault.call(event);
-                } catch {
-                    // Ignore hostile or partial keydown events.
-                }
-                newUserMessage();
+            if (!shouldSend || !isStillOwned()) return;
+            try {
+                const preventDefault = event.preventDefault;
+                if (!isStillOwned()) return;
+                if (typeof preventDefault === "function") preventDefault.call(event);
+            } catch {
+                // Ignore hostile or partial keydown events.
             }
+            if (!isStillOwned()) return;
+            newUserMessage();
         });
     }
 
@@ -2107,15 +2189,31 @@ async function useSampleAvatar() {
 
 function useStockAvatar() {
     const bumped = bumpAttempt("avatarAttempt", "bump avatarAttempt");
-    const isSuperseded = () =>
-        bumped.attempt !== undefined
-            ? isAttemptSuperseded("avatarAttempt", bumped.attempt, bumped.count)
-            : AppStateAttemptCounts.avatarAttempt !== bumped.count;
+    const isSuperseded = () => isAttemptRecordSuperseded("avatarAttempt", bumped);
+    if (isSuperseded()) return;
     writeAppStateWithFallback("customAvatar", { image: "", mimeType: "image/png" }, "clear customAvatar");
     if (isSuperseded()) return;
-    AppUI.setText("avatarName", "Avatar: Piper (stock)");
+    const avatarNameEl = AppUI.getElement("avatarName");
     if (isSuperseded()) return;
-    AppUI.setHidden("avatarStockLink", true);
+    if (avatarNameEl) {
+        try {
+            avatarNameEl.textContent = "Avatar: Piper (stock)";
+        } catch (error) {
+            if (isSuperseded()) return;
+            console.error("Failed to update text for #avatarName:", error);
+        }
+        if (isSuperseded()) return;
+    }
+    const avatarStockLinkEl = AppUI.getElement("avatarStockLink");
+    if (isSuperseded()) return;
+    if (avatarStockLinkEl) {
+        try {
+            avatarStockLinkEl.hidden = true;
+        } catch (error) {
+            if (isSuperseded()) return;
+            console.error("Failed to update hidden state for #avatarStockLink:", error);
+        }
+    }
 }
 
 async function handleAudioFileInputChange(event) {
@@ -2246,15 +2344,31 @@ async function handleFcFileInputChange(event) {
 
 function removeFunctionDeclarations() {
     const bumped = bumpAttempt("fcAttempt", "bump fcAttempt");
-    const isSuperseded = () =>
-        bumped.attempt !== undefined
-            ? isAttemptSuperseded("fcAttempt", bumped.attempt, bumped.count)
-            : AppStateAttemptCounts.fcAttempt !== bumped.count;
+    const isSuperseded = () => isAttemptRecordSuperseded("fcAttempt", bumped);
+    if (isSuperseded()) return;
     writeAppStateWithFallback("functionCallDefinition", null, "clear functionCallDefinition");
     if (isSuperseded()) return;
-    AppUI.setText("fcFileName", "");
+    const fcFileNameEl = AppUI.getElement("fcFileName");
     if (isSuperseded()) return;
-    AppUI.setHidden("fcRemove", true);
+    if (fcFileNameEl) {
+        try {
+            fcFileNameEl.textContent = "";
+        } catch (error) {
+            if (isSuperseded()) return;
+            console.error("Failed to update text for #fcFileName:", error);
+        }
+        if (isSuperseded()) return;
+    }
+    const fcRemoveEl = AppUI.getElement("fcRemove");
+    if (isSuperseded()) return;
+    if (fcRemoveEl) {
+        try {
+            fcRemoveEl.hidden = true;
+        } catch (error) {
+            if (isSuperseded()) return;
+            console.error("Failed to update hidden state for #fcRemove:", error);
+        }
+    }
 }
 
 /** @returns {FormControl[]} */
@@ -4107,7 +4221,10 @@ function notReadyMessage(action) {
         : `Connect before ${action}.`;
 }
 
+let userMessageGeneration = 0;
+
 function newUserMessage() {
+    userMessageGeneration += 1;
     const textMessage = AppUI.getControl("text-message");
     if (!textMessage) return;
 
@@ -6045,13 +6162,32 @@ function setModelSpeaking(speaking) {
     }
 }
 
+let hearingUserGeneration = 0;
+
 /**
  * Shows "hearing you" while the server's voice activity detection hears speech,
  * so the user can tell their microphone reaches the model even with input
  * transcription off. Not announced: it would talk over the user.
  */
 function showHearingUser(hearing) {
-    AppUI.setHidden("hearing", !hearing);
+    const isHearing = Boolean(hearing);
+    const hearingGen = ++hearingUserGeneration;
+    const sessionAtStart = endSessionCount;
+    const connectAtStart = connectAttempt;
+    const resumeAtStart = resumeAttempt;
+    const isStillOwned = () =>
+        hearingUserGeneration === hearingGen &&
+        endSessionCount === sessionAtStart &&
+        connectAttempt === connectAtStart &&
+        resumeAttempt === resumeAtStart;
+    const el = AppUI.getElement("hearing");
+    if (!el || !isStillOwned()) return;
+    try {
+        el.hidden = !isHearing;
+    } catch (error) {
+        if (!isStillOwned()) return;
+        console.error("Failed to update hidden state for #hearing:", error);
+    }
 }
 
 let mediaButtonsEnabledGeneration = 0;
@@ -6655,23 +6791,31 @@ function abandonActiveRecording() {
     recordingAbandonCount += 1;
     const takeTokenAtStart = recordingTakeToken;
     const abandonCountAtStart = recordingAbandonCount;
-    bumpAttempt("recordingAttempt", "bump recordingAttempt");
-    const attemptCountAtStart = AppStateAttemptCounts.recordingAttempt;
-    const attemptReadAtStart = tryReadProp(AppState, "recordingAttempt");
+    const stopCountAtStart = recordingStopCount;
+    const bumped = bumpAttempt("recordingAttempt", "bump recordingAttempt");
+    const attemptReadAtStart = bumped.attempt === undefined ? tryReadProp(AppState, "recordingAttempt") : null;
     const isSameTake = () =>
         recordingTakeToken === takeTokenAtStart &&
         recordingAbandonCount === abandonCountAtStart &&
-        AppStateAttemptCounts.recordingAttempt === attemptCountAtStart &&
-        (!attemptReadAtStart.ok ||
+        recordingStopCount === stopCountAtStart &&
+        !isAttemptRecordSuperseded("recordingAttempt", bumped) &&
+        (!attemptReadAtStart ||
+            !attemptReadAtStart.ok ||
             readProp(AppState, "recordingAttempt", attemptReadAtStart.value) === attemptReadAtStart.value);
+    if (!isSameTake()) return;
     writeAppStateWithFallback("isRecording", false, "clear isRecording");
+    if (!isSameTake()) return;
     const cancel = /** @type {(() => void) | null | undefined} */ (readProp(AppState, "cancelRecording"));
+    if (!isSameTake()) return;
     runCleanupStep("clear cancelRecording", () => {
         AppState.cancelRecording = null;
     });
+    if (!isSameTake()) return;
     if (typeof cancel === "function") {
         const recorderReadBeforeCancel = tryReadProp(AppState, "mediaRecorder");
+        if (!isSameTake()) return;
         const cleanupReadBeforeCancel = tryReadProp(AppState, "cleanupRecording");
+        if (!isSameTake()) return;
         try {
             cancel();
         } catch (error) {
@@ -6687,18 +6831,22 @@ function abandonActiveRecording() {
         }
     } else {
         const recorderRead = tryReadProp(AppState, "mediaRecorder");
+        if (!isSameTake()) return;
         const recorder = /** @type {MediaRecorder | null | undefined} */ (recorderRead.value);
         const cleanupRead = tryReadProp(AppState, "cleanupRecording");
+        if (!isSameTake()) return;
         const cleanup = /** @type {(() => void) | null | undefined} */ (cleanupRead.value);
         const cleanupAlreadyCleared = !cleanupRead.ok || cleanup != null;
         if (cleanupAlreadyCleared) {
             runCleanupStep("clear cleanupRecording", () => {
                 AppState.cleanupRecording = null;
             });
+            if (!isSameTake()) return;
         }
         if (recorder) {
             try {
                 const stop = recorder.stop;
+                if (!isSameTake()) return;
                 if (typeof stop === "function") {
                     stop.call(recorder);
                 }
@@ -6708,7 +6856,7 @@ function abandonActiveRecording() {
         }
         if (!recorderRead.ok || recorder != null || !cleanupRead.ok || cleanup != null) {
             cleanupActiveRecording(recorder, cleanup, {
-                isSameTake,
+                isSameTake: isSameTake() ? isSameTake : () => false,
                 cleanupAlreadyCleared,
                 recorderWasEmpty: recorderRead.ok && recorder == null,
                 cancelAlreadyCleared: true,
@@ -7267,11 +7415,15 @@ async function handleRecordClick() {
 function stopRecording() {
     const takeTokenAtStart = recordingTakeToken;
     const abandonCountAtStart = recordingAbandonCount;
+    const modalGenAtStart = modalStateChangeCount;
+    let expectedStopCount = recordingStopCount;
     const attemptCountAtStart = AppStateAttemptCounts.recordingAttempt;
     const attemptReadAtStart = tryReadProp(AppState, "recordingAttempt");
     const isSameTake = () =>
         recordingTakeToken === takeTokenAtStart &&
         recordingAbandonCount === abandonCountAtStart &&
+        modalStateChangeCount === modalGenAtStart &&
+        recordingStopCount === expectedStopCount &&
         AppStateAttemptCounts.recordingAttempt === attemptCountAtStart &&
         (!attemptReadAtStart.ok ||
             readProp(AppState, "recordingAttempt", attemptReadAtStart.value) === attemptReadAtStart.value);
@@ -7287,24 +7439,29 @@ function stopRecording() {
         stopError = error;
         hasStopError = true;
     }
+    if (!isSameTake()) return;
 
     const cleanupReadBeforeStop =
         !hasStopError && recorder ? tryReadProp(AppState, "cleanupRecording") : null;
+    if (!isSameTake()) return;
     const cancelReadBeforeStop =
         !hasStopError && recorder ? tryReadProp(AppState, "cancelRecording") : null;
+    if (!isSameTake()) return;
 
     let stopped = false;
     let clearedIsRecording = false;
     if (!hasStopError && recorder) {
         try {
             const stop = recorder.stop;
+            if (!isSameTake()) return;
             if (typeof stop === "function") {
                 // Clear isRecording before invoking recorder.stop() so a custom/mock
                 // MediaRecorder firing onstop synchronously does not misclassify
                 // this intentional stop as an unplugged microphone.
-                recordingStopCount += 1;
+                expectedStopCount = ++recordingStopCount;
                 writeAppStateWithFallback("isRecording", false, "clear isRecording");
                 clearedIsRecording = true;
+                if (!isSameTake()) return;
                 stop.call(recorder);
                 stopped = true;
             } else {
@@ -7342,8 +7499,10 @@ function stopRecording() {
     }
 
     const cleanupRead = cleanupReadBeforeStop ?? tryReadProp(AppState, "cleanupRecording");
+    if (!isSameTake()) return;
     const cleanup = /** @type {(() => void) | null | undefined} */ (cleanupRead.value);
     const cancelRead = cancelReadBeforeStop ?? tryReadProp(AppState, "cancelRecording");
+    if (!isSameTake()) return;
     const hadActiveTake =
         !hasStopError &&
         (Boolean(readAppStateWithFallback("isRecording", false)) ||
@@ -7351,23 +7510,54 @@ function stopRecording() {
             cleanup != null ||
             !cancelRead.ok ||
             cancelRead.value != null);
+    if (!isSameTake()) return;
     const shouldReport = hasStopError || hadActiveTake;
     const error = hasStopError ? stopError : new Error("recorder is unavailable.");
     if (shouldReport) {
         console.error("Could not stop the reference voice recording:", error);
     }
-    recordingStopCount += 1;
-    bumpAttempt("recordingAttempt", "bump recordingAttempt");
-    const attemptCountAfterBump = AppStateAttemptCounts.recordingAttempt;
-    const attemptReadAfterBump = tryReadProp(AppState, "recordingAttempt");
+    expectedStopCount = ++recordingStopCount;
+    const bumpedAfterFail = bumpAttempt("recordingAttempt", "bump recordingAttempt");
+    const attemptReadAfterBump =
+        bumpedAfterFail.attempt === undefined ? tryReadProp(AppState, "recordingAttempt") : null;
     const isSameTakeAfterBump = () =>
         recordingTakeToken === takeTokenAtStart &&
         recordingAbandonCount === abandonCountAtStart &&
-        AppStateAttemptCounts.recordingAttempt === attemptCountAfterBump &&
-        (!attemptReadAfterBump.ok ||
+        modalStateChangeCount === modalGenAtStart &&
+        recordingStopCount === expectedStopCount &&
+        !isAttemptRecordSuperseded("recordingAttempt", bumpedAfterFail) &&
+        (!attemptReadAfterBump ||
+            !attemptReadAfterBump.ok ||
             readProp(AppState, "recordingAttempt", attemptReadAfterBump.value) === attemptReadAfterBump.value);
+    if (!isSameTakeAfterBump() || isRecorderReplaced()) {
+        if (recorder && hasStopError) {
+            cleanupActiveRecording(recorder, cleanup, {
+                isSameTake: () => false,
+                cancelAlreadyCleared: true,
+            });
+        }
+        return;
+    }
     if (!clearedIsRecording || readAppStateWithFallback("isRecording", false)) {
+        if (!isSameTakeAfterBump() || isRecorderReplaced()) {
+            if (recorder && hasStopError) {
+                cleanupActiveRecording(recorder, cleanup, {
+                    isSameTake: () => false,
+                    cancelAlreadyCleared: true,
+                });
+            }
+            return;
+        }
         writeAppStateWithFallback("isRecording", false, "clear isRecording");
+    }
+    if (!isSameTakeAfterBump() || isRecorderReplaced()) {
+        if (recorder && hasStopError) {
+            cleanupActiveRecording(recorder, cleanup, {
+                isSameTake: () => false,
+                cancelAlreadyCleared: true,
+            });
+        }
+        return;
     }
     if (hasStopError || hadActiveTake) {
         cleanupActiveRecording(recorder, cleanup, {
@@ -7379,9 +7569,13 @@ function stopRecording() {
                 : undefined,
         });
     }
+    if (!isSameTakeAfterBump() || isRecorderReplaced()) return;
     resetRecordButton();
+    if (!isSameTakeAfterBump() || isRecorderReplaced()) return;
     if (shouldReport) {
-        AppUI.showModal(`Could not stop recording: ${errorReason(error)}`);
+        const reason = errorReason(error);
+        if (!isSameTakeAfterBump() || isRecorderReplaced()) return;
+        AppUI.showModal(`Could not stop recording: ${reason}`);
     }
 }
 

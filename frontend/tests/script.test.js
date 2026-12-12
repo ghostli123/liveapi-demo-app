@@ -38180,3 +38180,475 @@ test("initMetricsDisclosure() and #enableS2ST/#brandedVoiceModal Escape listener
         );
     }
 });
+
+test("abandonActiveRecording() and stopRecording() re-check take ownership across re-entrant callbacks", () => {
+    // 1. abandonActiveRecording(): re-entrant replacement take inside AppState.cancelRecording getter,
+    //    AppState.isRecording setter, AppState.mediaRecorder getter, or recorder.stop getter preserves
+    //    the replacement take without clearing its slots or calling its stop().
+    for (const site of ["cancelGetter", "isRecordingSetter", "mediaRecorderGetter", "recorderStopGetter"]) {
+        const { context } = loadApp();
+        let newStops = 0;
+        let oldStops = 0;
+        const newRecorder = {
+            stop() {
+                newStops++;
+            },
+        };
+        const newCancel = () => {};
+        const newCleanup = () => {};
+        let reentered = false;
+        let cancelSlot = null;
+        let mediaRecSlot = null;
+        let isRecSlot = true;
+
+        const installReplacement = () => {
+            context.AppState.recordingAttempt += 1;
+            isRecSlot = true;
+            mediaRecSlot = newRecorder;
+            cancelSlot = newCancel;
+            context.AppState.cleanupRecording = newCleanup;
+        };
+
+        if (site === "cancelGetter") {
+            Object.defineProperty(context.AppState, "cancelRecording", {
+                configurable: true,
+                get() {
+                    if (!reentered) {
+                        reentered = true;
+                        installReplacement();
+                        return null;
+                    }
+                    return cancelSlot;
+                },
+                set(v) {
+                    cancelSlot = v;
+                },
+            });
+            Object.defineProperty(context.AppState, "mediaRecorder", {
+                configurable: true,
+                get() {
+                    return mediaRecSlot;
+                },
+                set(v) {
+                    mediaRecSlot = v;
+                },
+            });
+        } else if (site === "isRecordingSetter") {
+            Object.defineProperty(context.AppState, "isRecording", {
+                configurable: true,
+                get() {
+                    return isRecSlot;
+                },
+                set(v) {
+                    isRecSlot = v;
+                    if (!reentered) {
+                        reentered = true;
+                        installReplacement();
+                    }
+                },
+            });
+            Object.defineProperty(context.AppState, "cancelRecording", {
+                configurable: true,
+                get() {
+                    return cancelSlot;
+                },
+                set(v) {
+                    cancelSlot = v;
+                },
+            });
+            Object.defineProperty(context.AppState, "mediaRecorder", {
+                configurable: true,
+                get() {
+                    return mediaRecSlot;
+                },
+                set(v) {
+                    mediaRecSlot = v;
+                },
+            });
+        } else if (site === "mediaRecorderGetter") {
+            context.AppState.cancelRecording = null;
+            Object.defineProperty(context.AppState, "mediaRecorder", {
+                configurable: true,
+                get() {
+                    if (!reentered) {
+                        reentered = true;
+                        installReplacement();
+                        return null;
+                    }
+                    return mediaRecSlot;
+                },
+                set(v) {
+                    mediaRecSlot = v;
+                },
+            });
+            Object.defineProperty(context.AppState, "cancelRecording", {
+                configurable: true,
+                get() {
+                    return cancelSlot;
+                },
+                set(v) {
+                    cancelSlot = v;
+                },
+            });
+        } else {
+            const oldRecorder = {
+                get stop() {
+                    if (!reentered) {
+                        reentered = true;
+                        context.AppState.recordingAttempt += 1;
+                        context.AppState.isRecording = true;
+                        context.AppState.mediaRecorder = newRecorder;
+                        context.AppState.cancelRecording = newCancel;
+                        context.AppState.cleanupRecording = newCleanup;
+                    }
+                    return () => {
+                        oldStops++;
+                    };
+                },
+            };
+            context.AppState.cancelRecording = null;
+            context.AppState.mediaRecorder = oldRecorder;
+        }
+
+        assert.doesNotThrow(() => context.abandonActiveRecording(), `abandonActiveRecording(${site})`);
+        assert.equal(reentered, true, `abandonActiveRecording(${site}): re-entered`);
+        assert.equal(newStops, 0, `abandonActiveRecording(${site}): replacement stop() not called`);
+        assert.equal(oldStops, 0, `abandonActiveRecording(${site}): stale recorder stop() not called after replacement`);
+        assert.equal(
+            context.AppState.mediaRecorder,
+            newRecorder,
+            `abandonActiveRecording(${site}): replacement mediaRecorder preserved`
+        );
+        assert.equal(
+            context.AppState.cancelRecording,
+            newCancel,
+            `abandonActiveRecording(${site}): replacement cancelRecording preserved`
+        );
+        assert.equal(
+            context.AppState.cleanupRecording,
+            newCleanup,
+            `abandonActiveRecording(${site}): replacement cleanupRecording preserved`
+        );
+    }
+
+    // 2. stopRecording(): re-entrant abandonActiveRecording() inside recorder.stop getter or isRecording
+    //    setter must not double-stop or enter Processing...; error-path re-entrant replacement inside
+    //    cleanupRecording() or error.message getter must not reset record UI or open a stale error modal.
+    for (const mode of ["abandonInStopGetter", "abandonInIsRecordingSetter"]) {
+        const { context, element } = loadApp();
+        const dialogs = recordDialogs(context);
+        element("processingSpinner").hidden = true;
+        let stopCalls = 0;
+        let reentered = false;
+        let isRec = true;
+        if (mode === "abandonInStopGetter") {
+            const oldRecorder = {
+                get stop() {
+                    if (!reentered) {
+                        reentered = true;
+                        context.abandonActiveRecording();
+                    }
+                    return () => {
+                        stopCalls++;
+                    };
+                },
+            };
+            context.AppState.mediaRecorder = oldRecorder;
+            context.AppState.isRecording = true;
+        } else {
+            context.AppState.mediaRecorder = {
+                stop() {
+                    stopCalls++;
+                },
+            };
+            Object.defineProperty(context.AppState, "isRecording", {
+                configurable: true,
+                get() {
+                    return isRec;
+                },
+                set(v) {
+                    isRec = v;
+                    if (!reentered) {
+                        reentered = true;
+                        context.abandonActiveRecording();
+                    }
+                },
+            });
+        }
+        assert.doesNotThrow(() => context.stopRecording(), `stopRecording(${mode})`);
+        assert.equal(reentered, true, `stopRecording(${mode}): re-entered`);
+        assert.equal(stopCalls, 1, `stopRecording(${mode}): stop() ran only once inside abandon`);
+        assert.equal(element("processingSpinner").hidden, true, `stopRecording(${mode}): did not enter Processing...`);
+        assert.equal(dialogs.length, 0, `stopRecording(${mode}): no stale error modal`);
+    }
+
+    for (const errSite of ["cleanupHook", "errorMessageGetter"]) {
+        const { context, element } = loadApp();
+        const dialogs = recordDialogs(context);
+        let errReentered = false;
+        context.AppState.isRecording = true;
+        if (errSite === "cleanupHook") {
+            context.AppState.mediaRecorder = {
+                stop() {
+                    throw new Error("stop-boom");
+                },
+            };
+            context.AppState.cleanupRecording = () => {
+                if (!errReentered) {
+                    errReentered = true;
+                    context.AppState.recordingAttempt += 1;
+                    element("recordStatus").textContent = "Recording newer take...";
+                    element("recordButton").disabled = true;
+                }
+            };
+        } else {
+            const hostileError = {};
+            Object.defineProperty(hostileError, "message", {
+                configurable: true,
+                get() {
+                    if (!errReentered) {
+                        errReentered = true;
+                        context.AppState.recordingAttempt += 1;
+                        element("recordStatus").textContent = "Recording newer take...";
+                    }
+                    return "late-stop-boom";
+                },
+            });
+            context.AppState.mediaRecorder = {
+                stop() {
+                    throw hostileError;
+                },
+            };
+        }
+        assert.doesNotThrow(() => context.stopRecording(), `stopRecording error(${errSite})`);
+        assert.equal(errReentered, true, `stopRecording error(${errSite}): re-entered`);
+        assert.equal(
+            element("recordStatus").textContent,
+            "Recording newer take...",
+            `stopRecording error(${errSite}): preserved replacement status`
+        );
+        if (errSite === "cleanupHook") {
+            assert.equal(
+                element("recordButton").disabled,
+                true,
+                "stopRecording error(cleanupHook): did not reset replacement button"
+            );
+        }
+        assert.equal(dialogs.length, 0, `stopRecording error(${errSite}): suppressed stale error modal`);
+    }
+});
+
+test("showHearingUser(), useStockAvatar(), removeFunctionDeclarations(), and #text-message/#brandedVoiceModal listeners re-check ownership across re-entrant callbacks", () => {
+    // 1. showHearingUser(): re-entrant endSession() or showHearingUser(false) inside
+    //    document.getElementById("hearing") does not unhide #hearing, and re-entrant showHearingUser(true)
+    //    inside showHearingUser(false) preserves #hearing visible.
+    for (const mode of ["endSession", "hide", "show"]) {
+        const { context, element, document } = loadApp();
+        const hearing = element("hearing");
+        hearing.hidden = mode !== "show";
+        let reentered = false;
+        const origGetById = document.getElementById;
+        document.getElementById = (id) => {
+            if (id === "hearing" && !reentered) {
+                reentered = true;
+                if (mode === "endSession") {
+                    context.endSession();
+                } else if (mode === "hide") {
+                    context.showHearingUser(false);
+                } else {
+                    context.showHearingUser(true);
+                }
+            }
+            return origGetById(id);
+        };
+        context.showHearingUser(mode !== "show");
+        assert.equal(reentered, true, `showHearingUser(${mode}): re-entered`);
+        assert.equal(
+            hearing.hidden,
+            mode !== "show",
+            `showHearingUser(${mode}): preserved newer #hearing visibility`
+        );
+    }
+
+    // 2. useStockAvatar() & removeFunctionDeclarations(): re-entrant newer avatar/FC upload inside
+    //    document.getElementById() for label or button preserves newer UI text and visibility.
+    for (const triggerId of ["avatarName", "avatarStockLink"]) {
+        const { context, element, document } = loadApp();
+        const avatarName = element("avatarName");
+        const avatarStockLink = element("avatarStockLink");
+        avatarStockLink.hidden = false;
+        let reentered = false;
+        const origGetById = document.getElementById;
+        document.getElementById = (id) => {
+            if (id === triggerId && !reentered) {
+                reentered = true;
+                context.AppState.avatarAttempt += 1;
+                avatarName.textContent = "Avatar: newer.png";
+                avatarStockLink.hidden = false;
+            }
+            return origGetById(id);
+        };
+        context.useStockAvatar();
+        assert.equal(reentered, true, `useStockAvatar(${triggerId}): re-entered`);
+        assert.equal(avatarName.textContent, "Avatar: newer.png", `useStockAvatar(${triggerId}): kept newer label`);
+        assert.equal(avatarStockLink.hidden, false, `useStockAvatar(${triggerId}): kept stock link visible`);
+    }
+
+    for (const triggerId of ["fcFileName", "fcRemove"]) {
+        const { context, element, document } = loadApp();
+        const fcFileName = element("fcFileName");
+        const fcRemove = element("fcRemove");
+        fcRemove.hidden = false;
+        let reentered = false;
+        const origGetById = document.getElementById;
+        document.getElementById = (id) => {
+            if (id === triggerId && !reentered) {
+                reentered = true;
+                context.AppState.fcAttempt += 1;
+                fcFileName.textContent = "File: newer.json (2 declarations)";
+                fcRemove.hidden = false;
+            }
+            return origGetById(id);
+        };
+        context.removeFunctionDeclarations();
+        assert.equal(reentered, true, `removeFunctionDeclarations(${triggerId}): re-entered`);
+        assert.equal(
+            fcFileName.textContent,
+            "File: newer.json (2 declarations)",
+            `removeFunctionDeclarations(${triggerId}): kept newer label`
+        );
+        assert.equal(fcRemove.hidden, false, `removeFunctionDeclarations(${triggerId}): kept remove button visible`);
+    }
+
+    // 3. #text-message Enter keydown: re-entrant endSession(), value edit, or newUserMessage() inside
+    //    event.preventDefault() or event.key getter does not send stale or duplicate messages.
+    for (const mode of ["endSessionInPreventDefault", "valueEditInPreventDefault", "nestedSendInKeyGetter"]) {
+        const { context, element } = loadApp();
+        context.initDOMEventListeners();
+        const textMessage = element("text-message");
+        const keydownFn = textMessage.listeners.keydown[0];
+        context.AppState.geminiLiveApi.isSetupComplete = true;
+        textMessage.value = "original";
+        let reentered = false;
+        if (mode === "endSessionInPreventDefault") {
+            keydownFn({
+                key: "Enter",
+                shiftKey: false,
+                isComposing: false,
+                preventDefault() {
+                    if (!reentered) {
+                        reentered = true;
+                        textMessage.value = "newer";
+                        context.endSession();
+                        context.AppState.geminiLiveApi.isSetupComplete = true;
+                    }
+                },
+            });
+            assert.deepEqual(context.AppState.geminiLiveApi.sent, [], `${mode}: did not send across endSession`);
+            assert.equal(textMessage.value, "newer", `${mode}: kept newer text`);
+        } else if (mode === "valueEditInPreventDefault") {
+            keydownFn({
+                key: "Enter",
+                shiftKey: false,
+                isComposing: false,
+                preventDefault() {
+                    if (!reentered) {
+                        reentered = true;
+                        textMessage.value = "edited-during-keydown";
+                    }
+                },
+            });
+            assert.deepEqual(context.AppState.geminiLiveApi.sent, [], `${mode}: did not send mutated draft`);
+            assert.equal(textMessage.value, "edited-during-keydown", `${mode}: kept edited draft`);
+        } else {
+            keydownFn({
+                get key() {
+                    if (!reentered) {
+                        reentered = true;
+                        context.newUserMessage();
+                        textMessage.value = "follow-up";
+                    }
+                    return "Enter";
+                },
+                shiftKey: false,
+                isComposing: false,
+                preventDefault() {},
+            });
+            assert.deepEqual(
+                JSON.parse(JSON.stringify(context.AppState.geminiLiveApi.sent)),
+                [["text", "original"]],
+                `${mode}: sent only inner message`
+            );
+            assert.equal(textMessage.value, "follow-up", `${mode}: did not send or clear follow-up draft`);
+        }
+        assert.equal(reentered, true, `#text-message Enter ${mode}: re-entered`);
+    }
+
+    // 4. #brandedVoiceModal backdrop click: re-entrant openModal() inside click event.target,
+    //    between pointerup and click, or inside pointerdown/pointerup event.target does not close
+    //    the reopened modal; normal backdrop click still closes it.
+    for (const mode of ["reopenInClickTarget", "reopenBetweenUpAndClick", "reopenInPointerDown", "reopenInPointerUp"]) {
+        const { context, element } = loadApp();
+        context.initDOMEventListeners();
+        const modal = element("brandedVoiceModal");
+        context.openModal();
+        assert.equal(modal.style.display, "flex");
+
+        let reentered = false;
+        if (mode === "reopenInClickTarget") {
+            modal.listeners.pointerdown[0]({ target: modal });
+            modal.listeners.pointerup[0]({ target: modal });
+            modal.listeners.click[0]({
+                get target() {
+                    if (!reentered) {
+                        reentered = true;
+                        modal.style.display = "none";
+                        context.openModal();
+                    }
+                    return modal;
+                },
+            });
+        } else if (mode === "reopenBetweenUpAndClick") {
+            modal.listeners.pointerdown[0]({ target: modal });
+            modal.listeners.pointerup[0]({ target: modal });
+            reentered = true;
+            context.closeModal();
+            context.openModal();
+            modal.listeners.click[0]({ target: modal });
+        } else if (mode === "reopenInPointerDown") {
+            modal.listeners.pointerdown[0]({
+                get target() {
+                    if (!reentered) {
+                        reentered = true;
+                        context.closeModal();
+                        context.openModal();
+                    }
+                    return modal;
+                },
+            });
+            modal.listeners.pointerup[0]({ target: modal });
+            modal.listeners.click[0]({ target: modal });
+        } else {
+            modal.listeners.pointerdown[0]({ target: modal });
+            modal.listeners.pointerup[0]({
+                get target() {
+                    if (!reentered) {
+                        reentered = true;
+                        context.closeModal();
+                        context.openModal();
+                    }
+                    return modal;
+                },
+            });
+            modal.listeners.click[0]({ target: modal });
+        }
+        assert.equal(reentered, true, `backdrop ${mode}: re-entered`);
+        assert.equal(modal.style.display, "flex", `backdrop ${mode}: kept reopened modal open`);
+
+        // A clean backdrop click on the reopened modal still closes it normally.
+        modal.listeners.pointerdown[0]({ target: modal });
+        modal.listeners.pointerup[0]({ target: modal });
+        modal.listeners.click[0]({ target: modal });
+        assert.equal(modal.style.display, "none", `backdrop ${mode}: subsequent normal backdrop click closes modal`);
+    }
+});
