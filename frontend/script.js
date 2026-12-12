@@ -1094,6 +1094,10 @@ function addElementListener(element, type, handler, options) {
     }
 }
 
+let audioIntervalChangeGeneration = 0;
+let videoIntervalChangeGeneration = 0;
+let s2stChangeGeneration = 0;
+
 function initDOMEventListeners() {
     // index.html has no inline on* handlers: the Content-Security-Policy
     // (backend/main.py) blocks them.
@@ -1134,8 +1138,17 @@ function initDOMEventListeners() {
             "#audioInterval",
             "change",
             (event) => {
+                const changeGen = ++audioIntervalChangeGeneration;
+                const restoreAtStart = restoreSettingsGeneration;
                 try {
-                    showIntervalUsed(event && event.target, AUDIO_INTERVAL_MS);
+                    const target = event && event.target;
+                    if (
+                        audioIntervalChangeGeneration !== changeGen ||
+                        restoreSettingsGeneration !== restoreAtStart
+                    ) {
+                        return;
+                    }
+                    showIntervalUsed(target, AUDIO_INTERVAL_MS);
                 } catch {
                     // Ignore hostile or partial change events.
                 }
@@ -1145,8 +1158,17 @@ function initDOMEventListeners() {
             "#videoInterval",
             "change",
             (event) => {
+                const changeGen = ++videoIntervalChangeGeneration;
+                const restoreAtStart = restoreSettingsGeneration;
                 try {
-                    showIntervalUsed(event && event.target, VIDEO_INTERVAL_MS);
+                    const target = event && event.target;
+                    if (
+                        videoIntervalChangeGeneration !== changeGen ||
+                        restoreSettingsGeneration !== restoreAtStart
+                    ) {
+                        return;
+                    }
+                    showIntervalUsed(target, VIDEO_INTERVAL_MS);
                 } catch {
                     // Ignore hostile or partial change events.
                 }
@@ -1156,9 +1178,16 @@ function initDOMEventListeners() {
             "#enableS2ST",
             "change",
             (event) => {
+                const changeGen = ++s2stChangeGeneration;
+                const restoreAtStart = restoreSettingsGeneration;
+                const isStillOwned = () =>
+                    s2stChangeGeneration === changeGen && restoreSettingsGeneration === restoreAtStart;
                 try {
                     const target = event && event.target;
-                    AppUI.setSelectDisabled("s2stTargetLanguage", !(target && target.checked));
+                    if (!isStillOwned()) return;
+                    const checked = Boolean(target && target.checked);
+                    if (!isStillOwned()) return;
+                    AppUI.setSelectDisabled("s2stTargetLanguage", !checked);
                 } catch {
                     // Ignore hostile or partial change events.
                 }
@@ -1240,21 +1269,33 @@ function initDOMEventListeners() {
         });
         // Escape in the message dialog on top of it doesn't reach here.
         addElementListener(brandedVoiceModal, "keydown", (event) => {
+            const modalGenAtStart = modalStateChangeCount;
+            const modalOpenAtStart = modalOpenAttemptCount;
+            const takeTokenAtStart = recordingTakeToken;
+            const abandonCountAtStart = recordingAbandonCount;
+            const recordingRecord = snapshotAttempt("recordingAttempt");
+            const isStillSameModal = () =>
+                modalStateChangeCount === modalGenAtStart &&
+                modalOpenAttemptCount === modalOpenAtStart &&
+                recordingTakeToken === takeTokenAtStart &&
+                recordingAbandonCount === abandonCountAtStart &&
+                !isAttemptRecordSuperseded("recordingAttempt", recordingRecord);
             let isEscape;
             try {
                 isEscape = Boolean(event && event.key === "Escape");
             } catch {
                 return;
             }
-            if (isEscape) {
-                try {
-                    const preventDefault = event.preventDefault;
-                    if (typeof preventDefault === "function") preventDefault.call(event);
-                } catch {
-                    // Ignore hostile or partial keydown events.
-                }
-                closeModal();
+            if (!isEscape || !isStillSameModal()) return;
+            try {
+                const preventDefault = event.preventDefault;
+                if (!isStillSameModal()) return;
+                if (typeof preventDefault === "function") preventDefault.call(event);
+            } catch {
+                // Ignore hostile or partial keydown events.
             }
+            if (!isStillSameModal()) return;
+            closeModal();
         });
     }
 
@@ -1381,15 +1422,24 @@ function initMetricsDisclosure() {
             return false;
         }
     };
-    const toggle = () => setMetricsOpen(!isPanelOpen());
+    const toggle = () => {
+        const genAtStart = metricsOpenGeneration;
+        const open = isPanelOpen();
+        if (metricsOpenGeneration !== genAtStart) return;
+        setMetricsOpen(!open);
+    };
     addElementListener(icon, "click", toggle);
     addElementListener(icon, "keydown", (event) => {
+        const genAtStart = metricsOpenGeneration;
         try {
             if (event) {
                 const key = event.key;
+                if (metricsOpenGeneration !== genAtStart) return;
                 if (key === "Enter" || key === " ") {
                     const preventDefault = event.preventDefault;
+                    if (metricsOpenGeneration !== genAtStart) return;
                     if (typeof preventDefault === "function") preventDefault.call(event); // Space would scroll the page.
+                    if (metricsOpenGeneration !== genAtStart) return;
                     toggle();
                 }
             }
@@ -1398,13 +1448,21 @@ function initMetricsDisclosure() {
         }
     });
     addElementListener(container, "keydown", (event) => {
+        const genAtStart = metricsOpenGeneration;
         try {
-            if (event && event.key === "Escape" && isPanelOpen()) {
+            if (event && event.key === "Escape") {
+                if (metricsOpenGeneration !== genAtStart) return;
+                if (!isPanelOpen() || metricsOpenGeneration !== genAtStart) return;
                 const preventDefault = event.preventDefault;
+                if (metricsOpenGeneration !== genAtStart) return;
                 if (typeof preventDefault === "function") preventDefault.call(event);
+                if (metricsOpenGeneration !== genAtStart) return;
                 setMetricsOpen(false);
+                const expectedGen = genAtStart + 1;
+                if (metricsOpenGeneration !== expectedGen) return;
                 try {
                     const focus = icon.focus;
+                    if (metricsOpenGeneration !== expectedGen) return;
                     if (typeof focus === "function") focus.call(icon);
                 } catch {
                     // Focus restoration is best-effort on partial/hostile DOMs.
@@ -1417,6 +1475,7 @@ function initMetricsDisclosure() {
     // The panel is focusable (tabindex -1), so selecting the session ID in it
     // keeps focus inside and the panel open.
     addElementListener(container, "focusout", (event) => {
+        const genAtStart = metricsOpenGeneration;
         /** @type {Node | null} */
         let target = null;
         try {
@@ -1424,15 +1483,18 @@ function initMetricsDisclosure() {
         } catch {
             // Keep target null when reading relatedTarget throws.
         }
+        if (metricsOpenGeneration !== genAtStart) return;
         let stillInside = false;
         try {
             const contains = container.contains;
+            if (metricsOpenGeneration !== genAtStart) return;
             if (typeof contains === "function") {
                 stillInside = Boolean(contains.call(container, target));
             }
         } catch {
             // Treat throwing contains() as focus leaving the panel.
         }
+        if (metricsOpenGeneration !== genAtStart) return;
         if (!stillInside) setMetricsOpen(false);
     });
 }
@@ -3681,6 +3743,7 @@ function clearTranscriptLinesFallback(stream) {
 // revoke or append "(expired)" repeatedly when clearing ChatState fails.
 /** @type {HTMLAnchorElement[]} */
 let savedVideoLinksFallback = [];
+let savedVideoLinksGeneration = 0;
 /** @type {WeakSet<object>} */
 const expiredSavedVideoLinks = new WeakSet();
 
@@ -4941,6 +5004,10 @@ function videoIntervalMs() {
     return parseIntervalMs(AppUI.getValue("videoInterval"), VIDEO_INTERVAL_MS);
 }
 
+let showIntervalUsedCounter = 0;
+/** @type {WeakMap<object, number>} */
+const showIntervalUsedGenerationByField = new WeakMap();
+
 // Replaces a typed interval with the one the app will use: clamped, or the
 // default for a blank or unusable value.
 /**
@@ -4949,9 +5016,20 @@ function videoIntervalMs() {
  */
 function showIntervalUsed(field, limits) {
     if (!field || typeof field !== "object" || !limits || typeof limits !== "object") return;
+    const gen = ++showIntervalUsedCounter;
+    showIntervalUsedGenerationByField.set(field, gen);
+    const restoreAtStart = restoreSettingsGeneration;
+    const isStillOwned = () =>
+        showIntervalUsedGenerationByField.get(field) === gen &&
+        restoreSettingsGeneration === restoreAtStart;
     try {
-        field.value = String(parseIntervalMs(field.value, limits));
+        const rawValue = field.value;
+        if (!isStillOwned()) return;
+        const normalized = String(parseIntervalMs(rawValue, limits));
+        if (!isStillOwned()) return;
+        field.value = normalized;
     } catch (error) {
+        if (!isStillOwned()) return;
         console.error("Failed to normalize interval field:", error);
     }
 }
@@ -5171,6 +5249,8 @@ async function startScreenCapture() {
     }
 }
 
+let sendFramesGeneration = 0;
+
 // A start that began over WebRTC can finish after media fell back to the
 // WebSocket (e.g. a resume during the prompt). The fallback's
 // startSendingFrames() ran before this source had a stream, so start it here.
@@ -5179,9 +5259,21 @@ async function startScreenCapture() {
  * @param {G3RtcWebRtcManager | null} [webRtcManager]
  */
 function sendFramesIfWebSocket(source, webRtcManager) {
+    const sendGen = ++sendFramesGeneration;
+    const sessionAtStart = endSessionCount;
+    const connectAtStart = connectAttempt;
+    const resumeAtStart = resumeAttempt;
+    const videoRecord = snapshotAttempt("videoAttempt");
+    const isStillOwned = () =>
+        sendFramesGeneration === sendGen &&
+        endSessionCount === sessionAtStart &&
+        connectAttempt === connectAtStart &&
+        resumeAttempt === resumeAtStart &&
+        !isAttemptRecordSuperseded("videoAttempt", videoRecord);
     const activeWebRtc = arguments.length > 1 ? webRtcManager : webRtcManagerIfActive();
-    if (activeWebRtc || !source) return;
+    if (!isStillOwned() || activeWebRtc || !source) return;
     const startSendingFrames = source.startSendingFrames;
+    if (!isStillOwned()) return;
     if (typeof startSendingFrames === "function") {
         startSendingFrames.call(source);
     }
@@ -5726,6 +5818,7 @@ function setAppStatus(status) {
                                             }
                                             if (!isArrayValue(savedLinks)) {
                                                 const nextLinks = [link];
+                                                savedVideoLinksGeneration++;
                                                 setSavedVideoLinks(nextLinks);
                                                 savedLinks = nextLinks;
                                             } else {
@@ -5733,6 +5826,7 @@ function setAppStatus(status) {
                                                 try {
                                                     const pushFn = readProp(savedLinks, "push");
                                                     if (typeof pushFn === "function") {
+                                                        savedVideoLinksGeneration++;
                                                         pushFn.call(savedLinks, link);
                                                         pushed = true;
                                                     }
@@ -5755,11 +5849,13 @@ function setAppStatus(status) {
                                                         }
                                                     }
                                                     existing.push(link);
+                                                    savedVideoLinksGeneration++;
                                                     setSavedVideoLinks(existing);
                                                     savedLinks = existing;
                                                 }
                                             }
                                         } catch (trackError) {
+                                            savedVideoLinksGeneration++;
                                             savedVideoLinksFallback.push(link);
                                             console.error("Failed to track saved avatar video link:", trackError);
                                         }
@@ -5815,6 +5911,17 @@ function setAppStatus(status) {
 
 /** Frees the last session's saved-video blobs; their links become plain text. */
 function releaseSavedVideoLinks() {
+    const releaseGen = ++savedVideoLinksGeneration;
+    const statusAtStart = appStatusGeneration;
+    const sessionAtStart = endSessionCount;
+    const connectAtStart = connectAttempt;
+    const resumeAtStart = resumeAttempt;
+    const isStillOwned = () =>
+        savedVideoLinksGeneration === releaseGen &&
+        appStatusGeneration === statusAtStart &&
+        endSessionCount === sessionAtStart &&
+        connectAttempt === connectAtStart &&
+        resumeAttempt === resumeAtStart;
     /** @type {unknown} */
     let links = null;
     try {
@@ -5822,14 +5929,17 @@ function releaseSavedVideoLinks() {
     } catch {
         // Continue to reset ChatState.savedVideoLinks below.
     }
+    if (!isStillOwned()) return;
     try {
         setSavedVideoLinks([]);
     } catch {
         // Ignore unwritable ChatState.savedVideoLinks.
     }
+    if (!isStillOwned()) return;
+    const publicLength = isArrayValue(links) ? arrayLength(links) : 0;
+    if (!isStillOwned()) return;
     const fallbackLinks = savedVideoLinksFallback;
     savedVideoLinksFallback = [];
-    const publicLength = isArrayValue(links) ? arrayLength(links) : 0;
     if (!publicLength && !fallbackLinks.length) return;
     /** @type {typeof URL | null} */
     let urlApi = null;

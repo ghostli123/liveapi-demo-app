@@ -37634,3 +37634,549 @@ test("announceConnectionStatus() and #voice-dropdown/#transportMode change liste
         }
     }
 });
+
+test("showIntervalUsed(), releaseSavedVideoLinks(), and sendFramesIfWebSocket() re-check ownership across re-entrant callbacks", () => {
+    // 1. showIntervalUsed(): re-entrant showIntervalUsed() on the same field (via field.value or limits
+    //    getter) or restoreSettings() prevents stale overwrites/logs, while distinct fields stay independent.
+    for (const mode of ["valueGetter", "limitsGetter", "restoreSettings", "distinctField", "throwAfterReentry"]) {
+        const errors = [];
+        const { context } = loadApp({
+            console: { error: (...args) => errors.push(args.join(" ")), warn() {}, log() {} },
+        });
+        let val = "100";
+        let reentered = false;
+        const field = {};
+        const otherField = { value: "300" };
+        Object.defineProperty(field, "value", {
+            configurable: true,
+            get() {
+                if (!reentered && mode !== "limitsGetter" && mode !== "throwAfterReentry") {
+                    reentered = true;
+                    if (mode === "valueGetter") {
+                        val = "250";
+                        context.showIntervalUsed(field, { min: 50, max: 1000, fallback: 500 });
+                        return "100";
+                    }
+                    if (mode === "restoreSettings") {
+                        val = "400";
+                        context.restoreSettings();
+                        return "100";
+                    }
+                    if (mode === "distinctField") {
+                        context.showIntervalUsed(otherField, { min: 50, max: 1000, fallback: 500 });
+                        return "100";
+                    }
+                }
+                return val;
+            },
+            set(v) {
+                if (mode === "throwAfterReentry" && !reentered) {
+                    reentered = true;
+                    val = "250";
+                    context.showIntervalUsed(field, { min: 50, max: 1000, fallback: 500 });
+                    throw new Error("stale setter boom");
+                }
+                val = v;
+            },
+        });
+        const limits =
+            mode === "limitsGetter"
+                ? {
+                      get min() {
+                          if (!reentered) {
+                              reentered = true;
+                              val = "250";
+                              context.showIntervalUsed(field, { min: 50, max: 1000, fallback: 500 });
+                          }
+                          return 50;
+                      },
+                      max: 1000,
+                      fallback: 500,
+                  }
+                : { min: 50, max: 1000, fallback: 500 };
+
+        context.showIntervalUsed(field, limits);
+        assert.equal(reentered, true, `showIntervalUsed ${mode}: re-entered`);
+        if (mode === "distinctField") {
+            assert.equal(val, "100", "showIntervalUsed distinctField: outer field still updated");
+            assert.equal(otherField.value, "300", "showIntervalUsed distinctField: other field updated");
+        } else if (mode === "restoreSettings") {
+            assert.equal(val, "400", "showIntervalUsed restoreSettings: kept restored value");
+        } else {
+            assert.equal(val, "250", `showIntervalUsed ${mode}: preserved newer normalized value`);
+        }
+        assert.equal(errors.length, 0, `showIntervalUsed ${mode}: no stale error logs`);
+    }
+
+    // 1b. #audioInterval and #videoInterval change listeners drop stale outer events when event.target re-enters.
+    for (const [selector, id] of [
+        ["#audioInterval", "audioInterval"],
+        ["#videoInterval", "videoInterval"],
+    ]) {
+        const { context, document } = loadApp();
+        const inputEl = fakeElement(id);
+        const origQs = document.querySelector;
+        document.querySelector = (sel) => (sel === selector ? inputEl : origQs(sel));
+        context.initDOMEventListeners();
+
+        const changeFn = inputEl.listeners.change[0];
+        const staleField = { value: "100" };
+        const freshField = { value: "250" };
+        let reentered = false;
+        changeFn({
+            get target() {
+                if (!reentered) {
+                    reentered = true;
+                    changeFn({ target: freshField });
+                }
+                return staleField;
+            },
+        });
+        assert.equal(reentered, true, `${selector}: re-entered`);
+        assert.equal(freshField.value, "250", `${selector}: fresh field normalized`);
+        assert.equal(staleField.value, "100", `${selector}: stale field untouched`);
+    }
+
+    // 2. releaseSavedVideoLinks(): re-entrant setAppStatus("disconnected") saving new links inside
+    //    ChatState.savedVideoLinks getter/setter or Proxy length getter is not wiped by the outer release.
+    for (const mode of ["getter", "setter", "proxyLength", "frozenFallback"]) {
+        const createdUrls = [];
+        const revokedUrls = [];
+        let urlCounter = 0;
+        const { context, element } = loadApp({
+            URL: {
+                createObjectURL() {
+                    const u = `blob:new-${++urlCounter}`;
+                    createdUrls.push(u);
+                    return u;
+                },
+                revokeObjectURL(u) {
+                    revokedUrls.push(u);
+                },
+            },
+        });
+        const origCreateElement = context.document.createElement;
+        context.document.createElement = (tag) => {
+            const el = origCreateElement(tag);
+            el.removeAttribute = function (attr) {
+                delete this[attr];
+            };
+            return el;
+        };
+        element("text-chat").appendChild = (node) => {
+            node.children = [];
+            node.append = (...items) => node.children.push(...items.filter((x) => typeof x !== "string"));
+        };
+        const oldLink = { href: "blob:old", textContent: "old", removeAttribute() {} };
+        const newBlob1 = { size: 10 };
+        const newBlob2 = { size: 20 };
+        context.AppState.liveVideoOutputManager = {
+            getRecordings: () => [newBlob1, newBlob2],
+            clearRecordedChunks() {},
+        };
+        let backing = [oldLink];
+        let reentered = false;
+
+        if (mode === "getter") {
+            Object.defineProperty(context.ChatState, "savedVideoLinks", {
+                configurable: true,
+                get() {
+                    if (!reentered) {
+                        reentered = true;
+                        context.setAppStatus("disconnected");
+                        return [oldLink];
+                    }
+                    return backing;
+                },
+                set(v) {
+                    backing = v;
+                },
+            });
+            context.releaseSavedVideoLinks();
+            assert.equal(reentered, true, "releaseSavedVideoLinks getter: re-entered");
+            assert.equal(createdUrls.length, 2, "releaseSavedVideoLinks getter: created two new blob URLs");
+            assert.equal(backing.length, 3, "releaseSavedVideoLinks getter: preserved newly saved links");
+            assert.equal(
+                revokedUrls.includes("blob:new-1"),
+                false,
+                "releaseSavedVideoLinks getter: did not revoke newly saved blob 1"
+            );
+            assert.equal(
+                revokedUrls.includes("blob:new-2"),
+                false,
+                "releaseSavedVideoLinks getter: did not revoke newly saved blob 2"
+            );
+        } else if (mode === "setter") {
+            Object.defineProperty(context.ChatState, "savedVideoLinks", {
+                configurable: true,
+                get: () => backing,
+                set(v) {
+                    backing = v;
+                    if (!reentered) {
+                        reentered = true;
+                        context.setAppStatus("disconnected");
+                    }
+                },
+            });
+            context.releaseSavedVideoLinks();
+            assert.equal(reentered, true, "releaseSavedVideoLinks setter: re-entered");
+            assert.equal(createdUrls.length, 2, "releaseSavedVideoLinks setter: created two new blob URLs");
+            assert.equal(backing.length, 2, "releaseSavedVideoLinks setter: kept new links");
+            assert.equal(
+                revokedUrls.includes("blob:new-1"),
+                false,
+                "releaseSavedVideoLinks setter: did not revoke new blob 1"
+            );
+            assert.equal(
+                revokedUrls.includes("blob:new-2"),
+                false,
+                "releaseSavedVideoLinks setter: did not revoke new blob 2"
+            );
+        } else if (mode === "proxyLength") {
+            const proxyLinks = new Proxy([oldLink], {
+                get(target, prop, receiver) {
+                    if (prop === "length" && !reentered) {
+                        reentered = true;
+                        Object.freeze(context.ChatState);
+                        context.setAppStatus("disconnected");
+                    }
+                    return Reflect.get(target, prop, receiver);
+                },
+            });
+            context.ChatState.savedVideoLinks = proxyLinks;
+            context.releaseSavedVideoLinks();
+            assert.equal(reentered, true, "releaseSavedVideoLinks proxyLength: re-entered");
+            assert.equal(createdUrls.length, 2, "releaseSavedVideoLinks proxyLength: created two new blob URLs");
+            assert.equal(
+                revokedUrls.includes("blob:new-1"),
+                false,
+                "releaseSavedVideoLinks proxyLength: preserved fallback link 1 from re-entrant disconnect"
+            );
+            // A subsequent explicit release still finds and revokes the preserved fallback links.
+            context.releaseSavedVideoLinks();
+            assert.equal(
+                revokedUrls.includes("blob:new-1"),
+                true,
+                "releaseSavedVideoLinks proxyLength: later release revokes preserved fallback link 1"
+            );
+            assert.equal(
+                revokedUrls.includes("blob:new-2"),
+                true,
+                "releaseSavedVideoLinks proxyLength: later release revokes preserved fallback link 2"
+            );
+        } else {
+            Object.defineProperty(context.ChatState, "savedVideoLinks", {
+                configurable: true,
+                get() {
+                    if (!reentered) {
+                        reentered = true;
+                        context.setAppStatus("disconnected");
+                    }
+                    throw new Error("unreadable savedVideoLinks");
+                },
+                set() {
+                    throw new Error("unwritable savedVideoLinks");
+                },
+            });
+            context.releaseSavedVideoLinks();
+            assert.equal(reentered, true, "releaseSavedVideoLinks frozenFallback: re-entered");
+            assert.equal(createdUrls.length, 2, "releaseSavedVideoLinks frozenFallback: created two new blob URLs");
+            assert.equal(
+                revokedUrls.includes("blob:new-1"),
+                false,
+                "releaseSavedVideoLinks frozenFallback: did not wipe or revoke newly saved fallback link 1"
+            );
+            context.releaseSavedVideoLinks();
+            assert.equal(
+                revokedUrls.includes("blob:new-1"),
+                true,
+                "releaseSavedVideoLinks frozenFallback: later release still revokes preserved fallback link 1"
+            );
+            assert.equal(
+                revokedUrls.includes("blob:new-2"),
+                true,
+                "releaseSavedVideoLinks frozenFallback: later release still revokes preserved fallback link 2"
+            );
+        }
+    }
+
+    // 3. sendFramesIfWebSocket(): re-entrant endSession(), videoAttempt bump, or nested
+    //    sendFramesIfWebSocket() inside webRtcManagerIfActive() or source.startSendingFrames
+    //    prevents invoking stale startSendingFrames().
+    for (const mode of ["endSessionInGetter", "videoBumpInGetter", "nestedCallInGetter", "endSessionInApiGetter"]) {
+        const { context } = loadApp();
+        context.AppState.geminiLiveApi.transportMode = "websocket";
+        let outerStarts = 0;
+        let innerStarts = 0;
+        let reentered = false;
+        const innerSource = {
+            startSendingFrames() {
+                innerStarts++;
+            },
+        };
+        const source = {};
+        if (mode === "endSessionInApiGetter") {
+            const origApi = context.AppState.geminiLiveApi;
+            Object.defineProperty(context.AppState, "geminiLiveApi", {
+                configurable: true,
+                get() {
+                    if (!reentered) {
+                        reentered = true;
+                        context.endSession();
+                    }
+                    return origApi;
+                },
+            });
+            source.startSendingFrames = () => {
+                outerStarts++;
+            };
+        } else {
+            Object.defineProperty(source, "startSendingFrames", {
+                configurable: true,
+                get() {
+                    if (!reentered) {
+                        reentered = true;
+                        if (mode === "endSessionInGetter") {
+                            context.endSession();
+                        } else if (mode === "videoBumpInGetter") {
+                            context.AppState.videoAttempt += 1;
+                        } else {
+                            context.sendFramesIfWebSocket(innerSource, null);
+                        }
+                    }
+                    return () => {
+                        outerStarts++;
+                    };
+                },
+            });
+        }
+        context.sendFramesIfWebSocket(source);
+        assert.equal(reentered, true, `sendFramesIfWebSocket ${mode}: re-entered`);
+        assert.equal(outerStarts, 0, `sendFramesIfWebSocket ${mode}: suppressed stale startSendingFrames`);
+        assert.equal(
+            innerStarts,
+            mode === "nestedCallInGetter" ? 1 : 0,
+            `sendFramesIfWebSocket ${mode}: expected inner starts`
+        );
+    }
+});
+
+test("initMetricsDisclosure() and #enableS2ST/#brandedVoiceModal Escape listeners re-check ownership across re-entrant callbacks", () => {
+    // 1. initMetricsDisclosure(): Escape keydown skips setMetricsOpen(false)/icon.focus() after re-entrant
+    //    setMetricsOpen(true) inside preventDefault(), setMetricsOpen(false), or icon.focus getter;
+    //    focusout skips setMetricsOpen(false) after re-entrant setMetricsOpen(true) inside relatedTarget/contains;
+    //    icon click/keydown skips stale toggle after re-entrant setMetricsOpen().
+    for (const mode of ["escPreventDefault", "escInsideSetMetricsOpen", "escFocusGetter", "focusoutTarget", "focusoutContains", "iconKeydown", "iconClick"]) {
+        const { context, element } = loadApp();
+        const panel = element("metrics-panel");
+        const icon = element("metrics-icon");
+        const container = fakeElement("metrics-container");
+        container.contains = () => false;
+        icon.parentElement = container;
+        let focusCalls = 0;
+        icon.focus = () => {
+            focusCalls++;
+        };
+        context.initMetricsDisclosure();
+
+        let reentered = false;
+        if (mode === "escPreventDefault") {
+            context.setMetricsOpen(true);
+            container.listeners.keydown[0]({
+                key: "Escape",
+                preventDefault() {
+                    if (!reentered) {
+                        reentered = true;
+                        context.setMetricsOpen(false);
+                        context.setMetricsOpen(true);
+                    }
+                },
+            });
+            assert.equal(reentered, true);
+            assert.equal(panel.classList.contains("open"), true, "escPreventDefault: panel stayed open");
+            assert.equal(focusCalls, 0, "escPreventDefault: skipped stale focus");
+        } else if (mode === "escInsideSetMetricsOpen") {
+            context.setMetricsOpen(true);
+            const origSetAttr = icon.setAttribute;
+            icon.setAttribute = function (name, val) {
+                origSetAttr.call(this, name, val);
+                if (val === "false" && !reentered) {
+                    reentered = true;
+                    context.setMetricsOpen(true);
+                }
+            };
+            container.listeners.keydown[0]({ key: "Escape", preventDefault() {} });
+            assert.equal(reentered, true);
+            assert.equal(panel.classList.contains("open"), true, "escInsideSetMetricsOpen: panel stayed open");
+            assert.equal(focusCalls, 0, "escInsideSetMetricsOpen: skipped stale focus");
+        } else if (mode === "escFocusGetter") {
+            context.setMetricsOpen(true);
+            Object.defineProperty(icon, "focus", {
+                configurable: true,
+                get() {
+                    if (!reentered) {
+                        reentered = true;
+                        context.setMetricsOpen(true);
+                    }
+                    return () => {
+                        focusCalls++;
+                    };
+                },
+            });
+            container.listeners.keydown[0]({ key: "Escape", preventDefault() {} });
+            assert.equal(reentered, true);
+            assert.equal(panel.classList.contains("open"), true, "escFocusGetter: panel stayed open");
+            assert.equal(focusCalls, 0, "escFocusGetter: skipped stale focus");
+        } else if (mode === "focusoutTarget") {
+            context.setMetricsOpen(false);
+            container.listeners.focusout[0]({
+                get relatedTarget() {
+                    if (!reentered) {
+                        reentered = true;
+                        context.setMetricsOpen(true);
+                    }
+                    return null;
+                },
+            });
+            assert.equal(reentered, true);
+            assert.equal(panel.classList.contains("open"), true, "focusoutTarget: kept newly opened panel");
+        } else if (mode === "focusoutContains") {
+            context.setMetricsOpen(false);
+            container.contains = () => {
+                if (!reentered) {
+                    reentered = true;
+                    context.setMetricsOpen(true);
+                }
+                return false;
+            };
+            container.listeners.focusout[0]({ relatedTarget: null });
+            assert.equal(reentered, true);
+            assert.equal(panel.classList.contains("open"), true, "focusoutContains: kept newly opened panel");
+        } else if (mode === "iconKeydown") {
+            context.setMetricsOpen(false);
+            icon.listeners.keydown[0]({
+                key: " ",
+                preventDefault() {
+                    if (!reentered) {
+                        reentered = true;
+                        context.setMetricsOpen(true);
+                    }
+                },
+            });
+            assert.equal(reentered, true);
+            assert.equal(panel.classList.contains("open"), true, "iconKeydown: did not toggle back closed");
+        } else {
+            context.setMetricsOpen(false);
+            const origContains = panel.classList.contains;
+            panel.classList.contains = function (cls) {
+                if (!reentered) {
+                    reentered = true;
+                    context.setMetricsOpen(true);
+                    return false;
+                }
+                return origContains.call(this, cls);
+            };
+            icon.listeners.click[0]();
+            assert.equal(reentered, true);
+            assert.equal(panel.classList.contains("open"), true, "iconClick: preserved re-entrant open state");
+        }
+    }
+
+    // 2. #enableS2ST change listener: re-entrant change or restoreSettings() inside event.target /
+    //    target.checked does not overwrite the newer #s2stTargetLanguage disabled state.
+    for (const mode of ["nestedChange", "restoreSettings"]) {
+        const { context, element, document } = loadApp();
+        const s2stEl = element("enableS2ST");
+        const targetLang = element("s2stTargetLanguage");
+        const origQs = document.querySelector;
+        document.querySelector = (sel) => (sel === "#enableS2ST" ? s2stEl : origQs(sel));
+        context.initDOMEventListeners();
+
+        const changeFn = s2stEl.listeners.change[0];
+        let reentered = false;
+        if (mode === "nestedChange") {
+            let checked = true;
+            const target = {};
+            Object.defineProperty(target, "checked", {
+                configurable: true,
+                get() {
+                    if (!reentered) {
+                        reentered = true;
+                        checked = false;
+                        changeFn({ target });
+                        return true;
+                    }
+                    return checked;
+                },
+            });
+            changeFn({ target });
+            assert.equal(reentered, true);
+            assert.equal(targetLang.disabled, true, "enableS2ST nestedChange: kept newer disabled state");
+        } else {
+            targetLang.disabled = true;
+            changeFn({
+                get target() {
+                    if (!reentered) {
+                        reentered = true;
+                        context.restoreSettings();
+                    }
+                    return { checked: true };
+                },
+            });
+            assert.equal(reentered, true);
+            assert.equal(targetLang.disabled, true, "enableS2ST restoreSettings: skipped stale enable");
+        }
+    }
+
+    // 3. #brandedVoiceModal Escape keydown: re-entrant closeModal()+openModal(), openModal(), or
+    //    recording-attempt bump inside event.key or event.preventDefault() does not close the newer modal.
+    for (const mode of ["reopenInPreventDefault", "reopenInKeyGetter", "recordingBumpInPreventDefault"]) {
+        const { context, element } = loadApp();
+        context.initDOMEventListeners();
+        const modal = element("brandedVoiceModal");
+        const keydownFn = modal.listeners.keydown[0];
+        context.openModal();
+        assert.equal(modal.style.display, "flex");
+
+        let reentered = false;
+        if (mode === "reopenInPreventDefault") {
+            keydownFn({
+                key: "Escape",
+                preventDefault() {
+                    if (!reentered) {
+                        reentered = true;
+                        context.closeModal();
+                        context.openModal();
+                    }
+                },
+            });
+        } else if (mode === "reopenInKeyGetter") {
+            keydownFn({
+                get key() {
+                    if (!reentered) {
+                        reentered = true;
+                        context.openModal();
+                    }
+                    return "Escape";
+                },
+                preventDefault() {},
+            });
+        } else {
+            keydownFn({
+                key: "Escape",
+                preventDefault() {
+                    if (!reentered) {
+                        reentered = true;
+                        context.AppState.recordingAttempt += 1;
+                    }
+                },
+            });
+        }
+        assert.equal(reentered, true, `brandedVoiceModal Escape ${mode}: re-entered`);
+        assert.equal(
+            modal.style.display,
+            "flex",
+            `brandedVoiceModal Escape ${mode}: kept newly opened/active modal open`
+        );
+    }
+});
