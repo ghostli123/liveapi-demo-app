@@ -35152,3 +35152,814 @@ test("handleEnvironmentChange(), handleModelChange(), and setMaterialSelect() re
         );
     }
 });
+
+test("restoreSettings() and syncTransportForEnvironment() re-check ownership across re-entrant async and sync callbacks", async () => {
+    // 1a. Overlapping restoreSettings() across customElements.whenDefined():
+    //     earlier slower restore keeps newer checkbox/radio/field values, preferredTransport,
+    //     and single listener registrations, and skips stale saveSettings().
+    {
+        let stored = JSON.stringify({
+            enableAvatarMode: true,
+            responseModality: "TEXT",
+            envApiHost: "prod",
+            location: "us-central1",
+            preferredTransport: "websocket",
+        });
+        let saveCalls = 0;
+        const whenDeferred = Promise.withResolvers();
+        let whenCalls = 0;
+        const audioRadio = fakeElement("radio-audio");
+        audioRadio.value = "AUDIO";
+        audioRadio.checked = false;
+        const textRadio = fakeElement("radio-text");
+        textRadio.value = "TEXT";
+        textRadio.checked = false;
+        const { context, element } = loadApp(
+            {
+                localStorage: {
+                    getItem: () => stored,
+                    setItem: (_k, v) => {
+                        saveCalls++;
+                        stored = v;
+                    },
+                },
+                customElements: {
+                    whenDefined() {
+                        whenCalls++;
+                        return whenCalls <= 4 ? whenDeferred.promise : Promise.resolve();
+                    },
+                },
+            },
+            { radios: [audioRadio, textRadio] }
+        );
+        const envEl = element("envApiHost");
+        envEl.options = [{ value: "prod" }, { value: "prod-us-rep" }];
+        envEl.value = "prod-us-rep";
+        const locEl = element("location");
+        locEl.value = "us-east1";
+        const transportEl = element("transportMode");
+        transportEl.options = [{ value: "webrtc" }, { value: "websocket" }];
+        transportEl.value = "webrtc";
+        const avatarCb = element("enableAvatarMode");
+        avatarCb.checked = false;
+
+        let envListeners = 0;
+        const origEnvAdd = envEl.addEventListener;
+        envEl.addEventListener = (type, fn) => {
+            envListeners++;
+            return origEnvAdd.call(envEl, type, fn);
+        };
+        let avatarListeners = 0;
+        const origCbAdd = avatarCb.addEventListener;
+        avatarCb.addEventListener = (type, fn) => {
+            avatarListeners++;
+            return origCbAdd.call(avatarCb, type, fn);
+        };
+
+        const first = context.restoreSettings();
+        stored = JSON.stringify({
+            enableAvatarMode: false,
+            responseModality: "AUDIO",
+            envApiHost: "prod-us-rep",
+            location: "us-east1",
+            preferredTransport: "webrtc",
+        });
+        await context.restoreSettings();
+        whenDeferred.resolve();
+        await first;
+
+        assert.equal(avatarCb.checked, false, "newer checkbox value kept");
+        assert.equal(audioRadio.checked, true, "newer radio selection kept");
+        assert.equal(textRadio.checked, false, "older radio selection not re-applied");
+        assert.equal(envEl.value, "prod-us-rep", "newer envApiHost kept");
+        assert.equal(locEl.value, "us-east1", "newer location kept");
+        assert.equal(transportEl.value, "webrtc", "newer transport kept");
+        assert.equal(context.AppState.preferredTransport, "webrtc", "newer preferredTransport kept");
+        assert.equal(avatarListeners, 1, "checkbox change listener added only once");
+        assert.equal(envListeners, 2, "field input+change listeners added only once");
+        assert.equal(saveCalls, 1, "superseded restore did not call saveSettings()");
+    }
+
+    // 1b. Overlapping restoreSettings() across element.updateComplete (resolve and reject):
+    //     earlier slower field updateComplete does not overwrite newer value or double-add listeners.
+    for (const rejectFirst of [false, true]) {
+        let stored = JSON.stringify({ envApiHost: "prod", location: "us-central1" });
+        let saveCalls = 0;
+        const updateDeferred = Promise.withResolvers();
+        const updateStarted = Promise.withResolvers();
+        let updateReads = 0;
+        const warnings = [];
+        const { context, element } = loadApp({
+            console: { warn: (...a) => warnings.push(a.join(" ")), error() {}, log() {} },
+            localStorage: {
+                getItem: () => stored,
+                setItem: (_k, v) => {
+                    saveCalls++;
+                    stored = v;
+                },
+            },
+        });
+        const envEl = element("envApiHost");
+        envEl.options = [{ value: "prod" }, { value: "prod-us-rep" }];
+        envEl.value = "prod-us-rep";
+        Object.defineProperty(envEl, "updateComplete", {
+            configurable: true,
+            get() {
+                updateReads++;
+                if (updateReads === 1) {
+                    updateStarted.resolve();
+                    return updateDeferred.promise;
+                }
+                return Promise.resolve();
+            },
+        });
+        let envListeners = 0;
+        const origEnvAdd = envEl.addEventListener;
+        envEl.addEventListener = (type, fn) => {
+            envListeners++;
+            return origEnvAdd.call(envEl, type, fn);
+        };
+        const modelEl = element("liveApiModel");
+        modelEl.options = [{ value: "gemini-3.8-live" }, { value: "gemini-3.5-live-early-exp" }];
+        modelEl.value = "gemini-3.8-live";
+        let modelListeners = 0;
+        const origModelAdd = modelEl.addEventListener;
+        modelEl.addEventListener = (type, fn) => {
+            modelListeners++;
+            return origModelAdd.call(modelEl, type, fn);
+        };
+        const locEl = element("location");
+        locEl.value = "us-east1";
+
+        const first = context.restoreSettings();
+        await updateStarted.promise;
+        stored = JSON.stringify({
+            envApiHost: "prod-us-rep",
+            location: "us-east1",
+            liveApiModel: "gemini-3.8-live",
+        });
+        await context.restoreSettings();
+        if (rejectFirst) {
+            updateDeferred.reject(new Error("late-update-fail"));
+        } else {
+            updateDeferred.resolve();
+        }
+        await first;
+
+        assert.equal(envEl.value, "prod-us-rep", `rejectFirst=${rejectFirst}: newer env kept`);
+        assert.equal(locEl.value, "us-east1", `rejectFirst=${rejectFirst}: newer location kept`);
+        assert.equal(modelEl.value, "gemini-3.8-live", `rejectFirst=${rejectFirst}: newer model kept`);
+        assert.equal(envListeners, 2, `rejectFirst=${rejectFirst}: env listeners added only once`);
+        assert.equal(modelListeners, 2, `rejectFirst=${rejectFirst}: trailing field listeners added only once`);
+        assert.equal(saveCalls, 1, `rejectFirst=${rejectFirst}: saveSettings() ran only once`);
+        if (rejectFirst) {
+            assert.equal(warnings.length, 0, "superseded updateComplete rejection did not log stale warning");
+        }
+    }
+
+    // 1c. Synchronous re-entrant restoreSettings() across DOM/state callbacks
+    //     (checkbox setter, radio value getter, field options getter, field value setter,
+    //     transportMode.value getter, preferredTransport setter) skips stale writes & saves.
+    for (const site of [
+        "checkboxSetter",
+        "radioValueGetter",
+        "fieldOptionsGetter",
+        "fieldValueSetter",
+        "transportValueGetter",
+        "preferredTransportSetter",
+    ]) {
+        let stored = JSON.stringify({
+            enableAvatarMode: true,
+            responseModality: "TEXT",
+            envApiHost: "prod",
+            location: "us-central1",
+            preferredTransport: "websocket",
+        });
+        let saveCalls = 0;
+        let reentered = false;
+        let innerPromise = null;
+        const audioRadio = fakeElement("radio-audio");
+        audioRadio.value = "AUDIO";
+        const textRadio = fakeElement("radio-text");
+        textRadio.value = "TEXT";
+        const { context, element } = loadApp(
+            {
+                localStorage: {
+                    getItem: () => stored,
+                    setItem: (_k, v) => {
+                        saveCalls++;
+                        stored = v;
+                    },
+                },
+                customElements: null,
+            },
+            { radios: [audioRadio, textRadio] }
+        );
+        const avatarCb = element("enableAvatarMode");
+        const envEl = element("envApiHost");
+        envEl.options = [{ value: "prod" }, { value: "prod-us-rep" }];
+        const locEl = element("location");
+        const transportEl = element("transportMode");
+        transportEl.options = [{ value: "webrtc" }, { value: "websocket" }];
+        transportEl.value = "webrtc";
+
+        const trigger = () => {
+            if (reentered) return;
+            reentered = true;
+            stored = JSON.stringify({
+                enableAvatarMode: false,
+                responseModality: "AUDIO",
+                envApiHost: "prod-us-rep",
+                location: "us-east1",
+                preferredTransport: "webrtc",
+            });
+            innerPromise = context.restoreSettings();
+        };
+
+        if (site === "checkboxSetter") {
+            let checkedVal = false;
+            Object.defineProperty(avatarCb, "checked", {
+                configurable: true,
+                get: () => checkedVal,
+                set(v) {
+                    checkedVal = v;
+                    trigger();
+                },
+            });
+        } else if (site === "radioValueGetter") {
+            Object.defineProperty(audioRadio, "value", {
+                configurable: true,
+                get() {
+                    trigger();
+                    return "AUDIO";
+                },
+            });
+        } else if (site === "fieldOptionsGetter") {
+            const opts = [{ value: "prod" }, { value: "prod-us-rep" }];
+            Object.defineProperty(envEl, "options", {
+                configurable: true,
+                get() {
+                    trigger();
+                    return opts;
+                },
+            });
+        } else if (site === "fieldValueSetter") {
+            let envVal = "prod-us-rep";
+            Object.defineProperty(envEl, "value", {
+                configurable: true,
+                get: () => envVal,
+                set(v) {
+                    envVal = v;
+                    trigger();
+                },
+            });
+        } else if (site === "transportValueGetter") {
+            let tVal = "webrtc";
+            Object.defineProperty(transportEl, "value", {
+                configurable: true,
+                get() {
+                    trigger();
+                    return tVal;
+                },
+                set(v) {
+                    tVal = v;
+                },
+            });
+        } else if (site === "preferredTransportSetter") {
+            let pref = null;
+            Object.defineProperty(context.AppState, "preferredTransport", {
+                configurable: true,
+                get: () => pref,
+                set(v) {
+                    pref = v;
+                    trigger();
+                },
+            });
+        }
+
+        await context.restoreSettings();
+        if (innerPromise) await innerPromise;
+        assert.equal(reentered, true, `restoreSettings site=${site}: re-entered`);
+        assert.equal(envEl.value, "prod-us-rep", `restoreSettings site=${site}: kept newer envApiHost`);
+        assert.equal(locEl.value, "us-east1", `restoreSettings site=${site}: kept newer location`);
+        assert.equal(transportEl.value, "webrtc", `restoreSettings site=${site}: kept newer transport`);
+        assert.equal(context.AppState.preferredTransport, "webrtc", `restoreSettings site=${site}: kept newer preferredTransport`);
+        assert.equal(saveCalls, 1, `restoreSettings site=${site}: saved only once`);
+    }
+
+    // 2. syncTransportForEnvironment(): re-entrant switch across #transportMode lookup,
+    //    transportSelect.value getter, preferredTransport getter/setter, and restoreSettings()
+    //    in both directions (prod -> prod-us-rep and prod-us-rep -> prod), including frozen AppState.
+    for (const direction of ["toWebRtc", "toWebSocket"]) {
+        for (const site of ["controlLookup", "transportValueGetter", "preferredGetter", "preferredSetter"]) {
+            if (direction === "toWebSocket" && (site === "transportValueGetter" || site === "preferredSetter")) {
+                continue;
+            }
+            const { context, element, document } = loadApp();
+            const transportEl = element("transportMode");
+            transportEl.value = direction === "toWebRtc" ? "webrtc" : "websocket";
+            let pref = direction === "toWebRtc" ? null : "webrtc";
+            let reentered = false;
+            const trigger = () => {
+                if (reentered) return;
+                reentered = true;
+                if (direction === "toWebRtc") {
+                    context.syncTransportForEnvironment("prod-us-rep");
+                } else {
+                    transportEl.value = "webrtc";
+                    context.syncTransportForEnvironment("prod");
+                }
+            };
+
+            if (site === "controlLookup") {
+                const origGet = document.getElementById;
+                document.getElementById = (id) => {
+                    const el = origGet(id);
+                    if (id === "transportMode") trigger();
+                    return el;
+                };
+            } else if (site === "transportValueGetter") {
+                let tVal = "webrtc";
+                Object.defineProperty(transportEl, "value", {
+                    configurable: true,
+                    get() {
+                        trigger();
+                        return tVal;
+                    },
+                    set(v) {
+                        tVal = v;
+                    },
+                });
+            } else if (site === "preferredGetter" || site === "preferredSetter") {
+                Object.defineProperty(context.AppState, "preferredTransport", {
+                    configurable: true,
+                    get() {
+                        if (site === "preferredGetter") trigger();
+                        return pref;
+                    },
+                    set(v) {
+                        pref = v;
+                        if (site === "preferredSetter") trigger();
+                    },
+                });
+            }
+
+            if (direction === "toWebRtc") {
+                context.syncTransportForEnvironment("prod");
+                assert.equal(reentered, true, `syncTransport ${direction}/${site}: re-entered`);
+                assert.equal(transportEl.value, "webrtc", `syncTransport ${direction}/${site}: did not clobber back to websocket`);
+            } else {
+                context.syncTransportForEnvironment("prod-us-rep");
+                assert.equal(reentered, true, `syncTransport ${direction}/${site}: re-entered`);
+                assert.equal(transportEl.value, "websocket", `syncTransport ${direction}/${site}: did not clobber back to webrtc`);
+            }
+        }
+    }
+
+    // 2b. syncTransportForEnvironment() interrupted by re-entrant restoreSettings()
+    //     on a non-WS-only environment does not overwrite transport back to websocket,
+    //     and works when AppState is frozen.
+    {
+        const { context, element, document } = loadApp({
+            customElements: null,
+            localStorage: fakeStorage({ envApiHost: "prod-us-rep", transportMode: "webrtc" }),
+        });
+        const transportEl = element("transportMode");
+        transportEl.value = "webrtc";
+        Object.freeze(context.AppState);
+        let reentered = false;
+        let innerRestore = null;
+        const origGet = document.getElementById;
+        document.getElementById = (id) => {
+            const el = origGet(id);
+            if (id === "transportMode" && !reentered) {
+                reentered = true;
+                innerRestore = context.restoreSettings();
+            }
+            return el;
+        };
+        context.syncTransportForEnvironment("prod");
+        if (innerRestore) await innerRestore;
+        assert.equal(reentered, true);
+        assert.equal(transportEl.value, "webrtc", "re-entrant restoreSettings() superseded outer syncTransportForEnvironment");
+    }
+});
+
+test("markUserTurnEnd(), markModelResponse(), setModelSpeaking(), and setMediaButtonsEnabled() re-check ownership across re-entrant callbacks", () => {
+    // 1a. markUserTurnEnd(): re-entrant endSession(), resetLatencyTurn(), markUserSpeechStart(),
+    //     endModelResponse(), markModelResponse(), or replacement markUserTurnEnd() across
+    //     options.force, LatencyState.responding/speechOverModel/source/turnEndedAt, and
+    //     performance.now() skips stale turnEndedAt and source writes (normal and frozen).
+    for (const action of ["endSession", "resetLatency", "speechStart", "endModel", "modelResponse", "replaceTurnEnd"]) {
+        for (const site of ["optionsForce", "respondingGetter", "speechOverModelSetter", "sourceGetter", "perfNow", "turnEndedAtSetter"]) {
+            if (site === "sourceGetter" && action === "modelResponse") continue;
+            let nowMs = 1234;
+            let reentered = false;
+            const { context } = loadApp({
+                performance: {
+                    now() {
+                        if (site === "perfNow") trigger();
+                        return nowMs;
+                    },
+                },
+            });
+            let respondingVal = site === "speechOverModelSetter";
+            let speechOverVal = false;
+            let sourceVal = site === "sourceGetter" ? "end of turn" : "";
+            let turnEndedVal = null;
+
+            const trigger = () => {
+                if (reentered) return;
+                reentered = true;
+                if (action === "endSession") {
+                    context.endSession();
+                } else if (action === "resetLatency") {
+                    context.resetLatencyTurn();
+                } else if (action === "speechStart") {
+                    context.markUserSpeechStart();
+                } else if (action === "endModel") {
+                    context.endModelResponse();
+                } else if (action === "modelResponse") {
+                    respondingVal = false;
+                    context.markModelResponse("audio");
+                } else {
+                    nowMs = 9999;
+                    context.markUserTurnEnd("end of turn", { force: true });
+                    nowMs = 1234;
+                }
+            };
+
+            Object.defineProperty(context.LatencyState, "responding", {
+                configurable: true,
+                get() {
+                    if (site === "respondingGetter") trigger();
+                    return respondingVal;
+                },
+                set(v) {
+                    respondingVal = v;
+                },
+            });
+            Object.defineProperty(context.LatencyState, "speechOverModel", {
+                configurable: true,
+                get: () => speechOverVal,
+                set(v) {
+                    speechOverVal = v;
+                    if (site === "speechOverModelSetter") trigger();
+                },
+            });
+            Object.defineProperty(context.LatencyState, "source", {
+                configurable: true,
+                get() {
+                    if (site === "sourceGetter") trigger();
+                    return sourceVal;
+                },
+                set(v) {
+                    sourceVal = v;
+                },
+            });
+            Object.defineProperty(context.LatencyState, "turnEndedAt", {
+                configurable: true,
+                get: () => turnEndedVal,
+                set(v) {
+                    turnEndedVal = v;
+                    if (site === "turnEndedAtSetter") trigger();
+                },
+            });
+
+            const opts =
+                site === "optionsForce"
+                    ? {
+                          get force() {
+                              trigger();
+                              return true;
+                          },
+                      }
+                    : site === "sourceGetter"
+                      ? null
+                      : { force: true };
+
+            context.markUserTurnEnd(site === "sourceGetter" ? "speech" : "text", opts);
+            assert.equal(reentered, true, `markUserTurnEnd action=${action} site=${site}: re-entered`);
+            if (action === "replaceTurnEnd") {
+                assert.equal(context.LatencyState.turnEndedAt, 9999, `markUserTurnEnd ${action}/${site}: kept inner turnEndedAt`);
+                assert.equal(context.LatencyState.source, "end of turn", `markUserTurnEnd ${action}/${site}: kept inner source`);
+            } else {
+                if (site !== "turnEndedAtSetter") {
+                    assert.equal(context.LatencyState.turnEndedAt, null, `markUserTurnEnd ${action}/${site}: no stale turnEndedAt`);
+                } else {
+                    assert.notEqual(context.LatencyState.source, "text", `markUserTurnEnd ${action}/${site}: no stale source after turnEndedAt setter`);
+                }
+            }
+        }
+    }
+
+    // 1b. Frozen LatencyState: re-entrant endSession() or resetLatencyTurn() inside performance.now()
+    //     keeps fallback turnEndedAt cleared so a later markModelResponse() writes nothing.
+    {
+        let mode = "turnEnd";
+        const { context, element } = loadApp({
+            performance: {
+                now() {
+                    if (mode === "turnEnd") {
+                        context.resetLatencyTurn();
+                        return 1234;
+                    }
+                    return 1500;
+                },
+            },
+        });
+        Object.freeze(context.LatencyState);
+        element("response-latency").textContent = "--";
+        context.markUserTurnEnd("text", { force: true });
+        mode = "model";
+        context.markModelResponse("audio");
+        assert.equal(element("response-latency").textContent, "--", "frozen LatencyState did not record stale turnEndedAt");
+    }
+
+    // 1c. No-op re-entrant markUserTurnEnd("speech") (ignored while responding without speechOverModel)
+    //     or no-op markModelResponse() (ignored while responding === true) does NOT cancel outer markUserTurnEnd().
+    {
+        let reentered = false;
+        const { context } = loadApp({
+            performance: {
+                now() {
+                    if (!reentered) {
+                        reentered = true;
+                        context.markModelResponse("audio");
+                    }
+                    return 2500;
+                },
+            },
+        });
+        context.LatencyState.responding = true;
+        context.LatencyState.speechOverModel = false;
+        context.markUserTurnEnd("text", { force: true });
+        assert.equal(reentered, true);
+        assert.equal(context.LatencyState.turnEndedAt, 2500, "no-op markModelResponse did not cancel markUserTurnEnd");
+        assert.equal(context.LatencyState.source, "text");
+    }
+
+    // 2. markModelResponse(): re-entrant endSession(), resetLatencyTurn(), markUserSpeechStart(),
+    //    endModelResponse(), or replacement markModelResponse() across responding getter/setter,
+    //    speechOverModel setter, turnEndedAt getter/setter, performance.now(), source getter,
+    //    and #response-latency lookup prevents stale #response-latency and LatencyState writes.
+    for (const action of ["endSession", "resetLatency", "speechStart", "endModel", "replaceModelResp"]) {
+        for (const site of [
+            "respondingGetter",
+            "respondingSetter",
+            "speechOverModelSetter",
+            "turnEndedAtGetter",
+            "turnEndedAtSetter",
+            "perfNow",
+            "sourceGetter",
+            "latencyElLookup",
+        ]) {
+            let nowMs = 1500;
+            let reentered = false;
+            const { context, element, document } = loadApp({
+                performance: {
+                    now() {
+                        if (site === "perfNow") trigger();
+                        return nowMs;
+                    },
+                },
+            });
+            const latencyEl = element("response-latency");
+            latencyEl.textContent = "--";
+
+            let respondingVal = false;
+            let speechOverVal = false;
+            let turnEndedVal = 1000;
+            let sourceVal = "text";
+
+            const trigger = () => {
+                if (reentered) return;
+                reentered = true;
+                if (action === "endSession") {
+                    context.endSession();
+                } else if (action === "resetLatency") {
+                    context.resetLatencyTurn();
+                } else if (action === "speechStart") {
+                    context.markUserSpeechStart();
+                } else if (action === "endModel") {
+                    context.endModelResponse();
+                } else {
+                    respondingVal = false;
+                    turnEndedVal = 1400;
+                    sourceVal = "end of speech";
+                    nowMs = 1425;
+                    context.markModelResponse("text");
+                    nowMs = 1500;
+                }
+            };
+
+            Object.defineProperty(context.LatencyState, "responding", {
+                configurable: true,
+                get() {
+                    if (site === "respondingGetter") trigger();
+                    return respondingVal;
+                },
+                set(v) {
+                    respondingVal = v;
+                    if (site === "respondingSetter") trigger();
+                },
+            });
+            Object.defineProperty(context.LatencyState, "speechOverModel", {
+                configurable: true,
+                get: () => speechOverVal,
+                set(v) {
+                    speechOverVal = v;
+                    if (site === "speechOverModelSetter") trigger();
+                },
+            });
+            Object.defineProperty(context.LatencyState, "turnEndedAt", {
+                configurable: true,
+                get() {
+                    if (site === "turnEndedAtGetter") trigger();
+                    return turnEndedVal;
+                },
+                set(v) {
+                    turnEndedVal = v;
+                    if (site === "turnEndedAtSetter") trigger();
+                },
+            });
+            Object.defineProperty(context.LatencyState, "source", {
+                configurable: true,
+                get() {
+                    if (site === "sourceGetter") trigger();
+                    return sourceVal;
+                },
+                set(v) {
+                    sourceVal = v;
+                },
+            });
+            if (site === "latencyElLookup") {
+                const origGet = document.getElementById;
+                document.getElementById = (id) => {
+                    const el = origGet(id);
+                    if (id === "response-latency") trigger();
+                    return el;
+                };
+            }
+
+            context.markModelResponse("audio");
+            assert.equal(reentered, true, `markModelResponse action=${action} site=${site}: re-entered`);
+            if (action === "replaceModelResp") {
+                assert.equal(
+                    latencyEl.textContent,
+                    "25 ms after end of speech (to text)",
+                    `markModelResponse ${action}/${site}: kept inner latency text`
+                );
+            } else {
+                assert.equal(latencyEl.textContent, "--", `markModelResponse ${action}/${site}: did not write stale latency text`);
+                if (action === "resetLatency" || action === "endModel") {
+                    assert.equal(context.LatencyState.responding, false, `markModelResponse ${action}/${site}: responding stayed false`);
+                }
+            }
+        }
+    }
+
+    // 3. setModelSpeaking(): re-entrant endSession(), setAppStatus(), or opposite setModelSpeaking()
+    //    inside badge lookup or .hidden getter never resurrects speaking or connected badges.
+    for (const speakingArg of [true, false]) {
+        for (const action of ["endSession", "statusDisconnected", "statusConnecting", "oppositeSpeak"]) {
+            for (const site of ["elementLookup", "hiddenGetter"]) {
+                const { context, element, document } = loadApp();
+                const connectedEl = element("connected");
+                const speakingEl = element("speaking");
+                const connectingEl = element("connecting");
+                const disconnectedEl = element("disconnected");
+                connectedEl.hidden = !speakingArg;
+                speakingEl.hidden = speakingArg;
+                connectingEl.hidden = true;
+                disconnectedEl.hidden = true;
+
+                let reentered = false;
+                const trigger = () => {
+                    if (reentered) return;
+                    reentered = true;
+                    if (action === "endSession") {
+                        context.endSession();
+                    } else if (action === "statusDisconnected") {
+                        context.setAppStatus("disconnected");
+                    } else if (action === "statusConnecting") {
+                        context.setAppStatus("connecting");
+                    } else {
+                        context.setModelSpeaking(!speakingArg);
+                    }
+                };
+
+                const targetId = speakingArg ? "connected" : "speaking";
+                const targetEl = speakingArg ? connectedEl : speakingEl;
+                if (site === "elementLookup") {
+                    const origGet = document.getElementById;
+                    document.getElementById = (id) => {
+                        const el = origGet(id);
+                        if (id === targetId) trigger();
+                        return el;
+                    };
+                } else {
+                    let hiddenVal = targetEl.hidden;
+                    Object.defineProperty(targetEl, "hidden", {
+                        configurable: true,
+                        get() {
+                            const cur = hiddenVal;
+                            trigger();
+                            return cur;
+                        },
+                        set(v) {
+                            hiddenVal = v;
+                        },
+                    });
+                }
+
+                context.setModelSpeaking(speakingArg);
+                assert.equal(reentered, true, `setModelSpeaking(${speakingArg}) ${action}/${site}: re-entered`);
+                if (action === "endSession" || action === "statusDisconnected") {
+                    assert.equal(disconnectedEl.hidden, false, `setModelSpeaking(${speakingArg}) ${action}/${site}: stayed disconnected`);
+                    assert.equal(speakingEl.hidden, true, `setModelSpeaking(${speakingArg}) ${action}/${site}: speaking stayed hidden`);
+                    assert.equal(connectedEl.hidden, true, `setModelSpeaking(${speakingArg}) ${action}/${site}: connected stayed hidden`);
+                } else if (action === "statusConnecting") {
+                    assert.equal(connectingEl.hidden, false, `setModelSpeaking(${speakingArg}) ${action}/${site}: stayed connecting`);
+                    assert.equal(speakingEl.hidden, true, `setModelSpeaking(${speakingArg}) ${action}/${site}: speaking stayed hidden`);
+                    assert.equal(connectedEl.hidden, true, `setModelSpeaking(${speakingArg}) ${action}/${site}: connected stayed hidden`);
+                } else if (speakingArg) {
+                    assert.equal(speakingEl.hidden, true, `setModelSpeaking(true) oppositeSpeak/${site}: speaking did not resurrect`);
+                } else {
+                    assert.equal(connectedEl.hidden, true, `setModelSpeaking(false) oppositeSpeak/${site}: connected did not overwrite speaking`);
+                }
+            }
+        }
+    }
+
+    // 4. setMediaButtonsEnabled(): re-entrant opposite toggle or endSession() inside
+    //    element lookup, querySelector getter/call, or iconBtn.disabled setter never leaves
+    //    split disabled states across micOffBtn, cameraOffBtn, and screenBtn.
+    for (const outerEnabled of [true, false]) {
+        for (const action of ["opposite", "endSession"]) {
+            if (!outerEnabled && action === "endSession") continue;
+            for (const site of ["elementLookup", "querySelectorGetter", "querySelectorCall", "disabledSetter"]) {
+                const { context, element, document } = loadApp();
+                const micIcon = { disabled: outerEnabled };
+                const camIcon = { disabled: outerEnabled };
+                const scrIcon = { disabled: outerEnabled };
+                const micWrap = element("micOffBtn");
+                const camWrap = element("cameraOffBtn");
+                const scrWrap = element("screenBtn");
+                micWrap.querySelector = () => micIcon;
+                camWrap.querySelector = () => camIcon;
+                scrWrap.querySelector = () => scrIcon;
+
+                let reentered = false;
+                const trigger = () => {
+                    if (reentered) return;
+                    reentered = true;
+                    if (action === "endSession") {
+                        context.endSession();
+                    } else {
+                        context.setMediaButtonsEnabled(!outerEnabled);
+                    }
+                };
+
+                if (site === "elementLookup") {
+                    const origGet = document.getElementById;
+                    document.getElementById = (id) => {
+                        const el = origGet(id);
+                        if (id === "micOffBtn") trigger();
+                        return el;
+                    };
+                } else if (site === "querySelectorGetter") {
+                    Object.defineProperty(micWrap, "querySelector", {
+                        configurable: true,
+                        get() {
+                            trigger();
+                            return () => micIcon;
+                        },
+                    });
+                } else if (site === "querySelectorCall") {
+                    micWrap.querySelector = () => {
+                        trigger();
+                        return micIcon;
+                    };
+                } else {
+                    let micDisabled = outerEnabled;
+                    Object.defineProperty(micIcon, "disabled", {
+                        configurable: true,
+                        get: () => micDisabled,
+                        set(v) {
+                            micDisabled = v;
+                            if (v === !outerEnabled) trigger();
+                        },
+                    });
+                }
+
+                context.setMediaButtonsEnabled(outerEnabled);
+                assert.equal(reentered, true, `setMediaButtonsEnabled(${outerEnabled}) ${action}/${site}: re-entered`);
+                const expectedDisabled = outerEnabled; // Inner call toggled to !outerEnabled -> disabled === outerEnabled.
+                assert.equal(micIcon.disabled, expectedDisabled, `setMediaButtonsEnabled(${outerEnabled}) ${action}/${site}: mic`);
+                assert.equal(camIcon.disabled, expectedDisabled, `setMediaButtonsEnabled(${outerEnabled}) ${action}/${site}: cam`);
+                assert.equal(scrIcon.disabled, expectedDisabled, `setMediaButtonsEnabled(${outerEnabled}) ${action}/${site}: scr`);
+            }
+        }
+    }
+});

@@ -682,16 +682,23 @@ function saveSettings() {
     }
 }
 
+let restoreSettingsGeneration = 0;
+
 async function restoreSettings() {
+    const restoreGen = ++restoreSettingsGeneration;
+    const isStillOwned = () => restoreSettingsGeneration === restoreGen;
     const saved = loadSavedSettings();
+    if (!isStillOwned()) return;
     /** @type {CustomElementRegistry | null} */
     let registry = null;
     /** @type {((name: string) => Promise<unknown>) | null} */
     let whenDefined = null;
     try {
         const candidate = globalThis.customElements;
+        if (!isStillOwned()) return;
         if (candidate) {
             const fn = candidate.whenDefined;
+            if (!isStillOwned()) return;
             if (typeof fn === "function") {
                 registry = candidate;
                 whenDefined = fn;
@@ -700,62 +707,80 @@ async function restoreSettings() {
     } catch (error) {
         console.warn("Could not inspect customElements:", error);
     }
+    if (!isStillOwned()) return;
     if (registry && whenDefined) {
+        const activeRegistry = registry;
+        const activeWhenDefined = whenDefined;
         await Promise.all(
             ["md-outlined-select", "md-outlined-text-field", "md-checkbox", "md-radio"].map(async (name) => {
+                if (!isStillOwned()) return;
                 try {
-                    await whenDefined.call(registry, name);
+                    await activeWhenDefined.call(activeRegistry, name);
                 } catch (error) {
+                    if (!isStillOwned()) return;
                     console.warn(`Waiting for custom element "${name}" failed:`, error);
                 }
             })
         );
+        if (!isStillOwned()) return;
     }
     for (const id of PERSISTED_CHECKBOXES) {
+        if (!isStillOwned()) return;
         const element = AppUI.getControl(id);
+        if (!isStillOwned()) return;
         if (!element) continue;
         try {
             const value = saved[id];
+            if (!isStillOwned()) return;
             if (typeof value === "boolean") element.checked = value;
         } catch (error) {
             console.warn(`Could not restore setting "${id}":`, error);
         }
+        if (!isStillOwned()) return;
         try {
             const addListener = element.addEventListener;
+            if (!isStillOwned()) return;
             if (typeof addListener === "function") {
                 addListener.call(element, "change", saveSettings);
             }
         } catch (error) {
             console.warn(`Could not listen for changes on "${id}":`, error);
         }
+        if (!isStillOwned()) return;
     }
     const radios = [...getResponseModalityRadios()];
+    if (!isStillOwned()) return;
     // An unknown saved value would leave every radio unchecked.
     /** @type {string | null} */
     let savedModality = null;
     try {
         const rawModality = saved.responseModality;
+        if (!isStillOwned()) return;
         if (typeof rawModality === "string" && rawModality) {
             savedModality = rawModality;
         }
     } catch (error) {
         console.warn('Could not restore setting "responseModality":', error);
     }
+    if (!isStillOwned()) return;
     const unreadableRadio = Symbol("unreadable-radio");
     /** @type {unknown[]} */
-    const radioValues =
-        savedModality !== null
-            ? radios.map((radio) => {
-                  try {
-                      return radio.value;
-                  } catch (error) {
-                      console.warn("Could not read responseModality radio value:", error);
-                      return unreadableRadio;
-                  }
-              })
-            : [];
+    const radioValues = [];
+    if (savedModality !== null) {
+        for (const radio of radios) {
+            if (!isStillOwned()) return;
+            try {
+                radioValues.push(radio.value);
+            } catch (error) {
+                console.warn("Could not read responseModality radio value:", error);
+                radioValues.push(unreadableRadio);
+            }
+            if (!isStillOwned()) return;
+        }
+    }
     const restoreModality = savedModality !== null && radioValues.includes(savedModality);
     for (let i = 0; i < radios.length; i++) {
+        if (!isStillOwned()) return;
         const radio = radios[i];
         if (restoreModality && radioValues[i] !== unreadableRadio) {
             try {
@@ -763,60 +788,81 @@ async function restoreSettings() {
             } catch (error) {
                 console.warn('Could not restore setting "responseModality":', error);
             }
+            if (!isStillOwned()) return;
         }
         try {
             const addListener = radio.addEventListener;
+            if (!isStillOwned()) return;
             if (typeof addListener === "function") {
                 addListener.call(radio, "change", saveSettings);
             }
         } catch (error) {
             console.warn('Could not listen for changes on "responseModality":', error);
         }
+        if (!isStillOwned()) return;
     }
     toggleAvatarMode(); // Apply the restored avatar-mode layout.
+    if (!isStillOwned()) return;
     for (const id of PERSISTED_FIELDS) {
+        if (!isStillOwned()) return;
         const element = AppUI.getControl(id);
+        if (!isStillOwned()) return;
         if (!element) continue;
         try {
-            await element.updateComplete;
+            const updateComplete = element.updateComplete;
+            if (!isStillOwned()) return;
+            await updateComplete;
+            if (!isStillOwned()) return;
             const value = saved[id];
+            if (!isStillOwned()) return;
             // Skip choices the page no longer offers, e.g. a retired model.
             if (typeof value === "string" && offersValue(element, value)) {
+                if (!isStillOwned()) return;
                 element.value = value;
             }
         } catch (error) {
+            if (!isStillOwned()) return;
             console.warn(`Could not restore setting "${id}":`, error);
         }
+        if (!isStillOwned()) return;
         try {
             const addListener = element.addEventListener;
+            if (!isStillOwned()) return;
             if (typeof addListener === "function") {
                 addListener.call(element, "input", saveSettings);
+                if (!isStillOwned()) return;
                 addListener.call(element, "change", saveSettings);
             }
         } catch (error) {
             console.warn(`Could not listen for changes on "${id}":`, error);
         }
+        if (!isStillOwned()) return;
     }
     // The default or restored transport counts as the user's choice, so leaving
     // a WebSocket-only environment returns to it without a change event.
     const transportSelect = AppUI.getControl("transportMode");
+    if (!isStillOwned()) return;
     if (transportSelect) {
         try {
             const preferred = saved.preferredTransport;
+            if (!isStillOwned()) return;
             const rawTransport = transportSelect.value;
+            if (!isStillOwned()) return;
             const currentTransport = typeof rawTransport === "string" ? rawTransport : "";
-            const nextPreferred =
-                typeof preferred === "string" && offersValue(transportSelect, preferred)
-                    ? preferred
-                    : currentTransport;
+            const hasPreferred = typeof preferred === "string" && offersValue(transportSelect, preferred);
+            if (!isStillOwned()) return;
+            const nextPreferred = hasPreferred ? preferred : currentTransport;
             writeAppStateWithFallback("preferredTransport", nextPreferred, 'restore setting "preferredTransport"');
         } catch (error) {
             console.warn('Could not restore setting "preferredTransport":', error);
         }
+        if (!isStillOwned()) return;
     }
     const restoredEnv = AppUI.getValue("envApiHost");
+    if (!isStillOwned()) return;
     if (isWebSocketOnlyEnvironment(restoredEnv)) {
         syncTransportForEnvironment(restoredEnv);
+        if (!isStillOwned()) return;
     }
     saveSettings();
 }
@@ -1311,21 +1357,31 @@ function isWebSocketOnlyEnvironment(envVal) {
     return typeof envVal === "string" && envVal.trim().toLowerCase() === "prod";
 }
 
+let transportSyncGeneration = 0;
+
 function syncTransportForEnvironment(envVal) {
+    const syncGen = ++transportSyncGeneration;
+    const restoreAtStart = restoreSettingsGeneration;
+    const isStillOwned = () =>
+        transportSyncGeneration === syncGen && restoreSettingsGeneration === restoreAtStart;
     const transportSelect = AppUI.getControl("transportMode");
-    if (!transportSelect) return;
+    if (!transportSelect || !isStillOwned()) return;
     try {
         if (isWebSocketOnlyEnvironment(envVal)) {
             const currentTransport = transportSelect.value;
+            if (!isStillOwned()) return;
             const preferredTransport = readAppStateWithFallback("preferredTransport", null);
+            if (!isStillOwned()) return;
             if (!preferredTransport && typeof currentTransport === "string") {
                 writeAppStateWithFallback("preferredTransport", currentTransport, "set preferredTransport");
+                if (!isStillOwned()) return;
             }
             if (normalizeTransportMode(currentTransport) === "webrtc") {
                 transportSelect.value = "websocket";
             }
         } else {
             const preferredTransport = readAppStateWithFallback("preferredTransport", null);
+            if (!isStillOwned()) return;
             if (typeof preferredTransport === "string" && preferredTransport) {
                 // Back from a WebSocket-only environment: restore the user's choice.
                 transportSelect.value = preferredTransport;
@@ -2603,6 +2659,8 @@ function readPerformanceNow() {
     }
 }
 
+let latencyStateGeneration = 0;
+
 /**
  * Records (or moves) the end of the user's turn. Once the model is answering,
  * turn ends (trailing transcripts, an echoed ACTIVITY_END) belong to the turn
@@ -2614,6 +2672,16 @@ function readPerformanceNow() {
  */
 function markUserTurnEnd(source, options) {
     if (typeof source !== "string" || !Object.hasOwn(TURN_END_RANK, source)) return;
+    const genAtStart = latencyStateGeneration;
+    const sessionAtStart = endSessionCount;
+    const connectAtStart = connectAttempt;
+    const resumeAtStart = resumeAttempt;
+    let ownedGen = genAtStart;
+    const isStillOwned = () =>
+        latencyStateGeneration === ownedGen &&
+        endSessionCount === sessionAtStart &&
+        connectAttempt === connectAtStart &&
+        resumeAttempt === resumeAtStart;
     let force = false;
     if (options && typeof options === "object") {
         try {
@@ -2621,37 +2689,54 @@ function markUserTurnEnd(source, options) {
         } catch {
             force = false;
         }
+        if (!isStillOwned()) return;
     }
     const responding = Boolean(readLatencyState("responding", false));
+    if (!isStillOwned()) return;
     if (responding) {
         if (force) {
+            ownedGen = ++latencyStateGeneration;
             writeLatencyState("speechOverModel", true, "set LatencyState.speechOverModel");
-        } else if (!readLatencyState("speechOverModel", false)) {
-            return;
+            if (!isStillOwned()) return;
+        } else {
+            const speechOverModel = Boolean(readLatencyState("speechOverModel", false));
+            if (!isStillOwned() || !speechOverModel) {
+                return;
+            }
         }
     }
     if (!force) {
         const incomingRank = TURN_END_RANK[source];
         const currentSource = readLatencyState("source", "");
+        if (!isStillOwned()) return;
         const currentRank =
             typeof currentSource === "string" && Object.hasOwn(TURN_END_RANK, currentSource)
                 ? TURN_END_RANK[currentSource]
                 : -1;
-        if (incomingRank < currentRank && readLatencyState("turnEndedAt", null) !== null) {
-            return;
+        if (incomingRank < currentRank) {
+            const currentTurnEndedAt = readLatencyState("turnEndedAt", null);
+            if (!isStillOwned() || currentTurnEndedAt !== null) {
+                return;
+            }
         }
     }
+    if (ownedGen === genAtStart) {
+        ownedGen = ++latencyStateGeneration;
+    }
     const now = readPerformanceNow();
+    if (!isStillOwned()) return;
     if (!Number.isFinite(now)) {
         writeLatencyState("turnEndedAt", null, "clear LatencyState.turnEndedAt");
         return;
     }
     writeLatencyState("turnEndedAt", now, "set LatencyState.turnEndedAt");
+    if (!isStillOwned()) return;
     writeLatencyState("source", source, "set LatencyState.source");
 }
 
 /** The user (re)started speaking, so their turn hasn't ended yet. */
 function markUserSpeechStart() {
+    latencyStateGeneration++;
     writeLatencyState("turnEndedAt", null, "clear LatencyState.turnEndedAt");
     if (readLatencyState("responding", false)) {
         writeLatencyState("speechOverModel", true, "set LatencyState.speechOverModel");
@@ -2660,26 +2745,47 @@ function markUserSpeechStart() {
 
 /** The model's first response in a turn; `what` names it if not audio/text. */
 function markModelResponse(what = "") {
+    const genAtStart = latencyStateGeneration;
+    const sessionAtStart = endSessionCount;
+    const connectAtStart = connectAttempt;
+    const resumeAtStart = resumeAttempt;
+    let ownedGen = genAtStart;
+    const isStillOwned = () =>
+        latencyStateGeneration === ownedGen &&
+        endSessionCount === sessionAtStart &&
+        connectAttempt === connectAtStart &&
+        resumeAttempt === resumeAtStart;
     if (readLatencyState("responding", false)) return; // A later part of the same response.
+    if (!isStillOwned()) return;
+    ownedGen = ++latencyStateGeneration;
     writeLatencyState("responding", true, "set LatencyState.responding");
+    if (!isStillOwned()) return;
     writeLatencyState("speechOverModel", false, "clear LatencyState.speechOverModel");
+    if (!isStillOwned()) return;
     const turnEndedAt = readLatencyState("turnEndedAt", null);
-    if (turnEndedAt === null) return;
+    if (!isStillOwned() || turnEndedAt === null) return;
     writeLatencyState("turnEndedAt", null, "clear LatencyState.turnEndedAt");
+    if (!isStillOwned()) return;
     const now = readPerformanceNow();
+    if (!isStillOwned()) return;
     const elapsedMs = typeof turnEndedAt === "number" ? now - turnEndedAt : NaN;
     const ms = Number.isFinite(elapsedMs) ? Math.max(0, Math.round(elapsedMs)) : 0;
     const rawSource = readLatencyState("source", "");
+    if (!isStillOwned()) return;
     const source = typeof rawSource === "string" ? rawSource : "";
     const after = Object.hasOwn(TURN_END_LABELS, source) ? TURN_END_LABELS[source] : "";
     const whatText = typeof what === "string" ? what : "";
-    AppUI.setText(
-        "response-latency",
-        `${ms.toLocaleString()} ms${after ? ` ${after}` : ""}${whatText ? ` (to ${whatText})` : ""}`
-    );
+    const latencyEl = AppUI.getElement("response-latency");
+    if (!latencyEl || !isStillOwned()) return;
+    try {
+        latencyEl.textContent = `${ms.toLocaleString()} ms${after ? ` ${after}` : ""}${whatText ? ` (to ${whatText})` : ""}`;
+    } catch (error) {
+        console.error("Failed to update text for #response-latency:", error);
+    }
 }
 
 function resetLatencyTurn() {
+    latencyStateGeneration++;
     writeLatencyState("turnEndedAt", null, "clear LatencyState.turnEndedAt");
     writeLatencyState("responding", false, "clear LatencyState.responding");
     writeLatencyState("speechOverModel", false, "clear LatencyState.speechOverModel");
@@ -2691,6 +2797,7 @@ function resetLatencyTurn() {
  * interruption off, or when ACTIVITY_END arrives before INTERRUPT.
  */
 function endModelResponse() {
+    latencyStateGeneration++;
     if (!readLatencyState("speechOverModel", false)) {
         writeLatencyState("turnEndedAt", null, "clear LatencyState.turnEndedAt");
     }
@@ -5502,14 +5609,34 @@ function releaseSavedVideoLinks() {
     }
 }
 
+let modelSpeakingGeneration = 0;
+
 /** Switches between the "connected" and "model speaking" badges. */
 function setModelSpeaking(speaking) {
-    const connected = !AppUI.isHidden("connected");
-    const speakingNow = !AppUI.isHidden("speaking");
-    if (speaking && connected) {
-        setAppStatus("speaking");
-    } else if (!speaking && speakingNow) {
-        setAppStatus("connected");
+    const isSpeaking = Boolean(speaking);
+    const speakGen = ++modelSpeakingGeneration;
+    const statusAtStart = appStatusGeneration;
+    const sessionAtStart = endSessionCount;
+    const connectAtStart = connectAttempt;
+    const resumeAtStart = resumeAttempt;
+    const isStillOwned = () =>
+        modelSpeakingGeneration === speakGen &&
+        appStatusGeneration === statusAtStart &&
+        endSessionCount === sessionAtStart &&
+        connectAttempt === connectAtStart &&
+        resumeAttempt === resumeAtStart;
+    if (isSpeaking) {
+        const connected = !AppUI.isHidden("connected");
+        if (!isStillOwned()) return;
+        if (connected) {
+            setAppStatus("speaking");
+        }
+    } else {
+        const speakingNow = !AppUI.isHidden("speaking");
+        if (!isStillOwned()) return;
+        if (speakingNow) {
+            setAppStatus("connected");
+        }
     }
 }
 
@@ -5522,20 +5649,37 @@ function showHearingUser(hearing) {
     AppUI.setHidden("hearing", !hearing);
 }
 
+let mediaButtonsEnabledGeneration = 0;
+
 function setMediaButtonsEnabled(enabled) {
+    const isEnabled = Boolean(enabled);
+    const buttonsGen = ++mediaButtonsEnabledGeneration;
+    const sessionAtStart = endSessionCount;
+    const connectAtStart = connectAttempt;
+    const resumeAtStart = resumeAttempt;
+    const isStillOwned = () =>
+        mediaButtonsEnabledGeneration === buttonsGen &&
+        endSessionCount === sessionAtStart &&
+        connectAttempt === connectAtStart &&
+        resumeAttempt === resumeAtStart;
     for (const id of ["micOffBtn", "cameraOffBtn", "screenBtn"]) {
+        if (!isStillOwned()) return;
         try {
             const element = AppUI.getElement(id);
+            if (!isStillOwned()) return;
             const querySelector = element ? element.querySelector : null;
+            if (!isStillOwned()) return;
             const iconBtn = /** @type {FormControl | null} */ (
                 element && typeof querySelector === "function"
                     ? querySelector.call(element, "md-filled-icon-button")
                     : null
             );
-            if (iconBtn) iconBtn.disabled = !enabled;
+            if (!isStillOwned()) return;
+            if (iconBtn) iconBtn.disabled = !isEnabled;
         } catch (error) {
             console.error(`Failed to update media button ${id}:`, error);
         }
+        if (!isStillOwned()) return;
     }
 }
 
