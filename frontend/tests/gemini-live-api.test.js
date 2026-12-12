@@ -23465,3 +23465,474 @@ test("initBackendService(), setupFuncDeclarationToService(), and connect() re-ch
         }
     }
 });
+
+test("resume() and prepare() re-check lifecycle ownership across randomId(), transportMode/connectAttempt, and control getters", async () => {
+    // 1. resume(): re-entrant setupWebSocketToService() or disconnect() inside randomId(),
+    //    transportMode getter, or connectAttempt getter preserves the replacement socket/attempt,
+    //    closes the old WebSocket, and stops before prepare().
+    for (const mode of [
+        "randomId-setupWs",
+        "randomId-disconnect-noop",
+        "transportMode-disconnect",
+        "connectAttempt-disconnect",
+    ]) {
+        let api;
+        let reentered = false;
+        let prepareCalls = 0;
+        let oldWsClosed = 0;
+        let rtcCloseCalls = 0;
+        const fakeNewWs = { readyState: 1, close() {}, send() {} };
+        class FakeWS {
+            constructor() {
+                return fakeNewWs;
+            }
+        }
+        FakeWS.CONNECTING = 0;
+        FakeWS.OPEN = 1;
+        FakeWS.CLOSING = 2;
+        FakeWS.CLOSED = 3;
+        const ctx = loadScript("gemini-live-api.js", ["GeminiLiveAPI"], {
+            WebSocket: FakeWS,
+            setTimeout: () => 1,
+            clearTimeout() {},
+            setInterval: () => 2,
+            clearInterval() {},
+            crypto: {
+                randomUUID() {
+                    if (api && !reentered && mode.startsWith("randomId-")) {
+                        reentered = true;
+                        if (mode === "randomId-setupWs") {
+                            api.setupWebSocketToService();
+                        } else {
+                            api.disconnect();
+                            api.webSocket = fakeNewWs;
+                        }
+                    }
+                    return "uuid-outer";
+                },
+            },
+            console: { log() {}, warn() {}, error() {} },
+        });
+        api = new ctx.GeminiLiveAPI("ws://localhost:18731/ws", "/api/control", "/api/post_endpoint");
+        api.webSocket = {
+            readyState: 3,
+            close() {
+                oldWsClosed++;
+            },
+        };
+        api.prepare = async () => {
+            prepareCalls++;
+            return false;
+        };
+        if (mode === "randomId-disconnect-noop") {
+            api.cancelPrepare = () => {};
+            api._teardownSession = () => {};
+        }
+        if (mode === "transportMode-disconnect") {
+            api._closeWebRtcManager = (opts) => {
+                if (opts && opts.keepLocalMedia) {
+                    rtcCloseCalls++;
+                }
+            };
+            Object.defineProperty(api, "transportMode", {
+                configurable: true,
+                get() {
+                    if (!reentered) {
+                        reentered = true;
+                        api.disconnect();
+                    }
+                    return "webrtc";
+                },
+            });
+        }
+        let attemptVal = 2;
+        if (mode === "connectAttempt-disconnect") {
+            Object.defineProperty(api, "connectAttempt", {
+                configurable: true,
+                get() {
+                    if (!reentered) {
+                        reentered = true;
+                        api.disconnect();
+                        attemptVal = 77;
+                    }
+                    return attemptVal;
+                },
+                set(v) {
+                    attemptVal = v;
+                },
+            });
+        }
+        await api.resume("handle-1");
+        assert.equal(reentered, true, `resume/${mode}: reentered`);
+        assert.equal(prepareCalls, 0, `resume/${mode}: prepare not called`);
+        assert.equal(oldWsClosed, 1, `resume/${mode}: oldWebSocket closed`);
+        if (mode.startsWith("randomId-")) {
+            assert.equal(api.webSocket, fakeNewWs, `resume/${mode}: replacement webSocket preserved`);
+        } else if (mode === "transportMode-disconnect") {
+            assert.equal(rtcCloseCalls, 0, `resume/${mode}: _closeWebRtcManager skipped`);
+        } else {
+            assert.equal(attemptVal, 77, `resume/${mode}: replacement connectAttempt preserved`);
+        }
+    }
+
+    // 2. prepare(): re-entrant disconnect() inside control.project_id, setProjectId(), or
+    //    control.idle_timeout_s stops before mutating projectId/idleTimeoutMs or posting FC.
+    for (const mode of ["project_id-getter", "setProjectId", "idle_timeout_s-getter"]) {
+        const abandoned = [];
+        let fcCalls = 0;
+        let setProjectCalls = 0;
+        let reentered = false;
+        const ctx = loadScript("gemini-live-api.js", ["GeminiLiveAPI"], {
+            console: { log() {}, warn() {}, error() {} },
+        });
+        const api = new ctx.GeminiLiveAPI("ws://x/ws", "/api/control", "/api/post_endpoint");
+        api.projectId = "orig-proj";
+        api.idleTimeoutMs = 0;
+        api.abandonSession = (sid) => abandoned.push(sid);
+        api.setupFuncDeclarationToService = async () => {
+            fcCalls++;
+        };
+        const origSetProjectId = api.setProjectId.bind(api);
+        api.setProjectId = (p) => {
+            setProjectCalls++;
+            if (mode === "setProjectId" && !reentered) {
+                reentered = true;
+                api.disconnect();
+                api.idleTimeoutMs = 45000;
+            }
+            origSetProjectId(p);
+        };
+        api.initBackendService = async () => ({
+            get project_id() {
+                if (mode === "project_id-getter" && !reentered) {
+                    reentered = true;
+                    api.disconnect();
+                }
+                return "stale-proj";
+            },
+            get idle_timeout_s() {
+                if (mode === "idle_timeout_s-getter" && !reentered) {
+                    reentered = true;
+                    api.disconnect();
+                    api.idleTimeoutMs = 30000;
+                }
+                return 120;
+            },
+        });
+        const ok = await api.prepare(api.connectAttempt);
+        assert.equal(reentered, true, `prepare/${mode}: reentered`);
+        assert.equal(ok, false, `prepare/${mode}: returns false`);
+        assert.equal(fcCalls, 0, `prepare/${mode}: setupFuncDeclarationToService skipped`);
+        assert.equal(abandoned.length, 1, `prepare/${mode}: abandons created session`);
+        if (mode === "project_id-getter") {
+            assert.equal(setProjectCalls, 0, `prepare/${mode}: setProjectId skipped`);
+            assert.equal(api.projectId, "orig-proj", `prepare/${mode}: projectId preserved`);
+            assert.equal(api.idleTimeoutMs, 0, `prepare/${mode}: idleTimeoutMs preserved`);
+        } else if (mode === "setProjectId") {
+            assert.equal(api.idleTimeoutMs, 45000, `prepare/${mode}: idleTimeoutMs preserved`);
+        } else {
+            assert.equal(api.idleTimeoutMs, 30000, `prepare/${mode}: idleTimeoutMs preserved`);
+        }
+    }
+});
+
+test("sendInitialSetupMessages(), startIdleTimer(), and onReceiveMessage() re-check lifecycle ownership across getters and bytesIn accounting", async () => {
+    // 1. sendInitialSetupMessages(): re-entrant disconnect() inside default webSocket, endPoint,
+    //    environment, model, resolvedModel setter, or transportMode getter aborts without
+    //    clobbering resolvedModel, initiating WebRTC, or sending a setup frame.
+    for (const hook of [
+        "default-webSocket",
+        "endPoint",
+        "environment",
+        "model",
+        "resolvedModel-setter",
+        "transportMode",
+    ]) {
+        let reentered = false;
+        let sendCalls = 0;
+        let rtcInitCalls = 0;
+        const ctx = loadScript("gemini-live-api.js", ["GeminiLiveAPI"], {
+            console: { log() {}, warn() {}, error() {} },
+        });
+        const api = new ctx.GeminiLiveAPI("ws://x/ws", "/api/control", "/api/post_endpoint");
+        const ws = { readyState: 1, send() {} };
+        api.webSocket = ws;
+        api.resolvedModel = "replacement-model";
+        api.webRtcManager = {
+            initiateSession: async () => {
+                rtcInitCalls++;
+                return "offer-sdp";
+            },
+        };
+        api.sendMessage = () => {
+            sendCalls++;
+            return true;
+        };
+        if (hook === "default-webSocket") {
+            Object.defineProperty(api, "webSocket", {
+                configurable: true,
+                get() {
+                    if (!reentered) {
+                        reentered = true;
+                        api.disconnect();
+                        api.resolvedModel = "replacement-model";
+                    }
+                    return ws;
+                },
+                set() {},
+            });
+        } else if (hook === "endPoint") {
+            Object.defineProperty(api, "endPoint", {
+                configurable: true,
+                get() {
+                    if (!reentered) {
+                        reentered = true;
+                        api.disconnect();
+                        api.resolvedModel = "replacement-model";
+                    }
+                    return "prod";
+                },
+            });
+        } else if (hook === "environment") {
+            api.endPoint = "";
+            Object.defineProperty(api, "environment", {
+                configurable: true,
+                get() {
+                    if (!reentered) {
+                        reentered = true;
+                        api.disconnect();
+                        api.resolvedModel = "replacement-model";
+                    }
+                    return "prod";
+                },
+            });
+        } else if (hook === "model") {
+            Object.defineProperty(api, "model", {
+                configurable: true,
+                get() {
+                    if (!reentered) {
+                        reentered = true;
+                        api.disconnect();
+                        api.resolvedModel = "replacement-model";
+                    }
+                    return "stale-model";
+                },
+            });
+        } else if (hook === "resolvedModel-setter") {
+            let stored = "replacement-model";
+            api.transportMode = "webrtc";
+            Object.defineProperty(api, "resolvedModel", {
+                configurable: true,
+                get() {
+                    return stored;
+                },
+                set(v) {
+                    stored = v;
+                    if (!reentered) {
+                        reentered = true;
+                        api.disconnect();
+                    }
+                },
+            });
+        } else if (hook === "transportMode") {
+            Object.defineProperty(api, "transportMode", {
+                configurable: true,
+                get() {
+                    if (!reentered) {
+                        reentered = true;
+                        api.disconnect();
+                    }
+                    return "webrtc";
+                },
+            });
+        }
+        await (hook === "default-webSocket" ? api.sendInitialSetupMessages() : api.sendInitialSetupMessages(ws));
+        assert.equal(reentered, true, `sendInitialSetupMessages/${hook}: reentered`);
+        assert.equal(rtcInitCalls, 0, `sendInitialSetupMessages/${hook}: initiateSession skipped`);
+        assert.equal(sendCalls, 0, `sendInitialSetupMessages/${hook}: sendMessage skipped`);
+        if (hook !== "resolvedModel-setter" && hook !== "transportMode") {
+            assert.equal(
+                api.resolvedModel,
+                "replacement-model",
+                `sendInitialSetupMessages/${hook}: resolvedModel preserved`
+            );
+        }
+    }
+
+    // 2. startIdleTimer(): re-entrant startIdleTimer(), clearIdleTimer(), disconnect(), or
+    //    setupWebSocketToService() inside options.keepActivity getter (or re-entrant
+    //    startIdleTimer() inside a throwing clearIdleTimer override) preserves replacement
+    //    state without clearing the replacement timer or arming a stale timer.
+    for (const mode of [
+        "keepActivity-startIdle",
+        "keepActivity-clearIdle",
+        "keepActivity-disconnect",
+        "keepActivity-setupWs",
+        "throwing-clearIdle-startIdle",
+    ]) {
+        let nextTimerId = 10;
+        const cleared = [];
+        class FakeWS {
+            constructor() {
+                this.readyState = 1;
+            }
+            close() {}
+            send() {}
+        }
+        FakeWS.CONNECTING = 0;
+        FakeWS.OPEN = 1;
+        FakeWS.CLOSING = 2;
+        FakeWS.CLOSED = 3;
+        const ctx = loadScript("gemini-live-api.js", ["GeminiLiveAPI"], {
+            WebSocket: FakeWS,
+            setTimeout: () => ++nextTimerId,
+            clearTimeout: (id) => cleared.push(id),
+            setInterval: () => 99,
+            clearInterval() {},
+            performance: { now: () => 1000 },
+            console: { log() {}, warn() {}, error() {} },
+        });
+        const api = new ctx.GeminiLiveAPI("ws://localhost:18731/ws", "/api/control", "/api/post_endpoint");
+        api.idleTimeoutMs = 5000;
+        let reentered = false;
+        if (mode === "throwing-clearIdle-startIdle") {
+            const origClear = ctx.GeminiLiveAPI.prototype.clearIdleTimer;
+            api.clearIdleTimer = function () {
+                if (!reentered) {
+                    reentered = true;
+                    api.clearIdleTimer = origClear;
+                    api.startIdleTimer({ keepActivity: false });
+                    throw new Error("clearIdleTimer boom");
+                }
+                return origClear.call(this);
+            };
+            api.startIdleTimer({ keepActivity: false });
+        } else {
+            api.startIdleTimer({
+                get keepActivity() {
+                    if (!reentered) {
+                        reentered = true;
+                        if (mode === "keepActivity-startIdle") {
+                            api.startIdleTimer({ keepActivity: false });
+                        } else if (mode === "keepActivity-clearIdle") {
+                            api.clearIdleTimer();
+                        } else if (mode === "keepActivity-disconnect") {
+                            api.disconnect();
+                        } else if (mode === "keepActivity-setupWs") {
+                            api.setupWebSocketToService();
+                        }
+                    }
+                    return false;
+                },
+            });
+        }
+        assert.equal(reentered, true, `startIdleTimer/${mode}: reentered`);
+        if (mode === "keepActivity-startIdle" || mode === "throwing-clearIdle-startIdle") {
+            assert.equal(api.idleTimer, 11, `startIdleTimer/${mode}: replacement idleTimer preserved`);
+            assert.deepEqual(cleared, [], `startIdleTimer/${mode}: replacement timer not cleared`);
+        } else {
+            assert.equal(api.idleTimer, null, `startIdleTimer/${mode}: stale timer not armed`);
+        }
+    }
+
+    // 2b. Regression check: an armed idleTimer still fires mid-resume() before _startIdleTimerForSession().
+    {
+        let now = 1000;
+        let timerCb = null;
+        let idleMessages = 0;
+        const ctx = loadScript("gemini-live-api.js", ["GeminiLiveAPI"], {
+            setTimeout: (cb) => {
+                timerCb = cb;
+                return 55;
+            },
+            clearTimeout() {},
+            performance: { now: () => now },
+            console: { log() {}, warn() {}, error() {} },
+        });
+        const api = new ctx.GeminiLiveAPI("ws://x/ws", "/api/control", "/api/post_endpoint");
+        api.idleTimeoutMs = 5000;
+        api.onIdleTimeout = () => {
+            idleMessages++;
+        };
+        let resolvePrepare;
+        api.prepare = () =>
+            new Promise((resolve) => {
+                resolvePrepare = resolve;
+            });
+        api.startIdleTimer();
+        assert.equal(typeof timerCb, "function");
+        const resumePromise = api.resume("handle-mid");
+        now = 7000;
+        timerCb();
+        assert.equal(idleMessages, 1, "idleTimer still fires during in-flight resume()");
+        resolvePrepare(false);
+        await resumePromise;
+    }
+
+    // 3. onReceiveMessage(): re-entrant disconnect() or stopUpdateBandwidthUsage() inside
+    //    calculateByteSize getter, calculateByteSize(data), or bytesIn getter never writes
+    //    stale bytesIn onto the disconnected/reset session.
+    for (const mode of [
+        "calcGetter-disconnect",
+        "calcCall-disconnect",
+        "bytesInGetter-disconnect",
+        "calcCall-stopBandwidth",
+        "bytesInGetter-stopBandwidth",
+    ]) {
+        let reentered = false;
+        let startedCalls = 0;
+        const ctx = loadScript("gemini-live-api.js", ["GeminiLiveAPI"], {
+            console: { log() {}, warn() {}, error() {} },
+        });
+        const api = new ctx.GeminiLiveAPI("ws://x/ws", "/api/control", "/api/post_endpoint");
+        api.webSocket = { readyState: 1, close() {} };
+        api.onConnectionStarted = () => {
+            startedCalls++;
+        };
+        const trigger = () => {
+            reentered = true;
+            if (mode.endsWith("-disconnect")) {
+                api.disconnect();
+            } else {
+                api.stopUpdateBandwidthUsage();
+            }
+        };
+        if (mode === "calcGetter-disconnect") {
+            const origCalc = ctx.GeminiLiveAPI.prototype.calculateByteSize;
+            Object.defineProperty(api, "calculateByteSize", {
+                configurable: true,
+                get() {
+                    if (!reentered) trigger();
+                    return origCalc;
+                },
+            });
+        } else if (mode.startsWith("calcCall-")) {
+            api.calculateByteSize = (d) => {
+                if (!reentered) trigger();
+                return String(d).length;
+            };
+        } else {
+            let storedBytesIn = 0;
+            Object.defineProperty(api, "bytesIn", {
+                configurable: true,
+                get() {
+                    if (!reentered) trigger();
+                    return storedBytesIn;
+                },
+                set(v) {
+                    storedBytesIn = v;
+                },
+            });
+        }
+        api.onReceiveMessage({ data: JSON.stringify({ setupComplete: {} }) });
+        assert.equal(reentered, true, `onReceiveMessage/${mode}: reentered`);
+        assert.equal(api.bytesIn, 0, `onReceiveMessage/${mode}: stale bytesIn not written`);
+        if (mode.endsWith("-disconnect")) {
+            assert.equal(api.isSetupComplete, false, `onReceiveMessage/${mode}: frame aborted`);
+            assert.equal(startedCalls, 0, `onReceiveMessage/${mode}: onConnectionStarted skipped`);
+        } else {
+            assert.equal(api.isSetupComplete, true, `onReceiveMessage/${mode}: frame still processed`);
+            assert.equal(startedCalls, 1, `onReceiveMessage/${mode}: onConnectionStarted still ran`);
+        }
+    }
+});
