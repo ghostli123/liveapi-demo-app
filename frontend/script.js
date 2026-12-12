@@ -47,6 +47,8 @@ const activeButtonWithIconById = new Map();
 /** @type {WeakMap<object, number>} */
 const buttonWithIconGenerationByElement = new WeakMap();
 
+let showModalGeneration = 0;
+
 const AppUI = {
     getElement(id) {
         try {
@@ -161,24 +163,34 @@ const AppUI = {
         }
     },
     showModal(message) {
+        const gen = ++showModalGeneration;
+        const isStillOwned = () => showModalGeneration === gen;
         const dialog = /** @type {(HTMLElement & {show?: () => void}) | null} */ (
             this.getElement("dialog")
         );
+        if (!isStillOwned()) return;
         const dialogMessage = this.getElement("dialogMessage");
+        if (!isStillOwned()) return;
         if (dialogMessage) {
             try {
-                dialogMessage.textContent = message; // Secure against XSS
+                const text = message == null ? "" : String(message);
+                if (!isStillOwned()) return;
+                dialogMessage.textContent = text; // Secure against XSS
             } catch (error) {
+                if (!isStillOwned()) return;
                 console.error("Failed to set modal dialog message:", error);
             }
+            if (!isStillOwned()) return;
         }
         if (!dialog) return;
         try {
             const show = dialog.show;
+            if (!isStillOwned()) return;
             if (typeof show === "function") {
                 show.call(dialog);
             }
         } catch (error) {
+            if (!isStillOwned()) return;
             console.error("Failed to show modal dialog:", error);
         }
     },
@@ -1887,10 +1899,20 @@ function addBrandedVoice(name, base64) {
     return true;
 }
 
+let brandedVoiceSelectionGeneration = 0;
+
 /** @param {string} [selectedValue] */
 function selectBrandedVoice(selectedValue) {
+    const selectionGen = ++brandedVoiceSelectionGeneration;
+    const voiceRecord = snapshotAttempt("voiceAttempt");
+    const isStillOwned = () =>
+        brandedVoiceSelectionGeneration === selectionGen &&
+        !isAttemptRecordSuperseded("voiceAttempt", voiceRecord);
+    if (!isStillOwned()) return;
     const selected = typeof selectedValue === "string" ? selectedValue : AppUI.getValue("voice-dropdown");
+    if (!isStillOwned()) return;
     const voice = selected ? BrandedVoices.get(selected) : "";
+    if (!isStillOwned()) return;
     writeAppStateWithFallback("customVoiceBase64", typeof voice === "string" ? voice : "", "set customVoiceBase64");
 }
 
@@ -2824,9 +2846,20 @@ function markUserTurnEnd(source, options) {
 
 /** The user (re)started speaking, so their turn hasn't ended yet. */
 function markUserSpeechStart() {
-    latencyStateGeneration++;
+    const ownedGen = ++latencyStateGeneration;
+    const sessionAtStart = endSessionCount;
+    const connectAtStart = connectAttempt;
+    const resumeAtStart = resumeAttempt;
+    const isStillOwned = () =>
+        latencyStateGeneration === ownedGen &&
+        endSessionCount === sessionAtStart &&
+        connectAttempt === connectAtStart &&
+        resumeAttempt === resumeAtStart;
     writeLatencyState("turnEndedAt", null, "clear LatencyState.turnEndedAt");
-    if (readLatencyState("responding", false)) {
+    if (!isStillOwned()) return;
+    const responding = Boolean(readLatencyState("responding", false));
+    if (!isStillOwned()) return;
+    if (responding) {
         writeLatencyState("speechOverModel", true, "set LatencyState.speechOverModel");
     }
 }
@@ -2885,11 +2918,23 @@ function resetLatencyTurn() {
  * interruption off, or when ACTIVITY_END arrives before INTERRUPT.
  */
 function endModelResponse() {
-    latencyStateGeneration++;
-    if (!readLatencyState("speechOverModel", false)) {
+    const ownedGen = ++latencyStateGeneration;
+    const sessionAtStart = endSessionCount;
+    const connectAtStart = connectAttempt;
+    const resumeAtStart = resumeAttempt;
+    const isStillOwned = () =>
+        latencyStateGeneration === ownedGen &&
+        endSessionCount === sessionAtStart &&
+        connectAttempt === connectAtStart &&
+        resumeAttempt === resumeAtStart;
+    const speechOverModel = Boolean(readLatencyState("speechOverModel", false));
+    if (!isStillOwned()) return;
+    if (!speechOverModel) {
         writeLatencyState("turnEndedAt", null, "clear LatencyState.turnEndedAt");
+        if (!isStillOwned()) return;
     }
     writeLatencyState("responding", false, "clear LatencyState.responding");
+    if (!isStillOwned()) return;
     writeLatencyState("speechOverModel", false, "clear LatencyState.speechOverModel");
 }
 
@@ -3637,6 +3682,8 @@ function scrollToBottom(container) {
     }
 }
 
+let chatAppendGeneration = 0;
+
 /**
  * Appends a line to the chat log and keeps it scrolled to the bottom, unless
  * the user has scrolled up to read earlier messages.
@@ -3685,6 +3732,7 @@ function addMessageToChat(text, kind = "system", dom) {
         if (!line) return null;
         line.className = `chat-line chat-${kind}`;
         line.textContent = text; // Secure against XSS
+        chatAppendGeneration++;
         appendChild.call(textChat, line);
     } catch (error) {
         console.error("Failed to append chat message:", error);
@@ -3696,40 +3744,75 @@ function addMessageToChat(text, kind = "system", dom) {
     return line;
 }
 
+let systemMessageGeneration = 0;
+
 function newSystemMessage(message) {
     // Collapse repeats (e.g. several interruptions in a row) into a count.
+    const sysGen = ++systemMessageGeneration;
+    const chatAppendAtStart = chatAppendGeneration;
+    const sessionAtStart = endSessionCount;
+    const connectAtStart = connectAttempt;
+    const resumeAtStart = resumeAttempt;
+    const isStillOwned = () =>
+        systemMessageGeneration === sysGen &&
+        endSessionCount === sessionAtStart &&
+        connectAttempt === connectAtStart &&
+        resumeAttempt === resumeAtStart;
     const textChat = AppUI.getElement("text-chat");
+    if (!isStillOwned()) return null;
     try {
         const last = /** @type {HTMLElement | null} */ (textChat && textChat.lastElementChild);
-        const classList = last?.classList;
-        const contains = classList?.contains;
-        if (
-            last &&
-            classList &&
-            typeof contains === "function" &&
-            contains.call(classList, "chat-system")
-        ) {
-            const dataset = last.dataset;
-            if (dataset && dataset.message === message) {
-                const rawCount = Number(dataset.count);
-                const prevCount = Number.isSafeInteger(rawCount) && rawCount >= 1 ? rawCount : 1;
-                const nextCount = prevCount + 1;
-                dataset.count = String(nextCount);
-                last.textContent = `${message} (×${nextCount})`;
-                return last;
+        if (!isStillOwned()) return null;
+        if (chatAppendGeneration === chatAppendAtStart) {
+            const classList = last?.classList;
+            if (!isStillOwned()) return null;
+            const contains = classList?.contains;
+            if (!isStillOwned()) return null;
+            if (
+                last &&
+                classList &&
+                typeof contains === "function" &&
+                contains.call(classList, "chat-system")
+            ) {
+                if (!isStillOwned()) return null;
+                if (chatAppendGeneration === chatAppendAtStart) {
+                    const dataset = last.dataset;
+                    if (!isStillOwned()) return null;
+                    if (dataset && dataset.message === message) {
+                        if (!isStillOwned()) return null;
+                        if (chatAppendGeneration === chatAppendAtStart) {
+                            const rawCount = Number(dataset.count);
+                            if (!isStillOwned()) return null;
+                            if (chatAppendGeneration === chatAppendAtStart) {
+                                const prevCount =
+                                    Number.isSafeInteger(rawCount) && rawCount >= 1 ? rawCount : 1;
+                                const nextCount = prevCount + 1;
+                                dataset.count = String(nextCount);
+                                if (!isStillOwned()) return last;
+                                const collapsedText = `${message} (×${nextCount})`;
+                                if (!isStillOwned()) return last;
+                                last.textContent = collapsedText;
+                                return last;
+                            }
+                        }
+                    }
+                }
             }
         }
     } catch (error) {
+        if (!isStillOwned()) return null;
         console.error("Failed to collapse repeated system message:", error);
     }
+    if (!isStillOwned()) return null;
     const line = addMessageToChat(message, "system");
-    if (line) {
-        try {
-            const dataset = line.dataset;
-            if (dataset) dataset.message = message;
-        } catch (error) {
-            console.error("Failed to record system message metadata:", error);
-        }
+    if (!line || !isStillOwned()) return line;
+    try {
+        const dataset = line.dataset;
+        if (!isStillOwned()) return line;
+        if (dataset) dataset.message = message;
+    } catch (error) {
+        if (!isStillOwned()) return line;
+        console.error("Failed to record system message metadata:", error);
     }
     return line;
 }
@@ -7313,17 +7396,35 @@ function downloadBlob(blob, filename) {
     }
 }
 
+let schedulingDisableGeneration = 0;
+
 function toggleSchedulingDisable() {
-    AppUI.setSelectDisabled("fcScheduling", AppUI.getValue("toolBehavior") === "BLOCKING");
+    const gen = ++schedulingDisableGeneration;
+    const restoreAtStart = restoreSettingsGeneration;
+    const isStillOwned = () =>
+        schedulingDisableGeneration === gen && restoreSettingsGeneration === restoreAtStart;
+    const isBlocking = AppUI.getValue("toolBehavior") === "BLOCKING";
+    if (!isStillOwned()) return;
+    AppUI.setSelectDisabled("fcScheduling", isBlocking);
 }
 
+let avatarModeToggleGeneration = 0;
+
 function toggleAvatarMode() {
+    const gen = ++avatarModeToggleGeneration;
+    const restoreAtStart = restoreSettingsGeneration;
+    const isStillOwned = () =>
+        avatarModeToggleGeneration === gen && restoreSettingsGeneration === restoreAtStart;
     const isChecked = AppUI.getChecked("enableAvatarMode", true);
+    if (!isStillOwned()) return;
     const videoContainer = AppUI.getElement("video-preview-container");
+    if (!isStillOwned()) return;
     const classMethod = isChecked ? "add" : "remove";
     try {
         const classList = videoContainer?.classList;
+        if (!isStillOwned()) return;
         const mutate = classList ? classList[classMethod] : null;
+        if (!isStillOwned()) return;
         if (classList && typeof mutate === "function") {
             mutate.call(classList, "avatar-mode");
         }

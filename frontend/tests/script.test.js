@@ -36557,3 +36557,720 @@ test("showUsage(), AppUI.setSelectDisabled(), and AppUI.setButtonWithIcon() re-c
         assert.deepEqual(btn2.children.map(childText), ["stop", " Done speaking"]);
     }
 });
+
+test("endModelResponse(), markUserSpeechStart(), and newSystemMessage() re-check ownership across re-entrant callbacks", () => {
+    // 1. endModelResponse(): re-entrant markModelResponse() or markUserTurnEnd() inside speechOverModel getter,
+    //    turnEndedAt setter, or responding setter is not overwritten by the outer call.
+    for (const site of ["speechOverModelGet", "turnEndedAtSet", "respondingSet"]) {
+        const { context } = loadApp({ performance: { now: () => 2500 } });
+        context.LatencyState.responding = true;
+        context.LatencyState.speechOverModel = false;
+        context.LatencyState.turnEndedAt = 1000;
+        let reentered = false;
+        let som = false;
+        let turnEndedAt = 1000;
+        let responding = true;
+
+        if (site === "speechOverModelGet") {
+            Object.defineProperty(context.LatencyState, "speechOverModel", {
+                configurable: true,
+                get() {
+                    if (!reentered) {
+                        reentered = true;
+                        context.LatencyState.responding = false;
+                        context.markModelResponse("audio");
+                    }
+                    return som;
+                },
+                set(v) {
+                    som = v;
+                },
+            });
+            context.endModelResponse();
+            assert.equal(reentered, true, `endModelResponse ${site}: re-entered`);
+            assert.equal(context.LatencyState.responding, true, `endModelResponse ${site}: preserved responding`);
+        } else if (site === "turnEndedAtSet") {
+            Object.defineProperty(context.LatencyState, "turnEndedAt", {
+                configurable: true,
+                get() {
+                    return turnEndedAt;
+                },
+                set(v) {
+                    turnEndedAt = v;
+                    if (!reentered) {
+                        reentered = true;
+                        context.LatencyState.responding = false;
+                        context.markUserTurnEnd("text", { force: true });
+                        context.markModelResponse("audio");
+                    }
+                },
+            });
+            context.endModelResponse();
+            assert.equal(reentered, true, `endModelResponse ${site}: re-entered`);
+            assert.equal(context.LatencyState.responding, true, `endModelResponse ${site}: preserved responding`);
+        } else {
+            Object.defineProperty(context.LatencyState, "responding", {
+                configurable: true,
+                get() {
+                    return responding;
+                },
+                set(v) {
+                    responding = v;
+                    if (!reentered) {
+                        reentered = true;
+                        context.markUserTurnEnd("text", { force: true });
+                        context.markModelResponse("audio");
+                        context.markUserSpeechStart();
+                    }
+                },
+            });
+            context.endModelResponse();
+            assert.equal(reentered, true, `endModelResponse ${site}: re-entered`);
+            assert.equal(context.LatencyState.responding, true, `endModelResponse ${site}: preserved responding`);
+            assert.equal(
+                context.LatencyState.speechOverModel,
+                true,
+                `endModelResponse ${site}: preserved inner speechOverModel`
+            );
+        }
+    }
+
+    // 1b. endModelResponse(): re-entrant endSession() inside speechOverModel getter halts outer writes.
+    {
+        const { context } = loadApp({ performance: { now: () => 2500 } });
+        let reentered = false;
+        let turnEndedAtWrites = 0;
+        let som = false;
+        Object.defineProperty(context.LatencyState, "speechOverModel", {
+            configurable: true,
+            get() {
+                if (!reentered) {
+                    reentered = true;
+                    context.endSession();
+                }
+                return som;
+            },
+            set(v) {
+                som = v;
+            },
+        });
+        Object.defineProperty(context.LatencyState, "turnEndedAt", {
+            configurable: true,
+            get() {
+                return null;
+            },
+            set() {
+                if (reentered) turnEndedAtWrites++;
+            },
+        });
+        context.endModelResponse();
+        assert.equal(reentered, true);
+        // endSession() increments endSessionCount without writing turnEndedAt; outer endModelResponse() must bail out.
+        assert.equal(turnEndedAtWrites, 0);
+    }
+
+    // 2. markUserSpeechStart(): re-entrant endModelResponse() or markUserTurnEnd() inside turnEndedAt setter or
+    //    responding getter is not overwritten by the outer call.
+    for (const site of ["turnEndedAtSet", "respondingGet"]) {
+        const { context } = loadApp({ performance: { now: () => 3000 } });
+        context.LatencyState.responding = true;
+        context.LatencyState.speechOverModel = false;
+        context.LatencyState.turnEndedAt = 1000;
+        let reentered = false;
+        let turnEndedAt = 1000;
+        let responding = true;
+
+        if (site === "turnEndedAtSet") {
+            Object.defineProperty(context.LatencyState, "turnEndedAt", {
+                configurable: true,
+                get() {
+                    return turnEndedAt;
+                },
+                set(v) {
+                    turnEndedAt = v;
+                    if (!reentered) {
+                        reentered = true;
+                        context.endModelResponse();
+                        context.markUserTurnEnd("text", { force: true });
+                    }
+                },
+            });
+            context.markUserSpeechStart();
+            assert.equal(reentered, true, `markUserSpeechStart ${site}: re-entered`);
+            assert.equal(context.LatencyState.turnEndedAt, 3000, `markUserSpeechStart ${site}: preserved turnEndedAt`);
+            assert.equal(context.LatencyState.speechOverModel, false, `markUserSpeechStart ${site}: no stale flag`);
+        } else {
+            Object.defineProperty(context.LatencyState, "responding", {
+                configurable: true,
+                get() {
+                    if (!reentered) {
+                        reentered = true;
+                        context.endModelResponse();
+                        return true;
+                    }
+                    return responding;
+                },
+                set(v) {
+                    responding = v;
+                },
+            });
+            context.markUserSpeechStart();
+            assert.equal(reentered, true, `markUserSpeechStart ${site}: re-entered`);
+            assert.equal(context.LatencyState.responding, false, `markUserSpeechStart ${site}: preserved responding`);
+            assert.equal(
+                context.LatencyState.speechOverModel,
+                false,
+                `markUserSpeechStart ${site}: skipped stale speechOverModel write`
+            );
+        }
+    }
+
+    // 3. newSystemMessage(): re-entrant repeat inside dataset.count setter, dataset.count getter,
+    //    dataset.message getter, or classList.contains preserves the inner count/text without overwriting.
+    for (const site of ["countSet", "countGet", "messageGet", "contains"]) {
+        const { context, element, document } = loadApp();
+        const chat = element("text-chat");
+        chat.children = [];
+        Object.defineProperty(chat, "lastElementChild", {
+            configurable: true,
+            get() {
+                return chat.children[chat.children.length - 1] || null;
+            },
+        });
+        chat.appendChild = (node) => {
+            chat.children.push(node);
+            return node;
+        };
+        document.createElement = () => {
+            const classes = new Set();
+            return {
+                dataset: {},
+                textContent: "",
+                _className: "",
+                get className() {
+                    return this._className;
+                },
+                set className(v) {
+                    this._className = v;
+                    classes.clear();
+                    for (const part of String(v).split(/\s+/).filter(Boolean)) classes.add(part);
+                },
+                classList: {
+                    contains: (c) => classes.has(c),
+                },
+            };
+        };
+
+        const line = context.newSystemMessage("Interrupted");
+        assert.ok(line);
+        let countVal = "1";
+        let reentered = false;
+
+        if (site === "countSet") {
+            Object.defineProperty(line.dataset, "count", {
+                configurable: true,
+                get() {
+                    return countVal;
+                },
+                set(v) {
+                    countVal = v;
+                    if (!reentered) {
+                        reentered = true;
+                        context.newSystemMessage("Interrupted");
+                    }
+                },
+            });
+            context.newSystemMessage("Interrupted");
+            assert.equal(reentered, true, `newSystemMessage ${site}: re-entered`);
+            assert.equal(countVal, "3", `newSystemMessage ${site}: preserved count 3`);
+            assert.equal(line.textContent, "Interrupted (×3)", `newSystemMessage ${site}: preserved textContent`);
+            assert.equal(chat.children.length, 1, `newSystemMessage ${site}: did not append duplicate`);
+        } else if (site === "countGet") {
+            Object.defineProperty(line.dataset, "count", {
+                configurable: true,
+                get() {
+                    if (!reentered) {
+                        reentered = true;
+                        context.newSystemMessage("Interrupted");
+                    }
+                    return countVal;
+                },
+                set(v) {
+                    countVal = v;
+                },
+            });
+            context.newSystemMessage("Interrupted");
+            assert.equal(reentered, true, `newSystemMessage ${site}: re-entered`);
+            assert.equal(countVal, "2", `newSystemMessage ${site}: preserved inner count 2`);
+            assert.equal(line.textContent, "Interrupted (×2)", `newSystemMessage ${site}: preserved textContent`);
+            assert.equal(chat.children.length, 1, `newSystemMessage ${site}: did not append duplicate`);
+        } else if (site === "messageGet") {
+            Object.defineProperty(line.dataset, "message", {
+                configurable: true,
+                get() {
+                    if (!reentered) {
+                        reentered = true;
+                        context.newSystemMessage("Newer notice");
+                    }
+                    return "Interrupted";
+                },
+            });
+            context.newSystemMessage("Interrupted");
+            assert.equal(reentered, true, `newSystemMessage ${site}: re-entered`);
+            assert.equal(chat.children.length, 2, `newSystemMessage ${site}: only inner message appended`);
+            assert.equal(chat.children[1].textContent, "Newer notice");
+            assert.equal(line.textContent, "Interrupted");
+        } else {
+            const origContains = line.classList.contains;
+            line.classList.contains = (c) => {
+                if (!reentered) {
+                    reentered = true;
+                    context.newSystemMessage("Newer notice");
+                }
+                return origContains(c);
+            };
+            context.newSystemMessage("Interrupted");
+            assert.equal(reentered, true, `newSystemMessage ${site}: re-entered`);
+            assert.equal(chat.children.length, 2, `newSystemMessage ${site}: only inner message appended`);
+            assert.equal(chat.children[1].textContent, "Newer notice");
+        }
+    }
+
+    // 3b. newSystemMessage(): re-entrant endSession() inside text-chat lookup or dataset.count setter suppresses
+    //     stale append and error logging; re-entrant non-system chat append avoids collapsing into a stale last line.
+    {
+        const errors = [];
+        const { context, element, document } = loadApp({
+            console: { error: (...args) => errors.push(args.join(" ")), warn() {}, log() {} },
+        });
+        const chat = element("text-chat");
+        chat.children = [];
+        Object.defineProperty(chat, "lastElementChild", {
+            configurable: true,
+            get() {
+                return chat.children[chat.children.length - 1] || null;
+            },
+        });
+        chat.appendChild = (node) => {
+            chat.children.push(node);
+            return node;
+        };
+        document.createElement = () => {
+            const classes = new Set();
+            return {
+                dataset: {},
+                textContent: "",
+                _className: "",
+                get className() {
+                    return this._className;
+                },
+                set className(v) {
+                    this._className = v;
+                    classes.clear();
+                    for (const part of String(v).split(/\s+/).filter(Boolean)) classes.add(part);
+                },
+                classList: {
+                    contains: (c) => classes.has(c),
+                },
+            };
+        };
+
+        const first = context.newSystemMessage("Interrupted");
+        assert.ok(first);
+        let nonSystemReentered = false;
+        const origContains = first.classList.contains;
+        first.classList.contains = (c) => {
+            if (!nonSystemReentered) {
+                nonSystemReentered = true;
+                context.addMessageToChat("Other error", "error");
+            }
+            return origContains(c);
+        };
+        const appended = context.newSystemMessage("Interrupted");
+        assert.equal(nonSystemReentered, true);
+        assert.notEqual(appended, first);
+        assert.equal(chat.children.length, 3);
+        assert.equal(chat.children[0].textContent, "Interrupted");
+        assert.equal(chat.children[1].textContent, "Other error");
+        assert.equal(chat.children[2].textContent, "Interrupted");
+
+        // Re-entrant endSession() inside text-chat lookup drops stale system message completely.
+        let ended = false;
+        const origGet = document.getElementById;
+        document.getElementById = (id) => {
+            const el = origGet(id);
+            if (id === "text-chat" && !ended) {
+                ended = true;
+                context.endSession();
+            }
+            return el;
+        };
+        assert.equal(context.newSystemMessage("Stale notice"), null);
+        assert.equal(ended, true);
+        assert.equal(chat.children.length, 3);
+        assert.equal(errors.length, 0);
+    }
+});
+
+test("selectBrandedVoice(), toggleAvatarMode(), toggleSchedulingDisable(), and AppUI.showModal() re-check ownership across re-entrant callbacks", () => {
+    // 1. selectBrandedVoice(): re-entrant selectBrandedVoice(), addBrandedVoice(), or voiceAttempt change inside
+    //    #voice-dropdown lookup, #voice-dropdown.value getter, or AppState.voiceAttempt getter preserves inner voice.
+    for (const site of ["dropdownValue", "dropdownLookup", "voiceAttemptBump", "voiceAttemptGet"]) {
+        const { context, element, document } = loadApp();
+        context.BrandedVoices.set("old-voice", "AAA=");
+        context.BrandedVoices.set("new-voice", "BBB=");
+        const dropdown = element("voice-dropdown");
+        dropdown.value = "old-voice";
+        let reentered = false;
+
+        if (site === "dropdownValue") {
+            let currentVal = "old-voice";
+            Object.defineProperty(dropdown, "value", {
+                configurable: true,
+                get() {
+                    if (!reentered) {
+                        reentered = true;
+                        currentVal = "new-voice";
+                        context.selectBrandedVoice("new-voice");
+                        return "old-voice";
+                    }
+                    return currentVal;
+                },
+                set(v) {
+                    currentVal = v;
+                },
+            });
+            context.selectBrandedVoice();
+            assert.equal(reentered, true, `selectBrandedVoice ${site}: re-entered`);
+            assert.equal(context.AppState.customVoiceBase64, "BBB=");
+        } else if (site === "dropdownLookup") {
+            const origGet = document.getElementById;
+            document.getElementById = (id) => {
+                const el = origGet(id);
+                if (id === "voice-dropdown" && !reentered) {
+                    reentered = true;
+                    context.selectBrandedVoice("new-voice");
+                }
+                return el;
+            };
+            context.selectBrandedVoice();
+            assert.equal(reentered, true, `selectBrandedVoice ${site}: re-entered`);
+            assert.equal(context.AppState.customVoiceBase64, "BBB=");
+        } else if (site === "voiceAttemptBump") {
+            Object.defineProperty(dropdown, "value", {
+                configurable: true,
+                get() {
+                    if (!reentered) {
+                        reentered = true;
+                        context.AppState.voiceAttempt++;
+                        context.AppState.customVoiceBase64 = "CCC=";
+                    }
+                    return "old-voice";
+                },
+            });
+            context.selectBrandedVoice();
+            assert.equal(reentered, true, `selectBrandedVoice ${site}: re-entered`);
+            assert.equal(context.AppState.customVoiceBase64, "CCC=");
+        } else {
+            let attemptVal = 0;
+            Object.defineProperty(context.AppState, "voiceAttempt", {
+                configurable: true,
+                get() {
+                    if (!reentered) {
+                        reentered = true;
+                        context.selectBrandedVoice("new-voice");
+                    }
+                    return attemptVal;
+                },
+                set(v) {
+                    attemptVal = v;
+                },
+            });
+            context.selectBrandedVoice("old-voice");
+            assert.equal(reentered, true, `selectBrandedVoice ${site}: re-entered`);
+            assert.equal(context.AppState.customVoiceBase64, "BBB=");
+        }
+    }
+
+    // 2. toggleAvatarMode(): re-entrant toggleAvatarMode() or restoreSettings() inside #enableAvatarMode.checked,
+    //    #video-preview-container lookup, classList getter, or classList[method] getter preserves newer class state.
+    for (const site of ["checkedGet", "containerLookup", "classListGet", "classMethodGet", "restoreReentry"]) {
+        const { context, element, document } = loadApp();
+        const checkbox = element("enableAvatarMode");
+        const container = element("video-preview-container");
+        const classes = new Set();
+        container.classList = {
+            add: (c) => classes.add(c),
+            remove: (c) => classes.delete(c),
+            contains: (c) => classes.has(c),
+        };
+        let checked = true;
+        let reentered = false;
+
+        if (site === "checkedGet") {
+            Object.defineProperty(checkbox, "checked", {
+                configurable: true,
+                get() {
+                    if (!reentered) {
+                        reentered = true;
+                        checked = false;
+                        context.toggleAvatarMode();
+                        return true;
+                    }
+                    return checked;
+                },
+                set(v) {
+                    checked = v;
+                },
+            });
+            context.toggleAvatarMode();
+            assert.equal(reentered, true, `toggleAvatarMode ${site}: re-entered`);
+            assert.equal(classes.has("avatar-mode"), false);
+        } else if (site === "containerLookup") {
+            checkbox.checked = true;
+            const origGet = document.getElementById;
+            document.getElementById = (id) => {
+                const el = origGet(id);
+                if (id === "video-preview-container" && !reentered) {
+                    reentered = true;
+                    checkbox.checked = false;
+                    context.toggleAvatarMode();
+                }
+                return el;
+            };
+            context.toggleAvatarMode();
+            assert.equal(reentered, true, `toggleAvatarMode ${site}: re-entered`);
+            assert.equal(classes.has("avatar-mode"), false);
+        } else if (site === "classListGet") {
+            checkbox.checked = true;
+            const realList = container.classList;
+            Object.defineProperty(container, "classList", {
+                configurable: true,
+                get() {
+                    if (!reentered) {
+                        reentered = true;
+                        checkbox.checked = false;
+                        context.toggleAvatarMode();
+                    }
+                    return realList;
+                },
+            });
+            context.toggleAvatarMode();
+            assert.equal(reentered, true, `toggleAvatarMode ${site}: re-entered`);
+            assert.equal(classes.has("avatar-mode"), false);
+        } else if (site === "classMethodGet") {
+            checkbox.checked = true;
+            const origAdd = container.classList.add;
+            Object.defineProperty(container.classList, "add", {
+                configurable: true,
+                get() {
+                    if (!reentered) {
+                        reentered = true;
+                        checkbox.checked = false;
+                        context.toggleAvatarMode();
+                    }
+                    return origAdd;
+                },
+            });
+            context.toggleAvatarMode();
+            assert.equal(reentered, true, `toggleAvatarMode ${site}: re-entered`);
+            assert.equal(classes.has("avatar-mode"), false);
+        } else {
+            Object.defineProperty(checkbox, "checked", {
+                configurable: true,
+                get() {
+                    if (!reentered) {
+                        reentered = true;
+                        context.restoreSettings();
+                        return true;
+                    }
+                    return false;
+                },
+            });
+            context.toggleAvatarMode();
+            assert.equal(reentered, true, `toggleAvatarMode ${site}: re-entered`);
+            assert.equal(classes.has("avatar-mode"), false);
+        }
+    }
+
+    // 3. toggleSchedulingDisable(): re-entrant toggleSchedulingDisable() or restoreSettings() inside
+    //    #toolBehavior.value getter or lookup preserves newer #fcScheduling disabled/aria-disabled state.
+    for (const site of ["valueGet", "lookup", "restoreReentry"]) {
+        const { context, element, document } = loadApp();
+        const toolBehavior = element("toolBehavior");
+        const fcScheduling = element("fcScheduling");
+        const attrs = {};
+        fcScheduling.disabled = false;
+        fcScheduling.setAttribute = (k, v) => {
+            attrs[k] = v;
+        };
+        let tbVal = "BLOCKING";
+        let reentered = false;
+
+        if (site === "valueGet") {
+            Object.defineProperty(toolBehavior, "value", {
+                configurable: true,
+                get() {
+                    if (!reentered) {
+                        reentered = true;
+                        tbVal = "NON_BLOCKING";
+                        context.toggleSchedulingDisable();
+                        return "BLOCKING";
+                    }
+                    return tbVal;
+                },
+            });
+        } else if (site === "lookup") {
+            toolBehavior.value = "BLOCKING";
+            const origGet = document.getElementById;
+            document.getElementById = (id) => {
+                const el = origGet(id);
+                if (id === "toolBehavior" && !reentered) {
+                    reentered = true;
+                    toolBehavior.value = "NON_BLOCKING";
+                    context.toggleSchedulingDisable();
+                }
+                return el;
+            };
+        } else {
+            Object.defineProperty(toolBehavior, "value", {
+                configurable: true,
+                get() {
+                    if (!reentered) {
+                        reentered = true;
+                        context.restoreSettings();
+                        return "BLOCKING";
+                    }
+                    return "NON_BLOCKING";
+                },
+            });
+        }
+
+        context.toggleSchedulingDisable();
+        assert.equal(reentered, true, `toggleSchedulingDisable ${site}: re-entered`);
+        assert.equal(fcScheduling.disabled, false, `toggleSchedulingDisable ${site}: preserved disabled=false`);
+        if (site !== "restoreReentry") {
+            assert.equal(attrs["aria-disabled"], "false", `toggleSchedulingDisable ${site}: preserved aria-disabled`);
+        }
+    }
+
+    // 4. AppUI.showModal(): re-entrant showModal("newer") across dialog lookup, dialogMessage lookup,
+    //    message.toString(), dialogMessage.textContent setter (normal or throwing), and dialog.show getter
+    //    keeps "newer" and calls dialog.show() once without stale outer error logs.
+    for (const site of [
+        "dialogLookup",
+        "dialogMessageLookup",
+        "messageToString",
+        "textContentSet",
+        "textContentSetThrow",
+        "dialogShowGet",
+    ]) {
+        const errors = [];
+        const { context, element, document } = loadApp({
+            console: { error: (...args) => errors.push(args.join(" ")), warn() {}, log() {} },
+        });
+        const dialog = element("dialog");
+        const dialogMessage = element("dialogMessage");
+        let showCalls = 0;
+        const showFn = () => {
+            showCalls++;
+        };
+        dialog.show = showFn;
+        let msg = "";
+        let reentered = false;
+        let outerMsg = "older";
+
+        if (site === "dialogLookup") {
+            const origGet = document.getElementById;
+            document.getElementById = (id) => {
+                const el = origGet(id);
+                if (id === "dialog" && !reentered) {
+                    reentered = true;
+                    context.AppUI.showModal("newer");
+                }
+                return el;
+            };
+            Object.defineProperty(dialogMessage, "textContent", {
+                configurable: true,
+                get: () => msg,
+                set(v) {
+                    msg = v;
+                },
+            });
+        } else if (site === "dialogMessageLookup") {
+            const origGet = document.getElementById;
+            document.getElementById = (id) => {
+                const el = origGet(id);
+                if (id === "dialogMessage" && !reentered) {
+                    reentered = true;
+                    context.AppUI.showModal("newer");
+                }
+                return el;
+            };
+            Object.defineProperty(dialogMessage, "textContent", {
+                configurable: true,
+                get: () => msg,
+                set(v) {
+                    msg = v;
+                },
+            });
+        } else if (site === "messageToString") {
+            Object.defineProperty(dialogMessage, "textContent", {
+                configurable: true,
+                get: () => msg,
+                set(v) {
+                    msg = v;
+                },
+            });
+            outerMsg = /** @type {any} */ ({
+                toString() {
+                    if (!reentered) {
+                        reentered = true;
+                        context.AppUI.showModal("newer");
+                    }
+                    return "older";
+                },
+            });
+        } else if (site === "textContentSet" || site === "textContentSetThrow") {
+            Object.defineProperty(dialogMessage, "textContent", {
+                configurable: true,
+                get: () => msg,
+                set(v) {
+                    if (!reentered) {
+                        reentered = true;
+                        context.AppUI.showModal("newer");
+                        if (site === "textContentSetThrow") {
+                            throw new Error("stale textContent boom");
+                        }
+                        return;
+                    }
+                    msg = v;
+                },
+            });
+        } else {
+            Object.defineProperty(dialogMessage, "textContent", {
+                configurable: true,
+                get: () => msg,
+                set(v) {
+                    msg = v;
+                },
+            });
+            Object.defineProperty(dialog, "show", {
+                configurable: true,
+                get() {
+                    if (!reentered) {
+                        reentered = true;
+                        context.AppUI.showModal("newer");
+                    }
+                    return showFn;
+                },
+            });
+        }
+
+        context.AppUI.showModal(outerMsg);
+        assert.equal(reentered, true, `showModal ${site}: re-entered`);
+        assert.equal(showCalls, 1, `showModal ${site}: called dialog.show() exactly once`);
+        assert.equal(msg, "newer", `showModal ${site}: kept newer message`);
+        assert.equal(errors.length, 0, `showModal ${site}: no stale outer error logs`);
+    }
+});
