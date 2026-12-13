@@ -4546,8 +4546,14 @@ function newUserMessage() {
         } catch (error) {
             console.error("Failed to send text message:", error);
             if (isSameSession()) {
+                const modalOpenBeforeError = modalOpenAttemptCount;
+                const dialogGenBeforeError = showModalGeneration;
                 const reason = errorReason(error);
-                if (isSameSession()) {
+                if (
+                    isSameSession() &&
+                    modalOpenAttemptCount === modalOpenBeforeError &&
+                    showModalGeneration === dialogGenBeforeError
+                ) {
                     AppUI.showModal(`Could not send message: ${reason}`);
                 }
             }
@@ -4733,6 +4739,7 @@ async function startAudioInput() {
             await startMicrophone.call(webRtcManager, deviceId);
         } else {
             const currentAudioInput = AppState.liveAudioInputManager;
+            if (isStale()) return false;
             audioInput = currentAudioInput;
             const updateAudioInterval = currentAudioInput?.updateAudioInterval;
             if (isStale()) return false;
@@ -4788,6 +4795,8 @@ async function startAudioInput() {
         return !isSuperseded();
     } catch (err) {
         if (isSuperseded()) return false;
+        const modalOpenBeforeCatch = modalOpenAttemptCount;
+        const dialogGenBeforeCatch = showModalGeneration;
         console.error("Failed to start microphone:", err);
         // E.g. switching to another mic mid-turn: like turning the mic off,
         // this ends the turn, or it stays open with nothing being sent.
@@ -4798,7 +4807,13 @@ async function startAudioInput() {
         runCleanupStep("showMicState", () => showMicState(false));
         if (!isPostStopOwned()) return false;
         const reason = deviceErrorReason(err);
-        if (!isPostStopOwned()) return false;
+        if (
+            !isPostStopOwned() ||
+            modalOpenAttemptCount !== modalOpenBeforeCatch ||
+            showModalGeneration !== dialogGenBeforeCatch
+        ) {
+            return false;
+        }
         AppUI.showModal(`Could not start the microphone: ${reason}`);
         return false;
     }
@@ -5372,6 +5387,8 @@ async function turnBtnClick() {
         if (isCatchSuperseded()) {
             return;
         }
+        const modalOpenBeforeCatch = modalOpenAttemptCount;
+        const dialogGenBeforeCatch = showModalGeneration;
         if (activityStarted) {
             runCleanupStep("rollback activity_start on turn start failure", () => {
                 if (activeApi && typeof sendVoiceActivityMessage === "function") {
@@ -5383,7 +5400,13 @@ async function turnBtnClick() {
         if (isCatchSuperseded()) return;
         console.error("Failed to start speaking turn:", err);
         const reason = errorReason(err);
-        if (isCatchSuperseded()) return;
+        if (
+            isCatchSuperseded() ||
+            modalOpenAttemptCount !== modalOpenBeforeCatch ||
+            showModalGeneration !== dialogGenBeforeCatch
+        ) {
+            return;
+        }
         AppUI.showModal(`Could not start speaking: ${reason}`);
     } finally {
         if (
@@ -5487,7 +5510,9 @@ async function startCameraCapture() {
         if (isStale()) return;
         runCleanupStep("liveScreenManager.stopCapture", () => {
             const screenManager = AppState.liveScreenManager;
+            if (isStale()) return;
             const stopCapture = screenManager?.stopCapture;
+            if (isStale()) return;
             if (screenManager && typeof stopCapture === "function") {
                 stopCapture.call(screenManager);
             }
@@ -5498,17 +5523,25 @@ async function startCameraCapture() {
         if (isStale()) return;
         runCleanupStep("camera.stopWebcam", () => {
             const stopWebcam = camera?.stopWebcam;
+            if (isStale()) return;
             if (camera && typeof stopWebcam === "function") {
                 stopWebcam.call(camera);
             }
         });
         if (isStale()) return;
         const startWebcam = camera?.startWebcam;
+        if (isStale()) return;
         if (!camera || typeof startWebcam !== "function") {
             throw new Error("Camera manager is not available");
         }
-        camera.deviceId = AppUI.getValue("cameraSource") || null;
-        camera.intervalMs = videoIntervalMs();
+        const cameraSource = AppUI.getValue("cameraSource") || null;
+        if (isStale()) return;
+        camera.deviceId = cameraSource;
+        if (isStale()) return;
+        const intervalMs = videoIntervalMs();
+        if (isStale()) return;
+        camera.intervalMs = intervalMs;
+        if (isStale()) return;
         // WebRTC sends the camera track itself; WebSocket sends JPEG frames.
         const sendFrames = !webRtcManagerIfActive();
         if (isStale()) return;
@@ -5521,7 +5554,9 @@ async function startCameraCapture() {
             if (isSuperseded()) return;
             runCleanupStep("webRtcManager.detachVideoStream", () => {
                 const webRtcManager = webRtcManagerIfActive();
+                if (isSuperseded()) return;
                 const detachVideoStream = webRtcManager?.detachVideoStream;
+                if (isSuperseded()) return;
                 if (webRtcManager && typeof detachVideoStream === "function") {
                     detachVideoStream.call(webRtcManager);
                 }
@@ -5534,6 +5569,7 @@ async function startCameraCapture() {
         if (isStale()) return;
         if (webRtcManager) {
             const stream = camera.stream;
+            if (isStale()) return;
             const attachVideoStream = webRtcManager.attachVideoStream;
             if (isStale()) return;
             if (typeof attachVideoStream !== "function") {
@@ -5549,6 +5585,8 @@ async function startCameraCapture() {
         refreshDeviceListsSafely();
     } catch (err) {
         if (isSuperseded()) return;
+        const modalOpenBeforeCatch = modalOpenAttemptCount;
+        const dialogGenBeforeCatch = showModalGeneration;
         writeAppStateWithFallback("videoOwner", null, "clear videoOwner");
         if (isSuperseded()) return;
         console.error("Failed to start camera:", err);
@@ -5556,7 +5594,9 @@ async function startCameraCapture() {
             const activeCamera = cameraRead
                 ? camera
                 : /** @type {LiveVideoManager | null | undefined} */ (readProp(AppState, "liveVideoManager"));
+            if (isSuperseded()) return;
             const stopWebcam = activeCamera?.stopWebcam;
+            if (isSuperseded()) return;
             if (activeCamera && typeof stopWebcam === "function") {
                 stopWebcam.call(activeCamera);
             }
@@ -5568,14 +5608,22 @@ async function startCameraCapture() {
         // sender still holds its ended track, and no "ended" event will come.
         runCleanupStep("webRtcManager.detachVideoStream", () => {
             const webRtcManager = webRtcManagerIfActive();
+            if (isSuperseded()) return;
             const detachVideoStream = webRtcManager?.detachVideoStream;
+            if (isSuperseded()) return;
             if (webRtcManager && typeof detachVideoStream === "function") {
                 detachVideoStream.call(webRtcManager);
             }
         });
         if (isSuperseded()) return;
         const reason = deviceErrorReason(err);
-        if (isSuperseded()) return;
+        if (
+            isSuperseded() ||
+            modalOpenAttemptCount !== modalOpenBeforeCatch ||
+            showModalGeneration !== dialogGenBeforeCatch
+        ) {
+            return;
+        }
         AppUI.showModal(`Could not start the camera: ${reason}`);
     }
 }

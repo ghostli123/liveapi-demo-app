@@ -41124,3 +41124,393 @@ test("handleFcFileInputChange(), handleAvatarFileInputChange(), and useSampleAva
         }
     }
 });
+
+test("startCameraCapture() re-checks ownership and modal generations across method getters and catch cleanup", async () => {
+    // 1. Pre-start teardown and startWebcam getters calling endSession() do not invoke stale methods or mutate camera.
+    for (const site of ["screenMgr", "stopCapture", "stopWebcam", "startWebcam", "stream"]) {
+        const { context } = loadSession();
+        let stopCaptureCalls = 0;
+        let stopWebcamCalls = 0;
+        let startWebcamCalls = 0;
+        let deviceIdSets = 0;
+        let attachCalls = 0;
+        let hooked = false;
+        let inEndSession = false;
+        const triggerEndSession = () => {
+            inEndSession = true;
+            try {
+                context.endSession();
+            } finally {
+                inEndSession = false;
+            }
+        };
+        const screenMgr = {};
+        Object.defineProperty(screenMgr, "stopCapture", {
+            configurable: true,
+            get() {
+                if (site === "stopCapture" && !hooked) {
+                    hooked = true;
+                    triggerEndSession();
+                }
+                return () => {
+                    if (!inEndSession) stopCaptureCalls++;
+                };
+            },
+        });
+        if (site === "screenMgr") {
+            Object.defineProperty(context.AppState, "liveScreenManager", {
+                configurable: true,
+                get() {
+                    if (!hooked) {
+                        hooked = true;
+                        triggerEndSession();
+                    }
+                    return screenMgr;
+                },
+                set() {},
+            });
+        } else {
+            context.AppState.liveScreenManager = screenMgr;
+        }
+        const videoMgr = { intervalMs: 0 };
+        Object.defineProperty(videoMgr, "deviceId", {
+            configurable: true,
+            get() {
+                return null;
+            },
+            set() {
+                deviceIdSets++;
+            },
+        });
+        Object.defineProperty(videoMgr, "stopWebcam", {
+            configurable: true,
+            get() {
+                if (site === "stopWebcam" && !hooked) {
+                    hooked = true;
+                    triggerEndSession();
+                }
+                return () => {
+                    if (!inEndSession) stopWebcamCalls++;
+                };
+            },
+        });
+        Object.defineProperty(videoMgr, "startWebcam", {
+            configurable: true,
+            get() {
+                if (site === "startWebcam" && !hooked) {
+                    hooked = true;
+                    triggerEndSession();
+                }
+                return async () => {
+                    startWebcamCalls++;
+                    return true;
+                };
+            },
+        });
+        Object.defineProperty(videoMgr, "stream", {
+            configurable: true,
+            get() {
+                if (site === "stream" && !hooked) {
+                    hooked = true;
+                    triggerEndSession();
+                }
+                return { id: "cam-stream" };
+            },
+        });
+        context.AppState.liveVideoManager = videoMgr;
+        context.AppState.geminiLiveApi.transportMode = "webrtc";
+        context.AppState.geminiLiveApi.webRtcManager = {
+            attachVideoStream: async () => {
+                attachCalls++;
+            },
+            detachVideoStream() {},
+        };
+
+        await context.startCameraCapture();
+        assert.equal(hooked, true, site);
+        if (site === "screenMgr" || site === "stopCapture") {
+            assert.equal(stopCaptureCalls, 0, site);
+            assert.equal(stopWebcamCalls, 0, site);
+            assert.equal(startWebcamCalls, 0, site);
+        } else if (site === "stopWebcam") {
+            assert.equal(stopWebcamCalls, 0, site);
+            assert.equal(startWebcamCalls, 0, site);
+        } else if (site === "startWebcam") {
+            assert.equal(deviceIdSets, 0, site);
+            assert.equal(startWebcamCalls, 0, site);
+        } else if (site === "stream") {
+            assert.equal(startWebcamCalls, 1, site);
+            assert.equal(attachCalls, 0, site);
+        }
+    }
+
+    // 2. started === false path and catch path: stopWebcam / detachVideoStream getters calling endSession()
+    //    do not invoke stale teardown methods.
+    for (const site of ["falseDetach", "catchStopWebcam", "catchDetach"]) {
+        const { context } = loadSession();
+        let stopWebcamCalls = 0;
+        let detachCalls = 0;
+        let hooked = false;
+        let inEndSession = false;
+        const triggerEndSession = () => {
+            inEndSession = true;
+            try {
+                context.endSession();
+            } finally {
+                inEndSession = false;
+            }
+        };
+        context.AppState.liveScreenManager = { stopCapture() {} };
+        const videoMgr = {
+            deviceId: null,
+            intervalMs: 0,
+            async startWebcam() {
+                if (site === "falseDetach") return false;
+                throw new Error("cam boom");
+            },
+        };
+        let stopReads = 0;
+        Object.defineProperty(videoMgr, "stopWebcam", {
+            configurable: true,
+            get() {
+                stopReads++;
+                // Read #1 is pre-start cleanup; Read #2 is in catch.
+                if (site === "catchStopWebcam" && stopReads === 2 && !hooked) {
+                    hooked = true;
+                    triggerEndSession();
+                }
+                return () => {
+                    if (!inEndSession && stopReads >= 2) stopWebcamCalls++;
+                };
+            },
+        });
+        context.AppState.liveVideoManager = videoMgr;
+        context.AppState.geminiLiveApi.transportMode = "webrtc";
+        const rtc = {};
+        Object.defineProperty(rtc, "detachVideoStream", {
+            configurable: true,
+            get() {
+                if ((site === "falseDetach" || site === "catchDetach") && !hooked) {
+                    hooked = true;
+                    triggerEndSession();
+                }
+                return () => {
+                    if (!inEndSession) detachCalls++;
+                };
+            },
+        });
+        context.AppState.geminiLiveApi.webRtcManager = rtc;
+
+        await context.startCameraCapture();
+        assert.equal(hooked, true, site);
+        if (site === "catchStopWebcam") {
+            assert.equal(stopWebcamCalls, 0, site);
+        }
+        assert.equal(detachCalls, 0, site);
+    }
+
+    // 3. Catch path: newer modal (showModal or openModal) opened during deviceErrorReason(err) is preserved;
+    //    normal camera failure still shows its error modal.
+    for (const modalMode of ["showModal", "openModal", "normal"]) {
+        const { context, element } = loadSession();
+        const dialogs = [];
+        const origShowModal = context.AppUI.showModal;
+        context.AppUI.showModal = (msg) => {
+            dialogs.push(msg);
+            return origShowModal.call(context.AppUI, msg);
+        };
+        context.AppState.liveScreenManager = { stopCapture() {} };
+        context.AppState.liveVideoManager = {
+            deviceId: null,
+            intervalMs: 0,
+            stopWebcam() {},
+            async startWebcam() {
+                const err = {};
+                Object.defineProperty(err, "name", { get: () => "AbortError" });
+                Object.defineProperty(err, "message", {
+                    get() {
+                        if (modalMode === "showModal") {
+                            context.AppUI.showModal("Newer modal during camera errorReason");
+                        } else if (modalMode === "openModal") {
+                            context.openModal();
+                        }
+                        return "cam failed";
+                    },
+                });
+                throw err;
+            },
+        };
+        await context.startCameraCapture();
+        if (modalMode === "showModal") {
+            assert.deepEqual(dialogs, ["Newer modal during camera errorReason"]);
+            assert.equal(element("dialogMessage").textContent, "Newer modal during camera errorReason");
+        } else if (modalMode === "openModal") {
+            assert.deepEqual(dialogs, []);
+        } else {
+            assert.deepEqual(dialogs, ["Could not start the camera: cam failed"]);
+            assert.equal(element("dialogMessage").textContent, "Could not start the camera: cam failed");
+        }
+    }
+});
+
+test("startAudioInput(), turnBtnClick(), and newUserMessage() guard modal supersession and getters in catch paths", async () => {
+    // 1. startAudioInput(): AppState.liveAudioInputManager getter calling endSession() skips updateAudioInterval read.
+    {
+        const { context, element } = loadSession();
+        element("micBtn").hidden = false;
+        element("micOffBtn").hidden = true;
+        let updateReads = 0;
+        let hooked = false;
+        const audioMgr = {};
+        Object.defineProperty(audioMgr, "updateAudioInterval", {
+            configurable: true,
+            get() {
+                updateReads++;
+                return async () => {};
+            },
+        });
+        Object.defineProperty(context.AppState, "liveAudioInputManager", {
+            configurable: true,
+            get() {
+                if (!hooked) {
+                    hooked = true;
+                    context.endSession();
+                }
+                return audioMgr;
+            },
+            set() {},
+        });
+        context.AppState.geminiLiveApi.transportMode = "websocket";
+        const started = await context.startAudioInput();
+        assert.equal(started, false);
+        assert.equal(hooked, true);
+        assert.equal(updateReads, 0);
+    }
+
+    // 2. startAudioInput() catch: newer modal (showModal or openModal) inside deviceErrorReason() is preserved;
+    //    normal mic failure still shows its error modal.
+    for (const modalMode of ["showModal", "openModal", "normal"]) {
+        const { context, element } = loadSession();
+        element("micBtn").hidden = false;
+        element("micOffBtn").hidden = true;
+        const dialogs = [];
+        const origShowModal = context.AppUI.showModal;
+        context.AppUI.showModal = (msg) => {
+            dialogs.push(msg);
+            return origShowModal.call(context.AppUI, msg);
+        };
+        context.AppState.geminiLiveApi.transportMode = "websocket";
+        context.AppState.liveAudioInputManager = {
+            deviceId: null,
+            recordChunk() {},
+            disconnectMicrophone() {},
+            async updateAudioInterval() {
+                const err = {};
+                Object.defineProperty(err, "name", { get: () => "AbortError" });
+                Object.defineProperty(err, "message", {
+                    get() {
+                        if (modalMode === "showModal") {
+                            context.AppUI.showModal("Newer modal during mic errorReason");
+                        } else if (modalMode === "openModal") {
+                            context.openModal();
+                        }
+                        return "mic failed";
+                    },
+                });
+                throw err;
+            },
+        };
+        const started = await context.startAudioInput();
+        assert.equal(started, false);
+        if (modalMode === "showModal") {
+            assert.deepEqual(dialogs, ["Newer modal during mic errorReason"]);
+            assert.equal(element("dialogMessage").textContent, "Newer modal during mic errorReason");
+        } else if (modalMode === "openModal") {
+            assert.deepEqual(dialogs, []);
+        } else {
+            assert.deepEqual(dialogs, ["Could not start the microphone: mic failed"]);
+            assert.equal(element("dialogMessage").textContent, "Could not start the microphone: mic failed");
+        }
+    }
+
+    // 3. turnBtnClick() catch: newer modal (showModal or openModal) inside errorReason() is preserved;
+    //    normal turn failure still shows its error modal.
+    for (const modalMode of ["showModal", "openModal", "normal"]) {
+        const { context, element } = loadSession();
+        element("micBtn").hidden = false;
+        element("micOffBtn").hidden = true;
+        const dialogs = [];
+        const origShowModal = context.AppUI.showModal;
+        context.AppUI.showModal = (msg) => {
+            dialogs.push(msg);
+            return origShowModal.call(context.AppUI, msg);
+        };
+        context.AppState.geminiLiveApi.isSetupComplete = true;
+        context.AppState.geminiLiveApi.transportMode = "websocket";
+        context.AppState.geminiLiveApi.sendVoiceActivityMessage = () => {
+            const err = {};
+            Object.defineProperty(err, "message", {
+                get() {
+                    if (modalMode === "showModal") {
+                        context.AppUI.showModal("Newer modal during turn errorReason");
+                    } else if (modalMode === "openModal") {
+                        context.openModal();
+                    }
+                    return "turn failed";
+                },
+            });
+            throw err;
+        };
+        context.AppState.liveAudioInputManager = {
+            processor: {},
+            recordChunk() {},
+        };
+        await context.turnBtnClick();
+        if (modalMode === "showModal") {
+            assert.deepEqual(dialogs, ["Newer modal during turn errorReason"]);
+            assert.equal(element("dialogMessage").textContent, "Newer modal during turn errorReason");
+        } else if (modalMode === "openModal") {
+            assert.deepEqual(dialogs, []);
+        } else {
+            assert.deepEqual(dialogs, ["Could not start speaking: turn failed"]);
+            assert.equal(element("dialogMessage").textContent, "Could not start speaking: turn failed");
+        }
+    }
+
+    // 4. newUserMessage() catch: newer modal (showModal or openModal) inside errorReason() is preserved;
+    //    normal sendTextMessage failure still shows its error modal.
+    for (const modalMode of ["showModal", "openModal", "normal"]) {
+        const { context, element } = loadSession();
+        const dialogs = [];
+        const origShowModal = context.AppUI.showModal;
+        context.AppUI.showModal = (msg) => {
+            dialogs.push(msg);
+            return origShowModal.call(context.AppUI, msg);
+        };
+        element("text-message").value = "hello";
+        context.AppState.geminiLiveApi.sendTextMessage = () => {
+            const err = {};
+            Object.defineProperty(err, "message", {
+                get() {
+                    if (modalMode === "showModal") {
+                        context.AppUI.showModal("Newer modal during sendText errorReason");
+                    } else if (modalMode === "openModal") {
+                        context.openModal();
+                    }
+                    return "send failed";
+                },
+            });
+            throw err;
+        };
+        context.newUserMessage();
+        if (modalMode === "showModal") {
+            assert.deepEqual(dialogs, ["Newer modal during sendText errorReason"]);
+            assert.equal(element("dialogMessage").textContent, "Newer modal during sendText errorReason");
+        } else if (modalMode === "openModal") {
+            assert.deepEqual(dialogs, []);
+        } else {
+            assert.deepEqual(dialogs, ["Could not send message: send failed"]);
+            assert.equal(element("dialogMessage").textContent, "Could not send message: send failed");
+        }
+    }
+});
