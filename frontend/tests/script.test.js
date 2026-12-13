@@ -40138,3 +40138,302 @@ test("simulateFunctionResponse(), connectBtnClick(), onTransportFallback(), SETU
         assert.equal(element("connection-age").textContent, "stopped");
     }
 });
+
+test("startMicLevelMeter() re-checks session and micAttempt ownership across meter getters and #micLevel writes", () => {
+    // 1. Re-entrant endSession() inside AppState.micLevelMeter getter skips meter.start and unhiding #micLevel.
+    {
+        const { context, element } = loadSession();
+        element("micLevel").hidden = true;
+        let ended = false;
+        let startGetterReads = 0;
+        let startCalls = 0;
+        const fakeMeter = { stop() {} };
+        Object.defineProperty(fakeMeter, "start", {
+            configurable: true,
+            get() {
+                startGetterReads++;
+                return () => {
+                    startCalls++;
+                };
+            },
+        });
+        Object.defineProperty(context.AppState, "micLevelMeter", {
+            configurable: true,
+            get() {
+                if (!ended) {
+                    ended = true;
+                    context.endSession();
+                }
+                return fakeMeter;
+            },
+            set() {},
+        });
+        context.startMicLevelMeter({ id: "meter-getter-end" });
+        assert.equal(ended, true);
+        assert.equal(startGetterReads, 0);
+        assert.equal(startCalls, 0);
+        assert.equal(element("micLevel").hidden, true);
+    }
+
+    // 2. Re-entrant endSession() or micAttempt bump inside meter.start getter skips start.call(meter, stream).
+    for (const mode of ["endSession", "micAttempt"]) {
+        const { context, element } = loadSession();
+        element("micLevel").hidden = true;
+        let reentered = false;
+        let startCallsAfter = 0;
+        const fakeMeter = { stop() {} };
+        Object.defineProperty(fakeMeter, "start", {
+            configurable: true,
+            get() {
+                if (!reentered) {
+                    reentered = true;
+                    if (mode === "endSession") {
+                        context.endSession();
+                    } else {
+                        context.AppState.micAttempt++;
+                    }
+                }
+                return () => {
+                    startCallsAfter++;
+                };
+            },
+        });
+        context.AppState.micLevelMeter = fakeMeter;
+        context.startMicLevelMeter({ id: `start-getter-${mode}` });
+        assert.equal(reentered, true, mode);
+        assert.equal(startCallsAfter, 0, mode);
+        assert.equal(element("micLevel").hidden, true, mode);
+    }
+
+    // 3. Re-entrant micAttempt bump or endSession() inside getElementById("micLevel") on success path
+    //    does not unhide #micLevel.
+    for (const mode of ["micAttempt", "endSession"]) {
+        const { context, element, document } = loadSession();
+        element("micLevel").hidden = true;
+        const origGetById = document.getElementById;
+        let reentered = false;
+        document.getElementById = function (id) {
+            const el = origGetById.call(this, id);
+            if (id === "micLevel" && !reentered) {
+                reentered = true;
+                if (mode === "endSession") {
+                    context.endSession();
+                } else {
+                    context.AppState.micAttempt++;
+                }
+                el.hidden = true;
+            }
+            return el;
+        };
+        context.startMicLevelMeter({ id: `success-getbyid-${mode}` });
+        assert.equal(reentered, true, mode);
+        assert.equal(element("micLevel").hidden, true, mode);
+    }
+
+    // 4. Re-entrant micAttempt bump inside getElementById("micLevel") on catch path does not hide a newer meter.
+    {
+        const { context, element, document } = loadSession();
+        element("micLevel").hidden = false;
+        context.AppState.micLevelMeter = {
+            start() {
+                throw new Error("meter boom");
+            },
+            stop() {},
+        };
+        const origGetById = document.getElementById;
+        let reentered = false;
+        document.getElementById = function (id) {
+            const el = origGetById.call(this, id);
+            if (id === "micLevel" && !reentered) {
+                reentered = true;
+                context.AppState.micAttempt++;
+                el.hidden = false;
+            }
+            return el;
+        };
+        context.startMicLevelMeter({ id: "catch-getbyid" });
+        assert.equal(reentered, true);
+        assert.equal(element("micLevel").hidden, false);
+    }
+});
+
+test("setAppStatus(), toggleSchedulingDisable(), and #enableS2ST change listener enforce caller ownership on DOM writes", () => {
+    // 1. setAppStatus("disconnected") superseded by setAppStatus("speaking") inside getElementById("connectBtn")
+    //    does not re-enable #connectBtn or hide #speaking.
+    {
+        const { context, element, document } = loadApp();
+        element("connectBtn").disabled = true;
+        const origGetById = document.getElementById;
+        let switched = false;
+        document.getElementById = function (id) {
+            const el = origGetById.call(this, id);
+            if (id === "connectBtn" && !switched) {
+                switched = true;
+                context.setAppStatus("speaking");
+                el.disabled = true;
+            }
+            return el;
+        };
+        context.setAppStatus("disconnected");
+        assert.equal(switched, true);
+        assert.equal(element("connectBtn").disabled, true);
+        assert.equal(element("speaking").hidden, false);
+        assert.equal(element("disconnected").hidden, true);
+    }
+
+    // 2. setAppStatus("connecting" / "connected" / "speaking") superseded by endSession() inside
+    //    getElementById(...) preserves the disconnected status and button states.
+    for (const [status, triggerId] of [
+        ["connecting", "connecting"],
+        ["connected", "disconnectBtn"],
+        ["speaking", "speaking"],
+    ]) {
+        const { context, element, document } = loadSession();
+        const origGetById = document.getElementById;
+        let ended = false;
+        let seenTrigger = 0;
+        document.getElementById = function (id) {
+            const el = origGetById.call(this, id);
+            if (id === triggerId) {
+                seenTrigger++;
+                // Wait for the case-specific write (skipping the initial top-level hide pass for badge IDs).
+                const isTargetPass = triggerId === "disconnectBtn" ? seenTrigger === 1 : seenTrigger === 2;
+                if (isTargetPass && !ended) {
+                    ended = true;
+                    context.endSession();
+                }
+            }
+            return el;
+        };
+        context.setAppStatus(status);
+        assert.equal(ended, true, `${status}/${triggerId}`);
+        assert.equal(element("disconnected").hidden, false, `${status}/${triggerId}: disconnected visible`);
+        assert.equal(element(status).hidden, true, `${status}/${triggerId}: stale badge hidden`);
+        assert.equal(element("connectBtn").disabled, false, `${status}/${triggerId}: connectBtn enabled`);
+        assert.equal(element("disconnectBtn").disabled, true, `${status}/${triggerId}: disconnectBtn disabled`);
+    }
+
+    // 3. toggleSchedulingDisable() superseded by restoreSettings() inside getElementById("fcScheduling"),
+    //    el.disabled setter, or el.setAttribute getter preserves the restored state.
+    for (const site of ["getElement", "disabledSetter", "setAttributeGetter"]) {
+        const { context, element, document } = loadApp();
+        const select = element("fcScheduling");
+        const attrs = {};
+        let disabledVal = false;
+        let restored = false;
+        select.disabled = false;
+        select.setAttribute = (k, v) => {
+            attrs[k] = String(v);
+        };
+        element("toolBehavior").value = "BLOCKING";
+
+        const triggerRestore = () => {
+            if (restored) return;
+            restored = true;
+            context.restoreSettings();
+            if (site === "disabledSetter") {
+                disabledVal = false;
+            } else {
+                select.disabled = false;
+            }
+            attrs["aria-disabled"] = "false";
+        };
+
+        if (site === "getElement") {
+            const origGetById = document.getElementById;
+            document.getElementById = function (id) {
+                const el = origGetById.call(this, id);
+                if (id === "fcScheduling") triggerRestore();
+                return el;
+            };
+        } else if (site === "disabledSetter") {
+            Object.defineProperty(select, "disabled", {
+                configurable: true,
+                get: () => disabledVal,
+                set(v) {
+                    disabledVal = v;
+                    triggerRestore();
+                },
+            });
+        } else {
+            Object.defineProperty(select, "setAttribute", {
+                configurable: true,
+                get() {
+                    triggerRestore();
+                    return (k, v) => {
+                        attrs[k] = String(v);
+                    };
+                },
+            });
+        }
+
+        context.toggleSchedulingDisable();
+        assert.equal(restored, true, `toggleSchedulingDisable ${site}`);
+        assert.equal(site === "disabledSetter" ? disabledVal : select.disabled, false, `toggleSchedulingDisable ${site} disabled`);
+        assert.equal(attrs["aria-disabled"], "false", `toggleSchedulingDisable ${site} aria-disabled`);
+    }
+
+    // 4. #enableS2ST change listener superseded by restoreSettings() inside getElementById("s2stTargetLanguage"),
+    //    el.disabled setter, or el.setAttribute getter preserves the restored state.
+    for (const site of ["getElement", "disabledSetter", "setAttributeGetter"]) {
+        const { context, element, document } = loadApp();
+        const s2stEl = element("enableS2ST");
+        const origQs = document.querySelector;
+        document.querySelector = (sel) => (sel === "#enableS2ST" ? s2stEl : origQs(sel));
+        context.initDOMEventListeners();
+        const select = element("s2stTargetLanguage");
+        const attrs = {};
+        let disabledVal = true;
+        let restored = false;
+        select.disabled = true;
+        select.setAttribute = (k, v) => {
+            attrs[k] = String(v);
+        };
+        s2stEl.checked = true;
+
+        const triggerRestore = () => {
+            if (restored) return;
+            restored = true;
+            context.restoreSettings();
+            if (site === "disabledSetter") {
+                disabledVal = true;
+            } else {
+                select.disabled = true;
+            }
+            attrs["aria-disabled"] = "true";
+        };
+
+        if (site === "getElement") {
+            const origGetById = document.getElementById;
+            document.getElementById = function (id) {
+                const el = origGetById.call(this, id);
+                if (id === "s2stTargetLanguage") triggerRestore();
+                return el;
+            };
+        } else if (site === "disabledSetter") {
+            Object.defineProperty(select, "disabled", {
+                configurable: true,
+                get: () => disabledVal,
+                set(v) {
+                    disabledVal = v;
+                    triggerRestore();
+                },
+            });
+        } else {
+            Object.defineProperty(select, "setAttribute", {
+                configurable: true,
+                get() {
+                    triggerRestore();
+                    return (k, v) => {
+                        attrs[k] = String(v);
+                    };
+                },
+            });
+        }
+
+        element("enableS2ST").listeners.change[0]({ target: element("enableS2ST") });
+        assert.equal(restored, true, `enableS2ST ${site}`);
+        assert.equal(site === "disabledSetter" ? disabledVal : select.disabled, true, `enableS2ST ${site} disabled`);
+        assert.equal(attrs["aria-disabled"], "true", `enableS2ST ${site} aria-disabled`);
+    }
+});

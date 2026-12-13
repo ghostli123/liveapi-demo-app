@@ -140,6 +140,55 @@ function setOwnedDisabled(ui, id, disabled, isCallerOwned) {
 }
 
 /**
+ * Disables a Material select and updates `aria-disabled` unless superseded by
+ * a re-entrant update on the same ID or element, or by an optional caller
+ * ownership predicate.
+ * @param {typeof AppUI} ui
+ * @param {string} id
+ * @param {boolean} disabled
+ * @param {(() => boolean) | undefined} [isCallerOwned]
+ */
+function setOwnedSelectDisabled(ui, id, disabled, isCallerOwned) {
+    const gen = ++selectDisabledCounter;
+    activeSelectDisabledById.set(id, gen);
+    try {
+        if (isCallerOwned && !isCallerOwned()) return;
+        const el = ui.getControl(id);
+        if (!el || activeSelectDisabledById.get(id) !== gen || (isCallerOwned && !isCallerOwned())) {
+            return;
+        }
+        const trackEl = typeof el === "object" || typeof el === "function";
+        if (trackEl) selectDisabledGenerationByElement.set(el, gen);
+        const isStillOwned = () =>
+            activeSelectDisabledById.get(id) === gen &&
+            (!trackEl || selectDisabledGenerationByElement.get(el) === gen) &&
+            (!isCallerOwned || isCallerOwned());
+        const isDisabled = Boolean(disabled);
+        try {
+            el.disabled = isDisabled;
+        } catch (error) {
+            if (!isStillOwned()) return;
+            console.error(`Failed to update disabled state for #${id}:`, error);
+        }
+        if (!isStillOwned()) return;
+        try {
+            const setAttribute = el.setAttribute;
+            if (!isStillOwned()) return;
+            if (typeof setAttribute === "function") {
+                setAttribute.call(el, "aria-disabled", String(isDisabled));
+            }
+        } catch (error) {
+            if (!isStillOwned()) return;
+            console.error(`Failed to update aria-disabled for #${id}:`, error);
+        }
+    } finally {
+        if (activeSelectDisabledById.get(id) === gen) {
+            activeSelectDisabledById.delete(id);
+        }
+    }
+}
+
+/**
  * Updates `#id.textContent` unless superseded by a re-entrant update on the
  * same ID or element, or by an optional caller ownership predicate.
  * @param {typeof AppUI} ui
@@ -298,41 +347,12 @@ const AppUI = {
      * Disables a Material select and says so in aria-disabled, which axe
      * reads (it doesn't count a custom element's `disabled`), so the dimmed
      * label of an inactive select isn't reported as low contrast.
+     * @param {string} id
+     * @param {boolean} disabled
+     * @param {(() => boolean) | undefined} [isCallerOwned]
      */
-    setSelectDisabled(id, disabled) {
-        const gen = ++selectDisabledCounter;
-        activeSelectDisabledById.set(id, gen);
-        try {
-            const el = this.getControl(id);
-            if (!el || activeSelectDisabledById.get(id) !== gen) return;
-            const trackEl = typeof el === "object" || typeof el === "function";
-            if (trackEl) selectDisabledGenerationByElement.set(el, gen);
-            const isStillOwned = () =>
-                activeSelectDisabledById.get(id) === gen &&
-                (!trackEl || selectDisabledGenerationByElement.get(el) === gen);
-            const isDisabled = Boolean(disabled);
-            try {
-                el.disabled = isDisabled;
-            } catch (error) {
-                if (!isStillOwned()) return;
-                console.error(`Failed to update disabled state for #${id}:`, error);
-            }
-            if (!isStillOwned()) return;
-            try {
-                const setAttribute = el.setAttribute;
-                if (!isStillOwned()) return;
-                if (typeof setAttribute === "function") {
-                    setAttribute.call(el, "aria-disabled", String(isDisabled));
-                }
-            } catch (error) {
-                if (!isStillOwned()) return;
-                console.error(`Failed to update aria-disabled for #${id}:`, error);
-            }
-        } finally {
-            if (activeSelectDisabledById.get(id) === gen) {
-                activeSelectDisabledById.delete(id);
-            }
-        }
+    setSelectDisabled(id, disabled, isCallerOwned) {
+        setOwnedSelectDisabled(this, id, disabled, isCallerOwned);
     },
     setText(id, text) {
         setOwnedText(this, id, text);
@@ -1319,7 +1339,7 @@ function initDOMEventListeners() {
                     if (!isStillOwned()) return;
                     const checked = Boolean(target && target.checked);
                     if (!isStillOwned()) return;
-                    AppUI.setSelectDisabled("s2stTargetLanguage", !checked);
+                    AppUI.setSelectDisabled("s2stTargetLanguage", !checked, isStillOwned);
                 } catch {
                     // Ignore hostile or partial change events.
                 }
@@ -4731,9 +4751,13 @@ function startMicLevelMeter(stream) {
         endSessionCount !== sessionAtStart ||
         AppStateAttemptCounts.micAttempt !== micAttemptCount ||
         (typeof initialMicAttempt === "number" && readProp(AppState, "micAttempt") !== initialMicAttempt);
+    const isOwned = () => !isStale();
     try {
+        if (isStale()) return;
         const meter = AppState.micLevelMeter;
+        if (isStale()) return;
         const start = meter?.start;
+        if (isStale()) return;
         if (!meter || typeof start !== "function") {
             throw new Error("Microphone level meter is not available");
         }
@@ -4741,11 +4765,11 @@ function startMicLevelMeter(stream) {
     } catch (err) {
         if (isStale()) return;
         console.error("Could not start the microphone level meter:", err);
-        AppUI.setHidden("micLevel", true);
+        setOwnedHidden(AppUI, "micLevel", true, isOwned);
         return;
     }
     if (isStale()) return;
-    AppUI.setHidden("micLevel", false);
+    setOwnedHidden(AppUI, "micLevel", false, isOwned);
 }
 
 /**
@@ -6045,22 +6069,22 @@ function setAppStatus(status) {
     const isCurrentStatus = () => appStatusGeneration === statusGen && endSessionCount === sessionAtStart;
     announceConnectionStatus(status);
     if (!isCurrentStatus()) return;
-    AppUI.setHidden("disconnected", true);
+    setOwnedHidden(AppUI, "disconnected", true, isCurrentStatus);
     if (!isCurrentStatus()) return;
-    AppUI.setHidden("connecting", true);
+    setOwnedHidden(AppUI, "connecting", true, isCurrentStatus);
     if (!isCurrentStatus()) return;
-    AppUI.setHidden("connected", true);
+    setOwnedHidden(AppUI, "connected", true, isCurrentStatus);
     if (!isCurrentStatus()) return;
-    AppUI.setHidden("speaking", true);
+    setOwnedHidden(AppUI, "speaking", true, isCurrentStatus);
     if (!isCurrentStatus()) return;
 
     switch (status) {
         case "disconnected": {
-            AppUI.setHidden("disconnected", false);
+            setOwnedHidden(AppUI, "disconnected", false, isCurrentStatus);
             if (!isCurrentStatus()) return;
-            AppUI.setDisabled("connectBtn", false);
+            setOwnedDisabled(AppUI, "connectBtn", false, isCurrentStatus);
             if (!isCurrentStatus()) return;
-            AppUI.setDisabled("disconnectBtn", true);
+            setOwnedDisabled(AppUI, "disconnectBtn", true, isCurrentStatus);
             if (!isCurrentStatus()) return;
 
             const videoOutputManager = /** @type {LiveVideoOutputManager | null | undefined} */ (
@@ -6236,22 +6260,22 @@ function setAppStatus(status) {
             break;
         }
         case "connecting":
-            AppUI.setHidden("connecting", false);
+            setOwnedHidden(AppUI, "connecting", false, isCurrentStatus);
             if (!isCurrentStatus()) return;
-            AppUI.setDisabled("connectBtn", true);
+            setOwnedDisabled(AppUI, "connectBtn", true, isCurrentStatus);
             if (!isCurrentStatus()) return;
             // Disconnect cancels a connect that is taking too long.
-            AppUI.setDisabled("disconnectBtn", false);
+            setOwnedDisabled(AppUI, "disconnectBtn", false, isCurrentStatus);
             break;
         case "connected":
-            AppUI.setHidden("connected", false);
+            setOwnedHidden(AppUI, "connected", false, isCurrentStatus);
             if (!isCurrentStatus()) return;
-            AppUI.setDisabled("connectBtn", true);
+            setOwnedDisabled(AppUI, "connectBtn", true, isCurrentStatus);
             if (!isCurrentStatus()) return;
-            AppUI.setDisabled("disconnectBtn", false);
+            setOwnedDisabled(AppUI, "disconnectBtn", false, isCurrentStatus);
             break;
         case "speaking":
-            AppUI.setHidden("speaking", false);
+            setOwnedHidden(AppUI, "speaking", false, isCurrentStatus);
             break;
         default:
             break;
@@ -8148,7 +8172,7 @@ function toggleSchedulingDisable() {
         schedulingDisableGeneration === gen && restoreSettingsGeneration === restoreAtStart;
     const isBlocking = AppUI.getValue("toolBehavior") === "BLOCKING";
     if (!isStillOwned()) return;
-    AppUI.setSelectDisabled("fcScheduling", isBlocking);
+    AppUI.setSelectDisabled("fcScheduling", isBlocking, isStillOwned);
 }
 
 let avatarModeToggleGeneration = 0;
