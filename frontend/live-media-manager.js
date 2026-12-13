@@ -1632,7 +1632,7 @@ class LiveAudioOutputManager {
                 this.retryDelayMs = 0;
                 checkCurrent();
             } catch (error) {
-                if (workletNodeAttempted) {
+                if (workletNodeAttempted && !isReplaced()) {
                     let sameGeneration = !isSuperseded();
                     if (sameGeneration) {
                         try {
@@ -1640,17 +1640,23 @@ class LiveAudioOutputManager {
                         } catch {
                             // Best effort: getter threw, so treat this attempt as still current unless replaced.
                         }
+                        if (isSuperseded()) {
+                            sameGeneration = false;
+                        }
                     }
-                    let clearWorkletNode = sameGeneration;
-                    try {
-                        clearWorkletNode = this.workletNode === workletNode;
-                    } catch {
-                        // Best effort: getter threw after assignment, so clear unless superseded.
-                    }
-                    if (clearWorkletNode) {
-                        writeTeardownField(() => {
-                            this.workletNode = null;
-                        });
+                    if (!isReplaced()) {
+                        const closeBeforeWorkletRead = audioOutputCloseCounts.get(this) || 0;
+                        const resumeBeforeWorkletRead = audioOutputResumeCounts.get(this) || 0;
+                        clearOwnedMediaField(
+                            this,
+                            "workletNode",
+                            workletNode,
+                            () => sameGeneration && !isSuperseded(),
+                            () =>
+                                !isReplaced() &&
+                                (audioOutputCloseCounts.get(this) || 0) === closeBeforeWorkletRead &&
+                                (audioOutputResumeCounts.get(this) || 0) === resumeBeforeWorkletRead
+                        );
                     }
                 }
                 releaseNodeOnce(workletNode);
@@ -1666,6 +1672,7 @@ class LiveAudioOutputManager {
                 try {
                     currentGeneration = this.generation;
                 } catch {
+                    if (isSuperseded()) return;
                     let audioContextReadable = false;
                     let audioContextReplaced = false;
                     let clearAudioContext = false;
@@ -1677,6 +1684,7 @@ class LiveAudioOutputManager {
                     } catch {
                         // Unreadable; fall back below unless ready shows a replacement session.
                     }
+                    if (isSuperseded()) return;
                     let readyReadable = false;
                     let readyReplaced = false;
                     let clearReady = false;
@@ -1688,11 +1696,13 @@ class LiveAudioOutputManager {
                     } catch {
                         // Unreadable; fall back below unless audioContext shows a replacement session.
                     }
+                    if (isSuperseded()) return;
                     if (clearAudioContext || (!audioContextReadable && !readyReplaced)) {
                         writeTeardownField(() => {
                             this.audioContext = null;
                         });
                     }
+                    if (isSuperseded()) return;
                     if (clearReady || (!readyReadable && !audioContextReplaced)) {
                         writeTeardownField(() => {
                             this.ready = null;
@@ -1700,7 +1710,7 @@ class LiveAudioOutputManager {
                     }
                     return;
                 }
-                if (currentGeneration !== generation) return;
+                if (isSuperseded() || currentGeneration !== generation) return;
                 try {
                     console.error("Could not load the audio player:", error);
                 } catch {
@@ -4287,14 +4297,24 @@ class LiveFrameSource {
         let previewVideoElement = null;
         let previewAttempted = false;
         const cleanupSuperseded = (forceReplaced = false) => {
-            const replacedByNewAttach = forceReplaced || (frameSourceAttachCounts.get(this) || 0) !== attachCount;
-            const streamState = readOwnedFieldState(() => this.stream, stream);
-            if (streamState === "match" || (!replacedByNewAttach && streamState === "unreadable")) {
-                writeTeardownField(() => {
-                    this.stream = null;
-                });
+            const isReplacedByNewAttach = () =>
+                forceReplaced || (frameSourceAttachCounts.get(this) || 0) !== attachCount;
+            if (!isReplacedByNewAttach()) {
+                const detachBeforeStreamRead = frameSourceDetachCounts.get(this) || 0;
+                const stopBeforeStreamRead = frameSourceStopCounts.get(this) || 0;
+                const streamState = readOwnedFieldState(() => this.stream, stream);
+                if (
+                    !isReplacedByNewAttach() &&
+                    (frameSourceDetachCounts.get(this) || 0) === detachBeforeStreamRead &&
+                    (frameSourceStopCounts.get(this) || 0) === stopBeforeStreamRead &&
+                    (streamState === "match" || streamState === "unreadable")
+                ) {
+                    writeTeardownField(() => {
+                        this.stream = null;
+                    });
+                }
             }
-            if (previewAttempted && previewVideoElement) {
+            if (previewAttempted && previewVideoElement && !isReplacedByNewAttach()) {
                 const detachBeforePreview = frameSourceDetachCounts.get(this) || 0;
                 const stopBeforePreview = frameSourceStopCounts.get(this) || 0;
                 const previewClearedByDetach = Boolean(
@@ -4303,10 +4323,9 @@ class LiveFrameSource {
                 clearPreviewSrcObject(
                     previewVideoElement,
                     stream,
-                    !replacedByNewAttach && !previewClearedByDetach,
+                    !isReplacedByNewAttach() && !previewClearedByDetach,
                     () =>
-                        !forceReplaced &&
-                        (frameSourceAttachCounts.get(this) || 0) === attachCount &&
+                        !isReplacedByNewAttach() &&
                         (frameSourceDetachCounts.get(this) || 0) === detachBeforePreview &&
                         (frameSourceStopCounts.get(this) || 0) === stopBeforePreview
                 );
@@ -4367,6 +4386,10 @@ class LiveFrameSource {
                 return false;
             }
             const streamStateAfterAttach = readOwnedFieldState(() => this.stream, stream);
+            if (isSupersededOrDetached()) {
+                cleanupSuperseded();
+                return false;
+            }
             if (streamStateAfterAttach === "empty") {
                 runFrameSourceDetach(this, null, () => !isSupersededOrDetached());
                 cleanupSuperseded();
@@ -7290,52 +7313,49 @@ class G3RtcWebRtcManager {
             ensureOpen();
             return G3RtcWebRtcManager.applyG3rtcAttributesToSdp(rawSdp, midToGroupId);
         } catch (error) {
-            const superseded = isSuperseded();
             if (!pcAssigned) {
-                if (pcAttempted) {
-                    let clearPcField = !superseded;
-                    try {
-                        clearPcField = this.pc === pc;
-                    } catch {
-                        // Best effort: getter threw after assignment; clear unless superseded.
-                    }
-                    if (clearPcField) {
-                        writeTeardownField(() => {
-                            this.pc = null;
-                        });
-                    }
+                if (pcAttempted && (g3RtcInitiateCounts.get(this) || 0) === initiateCount) {
+                    const closeBeforePcRead = g3RtcCloseCounts.get(this) || 0;
+                    clearOwnedMediaField(
+                        this,
+                        "pc",
+                        pc,
+                        () => !isSuperseded(),
+                        () =>
+                            (g3RtcInitiateCounts.get(this) || 0) === initiateCount &&
+                            (g3RtcCloseCounts.get(this) || 0) === closeBeforePcRead
+                    );
                 }
                 closeResourceOnce(pc);
                 throw error;
             }
             if (createdDataChannel && !dataChannelAssigned) {
-                if (dataChannelAttempted) {
-                    let clearDataChannelField = !superseded;
-                    try {
-                        clearDataChannelField = this.dataChannel === createdDataChannel;
-                    } catch {
-                        // Best effort: getter threw after assignment; clear unless a
-                        // replacement peer connection owns the manager.
-                        if (clearDataChannelField) {
+                if (dataChannelAttempted && (g3RtcInitiateCounts.get(this) || 0) === initiateCount) {
+                    const closeBeforeDcRead = g3RtcCloseCounts.get(this) || 0;
+                    clearOwnedMediaField(
+                        this,
+                        "dataChannel",
+                        createdDataChannel,
+                        () => {
+                            if (isSuperseded()) return false;
                             try {
                                 const currentPc = this.pc;
                                 if (currentPc && currentPc !== pc) {
-                                    clearDataChannelField = false;
+                                    return false;
                                 }
                             } catch {
-                                // Unreadable pc too; still clear below.
+                                // Unreadable pc too; still clear unless superseded during the read.
                             }
-                        }
-                    }
-                    if (clearDataChannelField) {
-                        writeTeardownField(() => {
-                            this.dataChannel = null;
-                        });
-                    }
+                            return !isSuperseded();
+                        },
+                        () =>
+                            (g3RtcInitiateCounts.get(this) || 0) === initiateCount &&
+                            (g3RtcCloseCounts.get(this) || 0) === closeBeforeDcRead
+                    );
                 }
                 closeResourceOnce(createdDataChannel);
             }
-            if (superseded) {
+            if (isSuperseded()) {
                 clearOwnedField("audioSender", sendAudioSender);
                 clearOwnedField("videoSender", sendVideoSender);
                 clearOwnedField("remoteStream", remoteStream);
