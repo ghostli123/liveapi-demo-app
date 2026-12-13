@@ -2774,7 +2774,17 @@ class GeminiLiveAPI {
             // connect() without disconnect() cannot orphan a socket or timers.
             // Keep the "negotiating" WebRTC state set for this new attempt;
             // disconnect() or a connection failure will mark it "closed".
-            this.cancelPrepare();
+            const cancelPrepareFn = this.cancelPrepare;
+            if (
+                isPrePrepareSuperseded() ||
+                getApiCounter(cancelPrepareCounts, this) !== cancelAtEntry
+            ) {
+                return;
+            }
+            if (typeof cancelPrepareFn !== "function") {
+                throw new TypeError("cancelPrepare is not a function");
+            }
+            cancelPrepareFn.call(this);
             cancelledPrepare = true;
             cancelAfterOwn = getApiCounter(cancelPrepareCounts, this);
             if (
@@ -2787,7 +2797,17 @@ class GeminiLiveAPI {
             ) {
                 return;
             }
-            this._teardownSession({ markClosed: false });
+            const teardownSessionFn = this._teardownSession;
+            if (
+                isPrePrepareSuperseded() ||
+                getApiCounter(sessionTeardownCounts, this) !== teardownAtEntry
+            ) {
+                return;
+            }
+            if (typeof teardownSessionFn !== "function") {
+                throw new TypeError("_teardownSession is not a function");
+            }
+            teardownSessionFn.call(this, { markClosed: false });
             toreDownPrevious = true;
             teardownAfterOwn = getApiCounter(sessionTeardownCounts, this);
             if (isPrePrepareSuperseded() || teardownAfterOwn > teardownAtEntry + 1) {
@@ -3302,7 +3322,15 @@ class GeminiLiveAPI {
             }
             clearSetupBeforeTry = getApiCounter(setupTimerClearCounts, this);
             failedTeardownStep = "clearSetupTimer";
-            this.clearSetupTimer();
+            const clearSetupTimerFn = this.clearSetupTimer;
+            if (isPrePrepareSuperseded()) {
+                cleanupSupersededOldWebSocket();
+                return;
+            }
+            if (typeof clearSetupTimerFn !== "function") {
+                throw new TypeError("clearSetupTimer is not a function");
+            }
+            clearSetupTimerFn.call(this);
             clearedSetupTimer = true;
             failedTeardownStep = "";
             if (isPrePrepareSuperseded()) {
@@ -3311,7 +3339,15 @@ class GeminiLiveAPI {
             }
             stopBwBeforeTry = getApiCounter(bandwidthStopCounts, this);
             failedTeardownStep = "stopUpdateBandwidthUsage";
-            this.stopUpdateBandwidthUsage();
+            const stopUpdateBandwidthUsageFn = this.stopUpdateBandwidthUsage;
+            if (isPrePrepareSuperseded()) {
+                cleanupSupersededOldWebSocket();
+                return;
+            }
+            if (typeof stopUpdateBandwidthUsageFn !== "function") {
+                throw new TypeError("stopUpdateBandwidthUsage is not a function");
+            }
+            stopUpdateBandwidthUsageFn.call(this);
             stoppedBandwidth = true;
             failedTeardownStep = "";
             if (isPrePrepareSuperseded()) {
@@ -3327,7 +3363,15 @@ class GeminiLiveAPI {
                 return;
             }
             failedTeardownStep = "_closeWebRtcManager";
-            this._closeWebRtcManager({
+            const closeWebRtcManagerFn = this._closeWebRtcManager;
+            if (isPrePrepareSuperseded()) {
+                cleanupSupersededOldWebSocket();
+                return;
+            }
+            if (typeof closeWebRtcManagerFn !== "function") {
+                throw new TypeError("_closeWebRtcManager is not a function");
+            }
+            closeWebRtcManagerFn.call(this, {
                 keepLocalMedia: true,
                 markClosed,
             });
@@ -3336,7 +3380,15 @@ class GeminiLiveAPI {
                 cleanupSupersededOldWebSocket();
                 return;
             }
-            this.setResumption(true, handle);
+            const setResumptionFn = this.setResumption;
+            if (isPrePrepareSuperseded()) {
+                cleanupSupersededOldWebSocket();
+                return;
+            }
+            if (typeof setResumptionFn !== "function") {
+                throw new TypeError("setResumption is not a function");
+            }
+            setResumptionFn.call(this, true, handle);
             if (isPrePrepareSuperseded()) {
                 cleanupSupersededOldWebSocket();
                 return;
@@ -3348,7 +3400,18 @@ class GeminiLiveAPI {
             }
             failedTeardownStep = "cancelPrepare";
             cancelBeforeOwn = getApiCounter(cancelPrepareCounts, this);
-            this.cancelPrepare();
+            const cancelPrepareFn = this.cancelPrepare;
+            if (
+                isPrePrepareSuperseded() ||
+                getApiCounter(cancelPrepareCounts, this) !== cancelBeforeOwn
+            ) {
+                cleanupSupersededOldWebSocket();
+                return;
+            }
+            if (typeof cancelPrepareFn !== "function") {
+                throw new TypeError("cancelPrepare is not a function");
+            }
+            cancelPrepareFn.call(this);
             cancelledPrepare = true;
             cancelAfterOwn = getApiCounter(cancelPrepareCounts, this);
             failedTeardownStep = "";
@@ -5778,18 +5841,37 @@ class GeminiLiveAPI {
             ? `models/${resolvedModel}`
             : `projects/${projectId}/locations/${location}/publishers/google/models/${resolvedModel}`;
 
-        const responseModalities = this._responseModalities();
+        /**
+         * @param {"_responseModalities" | "_buildGenerationConfig" | "_buildAvatarConfig" | "_buildToolsConfig" | "_buildSystemInstructionConfig" | "_buildSessionResumptionConfig" | "_buildRealtimeInputConfig" | "_buildProactivityConfig"} methodName
+         * @param {...unknown} args
+         * @returns {any}
+         */
+        const runSetupBuilder = (methodName, ...args) => {
+            const builder = /** @type {unknown} */ (this[methodName]);
+            if (isSetupSuperseded()) return undefined;
+            if (typeof builder !== "function") {
+                throw new TypeError(`${methodName} is not a function`);
+            }
+            return builder.call(this, ...args);
+        };
+
+        const responseModalities = runSetupBuilder("_responseModalities");
         if (isSetupSuperseded()) return;
         const enableS2ST = Boolean(this.enableS2ST);
+        if (isSetupSuperseded()) return;
+        const generationConfig = runSetupBuilder(
+            "_buildGenerationConfig",
+            responseModalities,
+            enableS2ST
+        );
         if (isSetupSuperseded()) return;
         const sessionSetupMessage = {
             setup: {
                 model: modelUri,
-                generation_config: this._buildGenerationConfig(responseModalities, enableS2ST),
+                generation_config: generationConfig,
             },
         };
-        if (isSetupSuperseded()) return;
-        const avatarConfig = this._buildAvatarConfig(responseModalities);
+        const avatarConfig = runSetupBuilder("_buildAvatarConfig", responseModalities);
         if (isSetupSuperseded()) return;
         if (avatarConfig && Object.keys(avatarConfig).length > 0) {
             sessionSetupMessage.setup.avatar_config = avatarConfig;
@@ -5835,19 +5917,6 @@ class GeminiLiveAPI {
                 };
             }
         }
-
-        /**
-         * @param {"_buildToolsConfig" | "_buildSystemInstructionConfig" | "_buildSessionResumptionConfig" | "_buildRealtimeInputConfig" | "_buildProactivityConfig"} methodName
-         * @returns {any}
-         */
-        const runSetupBuilder = (methodName) => {
-            const builder = /** @type {unknown} */ (this[methodName]);
-            if (isSetupSuperseded()) return undefined;
-            if (typeof builder !== "function") {
-                throw new TypeError(`${methodName} is not a function`);
-            }
-            return builder.call(this);
-        };
 
         const toolsConfig = runSetupBuilder("_buildToolsConfig");
         if (isSetupSuperseded()) return;

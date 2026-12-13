@@ -27631,3 +27631,285 @@ test("sendInitialSetupMessages() re-checks WeakMap ownership after and between c
         assert.equal(sent.length, 0);
     }
 });
+
+test("connect() and resume() re-check WeakMap ownership after pre-prepare method getters", async () => {
+    const makeHarness = () => {
+        const clearedTimeouts = [];
+        const clearedIntervals = [];
+        const fetchCalls = [];
+        class FakeWS {
+            static OPEN = 1;
+            static CONNECTING = 0;
+            constructor() {
+                this.readyState = FakeWS.OPEN;
+                this.closedWith = [];
+            }
+            send() {}
+            close(code) {
+                this.closedWith.push(code);
+            }
+        }
+        const ctx = loadScript("gemini-live-api.js", ["GeminiLiveAPI"], {
+            console: { log() {}, warn() {}, error() {} },
+            performance: { now: () => 1000 },
+            setTimeout: () => 1,
+            clearTimeout: (id) => clearedTimeouts.push(id),
+            setInterval: () => 2,
+            clearInterval: (id) => clearedIntervals.push(id),
+            WebSocket: FakeWS,
+            fetch: (...args) => {
+                fetchCalls.push(args);
+                return Promise.resolve({ ok: true, json: () => Promise.resolve({}) });
+            },
+        });
+        return { ctx, FakeWS, clearedTimeouts, clearedIntervals, fetchCalls };
+    };
+
+    // 1. connect(): re-entrant disconnect() or direct counter bump in cancelPrepare / _teardownSession
+    //    getters skips invoking the returned function, skips prepare(), and reports no error.
+    for (const prop of ["cancelPrepare", "_teardownSession"]) {
+        for (const action of ["disconnect", "self"]) {
+            for (const shouldThrow of [false, true]) {
+                if (action === "self" && shouldThrow) continue;
+                const { ctx, FakeWS } = makeHarness();
+                const api = new ctx.GeminiLiveAPI("ws://x/ws", "/api/control", "/api/post_endpoint");
+                const oldWs = new FakeWS();
+                api.webSocket = oldWs;
+                const errors = [];
+                let prepareCalls = 0;
+                api.onErrorMessage = (msg) => errors.push(msg);
+                api.prepare = async () => {
+                    prepareCalls++;
+                    return true;
+                };
+                let reentered = false;
+                let staleCalls = 0;
+                Object.defineProperty(api, prop, {
+                    configurable: true,
+                    get() {
+                        if (!reentered) {
+                            reentered = true;
+                            if (action === "disconnect") {
+                                api.disconnect();
+                            } else {
+                                ctx.GeminiLiveAPI.prototype[prop].call(api);
+                            }
+                            if (shouldThrow) throw new Error(`${prop} superseded boom`);
+                            return () => {
+                                staleCalls++;
+                            };
+                        }
+                        return ctx.GeminiLiveAPI.prototype[prop];
+                    },
+                });
+                await assert.doesNotReject(() => api.connect(), `connect/${prop}/${action}/${shouldThrow}`);
+                assert.equal(reentered, true, `connect/${prop}/${action}/${shouldThrow}: reentered`);
+                assert.equal(staleCalls, 0, `connect/${prop}/${action}/${shouldThrow}: stale call skipped`);
+                assert.equal(prepareCalls, 0, `connect/${prop}/${action}/${shouldThrow}: prepare skipped`);
+                assert.deepEqual(errors, [], `connect/${prop}/${action}/${shouldThrow}: no error reported`);
+            }
+        }
+    }
+
+    // 2. connect() control: non-function or throwing getter without superseding still runs
+    //    prototype fallback teardown and reports an error without re-reading the getter.
+    for (const prop of ["cancelPrepare", "_teardownSession"]) {
+        for (const mode of ["null", "throw"]) {
+            const { ctx, FakeWS, clearedTimeouts } = makeHarness();
+            const api = new ctx.GeminiLiveAPI("ws://x/ws", "/api/control", "/api/post_endpoint");
+            const oldWs = new FakeWS();
+            api.webSocket = oldWs;
+            api.setupTimer = 42;
+            const controller = new AbortController();
+            api.prepareController = controller;
+            const errors = [];
+            api.onErrorMessage = (msg) => errors.push(msg);
+            let reads = 0;
+            Object.defineProperty(api, prop, {
+                configurable: true,
+                get() {
+                    reads++;
+                    if (mode === "throw") throw new Error(`${prop} getter boom`);
+                    return null;
+                },
+            });
+            await assert.doesNotReject(() => api.connect(), `connect-ctrl/${prop}/${mode}`);
+            assert.equal(reads, 1, `connect-ctrl/${prop}/${mode}: getter read once`);
+            assert.equal(controller.signal.aborted, true, `connect-ctrl/${prop}/${mode}: prepare aborted`);
+            assert.ok(clearedTimeouts.includes(42), `connect-ctrl/${prop}/${mode}: setup timer cleared`);
+            assert.deepEqual(oldWs.closedWith, [1000], `connect-ctrl/${prop}/${mode}: old WS closed`);
+            assert.equal(errors.length, 1, `connect-ctrl/${prop}/${mode}: error reported`);
+            assert.match(errors[0], /^Could not start the connection:/, `connect-ctrl/${prop}/${mode}`);
+        }
+    }
+
+    // 3. resume(): re-entrant disconnect() inside clearSetupTimer, stopUpdateBandwidthUsage,
+    //    _closeWebRtcManager, setResumption, and cancelPrepare getters (plus direct cancelPrepare()
+    //    inside cancelPrepare getter) skips invoking the returned function and skips prepare().
+    const resumeMethods = [
+        "clearSetupTimer",
+        "stopUpdateBandwidthUsage",
+        "_closeWebRtcManager",
+        "setResumption",
+        "cancelPrepare",
+    ];
+    for (const prop of resumeMethods) {
+        const actions = prop === "cancelPrepare" ? ["disconnect", "self"] : ["disconnect"];
+        for (const action of actions) {
+            const { ctx, FakeWS } = makeHarness();
+            const api = new ctx.GeminiLiveAPI("ws://x/ws", "/api/control", "/api/post_endpoint");
+            const oldWs = new FakeWS();
+            api.webSocket = oldWs;
+            const errors = [];
+            let prepareCalls = 0;
+            api.onErrorMessage = (msg) => errors.push(msg);
+            api.prepare = async () => {
+                prepareCalls++;
+                return true;
+            };
+            let reentered = false;
+            let staleCalls = 0;
+            Object.defineProperty(api, prop, {
+                configurable: true,
+                get() {
+                    if (!reentered) {
+                        reentered = true;
+                        if (action === "disconnect") {
+                            api.disconnect();
+                        } else {
+                            ctx.GeminiLiveAPI.prototype.cancelPrepare.call(api);
+                        }
+                        return () => {
+                            staleCalls++;
+                        };
+                    }
+                    return ctx.GeminiLiveAPI.prototype[prop];
+                },
+            });
+            await assert.doesNotReject(() => api.resume("h-1"), `resume/${prop}/${action}`);
+            assert.equal(reentered, true, `resume/${prop}/${action}: reentered`);
+            assert.equal(staleCalls, 0, `resume/${prop}/${action}: stale call skipped`);
+            assert.equal(prepareCalls, 0, `resume/${prop}/${action}: prepare skipped`);
+            assert.deepEqual(oldWs.closedWith, [1000], `resume/${prop}/${action}: old WS closed`);
+            assert.deepEqual(errors, [], `resume/${prop}/${action}: no error reported`);
+        }
+    }
+
+    // 4. resume() control: non-function setResumption without superseding still cleans up,
+    //    releases WebRTC local media, reports, and rejects with TypeError.
+    {
+        const { ctx, FakeWS, clearedTimeouts } = makeHarness();
+        const api = new ctx.GeminiLiveAPI("ws://x/ws", "/api/control", "/api/post_endpoint");
+        const oldWs = new FakeWS();
+        api.webSocket = oldWs;
+        api.setupTimer = 77;
+        api.transportMode = "webrtc";
+        const rtcCloses = [];
+        api.webRtcManager = { close: (opts) => rtcCloses.push(opts) };
+        const errors = [];
+        api.onErrorMessage = (msg) => errors.push(msg);
+        api.setResumption = null;
+        await assert.rejects(() => api.resume("h-2"), {
+            name: "TypeError",
+            message: /setResumption is not a function/,
+        });
+        assert.ok(clearedTimeouts.includes(77));
+        assert.deepEqual(JSON.parse(JSON.stringify(rtcCloses)), [
+            { keepLocalMedia: true, markClosed: true },
+            { markClosed: true },
+        ]);
+        assert.deepEqual(oldWs.closedWith, [1000]);
+        assert.equal(errors.length, 1);
+        assert.match(errors[0], /^Could not resume the session:/);
+    }
+});
+
+test("sendInitialSetupMessages() re-checks WeakMap ownership after early builder getters", async () => {
+    const earlyBuilders = ["_responseModalities", "_buildGenerationConfig", "_buildAvatarConfig"];
+    const makeApi = () => {
+        const sent = [];
+        const ctx = loadScript("gemini-live-api.js", ["GeminiLiveAPI"], {
+            WebSocket: { OPEN: 1 },
+            clearTimeout() {},
+            clearInterval() {},
+            console: { log() {}, warn() {}, error() {} },
+        });
+        const api = new ctx.GeminiLiveAPI("ws://x/ws", "/api/control", "/api/post_endpoint");
+        api.webSocket = { readyState: 1, send: (m) => sent.push(m), close() {} };
+        return { ctx, api, sent };
+    };
+
+    // 1. Re-entrant disconnect() inside each early builder getter skips invoking that builder,
+    //    all subsequent builders, and sendMessage().
+    for (let i = 0; i < earlyBuilders.length; i++) {
+        const name = earlyBuilders[i];
+        const { ctx, api, sent } = makeApi();
+        let reentered = false;
+        let staleSelfCalls = 0;
+        let subsequentCalls = 0;
+        Object.defineProperty(api, name, {
+            configurable: true,
+            get() {
+                if (!reentered) {
+                    reentered = true;
+                    api.disconnect();
+                    return (...args) => {
+                        staleSelfCalls++;
+                        return ctx.GeminiLiveAPI.prototype[name].apply(api, args);
+                    };
+                }
+                return ctx.GeminiLiveAPI.prototype[name];
+            },
+        });
+        for (let j = i + 1; j < earlyBuilders.length; j++) {
+            api[earlyBuilders[j]] = () => {
+                subsequentCalls++;
+                return null;
+            };
+        }
+        api._buildToolsConfig = () => {
+            subsequentCalls++;
+            return null;
+        };
+        await api.sendInitialSetupMessages();
+        assert.equal(reentered, true, `getter/${name}: reentered`);
+        assert.equal(staleSelfCalls, 0, `getter/${name}: stale builder not called`);
+        assert.equal(subsequentCalls, 0, `getter/${name}: subsequent builders not called`);
+        assert.equal(sent.length, 0, `getter/${name}: setup not sent`);
+    }
+
+    // 2. Re-entrant disconnect() inside each early builder body skips subsequent builders and sendMessage().
+    for (let i = 0; i < earlyBuilders.length; i++) {
+        const name = earlyBuilders[i];
+        const { ctx, api, sent } = makeApi();
+        let subsequentCalls = 0;
+        api[name] = (...args) => {
+            api.disconnect();
+            return ctx.GeminiLiveAPI.prototype[name].apply(api, args);
+        };
+        for (let j = i + 1; j < earlyBuilders.length; j++) {
+            api[earlyBuilders[j]] = () => {
+                subsequentCalls++;
+                return null;
+            };
+        }
+        api._buildToolsConfig = () => {
+            subsequentCalls++;
+            return null;
+        };
+        await api.sendInitialSetupMessages();
+        assert.equal(subsequentCalls, 0, `body/${name}: subsequent builders not called`);
+        assert.equal(sent.length, 0, `body/${name}: setup not sent`);
+    }
+
+    // 3. Control: non-function override without superseding rejects with TypeError.
+    for (const name of earlyBuilders) {
+        const { api, sent } = makeApi();
+        api[name] = "not-a-function";
+        await assert.rejects(() => api.sendInitialSetupMessages(), {
+            name: "TypeError",
+            message: new RegExp(`${name} is not a function`),
+        });
+        assert.equal(sent.length, 0, `ctrl/${name}: setup not sent`);
+    }
+});
