@@ -175,6 +175,93 @@ function setOwnedText(ui, id, text, isCallerOwned) {
     }
 }
 
+/**
+ * Rebuilds a button's icon and label unless superseded by a re-entrant update
+ * on the same ID or element, or by an optional caller ownership predicate.
+ * @param {typeof AppUI} ui
+ * @param {string} id
+ * @param {string} iconName
+ * @param {string} text
+ * @param {(() => boolean) | undefined} [isCallerOwned]
+ */
+function setOwnedButtonWithIcon(ui, id, iconName, text, isCallerOwned) {
+    const gen = ++buttonWithIconCounter;
+    activeButtonWithIconById.set(id, gen);
+    try {
+        if (isCallerOwned && !isCallerOwned()) return;
+        const button = ui.getElement(id);
+        if (!button || activeButtonWithIconById.get(id) !== gen || (isCallerOwned && !isCallerOwned())) {
+            return;
+        }
+        const trackButton = typeof button === "object" || typeof button === "function";
+        if (trackButton) buttonWithIconGenerationByElement.set(button, gen);
+        const isStillOwned = () =>
+            activeButtonWithIconById.get(id) === gen &&
+            (!trackButton || buttonWithIconGenerationByElement.get(button) === gen) &&
+            (!isCallerOwned || isCallerOwned());
+        try {
+            const label = text == null ? "" : String(text);
+            if (!isStillOwned()) return;
+            const replaceChildren = button.replaceChildren;
+            if (!isStillOwned()) return;
+            if (typeof replaceChildren === "function") {
+                replaceChildren.call(button); // Safe DOM construction
+                if (!isStillOwned()) return;
+            }
+            const appendChild = button.appendChild;
+            if (!isStillOwned()) return;
+            const doc = typeof appendChild === "function" ? globalThis.document : null;
+            if (!isStillOwned()) return;
+            const createTextNode = doc ? doc.createTextNode : null;
+            if (!isStillOwned()) return;
+            if (typeof appendChild !== "function" || !doc || typeof createTextNode !== "function") {
+                button.textContent = label;
+                return;
+            }
+            if (iconName) {
+                try {
+                    const createElement = doc.createElement;
+                    if (!isStillOwned()) return;
+                    if (typeof createElement === "function") {
+                        const span = createElement.call(doc, "span");
+                        if (!isStillOwned()) return;
+                        if (span) {
+                            span.className = "material-icons";
+                            if (!isStillOwned()) return;
+                            const setAttribute = span.setAttribute;
+                            if (!isStillOwned()) return;
+                            if (typeof setAttribute === "function") {
+                                setAttribute.call(span, "aria-hidden", "true"); // The ligature name isn't a label.
+                                if (!isStillOwned()) return;
+                            }
+                            const iconLabel = String(iconName);
+                            if (!isStillOwned()) return;
+                            span.textContent = iconLabel;
+                            if (!isStillOwned()) return;
+                            appendChild.call(button, span);
+                            if (!isStillOwned()) return;
+                        }
+                    }
+                } catch (error) {
+                    if (!isStillOwned()) return;
+                    console.error(`Failed to render icon for #${id}:`, error);
+                }
+            }
+            if (!isStillOwned()) return;
+            const textNode = createTextNode.call(doc, " " + label);
+            if (!isStillOwned()) return;
+            appendChild.call(button, textNode);
+        } catch (error) {
+            if (!isStillOwned()) return;
+            console.error(`Failed to update button #${id}:`, error);
+        }
+    } finally {
+        if (activeButtonWithIconById.get(id) === gen) {
+            activeButtonWithIconById.delete(id);
+        }
+    }
+}
+
 const AppUI = {
     getElement(id) {
         try {
@@ -302,78 +389,14 @@ const AppUI = {
             console.error("Failed to show modal dialog:", error);
         }
     },
-    setButtonWithIcon(id, iconName, text) {
-        const gen = ++buttonWithIconCounter;
-        activeButtonWithIconById.set(id, gen);
-        try {
-            const button = this.getElement(id);
-            if (!button || activeButtonWithIconById.get(id) !== gen) return;
-            const trackButton = typeof button === "object" || typeof button === "function";
-            if (trackButton) buttonWithIconGenerationByElement.set(button, gen);
-            const isStillOwned = () =>
-                activeButtonWithIconById.get(id) === gen &&
-                (!trackButton || buttonWithIconGenerationByElement.get(button) === gen);
-            try {
-                const label = text == null ? "" : String(text);
-                if (!isStillOwned()) return;
-                const replaceChildren = button.replaceChildren;
-                if (!isStillOwned()) return;
-                if (typeof replaceChildren === "function") {
-                    replaceChildren.call(button); // Safe DOM construction
-                    if (!isStillOwned()) return;
-                }
-                const appendChild = button.appendChild;
-                if (!isStillOwned()) return;
-                const doc = typeof appendChild === "function" ? globalThis.document : null;
-                if (!isStillOwned()) return;
-                const createTextNode = doc ? doc.createTextNode : null;
-                if (!isStillOwned()) return;
-                if (typeof appendChild !== "function" || !doc || typeof createTextNode !== "function") {
-                    button.textContent = label;
-                    return;
-                }
-                if (iconName) {
-                    try {
-                        const createElement = doc.createElement;
-                        if (!isStillOwned()) return;
-                        if (typeof createElement === "function") {
-                            const span = createElement.call(doc, "span");
-                            if (!isStillOwned()) return;
-                            if (span) {
-                                span.className = "material-icons";
-                                if (!isStillOwned()) return;
-                                const setAttribute = span.setAttribute;
-                                if (!isStillOwned()) return;
-                                if (typeof setAttribute === "function") {
-                                    setAttribute.call(span, "aria-hidden", "true"); // The ligature name isn't a label.
-                                    if (!isStillOwned()) return;
-                                }
-                                const iconLabel = String(iconName);
-                                if (!isStillOwned()) return;
-                                span.textContent = iconLabel;
-                                if (!isStillOwned()) return;
-                                appendChild.call(button, span);
-                                if (!isStillOwned()) return;
-                            }
-                        }
-                    } catch (error) {
-                        if (!isStillOwned()) return;
-                        console.error(`Failed to render icon for #${id}:`, error);
-                    }
-                }
-                if (!isStillOwned()) return;
-                const textNode = createTextNode.call(doc, " " + label);
-                if (!isStillOwned()) return;
-                appendChild.call(button, textNode);
-            } catch (error) {
-                if (!isStillOwned()) return;
-                console.error(`Failed to update button #${id}:`, error);
-            }
-        } finally {
-            if (activeButtonWithIconById.get(id) === gen) {
-                activeButtonWithIconById.delete(id);
-            }
-        }
+    /**
+     * @param {string} id
+     * @param {string} iconName
+     * @param {string} text
+     * @param {(() => boolean) | undefined} [isCallerOwned]
+     */
+    setButtonWithIcon(id, iconName, text, isCallerOwned) {
+        setOwnedButtonWithIcon(this, id, iconName, text, isCallerOwned);
     },
 };
 
@@ -521,9 +544,9 @@ function initApplicationManagers() {
                 });
             }
             if (!isSameSession()) return;
-            AppUI.setText("active-transport", "WebSocket");
+            setOwnedText(AppUI, "active-transport", "WebSocket", isSameSession);
             if (!isSameSession()) return;
-            AppUI.setText("webrtc-state", "n/a");
+            setOwnedText(AppUI, "webrtc-state", "n/a", isSameSession);
             if (!isSameSession()) return;
             runCleanupStep("report transport fallback in chat", () =>
                 newSystemMessage("This endpoint didn't accept WebRTC, so media uses the WebSocket.")
@@ -2742,7 +2765,7 @@ function handleReceiveResponse(messageResponse) {
                 newSystemMessage(`Setup complete: ${model} on ${endPoint} over ${transport}${session}.`)
             );
             if (!isSameSession()) break;
-            AppUI.setText("server-session-id", sessionId || "--");
+            setOwnedText(AppUI, "server-session-id", sessionId || "--", isSameSession);
             if (!isSameSession()) break;
             startConnectionTimer();
             break;
@@ -3346,9 +3369,11 @@ function startConnectionTimer() {
         }
         const elapsedMs = Number.isFinite(startedAt) && Number.isFinite(now) ? now - startedAt : NaN;
         const seconds = Number.isFinite(elapsedMs) ? Math.max(0, Math.floor(elapsedMs / 1000)) : 0;
-        AppUI.setText(
+        setOwnedText(
+            AppUI,
             "connection-age",
-            `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, "0")}`
+            `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, "0")}`,
+            isCurrent
         );
     };
     tick();
@@ -3459,7 +3484,7 @@ async function handleSessionResumptionReconnect() {
         // starts at its SETUP COMPLETE.
         stopConnectionTimer();
         if (!isSessionUnended()) return;
-        AppUI.setText("connection-age", "--");
+        setOwnedText(AppUI, "connection-age", "--", isSessionUnended);
         if (!isSessionUnended()) return;
         closeTranscriptLine("input");
         if (!isSessionUnended()) return;
@@ -3722,8 +3747,11 @@ async function simulateFunctionResponse(funcCall, sessionId, webSocket, call) {
             reason === "timeout"
                 ? `the simulator didn't answer within ${FUNCTION_RESPONSE_TIMEOUT_MS / 1000} s`
                 : errorReason(error);
+        if (readCancelState(activeSignal).cancelled) {
+            return null;
+        }
         const funcName = readProp(funcCall, "name");
-        if (abortFunctionCallsCount !== startAbortCount || endSessionCount !== startEndCount) {
+        if (readCancelState(activeSignal).cancelled) {
             return null;
         }
         console.error(`Simulating ${funcName} failed:`, error);
@@ -3735,19 +3763,21 @@ async function simulateFunctionResponse(funcCall, sessionId, webSocket, call) {
                 sameSession =
                     currentApi.webSocket === webSocket &&
                     currentApi.sessionId === sessionId &&
-                    abortFunctionCallsCount === startAbortCount &&
-                    endSessionCount === startEndCount;
+                    !readCancelState(activeSignal).cancelled;
             } catch (sessionError) {
                 console.error("Failed to verify function call session state:", sessionError);
             }
         }
-        if (abortFunctionCallsCount !== startAbortCount || endSessionCount !== startEndCount) {
+        if (readCancelState(activeSignal).cancelled) {
             return null;
         }
         if (sameSession) {
             runCleanupStep("report function error in chat", () =>
                 newErrorMessage(`Function ${funcName} failed: ${message}`)
             );
+            if (readCancelState(activeSignal).cancelled) {
+                return null;
+            }
         }
         // Answer anyway: with BLOCKING tools the model waits for a response.
         return { error: message };
@@ -5235,19 +5265,15 @@ async function turnBtnClick() {
         const turnStateGen = ++userTurnStateGeneration;
         setAppState("userTurnActive", true);
         activityStarted = false;
-        if (
-            endSessionCount !== sessionAtStart ||
-            AppStateAttemptCounts.turnAttempt !== attemptCount ||
-            userTurnStateGeneration !== turnStateGen
-        ) {
+        const isTurnTextOwned = () =>
+            endSessionCount === sessionAtStart &&
+            AppStateAttemptCounts.turnAttempt === attemptCount &&
+            userTurnStateGeneration === turnStateGen;
+        if (!isTurnTextOwned()) {
             return;
         }
-        AppUI.setText("turnBtn", "Done speaking");
-        if (
-            endSessionCount !== sessionAtStart ||
-            AppStateAttemptCounts.turnAttempt !== attemptCount ||
-            userTurnStateGeneration !== turnStateGen
-        ) {
+        setOwnedText(AppUI, "turnBtn", "Done speaking", isTurnTextOwned);
+        if (!isTurnTextOwned()) {
             return;
         }
         markUserSpeechStart(); // Also over the model; the server's echo may lag.
@@ -6470,9 +6496,13 @@ function resetSessionResources(api) {
     if (!isCurrentSession()) return;
     runCleanupStep("stopConnectionTimer", () => stopConnectionTimer());
     if (!isCurrentSession()) return;
-    runCleanupStep("reset connection-age", () => AppUI.setText("connection-age", "--"));
+    runCleanupStep("reset connection-age", () =>
+        setOwnedText(AppUI, "connection-age", "--", isCurrentSession)
+    );
     if (!isCurrentSession()) return;
-    runCleanupStep("hide turnBtnWrap", () => AppUI.setHidden("turnBtnWrap", true));
+    runCleanupStep("hide turnBtnWrap", () =>
+        setOwnedHidden(AppUI, "turnBtnWrap", true, isCurrentSession)
+    );
     if (!isCurrentSession()) return;
     // stopAudioInput() already cancelled any pending turn start.
     userTurnStateGeneration++;
@@ -6671,14 +6701,18 @@ function connectBtnClick() {
         }
         api.setTransportMode(transportMode);
         if (!isCurrentConnect()) return;
-        AppUI.setText(
+        setOwnedText(
+            AppUI,
             "active-transport",
-            transportMode === "webrtc" ? "WebRTC" : "WebSocket"
+            transportMode === "webrtc" ? "WebRTC" : "WebSocket",
+            isCurrentConnect
         );
         if (!isCurrentConnect()) return;
-        AppUI.setText(
+        setOwnedText(
+            AppUI,
             "webrtc-state",
-            transportMode === "webrtc" ? "negotiating" : "n/a"
+            transportMode === "webrtc" ? "negotiating" : "n/a",
+            isCurrentConnect
         );
         if (!isCurrentConnect()) return;
 
@@ -7229,7 +7263,7 @@ function resetRecordButton() {
     runCleanupStep("enable recordButton", () => setOwnedDisabled(AppUI, "recordButton", false, isStillOwned));
     if (!isStillOwned()) return;
     runCleanupStep("reset recordButton label", () =>
-        AppUI.setButtonWithIcon("recordButton", "mic", "Record reference voice")
+        AppUI.setButtonWithIcon("recordButton", "mic", "Record reference voice", isStillOwned)
     );
     if (!isStillOwned()) return;
     runCleanupStep("clear recordStatus", () => setOwnedText(AppUI, "recordStatus", "", isStillOwned));
@@ -7472,7 +7506,10 @@ async function handleRecordClick() {
                 }
             };
 
+            let onstopHandled = false;
             recorder.onstop = async () => {
+                if (onstopHandled) return;
+                onstopHandled = true;
                 // Release the microphone; otherwise the browser keeps showing
                 // it as in use.
                 if (cleanupTake) cleanupTake();
@@ -7532,19 +7569,45 @@ async function handleRecordClick() {
                     const modalGenBeforeAdd = modalStateChangeCount;
                     const modalOpenBeforeAdd = modalOpenAttemptCount;
                     const dialogGenBeforeAdd = showModalGeneration;
+                    const selectionGenBeforeAdd = brandedVoiceSelectionGeneration;
+                    const voiceCountBeforeAdd = AppStateAttemptCounts.voiceAttempt;
+                    const expectedVoiceCount = voiceCountBeforeAdd + 1;
+                    const expectedAddGen = addBrandedVoiceGeneration + 1;
                     if (!addBrandedVoice(voiceName, base64)) {
+                        if (
+                            abandoned() ||
+                            modalStateChangeCount !== modalGenBeforeAdd ||
+                            modalOpenAttemptCount !== modalOpenBeforeAdd ||
+                            showModalGeneration !== dialogGenBeforeAdd ||
+                            addBrandedVoiceGeneration !== expectedAddGen ||
+                            brandedVoiceSelectionGeneration !== selectionGenBeforeAdd ||
+                            AppStateAttemptCounts.voiceAttempt !== voiceCountBeforeAdd
+                        ) {
+                            return;
+                        }
                         throw new Error("the voice menu is unavailable.");
                     }
+                    const voiceBump = AppStateAttemptLastBumped.voiceAttempt;
+                    const postVoiceRecord =
+                        voiceBump && voiceBump.count === expectedVoiceCount
+                            ? voiceBump
+                            : { count: expectedVoiceCount, attempt: undefined };
+                    const isVoiceSelectionOwned = () =>
+                        addBrandedVoiceGeneration === expectedAddGen &&
+                        lastSelectedBrandedVoiceGen === expectedAddGen &&
+                        brandedVoiceSelectionGeneration === selectionGenBeforeAdd + 1 &&
+                        !isAttemptRecordSuperseded("voiceAttempt", postVoiceRecord);
                     if (
                         abandoned() ||
                         modalStateChangeCount !== modalGenBeforeAdd ||
                         modalOpenAttemptCount !== modalOpenBeforeAdd ||
-                        showModalGeneration !== dialogGenBeforeAdd
+                        showModalGeneration !== dialogGenBeforeAdd ||
+                        !isVoiceSelectionOwned()
                     ) {
                         return;
                     }
                     // Close first, so the message dialog returns focus to the page.
-                    if (!closeModal()) return;
+                    if (!closeModal() || !isVoiceSelectionOwned()) return;
                     AppUI.showModal(
                         (reachedLimit ? `Recording stopped at the ${formatMinutes(MAX_VOICE_SAMPLE_S)} limit. ` : "") +
                         micStopped +
@@ -7611,8 +7674,14 @@ async function handleRecordClick() {
             }
             if (!isTakeStillRecording()) return;
 
-            recordButtonUiGeneration++;
-            AppUI.setButtonWithIcon("recordButton", "stop", "Stop Recording");
+            const recordingUiGen = ++recordButtonUiGeneration;
+            const isRecordingUiOwned = () =>
+                recordButtonUiGeneration === recordingUiGen &&
+                recordingStopCount === stopCountAtStart &&
+                !isTakeSuperseded() &&
+                !cleanedUp &&
+                isTakeStillRecording();
+            AppUI.setButtonWithIcon("recordButton", "stop", "Stop Recording", isRecordingUiOwned);
             if (recordingStopCount !== stopCountAtStart) return;
             if (isTakeSuperseded() || cleanedUp) {
                 if (isCurrentTake()) {
@@ -7621,12 +7690,7 @@ async function handleRecordClick() {
                 abortSupersededTake();
                 return;
             }
-            if (!isTakeStillRecording()) return;
-            const isRecordingUiOwned = () =>
-                recordingStopCount === stopCountAtStart &&
-                !isTakeSuperseded() &&
-                !cleanedUp &&
-                isTakeStillRecording();
+            if (!isRecordingUiOwned()) return;
             setOwnedText(
                 AppUI,
                 "recordStatus",
@@ -7691,6 +7755,8 @@ function stopRecording() {
     const takeTokenAtStart = recordingTakeToken;
     const abandonCountAtStart = recordingAbandonCount;
     const modalGenAtStart = modalStateChangeCount;
+    const modalOpenAtStart = modalOpenAttemptCount;
+    const dialogGenAtStart = showModalGeneration;
     let expectedStopCount = recordingStopCount;
     const attemptCountAtStart = AppStateAttemptCounts.recordingAttempt;
     const attemptReadAtStart = tryReadProp(AppState, "recordingAttempt");
@@ -7847,11 +7913,16 @@ function stopRecording() {
         });
     }
     if (!isSameTakeAfterBump() || isRecorderReplaced()) return;
+    const isErrorModalSuperseded = () =>
+        !isSameTakeAfterBump() ||
+        isRecorderReplaced() ||
+        modalOpenAttemptCount !== modalOpenAtStart ||
+        showModalGeneration !== dialogGenAtStart;
     resetRecordButton();
-    if (!isSameTakeAfterBump() || isRecorderReplaced()) return;
+    if (isErrorModalSuperseded()) return;
     if (shouldReport) {
         const reason = errorReason(error);
-        if (!isSameTakeAfterBump() || isRecorderReplaced()) return;
+        if (isErrorModalSuperseded()) return;
         AppUI.showModal(`Could not stop recording: ${reason}`);
     }
 }
@@ -7887,7 +7958,7 @@ function showRecordingProcessing(skipClearIsRecording = false) {
     );
     if (!isStillOwned()) return;
     runCleanupStep("set processing recordButton label", () =>
-        AppUI.setButtonWithIcon("recordButton", "hourglass_empty", "Processing...")
+        AppUI.setButtonWithIcon("recordButton", "hourglass_empty", "Processing...", isStillOwned)
     );
 }
 

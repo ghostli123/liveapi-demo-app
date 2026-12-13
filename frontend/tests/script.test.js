@@ -39661,3 +39661,480 @@ test("handleRecordClick() recorder.onstop and catch re-check ownership across cl
         );
     }
 });
+
+test("handleRecordClick(), showRecordingProcessing(), resetRecordButton(), and stopRecording() guard voice selection, setButtonWithIcon ownership, and modal supersession", async () => {
+    const settle = () => new Promise((r) => setTimeout(r, 0));
+    const fakeTrack = () => ({
+        kind: "audio",
+        readyState: "live",
+        stop() {
+            this.readyState = "ended";
+        },
+    });
+    const makeOfflineCtx = (durationS) =>
+        class FakeOfflineAudioContext {
+            constructor(c, l, sr) {
+                this.length = l;
+                this.sampleRate = sr;
+                this.destination = {};
+            }
+            async decodeAudioData() {
+                const len = Math.max(1, Math.floor(24000 * durationS));
+                return {
+                    duration: durationS,
+                    numberOfChannels: 1,
+                    length: len,
+                    sampleRate: 24000,
+                    getChannelData: () => new Float32Array(len),
+                };
+            }
+            createBufferSource() {
+                return { buffer: null, connect() {}, start() {} };
+            }
+            async startRendering() {
+                const len = Math.max(1, Math.floor(24000 * durationS));
+                return {
+                    numberOfChannels: 1,
+                    length: len,
+                    sampleRate: 24000,
+                    getChannelData: () => new Float32Array(len),
+                };
+            }
+        };
+    class FakeFileReader {
+        readAsDataURL() {
+            this.result = "data:audio/wav;base64,UklGRg==";
+            this.onload?.();
+        }
+    }
+    const trackChildren = (el, doc) => {
+        el.children = [];
+        el.replaceChildren = (...nodes) => {
+            el.children = [...nodes];
+        };
+        el.appendChild = (node) => {
+            el.children.push(node);
+            return node;
+        };
+        doc.createTextNode = (text) => ({ textContent: String(text) });
+        return el;
+    };
+    const buttonText = (btn) => btn.children.map((c) => c.textContent || "").join("");
+
+    // 1. 708-F1: recorder.onstop does not close #brandedVoiceModal or claim the voice was selected
+    //    when a re-entrant selectBrandedVoice("") supersedes addBrandedVoice(), and ignores duplicate onstop calls.
+    {
+        let activeRecorder = null;
+        class FakeRecorder {
+            constructor(stream) {
+                this.stream = stream;
+                this.mimeType = "audio/webm";
+                activeRecorder = this;
+            }
+            start() {}
+            stop() {
+                queueMicrotask(() => this.onstop?.());
+            }
+        }
+        let nowMs = 1000;
+        const app = loadApp({
+            MediaRecorder: FakeRecorder,
+            OfflineAudioContext: makeOfflineCtx(12),
+            FileReader: FakeFileReader,
+            performance: { now: () => nowMs },
+            navigator: {
+                mediaDevices: {
+                    getUserMedia: async () => ({ getTracks: () => [fakeTrack()] }),
+                },
+            },
+            setTimeout: () => 1,
+            clearTimeout() {},
+        });
+        app.context.openModal();
+        app.element("newVoiceName").value = "SupersededVoice";
+        await app.context.handleRecordClick();
+        activeRecorder.ondataavailable({ data: { size: 64 } });
+
+        const dropdown = app.element("voice-dropdown");
+        let triggeredSelect = false;
+        Object.defineProperty(dropdown, "value", {
+            configurable: true,
+            get: () => "",
+            set() {
+                if (!triggeredSelect) {
+                    triggeredSelect = true;
+                    app.context.selectBrandedVoice("");
+                }
+            },
+        });
+
+        let dialogShows = 0;
+        app.element("dialog").show = () => {
+            dialogShows++;
+        };
+        nowMs = 15000;
+        app.context.stopRecording();
+        await settle();
+        await settle();
+        await activeRecorder.onstop();
+
+        assert.equal(triggeredSelect, true);
+        assert.equal(app.context.isModalOpen(), true);
+        assert.equal(dialogShows, 0);
+        assert.equal(app.element("dialogMessage").textContent, undefined);
+    }
+
+    // 2. 708-F2a: handleRecordClick() setButtonWithIcon('recordButton', 'stop', 'Stop Recording')
+    //    aborts when closeModal() runs during DOM construction inside setButtonWithIcon().
+    {
+        class FakeRecorder {
+            constructor(stream) {
+                this.stream = stream;
+                this.mimeType = "audio/webm";
+            }
+            start() {}
+            stop() {}
+        }
+        const app = loadApp({
+            MediaRecorder: FakeRecorder,
+            performance: { now: () => 1000 },
+            navigator: {
+                mediaDevices: {
+                    getUserMedia: async () => ({ getTracks: () => [fakeTrack()] }),
+                },
+            },
+            setTimeout: () => 1,
+            clearTimeout() {},
+        });
+        const btn = trackChildren(app.element("recordButton"), app.document);
+        app.context.openModal();
+        app.element("newVoiceName").value = "AbandonedDuringIcon";
+        const origCreateElement = app.document.createElement;
+        let closedDuringCreate = false;
+        app.document.createElement = function (tag) {
+            if (tag === "span" && !closedDuringCreate && app.context.AppState.isRecording) {
+                closedDuringCreate = true;
+                app.context.closeModal();
+            }
+            return origCreateElement.call(this, tag);
+        };
+
+        await app.context.handleRecordClick();
+        assert.equal(closedDuringCreate, true);
+        assert.notEqual(buttonText(btn), "stop Stop Recording");
+        assert.equal(app.context.isModalOpen(), false);
+    }
+
+    // 3. 708-F2b: showRecordingProcessing() and resetRecordButton() abort setButtonWithIcon()
+    //    when closeModal() / abandonActiveRecording() runs during DOM construction.
+    {
+        class FakeRecorder {
+            constructor(stream) {
+                this.stream = stream;
+                this.mimeType = "audio/webm";
+            }
+            start() {}
+            stop() {}
+        }
+        const app = loadApp({
+            MediaRecorder: FakeRecorder,
+            performance: { now: () => 1000 },
+            navigator: {
+                mediaDevices: {
+                    getUserMedia: async () => ({ getTracks: () => [fakeTrack()] }),
+                },
+            },
+            setTimeout: () => 1,
+            clearTimeout() {},
+        });
+        const btn = trackChildren(app.element("recordButton"), app.document);
+        app.context.openModal();
+        app.element("newVoiceName").value = "AbandonedDuringProcessing";
+        await app.context.handleRecordClick();
+
+        const origCreateElement = app.document.createElement;
+        let closedDuringCreate = false;
+        app.document.createElement = function (tag) {
+            if (tag === "span" && !closedDuringCreate) {
+                closedDuringCreate = true;
+                app.context.closeModal();
+            }
+            return origCreateElement.call(this, tag);
+        };
+
+        app.context.showRecordingProcessing();
+        assert.equal(closedDuringCreate, true);
+        assert.notEqual(buttonText(btn), "hourglass_empty Processing...");
+
+        // Also verify resetRecordButton() honors abandonActiveRecording() during createElement().
+        app.document.createElement = origCreateElement;
+        app.context.showRecordingProcessing();
+        let abandonedDuringReset = false;
+        app.document.createElement = function (tag) {
+            if (tag === "span" && !abandonedDuringReset) {
+                abandonedDuringReset = true;
+                app.context.abandonActiveRecording();
+            }
+            return origCreateElement.call(this, tag);
+        };
+        app.context.resetRecordButton();
+        assert.equal(abandonedDuringReset, true);
+        assert.notEqual(buttonText(btn), "mic Record reference voice");
+    }
+
+    // 4. 708-F3: stopRecording() does not overwrite a newer modal opened during errorReason(error)
+    //    or resetRecordButton().
+    for (const mode of ["errorReason", "resetRecordButton"]) {
+        let activeRecorder = null;
+        class FakeRecorder {
+            constructor(stream) {
+                this.stream = stream;
+                this.mimeType = "audio/webm";
+                activeRecorder = this;
+            }
+            start() {}
+            stop() {}
+        }
+        const app = loadApp({
+            MediaRecorder: FakeRecorder,
+            performance: { now: () => 1000 },
+            navigator: {
+                mediaDevices: {
+                    getUserMedia: async () => ({ getTracks: () => [fakeTrack()] }),
+                },
+            },
+            setTimeout: () => 1,
+            clearTimeout() {},
+        });
+        app.context.openModal();
+        app.element("newVoiceName").value = "ThrowStopGetterModal";
+        await app.context.handleRecordClick();
+
+        if (mode === "errorReason") {
+            activeRecorder.stop = () => {
+                const err = {};
+                Object.defineProperty(err, "message", {
+                    configurable: true,
+                    get() {
+                        app.context.AppUI.showModal("newer stop-getter notice");
+                        return "recorder stop failed";
+                    },
+                });
+                throw err;
+            };
+        } else {
+            activeRecorder.stop = () => {
+                throw new Error("recorder stop failed");
+            };
+            const statusEl = app.element("recordStatus");
+            let hooked = false;
+            Object.defineProperty(statusEl, "textContent", {
+                configurable: true,
+                get() {
+                    return this._t || "";
+                },
+                set(v) {
+                    this._t = v;
+                    if (!hooked && v === "") {
+                        hooked = true;
+                        app.context.AppUI.showModal("newer reset-button notice");
+                    }
+                },
+            });
+        }
+
+        app.context.stopRecording();
+        assert.equal(
+            app.element("dialogMessage").textContent,
+            mode === "errorReason" ? "newer stop-getter notice" : "newer reset-button notice"
+        );
+    }
+});
+
+test("simulateFunctionResponse(), connectBtnClick(), onTransportFallback(), SETUP COMPLETE, turnBtnClick(), and connection-age guard re-entrant ownership", async () => {
+    // 1. 708-F4: simulateFunctionResponse() catch does not post a chat error or return { error }
+    //    when errorReason(error) triggers cancelFunctionCalls([id]).
+    {
+        const { context, element } = loadSession({
+            AbortController,
+            setTimeout: () => 1,
+            clearTimeout() {},
+        });
+        const api = context.AppState.geminiLiveApi;
+        api.webSocket = { readyState: 1, send() {} };
+        api.sessionId = "sess-708-f4";
+        const chatLines = [];
+        element("text-chat").appendChild = (node) => {
+            chatLines.push(node);
+            return node;
+        };
+        const sentResponses = [];
+        api.sendMessage = (msg) => sentResponses.push(msg);
+        let cancelledInGetter = false;
+        api.sendPostRequest = () => {
+            const err = {};
+            Object.defineProperty(err, "message", {
+                configurable: true,
+                get() {
+                    cancelledInGetter = true;
+                    context.cancelFunctionCalls(["c1"]);
+                    return "cancelled mid-errorReason";
+                },
+            });
+            return Promise.reject(err);
+        };
+
+        await context.handleFunctionCallRequest([{ id: "c1", name: "lookup_fn", args: {} }]);
+        assert.equal(cancelledInGetter, true);
+        const errorLines = chatLines.filter((c) => String(c.className || "").includes("chat-error"));
+        assert.equal(errorLines.length, 0);
+        assert.equal(sentResponses.length, 0);
+    }
+
+    const makeConnectApp = () => {
+        const app = loadApp({
+            getAvatarVideoElement: () => null,
+            GeminiLiveAPI: class extends FakeGeminiLiveAPI {
+                constructor(...args) {
+                    super(...args);
+                    this.transportMode = "webrtc";
+                    this.disableDetection = false;
+                    return new Proxy(this, {
+                        get(target, prop) {
+                            if (prop in target) return target[prop];
+                            return () => {};
+                        },
+                    });
+                }
+                setTransportMode(mode) {
+                    this.transportMode = mode;
+                }
+            },
+        });
+        app.context.AppState.geminiLiveApi.disconnect = () => {
+            // Simulate G3RtcWebRtcManager.showState("closed") writing directly to #webrtc-state.
+            app.element("webrtc-state").textContent = "closed";
+        };
+        return app;
+    };
+
+    // 2. 708-F5a: connectBtnClick() #webrtc-state and #active-transport do not overwrite "closed"
+    //    when endSession() runs inside document.getElementById("webrtc-state").
+    {
+        const { context, element, document } = makeConnectApp();
+        const api = context.AppState.geminiLiveApi;
+        element("transportMode").value = "webrtc";
+        api.connect = () => new Promise(() => {});
+
+        const origGetById = document.getElementById;
+        let endedOnWebRtcState = false;
+        document.getElementById = function (id) {
+            const el = origGetById.call(this, id);
+            if (id === "webrtc-state" && !endedOnWebRtcState && !context.AppUI.isHidden("connecting")) {
+                endedOnWebRtcState = true;
+                context.endSession();
+            }
+            return el;
+        };
+
+        context.connectBtnClick();
+        assert.equal(endedOnWebRtcState, true);
+        assert.equal(element("webrtc-state").textContent, "closed");
+    }
+
+    // 3. 708-F5b: api.onTransportFallback() #webrtc-state does not overwrite "closed"
+    //    when endSession() runs inside document.getElementById("webrtc-state").
+    {
+        const { context, element, document } = makeConnectApp();
+        const api = context.AppState.geminiLiveApi;
+        element("transportMode").value = "webrtc";
+        api.connect = () => new Promise(() => {});
+        context.connectBtnClick();
+
+        const origGetById = document.getElementById;
+        let endedOnFallback = false;
+        document.getElementById = function (id) {
+            const el = origGetById.call(this, id);
+            if (id === "webrtc-state" && !endedOnFallback) {
+                endedOnFallback = true;
+                context.endSession();
+            }
+            return el;
+        };
+
+        api.onTransportFallback();
+        assert.equal(endedOnFallback, true);
+        assert.equal(element("webrtc-state").textContent, "closed");
+    }
+
+    // 4. 708-F5c: SETUP COMPLETE #server-session-id and turnBtnClick() #turnBtn honor ownership
+    //    when endSession() runs inside document.getElementById(...).
+    {
+        const { context, element, document } = loadSession();
+        const origGetById = document.getElementById;
+        let endedOnSessionId = false;
+        document.getElementById = function (id) {
+            const el = origGetById.call(this, id);
+            if (id === "server-session-id" && !endedOnSessionId) {
+                endedOnSessionId = true;
+                context.endSession();
+                el.textContent = "--";
+            }
+            return el;
+        };
+        context.handleReceiveResponse({ type: "SETUP COMPLETE", sessionId: "srv-stale-708" });
+        assert.equal(endedOnSessionId, true);
+        assert.equal(element("server-session-id").textContent, "--");
+    }
+    {
+        const { context, element, document } = loadSession();
+        const api = context.AppState.geminiLiveApi;
+        api.transportMode = "websocket";
+        api.isSetupComplete = true;
+        api.sendVoiceActivityMessage = () => true;
+        element("micBtn").hidden = false;
+        element("micOffBtn").hidden = true;
+        element("turnBtn").textContent = "Start speaking";
+
+        const origGetById = document.getElementById;
+        let endedOnTurnBtn = false;
+        document.getElementById = function (id) {
+            const el = origGetById.call(this, id);
+            if (id === "turnBtn" && !endedOnTurnBtn && context.AppState.userTurnActive) {
+                endedOnTurnBtn = true;
+                context.endSession();
+                el.textContent = "Start speaking";
+            }
+            return el;
+        };
+        await context.turnBtnClick();
+        assert.equal(endedOnTurnBtn, true);
+        assert.equal(element("turnBtn").textContent, "Start speaking");
+    }
+
+    // 5. 708-F5d: startConnectionTimer() #connection-age honors ownership when stopConnectionTimer()
+    //    runs inside document.getElementById("connection-age").
+    {
+        let nowMs = 1000;
+        const { context, element, document } = loadApp({
+            performance: { now: () => nowMs },
+            setInterval: () => 42,
+            clearInterval() {},
+        });
+        element("connection-age").textContent = "--";
+        const origGetById = document.getElementById;
+        let stoppedOnAge = false;
+        document.getElementById = function (id) {
+            const el = origGetById.call(this, id);
+            if (id === "connection-age" && !stoppedOnAge) {
+                stoppedOnAge = true;
+                context.stopConnectionTimer();
+                el.textContent = "stopped";
+            }
+            return el;
+        };
+        context.startConnectionTimer();
+        assert.equal(stoppedOnAge, true);
+        assert.equal(element("connection-age").textContent, "stopped");
+    }
+});
