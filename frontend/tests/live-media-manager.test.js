@@ -51528,3 +51528,221 @@ test("LiveFrameSource.newFrame() re-checks WeakMap ownership after frameData.the
         process.off("unhandledRejection", onUnhandled);
     }
 });
+
+test("G3RtcWebRtcManager.startMicrophone() and attachVideoStream() suppress stale rejections when generation getters stop, detach, or supersede and throw", async () => {
+    // 1. startMicrophone(): micGeneration getter calling stopMicrophone() or a newer startMicrophone()
+    //    and throwing at afterGetUserMedia (read 3), afterMicStreamSet (read 4), or postReplaceTrack (read 6)
+    //    resolves quietly, stops the stale stream once, and preserves any replacement stream/track.
+    for (const [site, targetRead] of [
+        ["afterGetUserMedia", 3],
+        ["afterMicStreamSet", 4],
+        ["postReplaceTrack", 6],
+    ]) {
+        for (const action of ["stop", "restart"]) {
+            let gumCalls = 0;
+            let stopCount1 = 0;
+            let stopCount2 = 0;
+            const t1 = {
+                id: "mic1",
+                kind: "audio",
+                readyState: "live",
+                stop() {
+                    stopCount1++;
+                },
+                addEventListener() {},
+            };
+            const t2 = {
+                id: "mic2",
+                kind: "audio",
+                readyState: "live",
+                stop() {
+                    stopCount2++;
+                },
+                addEventListener() {},
+            };
+            const s1 = { id: "s1", getTracks: () => [t1], getAudioTracks: () => [t1] };
+            const s2 = { id: "s2", getTracks: () => [t2], getAudioTracks: () => [t2] };
+            const { G3RtcWebRtcManager } = loadScript("live-media-manager.js", ["G3RtcWebRtcManager"], {
+                navigator: {
+                    mediaDevices: {
+                        getUserMedia: async () => (++gumCalls === 1 ? s1 : s2),
+                    },
+                },
+                console: { log() {}, warn() {}, error() {} },
+            });
+            const rtc = new G3RtcWebRtcManager(null);
+            const replaced = [];
+            rtc.audioSender = {
+                track: null,
+                async replaceTrack(track) {
+                    this.track = track;
+                    replaced.push(track ? track.id : null);
+                },
+            };
+            let reads = 0;
+            let gen = 0;
+            let triggered = false;
+            let replacementPromise = null;
+            Object.defineProperty(rtc, "micGeneration", {
+                configurable: true,
+                get() {
+                    reads++;
+                    if (!triggered && reads === targetRead) {
+                        triggered = true;
+                        if (action === "stop") {
+                            rtc.stopMicrophone();
+                        } else {
+                            replacementPromise = rtc.startMicrophone();
+                        }
+                        throw new Error(`${site}-${action} micGeneration boom`);
+                    }
+                    return gen;
+                },
+                set(v) {
+                    gen = v;
+                },
+            });
+
+            await assert.doesNotReject(() => rtc.startMicrophone(), `${site}/${action} should suppress stale throw`);
+            if (replacementPromise) await replacementPromise;
+            assert.equal(triggered, true, `${site}/${action} triggered`);
+            assert.equal(stopCount1, 1, `${site}/${action} stopped stale stream1 once`);
+            if (action === "stop") {
+                assert.equal(rtc.micStream, null, `${site}/stop cleared micStream`);
+                assert.equal(rtc.audioSender.track, null, `${site}/stop cleared audioSender track`);
+            } else {
+                assert.equal(rtc.micStream, s2, `${site}/restart preserved replacement stream2`);
+                assert.equal(stopCount2, 0, `${site}/restart left stream2 live`);
+                assert.equal(rtc.audioSender.track?.id, "mic2", `${site}/restart kept replacement mic2`);
+                assert.equal(replaced.at(-1), "mic2", `${site}/restart final sender track is mic2`);
+            }
+        }
+    }
+
+    // 2. attachVideoStream(): videoGeneration getter calling detachVideoStream() or a newer
+    //    attachVideoStream() and throwing at afterVideoTrackSet (read 2) or postReplaceTrack (read 4)
+    //    resolves quietly and preserves any replacement videoTrack/sender track.
+    for (const [site, targetRead] of [
+        ["afterVideoTrackSet", 2],
+        ["postReplaceTrack", 4],
+    ]) {
+        for (const action of ["detach", "reattach"]) {
+            const t1 = { id: "vid1", kind: "video", readyState: "live", stop() {} };
+            const t2 = { id: "vid2", kind: "video", readyState: "live", stop() {} };
+            const s1 = { getVideoTracks: () => [t1] };
+            const s2 = { getVideoTracks: () => [t2] };
+            const { G3RtcWebRtcManager } = loadScript("live-media-manager.js", ["G3RtcWebRtcManager"], {
+                console: { log() {}, warn() {}, error() {} },
+            });
+            const rtc = new G3RtcWebRtcManager(null);
+            const replaced = [];
+            rtc.videoSender = {
+                track: null,
+                async replaceTrack(track) {
+                    this.track = track;
+                    replaced.push(track ? track.id : null);
+                },
+            };
+            let reads = 0;
+            let gen = 0;
+            let triggered = false;
+            let replacementPromise = null;
+            Object.defineProperty(rtc, "videoGeneration", {
+                configurable: true,
+                get() {
+                    reads++;
+                    if (!triggered && reads === targetRead) {
+                        triggered = true;
+                        if (action === "detach") {
+                            rtc.detachVideoStream();
+                        } else {
+                            replacementPromise = rtc.attachVideoStream(s2);
+                        }
+                        throw new Error(`${site}-${action} videoGeneration boom`);
+                    }
+                    return gen;
+                },
+                set(v) {
+                    gen = v;
+                },
+            });
+
+            await assert.doesNotReject(
+                () => rtc.attachVideoStream(s1),
+                `${site}/${action} should suppress stale throw`
+            );
+            if (replacementPromise) await replacementPromise;
+            assert.equal(triggered, true, `${site}/${action} triggered`);
+            if (action === "detach") {
+                assert.equal(rtc.videoTrack, null, `${site}/detach cleared videoTrack`);
+                assert.equal(rtc.videoSender.track, null, `${site}/detach cleared videoSender track`);
+            } else {
+                assert.equal(rtc.videoTrack, t2, `${site}/reattach preserved replacement videoTrack`);
+                assert.equal(rtc.videoSender.track?.id, "vid2", `${site}/reattach kept replacement vid2`);
+                assert.equal(replaced.at(-1), "vid2", `${site}/reattach final sender track is vid2`);
+            }
+        }
+    }
+
+    // 3. Control: post-replace micGeneration / videoGeneration getter throwing WITHOUT stopping,
+    //    detaching, or superseding still rejects and clears the owned sender track.
+    {
+        const t1 = { id: "mic1", kind: "audio", readyState: "live", stop() {}, addEventListener() {} };
+        const s1 = { getTracks: () => [t1], getAudioTracks: () => [t1] };
+        const { G3RtcWebRtcManager } = loadScript("live-media-manager.js", ["G3RtcWebRtcManager"], {
+            navigator: { mediaDevices: { getUserMedia: async () => s1 } },
+            console: { log() {}, warn() {}, error() {} },
+        });
+        const rtc = new G3RtcWebRtcManager(null);
+        rtc.audioSender = {
+            track: null,
+            async replaceTrack(track) {
+                this.track = track;
+            },
+        };
+        let reads = 0;
+        let gen = 0;
+        Object.defineProperty(rtc, "micGeneration", {
+            configurable: true,
+            get() {
+                if (++reads === 6) throw new Error("live post-replace micGen boom");
+                return gen;
+            },
+            set(v) {
+                gen = v;
+            },
+        });
+        await assert.rejects(() => rtc.startMicrophone(), /live post-replace micGen boom/);
+        assert.equal(rtc.micStream, null);
+        assert.equal(rtc.audioSender.track, null);
+    }
+    {
+        const t1 = { id: "vid1", kind: "video", readyState: "live", stop() {} };
+        const s1 = { getVideoTracks: () => [t1] };
+        const { G3RtcWebRtcManager } = loadScript("live-media-manager.js", ["G3RtcWebRtcManager"], {
+            console: { log() {}, warn() {}, error() {} },
+        });
+        const rtc = new G3RtcWebRtcManager(null);
+        rtc.videoSender = {
+            track: null,
+            async replaceTrack(track) {
+                this.track = track;
+            },
+        };
+        let reads = 0;
+        let gen = 0;
+        Object.defineProperty(rtc, "videoGeneration", {
+            configurable: true,
+            get() {
+                if (++reads === 4) throw new Error("live post-replace videoGen boom");
+                return gen;
+            },
+            set(v) {
+                gen = v;
+            },
+        });
+        await assert.rejects(() => rtc.attachVideoStream(s1), /live post-replace videoGen boom/);
+        assert.equal(rtc.videoTrack, null);
+        assert.equal(rtc.videoSender.track, null);
+    }
+});

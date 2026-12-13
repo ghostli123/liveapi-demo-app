@@ -2438,9 +2438,21 @@ async function handleAudioFileInputChange(event) {
         if (isAttemptStale("voiceAttempt", attempt, attemptCount)) return;
         const { base64, durationS } = await toVoiceSample(buffer);
         if (isAttemptStale("voiceAttempt", attempt, attemptCount)) return;
+        const selectionGenBeforeAdd = brandedVoiceSelectionGeneration;
+        const modalOpenBeforeAdd = modalOpenAttemptCount;
+        const dialogGenBeforeAdd = showModalGeneration;
         const expectedVoiceCount = attemptCount + 1;
         const expectedAddGen = addBrandedVoiceGeneration + 1;
         if (!addBrandedVoice(fileName, base64)) {
+            if (
+                isAttemptStale("voiceAttempt", attempt, attemptCount) ||
+                addBrandedVoiceGeneration !== expectedAddGen ||
+                brandedVoiceSelectionGeneration !== selectionGenBeforeAdd ||
+                modalOpenAttemptCount !== modalOpenBeforeAdd ||
+                showModalGeneration !== dialogGenBeforeAdd
+            ) {
+                return;
+            }
             throw new Error("the voice menu is unavailable.");
         }
         const voiceBump = AppStateAttemptLastBumped.voiceAttempt;
@@ -2448,7 +2460,8 @@ async function handleAudioFileInputChange(event) {
         const isVoiceUploadSuperseded = () => {
             if (
                 addBrandedVoiceGeneration !== expectedAddGen ||
-                lastSelectedBrandedVoiceGen !== expectedAddGen
+                lastSelectedBrandedVoiceGen !== expectedAddGen ||
+                brandedVoiceSelectionGeneration !== selectionGenBeforeAdd + 1
             ) {
                 return true;
             }
@@ -2461,7 +2474,13 @@ async function handleAudioFileInputChange(event) {
         };
         if (isVoiceUploadSuperseded()) return;
         setOwnedText(AppUI, "fileName", `File: ${fileName} (${durationS.toFixed(1)} s)`, () => !isVoiceUploadSuperseded());
-        if (isVoiceUploadSuperseded()) return;
+        if (
+            isVoiceUploadSuperseded() ||
+            modalOpenAttemptCount !== modalOpenBeforeAdd ||
+            showModalGeneration !== dialogGenBeforeAdd
+        ) {
+            return;
+        }
         AppUI.showModal(
             durationS < MIN_VOICE_SAMPLE_S
                 ? `"${fileName}" is ${durationS.toFixed(1)} s long. It is selected, but a ` +
@@ -2473,11 +2492,15 @@ async function handleAudioFileInputChange(event) {
         if (isCatchSuperseded()) return;
         const selectionGenBeforeReason = brandedVoiceSelectionGeneration;
         const addGenBeforeReason = addBrandedVoiceGeneration;
+        const modalOpenBeforeReason = modalOpenAttemptCount;
+        const dialogGenBeforeReason = showModalGeneration;
         const reason = errorReason(error);
         if (
             isCatchSuperseded() ||
             brandedVoiceSelectionGeneration !== selectionGenBeforeReason ||
-            addBrandedVoiceGeneration !== addGenBeforeReason
+            addBrandedVoiceGeneration !== addGenBeforeReason ||
+            modalOpenAttemptCount !== modalOpenBeforeReason ||
+            showModalGeneration !== dialogGenBeforeReason
         ) {
             return;
         }
@@ -4683,7 +4706,7 @@ async function startAudioInput() {
             if (isStale()) return false;
             runCleanupStep("startAudioInput recordChunk", () => {
                 const recordChunk = currentAudioInput.recordChunk;
-                if (typeof recordChunk === "function") {
+                if (!isStale() && typeof recordChunk === "function") {
                     recordChunk.call(currentAudioInput);
                 }
             });
@@ -5055,7 +5078,7 @@ function stopAudioInput(api) {
         }
     });
     if (!isStillOwned()) return;
-    runCleanupStep("hide micLevel", () => AppUI.setHidden("micLevel", true));
+    runCleanupStep("hide micLevel", () => setOwnedHidden(AppUI, "micLevel", true, isStillOwned));
     if (!isStillOwned()) return;
     // Over WebRTC a stopped track sends nothing, so ACTIVITY_END may never come.
     runCleanupStep("hide hearing", () => showHearingUser(false));
@@ -5247,24 +5270,26 @@ async function turnBtnClick() {
             // The session may have started resuming during the permission prompt.
             activeApi = /** @type {GeminiLiveAPI | null | undefined} */ (readProp(AppState, "geminiLiveApi"));
         }
+        const isTurnCountOwned = () =>
+            endSessionCount === sessionAtStart && AppStateAttemptCounts.turnAttempt === attemptCount;
         // Over WebSocket, audio is sent every audioInterval ms; send what the mic
         // captured before the click first, or it arrives inside the turn.
         runCleanupStep("turnBtnClick recordChunk", () => {
-            if (isWebRtcTransport(activeApi)) return;
+            if (!isTurnCountOwned() || isWebRtcTransport(activeApi) || !isTurnCountOwned()) return;
             const audioInput = AppState.liveAudioInputManager;
+            if (!isTurnCountOwned()) return;
             const recordChunk = audioInput?.recordChunk;
-            if (audioInput && typeof recordChunk === "function") {
+            if (audioInput && isTurnCountOwned() && typeof recordChunk === "function") {
                 recordChunk.call(audioInput);
             }
         });
-        if (endSessionCount !== sessionAtStart || isAttemptStale("turnAttempt", attempt, attemptCount)) return;
+        if (!isTurnCountOwned()) return;
         let sent = false;
-        if (activeApi) {
-            const sendFn = activeApi.sendVoiceActivityMessage;
-            if (typeof sendFn === "function") {
-                sendVoiceActivityMessage = sendFn;
-                sent = !!sendVoiceActivityMessage.call(activeApi, true);
-            }
+        const sendFn = activeApi ? activeApi.sendVoiceActivityMessage : null;
+        if (endSessionCount !== sessionAtStart || isAttemptStale("turnAttempt", attempt, attemptCount)) return;
+        if (activeApi && typeof sendFn === "function") {
+            sendVoiceActivityMessage = sendFn;
+            sent = !!sendVoiceActivityMessage.call(activeApi, true);
         }
         if (sent) activityStarted = true;
         if (endSessionCount !== sessionAtStart || isAttemptStale("turnAttempt", attempt, attemptCount)) {
@@ -5274,7 +5299,7 @@ async function turnBtnClick() {
                 !readAppStateWithFallback("userTurnActive", false)
             ) {
                 runCleanupStep("rollback activity_start on superseded turn start", () => {
-                    if (activeApi && typeof sendVoiceActivityMessage === "function") {
+                    if (endSessionCount === sessionAtStart && activeApi && typeof sendVoiceActivityMessage === "function") {
                         sendVoiceActivityMessage.call(activeApi, false);
                     }
                 });

@@ -40437,3 +40437,276 @@ test("setAppStatus(), toggleSchedulingDisable(), and #enableS2ST change listener
         assert.equal(attrs["aria-disabled"], "true", `enableS2ST ${site} aria-disabled`);
     }
 });
+
+test("handleAudioFileInputChange() guards re-entrant voice selection and modal supersession across addBrandedVoice(), #fileName, and errorReason()", async () => {
+    class FakeOfflineAudioContext {
+        constructor(channels, length, sampleRate) {
+            this.numberOfChannels = channels;
+            this.length = length;
+            this.sampleRate = sampleRate;
+            this.destination = {};
+        }
+        async decodeAudioData() {
+            return { duration: 12 };
+        }
+        createBufferSource() {
+            return { buffer: null, connect() {}, start() {} };
+        }
+        async startRendering() {
+            return {
+                numberOfChannels: 1,
+                length: 1,
+                sampleRate: 24000,
+                getChannelData: () => new Float32Array([0]),
+            };
+        }
+    }
+    class FakeFileReader {
+        readAsDataURL() {
+            this.result = "data:audio/wav;base64,AAAA";
+            queueMicrotask(() => this.onload?.());
+        }
+    }
+    const voiceFileEvent = (name = "sample.wav", arrayBuffer = async () => new ArrayBuffer(16)) => ({
+        target: {
+            value: name,
+            files: [{ name, size: 1024, arrayBuffer }],
+        },
+    });
+
+    // 1. Re-entrant selectBrandedVoice() inside createElement("option") suppresses bogus
+    //    "the voice menu is unavailable." error modal and keeps the newer selection.
+    {
+        const { context, element, document } = loadApp({
+            OfflineAudioContext: FakeOfflineAudioContext,
+            FileReader: FakeFileReader,
+        });
+        const dialogs = recordDialogs(context);
+        const dropdown = element("voice-dropdown");
+        dropdown.value = "Aoede";
+        element("fileName").textContent = "initial";
+        const origCreate = document.createElement;
+        let reentered = false;
+        document.createElement = function (tag) {
+            if (tag === "option" && !reentered) {
+                reentered = true;
+                dropdown.value = "Puck";
+                context.selectBrandedVoice("Puck");
+            }
+            return origCreate.call(this, tag);
+        };
+
+        await context.handleAudioFileInputChange(voiceFileEvent());
+        assert.equal(reentered, true);
+        assert.deepEqual(dialogs, []);
+        assert.equal(dropdown.value, "Puck");
+        assert.equal(element("fileName").textContent, "initial");
+    }
+
+    // 2. Re-entrant showModal(), openModal(), or selectBrandedVoice() inside getElementById("fileName")
+    //    suppresses the trailing success modal (and selectBrandedVoice also suppresses #fileName write).
+    for (const mode of ["showModal", "openModal", "selectVoice"]) {
+        const { context, element, document } = loadApp({
+            OfflineAudioContext: FakeOfflineAudioContext,
+            FileReader: FakeFileReader,
+        });
+        const dialogs = recordDialogs(context);
+        element("voice-dropdown").value = "Aoede";
+        element("fileName").textContent = "initial";
+        const origGetById = document.getElementById;
+        let reentered = false;
+        document.getElementById = function (id) {
+            const el = origGetById.call(this, id);
+            if (id === "fileName" && !reentered) {
+                reentered = true;
+                if (mode === "showModal") {
+                    context.AppUI.showModal("Newer dialog");
+                } else if (mode === "openModal") {
+                    context.openModal();
+                } else {
+                    context.selectBrandedVoice("Puck");
+                }
+            }
+            return el;
+        };
+
+        await context.handleAudioFileInputChange(voiceFileEvent());
+        assert.equal(reentered, true, mode);
+        if (mode === "showModal") {
+            assert.deepEqual(dialogs, ["Newer dialog"]);
+            assert.equal(element("fileName").textContent, "File: sample.wav (12.0 s)");
+        } else if (mode === "openModal") {
+            assert.deepEqual(dialogs, []);
+            assert.equal(element("fileName").textContent, "File: sample.wav (12.0 s)");
+        } else {
+            assert.deepEqual(dialogs, []);
+            assert.equal(element("fileName").textContent, "initial");
+        }
+    }
+
+    // 3. Re-entrant showModal() or openModal() inside errorReason(error) suppresses the trailing error modal.
+    for (const mode of ["showModal", "openModal"]) {
+        const { context } = loadApp({
+            OfflineAudioContext: FakeOfflineAudioContext,
+            FileReader: FakeFileReader,
+        });
+        const dialogs = recordDialogs(context);
+        await context.handleAudioFileInputChange(
+            voiceFileEvent("bad.wav", async () => {
+                const err = {};
+                Object.defineProperty(err, "message", {
+                    get() {
+                        if (mode === "showModal") {
+                            context.AppUI.showModal("Newer modal from errorReason");
+                        } else {
+                            context.openModal();
+                        }
+                        return "decode failed";
+                    },
+                });
+                throw err;
+            })
+        );
+        assert.deepEqual(dialogs, mode === "showModal" ? ["Newer modal from errorReason"] : [], mode);
+    }
+
+    // 4. Genuine missing #voice-dropdown still reports "the voice menu is unavailable."
+    {
+        const { context, document } = loadApp({
+            OfflineAudioContext: FakeOfflineAudioContext,
+            FileReader: FakeFileReader,
+        });
+        const dialogs = recordDialogs(context);
+        const origGetById = document.getElementById;
+        document.getElementById = function (id) {
+            return id === "voice-dropdown" ? null : origGetById.call(this, id);
+        };
+        await context.handleAudioFileInputChange(voiceFileEvent());
+        assert.equal(dialogs.length, 1);
+        assert.match(dialogs[0], /the voice menu is unavailable\./);
+    }
+});
+
+test("startAudioInput(), turnBtnClick(), and stopAudioInput() re-check ownership across recordChunk, sendVoiceActivityMessage, and #micLevel", async () => {
+    // 1. startAudioInput(): re-entrant stopAudioInput() inside recordChunk getter suppresses stale call.
+    {
+        const { context } = loadSession();
+        context.showMicState(true);
+        context.AppState.geminiLiveApi.isSetupComplete = true;
+        let recordChunkCalls = 0;
+        let hooked = false;
+        const audioInput = {
+            deviceId: null,
+            processor: { id: "proc" },
+            stream: { id: "s1" },
+            async updateAudioInterval() {},
+            disconnectMicrophone() {},
+        };
+        Object.defineProperty(audioInput, "recordChunk", {
+            configurable: true,
+            get() {
+                if (!hooked) {
+                    hooked = true;
+                    context.stopAudioInput();
+                }
+                return () => {
+                    recordChunkCalls++;
+                };
+            },
+        });
+        context.AppState.liveAudioInputManager = audioInput;
+        const started = await context.startAudioInput();
+        assert.equal(started, false);
+        assert.equal(hooked, true);
+        // Only stopAudioInput()'s own endAudioStream() flushed; startAudioInput() skipped its stale call.
+        assert.equal(recordChunkCalls, 1);
+    }
+
+    // 2. turnBtnClick(): re-entrant stopAudioInput() inside recordChunk getter suppresses stale flush & send.
+    {
+        const { context } = loadSession();
+        context.showMicState(true);
+        context.AppState.geminiLiveApi.isSetupComplete = true;
+        let recordChunkCalls = 0;
+        let hooked = false;
+        const sent = [];
+        context.AppState.geminiLiveApi.sendVoiceActivityMessage = (active) => {
+            sent.push(active);
+            return true;
+        };
+        const audioInput = {
+            processor: { id: "proc" },
+            disconnectMicrophone() {},
+        };
+        Object.defineProperty(audioInput, "recordChunk", {
+            configurable: true,
+            get() {
+                if (!hooked) {
+                    hooked = true;
+                    context.stopAudioInput();
+                }
+                return () => {
+                    recordChunkCalls++;
+                };
+            },
+        });
+        context.AppState.liveAudioInputManager = audioInput;
+        await context.turnBtnClick();
+        assert.equal(hooked, true);
+        assert.equal(recordChunkCalls, 1);
+        assert.deepEqual(sent, []);
+    }
+
+    // 3. turnBtnClick(): re-entrant endSession(), cancelTurnStart(), or direct turnAttempt++ inside
+    //    activeApi.sendVoiceActivityMessage getter suppresses activity_start.
+    for (const mode of ["endSession", "cancelTurnStart", "directBump"]) {
+        const { context } = loadSession();
+        context.showMicState(true);
+        context.AppState.geminiLiveApi.isSetupComplete = true;
+        const sent = [];
+        let reentered = false;
+        Object.defineProperty(context.AppState.geminiLiveApi, "sendVoiceActivityMessage", {
+            configurable: true,
+            get() {
+                if (!reentered) {
+                    reentered = true;
+                    if (mode === "endSession") {
+                        context.endSession();
+                    } else if (mode === "cancelTurnStart") {
+                        context.cancelTurnStart();
+                    } else {
+                        context.AppState.turnAttempt += 1;
+                    }
+                }
+                return (active) => {
+                    sent.push(active);
+                    return true;
+                };
+            },
+        });
+        await context.turnBtnClick();
+        assert.equal(reentered, true, mode);
+        assert.deepEqual(sent, [], `${mode}: stale activity_start suppressed`);
+    }
+
+    // 4. stopAudioInput(): re-entrant micAttempt bump inside getElementById("micLevel") leaves #micLevel visible.
+    {
+        const { context, element, document } = loadSession();
+        const micLevel = element("micLevel");
+        micLevel.hidden = false;
+        const origGetById = document.getElementById;
+        let bumped = false;
+        document.getElementById = function (id) {
+            const el = origGetById.call(this, id);
+            if (id === "micLevel" && !bumped) {
+                bumped = true;
+                context.AppState.micAttempt += 1;
+                el.hidden = false;
+            }
+            return el;
+        };
+        context.stopAudioInput();
+        assert.equal(bumped, true);
+        assert.equal(micLevel.hidden, false);
+    }
+});

@@ -8576,7 +8576,9 @@ class G3RtcWebRtcManager {
             try {
                 generationAfterMic = this.micGeneration;
             } catch (error) {
+                const superseded = isStopped() || isSupersededByNewerStart();
                 stopStreamOnce();
+                if (superseded) return;
                 throw error;
             }
             if (isStopped() || isSupersededByNewerStart() || generation !== generationAfterMic) {
@@ -8654,10 +8656,12 @@ class G3RtcWebRtcManager {
             try {
                 currentGeneration = this.micGeneration;
             } catch (error) {
+                const superseded = isStopped() || isSupersededByNewerStart();
                 if (!isSupersededByNewerStart()) {
                     clearOwnedMediaField(this, "micStream", stream, null, () => !isSupersededByNewerStart());
                 }
                 stopStreamOnce();
+                if (superseded) return;
                 throw error;
             }
             if (isStopped() || isSupersededByNewerStart() || generation !== currentGeneration) {
@@ -8785,7 +8789,12 @@ class G3RtcWebRtcManager {
                     try {
                         postReplaceGeneration = this.micGeneration;
                     } catch (error) {
+                        const superseded = isStopped() || isSupersededByNewerStart();
                         clearOwnedAudioSender();
+                        if (superseded) {
+                            stopStreamOnce();
+                            return;
+                        }
                         throw error;
                     }
                     if (isStopped() || isSupersededByNewerStart() || generation !== postReplaceGeneration) {
@@ -9012,7 +9021,9 @@ class G3RtcWebRtcManager {
         try {
             currentGeneration = this.videoGeneration;
         } catch (error) {
+            const superseded = isDetached() || isSupersededByNewerAttach();
             releaseIfStillOwned();
+            if (superseded) return;
             throw error;
         }
         if (isDetached() || isSupersededByNewerAttach() || generation !== currentGeneration) {
@@ -9131,7 +9142,11 @@ class G3RtcWebRtcManager {
             try {
                 postReplaceGeneration = this.videoGeneration;
             } catch (error) {
+                const superseded = isDetached() || isSupersededByNewerAttach();
                 clearOwnedVideoSender();
+                if (superseded) {
+                    return;
+                }
                 throw error;
             }
             if (isDetached() || isSupersededByNewerAttach() || generation !== postReplaceGeneration) {
