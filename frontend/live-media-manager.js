@@ -3949,19 +3949,26 @@ const activeFrameSourceAttaches = [];
 /**
  * Clears `previewVideoElement.srcObject` if it still points to `stream`
  * (or, when `clearOnReadError` is true, if reading `srcObject` throws while
- * this call owns the preview slot).
+ * this call owns the preview slot). When `shouldClearAfterRead` is provided,
+ * checks ownership before and after reading `srcObject` so a re-entrant
+ * replacement inside the getter is not wiped.
  * @param {HTMLVideoElement | null | undefined} previewVideoElement
  * @param {unknown} stream
  * @param {boolean} [clearOnReadError]
+ * @param {(() => boolean) | null} [shouldClearAfterRead]
  */
-function clearPreviewSrcObject(previewVideoElement, stream, clearOnReadError = false) {
+function clearPreviewSrcObject(previewVideoElement, stream, clearOnReadError = false, shouldClearAfterRead = null) {
     if (!previewVideoElement) return;
+    if (shouldClearAfterRead && !shouldClearAfterRead()) return;
     let shouldClear;
     try {
         shouldClear = previewVideoElement.srcObject === stream;
     } catch (error) {
         console.warn("Error clearing preview video srcObject:", error);
         shouldClear = Boolean(clearOnReadError);
+    }
+    if (shouldClear && shouldClearAfterRead && !shouldClearAfterRead()) {
+        return;
     }
     if (shouldClear) {
         try {
@@ -4080,7 +4087,13 @@ function runFrameSourceAttach(source, stream, sendFrames, label, shouldRun = nul
                     sameStreamOwner() &&
                     !(outcome.stoppedStream === stream && outcome.clearedPreview === previewVideoElement)
                 ) {
-                    clearPreviewSrcObject(previewVideoElement, stream, !streamReadable);
+                    const detachBeforePreview = frameSourceDetachCounts.get(source) || 0;
+                    clearPreviewSrcObject(
+                        previewVideoElement,
+                        stream,
+                        !streamReadable,
+                        () => sameStreamOwner() && (frameSourceDetachCounts.get(source) || 0) === detachBeforePreview
+                    );
                 }
             }
             if (!stoppedByDetach) {
@@ -4248,10 +4261,21 @@ class LiveFrameSource {
                 });
             }
             if (previewAttempted && previewVideoElement) {
+                const detachBeforePreview = frameSourceDetachCounts.get(this) || 0;
+                const stopBeforePreview = frameSourceStopCounts.get(this) || 0;
                 const previewClearedByDetach = Boolean(
                     attachRecord.clearedPreviews.get(stream)?.has(previewVideoElement)
                 );
-                clearPreviewSrcObject(previewVideoElement, stream, !replacedByNewAttach && !previewClearedByDetach);
+                clearPreviewSrcObject(
+                    previewVideoElement,
+                    stream,
+                    !replacedByNewAttach && !previewClearedByDetach,
+                    () =>
+                        !forceReplaced &&
+                        (frameSourceAttachCounts.get(this) || 0) === attachCount &&
+                        (frameSourceDetachCounts.get(this) || 0) === detachBeforePreview &&
+                        (frameSourceStopCounts.get(this) || 0) === stopBeforePreview
+                );
             }
             if (!attachRecord.stoppedStreams.has(stream)) {
                 stopStreamTracks(stream, "video");
@@ -4365,12 +4389,23 @@ class LiveFrameSource {
                 previewAttempted &&
                 !(outcome.stoppedStream === stream && outcome.clearedPreview === previewVideoElement)
             ) {
+                const detachBeforePreview = frameSourceDetachCounts.get(this) || 0;
+                const stopBeforePreview = frameSourceStopCounts.get(this) || 0;
                 const previewClearedByDetach = Boolean(
                     attachRecord.clearedPreviews.get(stream)?.has(previewVideoElement)
                 );
                 const replacedAfterDetach =
                     streamReplaced || (frameSourceAttachCounts.get(this) || 0) !== attachCount;
-                clearPreviewSrcObject(previewVideoElement, stream, !replacedAfterDetach && !previewClearedByDetach);
+                clearPreviewSrcObject(
+                    previewVideoElement,
+                    stream,
+                    !replacedAfterDetach && !previewClearedByDetach,
+                    () =>
+                        !streamReplaced &&
+                        (frameSourceAttachCounts.get(this) || 0) === attachCount &&
+                        (frameSourceDetachCounts.get(this) || 0) === detachBeforePreview &&
+                        (frameSourceStopCounts.get(this) || 0) === stopBeforePreview
+                );
             }
             if (!stoppedByDetach && !attachRecord.stoppedStreams.has(stream)) {
                 stopStreamTracks(stream, "video");
@@ -4521,19 +4556,21 @@ class LiveFrameSource {
             ? null
             : readTeardownField(() => this.previewVideoElement);
         if (previewVideoElement && !isSuperseded()) {
-            clearPreviewSrcObject(previewVideoElement, stream, true);
-            for (const attach of activeFrameSourceAttaches) {
-                if (attach.source === this) {
-                    let cleared = attach.clearedPreviews.get(stream);
-                    if (!cleared) {
-                        cleared = new Set();
-                        attach.clearedPreviews.set(stream, cleared);
+            clearPreviewSrcObject(previewVideoElement, stream, true, () => !isSuperseded());
+            if (!isSuperseded()) {
+                for (const attach of activeFrameSourceAttaches) {
+                    if (attach.source === this) {
+                        let cleared = attach.clearedPreviews.get(stream);
+                        if (!cleared) {
+                            cleared = new Set();
+                            attach.clearedPreviews.set(stream, cleared);
+                        }
+                        cleared.add(previewVideoElement);
                     }
-                    cleared.add(previewVideoElement);
                 }
-            }
-            if (activeOutcome) {
-                activeOutcome.clearedPreview = previewVideoElement;
+                if (activeOutcome) {
+                    activeOutcome.clearedPreview = previewVideoElement;
+                }
             }
         }
         stopStreamTracks(stream, "video");
@@ -5051,16 +5088,22 @@ function revokeObjectUrl(url) {
 /**
  * Stops playback and removes the `src` attribute when `video` still points at
  * `objectUrl`, suppressing DOM errors so player reset and setup rollback finish.
+ * When `shouldClear` is provided, checks ownership before reading `src` and
+ * before each DOM mutation (`pause`, `removeAttribute`, `load`) so a re-entrant
+ * replacement inside a DOM getter/method is not stripped.
  * @param {HTMLVideoElement | null} video
  * @param {string | null | undefined} objectUrl
  * @param {boolean} clearOnReadError
  * @param {string} logPrefix
+ * @param {(() => boolean) | null} [shouldClear]
  */
-function clearMatchingVideoSrc(video, objectUrl, clearOnReadError, logPrefix) {
+function clearMatchingVideoSrc(video, objectUrl, clearOnReadError, logPrefix, shouldClear = null) {
     if (!video || !objectUrl) return;
+    if (shouldClear && !shouldClear()) return;
     let hasMatchingSrc = clearOnReadError;
     try {
         const getAttribute = video.getAttribute;
+        if (shouldClear && !shouldClear()) return;
         hasMatchingSrc =
             typeof getAttribute === "function"
                 ? getAttribute.call(video, "src") === objectUrl
@@ -5068,22 +5111,27 @@ function clearMatchingVideoSrc(video, objectUrl, clearOnReadError, logPrefix) {
     } catch (e) {
         console.warn(`${logPrefix} video src check warning:`, e);
     }
-    if (!hasMatchingSrc) return;
+    if (!hasMatchingSrc || (shouldClear && !shouldClear())) return;
     try {
         const pause = video.pause;
+        if (shouldClear && !shouldClear()) return;
         if (typeof pause === "function") pause.call(video);
     } catch (e) {
         console.warn(`${logPrefix} video pause warning:`, e);
     }
+    if (shouldClear && !shouldClear()) return;
     try {
         // Not `src = ""`, which makes Firefox try to load the page as media.
         const removeAttribute = video.removeAttribute;
+        if (shouldClear && !shouldClear()) return;
         if (typeof removeAttribute === "function") removeAttribute.call(video, "src");
     } catch (e) {
         console.warn(`${logPrefix} video removeAttribute warning:`, e);
     }
+    if (shouldClear && !shouldClear()) return;
     try {
         const load = video.load;
+        if (shouldClear && !shouldClear()) return;
         if (typeof load === "function") load.call(video);
     } catch (e) {
         console.warn(`${logPrefix} video load warning:`, e);
@@ -5451,8 +5499,8 @@ class LiveVideoOutputManager {
             runVideoOutputMethod(this, "hideAvatarFrame");
         }
 
-        const video = !isSuperseded() || previousObjectUrl ? getAvatarVideoElement() : null;
-        clearMatchingVideoSrc(video, previousObjectUrl, false, "initMediaSource");
+        const video = !isSuperseded() || (!isReplaced() && previousObjectUrl) ? getAvatarVideoElement() : null;
+        clearMatchingVideoSrc(video, previousObjectUrl, false, "initMediaSource", () => !isReplaced());
         markRevokedVideoObjectUrl(this, previousObjectUrl);
         revokeObjectUrl(previousObjectUrl);
         if (isSuperseded()) return;
@@ -5503,7 +5551,13 @@ class LiveVideoOutputManager {
                 clearOwnedMediaField(this, "objectUrl", objectUrl, () => !isReplaced(), () => !isReplaced());
             }
             if (videoSrcAttempted) {
-                clearMatchingVideoSrc(video, objectUrl, videoSrcAssigned && !isReplaced(), "initMediaSource");
+                clearMatchingVideoSrc(
+                    video,
+                    objectUrl,
+                    videoSrcAssigned && !isReplaced(),
+                    "initMediaSource",
+                    () => !isReplaced()
+                );
             }
             if (!initRecord.revoked) {
                 initRecord.revoked = true;
@@ -6625,7 +6679,7 @@ class LiveVideoOutputManager {
                 shouldRun: () => !isFrameOrPlayerReplaced(),
             });
         }
-        if (!isFrameOrPlayerReplaced() || objectUrl) {
+        if (!isFrameOrPlayerReplaced() || (objectUrl && (videoOutputInitCounts.get(this) || 0) === initBefore)) {
             const video = getAvatarVideoElement();
             if (video) {
                 if (!isFrameOrPlayerReplaced()) {
@@ -6639,7 +6693,13 @@ class LiveVideoOutputManager {
                 // Ending the stream doesn't stop playback: without this, the
                 // buffered tail keeps playing, sound included, after Disconnect.
                 // A WebRTC stream is on srcObject, which the WebRTC manager clears.
-                clearMatchingVideoSrc(video, objectUrl, false, "resetPlayer");
+                clearMatchingVideoSrc(
+                    video,
+                    objectUrl,
+                    false,
+                    "resetPlayer",
+                    () => (videoOutputInitCounts.get(this) || 0) === initBefore
+                );
             }
         }
         markRevokedVideoObjectUrl(this, objectUrl);
@@ -7011,9 +7071,14 @@ class G3RtcWebRtcManager {
             /** @type {"pc" | "dataChannel" | "audioSender" | "videoSender" | "remoteStream"} */ fieldName,
             /** @type {unknown} */ expectedValue
         ) => {
-            if (!expectedValue) return false;
+            if (!expectedValue || (g3RtcInitiateCounts.get(this) || 0) !== initiateCount) return false;
+            const closeBeforeRead = g3RtcCloseCounts.get(this) || 0;
             try {
-                if (this[fieldName] === expectedValue) {
+                if (
+                    this[fieldName] === expectedValue &&
+                    (g3RtcInitiateCounts.get(this) || 0) === initiateCount &&
+                    (g3RtcCloseCounts.get(this) || 0) === closeBeforeRead
+                ) {
                     writeTeardownField(() => {
                         this[fieldName] = null;
                     });
@@ -7734,37 +7799,49 @@ class G3RtcWebRtcManager {
                 };
                 const isStillOwned = () =>
                     (g3RtcCloseCounts.get(this) || 0) === closeCount &&
+                    (g3RtcInitiateCounts.get(this) || 0) === initiateCount &&
                     (g3RtcConnectTimerClearCounts.get(this) || 0) === clearCount &&
                     (g3RtcConnectTimerArmCounts.get(this) || 0) === armCount &&
                     pcStillMatches();
                 const rollbackConnectTimer = (targetTimer) => {
                     connectTimerDisarmed = true;
-                    const alreadyCleared = armRecord.clearedTimers.has(targetTimer);
-                    const replacedByNewArm =
+                    const closeBeforeRead = g3RtcCloseCounts.get(this) || 0;
+                    const clearBeforeRead = g3RtcConnectTimerClearCounts.get(this) || 0;
+                    const isTimerReplaced = () =>
+                        (g3RtcInitiateCounts.get(this) || 0) !== initiateCount ||
                         (g3RtcConnectTimerArmCounts.get(this) || 0) !== armCount;
-                    const timerState = readOwnedFieldState(
-                        () => /** @type {unknown} */ (this.connectTimer),
-                        targetTimer
-                    );
-                    if (
-                        timerState === "match" ||
-                        (timerState === "unreadable" &&
-                            !replacedByNewArm &&
-                            !alreadyCleared &&
-                            (() => {
+                    const isReadSuperseded = () =>
+                        isTimerReplaced() ||
+                        (g3RtcCloseCounts.get(this) || 0) !== closeBeforeRead ||
+                        (g3RtcConnectTimerClearCounts.get(this) || 0) !== clearBeforeRead;
+                    if (!isTimerReplaced()) {
+                        const timerState = readOwnedFieldState(
+                            () => /** @type {unknown} */ (this.connectTimer),
+                            targetTimer
+                        );
+                        if (!isReadSuperseded()) {
+                            let pcUnchangedOrEmpty = true;
+                            if (timerState === "unreadable") {
                                 try {
                                     const currentPc = this.pc;
-                                    return !currentPc || currentPc === pc;
+                                    pcUnchangedOrEmpty = !currentPc || currentPc === pc;
                                 } catch {
-                                    return true;
+                                    pcUnchangedOrEmpty = true;
                                 }
-                            })())
-                    ) {
-                        writeTeardownField(() => {
-                            this.connectTimer = null;
-                        });
+                            }
+                            const alreadyCleared = armRecord.clearedTimers.has(targetTimer);
+                            if (
+                                !isReadSuperseded() &&
+                                (timerState === "match" ||
+                                    (timerState === "unreadable" && !alreadyCleared && pcUnchangedOrEmpty))
+                            ) {
+                                writeTeardownField(() => {
+                                    this.connectTimer = null;
+                                });
+                            }
+                        }
                     }
-                    if (!alreadyCleared) {
+                    if (!armRecord.clearedTimers.has(targetTimer)) {
                         clearTimeoutQuietly(targetTimer);
                     }
                 };
@@ -8518,6 +8595,7 @@ class G3RtcWebRtcManager {
                 (g3RtcInitiateCounts.get(this) || 0) === initiateCountBeforeEntry,
         });
         const closeCount = g3RtcCloseCounts.get(this) || 0;
+        const initiateCount = g3RtcInitiateCounts.get(this) || 0;
         const stopCount = g3RtcStatsStopCounts.get(this) || 0;
         const startCount = (g3RtcStatsStartCounts.get(this) || 0) + 1;
         g3RtcStatsStartCounts.set(this, startCount);
@@ -8541,6 +8619,7 @@ class G3RtcWebRtcManager {
         };
         const isPollOwned = () =>
             (g3RtcCloseCounts.get(this) || 0) === closeCount &&
+            (g3RtcInitiateCounts.get(this) || 0) === initiateCount &&
             (g3RtcStatsStopCounts.get(this) || 0) === stopCount &&
             (g3RtcStatsStartCounts.get(this) || 0) === startCount;
         const isOwned = () => isPollOwned() && !isPcChanged();
@@ -8561,28 +8640,39 @@ class G3RtcWebRtcManager {
         activeG3RtcStatsArms.push(armRecord);
         const rollbackInterval = (targetInterval) => {
             disarmed = true;
-            const alreadyCleared = armRecord.clearedIntervals.has(targetInterval);
-            const replacedByNewStart = (g3RtcStatsStartCounts.get(this) || 0) !== startCount;
-            const replacedPc =
-                hasInitialPc &&
-                !!initialPc &&
-                readOwnedFieldState(() => this.pc, initialPc) === "replaced";
-            const intervalState = readOwnedFieldState(
-                () => /** @type {unknown} */ (this.statsInterval),
-                targetInterval
-            );
-            if (
-                intervalState === "match" ||
-                (intervalState === "unreadable" &&
-                    !replacedByNewStart &&
-                    !replacedPc &&
-                    !alreadyCleared)
-            ) {
-                writeTeardownField(() => {
-                    this.statsInterval = null;
-                });
+            const closeBeforeRead = g3RtcCloseCounts.get(this) || 0;
+            const stopBeforeRead = g3RtcStatsStopCounts.get(this) || 0;
+            const isIntervalReplaced = () =>
+                (g3RtcInitiateCounts.get(this) || 0) !== initiateCount ||
+                (g3RtcStatsStartCounts.get(this) || 0) !== startCount;
+            const isReadSuperseded = () =>
+                isIntervalReplaced() ||
+                (g3RtcCloseCounts.get(this) || 0) !== closeBeforeRead ||
+                (g3RtcStatsStopCounts.get(this) || 0) !== stopBeforeRead;
+            if (!isIntervalReplaced()) {
+                const intervalState = readOwnedFieldState(
+                    () => /** @type {unknown} */ (this.statsInterval),
+                    targetInterval
+                );
+                if (!isReadSuperseded()) {
+                    const replacedPc =
+                        intervalState === "unreadable" &&
+                        hasInitialPc &&
+                        !!initialPc &&
+                        readOwnedFieldState(() => this.pc, initialPc) === "replaced";
+                    const alreadyCleared = armRecord.clearedIntervals.has(targetInterval);
+                    if (
+                        !isReadSuperseded() &&
+                        (intervalState === "match" ||
+                            (intervalState === "unreadable" && !replacedPc && !alreadyCleared))
+                    ) {
+                        writeTeardownField(() => {
+                            this.statsInterval = null;
+                        });
+                    }
+                }
             }
-            if (!alreadyCleared) {
+            if (!armRecord.clearedIntervals.has(targetInterval)) {
                 clearIntervalQuietly(targetInterval);
             }
         };

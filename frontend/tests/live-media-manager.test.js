@@ -43705,3 +43705,448 @@ test("MicLevelMeter rollbackFrame, LiveFrameSource rollbackInterval, and LiveAud
         assert.deepStrictEqual(cleared, [31], `${mode}: stale interval cleared once`);
     }
 });
+
+test("G3RtcWebRtcManager rollbackConnectTimer, rollbackInterval, and initiateSession clearOwnedField re-check WeakMap ownership after field reads", async () => {
+    // 1a. completeSession() rollbackConnectTimer(): stale-return and throwing
+    //     this.connectTimer getters, plus re-entrant this.pc getter when
+    //     connectTimer is unreadable, preserve a replacement connectTimer and
+    //     avoid double-clearing the stale timer.
+    for (const mode of ["staleTimer", "throwTimer", "throwTimerReenterPc"]) {
+        let nextTimer = 10;
+        const cleared = [];
+        const { G3RtcWebRtcManager } = loadScript("live-media-manager.js", ["G3RtcWebRtcManager"], {
+            document: { getElementById: () => null },
+            console: { log() {}, warn() {}, error() {} },
+            performance: { now: () => 1000 },
+            setTimeout: () => ++nextTimer,
+            clearTimeout: (id) => cleared.push(id),
+            setInterval: () => 50,
+            clearInterval() {},
+        });
+        const mgr = new G3RtcWebRtcManager(null);
+        const pc1 = {
+            setRemoteDescription: async () => {},
+            connectionState: "connecting",
+            close() {},
+            getSenders: () => [],
+        };
+        let pcBacking = pc1;
+        let timerBacking = null;
+        let reentered = false;
+        let inReentry = false;
+        let firstSet = true;
+        let nullWritesAfterReenter = 0;
+        Object.defineProperty(mgr, "pc", {
+            configurable: true,
+            get() {
+                if (mode === "throwTimerReenterPc" && !reentered && !firstSet) {
+                    reentered = true;
+                    inReentry = true;
+                    try {
+                        mgr.close();
+                        timerBacking = 99;
+                    } finally {
+                        inReentry = false;
+                    }
+                    return pc1;
+                }
+                return pcBacking;
+            },
+            set(v) {
+                pcBacking = v;
+            },
+        });
+        Object.defineProperty(mgr, "connectTimer", {
+            configurable: true,
+            get() {
+                if (!reentered && timerBacking === 11) {
+                    if (mode === "throwTimerReenterPc") {
+                        throw new Error("connectTimer getter boom");
+                    }
+                    reentered = true;
+                    inReentry = true;
+                    try {
+                        mgr.close();
+                        timerBacking = 99;
+                    } finally {
+                        inReentry = false;
+                    }
+                    if (mode === "throwTimer") throw new Error("connectTimer getter boom");
+                    return 11;
+                }
+                return timerBacking;
+            },
+            set(v) {
+                if (reentered && !inReentry && v === null) {
+                    nullWritesAfterReenter++;
+                }
+                timerBacking = v;
+                if (firstSet && v === 11) {
+                    firstSet = false;
+                    throw new Error("connectTimer set boom");
+                }
+            },
+        });
+        await assert.rejects(() => mgr.completeSession("v=0\r\n"), /connectTimer set boom/);
+        assert.equal(reentered, true, `${mode}: getter re-entered close()`);
+        assert.equal(nullWritesAfterReenter, 0, `${mode}: no stale connectTimer=null write after re-entry`);
+        assert.equal(timerBacking, 99, `${mode}: replacement connectTimer preserved`);
+        assert.deepStrictEqual(cleared, [11], `${mode}: stale connectTimer cleared once`);
+    }
+
+    // 1b. startStatsPolling() rollbackInterval(): stale-return and throwing
+    //     this.statsInterval getters, plus re-entrant this.pc getter when
+    //     statsInterval is unreadable, preserve a replacement statsInterval
+    //     and clear the stale interval once.
+    for (const mode of ["staleInterval", "throwInterval", "throwIntervalReenterPc"]) {
+        let nextInt = 20;
+        const cleared = [];
+        const { G3RtcWebRtcManager } = loadScript("live-media-manager.js", ["G3RtcWebRtcManager"], {
+            window: { setInterval: () => ++nextInt, clearInterval: (id) => cleared.push(id) },
+            document: { getElementById: () => null },
+            console: { log() {}, warn() {}, error() {} },
+            performance: { now: () => 1000 },
+            setInterval: () => ++nextInt,
+            clearInterval: (id) => cleared.push(id),
+        });
+        const mgr = new G3RtcWebRtcManager(null);
+        const pc1 = { getStats: async () => new Map() };
+        let pcBacking = pc1;
+        let intBacking = null;
+        let reentered = false;
+        let inReentry = false;
+        let firstSet = true;
+        let nullWritesAfterReenter = 0;
+        Object.defineProperty(mgr, "pc", {
+            configurable: true,
+            get() {
+                if (mode === "throwIntervalReenterPc" && !reentered && !firstSet) {
+                    reentered = true;
+                    inReentry = true;
+                    try {
+                        mgr.startStatsPolling();
+                    } finally {
+                        inReentry = false;
+                    }
+                    return pc1;
+                }
+                return pcBacking;
+            },
+            set(v) {
+                pcBacking = v;
+            },
+        });
+        Object.defineProperty(mgr, "statsInterval", {
+            configurable: true,
+            get() {
+                if (!reentered && intBacking === 21) {
+                    if (mode === "throwIntervalReenterPc") {
+                        throw new Error("statsInterval getter boom");
+                    }
+                    reentered = true;
+                    inReentry = true;
+                    try {
+                        mgr.startStatsPolling();
+                    } finally {
+                        inReentry = false;
+                    }
+                    if (mode === "throwInterval") throw new Error("statsInterval getter boom");
+                    return 21;
+                }
+                return intBacking;
+            },
+            set(v) {
+                if (reentered && !inReentry && v === null) {
+                    nullWritesAfterReenter++;
+                }
+                intBacking = v;
+                if (firstSet && v === 21) {
+                    firstSet = false;
+                    throw new Error("statsInterval set boom");
+                }
+            },
+        });
+        assert.throws(() => mgr.startStatsPolling(), /statsInterval set boom/);
+        assert.equal(reentered, true, `${mode}: getter re-entered startStatsPolling()`);
+        assert.equal(nullWritesAfterReenter, 0, `${mode}: no stale statsInterval=null write after re-entry`);
+        assert.equal(nextInt, 22, `${mode}: replacement interval created`);
+        assert.equal(intBacking, 22, `${mode}: replacement statsInterval preserved`);
+        assert.deepStrictEqual(cleared, [21], `${mode}: stale statsInterval cleared once`);
+    }
+
+    // 1c. initiateSession() clearOwnedField(): re-entrant initiateSession()
+    //     inside this.pc getter returning stale pc1 preserves replacement pc2.
+    {
+        const createdPcs = [];
+        class FakePC {
+            constructor() {
+                this.id = createdPcs.length + 1;
+                this.closed = 0;
+                createdPcs.push(this);
+            }
+            createDataChannel() {
+                if (this.id === 1) {
+                    mgr.close();
+                    throw new Error("dc boom");
+                }
+                return { close() {} };
+            }
+            addTransceiver() {
+                return { sender: { replaceTrack: async () => {} }, receiver: { track: { id: "rt" } } };
+            }
+            setLocalDescription() {
+                return new Promise(() => {});
+            }
+            createOffer() {
+                return new Promise(() => {});
+            }
+            close() {
+                this.closed++;
+            }
+            getSenders() {
+                return [];
+            }
+        }
+        const { G3RtcWebRtcManager } = loadScript("live-media-manager.js", ["G3RtcWebRtcManager"], {
+            RTCPeerConnection: FakePC,
+            MediaStream: class {
+                addTrack() {}
+            },
+            randomId: () => "id",
+            document: { getElementById: () => null },
+            console: { log() {}, warn() {}, error() {} },
+        });
+        const mgr = new G3RtcWebRtcManager(null);
+        let backingPc = null;
+        let reentered = false;
+        let inReentry = false;
+        let inCatchRead = false;
+        let nullWritesAfterReenter = 0;
+        Object.defineProperty(mgr, "pc", {
+            configurable: true,
+            get() {
+                if (inCatchRead && !reentered) {
+                    reentered = true;
+                    inReentry = true;
+                    try {
+                        void mgr.initiateSession();
+                    } finally {
+                        inReentry = false;
+                    }
+                    return createdPcs[0];
+                }
+                return backingPc;
+            },
+            set(v) {
+                if (reentered && !inReentry && v === null) {
+                    nullWritesAfterReenter++;
+                }
+                backingPc = v;
+            },
+        });
+        const origClose = G3RtcWebRtcManager.prototype.close;
+        mgr.close = function (opts) {
+            const res = origClose.call(this, opts);
+            if (createdPcs.length === 1) inCatchRead = true;
+            return res;
+        };
+        await assert.rejects(() => mgr.initiateSession(), /dc boom/);
+        assert.equal(reentered, true, "this.pc getter re-entered initiateSession()");
+        assert.equal(nullWritesAfterReenter, 0, "no stale pc=null write after re-entry");
+        assert.equal(createdPcs.length, 2, "replacement pc created");
+        assert.equal(backingPc, createdPcs[1], "replacement pc preserved");
+        assert.equal(createdPcs[0].closed, 1, "stale pc1 closed once");
+        assert.equal(createdPcs[1].closed, 0, "replacement pc2 kept open");
+    }
+});
+
+test("clearPreviewSrcObject and clearMatchingVideoSrc re-check WeakMap ownership across re-entrant DOM reads and mutations", () => {
+    // 2a. LiveFrameSource clearPreviewSrcObject() across _detach() and _attach()
+    //     cleanupSuperseded()/catch: stale-return and throwing preview.srcObject
+    //     getters re-entering _attach(s2) preserve s2 on preview.srcObject and
+    //     src.stream while still stopping s1's tracks.
+    for (const mode of ["detachStaleReturn", "detachThrow", "attachCatchThrow"]) {
+        const { LiveFrameSource } = loadScript("live-media-manager.js", ["LiveFrameSource"], {
+            console: { log() {}, warn() {}, error() {} },
+            setInterval: () => 1,
+            clearInterval() {},
+        });
+        let s1Stops = 0;
+        let s2Stops = 0;
+        const t1 = {
+            readyState: "live",
+            stop() {
+                s1Stops++;
+            },
+            addEventListener() {},
+        };
+        const t2 = {
+            readyState: "live",
+            stop() {
+                s2Stops++;
+            },
+            addEventListener() {},
+        };
+        const s1 = { id: "s1", getTracks: () => [t1], getVideoTracks: () => [t1] };
+        const s2 = { id: "s2", getTracks: () => [t2], getVideoTracks: () => [t2] };
+        let previewBacking = null;
+        let previewReentered = false;
+        let inReentry = false;
+        let nullWritesAfterReenter = 0;
+        const preview = {};
+        const src = new LiveFrameSource(preview);
+        Object.defineProperty(preview, "srcObject", {
+            configurable: true,
+            get() {
+                if (!previewReentered && previewBacking === s1) {
+                    previewReentered = true;
+                    inReentry = true;
+                    try {
+                        src._attach(s2, false);
+                    } finally {
+                        inReentry = false;
+                    }
+                    if (mode === "detachThrow" || mode === "attachCatchThrow") {
+                        throw new Error("preview getter boom");
+                    }
+                    return s1;
+                }
+                return previewBacking;
+            },
+            set(v) {
+                if (previewReentered && !inReentry && v === null) {
+                    nullWritesAfterReenter++;
+                }
+                previewBacking = v;
+                if (v === s1) {
+                    if (mode === "attachCatchThrow") {
+                        throw new Error("preview setter boom");
+                    }
+                    src._detach();
+                }
+            },
+        });
+        if (mode === "attachCatchThrow") {
+            assert.throws(() => src._attach(s1, false), /preview setter boom/);
+        } else {
+            assert.equal(src._attach(s1, false), false);
+        }
+        assert.equal(previewReentered, true, `${mode}: preview.srcObject getter re-entered _attach(s2)`);
+        assert.equal(nullWritesAfterReenter, 0, `${mode}: no stale preview.srcObject=null write after re-entry`);
+        assert.equal(previewBacking, s2, `${mode}: replacement preview srcObject preserved`);
+        assert.equal(src.stream, s2, `${mode}: replacement stream preserved`);
+        assert.equal(s1Stops, 1, `${mode}: stale stream s1 stopped once`);
+        assert.equal(s2Stops, 0, `${mode}: replacement stream s2 kept live`);
+    }
+
+    // 2b. LiveVideoOutputManager clearMatchingVideoSrc() across resetPlayer(),
+    //     initMediaSource() previousObjectUrl, and rollbackInit(): re-entrant
+    //     initMediaSource() inside video.getAttribute("src"), video.pause(),
+    //     or throwing getAttribute("src") preserves replacement blob:2 without
+    //     stripping src or calling load() on the replacement.
+    for (const mode of ["resetGetAttr", "resetPause", "initPrevGetAttr", "rollbackThrowGetAttr"]) {
+        let urlSeq = 0;
+        let reentered = false;
+        let currentSrc = null;
+        let throwNextSrcSet = false;
+        const removedAttrs = [];
+        const revoked = [];
+        let loadCallsAfterReenter = 0;
+        class FakeMediaSource {
+            constructor() {
+                this.readyState = "closed";
+            }
+            addEventListener() {}
+            static isTypeSupported() {
+                return true;
+            }
+        }
+        let mgr = null;
+        const videoEl = {
+            style: {},
+            addEventListener() {},
+            setAttribute(k, v) {
+                if (k === "src") currentSrc = v;
+            },
+            getAttribute(k) {
+                if (k === "src") {
+                    const snap = currentSrc;
+                    if (!reentered && snap === "blob:1") {
+                        if (mode === "resetGetAttr" || mode === "initPrevGetAttr") {
+                            reentered = true;
+                            mgr.initMediaSource();
+                            return snap;
+                        }
+                        if (mode === "rollbackThrowGetAttr") {
+                            reentered = true;
+                            mgr.initMediaSource();
+                            throw new Error("getAttribute src boom");
+                        }
+                    }
+                    return snap;
+                }
+                return null;
+            },
+            removeAttribute(k) {
+                removedAttrs.push({ k, srcAtRemove: currentSrc });
+                if (k === "src") currentSrc = null;
+            },
+            pause() {
+                if (mode === "resetPause" && !reentered && currentSrc === "blob:1") {
+                    reentered = true;
+                    mgr.initMediaSource();
+                }
+            },
+            load() {
+                if (reentered) loadCallsAfterReenter++;
+            },
+            play: () => Promise.resolve(),
+            set src(v) {
+                currentSrc = v;
+                if (throwNextSrcSet) {
+                    throwNextSrcSet = false;
+                    throw new Error("video.src set boom");
+                }
+            },
+            get src() {
+                return currentSrc;
+            },
+        };
+        const { LiveVideoOutputManager } = loadScript("live-media-manager.js", ["LiveVideoOutputManager"], {
+            MediaSource: FakeMediaSource,
+            URL: {
+                createObjectURL: () => `blob:${++urlSeq}`,
+                revokeObjectURL: (u) => revoked.push(u),
+            },
+            document: { getElementById: (id) => (id === "video_player" ? videoEl : null) },
+            console: { log() {}, warn() {}, error() {} },
+        });
+        mgr = new LiveVideoOutputManager();
+        if (mode === "rollbackThrowGetAttr") {
+            throwNextSrcSet = true;
+            assert.throws(() => mgr.initMediaSource(), /video\.src set boom/);
+            assert.equal(reentered, true, `${mode}: getAttribute("src") re-entered initMediaSource()`);
+            assert.equal(currentSrc, "blob:2", `${mode}: replacement blob:2 preserved`);
+            assert.deepStrictEqual(removedAttrs, [], `${mode}: replacement src not removed`);
+            assert.equal(loadCallsAfterReenter, 0, `${mode}: load() not called on replacement`);
+            assert.ok(revoked.includes("blob:1"), `${mode}: stale blob:1 still revoked`);
+        } else {
+            mgr.initMediaSource();
+            assert.equal(currentSrc, "blob:1");
+            if (mode === "initPrevGetAttr") {
+                mgr.initMediaSource();
+                // Outer initMediaSource() created blob:2 as replacement during previousObjectUrl clear;
+                // once superseded, outer initMediaSource() returned early without creating blob:3.
+                assert.equal(reentered, true, `${mode}: getAttribute("src") re-entered initMediaSource()`);
+                assert.equal(currentSrc, "blob:2", `${mode}: replacement blob:2 preserved`);
+            } else {
+                mgr.resetPlayer();
+                assert.equal(reentered, true, `${mode}: DOM hook re-entered initMediaSource()`);
+                assert.equal(currentSrc, "blob:2", `${mode}: replacement blob:2 preserved`);
+            }
+            assert.deepStrictEqual(removedAttrs, [], `${mode}: replacement src not removed`);
+            assert.equal(loadCallsAfterReenter, 0, `${mode}: load() not called on replacement`);
+            assert.ok(revoked.includes("blob:1"), `${mode}: stale blob:1 still revoked`);
+        }
+    }
+});
