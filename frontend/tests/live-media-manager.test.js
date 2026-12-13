@@ -44150,3 +44150,360 @@ test("clearPreviewSrcObject and clearMatchingVideoSrc re-check WeakMap ownership
         }
     }
 });
+
+test("LiveScreenManager.startCapture inline _detach and LiveAudioOutputManager reset rollbacks re-check WeakMap ownership", async () => {
+    // 1. LiveScreenManager.startCapture(): throwing _detach override that already
+    //    delegated to LiveFrameSource.prototype._detach must not invoke
+    //    prototype._detach a second time; one that threw before delegating still
+    //    falls back once; newly picked stream is stopped in both cases.
+    for (const delegateFirst of [true, false]) {
+        let priorStops = 0;
+        let pickedStops = 0;
+        const priorTrack = {
+            kind: "video",
+            readyState: "live",
+            stop() {
+                priorStops++;
+            },
+            addEventListener() {},
+        };
+        const priorStream = { getTracks: () => [priorTrack], getVideoTracks: () => [priorTrack] };
+        const pickedTrack = {
+            kind: "video",
+            readyState: "live",
+            stop() {
+                pickedStops++;
+            },
+            addEventListener() {},
+        };
+        const pickedStream = { getTracks: () => [pickedTrack], getVideoTracks: () => [pickedTrack] };
+        const { LiveFrameSource, LiveScreenManager } = loadScript(
+            "live-media-manager.js",
+            ["LiveFrameSource", "LiveScreenManager"],
+            {
+                navigator: { mediaDevices: { getDisplayMedia: async () => pickedStream } },
+                console: { log() {}, warn() {}, error() {} },
+            }
+        );
+        const scr = new LiveScreenManager(null, null);
+        scr._attach(priorStream, false);
+        const origDetach = LiveFrameSource.prototype._detach;
+        let protoCalls = 0;
+        LiveFrameSource.prototype._detach = function () {
+            protoCalls++;
+            return origDetach.call(this);
+        };
+        scr._detach = function () {
+            if (delegateFirst) {
+                LiveFrameSource.prototype._detach.call(this);
+            }
+            throw new Error("detach override boom");
+        };
+        await assert.rejects(() => scr.startCapture({ sendFrames: false }), /detach override boom/);
+        assert.equal(protoCalls, 1, `delegateFirst=${delegateFirst}: prototype._detach ran exactly once`);
+        assert.equal(priorStops, 1, `delegateFirst=${delegateFirst}: prior stream stopped once`);
+        assert.equal(pickedStops, 1, `delegateFirst=${delegateFirst}: picked stream stopped once`);
+    }
+
+    // 2a. LiveAudioOutputManager.processorFailed() crashDelayMs rollback: re-entrant
+    //     processorFailed() inside this.crashDelayMs getter preserves replacement crashDelayMs.
+    {
+        const { LiveAudioOutputManager } = loadScript("live-media-manager.js", ["LiveAudioOutputManager"], {
+            performance: { now: () => 1000 },
+            console: { log() {}, warn() {}, error() {} },
+        });
+        const out = new LiveAudioOutputManager();
+        const node1 = { id: 1, port: { postMessage() {} }, disconnect() {} };
+        const node2 = { id: 2, port: { postMessage() {} }, disconnect() {} };
+        out.workletNode = node1;
+        out.startedAt = 1000;
+        let backingCrashDelay = 0;
+        let resetTriggered = false;
+        let reenteredCrash = false;
+        let staleDelay = 0;
+        Object.defineProperty(out, "crashDelayMs", {
+            configurable: true,
+            get() {
+                if (resetTriggered && !reenteredCrash) {
+                    reenteredCrash = true;
+                    out.workletNode = node2;
+                    out.startedAt = 1000;
+                    out.processorFailed(node2, new Error("second crash"));
+                    return staleDelay;
+                }
+                return backingCrashDelay;
+            },
+            set(v) {
+                backingCrashDelay = v;
+                if (v > 0 && !resetTriggered) {
+                    staleDelay = v;
+                    resetTriggered = true;
+                    out.close();
+                }
+            },
+        });
+        out.processorFailed(node1, new Error("first crash"));
+        assert.equal(resetTriggered, true);
+        assert.equal(reenteredCrash, true);
+        assert.equal(backingCrashDelay, 1000, "replacement crashDelayMs preserved after re-entrant processorFailed()");
+    }
+
+    // 2b. LiveAudioOutputManager.processorFailed() retryAt rollback: re-entrant
+    //     backOff() inside this.retryAt getter preserves replacement retryAt.
+    {
+        const { LiveAudioOutputManager } = loadScript("live-media-manager.js", ["LiveAudioOutputManager"], {
+            performance: { now: () => 1000 },
+            console: { log() {}, warn() {}, error() {} },
+        });
+        const out = new LiveAudioOutputManager();
+        const node = { port: { postMessage() {} }, disconnect() {} };
+        out.workletNode = node;
+        out.startedAt = 1000;
+        let backingRetryAt = 0;
+        let resetTriggered = false;
+        let reenteredBackOff = false;
+        let staleValue = 0;
+        Object.defineProperty(out, "retryAt", {
+            configurable: true,
+            get() {
+                if (resetTriggered && !reenteredBackOff) {
+                    reenteredBackOff = true;
+                    out.backOff(Promise.resolve());
+                    return staleValue;
+                }
+                return backingRetryAt;
+            },
+            set(v) {
+                backingRetryAt = v;
+                if (v > 0 && !resetTriggered) {
+                    staleValue = v;
+                    resetTriggered = true;
+                    out.close();
+                }
+            },
+        });
+        out.processorFailed(node, new Error("boom"));
+        assert.equal(resetTriggered, true);
+        assert.equal(reenteredBackOff, true);
+        assert.equal(backingRetryAt, 2000, "replacement retryAt preserved after re-entrant backOff()");
+    }
+
+    // 3. LiveAudioOutputManager.backOff() retryDelayMs and retryAt rollbacks:
+    //    re-entrant backOff() inside either getter preserves replacement values.
+    for (const field of ["retryDelayMs", "retryAt"]) {
+        const { LiveAudioOutputManager } = loadScript("live-media-manager.js", ["LiveAudioOutputManager"], {
+            performance: { now: () => 1000 },
+            console: { log() {}, warn() {}, error() {} },
+        });
+        const out = new LiveAudioOutputManager();
+        let backing = 0;
+        let resetTriggered = false;
+        let reenteredBackOff = false;
+        let staleValue = 0;
+        Object.defineProperty(out, field, {
+            configurable: true,
+            get() {
+                if (resetTriggered && !reenteredBackOff) {
+                    reenteredBackOff = true;
+                    out.backOff(Promise.resolve());
+                    return staleValue;
+                }
+                return backing;
+            },
+            set(v) {
+                backing = v;
+                if (v > 0 && !resetTriggered) {
+                    staleValue = v;
+                    resetTriggered = true;
+                    out.close();
+                }
+            },
+        });
+        out.backOff(Promise.resolve());
+        assert.equal(resetTriggered, true, `${field}: reset triggered`);
+        assert.equal(reenteredBackOff, true, `${field}: getter re-entered backOff()`);
+        assert.equal(
+            backing,
+            field === "retryDelayMs" ? 1000 : 2000,
+            `${field}: replacement value preserved after re-entrant backOff()`
+        );
+    }
+
+    // 4. LiveAudioOutputManager.reportFailure() crashReported rollback: re-entrant
+    //    reportFailure() inside this.crashReported getter preserves crashReported=true.
+    {
+        const { LiveAudioOutputManager } = loadScript("live-media-manager.js", ["LiveAudioOutputManager"], {
+            console: { log() {}, warn() {}, error() {} },
+        });
+        const out = new LiveAudioOutputManager();
+        let backingReported = false;
+        let resetTriggered = false;
+        let reenteredReport = false;
+        Object.defineProperty(out, "crashReported", {
+            configurable: true,
+            get() {
+                if (resetTriggered && !reenteredReport) {
+                    reenteredReport = true;
+                    out.reportFailure("second");
+                    return true;
+                }
+                return backingReported;
+            },
+            set(v) {
+                backingReported = v;
+                if (v === true && !resetTriggered) {
+                    resetTriggered = true;
+                    out.close();
+                }
+            },
+        });
+        out.reportFailure("first");
+        assert.equal(resetTriggered, true);
+        assert.equal(reenteredReport, true);
+        assert.equal(backingReported, true, "replacement crashReported=true preserved");
+    }
+});
+
+test("LiveVideoOutputManager.initMediaSource sourceopen catch re-checks WeakMap ownership after field and error reads", () => {
+    for (const mode of [
+        "sbStaleReturn",
+        "sbThrow",
+        "msStaleReturn",
+        "msThrow",
+        "errMsgReenter",
+        "markUnplayableGetter",
+    ]) {
+        let nextMs = 0;
+        const msInstances = [];
+        class FakeMediaSource {
+            constructor() {
+                this.id = ++nextMs;
+                this.readyState = "open";
+                this.listeners = {};
+                msInstances.push(this);
+            }
+            addEventListener(type, fn) {
+                (this.listeners[type] ||= []).push(fn);
+            }
+            addSourceBuffer() {
+                return {
+                    id: this.id,
+                    addEventListener() {},
+                };
+            }
+            endOfStream() {}
+        }
+        FakeMediaSource.isTypeSupported = () => true;
+        const videoEl = {
+            style: {},
+            src: "",
+            getAttribute: () => videoEl.src,
+            setAttribute: (k, v) => {
+                if (k === "src") videoEl.src = v;
+            },
+            removeAttribute: (k) => {
+                if (k === "src") videoEl.src = "";
+            },
+            addEventListener() {},
+            play: () => Promise.resolve(),
+        };
+        const { LiveVideoOutputManager } = loadScript("live-media-manager.js", ["LiveVideoOutputManager"], {
+            MediaSource: FakeMediaSource,
+            URL: { createObjectURL: (ms) => `blob:${ms.id}`, revokeObjectURL() {} },
+            document: { getElementById: (id) => (id === "video_player" ? videoEl : null) },
+            console: { log() {}, warn() {}, error() {} },
+        });
+        const vid = new LiveVideoOutputManager();
+        let backingMs = null;
+        let backingSb = null;
+        let reentered = false;
+        let threwInit = false;
+        let markUnplayableCalls = 0;
+        const reenterReplacement = () => {
+            reentered = true;
+            vid.initMediaSource();
+            msInstances[1].listeners.sourceopen[0]();
+        };
+        Object.defineProperty(vid, "mediaSource", {
+            configurable: true,
+            get() {
+                if (
+                    (mode === "msStaleReturn" || mode === "msThrow") &&
+                    threwInit &&
+                    backingMs &&
+                    backingMs.id === 1 &&
+                    !reentered
+                ) {
+                    const stale = backingMs;
+                    reenterReplacement();
+                    if (mode === "msThrow") throw new Error("mediaSource getter boom");
+                    return stale;
+                }
+                return backingMs;
+            },
+            set(v) {
+                backingMs = v;
+            },
+        });
+        Object.defineProperty(vid, "sourceBuffer", {
+            configurable: true,
+            get() {
+                if (
+                    (mode === "sbStaleReturn" || mode === "sbThrow") &&
+                    threwInit &&
+                    backingSb &&
+                    backingSb.id === 1 &&
+                    !reentered
+                ) {
+                    const stale = backingSb;
+                    reenterReplacement();
+                    if (mode === "sbThrow") throw new Error("sourceBuffer getter boom");
+                    return stale;
+                }
+                return backingSb;
+            },
+            set(v) {
+                backingSb = v;
+            },
+        });
+        const origMarkUnplayable = LiveVideoOutputManager.prototype.markUnplayable;
+        Object.defineProperty(vid, "markUnplayable", {
+            configurable: true,
+            get() {
+                if (mode === "markUnplayableGetter" && threwInit && !reentered) {
+                    reenterReplacement();
+                }
+                return function (...args) {
+                    markUnplayableCalls++;
+                    return origMarkUnplayable.apply(this, args);
+                };
+            },
+        });
+        const origProcessQueue = LiveVideoOutputManager.prototype.processQueue;
+        vid.processQueue = function () {
+            if (!threwInit) {
+                threwInit = true;
+                if (mode === "errMsgReenter") {
+                    const err = {};
+                    Object.defineProperty(err, "message", {
+                        get() {
+                            if (!reentered) reenterReplacement();
+                            return "processQueue boom";
+                        },
+                    });
+                    throw err;
+                }
+                throw new Error("processQueue boom");
+            }
+            return origProcessQueue.apply(this, arguments);
+        };
+        vid.initMediaSource();
+        msInstances[0].listeners.sourceopen[0]();
+        assert.equal(reentered, true, `${mode}: re-entered initMediaSource()`);
+        assert.equal(backingMs && backingMs.id, 2, `${mode}: replacement mediaSource preserved`);
+        assert.equal(backingSb && backingSb.id, 2, `${mode}: replacement sourceBuffer preserved`);
+        assert.equal(vid.initialized, true, `${mode}: replacement initialized preserved`);
+        assert.equal(vid.unplayableDetail, null, `${mode}: replacement not marked unplayable`);
+        assert.equal(markUnplayableCalls, 0, `${mode}: markUnplayable not called on replacement`);
+    }
+});

@@ -1854,14 +1854,16 @@ class LiveAudioOutputManager {
                 elapsedMs >= PLAYER_CRASH_RESET_MS ? 0 : readTeardownField(() => this.crashDelayMs);
             if (isSuperseded()) return;
             const crashDelayMs = nextBackoffDelayMs(previousDelayMs);
+            const wasCrashDelayResetOnly = () =>
+                (audioOutputCrashCounts.get(this) || 0) === crashCount && wasResetByCloseOrResume();
             writeTeardownField(() => {
                 this.crashDelayMs = crashDelayMs;
             });
             if (isSuperseded()) {
                 if (
-                    (audioOutputCrashCounts.get(this) || 0) === crashCount &&
-                    wasResetByCloseOrResume() &&
-                    readTeardownField(() => this.crashDelayMs) === crashDelayMs
+                    wasCrashDelayResetOnly() &&
+                    readTeardownField(() => this.crashDelayMs) === crashDelayMs &&
+                    wasCrashDelayResetOnly()
                 ) {
                     writeTeardownField(() => {
                         this.crashDelayMs = 0;
@@ -1885,7 +1887,7 @@ class LiveAudioOutputManager {
                 this.retryAt = retryAt;
             });
             if (isSuperseded()) {
-                if (wasResetOnly() && readTeardownField(() => this.retryAt) === retryAt) {
+                if (wasResetOnly() && readTeardownField(() => this.retryAt) === retryAt && wasResetOnly()) {
                     writeTeardownField(() => {
                         this.retryAt = 0;
                     });
@@ -1920,13 +1922,12 @@ class LiveAudioOutputManager {
         writeTeardownField(() => {
             this.crashReported = true;
         });
+        const wasResetOnly = () =>
+            (audioOutputReportCounts.get(this) || 0) === reportCount &&
+            ((audioOutputCloseCounts.get(this) || 0) !== closeCount ||
+                (audioOutputResumeCounts.get(this) || 0) !== resumeCount);
         if (isSuperseded()) {
-            if (
-                (audioOutputReportCounts.get(this) || 0) === reportCount &&
-                ((audioOutputCloseCounts.get(this) || 0) !== closeCount ||
-                    (audioOutputResumeCounts.get(this) || 0) !== resumeCount) &&
-                readTeardownField(() => this.crashReported) === true
-            ) {
+            if (wasResetOnly() && readTeardownField(() => this.crashReported) === true && wasResetOnly()) {
                 writeTeardownField(() => {
                     this.crashReported = false;
                 });
@@ -1968,14 +1969,16 @@ class LiveAudioOutputManager {
         const now = readMediaPerformanceNow();
         if (isSuperseded()) return;
         const retryAt = Number.isFinite(now) ? now + retryDelayMs : Infinity;
+        const wasDelayResetOnly = () =>
+            (audioOutputBackOffCounts.get(this) || 0) === backOffCount && wasResetByCloseOrResume();
         writeTeardownField(() => {
             this.retryDelayMs = retryDelayMs;
         });
         if (isSuperseded()) {
             if (
-                (audioOutputBackOffCounts.get(this) || 0) === backOffCount &&
-                wasResetByCloseOrResume() &&
-                readTeardownField(() => this.retryDelayMs) === retryDelayMs
+                wasDelayResetOnly() &&
+                readTeardownField(() => this.retryDelayMs) === retryDelayMs &&
+                wasDelayResetOnly()
             ) {
                 writeTeardownField(() => {
                     this.retryDelayMs = 0;
@@ -1987,7 +1990,7 @@ class LiveAudioOutputManager {
             this.retryAt = retryAt;
         });
         if (isSuperseded()) {
-            if (wasResetOnly() && readTeardownField(() => this.retryAt) === retryAt) {
+            if (wasResetOnly() && readTeardownField(() => this.retryAt) === retryAt && wasResetOnly()) {
                 writeTeardownField(() => {
                     this.retryAt = 0;
                 });
@@ -4829,6 +4832,7 @@ class LiveScreenManager extends LiveFrameSource {
         // A share already running is replaced; fall back to prototype._detach
         // if an override throws, without leaking the newly picked stream.
         const fallbackDetach = LiveFrameSource.prototype._detach;
+        const beforeDetachCount = frameSourceDetachCounts.get(this) || 0;
         /** @type {unknown} */
         let calledDetach = null;
         try {
@@ -4842,9 +4846,13 @@ class LiveScreenManager extends LiveFrameSource {
             }
             calledDetach = detach;
             detach.call(this);
+            if (!isSupersededByLifecycle() && (frameSourceDetachCounts.get(this) || 0) === beforeDetachCount) {
+                frameSourceDetachCounts.set(this, beforeDetachCount + 1);
+            }
         } catch (error) {
             if (
                 !isSupersededByLifecycle() &&
+                (frameSourceDetachCounts.get(this) || 0) === beforeDetachCount &&
                 calledDetach !== fallbackDetach &&
                 typeof fallbackDetach === "function"
             ) {
@@ -5648,32 +5656,34 @@ class LiveVideoOutputManager {
                     let sameMediaSource = !isSuperseded();
                     if (sameMediaSource) {
                         try {
-                            sameMediaSource = this.mediaSource === mediaSource;
+                            sameMediaSource = this.mediaSource === mediaSource && !isSuperseded();
                         } catch {
-                            // Best effort: getter threw, so treat this stream as still current.
+                            // Best effort: getter threw, so treat this stream as still current unless superseded.
+                            sameMediaSource = !isSuperseded();
                         }
                     }
-                    if (sourceBufferAttempted && sourceBuffer) {
-                        let clearSourceBuffer = sameMediaSource;
-                        try {
-                            clearSourceBuffer = this.sourceBuffer === sourceBuffer;
-                        } catch {
-                            // Best effort: getter threw after assignment, so clear unless stream was replaced.
-                        }
-                        if (clearSourceBuffer) {
-                            writeTeardownField(() => {
-                                this.sourceBuffer = null;
-                            });
-                        }
+                    if (sourceBufferAttempted && sourceBuffer && !isReplaced()) {
+                        clearOwnedMediaField(
+                            this,
+                            "sourceBuffer",
+                            sourceBuffer,
+                            () => sameMediaSource && !isSuperseded(),
+                            () => !isReplaced()
+                        );
                     }
-                    if (initializedAttempted && sameMediaSource) {
+                    if (initializedAttempted && sameMediaSource && !isSuperseded()) {
                         writeTeardownField(() => {
                             this.initialized = false;
                         });
                     }
-                    if (sameMediaSource) {
+                    if (sameMediaSource && !isSuperseded()) {
                         const detail = `Error adding source buffer: ${formatMediaError(e)}`;
-                        runVideoOutputMethod(this, "markUnplayable", { args: [detail] });
+                        if (!isSuperseded()) {
+                            runVideoOutputMethod(this, "markUnplayable", {
+                                args: [detail],
+                                shouldRun: () => !isSuperseded(),
+                            });
+                        }
                     }
                 }
             });
