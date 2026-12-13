@@ -40710,3 +40710,417 @@ test("startAudioInput(), turnBtnClick(), and stopAudioInput() re-check ownership
         assert.equal(micLevel.hidden, false);
     }
 });
+
+test("startScreenCapture() re-checks ownership and modal generations across picker, stop, attach, and catch getters", async () => {
+    // 1. Picker catch: endSession(), newer startScreenCapture(), or newer modal inside err.name / err.message
+    //    suppresses the stale error dialog.
+    for (const [hookProp, mode] of [
+        ["name", "endSession"],
+        ["name", "newScreen"],
+        ["name", "showModal"],
+        ["message", "endSession"],
+        ["message", "newScreen"],
+        ["message", "showModal"],
+        ["message", "openModal"],
+    ]) {
+        const { context, element } = loadSession();
+        const dialogs = [];
+        const origShowModal = context.AppUI.showModal;
+        context.AppUI.showModal = (msg) => {
+            dialogs.push(msg);
+            return origShowModal.call(context.AppUI, msg);
+        };
+        let secondStartCalls = 0;
+        let firstCall = true;
+        context.AppState.liveScreenManager = {
+            intervalMs: 0,
+            async startCapture() {
+                if (!firstCall) {
+                    secondStartCalls++;
+                    return false;
+                }
+                firstCall = false;
+                const err = {};
+                let triggered = false;
+                const trigger = () => {
+                    if (triggered) return;
+                    triggered = true;
+                    if (mode === "endSession") {
+                        context.endSession();
+                    } else if (mode === "newScreen") {
+                        void context.startScreenCapture();
+                    } else if (mode === "showModal") {
+                        context.AppUI.showModal("Newer picker modal");
+                    } else {
+                        context.openModal();
+                    }
+                };
+                Object.defineProperty(err, "name", {
+                    get() {
+                        if (hookProp === "name") trigger();
+                        return "AbortError";
+                    },
+                });
+                Object.defineProperty(err, "message", {
+                    get() {
+                        if (hookProp === "message") trigger();
+                        return "picker failed";
+                    },
+                });
+                throw err;
+            },
+            stopCapture() {},
+        };
+        await context.startScreenCapture();
+        if (mode === "showModal") {
+            assert.deepEqual(dialogs, ["Newer picker modal"], `${hookProp}/${mode}`);
+            assert.equal(element("dialogMessage").textContent, "Newer picker modal", `${hookProp}/${mode}`);
+        } else {
+            assert.deepEqual(dialogs, [], `${hookProp}/${mode}`);
+        }
+        if (mode === "newScreen") {
+            assert.equal(secondStartCalls, 1, `${hookProp}/${mode}`);
+        }
+    }
+
+    // 2. Post-picker endSession() cleanup: screen.stopCapture getter superseded by newer startScreenCapture()
+    //    skips invoking stale stopCapture.
+    {
+        const { context } = loadSession();
+        let postPickerStopCalls = 0;
+        let startCalls = 0;
+        let inPostPicker = false;
+        const screen = {
+            intervalMs: 0,
+            async startCapture() {
+                startCalls++;
+                if (startCalls === 1) {
+                    context.endSession();
+                    inPostPicker = true;
+                    return true;
+                }
+                return false;
+            },
+        };
+        let hooked = false;
+        Object.defineProperty(screen, "stopCapture", {
+            configurable: true,
+            get() {
+                if (inPostPicker && !hooked) {
+                    hooked = true;
+                    void context.startScreenCapture();
+                }
+                return () => {
+                    if (inPostPicker) postPickerStopCalls++;
+                };
+            },
+        });
+        context.AppState.liveScreenManager = screen;
+        await context.startScreenCapture();
+        assert.equal(hooked, true);
+        assert.equal(postPickerStopCalls, 0);
+    }
+
+    // 3. Post-picker liveVideoManager.stopWebcam getter triggering endSession() or videoAttempt++ skips stopWebcam.
+    for (const mode of ["endSession", "videoBump"]) {
+        const { context } = loadSession();
+        let staleStopWebcamCalls = 0;
+        let inEndSession = false;
+        context.AppState.liveScreenManager = {
+            intervalMs: 0,
+            async startCapture() {
+                return true;
+            },
+            stopCapture() {},
+            startSendingFrames() {},
+        };
+        let hooked = false;
+        const videoMgr = {};
+        Object.defineProperty(videoMgr, "stopWebcam", {
+            configurable: true,
+            get() {
+                if (!hooked) {
+                    hooked = true;
+                    if (mode === "endSession") {
+                        inEndSession = true;
+                        context.endSession();
+                        inEndSession = false;
+                    } else {
+                        context.AppState.videoAttempt += 1;
+                    }
+                }
+                return () => {
+                    if (!inEndSession) staleStopWebcamCalls++;
+                };
+            },
+        });
+        context.AppState.liveVideoManager = videoMgr;
+        await context.startScreenCapture();
+        assert.equal(hooked, true, mode);
+        assert.equal(staleStopWebcamCalls, 0, mode);
+    }
+
+    // 4. Attach catch: screen.stopCapture and webRtcManager.detachVideoStream getters re-check isSuperseded(),
+    //    and a newer modal opened during deviceErrorReason(err) is not overwritten.
+    {
+        const { context } = loadSession();
+        let stopCaptureCalls = 0;
+        let detachCalls = 0;
+        const screen = {
+            intervalMs: 0,
+            stream: { id: "scr1" },
+            async startCapture() {
+                return true;
+            },
+        };
+        let stopHooked = false;
+        Object.defineProperty(screen, "stopCapture", {
+            configurable: true,
+            get() {
+                if (!stopHooked) {
+                    stopHooked = true;
+                    context.AppState.videoAttempt += 1;
+                }
+                return () => {
+                    stopCaptureCalls++;
+                };
+            },
+        });
+        context.AppState.liveScreenManager = screen;
+        context.AppState.liveVideoManager = { stopWebcam() {} };
+        context.AppState.geminiLiveApi.transportMode = "webrtc";
+        context.AppState.geminiLiveApi.webRtcManager = {
+            async attachVideoStream() {
+                throw new Error("attach boom");
+            },
+            detachVideoStream() {
+                detachCalls++;
+            },
+        };
+        await context.startScreenCapture();
+        assert.equal(stopHooked, true);
+        assert.equal(stopCaptureCalls, 0);
+        assert.equal(detachCalls, 0);
+    }
+    {
+        const { context } = loadSession();
+        let detachCalls = 0;
+        const screen = {
+            intervalMs: 0,
+            stream: { id: "scr2" },
+            async startCapture() {
+                return true;
+            },
+            stopCapture() {},
+        };
+        context.AppState.liveScreenManager = screen;
+        context.AppState.liveVideoManager = { stopWebcam() {} };
+        context.AppState.geminiLiveApi.transportMode = "webrtc";
+        const rtc = {
+            async attachVideoStream() {
+                throw new Error("attach boom");
+            },
+        };
+        let detachHooked = false;
+        Object.defineProperty(rtc, "detachVideoStream", {
+            configurable: true,
+            get() {
+                if (!detachHooked) {
+                    detachHooked = true;
+                    context.endSession();
+                }
+                return () => {
+                    detachCalls++;
+                };
+            },
+        });
+        context.AppState.geminiLiveApi.webRtcManager = rtc;
+        await context.startScreenCapture();
+        assert.equal(detachHooked, true);
+        assert.equal(detachCalls, 0);
+    }
+    {
+        const { context, element } = loadSession();
+        context.AppState.liveScreenManager = {
+            intervalMs: 0,
+            stream: { id: "scr3" },
+            async startCapture() {
+                return true;
+            },
+            stopCapture() {},
+        };
+        context.AppState.liveVideoManager = { stopWebcam() {} };
+        context.AppState.geminiLiveApi.transportMode = "webrtc";
+        context.AppState.geminiLiveApi.webRtcManager = {
+            async attachVideoStream() {
+                const err = {};
+                Object.defineProperty(err, "message", {
+                    get() {
+                        context.AppUI.showModal("Newer attach modal");
+                        return "attach failed";
+                    },
+                });
+                throw err;
+            },
+            detachVideoStream() {},
+        };
+        await context.startScreenCapture();
+        assert.equal(element("dialogMessage").textContent, "Newer attach modal");
+    }
+});
+
+test("handleFcFileInputChange(), handleAvatarFileInputChange(), and useSampleAvatar() guard modal supersession across DOM writes and errorReason()", async () => {
+    // 1. handleFcFileInputChange() success path: newer modal during #fcFileName update is preserved,
+    //    while #fcRemove still unhides; normal path without re-entrant modal still shows Loaded dialog.
+    {
+        const { context, element, document } = loadApp();
+        context.GeminiLiveAPI.toFunctionDeclarations = (x) => x;
+        const origGet = document.getElementById;
+        let reentered = false;
+        document.getElementById = function (id) {
+            const el = origGet.call(this, id);
+            if (id === "fcFileName" && !reentered) {
+                reentered = true;
+                context.AppUI.showModal("Newer modal during fcFileName");
+            }
+            return el;
+        };
+        await context.handleFcFileInputChange({
+            target: {
+                value: "fc.json",
+                files: [{ name: "fc.json", size: 32, text: async () => JSON.stringify([{ name: "ping" }]) }],
+            },
+        });
+        assert.equal(reentered, true);
+        assert.equal(element("fcRemove").hidden, false);
+        assert.equal(element("dialogMessage").textContent, "Newer modal during fcFileName");
+
+        // Control: subsequent normal load still shows Loaded modal.
+        await context.handleFcFileInputChange({
+            target: {
+                value: "fc2.json",
+                files: [{ name: "fc2.json", size: 32, text: async () => JSON.stringify([{ name: "pong" }]) }],
+            },
+        });
+        assert.match(element("dialogMessage").textContent, /^Loaded 1 function declaration\(s\) from "fc2\.json"\./);
+    }
+
+    // 2. handleFcFileInputChange() catch path: newer modal opened inside file.text() errorReason()
+    //    or outer catch errorReason() is preserved without overwriting.
+    for (const mode of ["readCatch", "outerCatch"]) {
+        const { context, element } = loadApp();
+        const file =
+            mode === "readCatch"
+                ? {
+                      name: "bad.json",
+                      size: 32,
+                      text: async () => {
+                          const err = {};
+                          Object.defineProperty(err, "message", {
+                              get() {
+                                  context.AppUI.showModal("Newer modal during fc read errorReason");
+                                  return "read failed";
+                              },
+                          });
+                          throw err;
+                      },
+                  }
+                : {
+                      name: "bad2.json",
+                      get size() {
+                          const err = {};
+                          Object.defineProperty(err, "message", {
+                              get() {
+                                  context.AppUI.showModal("Newer modal during fc outer errorReason");
+                                  return "size failed";
+                              },
+                          });
+                          throw err;
+                      },
+                      text: async () => "[]",
+                  };
+        await context.handleFcFileInputChange({ target: { value: file.name, files: [file] } });
+        assert.equal(
+            element("dialogMessage").textContent,
+            mode === "readCatch"
+                ? "Newer modal during fc read errorReason"
+                : "Newer modal during fc outer errorReason",
+            mode
+        );
+    }
+
+    // 3. handleAvatarFileInputChange() catch: newer modal (showModal or openModal) inside errorReason() is preserved.
+    for (const modalMode of ["showModal", "openModal"]) {
+        const { context, element } = loadApp();
+        const dialogs = [];
+        const origShowModal = context.AppUI.showModal;
+        context.AppUI.showModal = (msg) => {
+            dialogs.push(msg);
+            return origShowModal.call(context.AppUI, msg);
+        };
+        await context.handleAvatarFileInputChange({
+            target: {
+                value: "bad.png",
+                files: [
+                    {
+                        name: "bad.png",
+                        type: "image/png",
+                        get size() {
+                            const err = {};
+                            Object.defineProperty(err, "message", {
+                                get() {
+                                    if (modalMode === "showModal") {
+                                        context.AppUI.showModal("Newer modal during avatar errorReason");
+                                    } else {
+                                        context.openModal();
+                                    }
+                                    return "size boom";
+                                },
+                            });
+                            throw err;
+                        },
+                    },
+                ],
+            },
+        });
+        if (modalMode === "showModal") {
+            assert.deepEqual(dialogs, ["Newer modal during avatar errorReason"]);
+            assert.equal(element("dialogMessage").textContent, "Newer modal during avatar errorReason");
+        } else {
+            assert.deepEqual(dialogs, []);
+        }
+    }
+
+    // 4. useSampleAvatar() catch: newer modal (showModal or openModal) inside errorReason() is preserved.
+    for (const modalMode of ["showModal", "openModal"]) {
+        const { context, element } = loadApp({
+            fetch: async () => {
+                const err = {};
+                Object.defineProperty(err, "message", {
+                    get() {
+                        if (modalMode === "showModal") {
+                            context.AppUI.showModal("Newer modal during sample avatar errorReason");
+                        } else {
+                            context.openModal();
+                        }
+                        return "fetch boom";
+                    },
+                });
+                throw err;
+            },
+        });
+        const dialogs = [];
+        const origShowModal = context.AppUI.showModal;
+        context.AppUI.showModal = (msg) => {
+            dialogs.push(msg);
+            return origShowModal.call(context.AppUI, msg);
+        };
+        await context.useSampleAvatar();
+        if (modalMode === "showModal") {
+            assert.deepEqual(dialogs, ["Newer modal during sample avatar errorReason"]);
+            assert.equal(element("dialogMessage").textContent, "Newer modal during sample avatar errorReason");
+        } else {
+            assert.deepEqual(dialogs, []);
+        }
+    }
+});

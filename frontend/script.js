@@ -2367,8 +2367,16 @@ async function handleAvatarFileInputChange(event) {
         await setAvatarImage(file, fileName, attempt, attemptCount);
     } catch (error) {
         if (isCatchSuperseded()) return;
+        const modalOpenBeforeError = modalOpenAttemptCount;
+        const dialogGenBeforeError = showModalGeneration;
         const reason = errorReason(error);
-        if (isCatchSuperseded()) return;
+        if (
+            isCatchSuperseded() ||
+            modalOpenAttemptCount !== modalOpenBeforeError ||
+            showModalGeneration !== dialogGenBeforeError
+        ) {
+            return;
+        }
         AppUI.showModal(`Could not use "${fileName}" as the avatar: ${reason}`);
     }
 }
@@ -2394,8 +2402,16 @@ async function useSampleAvatar() {
         await setAvatarImage(blob, "sample image", attempt, attemptCount);
     } catch (error) {
         if (isCatchSuperseded()) return;
+        const modalOpenBeforeError = modalOpenAttemptCount;
+        const dialogGenBeforeError = showModalGeneration;
         const reason = errorReason(error);
-        if (isCatchSuperseded()) return;
+        if (
+            isCatchSuperseded() ||
+            modalOpenAttemptCount !== modalOpenBeforeError ||
+            showModalGeneration !== dialogGenBeforeError
+        ) {
+            return;
+        }
         AppUI.showModal(`Could not load the sample avatar image: ${reason}`);
     }
 }
@@ -2516,6 +2532,7 @@ async function handleFcFileInputChange(event) {
     let attempt = 0;
     let attemptCount = 0;
     let hasAttempt = false;
+    let modalSuperseded = false;
     const isCatchSuperseded = () =>
         hasAttempt
             ? isAttemptSuperseded("fcAttempt", attempt, attemptCount)
@@ -2535,11 +2552,20 @@ async function handleFcFileInputChange(event) {
         // browsers' messages ("The operation was aborted.") don't say that.
         const text = await file.text().catch((error) => {
             if (isAttemptSuperseded("fcAttempt", attempt, attemptCount)) return "";
+            const modalOpenBeforeReadError = modalOpenAttemptCount;
+            const dialogGenBeforeReadError = showModalGeneration;
             const reason = errorReason(error);
             if (isAttemptSuperseded("fcAttempt", attempt, attemptCount)) return "";
+            if (
+                modalOpenAttemptCount !== modalOpenBeforeReadError ||
+                showModalGeneration !== dialogGenBeforeReadError
+            ) {
+                modalSuperseded = true;
+                return "";
+            }
             throw new Error(`the file can't be read (${reason})`);
         });
-        if (isAttemptStale("fcAttempt", attempt, attemptCount)) return;
+        if (modalSuperseded || isAttemptStale("fcAttempt", attempt, attemptCount)) return;
         const rawDeclarations = GeminiLiveAPI.toFunctionDeclarations(JSON.parse(text));
         /** @type {Record<string, unknown>[]} */
         const declarations = [];
@@ -2577,19 +2603,35 @@ async function handleFcFileInputChange(event) {
         setAppState("functionCallDefinition", declarations);
         const isFcOwned = () => !isAttemptSuperseded("fcAttempt", attempt, attemptCount);
         if (!isFcOwned()) return;
+        const modalOpenBeforeUi = modalOpenAttemptCount;
+        const dialogGenBeforeUi = showModalGeneration;
         const names = declarationNames.join(", ");
         setOwnedText(AppUI, "fcFileName", `File: ${fileName} (${names})`, isFcOwned);
         if (!isFcOwned()) return;
         setOwnedHidden(AppUI, "fcRemove", false, isFcOwned);
-        if (!isFcOwned()) return;
+        if (
+            !isFcOwned() ||
+            modalOpenAttemptCount !== modalOpenBeforeUi ||
+            showModalGeneration !== dialogGenBeforeUi
+        ) {
+            return;
+        }
         AppUI.showModal(
             `Loaded ${declarations.length} function declaration(s) from "${fileName}". ` +
             "They apply from the next connection."
         );
     } catch (error) {
         if (isCatchSuperseded()) return;
+        const modalOpenBeforeError = modalOpenAttemptCount;
+        const dialogGenBeforeError = showModalGeneration;
         const reason = errorReason(error);
-        if (isCatchSuperseded()) return;
+        if (
+            isCatchSuperseded() ||
+            modalOpenAttemptCount !== modalOpenBeforeError ||
+            showModalGeneration !== dialogGenBeforeError
+        ) {
+            return;
+        }
         AppUI.showModal(`Could not use "${fileName}": ${reason}`);
     }
 }
@@ -5546,12 +5588,13 @@ async function startScreenCapture() {
     try {
         screen = AppState.liveScreenManager;
         const startCapture = screen?.startCapture;
+        if (endSessionCount !== sessionAtStart || screenCaptureAttempt !== screenAttempt) return;
         if (!screen || typeof startCapture !== "function") {
             throw new Error("Screen capture is not available");
         }
         screen.intervalMs = videoIntervalMs();
         const sendFrames = !webRtcManagerIfActive();
-        if (endSessionCount !== sessionAtStart) return;
+        if (endSessionCount !== sessionAtStart || screenCaptureAttempt !== screenAttempt) return;
         // False: the session ended or the camera started while the picker
         // was open, and the pick was dropped.
         if (!(await startCapture.call(screen, { sendFrames }))) return;
@@ -5559,6 +5602,7 @@ async function startScreenCapture() {
             if (screenAttempt === screenCaptureAttempt) {
                 runCleanupStep("screen.stopCapture", () => {
                     const stopCapture = screen?.stopCapture;
+                    if (screenAttempt !== screenCaptureAttempt) return;
                     if (screen && typeof stopCapture === "function") {
                         stopCapture.call(screen);
                     }
@@ -5567,10 +5611,30 @@ async function startScreenCapture() {
             return;
         }
     } catch (err) {
-        if (endSessionCount !== sessionAtStart) return;
+        const isPickerCatchSuperseded = () =>
+            endSessionCount !== sessionAtStart || screenCaptureAttempt !== screenAttempt;
+        if (isPickerCatchSuperseded()) return;
+        const modalOpenBeforeError = modalOpenAttemptCount;
+        const dialogGenBeforeError = showModalGeneration;
+        const name = errorName(err);
+        if (
+            isPickerCatchSuperseded() ||
+            modalOpenAttemptCount !== modalOpenBeforeError ||
+            showModalGeneration !== dialogGenBeforeError
+        ) {
+            return;
+        }
         // NotAllowedError means the user closed the picker.
-        if (errorName(err) !== "NotAllowedError") {
-            AppUI.showModal(`Could not share the screen: ${deviceErrorReason(err)}`);
+        if (name !== "NotAllowedError") {
+            const reason = deviceErrorReason(err);
+            if (
+                isPickerCatchSuperseded() ||
+                modalOpenAttemptCount !== modalOpenBeforeError ||
+                showModalGeneration !== dialogGenBeforeError
+            ) {
+                return;
+            }
+            AppUI.showModal(`Could not share the screen: ${reason}`);
         }
         return;
     }
@@ -5595,7 +5659,9 @@ async function startScreenCapture() {
         // The camera and the screen share the preview, so only one runs at a time.
         runCleanupStep("liveVideoManager.stopWebcam", () => {
             const videoManager = AppState.liveVideoManager;
+            if (isStale()) return;
             const stopWebcam = videoManager?.stopWebcam;
+            if (isStale()) return;
             if (videoManager && typeof stopWebcam === "function") {
                 stopWebcam.call(videoManager);
             }
@@ -5622,11 +5688,14 @@ async function startScreenCapture() {
         }
     } catch (err) {
         if (isSuperseded()) return;
+        const modalOpenBeforeCatch = modalOpenAttemptCount;
+        const dialogGenBeforeCatch = showModalGeneration;
         writeAppStateWithFallback("videoOwner", null, "clear videoOwner");
         if (isSuperseded()) return;
         console.error("Failed to attach screen share:", err);
         runCleanupStep("screen.stopCapture", () => {
             const stopCapture = screen?.stopCapture;
+            if (isSuperseded()) return;
             if (screen && typeof stopCapture === "function") {
                 stopCapture.call(screen);
             }
@@ -5635,14 +5704,22 @@ async function startScreenCapture() {
         // The camera stopped above may still sit on the WebRTC sender.
         runCleanupStep("webRtcManager.detachVideoStream", () => {
             const activeWebRtc = webRtcManagerIfActive();
+            if (isSuperseded()) return;
             const detachVideoStream = activeWebRtc?.detachVideoStream;
+            if (isSuperseded()) return;
             if (activeWebRtc && typeof detachVideoStream === "function") {
                 detachVideoStream.call(activeWebRtc);
             }
         });
         if (isSuperseded()) return;
         const reason = deviceErrorReason(err);
-        if (isSuperseded()) return;
+        if (
+            isSuperseded() ||
+            modalOpenAttemptCount !== modalOpenBeforeCatch ||
+            showModalGeneration !== dialogGenBeforeCatch
+        ) {
+            return;
+        }
         AppUI.showModal(`Could not share the screen: ${reason}`);
     }
 }
