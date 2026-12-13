@@ -822,6 +822,7 @@ class LiveAudioOutputManager {
         const externalCloseBefore = readExternalCloseCount();
         const resumeBefore = audioOutputResumeCounts.get(this) || 0;
         const crashBefore = audioOutputCrashCounts.get(this) || 0;
+        const initBeforeEntry = audioOutputInitCounts.get(this) || 0;
         /** @type {number | null} */
         let closeBaseline = null;
         /** @type {number | null} */
@@ -859,7 +860,11 @@ class LiveAudioOutputManager {
         let audioContext;
         let generation;
         try {
-            const init = this._initializeAudioContext();
+            const initializeAudioContext = this._initializeAudioContext;
+            if (isFailureSuperseded() || (audioOutputInitCounts.get(this) || 0) !== initBeforeEntry) {
+                return;
+            }
+            const init = initializeAudioContext.call(this);
             if (isFailureSuperseded()) {
                 try {
                     suppressReadyRejection(init ? init.ready : null);
@@ -1286,18 +1291,34 @@ class LiveAudioOutputManager {
      * @param {AudioWorkletNode | null} [cachedWorkletNode] - Already-read this.workletNode, if available.
      */
     resumeContext(cachedAudioContext, cachedReady, cachedWorkletNode) {
-        audioOutputResumeContextCounts.set(this, (audioOutputResumeContextCounts.get(this) || 0) + 1);
+        const resumeContextCount = (audioOutputResumeContextCounts.get(this) || 0) + 1;
+        audioOutputResumeContextCounts.set(this, resumeContextCount);
+        const readExternalCloseCount = () =>
+            (audioOutputCloseCounts.get(this) || 0) - (audioOutputSelfCloseCounts.get(this) || 0);
+        const externalCloseBefore = readExternalCloseCount();
+        const closeBeforeEntry = audioOutputCloseCounts.get(this) || 0;
+        const resumeBeforeEntry = audioOutputResumeCounts.get(this) || 0;
+        const initBeforeEntry = audioOutputInitCounts.get(this) || 0;
+        const crashBeforeEntry = audioOutputCrashCounts.get(this) || 0;
+        const isEntrySuperseded = () =>
+            (audioOutputCloseCounts.get(this) || 0) !== closeBeforeEntry ||
+            (audioOutputResumeCounts.get(this) || 0) !== resumeBeforeEntry ||
+            (audioOutputInitCounts.get(this) || 0) !== initBeforeEntry ||
+            (audioOutputCrashCounts.get(this) || 0) !== crashBeforeEntry ||
+            (audioOutputResumeContextCounts.get(this) || 0) !== resumeContextCount;
         // Failures are logged where they happen; Connect goes on without sound.
         let init;
         try {
+            const initializeAudioContext = this._initializeAudioContext;
+            if (isEntrySuperseded()) return;
             init =
                 arguments.length >= 3
-                    ? this._initializeAudioContext(cachedAudioContext, cachedReady, cachedWorkletNode)
+                    ? initializeAudioContext.call(this, cachedAudioContext, cachedReady, cachedWorkletNode)
                     : arguments.length >= 2
-                      ? this._initializeAudioContext(cachedAudioContext, cachedReady)
+                      ? initializeAudioContext.call(this, cachedAudioContext, cachedReady)
                       : arguments.length === 1
-                        ? this._initializeAudioContext(cachedAudioContext)
-                        : this._initializeAudioContext();
+                        ? initializeAudioContext.call(this, cachedAudioContext)
+                        : initializeAudioContext.call(this);
         } catch (error) {
             console.error("Could not start the audio player:", error);
             return;
@@ -1307,10 +1328,14 @@ class LiveAudioOutputManager {
         const initCountAfterInit = audioOutputInitCounts.get(this) || 0;
         const crashCountAfterInit = audioOutputCrashCounts.get(this) || 0;
         const isSupersededAfterInit = () =>
+            readExternalCloseCount() !== externalCloseBefore ||
             (audioOutputCloseCounts.get(this) || 0) !== closeCountAfterInit ||
+            (audioOutputResumeCounts.get(this) || 0) !== resumeBeforeEntry ||
             (audioOutputResumeCounts.get(this) || 0) !== resumeCountAfterInit ||
             (audioOutputInitCounts.get(this) || 0) !== initCountAfterInit ||
-            (audioOutputCrashCounts.get(this) || 0) !== crashCountAfterInit;
+            (audioOutputCrashCounts.get(this) || 0) !== crashBeforeEntry ||
+            (audioOutputCrashCounts.get(this) || 0) !== crashCountAfterInit ||
+            (audioOutputResumeContextCounts.get(this) || 0) !== resumeContextCount;
         try {
             const ready = init ? init.ready : null;
             if (ready && (typeof ready === "object" || typeof ready === "function")) {
@@ -4512,7 +4537,12 @@ class LiveFrameSource {
                 }
             }
             if (sendFrames) {
-                this.startSendingFrames();
+                const startSendingFrames = this.startSendingFrames;
+                if (isSupersededOrDetached()) {
+                    cleanupSuperseded();
+                    return false;
+                }
+                startSendingFrames.call(this);
                 if (isSupersededOrDetached()) {
                     cleanupSuperseded();
                     return false;
@@ -5865,10 +5895,14 @@ class LiveVideoOutputManager {
                     }
                 };
                 try {
-                    sourceBuffer = mediaSource.addSourceBuffer(codec);
+                    const addSourceBuffer = mediaSource.addSourceBuffer;
+                    if (isStreamSuperseded()) return;
+                    sourceBuffer = addSourceBuffer.call(mediaSource, codec);
                     if (isStreamSuperseded()) return;
                     const attachedSourceBuffer = sourceBuffer;
-                    attachedSourceBuffer.addEventListener('updateend', () => {
+                    const addSourceBufferListener = attachedSourceBuffer.addEventListener;
+                    if (isStreamSuperseded()) return;
+                    addSourceBufferListener.call(attachedSourceBuffer, 'updateend', () => {
                         if (isStreamSuperseded()) return;
                         if (readTeardownField(() => this.sourceBuffer) !== attachedSourceBuffer) return;
                         if (isStreamSuperseded()) return;
@@ -6066,7 +6100,9 @@ class LiveVideoOutputManager {
                 if (!buffered || isSuperseded()) return;
                 const bufferedLength = buffered.length;
                 if (isSuperseded() || !Number.isInteger(bufferedLength) || bufferedLength <= 0) return;
-                const liveEdge = buffered.end(bufferedLength - 1);
+                const bufferedEnd = buffered.end;
+                if (isSuperseded()) return;
+                const liveEdge = bufferedEnd.call(buffered, bufferedLength - 1);
                 if (isSuperseded() || !Number.isFinite(liveEdge)) return;
                 const currentTime = video.currentTime;
                 if (!isSuperseded() && liveEdge - currentTime > VIDEO_MAX_LAG_S) {

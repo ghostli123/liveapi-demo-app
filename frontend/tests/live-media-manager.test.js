@@ -48506,3 +48506,367 @@ test("LiveVideoOutputManager.trimBuffer(), trimBufferIfLarge(), dropStaleBuffer(
         assert.equal(warnings.length, 0, `_removeBufferRange/throw/${action}: suppressed stale warn`);
     }
 });
+
+test("LiveAudioOutputManager.playAudioChunk() and resumeContext() re-check WeakMap lifecycle ownership after _initializeAudioContext getter reads", async () => {
+    const loadAudio = () => {
+        const errors = [];
+        class FakeAudioContext {
+            constructor() {
+                this.state = "suspended";
+                this.resumeCalls = 0;
+                this.audioWorklet = { addModule: () => new Promise(() => {}) };
+            }
+            resume() {
+                this.resumeCalls++;
+                this.state = "running";
+                return Promise.resolve();
+            }
+            close() {
+                this.state = "closed";
+                return Promise.resolve();
+            }
+        }
+        const { LiveAudioOutputManager } = loadScript("live-media-manager.js", ["LiveAudioOutputManager"], {
+            AudioContext: FakeAudioContext,
+            performance: { now: () => 1000 },
+            setTimeout,
+            clearTimeout,
+            atob: (s) => Buffer.from(s, "base64").toString("binary"),
+            console: {
+                log() {},
+                warn() {},
+                error: (...args) => errors.push(args),
+            },
+        });
+        return { LiveAudioOutputManager, FakeAudioContext, errors };
+    };
+
+    const triggerAudioAction = (mgr, action) => {
+        if (action === "close") {
+            mgr.close();
+        } else if (action === "resume") {
+            mgr.resume();
+        } else if (action === "crash") {
+            const node = mgr.workletNode || { disconnect() {}, port: { postMessage() {} } };
+            mgr.workletNode = node;
+            mgr.processorFailed(node, { message: "boom" });
+        } else if (action === "init") {
+            mgr._initializeAudioContext();
+        } else if (action === "resumeContext") {
+            mgr.resumeContext();
+        }
+    };
+
+    // 1. playAudioChunk(): _initializeAudioContext getter re-entrantly triggers close/resume/crash/init.
+    const pcmChunk = Buffer.from([0, 0, 1, 0]).toString("base64");
+    for (const action of ["close", "resume", "crash", "init"]) {
+        const { LiveAudioOutputManager, errors } = loadAudio();
+        const mgr = new LiveAudioOutputManager();
+        let reentered = false;
+        let staleInitCalls = 0;
+        Object.defineProperty(mgr, "_initializeAudioContext", {
+            configurable: true,
+            get() {
+                if (!reentered) {
+                    reentered = true;
+                    triggerAudioAction(mgr, action);
+                    return () => {
+                        staleInitCalls++;
+                        return { ready: Promise.resolve({ port: { postMessage() {} } }), audioContext: null };
+                    };
+                }
+                return LiveAudioOutputManager.prototype._initializeAudioContext;
+            },
+        });
+        mgr.playAudioChunk(pcmChunk);
+        assert.equal(reentered, true, `playAudioChunk/${action}: getter ran`);
+        assert.equal(staleInitCalls, 0, `playAudioChunk/${action}: stale initializer not invoked`);
+        assert.equal(
+            errors.some((args) => String(args[0]).includes("Error playing audio chunk")),
+            false,
+            `playAudioChunk/${action}: no playAudioChunk error logged`
+        );
+    }
+
+    // 2. resumeContext(): _initializeAudioContext getter re-entrantly triggers close/resume/crash/init/resumeContext
+    //    across all argument arities (0..3).
+    for (const arity of [0, 1, 2, 3]) {
+        for (const action of ["close", "resume", "crash", "init", "resumeContext"]) {
+            const { LiveAudioOutputManager, errors } = loadAudio();
+            const mgr = new LiveAudioOutputManager();
+            let reentered = false;
+            let staleInitCalls = 0;
+            Object.defineProperty(mgr, "_initializeAudioContext", {
+                configurable: true,
+                get() {
+                    if (!reentered) {
+                        reentered = true;
+                        triggerAudioAction(mgr, action);
+                        return () => {
+                            staleInitCalls++;
+                            return { ready: Promise.resolve(), audioContext: null };
+                        };
+                    }
+                    return LiveAudioOutputManager.prototype._initializeAudioContext;
+                },
+            });
+            if (arity === 0) mgr.resumeContext();
+            else if (arity === 1) mgr.resumeContext(null);
+            else if (arity === 2) mgr.resumeContext(null, null);
+            else mgr.resumeContext(null, null, null);
+            assert.equal(reentered, true, `resumeContext(arity=${arity})/${action}: getter ran`);
+            assert.equal(staleInitCalls, 0, `resumeContext(arity=${arity})/${action}: stale initializer not invoked`);
+            assert.equal(
+                errors.some((args) => String(args[0]).includes("Could not start the audio player")),
+                false,
+                `resumeContext(arity=${arity})/${action}: no resumeContext error logged`
+            );
+        }
+    }
+
+    // 3. resumeContext(): external close/resume/crash/resumeContext inside _initializeAudioContext()
+    //    suppresses ready rejection and skips _resumeAudioContext() for the superseded context.
+    for (const action of ["close", "resume", "crash", "resumeContext"]) {
+        const { LiveAudioOutputManager, FakeAudioContext } = loadAudio();
+        const mgr = new LiveAudioOutputManager();
+        const staleCtx = new FakeAudioContext();
+        const freshCtx = new FakeAudioContext();
+        let reentered = false;
+        const resumedContexts = [];
+        mgr._resumeAudioContext = (ctx) => {
+            resumedContexts.push(ctx);
+        };
+        mgr._initializeAudioContext = () => {
+            if (!reentered) {
+                reentered = true;
+                triggerAudioAction(mgr, action);
+                return { ready: Promise.reject(new Error("superseded init")), audioContext: staleCtx };
+            }
+            return { ready: Promise.resolve(), audioContext: freshCtx };
+        };
+        mgr.resumeContext();
+        await Promise.resolve();
+        assert.equal(reentered, true, `resumeContext/post-init/${action}: ran`);
+        assert.equal(
+            resumedContexts.includes(staleCtx),
+            false,
+            `resumeContext/post-init/${action}: skipped _resumeAudioContext for stale context`
+        );
+        assert.equal(staleCtx.resumeCalls, 0, `resumeContext/post-init/${action}: stale audioContext.resume not called`);
+    }
+});
+
+test("LiveFrameSource._attach() and LiveVideoOutputManager sourceopen/play re-check WeakMap lifecycle ownership after method-getter reads", () => {
+    // 1. LiveFrameSource._attach(): startSendingFrames getter triggers _detach(), stopWebcam(), or replacement _attach().
+    for (const action of ["detach", "stop", "replace"]) {
+        const { LiveVideoManager } = loadScript("live-media-manager.js", ["LiveVideoManager"], {
+            console: { log() {}, warn() {}, error() {} },
+        });
+        const preview = { srcObject: null };
+        const src = new LiveVideoManager(preview, null);
+        let track1Stopped = 0;
+        const track1 = {
+            kind: "video",
+            readyState: "live",
+            stop() {
+                track1Stopped++;
+            },
+            addEventListener() {},
+            removeEventListener() {},
+        };
+        const stream1 = { getTracks: () => [track1], getVideoTracks: () => [track1] };
+        let track2Stopped = 0;
+        const track2 = {
+            kind: "video",
+            readyState: "live",
+            stop() {
+                track2Stopped++;
+            },
+            addEventListener() {},
+            removeEventListener() {},
+        };
+        const stream2 = { getTracks: () => [track2], getVideoTracks: () => [track2] };
+        let reentered = false;
+        let staleStartCalls = 0;
+        Object.defineProperty(src, "startSendingFrames", {
+            configurable: true,
+            get() {
+                if (!reentered) {
+                    reentered = true;
+                    if (action === "detach") {
+                        src._detach();
+                    } else if (action === "stop") {
+                        src.stopWebcam();
+                    } else {
+                        src._attach(stream2, false);
+                    }
+                    return () => {
+                        staleStartCalls++;
+                    };
+                }
+                return LiveVideoManager.prototype.startSendingFrames;
+            },
+        });
+        const attached = src._attach(stream1, true);
+        assert.equal(reentered, true, `_attach/${action}: getter ran`);
+        assert.equal(attached, false, `_attach/${action}: returns false`);
+        assert.equal(staleStartCalls, 0, `_attach/${action}: stale startSendingFrames not invoked`);
+        assert.equal(track1Stopped, 1, `_attach/${action}: stale stream track stopped`);
+        if (action === "replace") {
+            assert.equal(src.stream, stream2, `_attach/${action}: replacement stream preserved`);
+            assert.equal(preview.srcObject, stream2, `_attach/${action}: replacement preview preserved`);
+            assert.equal(track2Stopped, 0, `_attach/${action}: replacement track kept live`);
+        } else {
+            assert.equal(src.stream, null, `_attach/${action}: stream cleared`);
+            assert.equal(preview.srcObject, null, `_attach/${action}: preview cleared`);
+        }
+    }
+
+    const triggerVideoAction = (mgr, action) => {
+        if (action === "reset") {
+            mgr.resetPlayer();
+        } else if (action === "init") {
+            mgr.initMediaSource();
+        } else {
+            mgr.failPlayback("superseded", "Video stopped");
+        }
+    };
+
+    // 2. LiveVideoOutputManager.initMediaSource() sourceopen: mediaSource.addSourceBuffer and
+    //    attachedSourceBuffer.addEventListener getters trigger resetPlayer(), initMediaSource(), or failPlayback().
+    for (const site of ["addSourceBuffer", "addEventListener"]) {
+        for (const action of ["reset", "init", "fail"]) {
+            let nextMs = 0;
+            const msInstances = [];
+            let reentered = false;
+            let staleCalls = 0;
+            let mgr;
+            class FakeMS {
+                constructor() {
+                    this.id = ++nextMs;
+                    this.readyState = "open";
+                    this.listeners = {};
+                    msInstances.push(this);
+                }
+                addEventListener(type, fn) {
+                    (this.listeners[type] ||= []).push(fn);
+                }
+                get addSourceBuffer() {
+                    if (site === "addSourceBuffer" && !reentered && this.id === 1) {
+                        reentered = true;
+                        triggerVideoAction(mgr, action);
+                        return () => {
+                            staleCalls++;
+                            return { addEventListener() {} };
+                        };
+                    }
+                    return () => {
+                        const sb = {};
+                        if (site === "addEventListener" && !reentered && this.id === 1) {
+                            Object.defineProperty(sb, "addEventListener", {
+                                configurable: true,
+                                get() {
+                                    if (!reentered) {
+                                        reentered = true;
+                                        triggerVideoAction(mgr, action);
+                                    }
+                                    return () => {
+                                        staleCalls++;
+                                    };
+                                },
+                            });
+                        } else {
+                            sb.addEventListener = () => {};
+                        }
+                        return sb;
+                    };
+                }
+                endOfStream() {}
+                static isTypeSupported() {
+                    return true;
+                }
+            }
+            const videoEl = {
+                style: {},
+                addEventListener() {},
+                getAttribute() {
+                    return null;
+                },
+                removeAttribute() {},
+                pause() {},
+                play() {
+                    return Promise.resolve();
+                },
+            };
+            const { LiveVideoOutputManager } = loadScript("live-media-manager.js", ["LiveVideoOutputManager"], {
+                MediaSource: FakeMS,
+                URL: { createObjectURL: (ms) => `blob:ms-${ms.id}`, revokeObjectURL() {} },
+                document: { getElementById: (id) => (id === "video_player" ? videoEl : null) },
+                console: { log() {}, warn() {}, error() {} },
+            });
+            mgr = new LiveVideoOutputManager();
+            mgr.initMediaSource();
+            msInstances[0].listeners.sourceopen[0]();
+            assert.equal(reentered, true, `sourceopen/${site}/${action}: getter ran`);
+            assert.equal(staleCalls, 0, `sourceopen/${site}/${action}: stale method not invoked`);
+            assert.equal(mgr.sourceBuffer, null, `sourceopen/${site}/${action}: sourceBuffer not attached`);
+            assert.equal(mgr.initialized, false, `sourceopen/${site}/${action}: initialized stays false`);
+        }
+    }
+
+    // 3. LiveVideoOutputManager.attachVideoListeners() play listener: buffered.end getter triggers
+    //    resetPlayer(), initMediaSource(), or failPlayback().
+    for (const action of ["reset", "init", "fail"]) {
+        const videoListeners = {};
+        let nextUrl = 0;
+        const videoEl = {
+            currentTime: 0,
+            srcObject: null,
+            style: {},
+            getAttribute: () => null,
+            removeAttribute() {},
+            pause() {},
+            play: () => Promise.resolve(),
+            addEventListener(type, fn) {
+                (videoListeners[type] ||= []).push(fn);
+            },
+        };
+        const { LiveVideoOutputManager } = loadScript("live-media-manager.js", ["LiveVideoOutputManager"], {
+            MediaSource: class {
+                static isTypeSupported() {
+                    return true;
+                }
+                addEventListener() {}
+                addSourceBuffer() {
+                    return { addEventListener() {} };
+                }
+            },
+            URL: { createObjectURL: () => `blob:play-${++nextUrl}`, revokeObjectURL() {} },
+            document: { getElementById: (id) => (id === "video_player" ? videoEl : null) },
+            console: { log() {}, warn() {}, error() {} },
+        });
+        const mgr = new LiveVideoOutputManager();
+        mgr.attachVideoListeners(videoEl);
+        let reentered = false;
+        let staleEndCalls = 0;
+        mgr.sourceBuffer = {
+            buffered: {
+                length: 1,
+                get end() {
+                    if (!reentered) {
+                        reentered = true;
+                        triggerVideoAction(mgr, action);
+                    }
+                    return () => {
+                        staleEndCalls++;
+                        return 10;
+                    };
+                },
+            },
+        };
+        videoListeners.play[0]();
+        assert.equal(reentered, true, `play/buffered.end/${action}: getter ran`);
+        assert.equal(staleEndCalls, 0, `play/buffered.end/${action}: stale buffered.end not invoked`);
+        assert.equal(videoEl.currentTime, 0, `play/buffered.end/${action}: video.currentTime untouched`);
+    }
+});
