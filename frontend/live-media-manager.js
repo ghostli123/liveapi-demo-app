@@ -3778,17 +3778,19 @@ class MicLevelMeter {
             context.createMediaStreamSource(stream).connect(analyser);
             const samples = new Float32Array(analyser.fftSize);
             const runTick = () => {
-                if ((micLevelMeterStopCounts.get(this) || 0) !== startStopCount || this.context !== context) return;
+                if (!isStartCurrent() || this.context !== context || !isStartCurrent()) return;
                 if (readAudioContextState(context) === "closed") {
                     runMicLevelMeterStop(this, isStartCurrent);
                     return;
                 }
+                if (!isStartCurrent()) return;
                 analyser.getFloatTimeDomainData(samples);
-                if ((micLevelMeterStopCounts.get(this) || 0) !== startStopCount) return;
+                if (!isStartCurrent()) return;
                 if (readAudioContextState(context) === "closed") {
                     runMicLevelMeterStop(this, isStartCurrent);
                     return;
                 }
+                if (!isStartCurrent()) return;
                 let sum = 0;
                 for (const sample of samples) sum += sample * sample;
                 // Map -60..0 dBFS to 0..1: perceived loudness is logarithmic,
@@ -3796,14 +3798,16 @@ class MicLevelMeter {
                 const dbfs = 10 * Math.log10(sum / samples.length + 1e-12);
                 const level = Math.min(1, Math.max(0, (dbfs + 60) / 60));
                 const emitLevel = this._emitLevel;
-                if ((micLevelMeterStopCounts.get(this) || 0) !== startStopCount) return;
+                if (!isStartCurrent()) return;
                 emitLevel.call(this, level);
-                if ((micLevelMeterStopCounts.get(this) || 0) === startStopCount && this.context === context) {
+                if (isStartCurrent() && this.context === context && isStartCurrent()) {
                     if (readAudioContextState(context) === "closed") {
                         runMicLevelMeterStop(this, isStartCurrent);
-                    } else {
+                    } else if (isStartCurrent()) {
                         const armCount = (micLevelMeterFrameArmCounts.get(this) || 0) + 1;
                         micLevelMeterFrameArmCounts.set(this, armCount);
+                        const isFrameArmOwned = () =>
+                            isStartCurrent() && (micLevelMeterFrameArmCounts.get(this) || 0) === armCount;
                         /** @type {{ meter: MicLevelMeter, cancelledFrames: Set<unknown> }} */
                         const armRecord = { meter: this, cancelledFrames: new Set() };
                         activeMicLevelFrameArms.push(armRecord);
@@ -3844,10 +3848,11 @@ class MicLevelMeter {
                             let stillOwned = false;
                             try {
                                 stillOwned =
-                                    (micLevelMeterStopCounts.get(this) || 0) === startStopCount &&
-                                    (micLevelMeterFrameArmCounts.get(this) || 0) === armCount &&
+                                    isFrameArmOwned() &&
                                     this.context === context &&
-                                    readAudioContextState(context) !== "closed";
+                                    isFrameArmOwned() &&
+                                    readAudioContextState(context) !== "closed" &&
+                                    isFrameArmOwned();
                             } catch (error) {
                                 cancelAnimationFrameQuietly(frame);
                                 throw error;
@@ -3855,17 +3860,13 @@ class MicLevelMeter {
                             if (!stillOwned) {
                                 cancelAnimationFrameQuietly(frame);
                                 if (
-                                    (micLevelMeterStopCounts.get(this) || 0) === startStopCount &&
-                                    (micLevelMeterFrameArmCounts.get(this) || 0) === armCount &&
+                                    isFrameArmOwned() &&
                                     readTeardownField(() => this.context) === context &&
-                                    readAudioContextState(context) === "closed"
+                                    isFrameArmOwned() &&
+                                    readAudioContextState(context) === "closed" &&
+                                    isFrameArmOwned()
                                 ) {
-                                    runMicLevelMeterStop(
-                                        this,
-                                        () =>
-                                            isStartCurrent() &&
-                                            (micLevelMeterFrameArmCounts.get(this) || 0) === armCount
-                                    );
+                                    runMicLevelMeterStop(this, isFrameArmOwned);
                                 }
                                 return;
                             }
@@ -3878,10 +3879,11 @@ class MicLevelMeter {
                             let ownedAfterAssign = false;
                             try {
                                 ownedAfterAssign =
-                                    (micLevelMeterStopCounts.get(this) || 0) === startStopCount &&
-                                    (micLevelMeterFrameArmCounts.get(this) || 0) === armCount &&
+                                    isFrameArmOwned() &&
                                     this.context === context &&
-                                    readAudioContextState(context) !== "closed";
+                                    isFrameArmOwned() &&
+                                    readAudioContextState(context) !== "closed" &&
+                                    isFrameArmOwned();
                             } catch (error) {
                                 rollbackFrame(frame);
                                 throw error;
@@ -3889,17 +3891,13 @@ class MicLevelMeter {
                             if (!ownedAfterAssign) {
                                 rollbackFrame(frame);
                                 if (
-                                    (micLevelMeterStopCounts.get(this) || 0) === startStopCount &&
-                                    (micLevelMeterFrameArmCounts.get(this) || 0) === armCount &&
+                                    isFrameArmOwned() &&
                                     readTeardownField(() => this.context) === context &&
-                                    readAudioContextState(context) === "closed"
+                                    isFrameArmOwned() &&
+                                    readAudioContextState(context) === "closed" &&
+                                    isFrameArmOwned()
                                 ) {
-                                    runMicLevelMeterStop(
-                                        this,
-                                        () =>
-                                            isStartCurrent() &&
-                                            (micLevelMeterFrameArmCounts.get(this) || 0) === armCount
-                                    );
+                                    runMicLevelMeterStop(this, isFrameArmOwned);
                                 }
                             }
                         } finally {
@@ -3910,17 +3908,19 @@ class MicLevelMeter {
                 }
             };
             const onFrame = () => {
-                if ((micLevelMeterStopCounts.get(this) || 0) !== startStopCount) return;
+                if (!isStartCurrent()) return;
                 let currentContext;
                 try {
                     currentContext = this.context;
                 } catch (error) {
                     console.error("Error in MicLevelMeter tick:", error);
                     runMicLevelMeterStop(this, isStartCurrent);
-                    closeAudioContext(context);
+                    if (!closedMicLevelContexts.has(context)) {
+                        closeAudioContext(context);
+                    }
                     return;
                 }
-                if (currentContext !== context) return;
+                if (!isStartCurrent() || currentContext !== context) return;
                 writeTeardownField(() => {
                     this.frame = null;
                 });
@@ -3930,10 +3930,9 @@ class MicLevelMeter {
                     console.error("Error in MicLevelMeter tick:", error);
                     let stillCurrent;
                     try {
-                        stillCurrent =
-                            (micLevelMeterStopCounts.get(this) || 0) === startStopCount && this.context === context;
+                        stillCurrent = isStartCurrent() && this.context === context && isStartCurrent();
                     } catch {
-                        stillCurrent = (micLevelMeterStopCounts.get(this) || 0) === startStopCount;
+                        stillCurrent = isStartCurrent();
                     }
                     if (stillCurrent) {
                         runMicLevelMeterStop(this, isStartCurrent);

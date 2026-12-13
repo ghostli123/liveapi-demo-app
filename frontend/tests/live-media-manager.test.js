@@ -48870,3 +48870,429 @@ test("LiveFrameSource._attach() and LiveVideoOutputManager sourceopen/play re-ch
         assert.equal(videoEl.currentTime, 0, `play/buffered.end/${action}: video.currentTime untouched`);
     }
 });
+
+test("MicLevelMeter.start() runTick() re-checks WeakMap lifecycle ownership after this.context reads", () => {
+    function createHarness() {
+        let rAFCalls = 0;
+        const cancelled = [];
+        const frames = [];
+        const contexts = [];
+        const levels = [];
+        let analyserCalls = 0;
+        const { MicLevelMeter } = loadScript("live-media-manager.js", ["MicLevelMeter"], {
+            AudioContext: class {
+                constructor() {
+                    this.state = "running";
+                    this.closed = 0;
+                    contexts.push(this);
+                }
+                createAnalyser() {
+                    return {
+                        fftSize: 512,
+                        getFloatTimeDomainData(arr) {
+                            analyserCalls++;
+                            arr.fill(0.5);
+                        },
+                    };
+                }
+                createMediaStreamSource() {
+                    return { connect() {} };
+                }
+                close() {
+                    this.closed++;
+                    return Promise.resolve();
+                }
+            },
+            Float32Array,
+            requestAnimationFrame(cb) {
+                rAFCalls++;
+                const id = rAFCalls;
+                frames.push({ id, cb });
+                return id;
+            },
+            cancelAnimationFrame(id) {
+                cancelled.push(id);
+            },
+            console: { log() {}, warn() {}, error() {} },
+        });
+        const meter = new MicLevelMeter((lvl) => levels.push(lvl));
+        return {
+            meter,
+            contexts,
+            levels,
+            frames,
+            cancelled,
+            getRAFCalls: () => rAFCalls,
+            getAnalyserCalls: () => analyserCalls,
+        };
+    }
+
+    // 1. runTick() entry: this.context getter triggers stop() or start() while returning stale context.
+    for (const action of ["stop", "start"]) {
+        const h = createHarness();
+        let readsAfterSet = 0;
+        let backing = null;
+        let reentered = false;
+        let analyserCallsBeforeReenter = 0;
+        Object.defineProperty(h.meter, "context", {
+            configurable: true,
+            get() {
+                if (backing) readsAfterSet++;
+                // read 1 = post-resume setup check, read 2 = runTick entry
+                if (readsAfterSet === 2 && !reentered) {
+                    reentered = true;
+                    const stale = backing;
+                    if (action === "stop") h.meter.stop();
+                    else h.meter.start({});
+                    analyserCallsBeforeReenter = h.getAnalyserCalls();
+                    return stale;
+                }
+                return backing;
+            },
+            set(v) {
+                backing = v;
+            },
+        });
+        h.meter.start({});
+        assert.equal(reentered, true, `runTick entry/${action}: getter ran`);
+        assert.equal(
+            h.getAnalyserCalls(),
+            analyserCallsBeforeReenter,
+            `runTick entry/${action}: superseded tick did not sample analyser`
+        );
+        if (action === "stop") {
+            assert.equal(h.getRAFCalls(), 0, "runTick entry/stop: no rAF armed");
+        } else {
+            assert.equal(h.contexts.length, 2, "runTick entry/start: replacement context created");
+            assert.equal(h.meter.context, h.contexts[1], "runTick entry/start: replacement context preserved");
+            assert.equal(h.meter.frame, 1, "runTick entry/start: replacement frame preserved");
+        }
+    }
+
+    // 2. runTick() post-emit: this.context getter triggers stop() or start() while returning stale context.
+    for (const action of ["stop", "start"]) {
+        const h = createHarness();
+        let readsAfterSet = 0;
+        let backing = null;
+        let reentered = false;
+        let rAFCallsAtReenter = 0;
+        Object.defineProperty(h.meter, "context", {
+            configurable: true,
+            get() {
+                if (backing) readsAfterSet++;
+                // read 1 = setup, read 2 = runTick entry, read 3 = post-emit
+                if (readsAfterSet === 3 && !reentered) {
+                    reentered = true;
+                    const stale = backing;
+                    if (action === "stop") h.meter.stop();
+                    else h.meter.start({});
+                    rAFCallsAtReenter = h.getRAFCalls();
+                    return stale;
+                }
+                return backing;
+            },
+            set(v) {
+                backing = v;
+            },
+        });
+        h.meter.start({});
+        assert.equal(reentered, true, `runTick post-emit/${action}: getter ran`);
+        assert.equal(
+            h.getRAFCalls(),
+            rAFCallsAtReenter,
+            `runTick post-emit/${action}: superseded tick did not schedule rAF`
+        );
+        if (action === "start") {
+            assert.equal(h.meter.frame, 1, "runTick post-emit/start: replacement frame preserved");
+        }
+    }
+
+    // 3. runTick() stillOwned: this.context getter triggers stop() or start() while returning stale context.
+    for (const action of ["stop", "start"]) {
+        const h = createHarness();
+        let readsAfterSet = 0;
+        let backing = null;
+        let reentered = false;
+        let frameBacking = null;
+        const writesAfterReenter = [];
+        let trackWrites = false;
+        Object.defineProperty(h.meter, "frame", {
+            configurable: true,
+            get() {
+                return frameBacking;
+            },
+            set(v) {
+                if (trackWrites) writesAfterReenter.push(v);
+                frameBacking = v;
+            },
+        });
+        Object.defineProperty(h.meter, "context", {
+            configurable: true,
+            get() {
+                if (backing) readsAfterSet++;
+                // read 1 = setup, 2 = runTick entry, 3 = post-emit, 4 = stillOwned
+                if (readsAfterSet === 4 && !reentered) {
+                    reentered = true;
+                    const stale = backing;
+                    if (action === "stop") h.meter.stop();
+                    else h.meter.start({});
+                    trackWrites = true;
+                    return stale;
+                }
+                return backing;
+            },
+            set(v) {
+                backing = v;
+            },
+        });
+        h.meter.start({});
+        assert.equal(reentered, true, `runTick stillOwned/${action}: getter ran`);
+        assert.deepEqual(writesAfterReenter, [], `runTick stillOwned/${action}: did not assign stale frame`);
+        assert.deepEqual(h.cancelled, [1], `runTick stillOwned/${action}: stale frame 1 cancelled`);
+        if (action === "stop") {
+            assert.equal(frameBacking, null, "runTick stillOwned/stop: frame stays null");
+        } else {
+            assert.equal(frameBacking, 2, "runTick stillOwned/start: replacement frame 2 preserved");
+        }
+    }
+
+    // 4. runTick() ownedAfterAssign: this.context getter triggers stop() (with unreadable frame during stop)
+    //    or start() while returning stale context.
+    for (const action of ["stop", "start"]) {
+        const h = createHarness();
+        let readsAfterSet = 0;
+        let backing = null;
+        let reentered = false;
+        let hideFrameInStop = false;
+        let frameBacking = null;
+        Object.defineProperty(h.meter, "frame", {
+            configurable: true,
+            get() {
+                if (hideFrameInStop) return null;
+                return frameBacking;
+            },
+            set(v) {
+                frameBacking = v;
+            },
+        });
+        Object.defineProperty(h.meter, "context", {
+            configurable: true,
+            get() {
+                if (backing) readsAfterSet++;
+                // read 1 = setup, 2 = runTick entry, 3 = post-emit, 4 = stillOwned, 5 = ownedAfterAssign
+                if (readsAfterSet === 5 && !reentered) {
+                    reentered = true;
+                    const stale = backing;
+                    hideFrameInStop = true;
+                    if (action === "stop") h.meter.stop();
+                    else h.meter.start({});
+                    hideFrameInStop = false;
+                    return stale;
+                }
+                return backing;
+            },
+            set(v) {
+                backing = v;
+            },
+        });
+        h.meter.start({});
+        assert.equal(reentered, true, `runTick ownedAfterAssign/${action}: getter ran`);
+        assert.deepEqual(h.cancelled, [1], `runTick ownedAfterAssign/${action}: stale frame 1 cancelled by rollback`);
+        if (action === "stop") {
+            assert.equal(frameBacking, null, "runTick ownedAfterAssign/stop: frame stays null");
+        } else {
+            assert.equal(frameBacking, 2, "runTick ownedAfterAssign/start: replacement frame 2 preserved");
+        }
+    }
+});
+
+test("MicLevelMeter.start() onFrame() re-checks WeakMap lifecycle ownership after this.context reads", () => {
+    function createHarness({ throwOnTickNumber = 0 } = {}) {
+        let rAFCalls = 0;
+        const cancelled = [];
+        const frames = [];
+        const contexts = [];
+        const levels = [];
+        let analyserCalls = 0;
+        const { MicLevelMeter } = loadScript("live-media-manager.js", ["MicLevelMeter"], {
+            AudioContext: class {
+                constructor() {
+                    this.state = "running";
+                    this.closed = 0;
+                    contexts.push(this);
+                }
+                createAnalyser() {
+                    return {
+                        fftSize: 512,
+                        getFloatTimeDomainData(arr) {
+                            analyserCalls++;
+                            if (throwOnTickNumber && analyserCalls === throwOnTickNumber) {
+                                throw new Error("analyser boom");
+                            }
+                            arr.fill(0.5);
+                        },
+                    };
+                }
+                createMediaStreamSource() {
+                    return { connect() {} };
+                }
+                close() {
+                    this.closed++;
+                    return Promise.resolve();
+                }
+            },
+            Float32Array,
+            requestAnimationFrame(cb) {
+                rAFCalls++;
+                const id = rAFCalls;
+                frames.push({ id, cb });
+                return id;
+            },
+            cancelAnimationFrame(id) {
+                cancelled.push(id);
+            },
+            console: { log() {}, warn() {}, error() {} },
+        });
+        const meter = new MicLevelMeter((lvl) => levels.push(lvl));
+        return {
+            meter,
+            contexts,
+            levels,
+            frames,
+            cancelled,
+            getRAFCalls: () => rAFCalls,
+            getAnalyserCalls: () => analyserCalls,
+        };
+    }
+
+    // 1. onFrame() entry: this.context getter triggers stop() or start() while returning stale context.
+    for (const action of ["stop", "start"]) {
+        const h = createHarness();
+        let backing = null;
+        let inOnFrame = false;
+        let reentered = false;
+        const frameWrites = [];
+        let frameBacking = null;
+        Object.defineProperty(h.meter, "frame", {
+            configurable: true,
+            get() {
+                return frameBacking;
+            },
+            set(v) {
+                if (inOnFrame) frameWrites.push(v);
+                frameBacking = v;
+            },
+        });
+        Object.defineProperty(h.meter, "context", {
+            configurable: true,
+            get() {
+                if (inOnFrame && !reentered) {
+                    reentered = true;
+                    const stale = backing;
+                    if (action === "stop") h.meter.stop();
+                    else h.meter.start({});
+                    return stale;
+                }
+                return backing;
+            },
+            set(v) {
+                backing = v;
+            },
+        });
+        h.meter.start({});
+        assert.equal(h.frames.length, 1);
+        const analyserBefore = h.getAnalyserCalls();
+        inOnFrame = true;
+        h.frames[0].cb();
+        assert.equal(reentered, true, `onFrame entry/${action}: getter ran`);
+        if (action === "stop") {
+            assert.equal(h.getAnalyserCalls(), analyserBefore, "onFrame entry/stop: runTick did not run");
+            assert.deepEqual(frameWrites, [null], "onFrame entry/stop: only stop() wrote null");
+            assert.equal(frameBacking, null);
+        } else {
+            assert.equal(h.getAnalyserCalls(), analyserBefore + 1, "onFrame entry/start: only replacement start ticked");
+            assert.deepEqual(frameWrites, [null, 2], "onFrame entry/start: replacement frame 2 not wiped");
+            assert.equal(frameBacking, 2, "onFrame entry/start: replacement frame preserved");
+            assert.equal(h.meter.context, h.contexts[1], "onFrame entry/start: replacement context preserved");
+        }
+    }
+
+    // 2. onFrame() entry catch: this.context getter triggers stop() or start() and then throws.
+    for (const action of ["stop", "start"]) {
+        const h = createHarness();
+        let backing = null;
+        let inOnFrame = false;
+        let reentered = false;
+        Object.defineProperty(h.meter, "context", {
+            configurable: true,
+            get() {
+                if (inOnFrame && !reentered) {
+                    reentered = true;
+                    if (action === "stop") h.meter.stop();
+                    else h.meter.start({});
+                    throw new Error("context getter boom after reenter");
+                }
+                return backing;
+            },
+            set(v) {
+                backing = v;
+            },
+        });
+        h.meter.start({});
+        inOnFrame = true;
+        assert.doesNotThrow(() => h.frames[0].cb());
+        assert.equal(reentered, true, `onFrame entry catch/${action}: getter ran`);
+        assert.equal(h.contexts[0].closed, 1, `onFrame entry catch/${action}: old context closed once`);
+        if (action === "start") {
+            assert.equal(h.contexts.length, 2, "onFrame entry catch/start: replacement context created");
+            assert.equal(h.contexts[1].closed, 0, "onFrame entry catch/start: replacement context untouched");
+            assert.equal(h.meter.frame, 2, "onFrame entry catch/start: replacement frame preserved");
+        }
+    }
+
+    // 3. onFrame() runTick() catch stillCurrent: this.context getter triggers stop()/start() returning stale
+    //    context, or triggers start() and throws.
+    for (const mode of ["stop-stale", "start-stale", "start-throw"]) {
+        const h = createHarness({ throwOnTickNumber: 2 });
+        let backing = null;
+        let inOnFrame = false;
+        let readsInOnFrame = 0;
+        let reentered = false;
+        Object.defineProperty(h.meter, "context", {
+            configurable: true,
+            get() {
+                if (inOnFrame) {
+                    readsInOnFrame++;
+                    // read 1 = onFrame entry, read 2 = runTick entry, read 3 = catch stillCurrent
+                    if (readsInOnFrame === 3 && !reentered) {
+                        reentered = true;
+                        const stale = backing;
+                        if (mode === "stop-stale") {
+                            h.meter.stop();
+                            return stale;
+                        }
+                        h.meter.start({});
+                        if (mode === "start-throw") {
+                            throw new Error("catch context boom after restart");
+                        }
+                        return stale;
+                    }
+                }
+                return backing;
+            },
+            set(v) {
+                backing = v;
+            },
+        });
+        h.meter.start({});
+        inOnFrame = true;
+        assert.doesNotThrow(() => h.frames[0].cb());
+        assert.equal(reentered, true, `onFrame catch/${mode}: getter ran`);
+        assert.equal(h.contexts[0].closed, 1, `onFrame catch/${mode}: old context closed once`);
+        if (mode !== "stop-stale") {
+            assert.equal(h.contexts.length, 2, `onFrame catch/${mode}: replacement context created`);
+            assert.equal(h.contexts[1].closed, 0, `onFrame catch/${mode}: replacement context untouched`);
+            assert.equal(h.meter.frame, 2, `onFrame catch/${mode}: replacement frame preserved`);
+        }
+    }
+});
