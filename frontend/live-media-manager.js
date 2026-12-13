@@ -530,6 +530,23 @@ const audioOutputResumeContextCounts = new WeakMap();
 const audioOutputResumeAudioContextCounts = new WeakMap();
 
 /**
+ * Counts _closeAudioContext() runs per AudioContext on LiveAudioOutputManager
+ * so close(), _initializeAudioContext(), and processorFailed() do not invoke
+ * closeAudioContext() a second time when a throwing override already delegated
+ * to prototype._closeAudioContext for that context.
+ * @type {WeakMap<object, number>}
+ */
+const audioOutputContextCloseCounts = new WeakMap();
+
+/**
+ * Counts _closeAudioContext() runs per LiveAudioOutputManager so a null-context
+ * getter that already delegated to prototype._closeAudioContext does not run a
+ * stale returned handler.
+ * @type {WeakMap<object, number>}
+ */
+const audioOutputCloseContextCalls = new WeakMap();
+
+/**
  * Counts _initializeAudioContext()'s own pre-init teardown close() calls for
  * externally closed contexts so playAudioChunk() distinguishes that cleanup
  * from an external or re-entrant close().
@@ -715,6 +732,42 @@ function runAudioOutputMethod(manager, methodName, ...args) {
             (audioOutputInitCounts.get(manager) || 0) === beforeInitCount &&
             (audioOutputCrashCounts.get(manager) || 0) === beforeCrashCount
         );
+    }
+}
+
+/**
+ * Runs LiveAudioOutputManager._closeAudioContext(audioContext) in isolation,
+ * falling back to closeAudioContext() if the property getter throws, is not a
+ * function, or an override throws without having delegated to
+ * LiveAudioOutputManager.prototype._closeAudioContext for `audioContext`.
+ * @param {LiveAudioOutputManager} manager
+ * @param {AudioContext | null} audioContext
+ * @param {(() => boolean) | null} [shouldRun]
+ */
+function runAudioOutputCloseContext(manager, audioContext, shouldRun = null) {
+    if (shouldRun && !shouldRun()) return;
+    const fallback = LiveAudioOutputManager.prototype._closeAudioContext;
+    const trackContext = isWeakKey(audioContext);
+    const beforeContextCount = trackContext ? audioOutputContextCloseCounts.get(audioContext) || 0 : 0;
+    const beforeManagerCount = audioOutputCloseContextCalls.get(manager) || 0;
+    const delegatedForContext = () =>
+        trackContext
+            ? (audioOutputContextCloseCounts.get(audioContext) || 0) !== beforeContextCount
+            : (audioOutputCloseContextCalls.get(manager) || 0) !== beforeManagerCount;
+    /** @type {unknown} */
+    let called = null;
+    try {
+        const method = /** @type {unknown} */ (manager._closeAudioContext);
+        if (delegatedForContext() || (shouldRun && !shouldRun())) return;
+        if (typeof method !== "function") {
+            throw new TypeError("_closeAudioContext is not a function");
+        }
+        called = method;
+        method.call(manager, audioContext);
+    } catch {
+        if (called !== fallback && !delegatedForContext() && (!shouldRun || shouldRun())) {
+            closeAudioContext(audioContext, "Error closing audio output context:");
+        }
     }
 }
 
@@ -1100,11 +1153,7 @@ class LiveAudioOutputManager {
                     closeRecord.closed = true;
                     markAudioOutputContextClosed(this, audioContext);
                 }
-                try {
-                    this._closeAudioContext(audioContext);
-                } catch {
-                    closeAudioContext(audioContext, "Error closing audio output context:");
-                }
+                runAudioOutputCloseContext(this, audioContext, audioContext ? null : () => !isSuperseded());
             }
         } finally {
             unregisterAudioOutputInit(this, closeRecord);
@@ -1113,6 +1162,15 @@ class LiveAudioOutputManager {
 
     /** @param {AudioContext | null} audioContext */
     _closeAudioContext(audioContext) {
+        if (isWeakKey(this)) {
+            audioOutputCloseContextCalls.set(this, (audioOutputCloseContextCalls.get(this) || 0) + 1);
+        }
+        if (isWeakKey(audioContext)) {
+            audioOutputContextCloseCounts.set(
+                audioContext,
+                (audioOutputContextCloseCounts.get(audioContext) || 0) + 1
+            );
+        }
         markAudioOutputContextClosed(this, audioContext);
         closeAudioContext(audioContext, "Error closing audio output context:");
     }
@@ -1432,11 +1490,7 @@ class LiveAudioOutputManager {
                         }
                         staleRecord.closed = true;
                         markAudioOutputContextClosed(this, currentAudioContext);
-                        try {
-                            this._closeAudioContext(currentAudioContext);
-                        } catch {
-                            closeAudioContext(currentAudioContext, "Error closing audio output context:");
-                        }
+                        runAudioOutputCloseContext(this, currentAudioContext);
                     };
                     if (isSuperseded()) {
                         if (!isReplaced()) {
@@ -1500,11 +1554,7 @@ class LiveAudioOutputManager {
             if (contextClosed || initRecord.closed) return;
             contextClosed = true;
             initRecord.closed = true;
-            try {
-                this._closeAudioContext(audioContext);
-            } catch {
-                closeAudioContext(audioContext, "Error closing audio output context:");
-            }
+            runAudioOutputCloseContext(this, audioContext);
         };
         /** @param {AudioWorkletNode | null | undefined} node */
         const releaseNodeOnce = (node) => {
@@ -1860,11 +1910,7 @@ class LiveAudioOutputManager {
             if (!audioContext || teardownRecord.closed) return;
             teardownRecord.closed = true;
             markAudioOutputContextClosed(this, audioContext);
-            try {
-                this._closeAudioContext(audioContext);
-            } catch {
-                closeAudioContext(audioContext, "Error closing audio output context:");
-            }
+            runAudioOutputCloseContext(this, audioContext);
         };
         try {
             writeTeardownField(() => {
@@ -2362,6 +2408,31 @@ const audioInputConnectCounts = new WeakMap();
 const audioInputRecordChunkCounts = new WeakMap();
 
 /**
+ * Counts _releaseConnectResources() runs per LiveAudioInputManager so
+ * runAudioInputMethod() does not invoke prototype._releaseConnectResources a
+ * second time when a throwing override already delegated to it.
+ * @type {WeakMap<object, number>}
+ */
+const audioInputReleaseConnectCounts = new WeakMap();
+
+/**
+ * Counts _closeAudioContext() runs per AudioContext on LiveAudioInputManager
+ * so _releaseConnectResources() and disconnectMicrophone() do not invoke
+ * closeAudioContext() a second time when a throwing override already delegated
+ * to prototype._closeAudioContext for that context.
+ * @type {WeakMap<object, number>}
+ */
+const audioInputContextCloseCounts = new WeakMap();
+
+/**
+ * Counts _closeAudioContext() runs per LiveAudioInputManager so a null-context
+ * getter that already delegated to prototype._closeAudioContext does not run a
+ * stale returned handler.
+ * @type {WeakMap<object, number>}
+ */
+const audioInputCloseContextCalls = new WeakMap();
+
+/**
  * Records the latest non-null interval cleared by prototype
  * disconnectMicrophone() alongside the disconnect count at which it was
  * cleared, so connectMicrophone() can avoid double-clearing an interval that
@@ -2377,7 +2448,8 @@ const audioInputClearedIntervals = new WeakMap();
  * throws during execution (without double-running when the prototype itself
  * ran). Aborts before invoking the method or prototype fallback if a
  * re-entrant connectMicrophone()/disconnectMicrophone() changes lifecycle
- * ownership (or `shouldRun()` returns false).
+ * ownership (or `shouldRun()` returns false), or if `_releaseConnectResources`
+ * already delegated to the prototype.
  * @param {LiveAudioInputManager} manager
  * @param {"_releaseConnectResources" | "disconnectMicrophone"} methodName
  * @param {{ args?: any[], shouldRun?: (() => boolean) | null }} [options]
@@ -2389,14 +2461,18 @@ function runAudioInputMethod(manager, methodName, options = {}) {
     const fallback = /** @type {(...a: any[]) => any} */ (LiveAudioInputManager.prototype[methodName]);
     const beforeConnectCount = audioInputConnectCounts.get(manager) || 0;
     const beforeDisconnectCount = audioInputDisconnectCounts.get(manager) || 0;
+    const beforeReleaseCount = audioInputReleaseConnectCounts.get(manager) || 0;
     const lifecycleChanged = () =>
         (audioInputConnectCounts.get(manager) || 0) !== beforeConnectCount ||
         (audioInputDisconnectCounts.get(manager) || 0) !== beforeDisconnectCount;
+    const methodDelegated = () =>
+        methodName === "_releaseConnectResources" &&
+        (audioInputReleaseConnectCounts.get(manager) || 0) !== beforeReleaseCount;
     /** @type {unknown} */
     let called = null;
     try {
         const method = /** @type {unknown} */ (manager[methodName]);
-        if (lifecycleChanged() || (shouldRun && !shouldRun())) return false;
+        if (lifecycleChanged() || methodDelegated() || (shouldRun && !shouldRun())) return false;
         if (typeof method !== "function") {
             throw new TypeError(`${methodName} is not a function`);
         }
@@ -2411,7 +2487,7 @@ function runAudioInputMethod(manager, methodName, options = {}) {
         }
         return true;
     } catch {
-        if (lifecycleChanged() || (shouldRun && !shouldRun())) return false;
+        if (lifecycleChanged() || methodDelegated() || (shouldRun && !shouldRun())) return false;
         if (called !== fallback && typeof fallback === "function") {
             try {
                 fallback.apply(manager, args);
@@ -2421,6 +2497,42 @@ function runAudioInputMethod(manager, methodName, options = {}) {
             }
         }
         return false;
+    }
+}
+
+/**
+ * Runs LiveAudioInputManager._closeAudioContext(audioContext) in isolation,
+ * falling back to closeAudioContext() if the property getter throws, is not a
+ * function, or an override throws without having delegated to
+ * LiveAudioInputManager.prototype._closeAudioContext for `audioContext`.
+ * @param {LiveAudioInputManager} manager
+ * @param {AudioContext | null} audioContext
+ * @param {(() => boolean) | null} [shouldRun]
+ */
+function runAudioInputCloseContext(manager, audioContext, shouldRun = null) {
+    if (shouldRun && !shouldRun()) return;
+    const fallback = LiveAudioInputManager.prototype._closeAudioContext;
+    const trackContext = isWeakKey(audioContext);
+    const beforeContextCount = trackContext ? audioInputContextCloseCounts.get(audioContext) || 0 : 0;
+    const beforeManagerCount = audioInputCloseContextCalls.get(manager) || 0;
+    const delegatedForContext = () =>
+        trackContext
+            ? (audioInputContextCloseCounts.get(audioContext) || 0) !== beforeContextCount
+            : (audioInputCloseContextCalls.get(manager) || 0) !== beforeManagerCount;
+    /** @type {unknown} */
+    let called = null;
+    try {
+        const method = /** @type {unknown} */ (manager._closeAudioContext);
+        if (delegatedForContext() || (shouldRun && !shouldRun())) return;
+        if (typeof method !== "function") {
+            throw new TypeError("_closeAudioContext is not a function");
+        }
+        called = method;
+        method.call(manager, audioContext);
+    } catch {
+        if (called !== fallback && !delegatedForContext() && (!shouldRun || shouldRun())) {
+            closeAudioContext(audioContext, "Error closing microphone audio context");
+        }
     }
 }
 
@@ -3274,6 +3386,7 @@ class LiveAudioInputManager {
      * }} [options]
      */
     _releaseConnectResources(audioContext, stream = null, options = undefined) {
+        audioInputReleaseConnectCounts.set(this, (audioInputReleaseConnectCounts.get(this) || 0) + 1);
         const connectBefore = audioInputConnectCounts.get(this) || 0;
         const isReplaced = () => (audioInputConnectCounts.get(this) || 0) !== connectBefore;
         if (stream) {
@@ -3319,17 +3432,22 @@ class LiveAudioInputManager {
             const alreadyClosed = isWeakKey(audioContext) && releasedAudioInputResources.has(audioContext);
             if (!alreadyClosed) {
                 if (isWeakKey(audioContext)) releasedAudioInputResources.add(audioContext);
-                try {
-                    this._closeAudioContext(audioContext);
-                } catch {
-                    closeAudioContext(audioContext, "Error closing microphone audio context");
-                }
+                runAudioInputCloseContext(this, audioContext);
             }
         }
     }
 
     /** @param {AudioContext | null} audioContext */
     _closeAudioContext(audioContext) {
+        if (isWeakKey(this)) {
+            audioInputCloseContextCalls.set(this, (audioInputCloseContextCalls.get(this) || 0) + 1);
+        }
+        if (isWeakKey(audioContext)) {
+            audioInputContextCloseCounts.set(
+                audioContext,
+                (audioInputContextCloseCounts.get(audioContext) || 0) + 1
+            );
+        }
         closeAudioContext(audioContext, "Error closing microphone audio context");
     }
 
@@ -3436,11 +3554,7 @@ class LiveAudioInputManager {
             : !isSuperseded();
         if (shouldCloseContext) {
             if (isWeakKey(audioContext)) releasedAudioInputResources.add(audioContext);
-            try {
-                this._closeAudioContext(audioContext);
-            } catch {
-                closeAudioContext(audioContext, "Error closing microphone audio context");
-            }
+            runAudioInputCloseContext(this, audioContext, audioContext ? null : () => !isSuperseded());
         }
     }
 }
@@ -4096,6 +4210,21 @@ function runFrameSourceAttach(source, stream, sendFrames, label, shouldRun = nul
                 stopStreamTracks(stream, label);
                 return false;
             }
+            const attachBeforeRead = frameSourceAttachCounts.get(source) || 0;
+            const detachBeforeRead = frameSourceDetachCounts.get(source) || 0;
+            const stopBeforeRead = frameSourceStopCounts.get(source) || 0;
+            const startBeforeRead = frameSourceStartCounts.get(source) || 0;
+            const shouldRunBeforeRead = shouldRun ? shouldRun() : true;
+            const delegatedProtoBeforeRead =
+                called !== null &&
+                attachBeforeRead === beforeAttachCount + 1 &&
+                detachBeforeRead === beforeDetachCount &&
+                stopBeforeRead === beforeStopCount &&
+                startBeforeRead === beforeStartCount;
+            if (isSuperseded() && !delegatedProtoBeforeRead) {
+                stopStreamTracks(stream, label);
+                return false;
+            }
             let currentStream;
             let streamReadable = true;
             try {
@@ -4103,14 +4232,18 @@ function runFrameSourceAttach(source, stream, sendFrames, label, shouldRun = nul
             } catch {
                 streamReadable = false;
             }
+            const changedDuringStreamRead =
+                (shouldRunBeforeRead && shouldRun ? !shouldRun() : false) ||
+                (frameSourceAttachCounts.get(source) || 0) !== attachBeforeRead ||
+                (frameSourceDetachCounts.get(source) || 0) !== detachBeforeRead ||
+                (frameSourceStopCounts.get(source) || 0) !== stopBeforeRead ||
+                (frameSourceStartCounts.get(source) || 0) !== startBeforeRead;
+            if (changedDuringStreamRead) {
+                stopStreamTracks(stream, label);
+                return false;
+            }
             const ownsStream = streamReadable && currentStream === stream;
-            const delegatedProtoOnly =
-                called !== null &&
-                ownsStream &&
-                (frameSourceAttachCounts.get(source) || 0) === beforeAttachCount + 1 &&
-                (frameSourceDetachCounts.get(source) || 0) === beforeDetachCount &&
-                (frameSourceStopCounts.get(source) || 0) === beforeStopCount &&
-                (frameSourceStartCounts.get(source) || 0) === beforeStartCount;
+            const delegatedProtoOnly = delegatedProtoBeforeRead && ownsStream;
             if (isSuperseded() && !delegatedProtoOnly) {
                 if (!ownsStream) {
                     stopStreamTracks(stream, label);
@@ -6139,7 +6272,9 @@ class LiveVideoOutputManager {
         const nextQueuedBytes = (queueLen === null ? 0 : queuedBytes) + byteLength;
         this.queuedBytes = nextQueuedBytes;
         if (isSuperseded()) return;
-        this.processQueue(chunkQueue, nextQueuedBytes);
+        const processQueue = this.processQueue;
+        if (isSuperseded()) return;
+        processQueue.call(this, chunkQueue, nextQueuedBytes);
     }
 
     /**

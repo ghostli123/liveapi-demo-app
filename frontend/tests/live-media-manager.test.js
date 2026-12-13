@@ -46447,3 +46447,495 @@ test("runAudioOutputMethod() and runVideoOutputMethod() track WeakMap delegation
         assert.equal(detailWrites3.length, 1, "markUnplayable non-delegating throw still falls back to prototype");
     }
 });
+
+test("LiveVideoOutputManager.playVideoChunk() processQueue getter and runFrameSourceAttach() catch source.stream getter re-check WeakMap ownership", async () => {
+    // 1. LiveVideoOutputManager.playVideoChunk(): re-entrant resetPlayer(), initMediaSource(),
+    //    or failPlayback() inside the this.processQueue getter skips the returned stale handler.
+    for (const action of ["resetPlayer", "initMediaSource", "failPlayback"]) {
+        const videoEl = {
+            style: {},
+            addEventListener() {},
+            getAttribute() {
+                return null;
+            },
+            removeAttribute() {},
+            pause() {},
+            play() {
+                return Promise.resolve();
+            },
+        };
+        const { LiveVideoOutputManager } = loadScript("live-media-manager.js", ["LiveVideoOutputManager"], {
+            atob: globalThis.atob,
+            document: {
+                getElementById: (id) => (id === "video_player" ? videoEl : null),
+            },
+            URL: {
+                createObjectURL: () => "blob:replacement",
+                revokeObjectURL() {},
+            },
+            MediaSource: class {
+                constructor() {
+                    this.readyState = "closed";
+                }
+                static isTypeSupported() {
+                    return true;
+                }
+                addEventListener() {}
+            },
+            console: { log() {}, warn() {}, error() {} },
+        });
+        const vid = new LiveVideoOutputManager();
+        const origProcess = LiveVideoOutputManager.prototype.processQueue;
+        let reentered = false;
+        let staleProcessCalls = 0;
+        Object.defineProperty(vid, "processQueue", {
+            configurable: true,
+            get() {
+                if (!reentered) {
+                    reentered = true;
+                    Object.defineProperty(vid, "processQueue", {
+                        configurable: true,
+                        writable: true,
+                        value: origProcess,
+                    });
+                    if (action === "resetPlayer") {
+                        vid.resetPlayer();
+                    } else if (action === "initMediaSource") {
+                        vid.initMediaSource();
+                    } else {
+                        vid.failPlayback("re-entrant fail");
+                    }
+                }
+                return () => {
+                    staleProcessCalls++;
+                };
+            },
+        });
+        vid.playVideoChunk("AAAA", "video/mp4");
+        assert.equal(reentered, true, `${action}: re-entered processQueue getter`);
+        assert.equal(staleProcessCalls, 0, `${action}: stale processQueue handler not invoked`);
+    }
+
+    // 2. runFrameSourceAttach() catch: a source.stream getter that starts a replacement _attach(s2)
+    //    or calls _detach() while returning stale s1 must not detach or stop replacement s2.
+    const makeTrack = (onStop) => ({
+        kind: "video",
+        readyState: "live",
+        stop() {
+            onStop();
+        },
+        addEventListener() {},
+    });
+    const makeStream = (id, onStop) => {
+        const track = makeTrack(onStop);
+        return { id, getTracks: () => [track], getVideoTracks: () => [track] };
+    };
+    for (const { ManagerName, startMethod, mediaApi } of [
+        { ManagerName: "LiveVideoManager", startMethod: "startWebcam", mediaApi: "getUserMedia" },
+        { ManagerName: "LiveScreenManager", startMethod: "startCapture", mediaApi: "getDisplayMedia" },
+    ]) {
+        for (const mode of ["override-reattach", "getter-throw-reattach", "delegate-then-reattach", "override-detach"]) {
+            let s1Stops = 0;
+            let s2Stops = 0;
+            const s1 = makeStream(1, () => {
+                s1Stops++;
+            });
+            const s2 = makeStream(2, () => {
+                s2Stops++;
+            });
+            const exports = loadScript("live-media-manager.js", [ManagerName, "LiveFrameSource"], {
+                navigator: {
+                    mediaDevices: {
+                        [mediaApi]: () => Promise.resolve(s1),
+                    },
+                },
+                console: { log() {}, warn() {}, error() {} },
+            });
+            const Mgr = exports[ManagerName];
+            const LiveFrameSource = exports.LiveFrameSource;
+            const preview = { srcObject: null };
+            const src = new Mgr(preview, null);
+            const origAttach = LiveFrameSource.prototype._attach;
+            let streamBacking = null;
+            let inCatch = false;
+            let reentered = false;
+            if (mode === "getter-throw-reattach") {
+                Object.defineProperty(src, "_attach", {
+                    configurable: true,
+                    get() {
+                        inCatch = true;
+                        Object.defineProperty(src, "_attach", {
+                            configurable: true,
+                            writable: true,
+                            value: origAttach,
+                        });
+                        throw new Error("attach getter boom");
+                    },
+                });
+            } else {
+                src._attach = function (stream, sendFrames) {
+                    if (mode === "delegate-then-reattach") {
+                        origAttach.call(this, stream, sendFrames);
+                    }
+                    inCatch = true;
+                    throw new Error("attach override boom");
+                };
+            }
+            Object.defineProperty(src, "stream", {
+                configurable: true,
+                get() {
+                    if (inCatch && !reentered) {
+                        reentered = true;
+                        src._attach = origAttach;
+                        if (mode === "override-detach") {
+                            src._detach();
+                        } else {
+                            src._attach(s2, false);
+                        }
+                        return s1;
+                    }
+                    return streamBacking;
+                },
+                set(v) {
+                    streamBacking = v;
+                },
+            });
+            const ok = await src[startMethod]({ sendFrames: false });
+            assert.equal(reentered, true, `${ManagerName}/${mode}: reentered stream getter`);
+            assert.equal(ok, false, `${ManagerName}/${mode}: superseded start returns false`);
+            assert.ok(s1Stops >= 1, `${ManagerName}/${mode}: stale stream s1 stopped`);
+            if (mode === "override-detach") {
+                assert.equal(streamBacking, null, `${ManagerName}/${mode}: detached stream stays null`);
+            } else {
+                assert.equal(streamBacking, s2, `${ManagerName}/${mode}: replacement stream s2 preserved`);
+                assert.equal(preview.srcObject, s2, `${ManagerName}/${mode}: replacement preview preserved`);
+                assert.equal(s2Stops, 0, `${ManagerName}/${mode}: replacement stream s2 not stopped`);
+                src._detach();
+            }
+        }
+
+        // 2b. Delegating-then-throwing _attach override without re-entrancy still detaches s1 and rethrows.
+        {
+            let s1Stops = 0;
+            const s1 = makeStream(1, () => {
+                s1Stops++;
+            });
+            const exports = loadScript("live-media-manager.js", [ManagerName, "LiveFrameSource"], {
+                navigator: {
+                    mediaDevices: {
+                        [mediaApi]: () => Promise.resolve(s1),
+                    },
+                },
+                console: { log() {}, warn() {}, error() {} },
+            });
+            const Mgr = exports[ManagerName];
+            const LiveFrameSource = exports.LiveFrameSource;
+            const preview = { srcObject: null };
+            const src = new Mgr(preview, null);
+            const origAttach = LiveFrameSource.prototype._attach;
+            src._attach = function (stream, sendFrames) {
+                origAttach.call(this, stream, sendFrames);
+                throw new Error("attach post-delegate boom");
+            };
+            await assert.rejects(() => src[startMethod]({ sendFrames: false }), /attach post-delegate boom/);
+            assert.equal(src.stream, null, `${ManagerName}/delegate-only: stream detached`);
+            assert.equal(preview.srcObject, null, `${ManagerName}/delegate-only: preview cleared`);
+            assert.equal(s1Stops, 1, `${ManagerName}/delegate-only: s1 stopped once`);
+        }
+    }
+});
+
+test("runAudioInputMethod() _releaseConnectResources and _closeAudioContext fallbacks track WeakMap delegation counts", async () => {
+    // 1. runAudioInputMethod(_releaseConnectResources): delegating-then-throwing override and
+    //    delegating getter do not double-run prototype._releaseConnectResources; non-delegating
+    //    throw still falls back once.
+    for (const mode of ["delegate-throw", "getter-delegate-return", "getter-delegate-throw", "non-delegate-throw"]) {
+        let protoReleaseCalls = 0;
+        let closeCalls = 0;
+        let staleReleaseCalls = 0;
+        const { LiveAudioInputManager } = loadScript("live-media-manager.js", ["LiveAudioInputManager"], {
+            AudioContext: class {
+                constructor() {
+                    this.state = "running";
+                }
+                close() {
+                    closeCalls++;
+                    this.state = "closed";
+                    return Promise.resolve();
+                }
+            },
+            navigator: {
+                mediaDevices: {
+                    getUserMedia: () => Promise.reject(new Error("gum denied")),
+                },
+            },
+            console: { log() {}, warn() {}, error() {} },
+        });
+        const origRelease = LiveAudioInputManager.prototype._releaseConnectResources;
+        LiveAudioInputManager.prototype._releaseConnectResources = function (...args) {
+            protoReleaseCalls++;
+            return origRelease.apply(this, args);
+        };
+        const inp = new LiveAudioInputManager();
+        if (mode === "delegate-throw") {
+            inp._releaseConnectResources = function (...args) {
+                LiveAudioInputManager.prototype._releaseConnectResources.apply(this, args);
+                throw new Error("after proto release");
+            };
+        } else if (mode === "getter-delegate-return" || mode === "getter-delegate-throw") {
+            let getterDelegated = false;
+            Object.defineProperty(inp, "_releaseConnectResources", {
+                configurable: true,
+                get() {
+                    if (!getterDelegated) {
+                        getterDelegated = true;
+                        LiveAudioInputManager.prototype._releaseConnectResources.call(inp, inp.audioContext, null);
+                        if (mode === "getter-delegate-throw") {
+                            throw new Error("getter threw after delegate");
+                        }
+                    }
+                    return () => {
+                        staleReleaseCalls++;
+                    };
+                },
+            });
+        } else {
+            inp._releaseConnectResources = () => {
+                throw new Error("non-delegating release boom");
+            };
+        }
+        await assert.rejects(() => inp.connectMicrophone(), /gum denied/);
+        assert.equal(protoReleaseCalls, 1, `${mode}: prototype._releaseConnectResources runs once`);
+        assert.equal(closeCalls, 1, `${mode}: audioContext.close() runs once`);
+        assert.equal(staleReleaseCalls, 0, `${mode}: stale returned handler not invoked`);
+    }
+
+    // 2. LiveAudioOutputManager._closeAudioContext across close(), _initializeAudioContext() stale
+    //    and closeOnce paths, and processorFailed(): delegating-then-throwing override and getter
+    //    delegation close the AudioContext once; wrong-context delegation and non-delegating throws
+    //    still fall back to closeAudioContext() once.
+    const makeCtx = () => {
+        const ctx = {
+            state: "running",
+            closeCalls: 0,
+            audioWorklet: {
+                addModule: () => Promise.reject(new Error("worklet boom")),
+            },
+            close() {
+                this.closeCalls++;
+                this.state = "closed";
+                return Promise.resolve();
+            },
+        };
+        return ctx;
+    };
+    for (const site of ["close", "init-stale", "init-closeOnce", "processorFailed"]) {
+        for (const mode of ["delegate-throw", "getter-delegate", "wrong-context-delegate-throw", "non-delegate-throw"]) {
+            let createdCtx = null;
+            const { LiveAudioOutputManager } = loadScript("live-media-manager.js", ["LiveAudioOutputManager"], {
+                AudioContext: class {
+                    constructor() {
+                        createdCtx = makeCtx();
+                        return createdCtx;
+                    }
+                },
+                performance: { now: () => 1000 },
+                console: { log() {}, warn() {}, error() {} },
+            });
+            const out = new LiveAudioOutputManager();
+            const otherCtx = makeCtx();
+            let targetCtx = null;
+            let staleSpyCalls = 0;
+            if (site === "close" || site === "processorFailed") {
+                targetCtx = makeCtx();
+                out.audioContext = targetCtx;
+            } else if (site === "init-stale") {
+                targetCtx = makeCtx();
+                out.audioContext = targetCtx;
+                out.ready = null;
+            }
+            const installOverride = (getTarget) => {
+                if (mode === "delegate-throw") {
+                    out._closeAudioContext = function (ac) {
+                        LiveAudioOutputManager.prototype._closeAudioContext.call(this, ac);
+                        throw new Error("after proto _closeAudioContext");
+                    };
+                } else if (mode === "getter-delegate") {
+                    let ran = false;
+                    const origCloseCtx = LiveAudioOutputManager.prototype._closeAudioContext;
+                    Object.defineProperty(out, "_closeAudioContext", {
+                        configurable: true,
+                        get() {
+                            const ac = getTarget();
+                            if (!ran && ac) {
+                                ran = true;
+                                Object.defineProperty(out, "_closeAudioContext", {
+                                    configurable: true,
+                                    writable: true,
+                                    value: origCloseCtx,
+                                });
+                                origCloseCtx.call(out, ac);
+                                return () => {
+                                    staleSpyCalls++;
+                                };
+                            }
+                            return origCloseCtx;
+                        },
+                    });
+                } else if (mode === "wrong-context-delegate-throw") {
+                    out._closeAudioContext = function () {
+                        LiveAudioOutputManager.prototype._closeAudioContext.call(this, otherCtx);
+                        throw new Error("delegated wrong context then threw");
+                    };
+                } else {
+                    out._closeAudioContext = () => {
+                        throw new Error("non-delegating _closeAudioContext boom");
+                    };
+                }
+            };
+            installOverride(() => targetCtx || createdCtx);
+            if (site === "close") {
+                out.close();
+            } else if (site === "init-stale") {
+                const { ready } = out._initializeAudioContext();
+                await ready.catch(() => {});
+            } else if (site === "init-closeOnce") {
+                const { ready } = out._initializeAudioContext();
+                await ready.catch(() => {});
+                targetCtx = createdCtx;
+            } else {
+                const node = {
+                    port: { postMessage() {} },
+                    disconnect() {},
+                    onprocessorerror: null,
+                };
+                out.workletNode = node;
+                out.processorFailed(node);
+            }
+            assert.equal(targetCtx.closeCalls, 1, `${site}/${mode}: target audioContext closed once`);
+            assert.equal(staleSpyCalls, 0, `${site}/${mode}: stale getter handler not invoked`);
+            if (mode === "wrong-context-delegate-throw") {
+                assert.ok(otherCtx.closeCalls >= 1, `${site}/${mode}: wrong context was closed by override`);
+            }
+        }
+    }
+    // 2b. LiveAudioOutputManager.close() with null audioContext skips stale _closeAudioContext(null)
+    //     when the getter re-entrantly calls close().
+    {
+        const { LiveAudioOutputManager } = loadScript("live-media-manager.js", ["LiveAudioOutputManager"], {
+            console: { log() {}, warn() {}, error() {} },
+        });
+        const out = new LiveAudioOutputManager();
+        let reentered = false;
+        let staleNullCloseCalls = 0;
+        const origCloseCtx = LiveAudioOutputManager.prototype._closeAudioContext;
+        Object.defineProperty(out, "_closeAudioContext", {
+            configurable: true,
+            get() {
+                if (!reentered) {
+                    reentered = true;
+                    Object.defineProperty(out, "_closeAudioContext", {
+                        configurable: true,
+                        writable: true,
+                        value: origCloseCtx,
+                    });
+                    out.close();
+                }
+                return () => {
+                    staleNullCloseCalls++;
+                };
+            },
+        });
+        out.close();
+        assert.equal(reentered, true, "output null-context getter re-entered");
+        assert.equal(staleNullCloseCalls, 0, "output null-context stale handler skipped");
+    }
+
+    // 3. LiveAudioInputManager._closeAudioContext across disconnectMicrophone() and
+    //    _releaseConnectResources(): delegating-then-throwing override and getter delegation
+    //    close the AudioContext once; wrong-context delegation and non-delegating throws fall back.
+    for (const site of ["disconnectMicrophone", "releaseConnectResources"]) {
+        for (const mode of ["delegate-throw", "getter-delegate", "wrong-context-delegate-throw", "non-delegate-throw"]) {
+            const { LiveAudioInputManager } = loadScript("live-media-manager.js", ["LiveAudioInputManager"], {
+                console: { log() {}, warn() {}, error() {} },
+            });
+            const inp = new LiveAudioInputManager();
+            const targetCtx = makeCtx();
+            const otherCtx = makeCtx();
+            let staleSpyCalls = 0;
+            if (site === "disconnectMicrophone") {
+                inp.audioContext = targetCtx;
+            }
+            if (mode === "delegate-throw") {
+                inp._closeAudioContext = function (ac) {
+                    LiveAudioInputManager.prototype._closeAudioContext.call(this, ac);
+                    throw new Error("after proto input _closeAudioContext");
+                };
+            } else if (mode === "getter-delegate") {
+                let ran = false;
+                Object.defineProperty(inp, "_closeAudioContext", {
+                    configurable: true,
+                    get() {
+                        if (!ran) {
+                            ran = true;
+                            LiveAudioInputManager.prototype._closeAudioContext.call(inp, targetCtx);
+                        }
+                        return () => {
+                            staleSpyCalls++;
+                        };
+                    },
+                });
+            } else if (mode === "wrong-context-delegate-throw") {
+                inp._closeAudioContext = function () {
+                    LiveAudioInputManager.prototype._closeAudioContext.call(this, otherCtx);
+                    throw new Error("delegated wrong input context then threw");
+                };
+            } else {
+                inp._closeAudioContext = () => {
+                    throw new Error("non-delegating input _closeAudioContext boom");
+                };
+            }
+            if (site === "disconnectMicrophone") {
+                inp.disconnectMicrophone();
+            } else {
+                inp._releaseConnectResources(targetCtx, null);
+            }
+            assert.equal(targetCtx.closeCalls, 1, `input ${site}/${mode}: target audioContext closed once`);
+            assert.equal(staleSpyCalls, 0, `input ${site}/${mode}: stale getter handler not invoked`);
+            if (mode === "wrong-context-delegate-throw") {
+                assert.equal(otherCtx.closeCalls, 1, `input ${site}/${mode}: wrong context closed by override`);
+            }
+        }
+    }
+    // 3b. LiveAudioInputManager.disconnectMicrophone() with null audioContext skips stale
+    //     _closeAudioContext(null) when the getter re-entrantly calls disconnectMicrophone().
+    {
+        const { LiveAudioInputManager } = loadScript("live-media-manager.js", ["LiveAudioInputManager"], {
+            console: { log() {}, warn() {}, error() {} },
+        });
+        const inp = new LiveAudioInputManager();
+        let reentered = false;
+        let staleNullCloseCalls = 0;
+        const origCloseCtx = LiveAudioInputManager.prototype._closeAudioContext;
+        Object.defineProperty(inp, "_closeAudioContext", {
+            configurable: true,
+            get() {
+                if (!reentered) {
+                    reentered = true;
+                    Object.defineProperty(inp, "_closeAudioContext", {
+                        configurable: true,
+                        writable: true,
+                        value: origCloseCtx,
+                    });
+                    inp.disconnectMicrophone();
+                }
+                return () => {
+                    staleNullCloseCalls++;
+                };
+            },
+        });
+        inp.disconnectMicrophone();
+        assert.equal(reentered, true, "input null-context getter re-entered");
+        assert.equal(staleNullCloseCalls, 0, "input null-context stale handler skipped");
+    }
+});
