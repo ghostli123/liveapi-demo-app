@@ -26017,3 +26017,514 @@ test("prepare(), openPreparedWebSocket(), _startIdleTimerForSession(), connect()
         assert.match(errors[0], /Could not resume the session/);
     }
 });
+
+test("resume() and startIdleTimer() re-check WeakMap ownership after field reads in clearOwnedCancelResumeClose() and clearOwnedIdleTimer()", async () => {
+    const makeHarness = () => {
+        let nextTimer = 10;
+        const timers = [];
+        const clearedTimers = [];
+        const sockets = [];
+        class FakeWS {
+            constructor(stallClose = false) {
+                this.readyState = FakeWS.OPEN;
+                this.stallClose = stallClose;
+                this.closed = false;
+                this.onclose = null;
+                this.onerror = null;
+                this.onopen = null;
+                this.onmessage = null;
+                sockets.push(this);
+            }
+            send() {}
+            close() {
+                this.closed = true;
+                this.readyState = FakeWS.CLOSED;
+                if (!this.stallClose && typeof this.onclose === "function") {
+                    const cb = this.onclose;
+                    queueMicrotask(() => cb());
+                }
+            }
+        }
+        FakeWS.CONNECTING = 0;
+        FakeWS.OPEN = 1;
+        FakeWS.CLOSING = 2;
+        FakeWS.CLOSED = 3;
+
+        const g = loadScript("gemini-live-api.js", ["GeminiLiveAPI"], {
+            AbortController,
+            WebSocket: FakeWS,
+            performance: { now: () => 1000 },
+            setTimeout: (cb, ms) => {
+                const id = ++nextTimer;
+                timers.push({ id, cb, ms });
+                return id;
+            },
+            clearTimeout: (id) => {
+                clearedTimers.push(id);
+            },
+            setInterval: () => 99,
+            clearInterval: () => {},
+        });
+        const api = new g.GeminiLiveAPI("ws://localhost:18731/ws", "/api/control", "/api/post_endpoint");
+        return { api, FakeWS, timers, clearedTimers, sockets };
+    };
+
+    // 1a. resume() clearOwnedCancelResumeClose() if-branch: re-entrant resume() inside
+    //     cancelResumeClose getter (returning stale finishClose or throwing) preserves replacement.
+    for (const mode of ["stale", "throw"]) {
+        const { api, FakeWS } = makeHarness();
+        const oldWs1 = new FakeWS(false);
+        const oldWs2 = new FakeWS(true);
+        api.webSocket = oldWs1;
+        let slot = null;
+        let firstCancel = null;
+        let replacementCancel = null;
+        let reentered = false;
+        let resumeCalls = 0;
+        api.prepare = () => {
+            resumeCalls++;
+            if (resumeCalls === 1) return Promise.resolve(false);
+            return new Promise(() => {});
+        };
+        Object.defineProperty(api, "cancelResumeClose", {
+            configurable: true,
+            get() {
+                if (firstCancel !== null && !reentered) {
+                    reentered = true;
+                    api.webSocket = oldWs2;
+                    api.resume("h2").catch(() => {});
+                    replacementCancel = slot;
+                    if (mode === "throw") {
+                        throw new Error("cancelResumeClose getter boom");
+                    }
+                    return firstCancel;
+                }
+                return slot;
+            },
+            set(v) {
+                if (firstCancel === null && typeof v === "function") firstCancel = v;
+                slot = v;
+            },
+        });
+        await api.resume("h1");
+        assert.equal(reentered, true, `resume if-branch (${mode}): reentered`);
+        assert.equal(typeof replacementCancel, "function", `resume if-branch (${mode}): replacement stored`);
+        assert.notEqual(replacementCancel, firstCancel, `resume if-branch (${mode}): distinct replacement`);
+        assert.equal(slot, replacementCancel, `resume if-branch (${mode}): replacement preserved`);
+    }
+
+    // 1b. resume() clearOwnedCancelResumeClose() else-branch: when setupWsAttemptCounts already
+    //     changed before clearing, a re-entrant resume() inside the getter still preserves replacement.
+    {
+        const { api, FakeWS } = makeHarness();
+        const oldWs1 = new FakeWS(false);
+        const oldWs2 = new FakeWS(true);
+        api.webSocket = oldWs1;
+        api.sessionId = "s-else";
+        let slot = null;
+        let firstCancel = null;
+        let replacementCancel = null;
+        let reentered = false;
+        let resumeCalls = 0;
+        api.prepare = () => {
+            resumeCalls++;
+            if (resumeCalls === 1) {
+                // Advance setupWsAttemptCounts before finally runs clearOwnedCancelResumeClose().
+                api.setupWebSocketToService();
+                return Promise.resolve(false);
+            }
+            return new Promise(() => {});
+        };
+        Object.defineProperty(api, "cancelResumeClose", {
+            configurable: true,
+            get() {
+                if (firstCancel !== null && !reentered) {
+                    reentered = true;
+                    api.webSocket = oldWs2;
+                    api.resume("h2").catch(() => {});
+                    replacementCancel = slot;
+                    return firstCancel;
+                }
+                return slot;
+            },
+            set(v) {
+                if (firstCancel === null && typeof v === "function") firstCancel = v;
+                slot = v;
+            },
+        });
+        await api.resume("h1");
+        assert.equal(reentered, true);
+        assert.equal(typeof replacementCancel, "function");
+        assert.notEqual(replacementCancel, firstCancel);
+        assert.equal(slot, replacementCancel);
+    }
+
+    // 1c. startIdleTimer() check(): re-entrant startIdleTimer() inside idleTimer getter
+    //     (returning stale timer or throwing) preserves replacement idleTimer.
+    for (const mode of ["stale", "throw"]) {
+        const { api, timers } = makeHarness();
+        api.idleTimeoutMs = 5000;
+        let slot = null;
+        let firstTimer = null;
+        let replacementTimer = null;
+        let reentered = false;
+        Object.defineProperty(api, "idleTimer", {
+            configurable: true,
+            get() {
+                if (firstTimer !== null && !reentered) {
+                    reentered = true;
+                    api.startIdleTimer();
+                    replacementTimer = slot;
+                    if (mode === "throw") {
+                        throw new Error("idleTimer getter boom");
+                    }
+                    return firstTimer;
+                }
+                return slot;
+            },
+            set(v) {
+                if (firstTimer === null && v !== null) firstTimer = v;
+                slot = v;
+            },
+        });
+        api.startIdleTimer();
+        timers[0].cb();
+        assert.equal(reentered, true, `idle check (${mode}): reentered`);
+        assert.notEqual(replacementTimer, null, `idle check (${mode}): replacement created`);
+        assert.notEqual(replacementTimer, firstTimer, `idle check (${mode}): distinct replacement`);
+        assert.equal(slot, replacementTimer, `idle check (${mode}): replacement preserved`);
+    }
+
+    // 1d. startIdleTimer() arm() catch and armSuperseded() rollback: re-entrant startIdleTimer()
+    //     inside idleTimer getter (or inside setter before throwing) preserves replacement idleTimer.
+    for (const scenario of ["catch-getter-stale", "catch-getter-throw", "superseded-getter-stale", "catch-setter-reenter"]) {
+        const { api, clearedTimers } = makeHarness();
+        api.idleTimeoutMs = 5000;
+        let slot = null;
+        let firstTimer = null;
+        let replacementTimer = null;
+        let nonNullSets = 0;
+        let triggerOnClear = false;
+        let reentered = false;
+        Object.defineProperty(api, "idleTimer", {
+            configurable: true,
+            get() {
+                if (scenario === "catch-setter-reenter") {
+                    throw new Error("idleTimer getter boom after setter reenter");
+                }
+                if (triggerOnClear && !reentered) {
+                    reentered = true;
+                    api.startIdleTimer();
+                    replacementTimer = slot;
+                    if (scenario === "catch-getter-throw") {
+                        throw new Error("idleTimer getter boom");
+                    }
+                    return firstTimer;
+                }
+                return slot;
+            },
+            set(v) {
+                if (v !== null) {
+                    nonNullSets++;
+                    if (firstTimer === null) firstTimer = v;
+                }
+                slot = v;
+                if (v !== null && nonNullSets === 1) {
+                    if (scenario === "superseded-getter-stale") {
+                        api.disconnect();
+                        slot = v;
+                        triggerOnClear = true;
+                    } else if (scenario === "catch-setter-reenter") {
+                        reentered = true;
+                        api.startIdleTimer();
+                        replacementTimer = slot;
+                        throw new Error("idleTimer setter boom");
+                    } else {
+                        triggerOnClear = true;
+                        throw new Error("idleTimer store-then-throw");
+                    }
+                }
+            },
+        });
+        if (scenario === "superseded-getter-stale") {
+            api.startIdleTimer();
+        } else {
+            assert.throws(() => api.startIdleTimer(), /idleTimer/);
+        }
+        assert.equal(reentered, true, `idle arm (${scenario}): reentered`);
+        assert.notEqual(replacementTimer, null, `idle arm (${scenario}): replacement created`);
+        assert.notEqual(replacementTimer, firstTimer, `idle arm (${scenario}): distinct replacement`);
+        assert.equal(slot, replacementTimer, `idle arm (${scenario}): replacement preserved`);
+        assert.ok(clearedTimers.includes(firstTimer), `idle arm (${scenario}): rolled-back timer cleared`);
+        assert.ok(!clearedTimers.includes(replacementTimer), `idle arm (${scenario}): replacement timer untouched`);
+    }
+});
+
+test("setupWebSocketToService() and updateBandwidthUsage() re-check WeakMap ownership after field reads in rollback and setupTimer cleanup", () => {
+    const makeHarness = () => {
+        let nextTimer = 20;
+        let nextInt = 30;
+        const timers = [];
+        const clearedTimers = [];
+        const clearedIntervals = [];
+        const sockets = [];
+        class FakeWS {
+            constructor() {
+                this.readyState = FakeWS.OPEN;
+                this.closed = false;
+                this.onopen = null;
+                this.onclose = null;
+                this.onerror = null;
+                this.onmessage = null;
+                sockets.push(this);
+            }
+            send() {}
+            close() {
+                this.closed = true;
+                this.readyState = FakeWS.CLOSED;
+            }
+        }
+        FakeWS.CONNECTING = 0;
+        FakeWS.OPEN = 1;
+        FakeWS.CLOSING = 2;
+        FakeWS.CLOSED = 3;
+
+        const g = loadScript("gemini-live-api.js", ["GeminiLiveAPI"], {
+            AbortController,
+            WebSocket: FakeWS,
+            performance: { now: () => 1000 },
+            setTimeout: (cb, ms) => {
+                const id = ++nextTimer;
+                timers.push({ id, cb, ms });
+                return id;
+            },
+            clearTimeout: (id) => {
+                clearedTimers.push(id);
+            },
+            setInterval: () => ++nextInt,
+            clearInterval: (id) => {
+                clearedIntervals.push(id);
+            },
+        });
+        const api = new g.GeminiLiveAPI("ws://localhost:18731/ws", "/api/control", "/api/post_endpoint");
+        api.sessionId = "s-test";
+        return { api, timers, clearedTimers, clearedIntervals, sockets };
+    };
+
+    // 2a. setupWebSocketToService() setupTimer callback: re-entrant setupWebSocketToService()
+    //     inside setupTimer getter (returning stale timer or throwing) preserves replacement.
+    for (const mode of ["stale", "throw"]) {
+        const { api, timers } = makeHarness();
+        let slot = null;
+        let firstTimer = null;
+        let replacementTimer = null;
+        let reentered = false;
+        Object.defineProperty(api, "setupTimer", {
+            configurable: true,
+            get() {
+                if (firstTimer !== null && !reentered) {
+                    reentered = true;
+                    api.setupWebSocketToService();
+                    replacementTimer = slot;
+                    if (mode === "throw") {
+                        throw new Error("setupTimer getter boom");
+                    }
+                    return firstTimer;
+                }
+                return slot;
+            },
+            set(v) {
+                if (firstTimer === null && v !== null) firstTimer = v;
+                slot = v;
+            },
+        });
+        api.setupWebSocketToService();
+        timers[0].cb();
+        assert.equal(reentered, true, `setupTimer cb (${mode}): reentered`);
+        assert.notEqual(replacementTimer, null, `setupTimer cb (${mode}): replacement created`);
+        assert.notEqual(replacementTimer, firstTimer, `setupTimer cb (${mode}): distinct replacement`);
+        assert.equal(slot, replacementTimer, `setupTimer cb (${mode}): replacement preserved`);
+    }
+
+    // 2b. setupWebSocketToService() rollbackSetupTimer(): re-entrant setupWebSocketToService()
+    //     inside setupTimer getter (or inside setter before throwing) preserves replacement.
+    for (const scenario of ["getter-stale", "getter-throw", "setter-reenter"]) {
+        const { api, clearedTimers } = makeHarness();
+        let slot = null;
+        let firstTimer = null;
+        let replacementTimer = null;
+        let nonNullSets = 0;
+        let reentered = false;
+        Object.defineProperty(api, "setupTimer", {
+            configurable: true,
+            get() {
+                if (scenario === "setter-reenter") {
+                    throw new Error("setupTimer getter boom after setter reenter");
+                }
+                if (nonNullSets === 1 && !reentered) {
+                    reentered = true;
+                    api.setupWebSocketToService();
+                    replacementTimer = slot;
+                    if (scenario === "getter-throw") {
+                        throw new Error("setupTimer getter boom");
+                    }
+                    return firstTimer;
+                }
+                return slot;
+            },
+            set(v) {
+                if (v !== null) {
+                    nonNullSets++;
+                    if (firstTimer === null) firstTimer = v;
+                }
+                slot = v;
+                if (v !== null && nonNullSets === 1) {
+                    if (scenario === "setter-reenter") {
+                        reentered = true;
+                        api.setupWebSocketToService();
+                        replacementTimer = slot;
+                    }
+                    throw new Error("setupTimer store-then-throw");
+                }
+            },
+        });
+        assert.throws(() => api.setupWebSocketToService(), /setupTimer store-then-throw/);
+        assert.equal(reentered, true, `rollbackSetupTimer (${scenario}): reentered`);
+        assert.notEqual(replacementTimer, null, `rollbackSetupTimer (${scenario}): replacement created`);
+        assert.notEqual(replacementTimer, firstTimer, `rollbackSetupTimer (${scenario}): distinct replacement`);
+        assert.equal(slot, replacementTimer, `rollbackSetupTimer (${scenario}): replacement preserved`);
+        assert.ok(clearedTimers.includes(firstTimer), `rollbackSetupTimer (${scenario}): first timer cleared`);
+        assert.ok(!clearedTimers.includes(replacementTimer), `rollbackSetupTimer (${scenario}): replacement untouched`);
+    }
+
+    // 2c. setupWebSocketToService() rollbackWebSocket(): re-entrant setupWebSocketToService()
+    //     inside webSocket getter (or inside setter before throwing) preserves replacement.
+    for (const scenario of ["getter-stale", "getter-throw", "setter-reenter"]) {
+        const { api } = makeHarness();
+        let wsSlot = null;
+        let firstWs = null;
+        let replacementWs = null;
+        let nonNullSets = 0;
+        let triggerRollback = false;
+        let reentered = false;
+        Object.defineProperty(api, "webSocket", {
+            configurable: true,
+            get() {
+                if (scenario === "setter-reenter") {
+                    throw new Error("webSocket getter boom after setter reenter");
+                }
+                if (triggerRollback && !reentered) {
+                    reentered = true;
+                    api.setupWebSocketToService();
+                    replacementWs = wsSlot;
+                    if (scenario === "getter-throw") {
+                        throw new Error("webSocket getter boom");
+                    }
+                    return firstWs;
+                }
+                return wsSlot;
+            },
+            set(v) {
+                if (v !== null) {
+                    nonNullSets++;
+                    if (firstWs === null) firstWs = v;
+                }
+                wsSlot = v;
+                if (scenario === "setter-reenter" && v !== null && nonNullSets === 1) {
+                    reentered = true;
+                    api.setupWebSocketToService();
+                    replacementWs = wsSlot;
+                    throw new Error("webSocket setter boom");
+                }
+            },
+        });
+        if (scenario !== "setter-reenter") {
+            let setupCompleteSets = 0;
+            Object.defineProperty(api, "isSetupComplete", {
+                configurable: true,
+                get() {
+                    return false;
+                },
+                set() {
+                    setupCompleteSets++;
+                    if (setupCompleteSets === 1) {
+                        triggerRollback = true;
+                        throw new Error("isSetupComplete setter boom");
+                    }
+                },
+            });
+        }
+        assert.throws(() => api.setupWebSocketToService(), /setter boom/);
+        assert.equal(reentered, true, `rollbackWebSocket (${scenario}): reentered`);
+        assert.notEqual(replacementWs, null, `rollbackWebSocket (${scenario}): replacement created`);
+        assert.notEqual(replacementWs, firstWs, `rollbackWebSocket (${scenario}): distinct replacement`);
+        assert.equal(wsSlot, replacementWs, `rollbackWebSocket (${scenario}): replacement preserved`);
+        assert.equal(firstWs.closed, true, `rollbackWebSocket (${scenario}): first socket closed`);
+        assert.equal(replacementWs.closed, false, `rollbackWebSocket (${scenario}): replacement socket open`);
+    }
+
+    // 2d. updateBandwidthUsage() rollback (catch and isSuperseded()): re-entrant replacement
+    //     inside intervalId getter (or inside setter before throwing) preserves replacement.
+    for (const scenario of ["catch-getter-stale", "catch-getter-throw", "superseded-getter-stale", "catch-setter-reenter"]) {
+        const { api, clearedIntervals } = makeHarness();
+        let slot = null;
+        let firstInt = null;
+        let replacementInt = null;
+        let nonNullSets = 0;
+        let triggerOnClear = false;
+        let reentered = false;
+        Object.defineProperty(api, "intervalId", {
+            configurable: true,
+            get() {
+                if (scenario === "catch-setter-reenter") {
+                    throw new Error("intervalId getter boom after setter reenter");
+                }
+                if (triggerOnClear && !reentered) {
+                    reentered = true;
+                    api.stopUpdateBandwidthUsage();
+                    api.updateBandwidthUsage();
+                    replacementInt = slot;
+                    if (scenario === "catch-getter-throw") {
+                        throw new Error("intervalId getter boom");
+                    }
+                    return firstInt;
+                }
+                return slot;
+            },
+            set(v) {
+                if (v !== null) {
+                    nonNullSets++;
+                    if (firstInt === null) firstInt = v;
+                }
+                slot = v;
+                if (v !== null && nonNullSets === 1) {
+                    if (scenario === "superseded-getter-stale") {
+                        api.stopUpdateBandwidthUsage();
+                        slot = v;
+                        triggerOnClear = true;
+                    } else if (scenario === "catch-setter-reenter") {
+                        reentered = true;
+                        api.stopUpdateBandwidthUsage();
+                        api.updateBandwidthUsage();
+                        replacementInt = slot;
+                        throw new Error("intervalId setter boom");
+                    } else {
+                        triggerOnClear = true;
+                        throw new Error("intervalId store-then-throw");
+                    }
+                }
+            },
+        });
+        if (scenario === "superseded-getter-stale") {
+            api.updateBandwidthUsage();
+        } else {
+            assert.throws(() => api.updateBandwidthUsage(), /intervalId/);
+        }
+        assert.equal(reentered, true, `bandwidth (${scenario}): reentered`);
+        assert.notEqual(replacementInt, null, `bandwidth (${scenario}): replacement created`);
+        assert.notEqual(replacementInt, firstInt, `bandwidth (${scenario}): distinct replacement`);
+        assert.equal(slot, replacementInt, `bandwidth (${scenario}): replacement preserved`);
+        assert.ok(clearedIntervals.includes(firstInt), `bandwidth (${scenario}): first interval cleared`);
+        assert.ok(!clearedIntervals.includes(replacementInt), `bandwidth (${scenario}): replacement untouched`);
+    }
+});

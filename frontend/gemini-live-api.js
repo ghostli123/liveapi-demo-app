@@ -3242,13 +3242,28 @@ class GeminiLiveAPI {
         let assigningCancelResumeClose = false;
         const clearOwnedCancelResumeClose = () => {
             if (!cancelResumeCloseAttempted || assigningCancelResumeClose) return;
-            if (getApiCounter(setupWsAttemptCounts, this) === setupWsBeforeClose) {
-                if (clearOwnedApiField(this, "cancelResumeClose", finishClose)) {
+            const setupWsBeforeClear = getApiCounter(setupWsAttemptCounts, this);
+            const startBeforeClear = getApiCounter(sessionStartCounts, this);
+            if (setupWsBeforeClear === setupWsBeforeClose && startBeforeClear === startGen) {
+                if (
+                    clearOwnedApiField(
+                        this,
+                        "cancelResumeClose",
+                        finishClose,
+                        () =>
+                            getApiCounter(setupWsAttemptCounts, this) === setupWsBeforeClose &&
+                            getApiCounter(sessionStartCounts, this) === startGen
+                    )
+                ) {
                     cancelResumeCloseAttempted = false;
                 }
                 return;
             }
-            if (readErrorProp(this, "cancelResumeClose") === finishClose) {
+            if (
+                readErrorProp(this, "cancelResumeClose") === finishClose &&
+                getApiCounter(setupWsAttemptCounts, this) === setupWsBeforeClear &&
+                getApiCounter(sessionStartCounts, this) === startBeforeClear
+            ) {
                 try {
                     this.cancelResumeClose = null;
                     cancelResumeCloseAttempted = false;
@@ -3819,6 +3834,34 @@ class GeminiLiveAPI {
         let armedTimer = null;
         let hasArmedTimer = false;
         let armedSeq = 0;
+        /**
+         * @param {ReturnType<typeof setTimeout> | null} expectedTimer
+         * @param {number} expectedArmSeq
+         */
+        const clearOwnedIdleTimer = (expectedTimer, expectedArmSeq) => {
+            const armBeforeClear = getApiCounter(idleTimerArmCounts, this);
+            const startBeforeClear = getApiCounter(idleTimerStartCounts, this);
+            if (armBeforeClear === expectedArmSeq && startBeforeClear === startGen) {
+                clearOwnedApiField(
+                    this,
+                    "idleTimer",
+                    expectedTimer,
+                    () =>
+                        getApiCounter(idleTimerArmCounts, this) === expectedArmSeq &&
+                        getApiCounter(idleTimerStartCounts, this) === startGen
+                );
+            } else if (
+                readErrorProp(this, "idleTimer") === expectedTimer &&
+                getApiCounter(idleTimerArmCounts, this) === armBeforeClear &&
+                getApiCounter(idleTimerStartCounts, this) === startBeforeClear
+            ) {
+                try {
+                    this.idleTimer = null;
+                } catch {
+                    // Best effort; never mask results or errors.
+                }
+            }
+        };
         /** @param {number} ms */
         const arm = (ms) => {
             hasArmedTimer = false;
@@ -3845,7 +3888,7 @@ class GeminiLiveAPI {
                 try {
                     this.idleTimer = timer;
                 } catch (error) {
-                    clearOwnedApiField(this, "idleTimer", timer);
+                    clearOwnedIdleTimer(timer, armSeq);
                     if (
                         timer !== null &&
                         timer !== undefined &&
@@ -3857,7 +3900,7 @@ class GeminiLiveAPI {
                     throw error;
                 }
                 if (armSuperseded()) {
-                    clearOwnedApiField(this, "idleTimer", timer);
+                    clearOwnedIdleTimer(timer, armSeq);
                     if (
                         timer !== null &&
                         timer !== undefined &&
@@ -3923,7 +3966,7 @@ class GeminiLiveAPI {
             }
             const checkArmSeq = armedSeq;
             if (hasArmedTimer) {
-                clearOwnedApiField(this, "idleTimer", armedTimer);
+                clearOwnedIdleTimer(armedTimer, checkArmSeq);
                 if (isSuperseded() || getApiCounter(idleTimerArmCounts, this) !== checkArmSeq) {
                     return;
                 }
@@ -4393,12 +4436,38 @@ class GeminiLiveAPI {
         activeSetupWsRecords.push(setupRecord);
         /** @type {ReturnType<typeof setTimeout> | null} */
         let setupTimer = null;
+        let setupTimerArmGen = 0;
         let webSocketAttempted = false;
         let setupTimerAttempted = false;
+        /** @param {ReturnType<typeof setTimeout> | null} expectedTimer */
+        const clearOwnedSetupTimer = (expectedTimer) => {
+            const armBeforeClear = getApiCounter(setupTimerArmCounts, this);
+            const wsBeforeClear = getApiCounter(setupWsAttemptCounts, this);
+            if (armBeforeClear === setupTimerArmGen && wsBeforeClear === setupWsGen) {
+                clearOwnedApiField(
+                    this,
+                    "setupTimer",
+                    expectedTimer,
+                    () =>
+                        getApiCounter(setupTimerArmCounts, this) === setupTimerArmGen &&
+                        getApiCounter(setupWsAttemptCounts, this) === setupWsGen
+                );
+            } else if (
+                readErrorProp(this, "setupTimer") === expectedTimer &&
+                getApiCounter(setupTimerArmCounts, this) === armBeforeClear &&
+                getApiCounter(setupWsAttemptCounts, this) === wsBeforeClear
+            ) {
+                try {
+                    this.setupTimer = null;
+                } catch {
+                    // Best effort; never mask results or errors.
+                }
+            }
+        };
         const rollbackSetupTimer = () => {
             if (setupTimer !== null && setupTimer !== undefined) {
                 if (setupTimerAttempted) {
-                    clearOwnedApiField(this, "setupTimer", setupTimer);
+                    clearOwnedSetupTimer(setupTimer);
                 }
                 if (!setupRecord.cancelledTimers.has(setupTimer)) {
                     clearTimeoutQuietly(setupTimer);
@@ -4410,7 +4479,24 @@ class GeminiLiveAPI {
         };
         const rollbackWebSocket = () => {
             if (webSocketAttempted) {
-                clearOwnedApiField(this, "webSocket", webSocket);
+                const wsBeforeClear = getApiCounter(setupWsAttemptCounts, this);
+                if (wsBeforeClear === setupWsGen) {
+                    clearOwnedApiField(
+                        this,
+                        "webSocket",
+                        webSocket,
+                        () => getApiCounter(setupWsAttemptCounts, this) === setupWsGen
+                    );
+                } else if (
+                    readErrorProp(this, "webSocket") === webSocket &&
+                    getApiCounter(setupWsAttemptCounts, this) === wsBeforeClear
+                ) {
+                    try {
+                        this.webSocket = null;
+                    } catch {
+                        // Best effort; never mask results or errors.
+                    }
+                }
             }
             if (!setupRecord.closed) {
                 GeminiLiveAPI._closeWebSocketQuietly(webSocket);
@@ -4445,7 +4531,7 @@ class GeminiLiveAPI {
                 return;
             }
             const clearSetupBefore = getApiCounter(setupTimerClearCounts, this);
-            const setupTimerArmGen = bumpApiCounter(setupTimerArmCounts, this);
+            setupTimerArmGen = bumpApiCounter(setupTimerArmCounts, this);
             const isSetupTimerSuperseded = () =>
                 isSetupSuperseded() ||
                 getApiCounter(setupTimerClearCounts, this) !== clearSetupBefore ||
@@ -4453,7 +4539,7 @@ class GeminiLiveAPI {
             setupTimer = setTimeout(() => {
                 if (isSetupTimerSuperseded()) return;
                 if (setupTimerAttempted) {
-                    clearOwnedApiField(this, "setupTimer", setupTimer);
+                    clearOwnedSetupTimer(setupTimer);
                     if (isSetupTimerSuperseded()) return;
                 }
                 const currentWs = readErrorProp(this, "webSocket");
@@ -5019,10 +5105,30 @@ class GeminiLiveAPI {
                 }
                 return;
             }
+            const clearOwnedIntervalId = () => {
+                const armBeforeClear = getApiCounter(bandwidthArmCounts, this);
+                if (armBeforeClear === armSeq) {
+                    clearOwnedApiField(
+                        this,
+                        "intervalId",
+                        intervalId,
+                        () => getApiCounter(bandwidthArmCounts, this) === armSeq
+                    );
+                } else if (
+                    readErrorProp(this, "intervalId") === intervalId &&
+                    getApiCounter(bandwidthArmCounts, this) === armBeforeClear
+                ) {
+                    try {
+                        this.intervalId = null;
+                    } catch {
+                        // Best effort; never mask results or errors.
+                    }
+                }
+            };
             try {
                 this.intervalId = intervalId;
             } catch (error) {
-                clearOwnedApiField(this, "intervalId", intervalId);
+                clearOwnedIntervalId();
                 if (
                     intervalId !== null &&
                     intervalId !== undefined &&
@@ -5034,7 +5140,7 @@ class GeminiLiveAPI {
                 throw error;
             }
             if (isSuperseded()) {
-                clearOwnedApiField(this, "intervalId", intervalId);
+                clearOwnedIntervalId();
                 if (
                     intervalId !== null &&
                     intervalId !== undefined &&
