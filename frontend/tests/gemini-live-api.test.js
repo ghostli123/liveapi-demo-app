@@ -27399,3 +27399,235 @@ test("connect() and resume() catch blocks skip duplicate prototype fallbacks aft
         }
     }
 });
+
+test("updateBandwidthUsage() re-checks WeakMap ownership after rawHistory.push, length, and shift getters", () => {
+    const makeHarness = () => {
+        let tickFn = null;
+        let nextTimer = 1;
+        const domWrites = { "upload-speed": [], "download-speed": [] };
+        const ctx = loadScript("gemini-live-api.js", ["GeminiLiveAPI"], {
+            setInterval: (fn) => {
+                tickFn = fn;
+                return nextTimer++;
+            },
+            clearInterval() {},
+            document: {
+                getElementById: (id) =>
+                    domWrites[id]
+                        ? {
+                              set textContent(v) {
+                                  domWrites[id].push(v);
+                              },
+                          }
+                        : null,
+            },
+            console: { log() {}, warn() {}, error() {} },
+        });
+        const api = new ctx.GeminiLiveAPI("ws://x/ws", "/api/control", "/api/post_endpoint");
+        api.intervalMs = 1000;
+        api.updateBandwidthUsage();
+        return { api, domWrites, tick: () => tickFn() };
+    };
+
+    // 1. rawHistory.push getter triggers stopUpdateBandwidthUsage() or disconnect() (with or without throwing).
+    for (const action of ["stop", "disconnect", "rearm"]) {
+        for (const shouldThrow of [false, true]) {
+            const h = makeHarness();
+            h.api.bytesIn = 2048;
+            h.api.bytesOut = 1024;
+            let reentered = false;
+            let stalePushCalls = 0;
+            const hist = [];
+            Object.defineProperty(hist, "push", {
+                configurable: true,
+                get() {
+                    if (!reentered) {
+                        reentered = true;
+                        if (action === "stop") h.api.stopUpdateBandwidthUsage();
+                        else if (action === "disconnect") h.api.disconnect();
+                        else {
+                            h.api.stopUpdateBandwidthUsage();
+                            h.api.updateBandwidthUsage(1000);
+                        }
+                        h.domWrites["upload-speed"].length = 0;
+                        h.domWrites["download-speed"].length = 0;
+                        if (shouldThrow) throw new Error("push getter boom");
+                    }
+                    return () => {
+                        stalePushCalls++;
+                        return 1;
+                    };
+                },
+            });
+            h.api.history = hist;
+            h.domWrites["upload-speed"].length = 0;
+            h.domWrites["download-speed"].length = 0;
+            h.tick();
+            assert.equal(reentered, true, `push/${action}/throw=${shouldThrow}`);
+            assert.equal(stalePushCalls, 0, `push/${action}/throw=${shouldThrow}: stale push skipped`);
+            assert.equal(h.api.history.length, 0, `push/${action}/throw=${shouldThrow}: history not rewritten`);
+            assert.deepEqual(h.domWrites["upload-speed"], [], `push/${action}/throw=${shouldThrow}: no stale upload DOM`);
+            assert.deepEqual(h.domWrites["download-speed"], [], `push/${action}/throw=${shouldThrow}: no stale download DOM`);
+        }
+    }
+
+    // 2. rawHistory.length getter triggers stopUpdateBandwidthUsage() -> shift is never read or called.
+    {
+        const h = makeHarness();
+        let reentered = false;
+        let shiftReads = 0;
+        const hist = Array.from({ length: 60 }, () => ({ uploadKbps: 0, downloadKbps: 0, totalKbps: 0 }));
+        const proxyHist = new Proxy(hist, {
+            get(target, prop, receiver) {
+                if (prop === "length" && target.length > 60 && !reentered) {
+                    reentered = true;
+                    h.api.stopUpdateBandwidthUsage();
+                    h.domWrites["upload-speed"].length = 0;
+                    return target.length;
+                }
+                if (prop === "shift") {
+                    shiftReads++;
+                }
+                return Reflect.get(target, prop, receiver);
+            },
+        });
+        h.api.history = proxyHist;
+        h.domWrites["upload-speed"].length = 0;
+        h.tick();
+        assert.equal(reentered, true);
+        assert.equal(shiftReads, 0);
+        assert.deepEqual(h.domWrites["upload-speed"], []);
+    }
+
+    // 3. rawHistory.shift getter triggers stopUpdateBandwidthUsage() or disconnect() (with or without throwing).
+    for (const action of ["stop", "disconnect"]) {
+        for (const shouldThrow of [false, true]) {
+            const h = makeHarness();
+            let reentered = false;
+            let staleShiftCalls = 0;
+            const hist = Array.from({ length: 60 }, () => ({ uploadKbps: 0, downloadKbps: 0, totalKbps: 0 }));
+            Object.defineProperty(hist, "shift", {
+                configurable: true,
+                get() {
+                    if (!reentered) {
+                        reentered = true;
+                        if (action === "stop") h.api.stopUpdateBandwidthUsage();
+                        else h.api.disconnect();
+                        h.domWrites["upload-speed"].length = 0;
+                        if (shouldThrow) throw new Error("shift getter boom");
+                    }
+                    return () => {
+                        staleShiftCalls++;
+                        return null;
+                    };
+                },
+            });
+            h.api.history = hist;
+            h.domWrites["upload-speed"].length = 0;
+            h.tick();
+            assert.equal(reentered, true, `shift/${action}/throw=${shouldThrow}`);
+            assert.equal(staleShiftCalls, 0, `shift/${action}/throw=${shouldThrow}: stale shift skipped`);
+            assert.equal(h.api.history.length, 0, `shift/${action}/throw=${shouldThrow}: history not rewritten`);
+            assert.deepEqual(h.domWrites["upload-speed"], [], `shift/${action}/throw=${shouldThrow}: no stale DOM`);
+        }
+    }
+
+    // 4. Control: non-function push/shift without superseding still falls back to replacing this.history.
+    {
+        const h = makeHarness();
+        h.api.bytesIn = 1024;
+        const hist = Array.from({ length: 60 }, () => ({ uploadKbps: 0, downloadKbps: 0, totalKbps: 0 }));
+        Object.defineProperty(hist, "shift", { configurable: true, value: "not-a-fn" });
+        h.api.history = hist;
+        h.tick();
+        assert.equal(h.api.history.length, 60);
+        assert.equal(h.api.history[59].downloadKbps, 1);
+    }
+});
+
+test("sendInitialSetupMessages() re-checks WeakMap ownership after and between config-builder getters", async () => {
+    const builders = [
+        "_buildToolsConfig",
+        "_buildSystemInstructionConfig",
+        "_buildSessionResumptionConfig",
+        "_buildRealtimeInputConfig",
+        "_buildProactivityConfig",
+    ];
+    const makeApi = () => {
+        const sent = [];
+        const ctx = loadScript("gemini-live-api.js", ["GeminiLiveAPI"], {
+            WebSocket: { OPEN: 1 },
+            clearTimeout() {},
+            clearInterval() {},
+            console: { log() {}, warn() {}, error() {} },
+        });
+        const api = new ctx.GeminiLiveAPI("ws://x/ws", "/api/control", "/api/post_endpoint");
+        api.webSocket = { readyState: 1, send: (m) => sent.push(m), close() {} };
+        return { api, sent };
+    };
+
+    // 1. Re-entrant disconnect() inside each config-builder getter skips invoking that builder,
+    //    all subsequent builders, and sendMessage().
+    for (let i = 0; i < builders.length; i++) {
+        const name = builders[i];
+        const { api, sent } = makeApi();
+        let reentered = false;
+        let staleSelfCalls = 0;
+        let subsequentCalls = 0;
+        Object.defineProperty(api, name, {
+            configurable: true,
+            get() {
+                if (!reentered) {
+                    reentered = true;
+                    api.disconnect();
+                }
+                return () => {
+                    staleSelfCalls++;
+                    return null;
+                };
+            },
+        });
+        for (let j = i + 1; j < builders.length; j++) {
+            api[builders[j]] = () => {
+                subsequentCalls++;
+                return null;
+            };
+        }
+        await api.sendInitialSetupMessages();
+        assert.equal(reentered, true, `getter/${name}: reentered`);
+        assert.equal(staleSelfCalls, 0, `getter/${name}: stale builder not called`);
+        assert.equal(subsequentCalls, 0, `getter/${name}: subsequent builders not called`);
+        assert.equal(sent.length, 0, `getter/${name}: setup not sent`);
+    }
+
+    // 2. Re-entrant disconnect() inside each builder body skips all subsequent builders and sendMessage().
+    for (let i = 0; i < builders.length; i++) {
+        const name = builders[i];
+        const { api, sent } = makeApi();
+        let subsequentCalls = 0;
+        api[name] = () => {
+            api.disconnect();
+            return null;
+        };
+        for (let j = i + 1; j < builders.length; j++) {
+            api[builders[j]] = () => {
+                subsequentCalls++;
+                return null;
+            };
+        }
+        await api.sendInitialSetupMessages();
+        assert.equal(subsequentCalls, 0, `body/${name}: subsequent builders not called`);
+        assert.equal(sent.length, 0, `body/${name}: setup not sent`);
+    }
+
+    // 3. Control: non-function override without superseding rejects with TypeError.
+    {
+        const { api, sent } = makeApi();
+        api._buildToolsConfig = "not-a-function";
+        await assert.rejects(() => api.sendInitialSetupMessages(), {
+            name: "TypeError",
+            message: /_buildToolsConfig is not a function/,
+        });
+        assert.equal(sent.length, 0);
+    }
+});

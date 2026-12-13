@@ -52143,3 +52143,205 @@ test("LiveVideoOutputManager.playVideoChunk() and LiveAudioInputManager port.onm
         ai.disconnectMicrophone();
     }
 });
+
+test("LiveVideoOutputManager.attachVideoListeners() re-checks WeakMap lifecycle ownership across getters, binding, and waiting/playing handlers", () => {
+    // 1. video.addEventListener getter calling resetPlayer() (with or without throwing)
+    //    adds no listeners, keeps videoListenersAttached false, and logs no stale warnings.
+    for (const shouldThrow of [false, true]) {
+        const warnings = [];
+        const { LiveVideoOutputManager } = loadScript("live-media-manager.js", ["LiveVideoOutputManager"], {
+            console: { log() {}, warn: (...a) => warnings.push(a), error() {} },
+        });
+        const vid = new LiveVideoOutputManager();
+        let reentered = false;
+        let listenersAdded = 0;
+        const videoEl = {
+            get addEventListener() {
+                if (!reentered) {
+                    reentered = true;
+                    vid.resetPlayer();
+                    if (shouldThrow) throw new Error("addEventListener superseded boom");
+                }
+                return () => {
+                    listenersAdded++;
+                };
+            },
+        };
+        vid.attachVideoListeners(videoEl);
+        assert.equal(reentered, true, `addEventListener/throw=${shouldThrow}`);
+        assert.equal(listenersAdded, 0, `addEventListener/throw=${shouldThrow}: no listeners added`);
+        assert.equal(vid.videoListenersAttached, false, `addEventListener/throw=${shouldThrow}: flag stays false`);
+        assert.equal(warnings.length, 0, `addEventListener/throw=${shouldThrow}: no stale warning`);
+    }
+
+    // 2. videoListenersAttached getter calling resetPlayer() skips reading video.addEventListener.
+    {
+        const { LiveVideoOutputManager } = loadScript("live-media-manager.js", ["LiveVideoOutputManager"], {
+            console: { log() {}, warn() {}, error() {} },
+        });
+        const vid = new LiveVideoOutputManager();
+        let addReads = 0;
+        Object.defineProperty(vid, "videoListenersAttached", {
+            configurable: true,
+            get() {
+                vid.resetPlayer();
+                return false;
+            },
+        });
+        vid.attachVideoListeners({
+            get addEventListener() {
+                addReads++;
+                return () => {};
+            },
+        });
+        assert.equal(addReads, 0);
+    }
+
+    // 3. Binding 'waiting' calling resetPlayer() skips remaining listeners and preserves a newer
+    //    stream's videoListenersAttached=true even if the stale bind throws.
+    {
+        const warnings = [];
+        const { LiveVideoOutputManager } = loadScript("live-media-manager.js", ["LiveVideoOutputManager"], {
+            console: { log() {}, warn: (...a) => warnings.push(a), error() {} },
+        });
+        const vid = new LiveVideoOutputManager();
+        const bound = [];
+        vid.attachVideoListeners({
+            addEventListener(type) {
+                bound.push(type);
+                vid.resetPlayer();
+                vid.videoListenersAttached = true;
+                throw new Error("stale bind throw");
+            },
+        });
+        assert.deepEqual(bound, ["waiting"]);
+        assert.equal(vid.videoListenersAttached, true);
+        assert.equal(warnings.length, 0);
+    }
+
+    // 4. 'waiting' handler aborts without overwriting #recommended-video-bitrate when resetPlayer()
+    //    runs inside download-speed lookup, download-speed textContent getter (returning or throwing),
+    //    or recommended-video-bitrate lookup.
+    for (const point of ["lookup-download", "read-download", "read-download-throw", "lookup-bitrate"]) {
+        let vid;
+        let reentered = false;
+        const warnings = [];
+        const bitrateEl = { textContent: "100.00" };
+        const downloadEl = {
+            get textContent() {
+                if (point === "read-download" || point === "read-download-throw") {
+                    if (!reentered) {
+                        reentered = true;
+                        vid.resetPlayer();
+                        bitrateEl.textContent = "9999.00";
+                    }
+                    if (point === "read-download-throw") throw new Error("download read boom");
+                }
+                return "100";
+            },
+        };
+        const { LiveVideoOutputManager } = loadScript("live-media-manager.js", ["LiveVideoOutputManager"], {
+            document: {
+                getElementById(id) {
+                    if (id === "download-speed") {
+                        if (point === "lookup-download" && !reentered) {
+                            reentered = true;
+                            vid.resetPlayer();
+                            bitrateEl.textContent = "8888.00";
+                        }
+                        return downloadEl;
+                    }
+                    if (id === "recommended-video-bitrate") {
+                        if (point === "lookup-bitrate" && !reentered) {
+                            reentered = true;
+                            vid.resetPlayer();
+                            bitrateEl.textContent = "7777.00";
+                        }
+                        return bitrateEl;
+                    }
+                    return null;
+                },
+            },
+            console: { log() {}, warn: (...a) => warnings.push(a), error() {} },
+        });
+        vid = new LiveVideoOutputManager();
+        const handlers = {};
+        vid.attachVideoListeners({
+            addEventListener(type, fn) {
+                handlers[type] = fn;
+            },
+        });
+        handlers.waiting();
+        assert.equal(reentered, true, `waiting/${point}: reentered`);
+        const expected =
+            point === "lookup-download"
+                ? "8888.00"
+                : point === "lookup-bitrate"
+                  ? "7777.00"
+                  : "9999.00";
+        assert.equal(bitrateEl.textContent, expected, `waiting/${point}: newer bitrate preserved`);
+        assert.equal(warnings.length, 0, `waiting/${point}: no stale warning`);
+    }
+
+    // 5. 'playing' handler aborts without overwriting #recommended-video-bitrate back to "0"
+    //    when resetPlayer() runs inside recommended-video-bitrate lookup.
+    {
+        let vid;
+        let reentered = false;
+        const bitrateEl = { textContent: "1234.00" };
+        const { LiveVideoOutputManager } = loadScript("live-media-manager.js", ["LiveVideoOutputManager"], {
+            document: {
+                getElementById(id) {
+                    if (id === "recommended-video-bitrate") {
+                        if (!reentered) {
+                            reentered = true;
+                            vid.resetPlayer();
+                            bitrateEl.textContent = "5000.00";
+                        }
+                        return bitrateEl;
+                    }
+                    return null;
+                },
+            },
+            console: { log() {}, warn() {}, error() {} },
+        });
+        vid = new LiveVideoOutputManager();
+        const handlers = {};
+        vid.attachVideoListeners({
+            addEventListener(type, fn) {
+                handlers[type] = fn;
+            },
+        });
+        handlers.playing();
+        assert.equal(reentered, true);
+        assert.equal(bitrateEl.textContent, "5000.00");
+    }
+
+    // 6. Control: after a normal resetPlayer() between sessions, waiting and playing still update bitrate.
+    {
+        const bitrateEl = { textContent: "--" };
+        const downloadEl = { textContent: "50" };
+        const { LiveVideoOutputManager } = loadScript("live-media-manager.js", ["LiveVideoOutputManager"], {
+            document: {
+                getElementById(id) {
+                    if (id === "download-speed") return downloadEl;
+                    if (id === "recommended-video-bitrate") return bitrateEl;
+                    return null;
+                },
+            },
+            console: { log() {}, warn() {}, error() {} },
+        });
+        const vid = new LiveVideoOutputManager();
+        const handlers = {};
+        vid.attachVideoListeners({
+            addEventListener(type, fn) {
+                handlers[type] = fn;
+            },
+        });
+        vid.resetPlayer();
+        handlers.waiting();
+        assert.equal(bitrateEl.textContent, (50 * 1024 * 8 * 0.5).toFixed(2));
+        handlers.playing();
+        assert.equal(bitrateEl.textContent, "0");
+    }
+});

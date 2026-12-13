@@ -6169,21 +6169,27 @@ class LiveVideoOutputManager {
     }
 
     attachVideoListeners(video) {
-        if (!video || this.videoListenersAttached) return;
+        if (!video) return;
+        const isSuperseded = trackVideoOutputLifecycle(this);
+        if (this.videoListenersAttached || isSuperseded()) return;
         /** @type {((type: string, listener: () => void) => void) | null} */
         let addEventListener = null;
         try {
             const candidate = video.addEventListener;
+            if (isSuperseded()) return;
             if (typeof candidate === "function") {
                 addEventListener = candidate;
             }
         } catch (e) {
-            console.warn("attachVideoListeners addEventListener warning:", e);
+            if (!isSuperseded()) {
+                console.warn("attachVideoListeners addEventListener warning:", e);
+            }
             return;
         }
-        if (!addEventListener) return;
+        if (!addEventListener || isSuperseded()) return;
         const bindListener = addEventListener;
         this.videoListenersAttached = true;
+        if (isSuperseded()) return;
 
         let attached = false;
         /**
@@ -6191,45 +6197,60 @@ class LiveVideoOutputManager {
          * @param {() => void} listener
          */
         const addVideoListener = (type, listener) => {
+            if (isSuperseded()) return;
             try {
                 bindListener.call(video, type, listener);
                 attached = true;
             } catch (e) {
-                console.warn(`attachVideoListeners ${type} listener warning:`, e);
+                if (!isSuperseded()) {
+                    console.warn(`attachVideoListeners ${type} listener warning:`, e);
+                }
             }
         };
 
         addVideoListener('waiting', () => {
+            const isWaitingSuperseded = trackVideoOutputLifecycle(this);
             let rawDownloadKBps = 0;
             const downloadSpeedElement = getDocumentElementById('download-speed');
+            if (isWaitingSuperseded()) return;
             if (downloadSpeedElement) {
                 try {
                     rawDownloadKBps = Number(downloadSpeedElement.textContent);
                 } catch (e) {
-                    console.warn("waiting download-speed read warning:", e);
+                    if (!isWaitingSuperseded()) {
+                        console.warn("waiting download-speed read warning:", e);
+                    }
                 }
             }
+            if (isWaitingSuperseded()) return;
             const downloadKBps =
                 Number.isFinite(rawDownloadKBps) && rawDownloadKBps > 0 ? rawDownloadKBps : 0;
             const rawBitrate = downloadKBps * 1024 * 8 * 0.5;
             const bitrate = Number.isFinite(rawBitrate) ? rawBitrate : 0;
             const recommendedBitrateElement = getDocumentElementById('recommended-video-bitrate');
+            if (isWaitingSuperseded()) return;
             if (recommendedBitrateElement) {
                 try {
                     recommendedBitrateElement.textContent = bitrate.toFixed(2);
                 } catch (e) {
-                    console.warn("waiting bitrate element warning:", e);
+                    if (!isWaitingSuperseded()) {
+                        console.warn("waiting bitrate element warning:", e);
+                    }
                 }
             }
         });
 
         addVideoListener('playing', () => {
+            const isPlayingSuperseded = trackVideoOutputLifecycle(this);
             const recommendedBitrateElement = getDocumentElementById('recommended-video-bitrate');
+            if (isPlayingSuperseded()) return;
             if (recommendedBitrateElement) {
                 try {
                     recommendedBitrateElement.textContent = "0";
                 } catch (e) {
-                    console.warn("playing bitrate element warning:", e);
+                    if (!isPlayingSuperseded()) {
+                        console.warn("playing bitrate element warning:", e);
+                    }
                 }
             }
         });
@@ -6237,21 +6258,21 @@ class LiveVideoOutputManager {
         // After a pause (or blocked autoplay) the playhead is behind the
         // stream; jump to the live edge instead of playing stale video.
         addVideoListener('play', () => {
-            const isSuperseded = trackVideoOutputLifecycle(this);
+            const isPlaySuperseded = trackVideoOutputLifecycle(this);
             try {
-                if (this.playbackFailed || isSuperseded()) return;
+                if (this.playbackFailed || isPlaySuperseded()) return;
                 const sourceBuffer = this.sourceBuffer;
-                if (!sourceBuffer || isSuperseded() || video.srcObject || isSuperseded()) return;
+                if (!sourceBuffer || isPlaySuperseded() || video.srcObject || isPlaySuperseded()) return;
                 const buffered = sourceBuffer.buffered;
-                if (!buffered || isSuperseded()) return;
+                if (!buffered || isPlaySuperseded()) return;
                 const bufferedLength = buffered.length;
-                if (isSuperseded() || !Number.isInteger(bufferedLength) || bufferedLength <= 0) return;
+                if (isPlaySuperseded() || !Number.isInteger(bufferedLength) || bufferedLength <= 0) return;
                 const bufferedEnd = buffered.end;
-                if (isSuperseded()) return;
+                if (isPlaySuperseded()) return;
                 const liveEdge = bufferedEnd.call(buffered, bufferedLength - 1);
-                if (isSuperseded() || !Number.isFinite(liveEdge)) return;
+                if (isPlaySuperseded() || !Number.isFinite(liveEdge)) return;
                 const currentTime = video.currentTime;
-                if (!isSuperseded() && liveEdge - currentTime > VIDEO_MAX_LAG_S) {
+                if (!isPlaySuperseded() && liveEdge - currentTime > VIDEO_MAX_LAG_S) {
                     video.currentTime = liveEdge - 0.3;
                 }
             } catch {
@@ -6260,7 +6281,7 @@ class LiveVideoOutputManager {
             }
         });
 
-        if (!attached) this.videoListenersAttached = false;
+        if (!attached && !isSuperseded()) this.videoListenersAttached = false;
     }
 
     playVideoChunk(base64Chunk, mimeType = "") {

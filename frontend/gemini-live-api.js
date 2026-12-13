@@ -5519,9 +5519,24 @@ class GeminiLiveAPI {
                     let pushed = false;
                     if (historyIsArray) {
                         try {
-                            rawHistory.push(stats);
+                            const pushHistory = rawHistory.push;
+                            if (isSuperseded()) return;
+                            if (typeof pushHistory !== "function") {
+                                throw new TypeError("history.push is not a function");
+                            }
+                            pushHistory.call(rawHistory, stats);
                             pushed = true;
-                            if (rawHistory.length > 60) rawHistory.shift(); // Keep last minute of history
+                            if (isSuperseded()) return;
+                            const historyLength = rawHistory.length;
+                            if (isSuperseded()) return;
+                            if (historyLength > 60) {
+                                const shiftHistory = rawHistory.shift;
+                                if (isSuperseded()) return;
+                                if (typeof shiftHistory !== "function") {
+                                    throw new TypeError("history.shift is not a function");
+                                }
+                                shiftHistory.call(rawHistory); // Keep last minute of history
+                            }
                             historyUpdated = true;
                         } catch {
                             // Frozen array or Proxy with throwing push/shift/length; replace below.
@@ -5821,27 +5836,45 @@ class GeminiLiveAPI {
             }
         }
 
-        const toolsConfig = this._buildToolsConfig();
+        /**
+         * @param {"_buildToolsConfig" | "_buildSystemInstructionConfig" | "_buildSessionResumptionConfig" | "_buildRealtimeInputConfig" | "_buildProactivityConfig"} methodName
+         * @returns {any}
+         */
+        const runSetupBuilder = (methodName) => {
+            const builder = /** @type {unknown} */ (this[methodName]);
+            if (isSetupSuperseded()) return undefined;
+            if (typeof builder !== "function") {
+                throw new TypeError(`${methodName} is not a function`);
+            }
+            return builder.call(this);
+        };
+
+        const toolsConfig = runSetupBuilder("_buildToolsConfig");
+        if (isSetupSuperseded()) return;
         if (toolsConfig) {
             sessionSetupMessage.setup.tools = toolsConfig;
         }
 
-        const sysInstruction = this._buildSystemInstructionConfig();
+        const sysInstruction = runSetupBuilder("_buildSystemInstructionConfig");
+        if (isSetupSuperseded()) return;
         if (sysInstruction) {
             sessionSetupMessage.setup.system_instruction = sysInstruction;
         }
 
-        const sessionResumption = this._buildSessionResumptionConfig();
+        const sessionResumption = runSetupBuilder("_buildSessionResumptionConfig");
+        if (isSetupSuperseded()) return;
         if (sessionResumption) {
             sessionSetupMessage.setup.session_resumption = sessionResumption;
         }
 
-        const realtimeInputConfig = this._buildRealtimeInputConfig();
+        const realtimeInputConfig = runSetupBuilder("_buildRealtimeInputConfig");
+        if (isSetupSuperseded()) return;
         if (realtimeInputConfig) {
             sessionSetupMessage.setup.realtime_input_config = realtimeInputConfig;
         }
 
-        const proactivityConfig = this._buildProactivityConfig();
+        const proactivityConfig = runSetupBuilder("_buildProactivityConfig");
+        if (isSetupSuperseded()) return;
         if (proactivityConfig) {
             sessionSetupMessage.setup.proactivity = proactivityConfig;
         }
