@@ -573,6 +573,17 @@ function isSignalAborted(signal) {
 }
 
 /**
+ * Returns the abort reason from an optional AbortSignal-like object, falling
+ * back to a plain Error when the reason is missing or unreadable.
+ * @param {unknown} signal
+ * @returns {unknown}
+ */
+function signalAbortError(signal) {
+    const reason = readErrorProp(signal, "reason");
+    return reason !== undefined ? reason : new Error("aborted");
+}
+
+/**
  * Attaches a one-shot `"abort"` listener to an optional AbortSignal-like
  * object and returns an idempotent detach function. Ignores non-AbortSignal
  * values (missing or throwing `addEventListener`/`removeEventListener`).
@@ -3207,8 +3218,40 @@ class GeminiLiveAPI {
      *     resumption is off, "limited" if too many resumes happened recently.
      */
     goAwayAction() {
-        if (!this.canResume()) return "unavailable";
-        return this.takeAutoResume() ? "resume" : "limited";
+        const startBefore = getApiCounter(sessionStartCounts, this);
+        const teardownBefore = getApiCounter(sessionTeardownCounts, this);
+        const disconnectBefore = getApiCounter(disconnectCounts, this);
+        const setupWsBefore = getApiCounter(setupWsAttemptCounts, this);
+        const wsCloseBefore = getApiCounter(wsCloseCounts, this);
+        const autoResumeBefore = getApiCounter(autoResumeAttemptCounts, this);
+        const isSuperseded = () =>
+            getApiCounter(sessionStartCounts, this) !== startBefore ||
+            getApiCounter(sessionTeardownCounts, this) !== teardownBefore ||
+            getApiCounter(disconnectCounts, this) !== disconnectBefore ||
+            getApiCounter(setupWsAttemptCounts, this) !== setupWsBefore ||
+            getApiCounter(wsCloseCounts, this) !== wsCloseBefore;
+        const canResume = this.canResume;
+        if (isSuperseded()) return "unavailable";
+        if (typeof canResume !== "function") {
+            throw new TypeError("canResume is not a function");
+        }
+        if (!canResume.call(this) || isSuperseded()) return "unavailable";
+        if (getApiCounter(autoResumeAttemptCounts, this) !== autoResumeBefore) {
+            return "unavailable";
+        }
+        const takeAutoResume = this.takeAutoResume;
+        if (
+            isSuperseded() ||
+            getApiCounter(autoResumeAttemptCounts, this) !== autoResumeBefore
+        ) {
+            return "unavailable";
+        }
+        if (typeof takeAutoResume !== "function") {
+            throw new TypeError("takeAutoResume is not a function");
+        }
+        const allowed = takeAutoResume.call(this);
+        if (isSuperseded()) return "unavailable";
+        return allowed ? "resume" : "limited";
     }
 
     /**
@@ -4802,8 +4845,30 @@ class GeminiLiveAPI {
                 (TRANSCRIPTION_EVENTS.has(message.type) && Boolean(message.data)) ||
                 (message.type === "VOICE_ACTIVITY" && VOICE_ACTIVITY_EVENTS.has(message.data))
             ) {
-                this._noteActivityQuietly();
+                const idleClearBefore = getApiCounter(idleTimerClearCounts, this);
+                const idleStartBefore = getApiCounter(idleTimerStartCounts, this);
+                const activityNoteBefore = getApiCounter(activityNoteCounts, this);
+                /** @type {unknown} */
+                let noteActivityQuietly;
+                try {
+                    noteActivityQuietly = this._noteActivityQuietly;
+                } catch {
+                    noteActivityQuietly = null;
+                }
                 if (!isCurrent()) return;
+                if (
+                    typeof noteActivityQuietly === "function" &&
+                    getApiCounter(idleTimerClearCounts, this) === idleClearBefore &&
+                    getApiCounter(idleTimerStartCounts, this) === idleStartBefore &&
+                    getApiCounter(activityNoteCounts, this) === activityNoteBefore
+                ) {
+                    try {
+                        noteActivityQuietly.call(this);
+                    } catch {
+                        // Best-effort idle-timer activity tracking.
+                    }
+                    if (!isCurrent()) return;
+                }
             }
             if (message.type === "SETUP COMPLETE" && message.answerSdp) {
                 const ok = runWithErrorHandler(
@@ -6224,13 +6289,26 @@ class GeminiLiveAPI {
         const idleStartBefore = getApiCounter(idleTimerStartCounts, this);
         const activityNoteBefore = getApiCounter(activityNoteCounts, this);
         if (!send.call(this, textMessage)) return false;
-        if (
+        const canNoteActivity = () =>
             !isSuperseded() &&
             getApiCounter(idleTimerClearCounts, this) === idleClearBefore &&
             getApiCounter(idleTimerStartCounts, this) === idleStartBefore &&
-            getApiCounter(activityNoteCounts, this) === activityNoteBefore
-        ) {
-            this._noteActivityQuietly();
+            getApiCounter(activityNoteCounts, this) === activityNoteBefore;
+        if (canNoteActivity()) {
+            /** @type {unknown} */
+            let noteActivityQuietly;
+            try {
+                noteActivityQuietly = this._noteActivityQuietly;
+            } catch {
+                noteActivityQuietly = null;
+            }
+            if (typeof noteActivityQuietly === "function" && canNoteActivity()) {
+                try {
+                    noteActivityQuietly.call(this);
+                } catch {
+                    // Best-effort idle-timer activity tracking.
+                }
+            }
         }
         return true;
     }
@@ -6265,13 +6343,26 @@ class GeminiLiveAPI {
         const idleStartBefore = getApiCounter(idleTimerStartCounts, this);
         const activityNoteBefore = getApiCounter(activityNoteCounts, this);
         if (!send.call(this, activityMessage)) return false;
-        if (
+        const canNoteActivity = () =>
             !isSuperseded() &&
             getApiCounter(idleTimerClearCounts, this) === idleClearBefore &&
             getApiCounter(idleTimerStartCounts, this) === idleStartBefore &&
-            getApiCounter(activityNoteCounts, this) === activityNoteBefore
-        ) {
-            this._noteActivityQuietly();
+            getApiCounter(activityNoteCounts, this) === activityNoteBefore;
+        if (canNoteActivity()) {
+            /** @type {unknown} */
+            let noteActivityQuietly;
+            try {
+                noteActivityQuietly = this._noteActivityQuietly;
+            } catch {
+                noteActivityQuietly = null;
+            }
+            if (typeof noteActivityQuietly === "function" && canNoteActivity()) {
+                try {
+                    noteActivityQuietly.call(this);
+                } catch {
+                    // Best-effort idle-timer activity tracking.
+                }
+            }
         }
         return true;
     }
@@ -6456,7 +6547,30 @@ class GeminiLiveAPI {
             if (hasAbortError) {
                 throw abortError;
             }
-            return await this.fetchJson(url, data, controller.signal);
+            const abortedBeforeFetchJson = callerAborted || timedOut || isSignalAborted(signal);
+            const fetchJson = this.fetchJson;
+            if (!callerAborted && isSignalAborted(signal)) {
+                forwardAbort();
+            }
+            if (hasAbortError) {
+                throw abortError;
+            }
+            if (!abortedBeforeFetchJson && (callerAborted || timedOut)) {
+                if (timedOut) {
+                    throw Object.assign(
+                        new Error(`the server didn't answer within ${effectiveTimeoutMs / 1000} s`),
+                        {
+                            timeout: true,
+                        }
+                    );
+                }
+                const reason = readErrorProp(controller.signal, "reason");
+                throw reason !== undefined ? reason : signalAbortError(signal);
+            }
+            if (typeof fetchJson !== "function") {
+                throw new TypeError("fetchJson is not a function");
+            }
+            return await fetchJson.call(this, url, data, controller.signal);
         } catch (error) {
             if (timedOut) {
                 throw Object.assign(
@@ -6523,7 +6637,11 @@ class GeminiLiveAPI {
         /** @type {any} */
         let receivedData = null;
         try {
-            receivedData = await response.json();
+            const readJson = response.json;
+            if (isSignalAborted(signal)) {
+                throw signalAbortError(signal);
+            }
+            receivedData = await readJson.call(response);
         } catch (error) {
             if (isSignalAborted(signal)) throw error;
             // Not JSON; fall through to the status check.
@@ -6616,8 +6734,29 @@ class GeminiLiveAPI {
             if (!checkCurrent() || isSignalAborted(signal)) {
                 throw Object.assign(new Error("cancelled"), { cancelled: true, timeouts });
             }
+            /** @type {unknown} */
+            let sendPostRequest;
             try {
-                return await this.sendPostRequest(url, data, { signal, timeoutMs: CONTROL_TIMEOUT_MS });
+                sendPostRequest = this.sendPostRequest;
+            } catch (error) {
+                if (!checkCurrent() || isSignalAborted(signal)) {
+                    throw Object.assign(new Error("cancelled"), { cancelled: true, timeouts });
+                }
+                throw withTimeouts(error, { cancelled: false });
+            }
+            if (!checkCurrent() || isSignalAborted(signal)) {
+                throw Object.assign(new Error("cancelled"), { cancelled: true, timeouts });
+            }
+            if (typeof sendPostRequest !== "function") {
+                throw withTimeouts(new TypeError("sendPostRequest is not a function"), {
+                    cancelled: false,
+                });
+            }
+            try {
+                return await sendPostRequest.call(this, url, data, {
+                    signal,
+                    timeoutMs: CONTROL_TIMEOUT_MS,
+                });
             } catch (error) {
                 if (readErrorProp(error, "cancelled")) {
                     throw withTimeouts(error, { cancelled: true });

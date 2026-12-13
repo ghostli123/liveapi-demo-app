@@ -27913,3 +27913,483 @@ test("sendInitialSetupMessages() re-checks WeakMap ownership after early builder
         assert.equal(sent.length, 0, `ctrl/${name}: setup not sent`);
     }
 });
+
+test("goAwayAction() and _noteActivityQuietly() callers re-check WeakMap ownership after method getters", () => {
+    // 1. goAwayAction(): re-entrant disconnect() or nested takeAutoResume() inside
+    //    canResume / takeAutoResume getters or bodies returns "unavailable" and skips stale calls.
+    for (const method of ["canResume", "takeAutoResume"]) {
+        for (const action of ["disconnect", "nestedAutoResume"]) {
+            const { GeminiLiveAPI: API } = loadScript("gemini-live-api.js", ["GeminiLiveAPI"], {
+                console: { log() {}, warn() {}, error() {} },
+                performance: { now: () => 1000 },
+                clearTimeout() {},
+                clearInterval() {},
+            });
+            const api = new API("ws://x/ws", "/api/control", "/api/post_endpoint");
+            api.enableSessionResumption = true;
+            api.latestResumptionHandle = "h-1";
+            let reentered = false;
+            let staleCalls = 0;
+            let takeCalls = 0;
+            if (method === "canResume") {
+                api.takeAutoResume = () => {
+                    takeCalls++;
+                    return true;
+                };
+            }
+            Object.defineProperty(api, method, {
+                configurable: true,
+                get() {
+                    if (!reentered) {
+                        reentered = true;
+                        if (action === "disconnect") {
+                            api.disconnect();
+                        } else {
+                            API.prototype.takeAutoResume.call(api);
+                        }
+                        return () => {
+                            staleCalls++;
+                            return true;
+                        };
+                    }
+                    return API.prototype[method];
+                },
+            });
+            const result = api.goAwayAction();
+            assert.equal(reentered, true, `goAwayAction/${method}/${action}: reentered`);
+            assert.equal(result, "unavailable", `goAwayAction/${method}/${action}: returns unavailable`);
+            if (method === "canResume" && action === "nestedAutoResume") {
+                // canResume() is read-only and may still run if not lifecycle-superseded,
+                // but takeAutoResume() must be skipped when autoResumeAttemptCounts changed.
+                assert.equal(takeCalls, 0, `goAwayAction/${method}/${action}: takeAutoResume skipped`);
+            } else {
+                assert.equal(staleCalls, 0, `goAwayAction/${method}/${action}: stale call skipped`);
+                assert.equal(takeCalls, 0, `goAwayAction/${method}/${action}: takeAutoResume skipped`);
+            }
+        }
+    }
+
+    // 1b. goAwayAction(): disconnect() inside canResume() or takeAutoResume() body returns "unavailable".
+    for (const method of ["canResume", "takeAutoResume"]) {
+        const { GeminiLiveAPI: API } = loadScript("gemini-live-api.js", ["GeminiLiveAPI"], {
+            console: { log() {}, warn() {}, error() {} },
+            performance: { now: () => 1000 },
+            clearTimeout() {},
+            clearInterval() {},
+        });
+        const api = new API("ws://x/ws", "/api/control", "/api/post_endpoint");
+        api.enableSessionResumption = true;
+        api.latestResumptionHandle = "h-1";
+        let takeCalls = 0;
+        if (method === "canResume") {
+            api.canResume = () => {
+                api.disconnect();
+                return true;
+            };
+            api.takeAutoResume = () => {
+                takeCalls++;
+                return true;
+            };
+        } else {
+            api.takeAutoResume = () => {
+                api.disconnect();
+                return true;
+            };
+        }
+        assert.equal(api.goAwayAction(), "unavailable", `goAwayAction-body/${method}`);
+        assert.equal(takeCalls, 0, `goAwayAction-body/${method}: skipped takeAutoResume`);
+    }
+
+    // 1c. goAwayAction() control: non-function overrides without superseding throw TypeError.
+    for (const method of ["canResume", "takeAutoResume"]) {
+        const { GeminiLiveAPI: API } = loadScript("gemini-live-api.js", ["GeminiLiveAPI"], {
+            console: { log() {}, warn() {}, error() {} },
+        });
+        const api = new API("ws://x/ws", "/api/control", "/api/post_endpoint");
+        api.enableSessionResumption = true;
+        api.latestResumptionHandle = "h-1";
+        api[method] = null;
+        assert.throws(() => api.goAwayAction(), {
+            name: "TypeError",
+            message: new RegExp(`${method} is not a function`),
+        });
+    }
+
+    // 2. _noteActivityQuietly() callers (onReceiveMessage, sendTextMessage, sendVoiceActivityMessage):
+    //    re-entrant disconnect() or clearIdleTimer() inside _noteActivityQuietly getter skips stale calls.
+    for (const caller of ["onReceiveMessage", "sendTextMessage", "sendVoiceActivityMessage"]) {
+        for (const action of ["disconnect", "clearIdleTimer"]) {
+            const sent = [];
+            const received = [];
+            const fakeWs = { readyState: 1, send: (m) => sent.push(m), close() {} };
+            const { GeminiLiveAPI: API } = loadScript("gemini-live-api.js", ["GeminiLiveAPI"], {
+                WebSocket: { OPEN: 1, CLOSED: 3, CONNECTING: 0 },
+                clearTimeout() {},
+                clearInterval() {},
+                console: { log() {}, warn() {}, error() {} },
+            });
+            const api = new API("ws://x/ws", "/api/control", "/api/post_endpoint");
+            api.webSocket = fakeWs;
+            api.isSetupComplete = true;
+            api.onReceiveResponse = (ev) => received.push(ev.type);
+            let reentered = false;
+            let staleCalls = 0;
+            Object.defineProperty(api, "_noteActivityQuietly", {
+                configurable: true,
+                get() {
+                    if (!reentered) {
+                        reentered = true;
+                        if (action === "disconnect") {
+                            api.disconnect();
+                        } else {
+                            api.clearIdleTimer();
+                        }
+                    }
+                    return () => {
+                        staleCalls++;
+                    };
+                },
+            });
+            let ret;
+            if (caller === "onReceiveMessage") {
+                api.onReceiveMessage({
+                    data: JSON.stringify({ serverContent: { modelTurn: { parts: [{ text: "hi" }] } } }),
+                });
+            } else if (caller === "sendTextMessage") {
+                ret = api.sendTextMessage("hello");
+            } else {
+                ret = api.sendVoiceActivityMessage(true);
+            }
+            assert.equal(reentered, true, `noteActivity/${caller}/${action}: reentered`);
+            assert.equal(staleCalls, 0, `noteActivity/${caller}/${action}: stale call skipped`);
+            if (caller === "onReceiveMessage") {
+                assert.deepEqual(
+                    received,
+                    action === "disconnect" ? [] : ["TEXT"],
+                    `noteActivity/${caller}/${action}: event delivery`
+                );
+            } else {
+                assert.equal(ret, true, `noteActivity/${caller}/${action}: sent frame returns true`);
+                assert.equal(sent.length, 1, `noteActivity/${caller}/${action}: frame sent`);
+            }
+        }
+    }
+
+    // 2b. _noteActivityQuietly() callers control: throwing or non-function getter without superseding
+    //     neither drops incoming events nor fails sent frames.
+    for (const caller of ["onReceiveMessage", "sendTextMessage", "sendVoiceActivityMessage"]) {
+        for (const mode of ["throw", "null"]) {
+            const received = [];
+            const fakeWs = { readyState: 1, send() {}, close() {} };
+            const { GeminiLiveAPI: API } = loadScript("gemini-live-api.js", ["GeminiLiveAPI"], {
+                WebSocket: { OPEN: 1, CLOSED: 3, CONNECTING: 0 },
+                console: { log() {}, warn() {}, error() {} },
+            });
+            const api = new API("ws://x/ws", "/api/control", "/api/post_endpoint");
+            api.webSocket = fakeWs;
+            api.isSetupComplete = true;
+            api.onReceiveResponse = (ev) => received.push(ev.type);
+            Object.defineProperty(api, "_noteActivityQuietly", {
+                configurable: true,
+                get() {
+                    if (mode === "throw") throw new Error("noteActivityQuietly getter boom");
+                    return null;
+                },
+            });
+            if (caller === "onReceiveMessage") {
+                assert.doesNotThrow(() =>
+                    api.onReceiveMessage({
+                        data: JSON.stringify({ serverContent: { modelTurn: { parts: [{ text: "hi" }] } } }),
+                    })
+                );
+                assert.deepEqual(received, ["TEXT"], `ctrl/${caller}/${mode}: delivered`);
+            } else if (caller === "sendTextMessage") {
+                assert.equal(api.sendTextMessage("hello"), true, `ctrl/${caller}/${mode}`);
+            } else {
+                assert.equal(api.sendVoiceActivityMessage(true), true, `ctrl/${caller}/${mode}`);
+            }
+        }
+    }
+});
+
+test("postWithRetry(), sendPostRequest(), and fetchJson() re-check abort and current guards after method getters", async () => {
+    // 1. postWithRetry(): sendPostRequest getter aborting signal or invalidating isCurrent
+    //    (whether returning a function or throwing) skips calling the function and rejects cancelled.
+    for (const mode of ["abort", "notCurrent", "abortAndThrow"]) {
+        const { GeminiLiveAPI: API } = loadScript("gemini-live-api.js", ["GeminiLiveAPI"], {
+            AbortController,
+            console: { log() {}, warn() {}, error() {} },
+        });
+        const api = new API("ws://x/ws", "/api/control", "/api/post_endpoint");
+        const controller = new AbortController();
+        let current = true;
+        let reentered = false;
+        let staleCalls = 0;
+        Object.defineProperty(api, "sendPostRequest", {
+            configurable: true,
+            get() {
+                if (!reentered) {
+                    reentered = true;
+                    if (mode === "notCurrent") {
+                        current = false;
+                    } else {
+                        controller.abort();
+                    }
+                    if (mode === "abortAndThrow") {
+                        throw new Error("getter boom after abort");
+                    }
+                }
+                return async () => {
+                    staleCalls++;
+                    return { ok: true };
+                };
+            },
+        });
+        await assert.rejects(
+            () =>
+                api.postWithRetry(
+                    "/api/control",
+                    { command: "connect" },
+                    { isCurrent: () => current, signal: controller.signal }
+                ),
+            (err) => err.cancelled === true && err.timeouts === 0 && !err.abortedInFlight,
+            `postWithRetry/${mode}`
+        );
+        assert.equal(reentered, true, `postWithRetry/${mode}: reentered`);
+        assert.equal(staleCalls, 0, `postWithRetry/${mode}: stale call skipped`);
+    }
+
+    // 1b. postWithRetry() control: non-function or throwing sendPostRequest without cancelling
+    //     rejects immediately on attempt 1 without retrying.
+    for (const mode of ["null", "throw"]) {
+        let getterReads = 0;
+        const { GeminiLiveAPI: API } = loadScript("gemini-live-api.js", ["GeminiLiveAPI"], {
+            AbortController,
+            setTimeout: () => {
+                throw new Error("must not schedule retry backoff");
+            },
+            console: { log() {}, warn() {}, error() {} },
+        });
+        const api = new API("ws://x/ws", "/api/control", "/api/post_endpoint");
+        Object.defineProperty(api, "sendPostRequest", {
+            configurable: true,
+            get() {
+                getterReads++;
+                if (mode === "throw") throw new Error("sendPostRequest getter boom");
+                return null;
+            },
+        });
+        await assert.rejects(
+            () => api.postWithRetry("/api/control", { command: "connect" }, { attempts: 4 }),
+            (err) =>
+                err.timeouts === 0 &&
+                !err.cancelled &&
+                (mode === "throw" ? /getter boom/.test(err.message) : /sendPostRequest is not a function/.test(err.message)),
+            `postWithRetry-ctrl/${mode}`
+        );
+        assert.equal(getterReads, 1, `postWithRetry-ctrl/${mode}: no retry`);
+    }
+
+    // 2. sendPostRequest(): fetchJson getter aborting signal (AbortController, plain non-EventTarget
+    //    signal, sync timeout, or throwing controller.abort()) skips fetchJson(), clears timer,
+    //    detaches abort listener, and rejects with the abort/timeout reason.
+    for (const mode of ["abortController", "plainSignal", "syncTimeout", "abortThrow"]) {
+        const activeTimers = new Map();
+        const cleared = [];
+        let timeoutCallback = null;
+        let listenerRemoved = 0;
+        let staleCalls = 0;
+        let reentered = false;
+        const abortBoom = new Error("bridge abort boom");
+        const callerReason = new Error("caller aborted in fetchJson getter");
+
+        class MaybeThrowingAbortController {
+            constructor() {
+                this.signal = { aborted: false, reason: undefined };
+            }
+            abort(reason) {
+                if (mode === "abortThrow") throw abortBoom;
+                this.signal.aborted = true;
+                this.signal.reason = reason;
+            }
+        }
+
+        const { GeminiLiveAPI: API } = loadScript("gemini-live-api.js", ["GeminiLiveAPI"], {
+            AbortController: mode === "abortThrow" ? MaybeThrowingAbortController : AbortController,
+            setTimeout: (fn, ms) => {
+                timeoutCallback = fn;
+                activeTimers.set(11, { fn, ms });
+                return 11;
+            },
+            clearTimeout: (id) => {
+                cleared.push(id);
+                activeTimers.delete(id);
+            },
+            console: { log() {}, warn() {}, error() {} },
+        });
+        const api = new API("ws://x/ws", "/api/control", "/api/post_endpoint");
+        const controller = new AbortController();
+        const plainSignal = { aborted: false, reason: callerReason };
+        let customListener = null;
+        const trackedSignal =
+            mode === "plainSignal"
+                ? plainSignal
+                : mode === "syncTimeout"
+                  ? undefined
+                  : {
+                        get aborted() {
+                            return controller.signal.aborted;
+                        },
+                        get reason() {
+                            return controller.signal.reason;
+                        },
+                        addEventListener(ev, fn, opts) {
+                            if (ev === "abort") customListener = fn;
+                            controller.signal.addEventListener(ev, fn, opts);
+                        },
+                        removeEventListener(ev, fn) {
+                            if (ev === "abort" && fn === customListener) {
+                                listenerRemoved++;
+                                customListener = null;
+                            }
+                            controller.signal.removeEventListener(ev, fn);
+                        },
+                    };
+
+        Object.defineProperty(api, "fetchJson", {
+            configurable: true,
+            get() {
+                if (!reentered) {
+                    reentered = true;
+                    if (mode === "plainSignal") {
+                        plainSignal.aborted = true;
+                    } else if (mode === "syncTimeout") {
+                        activeTimers.delete(11);
+                        timeoutCallback();
+                    } else {
+                        controller.abort(callerReason);
+                    }
+                }
+                return async () => {
+                    staleCalls++;
+                    return { ok: true };
+                };
+            },
+        });
+
+        await assert.rejects(
+            () => api.sendPostRequest("/api/control", { a: 1 }, { signal: trackedSignal, timeoutMs: 5000 }),
+            (err) => {
+                if (mode === "syncTimeout") return err.timeout === true && /within 5 s/.test(err.message);
+                if (mode === "abortThrow") return err === abortBoom;
+                return err === callerReason && err.timeout !== true;
+            },
+            `sendPostRequest/${mode}`
+        );
+        assert.equal(reentered, true, `sendPostRequest/${mode}: reentered`);
+        assert.equal(staleCalls, 0, `sendPostRequest/${mode}: stale fetchJson skipped`);
+        assert.equal(activeTimers.size, 0, `sendPostRequest/${mode}: timer cleared`);
+        if (mode === "abortController" || mode === "abortThrow") {
+            assert.equal(listenerRemoved, 1, `sendPostRequest/${mode}: listener detached once`);
+        }
+        if (mode !== "syncTimeout") {
+            assert.deepEqual(cleared, [11], `sendPostRequest/${mode}: cleared timer 11 once`);
+        }
+    }
+
+    // 2b. sendPostRequest() control: non-function fetchJson without abort rejects TypeError and cleans up.
+    {
+        const cleared = [];
+        const { GeminiLiveAPI: API } = loadScript("gemini-live-api.js", ["GeminiLiveAPI"], {
+            AbortController,
+            setTimeout: () => 23,
+            clearTimeout: (id) => cleared.push(id),
+            console: { log() {}, warn() {}, error() {} },
+        });
+        const api = new API("ws://x/ws", "/api/control", "/api/post_endpoint");
+        api.fetchJson = null;
+        await assert.rejects(
+            () => api.sendPostRequest("/api/control", { a: 1 }, { timeoutMs: 5000 }),
+            { name: "TypeError", message: /fetchJson is not a function/ }
+        );
+        assert.deepEqual(cleared, [23]);
+    }
+
+    // 3. fetchJson(): response.json getter aborting signal (with explicit reason or plain signal
+    //    with no reason) skips calling response.json() and propagates the abort error.
+    for (const mode of ["withReason", "plainNoReason"]) {
+        const controller = new AbortController();
+        const plainSignal = { aborted: false };
+        const abortReason = new Error("aborted before json");
+        let reentered = false;
+        let staleCalls = 0;
+        const { GeminiLiveAPI: API } = loadScript("gemini-live-api.js", ["GeminiLiveAPI"], {
+            AbortController,
+            fetch: async () => {
+                const resp = { ok: true, status: 200, statusText: "OK" };
+                Object.defineProperty(resp, "json", {
+                    configurable: true,
+                    get() {
+                        if (!reentered) {
+                            reentered = true;
+                            if (mode === "withReason") {
+                                controller.abort(abortReason);
+                            } else {
+                                plainSignal.aborted = true;
+                            }
+                        }
+                        return async () => {
+                            staleCalls++;
+                            return { ok: true };
+                        };
+                    },
+                });
+                return resp;
+            },
+            console: { log() {}, warn() {}, error() {} },
+        });
+        const api = new API("ws://x/ws", "/api/control", "/api/post_endpoint");
+        await assert.rejects(
+            () =>
+                api.fetchJson(
+                    "/api/control",
+                    { command: "connect" },
+                    mode === "withReason" ? controller.signal : plainSignal
+                ),
+            (err) => (mode === "withReason" ? err === abortReason : err?.name === "Error" && err?.message === "aborted"),
+            `fetchJson/${mode}`
+        );
+        assert.equal(reentered, true, `fetchJson/${mode}: reentered`);
+        assert.equal(staleCalls, 0, `fetchJson/${mode}: stale response.json skipped`);
+    }
+
+    // 3b. fetchJson() control: throwing or non-function response.json without abort falls through
+    //     to the non-JSON reply error.
+    for (const mode of ["throw", "null"]) {
+        const { GeminiLiveAPI: API } = loadScript("gemini-live-api.js", ["GeminiLiveAPI"], {
+            fetch: async () => {
+                const resp = {
+                    ok: true,
+                    status: 200,
+                    statusText: "OK",
+                    headers: { get: () => "text/html" },
+                };
+                Object.defineProperty(resp, "json", {
+                    configurable: true,
+                    get() {
+                        if (mode === "throw") throw new Error("json getter boom");
+                        return null;
+                    },
+                });
+                return resp;
+            },
+            console: { log() {}, warn() {}, error() {} },
+        });
+        const api = new API("ws://x/ws", "/api/control", "/api/post_endpoint");
+        await assert.rejects(
+            () => api.fetchJson("/api/control", { command: "connect" }),
+            /the server's reply wasn't JSON \(HTTP 200, text\/html\)/,
+            `fetchJson-ctrl/${mode}`
+        );
+    }
+});
