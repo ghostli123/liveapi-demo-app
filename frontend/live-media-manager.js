@@ -1598,8 +1598,20 @@ class LiveAudioOutputManager {
         let loaded;
         try {
             const audioWorklet = audioContext.audioWorklet;
+            if (isSuperseded()) {
+                aborted = true;
+                closeOnce();
+                unregisterAudioOutputInit(this, initRecord);
+                return { ready: rejectedSuperseded(), audioContext: null };
+            }
             if (audioWorklet) {
                 const addModule = audioWorklet.addModule;
+                if (isSuperseded()) {
+                    aborted = true;
+                    closeOnce();
+                    unregisterAudioOutputInit(this, initRecord);
+                    return { ready: rejectedSuperseded(), audioContext: null };
+                }
                 if (typeof addModule !== "function") {
                     throw new TypeError("AudioWorklet.addModule is not a function");
                 }
@@ -3767,10 +3779,10 @@ class MicLevelMeter {
             this.context = context;
             // Created after awaiting getUserMedia, i.e. possibly without a user
             // gesture, so it can start suspended (always in Safari).
-            if (readAudioContextState(context) === "suspended") {
+            if (readAudioContextState(context) === "suspended" && isStartCurrent()) {
                 try {
                     const resume = context.resume;
-                    if (typeof resume === "function") {
+                    if (isStartCurrent() && typeof resume === "function") {
                         Promise.resolve(resume.call(context)).catch(() => {});
                     }
                 } catch {
@@ -3797,10 +3809,40 @@ class MicLevelMeter {
                 }
                 return;
             }
-            const analyser = context.createAnalyser();
+            const abortIfNotCurrent = () => {
+                if (isStartCurrent()) return false;
+                if (
+                    (micLevelMeterStartCounts.get(this) || 0) === startCount &&
+                    readTeardownField(() => this.context) === context &&
+                    (micLevelMeterStartCounts.get(this) || 0) === startCount
+                ) {
+                    writeTeardownField(() => {
+                        this.context = null;
+                    });
+                }
+                if (!closedMicLevelContexts.has(context)) {
+                    if (isWeakKey(context)) closedMicLevelContexts.add(context);
+                    closeAudioContext(context);
+                }
+                return true;
+            };
+            const createAnalyser = context.createAnalyser;
+            if (abortIfNotCurrent()) return;
+            const analyser = createAnalyser.call(context);
+            if (abortIfNotCurrent()) return;
             analyser.fftSize = 512;
-            context.createMediaStreamSource(stream).connect(analyser);
-            const samples = new Float32Array(analyser.fftSize);
+            if (abortIfNotCurrent()) return;
+            const createMediaStreamSource = context.createMediaStreamSource;
+            if (abortIfNotCurrent()) return;
+            const source = createMediaStreamSource.call(context, stream);
+            if (abortIfNotCurrent()) return;
+            const connectSource = /** @type {(destination: AudioNode) => AudioNode} */ (source.connect);
+            if (abortIfNotCurrent()) return;
+            connectSource.call(source, analyser);
+            if (abortIfNotCurrent()) return;
+            const fftSize = analyser.fftSize;
+            if (abortIfNotCurrent()) return;
+            const samples = new Float32Array(fftSize);
             const runTick = () => {
                 if (!isStartCurrent() || this.context !== context || !isStartCurrent()) return;
                 if (readAudioContextState(context) === "closed") {
@@ -3808,8 +3850,10 @@ class MicLevelMeter {
                     return;
                 }
                 if (!isStartCurrent()) return;
-                analyser.getFloatTimeDomainData(samples);
-                if (!isStartCurrent()) return;
+                const getFloatTimeDomainData = analyser.getFloatTimeDomainData;
+                if (abortIfNotCurrent()) return;
+                getFloatTimeDomainData.call(analyser, samples);
+                if (abortIfNotCurrent()) return;
                 if (readAudioContextState(context) === "closed") {
                     runMicLevelMeterStop(this, isStartCurrent);
                     return;
@@ -5881,7 +5925,12 @@ class LiveVideoOutputManager {
                 rollbackInit();
                 return;
             }
-            mediaSource.addEventListener('sourceopen', () => {
+            const addSourceOpenListener = mediaSource.addEventListener;
+            if (isStreamSuperseded()) {
+                rollbackInit();
+                return;
+            }
+            addSourceOpenListener.call(mediaSource, 'sourceopen', () => {
                 if (isStreamSuperseded()) return;
                 try {
                     if (
@@ -5991,12 +6040,17 @@ class LiveVideoOutputManager {
                     }
                 }
             });
-            if (isSuperseded()) {
+            if (isStreamSuperseded()) {
                 rollbackInit();
                 return;
             }
-            mediaSource.addEventListener('error', e => console.error('MediaSource error', e));
-            if (isSuperseded()) {
+            const addErrorListener = mediaSource.addEventListener;
+            if (isStreamSuperseded()) {
+                rollbackInit();
+                return;
+            }
+            addErrorListener.call(mediaSource, 'error', e => console.error('MediaSource error', e));
+            if (isStreamSuperseded()) {
                 rollbackInit();
                 return;
             }

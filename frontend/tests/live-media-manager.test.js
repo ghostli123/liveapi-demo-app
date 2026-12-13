@@ -50437,3 +50437,565 @@ test("LiveVideoOutputManager.recordChunk() and _finishRecording() re-check WeakM
         assert.equal(vid.finishedRecordings.length, 0);
     }
 });
+
+test("LiveAudioOutputManager._initializeAudioContext() and LiveVideoOutputManager.initMediaSource() re-check WeakMap ownership after audioWorklet and MediaSource method getters", async () => {
+    // 1. LiveAudioOutputManager._initializeAudioContext(): audioContext.audioWorklet and audioWorklet.addModule
+    //    getters trigger close(), resume(), or replacement initializeAudioContext().
+    for (const target of ["audioWorklet", "addModule", "addModuleNonFn"]) {
+        for (const action of ["close", "resume", "replace"]) {
+            let mgr;
+            let reentered = false;
+            let staleAddModuleCalls = 0;
+            let replacementReady = null;
+            const createdContexts = [];
+            const createdNodes = [];
+            const base64Console = { log() {}, warn() {}, error() {} };
+            class FakeAudioContext {
+                constructor() {
+                    this.state = "running";
+                    this.closed = 0;
+                    this.destination = { id: `dest-${createdContexts.length}` };
+                    const ctxIndex = createdContexts.length;
+                    createdContexts.push(this);
+                    if (ctxIndex === 0) {
+                        Object.defineProperty(this, "audioWorklet", {
+                            configurable: true,
+                            get() {
+                                if (target === "audioWorklet" && !reentered) {
+                                    reentered = true;
+                                    if (action === "close") mgr.close();
+                                    else if (action === "resume") replacementReady = mgr.resume();
+                                    else replacementReady = mgr.initializeAudioContext();
+                                    return {
+                                        addModule() {
+                                            staleAddModuleCalls++;
+                                            return Promise.resolve();
+                                        },
+                                    };
+                                }
+                                return {
+                                    get addModule() {
+                                        if ((target === "addModule" || target === "addModuleNonFn") && !reentered) {
+                                            reentered = true;
+                                            if (action === "close") mgr.close();
+                                            else if (action === "resume") replacementReady = mgr.resume();
+                                            else replacementReady = mgr.initializeAudioContext();
+                                            if (target === "addModuleNonFn") return null;
+                                            return () => {
+                                                staleAddModuleCalls++;
+                                                return Promise.resolve();
+                                            };
+                                        }
+                                        return () => Promise.resolve();
+                                    },
+                                };
+                            },
+                        });
+                    } else {
+                        this.audioWorklet = {
+                            addModule: () => Promise.resolve(),
+                        };
+                    }
+                }
+                close() {
+                    this.closed++;
+                    this.state = "closed";
+                    return Promise.resolve();
+                }
+            }
+            class FakeAudioWorkletNode {
+                constructor(ctx) {
+                    this.ctx = ctx;
+                    this.port = { postMessage() {} };
+                    this.connectedTo = null;
+                    this.disconnected = 0;
+                    createdNodes.push(this);
+                }
+                connect(dest) {
+                    this.connectedTo = dest;
+                    return dest;
+                }
+                disconnect() {
+                    this.disconnected++;
+                }
+            }
+            const { LiveAudioOutputManager } = loadScript("live-media-manager.js", ["LiveAudioOutputManager"], {
+                AudioContext: FakeAudioContext,
+                AudioWorkletNode: FakeAudioWorkletNode,
+                performance: { now: () => 1000 },
+                console: base64Console,
+            });
+            mgr = new LiveAudioOutputManager();
+            const firstReady = mgr.initializeAudioContext();
+            await assert.rejects(() => firstReady, /superseded/i, `${target}/${action}: rejects as superseded`);
+            assert.equal(reentered, true, `${target}/${action}: getter ran`);
+            assert.equal(staleAddModuleCalls, 0, `${target}/${action}: stale addModule not invoked`);
+            assert.equal(createdContexts[0].closed, 1, `${target}/${action}: stale context closed once`);
+            assert.equal(mgr.failed, null, `${target}/${action}: superseded init did not arm backoff`);
+            if (action === "replace" || action === "resume") {
+                const resolved = await replacementReady;
+                await mgr.ready;
+                assert.equal(createdContexts.length, 2, `${target}/${action}: replacement context created`);
+                assert.equal(createdContexts[1].closed, 0, `${target}/${action}: replacement context intact`);
+                if (action === "replace") {
+                    assert.equal(resolved, createdNodes[0], `${target}/${action}: replacement node resolved`);
+                }
+                assert.equal(mgr.audioContext, createdContexts[1]);
+                assert.equal(mgr.workletNode, createdNodes[0]);
+            } else {
+                assert.equal(createdNodes.length, 0, `${target}/${action}: no worklet node created`);
+                assert.equal(mgr.audioContext, null);
+                assert.equal(mgr.ready, null);
+            }
+        }
+    }
+
+    // 2. LiveVideoOutputManager.initMediaSource(): mediaSource.addEventListener getter (sourceopen & error)
+    //    triggers resetPlayer(), replacement initMediaSource(), or failPlayback().
+    for (const targetRead of [1, 2]) {
+        for (const action of ["reset", "replace", "fail"]) {
+            let mgr;
+            let reads = 0;
+            let reentered = false;
+            let staleListenerCalls = 0;
+            let urlCounter = 0;
+            const revokedUrls = [];
+            const createdMediaSources = [];
+            const videoSrcWrites = [];
+            const videoEl = {
+                style: {},
+                _src: "",
+                get src() {
+                    return this._src;
+                },
+                set src(v) {
+                    this._src = v;
+                    videoSrcWrites.push(v);
+                },
+                addEventListener() {},
+                getAttribute(name) {
+                    return name === "src" ? this._src : null;
+                },
+                removeAttribute(name) {
+                    if (name === "src") this._src = "";
+                },
+                pause() {},
+                load() {},
+                play: () => Promise.resolve(),
+            };
+            class FakeMediaSource {
+                constructor() {
+                    this.readyState = "open";
+                    this.listeners = [];
+                    const msIndex = createdMediaSources.length;
+                    createdMediaSources.push(this);
+                    if (msIndex === 0) {
+                        Object.defineProperty(this, "addEventListener", {
+                            configurable: true,
+                            get() {
+                                reads++;
+                                if (reads === targetRead && !reentered) {
+                                    reentered = true;
+                                    if (action === "reset") mgr.resetPlayer();
+                                    else if (action === "replace") mgr.initMediaSource();
+                                    else mgr.failPlayback("failed in getter", "Playback failed");
+                                    return () => {
+                                        staleListenerCalls++;
+                                    };
+                                }
+                                return (type, fn) => {
+                                    this.listeners.push({ type, fn });
+                                };
+                            },
+                        });
+                    }
+                }
+                addEventListener(type, fn) {
+                    this.listeners.push({ type, fn });
+                }
+                static isTypeSupported() {
+                    return true;
+                }
+            }
+            const { LiveVideoOutputManager } = loadScript("live-media-manager.js", ["LiveVideoOutputManager"], {
+                MediaSource: FakeMediaSource,
+                URL: {
+                    createObjectURL: () => `blob:ms-${++urlCounter}`,
+                    revokeObjectURL: (u) => revokedUrls.push(u),
+                },
+                document: {
+                    getElementById: (id) => (id === "video_player" ? videoEl : null),
+                },
+                console: { log() {}, warn() {}, error() {} },
+            });
+            mgr = new LiveVideoOutputManager();
+            mgr.initMediaSource();
+            const label = `${targetRead === 1 ? "sourceopen" : "error"}/${action}`;
+            assert.equal(reentered, true, `${label}: addEventListener getter ran`);
+            assert.equal(staleListenerCalls, 0, `${label}: stale addEventListener not invoked`);
+            assert.ok(revokedUrls.includes("blob:ms-1"), `${label}: stale blob URL revoked`);
+            assert.equal(
+                revokedUrls.filter((u) => u === "blob:ms-1").length,
+                1,
+                `${label}: stale blob URL revoked once`
+            );
+            if (action === "replace") {
+                assert.equal(createdMediaSources.length, 2, `${label}: replacement MediaSource created`);
+                assert.equal(mgr.mediaSource, createdMediaSources[1], `${label}: replacement mediaSource kept`);
+                assert.equal(mgr.objectUrl, "blob:ms-2", `${label}: replacement objectUrl kept`);
+                assert.equal(videoEl.src, "blob:ms-2", `${label}: video.src points to replacement`);
+                assert.deepEqual(
+                    createdMediaSources[1].listeners.map((l) => l.type),
+                    ["sourceopen", "error"],
+                    `${label}: replacement attached both listeners`
+                );
+            } else {
+                assert.equal(mgr.mediaSource, null, `${label}: stale mediaSource rolled back`);
+                assert.equal(mgr.objectUrl, null, `${label}: stale objectUrl rolled back`);
+                assert.equal(videoSrcWrites.length, 0, `${label}: stale video.src never assigned`);
+            }
+        }
+    }
+});
+
+test("MicLevelMeter.start() and runTick() re-check WeakMap ownership after AudioContext, source, and analyser method getters", () => {
+    // 1. MicLevelMeter.start(): context.state, context.resume, createAnalyser, fftSize setter,
+    //    createMediaStreamSource, source.connect, and fftSize getter re-enter stop() or replacement start().
+    const setupTargets = [
+        "stateSuspended",
+        "resume",
+        "createAnalyser",
+        "fftSizeSet",
+        "createMediaStreamSource",
+        "connect",
+        "fftSizeGet",
+    ];
+    for (const target of setupTargets) {
+        for (const action of ["stop", "replace"]) {
+            let meter;
+            let reentered = false;
+            let staleCalls = 0;
+            const createdContexts = [];
+            const scheduledFrames = new Map();
+            let nextFrameId = 1;
+            const levels = [];
+            const triggerReentry = () => {
+                reentered = true;
+                if (action === "stop") meter.stop();
+                else meter.start({ id: "replacement-stream" });
+            };
+            class FakeAudioContext {
+                constructor() {
+                    this.closed = 0;
+                    const ctxIndex = createdContexts.length;
+                    createdContexts.push(this);
+                    if (ctxIndex === 0) {
+                        this._state = target === "stateSuspended" || target === "resume" ? "suspended" : "running";
+                        Object.defineProperty(this, "state", {
+                            configurable: true,
+                            get() {
+                                if (target === "stateSuspended" && !reentered) {
+                                    triggerReentry();
+                                }
+                                return this._state;
+                            },
+                            set(v) {
+                                this._state = v;
+                            },
+                        });
+                        Object.defineProperty(this, "resume", {
+                            configurable: true,
+                            get() {
+                                if (target === "resume" && !reentered) {
+                                    triggerReentry();
+                                }
+                                return () => {
+                                    if (target === "stateSuspended" || target === "resume") staleCalls++;
+                                    return Promise.resolve();
+                                };
+                            },
+                        });
+                        Object.defineProperty(this, "createAnalyser", {
+                            configurable: true,
+                            get() {
+                                if (target === "createAnalyser" && !reentered) {
+                                    triggerReentry();
+                                    return () => {
+                                        staleCalls++;
+                                        return { fftSize: 512, getFloatTimeDomainData() {} };
+                                    };
+                                }
+                                return () => {
+                                    let size = 512;
+                                    const analyser = {
+                                        getFloatTimeDomainData() {
+                                            staleCalls++;
+                                        },
+                                    };
+                                    Object.defineProperty(analyser, "fftSize", {
+                                        configurable: true,
+                                        get() {
+                                            if (target === "fftSizeGet" && !reentered) {
+                                                triggerReentry();
+                                            }
+                                            return size;
+                                        },
+                                        set(v) {
+                                            size = v;
+                                            if (target === "fftSizeSet" && !reentered) {
+                                                triggerReentry();
+                                            }
+                                        },
+                                    });
+                                    return analyser;
+                                };
+                            },
+                        });
+                        Object.defineProperty(this, "createMediaStreamSource", {
+                            configurable: true,
+                            get() {
+                                if (target === "createMediaStreamSource" && !reentered) {
+                                    triggerReentry();
+                                    return () => {
+                                        staleCalls++;
+                                        return { connect() {} };
+                                    };
+                                }
+                                return () => {
+                                    if (target === "fftSizeSet") staleCalls++;
+                                    return {
+                                        get connect() {
+                                            if (target === "connect" && !reentered) {
+                                                triggerReentry();
+                                                return () => {
+                                                    staleCalls++;
+                                                };
+                                            }
+                                            return () => {};
+                                        },
+                                    };
+                                };
+                            },
+                        });
+                    } else {
+                        this.state = "running";
+                        this.createAnalyser = () => ({
+                            fftSize: 4,
+                            getFloatTimeDomainData(buf) {
+                                buf.fill(0.5);
+                            },
+                        });
+                        this.createMediaStreamSource = () => ({ connect() {} });
+                    }
+                }
+                close() {
+                    this.closed++;
+                    this.state = "closed";
+                    return Promise.resolve();
+                }
+            }
+            const { MicLevelMeter } = loadScript("live-media-manager.js", ["MicLevelMeter"], {
+                AudioContext: FakeAudioContext,
+                requestAnimationFrame: (cb) => {
+                    const id = nextFrameId++;
+                    scheduledFrames.set(id, cb);
+                    return id;
+                },
+                cancelAnimationFrame: (id) => {
+                    scheduledFrames.delete(id);
+                },
+                console: { log() {}, warn() {}, error() {} },
+            });
+            meter = new MicLevelMeter((level) => levels.push(level));
+            meter.start({ id: "first-stream" });
+            const label = `setup/${target}/${action}`;
+            assert.equal(reentered, true, `${label}: getter/setter ran`);
+            assert.equal(staleCalls, 0, `${label}: stale call suppressed`);
+            assert.equal(createdContexts[0].closed, 1, `${label}: stale context closed once`);
+            if (action === "stop") {
+                assert.equal(meter.context, null, `${label}: meter.context cleared`);
+                assert.equal(scheduledFrames.size, 0, `${label}: no rAF left armed`);
+            } else {
+                assert.equal(createdContexts.length, 2, `${label}: replacement context created`);
+                assert.equal(createdContexts[1].closed, 0, `${label}: replacement context intact`);
+                assert.equal(meter.context, createdContexts[1], `${label}: meter.context holds replacement`);
+                assert.equal(scheduledFrames.size, 1, `${label}: only replacement rAF armed`);
+                meter.stop();
+            }
+        }
+    }
+
+    // 2. MicLevelMeter.start() runTick(): analyser.getFloatTimeDomainData getter re-enters stop() or
+    //    replacement start() on both initial tick and scheduled animation-frame tick.
+    for (const phase of ["initialTick", "onFrameTick"]) {
+        for (const action of ["stop", "replace"]) {
+            let meter;
+            let reads = 0;
+            let reentered = false;
+            let staleSampleCalls = 0;
+            const createdContexts = [];
+            const scheduledFrames = new Map();
+            let nextFrameId = 1;
+            const levels = [];
+            class FakeAudioContext {
+                constructor() {
+                    this.state = "running";
+                    this.closed = 0;
+                    const ctxIndex = createdContexts.length;
+                    createdContexts.push(this);
+                    if (ctxIndex === 0) {
+                        this.createAnalyser = () => ({
+                            fftSize: 4,
+                            get getFloatTimeDomainData() {
+                                reads++;
+                                const shouldTrigger =
+                                    (phase === "initialTick" && reads === 1) ||
+                                    (phase === "onFrameTick" && reads === 2);
+                                if (shouldTrigger && !reentered) {
+                                    reentered = true;
+                                    if (action === "stop") meter.stop();
+                                    else meter.start({ id: "replacement-stream" });
+                                    return () => {
+                                        staleSampleCalls++;
+                                    };
+                                }
+                                return (buf) => {
+                                    buf.fill(0.25);
+                                };
+                            },
+                        });
+                    } else {
+                        this.createAnalyser = () => ({
+                            fftSize: 4,
+                            getFloatTimeDomainData(buf) {
+                                buf.fill(0.5);
+                            },
+                        });
+                    }
+                    this.createMediaStreamSource = () => ({ connect() {} });
+                }
+                close() {
+                    this.closed++;
+                    this.state = "closed";
+                    return Promise.resolve();
+                }
+            }
+            const { MicLevelMeter } = loadScript("live-media-manager.js", ["MicLevelMeter"], {
+                AudioContext: FakeAudioContext,
+                requestAnimationFrame: (cb) => {
+                    const id = nextFrameId++;
+                    scheduledFrames.set(id, cb);
+                    return id;
+                },
+                cancelAnimationFrame: (id) => {
+                    scheduledFrames.delete(id);
+                },
+                console: { log() {}, warn() {}, error() {} },
+            });
+            meter = new MicLevelMeter((level) => levels.push(level));
+            meter.start({ id: "first-stream" });
+            if (phase === "onFrameTick") {
+                assert.equal(scheduledFrames.size, 1, `${phase}/${action}: initial frame armed`);
+                const [[frameId, frameCb]] = Array.from(scheduledFrames.entries());
+                scheduledFrames.delete(frameId);
+                frameCb();
+            }
+            const label = `runTick/${phase}/${action}`;
+            assert.equal(reentered, true, `${label}: getter ran`);
+            assert.equal(staleSampleCalls, 0, `${label}: stale getFloatTimeDomainData not invoked`);
+            assert.equal(createdContexts[0].closed, 1, `${label}: stale context closed once`);
+            if (action === "stop") {
+                assert.equal(meter.context, null, `${label}: meter.context cleared`);
+                assert.equal(scheduledFrames.size, 0, `${label}: no stale rAF armed`);
+            } else {
+                assert.equal(createdContexts.length, 2, `${label}: replacement context created`);
+                assert.equal(createdContexts[1].closed, 0, `${label}: replacement context intact`);
+                assert.equal(meter.context, createdContexts[1], `${label}: replacement context kept`);
+                assert.equal(scheduledFrames.size, 1, `${label}: only replacement rAF armed`);
+                meter.stop();
+            }
+        }
+    }
+
+    // 3. MicLevelMeter.start() abortIfNotCurrent(): if this.context getter starts a replacement meter
+    //    while returning the stale context, abortIfNotCurrent() preserves the replacement context.
+    {
+        let meter;
+        let storedContext = null;
+        let reenteredStop = false;
+        let reenteredStart = false;
+        const createdContexts = [];
+        const scheduledFrames = new Map();
+        let nextFrameId = 1;
+        class FakeAudioContext {
+            constructor() {
+                this.state = "running";
+                this.closed = 0;
+                const idx = createdContexts.length;
+                createdContexts.push(this);
+                if (idx === 0) {
+                    Object.defineProperty(this, "createAnalyser", {
+                        configurable: true,
+                        get() {
+                            if (!reenteredStop) {
+                                meter.stop();
+                                // Restore stale context so abortIfNotCurrent()'s read sees a match.
+                                storedContext = createdContexts[0];
+                                reenteredStop = true;
+                            }
+                            return () => ({ fftSize: 4, getFloatTimeDomainData() {} });
+                        },
+                    });
+                } else {
+                    this.createAnalyser = () => ({
+                        fftSize: 4,
+                        getFloatTimeDomainData(buf) {
+                            buf.fill(0.5);
+                        },
+                    });
+                }
+                this.createMediaStreamSource = () => ({ connect() {} });
+            }
+            close() {
+                this.closed++;
+                this.state = "closed";
+                return Promise.resolve();
+            }
+        }
+        const { MicLevelMeter } = loadScript("live-media-manager.js", ["MicLevelMeter"], {
+            AudioContext: FakeAudioContext,
+            requestAnimationFrame: (cb) => {
+                const id = nextFrameId++;
+                scheduledFrames.set(id, cb);
+                return id;
+            },
+            cancelAnimationFrame: (id) => {
+                scheduledFrames.delete(id);
+            },
+            console: { log() {}, warn() {}, error() {} },
+        });
+        meter = new MicLevelMeter(() => {});
+        Object.defineProperty(meter, "context", {
+            configurable: true,
+            get() {
+                const val = storedContext;
+                if (reenteredStop && !reenteredStart && val === createdContexts[0]) {
+                    reenteredStart = true;
+                    meter.start({ id: "replacement-in-abort" });
+                }
+                return val;
+            },
+            set(v) {
+                storedContext = v;
+            },
+        });
+        meter.start({ id: "first-stream" });
+        assert.equal(reenteredStop, true);
+        assert.equal(reenteredStart, true);
+        assert.equal(createdContexts.length, 2);
+        assert.equal(createdContexts[0].closed, 1);
+        assert.equal(createdContexts[1].closed, 0);
+        assert.equal(storedContext, createdContexts[1], "replacement context not clobbered by abortIfNotCurrent");
+        meter.stop();
+    }
+});
