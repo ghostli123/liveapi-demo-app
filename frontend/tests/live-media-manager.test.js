@@ -45570,3 +45570,408 @@ test("G3RtcWebRtcManager.initiateSession() showState/onconnectionstatechange and
         assert.equal(timeoutCalls, 0, `${hook}: connectTimer not armed`);
     }
 });
+
+test("LiveVideoOutputManager failPlayback rollback and initMediaSource updateend/sourceopen re-check WeakMap ownership after field reads", () => {
+    // 1. failPlayback() rollback: re-entrant failPlayback() inside this.playbackFailed getter
+    //    preserves playbackFailed = true, while a plain resetPlayer() rollback still resets it to false.
+    {
+        const { LiveVideoOutputManager } = loadScript("live-media-manager.js", ["LiveVideoOutputManager"], {
+            console: { log() {}, warn() {}, error() {} },
+        });
+        const vid = new LiveVideoOutputManager();
+        let backingFailed = false;
+        let resetTriggered = false;
+        let reenteredFail = false;
+        Object.defineProperty(vid, "playbackFailed", {
+            configurable: true,
+            get() {
+                if (resetTriggered && !reenteredFail) {
+                    reenteredFail = true;
+                    vid.failPlayback("second failure", null);
+                    return true;
+                }
+                return backingFailed;
+            },
+            set(v) {
+                backingFailed = v;
+                if (v === true && !resetTriggered) {
+                    resetTriggered = true;
+                    vid.resetPlayer();
+                }
+            },
+        });
+        vid.failPlayback("first failure", null);
+        assert.equal(resetTriggered, true);
+        assert.equal(reenteredFail, true);
+        assert.equal(backingFailed, true, "re-entrant failPlayback() keeps playbackFailed = true");
+
+        // Control: without re-entrant failPlayback(), rollback still clears stale playbackFailed = true.
+        const ctrl = new LiveVideoOutputManager();
+        let ctrlFailed = false;
+        let ctrlReset = false;
+        Object.defineProperty(ctrl, "playbackFailed", {
+            configurable: true,
+            get() {
+                return ctrlFailed;
+            },
+            set(v) {
+                ctrlFailed = v;
+                if (v === true && !ctrlReset) {
+                    ctrlReset = true;
+                    ctrl.resetPlayer();
+                    ctrlFailed = true;
+                }
+            },
+        });
+        ctrl.failPlayback("stale failure", null);
+        assert.equal(ctrlReset, true);
+        assert.equal(ctrlFailed, false, "control rollback clears stale playbackFailed after resetPlayer()");
+    }
+
+    // 2. initMediaSource() updateend and sourceopen: re-entrant resetPlayer()/initMediaSource()
+    //    inside this.sourceBuffer or this.processQueue getter does not invoke stale processQueue().
+    for (const mode of ["updateend-sourceBuffer-reset", "updateend-sourceBuffer-reinit", "updateend-processQueue-getter", "sourceopen-processQueue-getter"]) {
+        let nextMs = 0;
+        const msInstances = [];
+        const sbs = [];
+        class FakeMediaSource {
+            constructor() {
+                this.id = ++nextMs;
+                this.readyState = "open";
+                this.listeners = {};
+                msInstances.push(this);
+            }
+            addEventListener(type, fn) {
+                (this.listeners[type] ||= []).push(fn);
+            }
+            addSourceBuffer() {
+                const sb = {
+                    id: this.id,
+                    listeners: {},
+                    addEventListener(type, fn) {
+                        (this.listeners[type] ||= []).push(fn);
+                    },
+                };
+                sbs.push(sb);
+                return sb;
+            }
+            endOfStream() {}
+            static isTypeSupported() {
+                return true;
+            }
+        }
+        const videoEl = {
+            style: {},
+            src: "",
+            getAttribute: () => videoEl.src,
+            setAttribute: (k, v) => {
+                if (k === "src") videoEl.src = v;
+            },
+            removeAttribute: (k) => {
+                if (k === "src") videoEl.src = "";
+            },
+            addEventListener() {},
+            play: () => Promise.resolve(),
+        };
+        const { LiveVideoOutputManager } = loadScript("live-media-manager.js", ["LiveVideoOutputManager"], {
+            MediaSource: FakeMediaSource,
+            URL: { createObjectURL: (ms) => `blob:${ms.id}`, revokeObjectURL() {} },
+            document: { getElementById: (id) => (id === "video_player" ? videoEl : null) },
+            console: { log() {}, warn() {}, error() {} },
+        });
+        const vid = new LiveVideoOutputManager();
+        let backingSb = null;
+        let reentered = false;
+        let processQueueCallsAfterReenter = 0;
+        let inUpdateEnd = false;
+        Object.defineProperty(vid, "sourceBuffer", {
+            configurable: true,
+            get() {
+                if (
+                    (mode === "updateend-sourceBuffer-reset" || mode === "updateend-sourceBuffer-reinit") &&
+                    inUpdateEnd &&
+                    !reentered &&
+                    backingSb &&
+                    backingSb.id === 1
+                ) {
+                    reentered = true;
+                    const stale = backingSb;
+                    if (mode === "updateend-sourceBuffer-reset") {
+                        vid.resetPlayer();
+                    } else {
+                        vid.initMediaSource();
+                    }
+                    return stale;
+                }
+                return backingSb;
+            },
+            set(v) {
+                backingSb = v;
+            },
+        });
+        const origPQ = LiveVideoOutputManager.prototype.processQueue;
+        const wrappedPQ = function () {
+            if (reentered) processQueueCallsAfterReenter++;
+            return origPQ.apply(this, arguments);
+        };
+        if (mode === "updateend-processQueue-getter" || mode === "sourceopen-processQueue-getter") {
+            Object.defineProperty(vid, "processQueue", {
+                configurable: true,
+                get() {
+                    if (
+                        !reentered &&
+                        ((mode === "updateend-processQueue-getter" && inUpdateEnd) ||
+                            mode === "sourceopen-processQueue-getter")
+                    ) {
+                        reentered = true;
+                        vid.resetPlayer();
+                    }
+                    return wrappedPQ;
+                },
+            });
+        } else {
+            vid.processQueue = wrappedPQ;
+        }
+        vid.initMediaSource();
+        msInstances[0].listeners.sourceopen[0]();
+        if (mode !== "sourceopen-processQueue-getter") {
+            inUpdateEnd = true;
+            sbs[0].listeners.updateend[0]();
+            inUpdateEnd = false;
+        }
+        assert.equal(reentered, true, `${mode}: re-entered`);
+        assert.equal(processQueueCallsAfterReenter, 0, `${mode}: stale processQueue() not invoked`);
+    }
+});
+
+test("G3RtcWebRtcManager waitForIceGathering, startMicrophone, and attachVideoStream post-replace sender clears re-check WeakMap ownership", async () => {
+    // 1. startMicrophone() post-replace audioSender clear: re-entrant startMicrophone() or close()
+    //    inside this.audioSender getter (both superseded branch and throwing micGeneration catch)
+    //    does not call _clearSenderTrack() on the replacement or closed sender.
+    for (const mode of ["superseded-restart", "catch-restart", "close-during-replace"]) {
+        const replacedTracks = [];
+        const audioSender = {
+            track: null,
+            async replaceTrack(t) {
+                this.track = t;
+                replacedTracks.push(t ? t.id : null);
+            },
+        };
+        const t1 = { id: "mic1", kind: "audio", readyState: "live", stop() {}, addEventListener() {} };
+        const t2 = { id: "mic2", kind: "audio", readyState: "live", stop() {}, addEventListener() {} };
+        const s1 = { getTracks: () => [t1], getAudioTracks: () => [t1] };
+        const s2 = { getTracks: () => [t2], getAudioTracks: () => [t2] };
+        let streamIdx = 0;
+        const { G3RtcWebRtcManager } = loadScript("live-media-manager.js", ["G3RtcWebRtcManager"], {
+            navigator: {
+                mediaDevices: {
+                    getUserMedia: async () => (streamIdx++ === 0 ? s1 : s2),
+                },
+            },
+            console: { log() {}, warn() {}, error() {} },
+        });
+        const mgr = new G3RtcWebRtcManager(null);
+        let inPostReplaceRead = false;
+        let reenteredPromise = null;
+        let audioSenderReadsDuringClear = 0;
+        Object.defineProperty(mgr, "audioSender", {
+            configurable: true,
+            get() {
+                if (inPostReplaceRead) {
+                    audioSenderReadsDuringClear++;
+                    if (!reenteredPromise && mode !== "close-during-replace") {
+                        inPostReplaceRead = false;
+                        reenteredPromise = mgr.startMicrophone();
+                        return audioSender;
+                    }
+                }
+                return audioSender;
+            },
+            set() {},
+        });
+        let postReplaceArmed = false;
+        const origReplace = audioSender.replaceTrack.bind(audioSender);
+        audioSender.replaceTrack = async (t) => {
+            const res = await origReplace(t);
+            if (t === t1) {
+                if (mode === "close-during-replace") {
+                    mgr.stopMicrophone = () => {}; // Simulate custom override leaving micStream set.
+                    mgr.close();
+                }
+                postReplaceArmed = true;
+            }
+            return res;
+        };
+        let backingGen = 0;
+        Object.defineProperty(mgr, "micGeneration", {
+            configurable: true,
+            get() {
+                if (postReplaceArmed) {
+                    postReplaceArmed = false;
+                    inPostReplaceRead = true;
+                    if (mode === "catch-restart") {
+                        throw new Error("post-replace micGeneration boom");
+                    }
+                    return backingGen + 99;
+                }
+                return backingGen;
+            },
+            set(v) {
+                backingGen = v;
+            },
+        });
+        if (mode === "catch-restart") {
+            await assert.rejects(() => mgr.startMicrophone(), /post-replace micGeneration boom/);
+        } else {
+            await mgr.startMicrophone();
+        }
+        if (reenteredPromise) await reenteredPromise;
+        if (mode === "close-during-replace") {
+            assert.equal(audioSenderReadsDuringClear, 0, `${mode}: skips audioSender read after close()`);
+            assert.deepEqual(replacedTracks, [null, "mic1"], `${mode}: no stale clear after close()`);
+        } else {
+            assert.equal(Boolean(reenteredPromise), true, `${mode}: re-entered`);
+            assert.deepEqual(replacedTracks, [null, "mic1", null, "mic2"], `${mode}: no stale null clear`);
+            assert.equal(audioSender.track?.id, "mic2", `${mode}: replacement mic2 kept`);
+        }
+    }
+
+    // 2. attachVideoStream() post-replace videoSender clear: re-entrant attachVideoStream(s2) or close()
+    //    inside this.videoSender getter (both superseded branch and throwing videoGeneration catch)
+    //    does not call _clearSenderTrack() and wipe the replacement video track.
+    for (const mode of ["superseded-reattach", "catch-reattach", "close-during-replace"]) {
+        const replacedTracks = [];
+        const videoSender = {
+            track: null,
+            async replaceTrack(t) {
+                this.track = t;
+                replacedTracks.push(t ? t.id : null);
+            },
+        };
+        const t1 = { id: "vid1", kind: "video", readyState: "live", stop() {} };
+        const t2 = { id: "vid2", kind: "video", readyState: "live", stop() {} };
+        const s1 = { getVideoTracks: () => [t1] };
+        const s2 = { getVideoTracks: () => [t2] };
+        const { G3RtcWebRtcManager } = loadScript("live-media-manager.js", ["G3RtcWebRtcManager"], {
+            console: { log() {}, warn() {}, error() {} },
+        });
+        const mgr = new G3RtcWebRtcManager(null);
+        let inPostReplaceRead = false;
+        let reenteredPromise = null;
+        let videoSenderReadsDuringClear = 0;
+        Object.defineProperty(mgr, "videoSender", {
+            configurable: true,
+            get() {
+                if (inPostReplaceRead) {
+                    videoSenderReadsDuringClear++;
+                    if (!reenteredPromise && mode !== "close-during-replace") {
+                        inPostReplaceRead = false;
+                        reenteredPromise = mgr.attachVideoStream(s2);
+                        return videoSender;
+                    }
+                }
+                return videoSender;
+            },
+            set() {},
+        });
+        let postReplaceArmed = false;
+        const origReplace = videoSender.replaceTrack.bind(videoSender);
+        videoSender.replaceTrack = async (t) => {
+            const res = await origReplace(t);
+            if (t === t1) {
+                if (mode === "close-during-replace") {
+                    mgr.detachVideoStream = () => {}; // Simulate custom override leaving videoTrack set.
+                    mgr.close();
+                }
+                postReplaceArmed = true;
+            }
+            return res;
+        };
+        let backingGen = 0;
+        Object.defineProperty(mgr, "videoGeneration", {
+            configurable: true,
+            get() {
+                if (postReplaceArmed) {
+                    postReplaceArmed = false;
+                    inPostReplaceRead = true;
+                    if (mode === "catch-reattach") {
+                        throw new Error("post-replace videoGeneration boom");
+                    }
+                    return backingGen + 99;
+                }
+                return backingGen;
+            },
+            set(v) {
+                backingGen = v;
+            },
+        });
+        if (mode === "catch-reattach") {
+            await assert.rejects(() => mgr.attachVideoStream(s1), /post-replace videoGeneration boom/);
+        } else {
+            await mgr.attachVideoStream(s1);
+        }
+        if (reenteredPromise) await reenteredPromise;
+        if (mode === "close-during-replace") {
+            assert.equal(videoSenderReadsDuringClear, 0, `${mode}: skips videoSender read after close()`);
+            assert.deepEqual(replacedTracks, ["vid1"], `${mode}: no stale clear after close()`);
+        } else {
+            assert.equal(Boolean(reenteredPromise), true, `${mode}: re-entered`);
+            assert.deepEqual(replacedTracks, ["vid1", "vid2"], `${mode}: no stale null clear`);
+            assert.equal(videoSender.track?.id, "vid2", `${mode}: replacement vid2 kept`);
+        }
+    }
+
+    // 3. waitForIceGathering() entry and checkState(): re-entrant close() (with detached onSendersDropped)
+    //    inside this.pc getter returning stale pc short-circuits without reading stale pc.iceGatheringState.
+    for (const hook of ["entry", "checkState"]) {
+        const timers = [];
+        const pcListeners = {};
+        let staleStateReadsAfterClose = 0;
+        let reentered = false;
+        const pc1 = {
+            get iceGatheringState() {
+                if (reentered) staleStateReadsAfterClose++;
+                return "gathering";
+            },
+            addEventListener(type, fn) {
+                (pcListeners[type] ||= []).push(fn);
+            },
+            removeEventListener() {},
+        };
+        const { G3RtcWebRtcManager } = loadScript("live-media-manager.js", ["G3RtcWebRtcManager"], {
+            setTimeout: (fn) => {
+                timers.push(fn);
+                return timers.length;
+            },
+            clearTimeout() {},
+            console: { log() {}, warn() {}, error() {} },
+        });
+        const mgr = new G3RtcWebRtcManager(null);
+        let backingPc = pc1;
+        let inCheckState = false;
+        Object.defineProperty(mgr, "pc", {
+            configurable: true,
+            get() {
+                if (!reentered && (hook === "entry" || inCheckState)) {
+                    reentered = true;
+                    mgr.onSendersDropped = new Set();
+                    mgr.close();
+                    return pc1;
+                }
+                return backingPc;
+            },
+            set(v) {
+                backingPc = v;
+            },
+        });
+        const p = mgr.waitForIceGathering(5000);
+        if (hook === "checkState") {
+            inCheckState = true;
+            pcListeners.icegatheringstatechange[0]();
+            inCheckState = false;
+        }
+        await p;
+        assert.equal(reentered, true, `${hook}: re-entered`);
+        assert.equal(staleStateReadsAfterClose, 0, `${hook}: stale pc.iceGatheringState not read after close()`);
+    }
+});
