@@ -26902,3 +26902,500 @@ test("GeminiLiveAPI._teardownSessionQuietly() skips duplicate prototype fallback
         );
     }
 });
+
+test("connect() and resume() abandon, tear down, and report on pre-entry or custom-override throws in prepare(), openPreparedWebSocket(), and _startIdleTimerForSession()", async () => {
+    const makeHarness = () => {
+        const timers = [];
+        const clearedTimeouts = [];
+        let nextTimerId = 1;
+        const createdWs = [];
+        const posts = [];
+        class FakeWS {
+            constructor(url) {
+                this.url = url;
+                this.readyState = FakeWS.CONNECTING;
+                this.closedWith = [];
+                createdWs.push(this);
+            }
+            send() {}
+            close(code) {
+                this.closedWith.push(code);
+                this.readyState = FakeWS.CLOSED;
+                if (typeof this.onclose === "function") {
+                    this.onclose({ code: code || 1000, reason: "" });
+                }
+            }
+        }
+        FakeWS.CONNECTING = 0;
+        FakeWS.OPEN = 1;
+        FakeWS.CLOSING = 2;
+        FakeWS.CLOSED = 3;
+        const ctx = loadScript("gemini-live-api.js", ["GeminiLiveAPI"], {
+            WebSocket: FakeWS,
+            AbortController,
+            performance: { now: () => 1000 },
+            setTimeout: (fn, ms) => {
+                const id = nextTimerId++;
+                timers.push({ id, fn, ms, cleared: false });
+                return id;
+            },
+            clearTimeout: (id) => {
+                clearedTimeouts.push(id);
+                const entry = timers.find((t) => t.id === id);
+                if (entry) entry.cleared = true;
+            },
+            setInterval: () => 999,
+            clearInterval: () => {},
+            fetch: async (url, init) => {
+                const body = JSON.parse(init.body);
+                posts.push({ url, body });
+                if (body.command === "connect") {
+                    return {
+                        ok: true,
+                        status: 200,
+                        headers: { get: () => "application/json" },
+                        json: async () => ({ project_id: "p1", idle_timeout_s: 30 }),
+                    };
+                }
+                return {
+                    ok: true,
+                    status: 200,
+                    headers: { get: () => "application/json" },
+                    json: async () => ({ ok: true }),
+                };
+            },
+            console: { log() {}, warn() {}, error() {} },
+        });
+        const api = new ctx.GeminiLiveAPI("ws://localhost:18731/ws", "/api/control", "/api/post_endpoint");
+        api.transportMode = "websocket";
+        const errors = [];
+        api.onErrorMessage = (msg) => errors.push(msg);
+        return { ctx, api, FakeWS, createdWs, posts, errors, timers, clearedTimeouts };
+    };
+
+    // 1. connect(): prepare pre-entry, custom-throw, delegating-post-success-throw, and superseded-getter.
+    for (const mode of ["getter-throw", "non-function", "custom-throw", "delegate-then-throw", "getter-disconnect-throw"]) {
+        const h = makeHarness();
+        const origPrepare = h.ctx.GeminiLiveAPI.prototype.prepare;
+        if (mode === "getter-throw") {
+            Object.defineProperty(h.api, "prepare", {
+                configurable: true,
+                get() {
+                    throw new Error("prepare getter boom");
+                },
+            });
+        } else if (mode === "non-function") {
+            h.api.prepare = null;
+        } else if (mode === "custom-throw") {
+            h.api.prepare = async () => {
+                throw new Error("custom prepare boom");
+            };
+        } else if (mode === "delegate-then-throw") {
+            h.api.prepare = async function (attempt) {
+                const ok = await origPrepare.call(this, attempt);
+                assert.equal(ok, true);
+                throw new Error("post-prepare boom");
+            };
+        } else {
+            Object.defineProperty(h.api, "prepare", {
+                configurable: true,
+                get() {
+                    h.api.disconnect();
+                    throw new Error("superseded prepare getter boom");
+                },
+            });
+        }
+        await assert.doesNotReject(() => h.api.connect(), `connect prepare ${mode}`);
+        const disconnects = h.posts.filter((p) => p.body.command === "disconnect");
+        if (mode === "delegate-then-throw") {
+            assert.equal(disconnects.length, 1, `connect prepare ${mode}: created session abandoned once`);
+            assert.equal(h.errors.length, 1, `connect prepare ${mode}: reported once`);
+        } else if (mode === "getter-disconnect-throw") {
+            assert.equal(disconnects.length, 0, `connect prepare ${mode}: nothing created to abandon`);
+            assert.equal(h.errors.length, 0, `connect prepare ${mode}: superseded error suppressed`);
+        } else {
+            assert.equal(disconnects.length, 0, `connect prepare ${mode}: no spurious abandon`);
+            assert.equal(h.errors.length, 1, `connect prepare ${mode}: reported once`);
+        }
+        assert.equal(h.createdWs.length, 0, `connect prepare ${mode}: no ws opened`);
+    }
+
+    // 2. connect(): openPreparedWebSocket pre-entry, custom-throw, delegate-then-throw, and superseded getter.
+    for (const mode of [
+        "getter-throw",
+        "non-function",
+        "custom-throw",
+        "delegate-then-throw",
+        "getter-disconnect-throw",
+        "getter-disconnect-return",
+    ]) {
+        const h = makeHarness();
+        const origOpen = h.ctx.GeminiLiveAPI.prototype.openPreparedWebSocket;
+        if (mode === "getter-throw") {
+            Object.defineProperty(h.api, "openPreparedWebSocket", {
+                configurable: true,
+                get() {
+                    throw new Error("openPreparedWebSocket getter boom");
+                },
+            });
+        } else if (mode === "non-function") {
+            h.api.openPreparedWebSocket = "not-a-fn";
+        } else if (mode === "custom-throw") {
+            h.api.openPreparedWebSocket = () => {
+                throw new Error("custom open boom");
+            };
+        } else if (mode === "delegate-then-throw") {
+            h.api.openPreparedWebSocket = function (sid) {
+                origOpen.call(this, sid);
+                throw new Error("post-open boom");
+            };
+        } else if (mode === "getter-disconnect-throw") {
+            Object.defineProperty(h.api, "openPreparedWebSocket", {
+                configurable: true,
+                get() {
+                    h.api.disconnect();
+                    throw new Error("superseded open getter boom");
+                },
+            });
+        } else {
+            Object.defineProperty(h.api, "openPreparedWebSocket", {
+                configurable: true,
+                get() {
+                    h.api.disconnect();
+                    return origOpen;
+                },
+            });
+        }
+        await assert.doesNotReject(() => h.api.connect(), `connect open ${mode}`);
+        const disconnects = h.posts.filter((p) => p.body.command === "disconnect");
+        assert.equal(disconnects.length, 1, `connect open ${mode}: prepared session abandoned once`);
+        assert.equal(h.api.webSocket, null, `connect open ${mode}: webSocket cleaned up`);
+        if (mode === "delegate-then-throw") {
+            assert.equal(h.createdWs.length, 1);
+            assert.equal(h.createdWs[0].readyState, h.FakeWS.CLOSED);
+        }
+        if (mode.startsWith("getter-disconnect")) {
+            assert.equal(h.errors.length, 0, `connect open ${mode}: superseded error suppressed`);
+        } else {
+            assert.equal(h.errors.length, 1, `connect open ${mode}: reported once`);
+            assert.match(h.errors[0], /Could not open the WebSocket connection:/);
+        }
+    }
+
+    // 3. connect(): _startIdleTimerForSession pre-entry, custom-throw, delegate-then-throw, and superseded getter.
+    for (const mode of ["getter-throw", "non-function", "custom-throw", "delegate-then-throw", "getter-disconnect-throw"]) {
+        const h = makeHarness();
+        const origIdle = h.ctx.GeminiLiveAPI.prototype._startIdleTimerForSession;
+        if (mode === "getter-throw") {
+            Object.defineProperty(h.api, "_startIdleTimerForSession", {
+                configurable: true,
+                get() {
+                    throw new Error("idle getter boom");
+                },
+            });
+        } else if (mode === "non-function") {
+            h.api._startIdleTimerForSession = null;
+        } else if (mode === "custom-throw") {
+            h.api._startIdleTimerForSession = () => {
+                throw new Error("custom idle boom");
+            };
+        } else if (mode === "delegate-then-throw") {
+            h.api._startIdleTimerForSession = function (sid, opts) {
+                origIdle.call(this, sid, opts);
+                throw new Error("post-idle boom");
+            };
+        } else {
+            Object.defineProperty(h.api, "_startIdleTimerForSession", {
+                configurable: true,
+                get() {
+                    h.api.disconnect();
+                    throw new Error("superseded idle getter boom");
+                },
+            });
+        }
+        await assert.doesNotReject(() => h.api.connect(), `connect idle ${mode}`);
+        const disconnects = h.posts.filter((p) => p.body.command === "disconnect");
+        assert.equal(disconnects.length, 1, `connect idle ${mode}: session abandoned once`);
+        assert.equal(h.api.webSocket, null, `connect idle ${mode}: webSocket closed and nulled`);
+        assert.equal(h.createdWs[0].readyState, h.FakeWS.CLOSED, `connect idle ${mode}: socket closed`);
+        assert.equal(h.api.idleTimer, null, `connect idle ${mode}: idleTimer cleared`);
+        if (mode === "getter-disconnect-throw") {
+            assert.equal(h.errors.length, 0, `connect idle ${mode}: superseded error suppressed`);
+        } else {
+            assert.equal(h.errors.length, 1, `connect idle ${mode}: reported once`);
+            assert.match(h.errors[0], /Could not start the session idle timer:/);
+        }
+    }
+
+    // 4. resume(): pre-entry/custom throws in prepare(), openPreparedWebSocket(), and _startIdleTimerForSession()
+    //    abandon sessionId, tear down new socket + old idleTimer, report once, and reject (or resolve if superseded).
+    for (const step of ["prepare", "open", "idle"]) {
+        for (const mode of ["getter-throw", "non-function", "delegate-then-throw", "getter-disconnect-throw"]) {
+            const h = makeHarness();
+            await h.api.connect();
+            const ws1 = h.createdWs[0];
+            ws1.readyState = h.FakeWS.OPEN;
+            assert.notEqual(h.api.idleTimer, null, "initial session armed idleTimer");
+            h.posts.length = 0;
+
+            const origPrepare = h.ctx.GeminiLiveAPI.prototype.prepare;
+            const origOpen = h.ctx.GeminiLiveAPI.prototype.openPreparedWebSocket;
+            const origIdle = h.ctx.GeminiLiveAPI.prototype._startIdleTimerForSession;
+            const prop =
+                step === "prepare"
+                    ? "prepare"
+                    : step === "open"
+                      ? "openPreparedWebSocket"
+                      : "_startIdleTimerForSession";
+            if (mode === "getter-throw") {
+                Object.defineProperty(h.api, prop, {
+                    configurable: true,
+                    get() {
+                        throw new Error(`resume ${step} getter boom`);
+                    },
+                });
+            } else if (mode === "non-function") {
+                h.api[prop] = null;
+            } else if (mode === "delegate-then-throw") {
+                if (step === "prepare") {
+                    h.api.prepare = async function (attempt) {
+                        const ok = await origPrepare.call(this, attempt);
+                        assert.equal(ok, true);
+                        throw new Error("resume post-prepare boom");
+                    };
+                } else if (step === "open") {
+                    h.api.openPreparedWebSocket = function (sid) {
+                        origOpen.call(this, sid);
+                        throw new Error("resume post-open boom");
+                    };
+                } else {
+                    h.api._startIdleTimerForSession = function (sid, opts) {
+                        origIdle.call(this, sid, opts);
+                        throw new Error("resume post-idle boom");
+                    };
+                }
+            } else {
+                Object.defineProperty(h.api, prop, {
+                    configurable: true,
+                    get() {
+                        h.api.disconnect();
+                        throw new Error(`resume superseded ${step} getter boom`);
+                    },
+                });
+            }
+
+            if (mode === "getter-disconnect-throw") {
+                await assert.doesNotReject(() => h.api.resume("h-1"), `resume ${step} ${mode}`);
+                assert.equal(h.errors.length, 0, `resume ${step} ${mode}: superseded error suppressed`);
+            } else {
+                await assert.rejects(() => h.api.resume("h-1"), `resume ${step} ${mode}`);
+                assert.equal(h.errors.length, 1, `resume ${step} ${mode}: error reported once`);
+            }
+            const disconnects = h.posts.filter((p) => p.body.command === "disconnect");
+            const expectedAbandon =
+                step === "prepare" && (mode === "getter-throw" || mode === "non-function" || mode === "getter-disconnect-throw")
+                    ? 0
+                    : 1;
+            assert.equal(disconnects.length, expectedAbandon, `resume ${step} ${mode}: abandon count`);
+            assert.equal(h.api.webSocket, null, `resume ${step} ${mode}: webSocket nulled`);
+            assert.equal(h.api.idleTimer, null, `resume ${step} ${mode}: idleTimer cleared`);
+            if (h.createdWs.length > 1) {
+                assert.equal(h.createdWs[1].readyState, h.FakeWS.CLOSED, `resume ${step} ${mode}: ws2 closed`);
+            }
+        }
+    }
+
+    // 5. Prototype prepare(), openPreparedWebSocket(), and _startIdleTimerForSession() throws
+    //    do not double-abandon or double-report through connect() or resume().
+    for (const entry of ["connect", "resume"]) {
+        const h = makeHarness();
+        if (entry === "resume") {
+            await h.api.connect();
+            h.createdWs[0].readyState = h.FakeWS.OPEN;
+            h.posts.length = 0;
+        }
+        h.api.setupWebSocketToService = () => {
+            throw new Error("proto open boom");
+        };
+        if (entry === "connect") {
+            await assert.doesNotReject(() => h.api.connect());
+        } else {
+            await assert.rejects(() => h.api.resume("h-1"), /proto open boom/);
+        }
+        assert.equal(h.posts.filter((p) => p.body.command === "disconnect").length, 1, `${entry}: abandoned once`);
+        assert.equal(h.errors.length, 1, `${entry}: reported once`);
+    }
+});
+
+test("connect() and resume() catch blocks skip duplicate prototype fallbacks after delegating overrides throw", async () => {
+    const makeHarness = () => {
+        const clearedTimeouts = [];
+        const domWrites = { "upload-speed": [], "download-speed": [] };
+        const makeEl = (id) => ({
+            set textContent(v) {
+                domWrites[id].push(v);
+            },
+            get textContent() {
+                return domWrites[id][domWrites[id].length - 1] || "";
+            },
+        });
+        const els = {
+            "upload-speed": makeEl("upload-speed"),
+            "download-speed": makeEl("download-speed"),
+        };
+        const posts = [];
+        class FakeWS {
+            constructor(url) {
+                this.url = url;
+                this.readyState = FakeWS.CONNECTING;
+                this.closedWith = [];
+            }
+            send() {}
+            close(code) {
+                this.closedWith.push(code);
+            }
+        }
+        FakeWS.CONNECTING = 0;
+        FakeWS.OPEN = 1;
+        FakeWS.CLOSING = 2;
+        FakeWS.CLOSED = 3;
+        const ctx = loadScript("gemini-live-api.js", ["GeminiLiveAPI"], {
+            WebSocket: FakeWS,
+            AbortController,
+            document: { getElementById: (id) => els[id] || null },
+            performance: { now: () => 1000 },
+            setTimeout: () => 1,
+            clearTimeout: (id) => clearedTimeouts.push(id),
+            setInterval: () => 2,
+            clearInterval: () => {},
+            fetch: async (url, init) => {
+                posts.push({ url, body: JSON.parse(init.body) });
+                return {
+                    ok: true,
+                    status: 200,
+                    headers: { get: () => "application/json" },
+                    json: async () => ({ ok: true }),
+                };
+            },
+            console: { log() {}, warn() {}, error() {} },
+        });
+        const api = new ctx.GeminiLiveAPI("ws://localhost:18731/ws", "/api/control", "/api/post_endpoint");
+        const errors = [];
+        api.onErrorMessage = (msg) => errors.push(msg);
+        return { ctx, api, FakeWS, clearedTimeouts, domWrites, posts, errors };
+    };
+
+    // 1. connect() catch: delegating-then-throwing cancelPrepare runs prototype once; non-delegating still falls back.
+    for (const delegates of [true, false]) {
+        const h = makeHarness();
+        const origCancel = h.ctx.GeminiLiveAPI.prototype.cancelPrepare;
+        let protoCancelCalls = 0;
+        h.ctx.GeminiLiveAPI.prototype.cancelPrepare = function (...args) {
+            protoCancelCalls++;
+            return origCancel.apply(this, args);
+        };
+        try {
+            let abortCalls = 0;
+            const ac = new AbortController();
+            ac.abort = () => {
+                abortCalls++;
+            };
+            h.api.prepareController = ac;
+            h.api.cancelPrepare = function () {
+                if (delegates) {
+                    origCancel.call(this);
+                }
+                throw new Error("cancelPrepare boom");
+            };
+            await h.api.connect();
+            assert.equal(protoCancelCalls, delegates ? 0 : 1, `connect cancelPrepare delegates=${delegates}: fallback count`);
+            assert.equal(abortCalls, 1, `connect cancelPrepare delegates=${delegates}: controller aborted once`);
+            assert.equal(h.errors.length, 1, `connect cancelPrepare delegates=${delegates}: error reported once`);
+        } finally {
+            h.ctx.GeminiLiveAPI.prototype.cancelPrepare = origCancel;
+        }
+    }
+
+    // 2. connect() catch: delegating-then-throwing _teardownSession on non-writable CONNECTING webSocket
+    //    does not double-close WebRTC or send duplicate abandonSession POSTs.
+    for (const delegates of [true, false]) {
+        const h = makeHarness();
+        h.api.transportMode = "webrtc";
+        let rtcCloseCalls = 0;
+        h.api.webRtcManager = {
+            close() {
+                rtcCloseCalls++;
+            },
+        };
+        const oldWs = new h.FakeWS("ws://localhost:18731/ws?session_id=s-old");
+        h.api.sessionId = "s-old";
+        Object.defineProperty(h.api, "webSocket", {
+            configurable: true,
+            value: oldWs,
+            writable: false,
+        });
+        const origTeardown = h.ctx.GeminiLiveAPI.prototype._teardownSession;
+        let protoTeardownCalls = 0;
+        h.ctx.GeminiLiveAPI.prototype._teardownSession = function (...args) {
+            protoTeardownCalls++;
+            return origTeardown.apply(this, args);
+        };
+        try {
+            h.api._teardownSession = function (opts) {
+                if (delegates) {
+                    origTeardown.call(this, opts);
+                }
+                throw new Error("_teardownSession boom");
+            };
+            await h.api.connect();
+            assert.equal(protoTeardownCalls, delegates ? 0 : 1, `connect teardown delegates=${delegates}: fallback count`);
+            assert.equal(rtcCloseCalls, 1, `connect teardown delegates=${delegates}: WebRTC closed once`);
+            assert.equal(
+                h.posts.filter((p) => p.body.command === "disconnect" && p.body.session_id === "s-old").length,
+                1,
+                `connect teardown delegates=${delegates}: single abandonSession POST`
+            );
+            assert.equal(h.errors.length, 1, `connect teardown delegates=${delegates}: error reported once`);
+        } finally {
+            h.ctx.GeminiLiveAPI.prototype._teardownSession = origTeardown;
+        }
+    }
+
+    // 3. resume() catch: delegating-then-throwing clearSetupTimer, stopUpdateBandwidthUsage, and cancelPrepare
+    //    skip duplicate prototype fallbacks, while non-delegating throws still fall back once.
+    for (const method of ["clearSetupTimer", "stopUpdateBandwidthUsage", "cancelPrepare"]) {
+        for (const delegates of [true, false]) {
+            const h = makeHarness();
+            h.api.setupTimer = 77;
+            let abortCalls = 0;
+            const ac = new AbortController();
+            ac.abort = () => {
+                abortCalls++;
+            };
+            h.api.prepareController = ac;
+            const origProto = h.ctx.GeminiLiveAPI.prototype[method];
+            let fallbackCalls = 0;
+            h.ctx.GeminiLiveAPI.prototype[method] = function (...args) {
+                fallbackCalls++;
+                return origProto.apply(this, args);
+            };
+            try {
+                h.api[method] = function (...args) {
+                    if (delegates) {
+                        origProto.apply(this, args);
+                    }
+                    throw new Error(`${method} boom`);
+                };
+                await assert.rejects(() => h.api.resume("h-1"), new RegExp(`${method} boom`));
+                assert.equal(fallbackCalls, delegates ? 0 : 1, `resume ${method} delegates=${delegates}: fallback count`);
+                assert.equal(h.clearedTimeouts.filter((id) => id === 77).length, 1, `resume ${method} delegates=${delegates}: setupTimer cleared once`);
+                assert.deepEqual(h.domWrites["upload-speed"], ["0.00"], `resume ${method} delegates=${delegates}: upload written once`);
+                assert.deepEqual(h.domWrites["download-speed"], ["0.00"], `resume ${method} delegates=${delegates}: download written once`);
+                assert.equal(abortCalls, 1, `resume ${method} delegates=${delegates}: controller aborted once`);
+                assert.equal(h.errors.length, 1, `resume ${method} delegates=${delegates}: error reported once`);
+            } finally {
+                h.ctx.GeminiLiveAPI.prototype[method] = origProto;
+            }
+        }
+    }
+});
