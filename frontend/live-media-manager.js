@@ -1717,7 +1717,11 @@ class LiveAudioOutputManager {
                     }
                 };
                 checkCurrent();
-                workletNode.connect(audioContext.destination);
+                const connectWorklet = /** @type {(destination: AudioNode) => AudioNode} */ (workletNode.connect);
+                checkCurrent();
+                const destination = audioContext.destination;
+                checkCurrent();
+                connectWorklet.call(workletNode, destination);
                 checkCurrent();
                 workletNodeAttempted = true;
                 this.workletNode = workletNode;
@@ -2997,7 +3001,17 @@ class LiveAudioInputManager {
             return;
         }
         try {
-            await audioContext.audioWorklet.addModule("/frontend/input-processor.js");
+            const audioWorklet = audioContext.audioWorklet;
+            if (isDisconnected()) {
+                releaseIfStillOwned();
+                return;
+            }
+            const addModule = audioWorklet.addModule;
+            if (isDisconnected()) {
+                releaseIfStillOwned();
+                return;
+            }
+            await addModule.call(audioWorklet, "/frontend/input-processor.js");
         } catch (error) {
             // Superseded: disconnectMicrophone() already released both, and
             // the fields may hold a newer connect's stream.
@@ -3082,7 +3096,12 @@ class LiveAudioInputManager {
                 return;
             }
             const maxBufferedSamples = (2 * intervalMs * MIC_SAMPLE_RATE) / 1000;
-            const source = audioContext.createMediaStreamSource(stream);
+            const createMediaStreamSource = audioContext.createMediaStreamSource;
+            if (isDisconnected()) {
+                releaseIfStillOwned();
+                return;
+            }
+            const source = createMediaStreamSource.call(audioContext, stream);
             if (isDisconnected()) {
                 releaseIfStillOwned();
                 return;
@@ -3197,7 +3216,16 @@ class LiveAudioInputManager {
             };
 
             // Connect the microphone source to the worklet.
-            source.connect(processor);
+            const connectSource = /** @type {(destination: AudioNode) => AudioNode} */ (source.connect);
+            if (isDisconnected()) {
+                releaseIfStillOwned();
+                return;
+            }
+            connectSource.call(source, processor);
+            if (isDisconnected()) {
+                releaseIfStillOwned();
+                return;
+            }
 
             onTrackEnded(audioTracks, () => {
                 if (!isDisconnected() && readTeardownField(() => this.stream) === stream && !isDisconnected()) {
@@ -6785,7 +6813,9 @@ class LiveVideoOutputManager {
             if (isRecordingSuperseded()) return;
         }
         try {
-            recordedChunks.push(chunk);
+            const pushChunk = recordedChunks.push;
+            if (isRecordingSuperseded()) return;
+            pushChunk.call(recordedChunks, chunk);
         } catch {
             if (isRecordingSuperseded()) return;
             const priorLen = readArrayLength(recordedChunks);
@@ -6868,7 +6898,9 @@ class LiveVideoOutputManager {
                 finishedRecordings = rawFinished;
             }
             try {
-                finishedRecordings.push(recording);
+                const pushRecording = finishedRecordings.push;
+                if (isFinishSuperseded()) return null;
+                pushRecording.call(finishedRecordings, recording);
             } catch {
                 if (isFinishSuperseded()) return null;
                 const priorLen = readArrayLength(finishedRecordings);

@@ -49994,3 +49994,446 @@ test("G3RtcWebRtcManager.initiateSession() and completeSession() re-check WeakMa
         }
     }
 });
+
+test("LiveAudioOutputManager._initializeAudioContext() and LiveAudioInputManager.connectMicrophone() re-check WeakMap ownership after audio-node method getters", async () => {
+    // 1. LiveAudioOutputManager._initializeAudioContext(): workletNode.connect and audioContext.destination getters
+    //    trigger close(), resume(), or replacement _initializeAudioContext().
+    for (const target of ["connect", "destination"]) {
+        for (const action of ["close", "resume", "replace"]) {
+            let mgr;
+            let ctxIndex = 0;
+            let nodeIndex = 0;
+            const createdContexts = [];
+            const createdNodes = [];
+            let reentered = false;
+            let staleConnectCalls = 0;
+            let replacementReady = null;
+
+            class FakeWorkletNode {
+                constructor() {
+                    this.idx = nodeIndex++;
+                    this.disconnected = 0;
+                    this.port = { postMessage() {} };
+                    createdNodes.push(this);
+                    if (target === "connect" && this.idx === 0) {
+                        Object.defineProperty(this, "connect", {
+                            configurable: true,
+                            get() {
+                                if (!reentered) {
+                                    reentered = true;
+                                    if (action === "close") mgr.close();
+                                    else if (action === "resume") mgr.resume();
+                                    else {
+                                        mgr.ready = null;
+                                        replacementReady = mgr._initializeAudioContext().ready;
+                                    }
+                                }
+                                return () => {
+                                    staleConnectCalls++;
+                                };
+                            },
+                        });
+                    }
+                }
+                connect() {}
+                disconnect() {
+                    this.disconnected++;
+                }
+            }
+            class FakeAudioContext {
+                constructor() {
+                    this.idx = ctxIndex++;
+                    this.state = "running";
+                    this.closed = 0;
+                    this.audioWorklet = { addModule: async () => {} };
+                    createdContexts.push(this);
+                    if (target === "destination" && this.idx === 0) {
+                        Object.defineProperty(this, "destination", {
+                            configurable: true,
+                            get() {
+                                if (!reentered) {
+                                    reentered = true;
+                                    if (action === "close") mgr.close();
+                                    else if (action === "resume") mgr.resume();
+                                    else {
+                                        mgr.ready = null;
+                                        replacementReady = mgr._initializeAudioContext().ready;
+                                    }
+                                }
+                                return {};
+                            },
+                        });
+                        // Intercept connect on node 0 to verify it isn't called after destination getter re-entered.
+                    } else {
+                        this.destination = {};
+                    }
+                }
+                close() {
+                    this.state = "closed";
+                    this.closed++;
+                    return Promise.resolve();
+                }
+                resume() {
+                    return Promise.resolve();
+                }
+            }
+            const origConnect = FakeWorkletNode.prototype.connect;
+            FakeWorkletNode.prototype.connect = function (...args) {
+                if (target === "destination" && this.idx === 0) {
+                    staleConnectCalls++;
+                }
+                return origConnect.apply(this, args);
+            };
+            const { LiveAudioOutputManager } = loadScript("live-media-manager.js", ["LiveAudioOutputManager"], {
+                AudioContext: FakeAudioContext,
+                AudioWorkletNode: FakeWorkletNode,
+                console: { log() {}, warn() {}, error() {} },
+            });
+            mgr = new LiveAudioOutputManager();
+            const { ready } = mgr._initializeAudioContext();
+            await assert.rejects(() => ready, /Audio player initialization superseded/);
+            assert.equal(reentered, true, `${target}/${action}: getter ran`);
+            assert.equal(staleConnectCalls, 0, `${target}/${action}: stale workletNode.connect not invoked`);
+            assert.equal(createdNodes[0].disconnected, 1, `${target}/${action}: stale workletNode disconnected once`);
+            assert.equal(createdContexts[0].closed, 1, `${target}/${action}: stale audioContext closed once`);
+            if (action === "replace") {
+                const replacementNode = await replacementReady;
+                assert.equal(createdNodes.length, 2);
+                assert.equal(replacementNode, createdNodes[1]);
+                assert.equal(createdNodes[1].disconnected, 0);
+                assert.equal(mgr.workletNode, createdNodes[1]);
+                assert.equal(mgr.audioContext, createdContexts[1]);
+            }
+        }
+    }
+
+    // 2. LiveAudioInputManager.connectMicrophone(): audioContext.audioWorklet, audioWorklet.addModule,
+    //    audioContext.createMediaStreamSource, and source.connect getters trigger disconnectMicrophone()
+    //    or a replacement connectMicrophone().
+    for (const target of ["audioWorklet", "addModule", "createMediaStreamSource", "sourceConnect"]) {
+        for (const action of ["disconnect", "replace"]) {
+            let mgr;
+            let ctxIndex = 0;
+            let streamIndex = 0;
+            let procIndex = 0;
+            let nextIntervalId = 1;
+            const createdContexts = [];
+            const createdStreams = [];
+            const createdProcessors = [];
+            const activeIntervals = new Set();
+            let reentered = false;
+            let staleCalls = 0;
+            let replacementPromise = null;
+
+            const triggerAction = () => {
+                if (!reentered) {
+                    reentered = true;
+                    if (action === "disconnect") mgr.disconnectMicrophone();
+                    else replacementPromise = mgr.connectMicrophone();
+                }
+            };
+
+            class FakeAudioContext {
+                constructor() {
+                    this.idx = ctxIndex++;
+                    this.state = "running";
+                    this.closed = 0;
+                    createdContexts.push(this);
+
+                    const workletObj = {};
+                    if (target === "addModule" && this.idx === 0) {
+                        Object.defineProperty(workletObj, "addModule", {
+                            configurable: true,
+                            get() {
+                                triggerAction();
+                                return async () => {
+                                    staleCalls++;
+                                };
+                            },
+                        });
+                    } else {
+                        workletObj.addModule = async () => {
+                            if (target === "audioWorklet" && this.idx === 0) staleCalls++;
+                        };
+                    }
+
+                    if (target === "audioWorklet" && this.idx === 0) {
+                        Object.defineProperty(this, "audioWorklet", {
+                            configurable: true,
+                            get() {
+                                triggerAction();
+                                return workletObj;
+                            },
+                        });
+                    } else {
+                        this.audioWorklet = workletObj;
+                    }
+
+                    if (target === "createMediaStreamSource" && this.idx === 0) {
+                        Object.defineProperty(this, "createMediaStreamSource", {
+                            configurable: true,
+                            get() {
+                                triggerAction();
+                                return () => {
+                                    staleCalls++;
+                                    return { connect() {} };
+                                };
+                            },
+                        });
+                    }
+                }
+                createMediaStreamSource() {
+                    const isFirst = this.idx === 0;
+                    const src = {};
+                    if (target === "sourceConnect" && isFirst) {
+                        Object.defineProperty(src, "connect", {
+                            configurable: true,
+                            get() {
+                                triggerAction();
+                                return () => {
+                                    staleCalls++;
+                                };
+                            },
+                        });
+                    } else {
+                        src.connect = () => {};
+                    }
+                    return src;
+                }
+                close() {
+                    this.state = "closed";
+                    this.closed++;
+                    return Promise.resolve();
+                }
+            }
+            class FakeWorkletNode {
+                constructor() {
+                    this.idx = procIndex++;
+                    this.disconnected = 0;
+                    this.port = { onmessage: null };
+                    createdProcessors.push(this);
+                }
+                disconnect() {
+                    this.disconnected++;
+                }
+            }
+            const { LiveAudioInputManager } = loadScript("live-media-manager.js", ["LiveAudioInputManager"], {
+                AudioContext: FakeAudioContext,
+                AudioWorkletNode: FakeWorkletNode,
+                navigator: {
+                    mediaDevices: {
+                        getUserMedia: async () => {
+                            const idx = streamIndex++;
+                            const track = {
+                                idx,
+                                readyState: "live",
+                                stopped: 0,
+                                stop() {
+                                    this.stopped++;
+                                    this.readyState = "ended";
+                                },
+                                addEventListener() {},
+                            };
+                            const stream = {
+                                idx,
+                                track,
+                                getAudioTracks: () => [track],
+                                getTracks: () => [track],
+                            };
+                            createdStreams.push(stream);
+                            return stream;
+                        },
+                    },
+                },
+                setInterval: () => {
+                    const id = nextIntervalId++;
+                    activeIntervals.add(id);
+                    return id;
+                },
+                clearInterval: (id) => {
+                    activeIntervals.delete(id);
+                },
+                console: { log() {}, warn() {}, error() {} },
+            });
+            mgr = new LiveAudioInputManager();
+            await mgr.connectMicrophone();
+            assert.equal(reentered, true, `${target}/${action}: getter ran`);
+            assert.equal(staleCalls, 0, `${target}/${action}: stale method not invoked`);
+            assert.equal(createdContexts[0].closed, 1, `${target}/${action}: stale context closed once`);
+            assert.equal(createdStreams[0].track.stopped, 1, `${target}/${action}: stale track stopped once`);
+            if (target === "sourceConnect") {
+                assert.equal(createdProcessors[0].disconnected, 1, `${target}/${action}: stale processor disconnected`);
+            }
+            if (action === "disconnect") {
+                assert.equal(activeIntervals.size, 0, `${target}/disconnect: no interval left armed`);
+                assert.equal(mgr.audioContext, null);
+                assert.equal(mgr.stream, null);
+                assert.equal(mgr.processor, null);
+            } else {
+                await replacementPromise;
+                assert.equal(createdContexts.length, 2, `${target}/replace: replacement connect ran`);
+                assert.equal(createdContexts[1].closed, 0, `${target}/replace: replacement context intact`);
+                assert.equal(createdStreams[1].track.stopped, 0, `${target}/replace: replacement track intact`);
+                assert.equal(mgr.audioContext, createdContexts[1]);
+                assert.equal(mgr.stream, createdStreams[1]);
+                assert.equal(activeIntervals.size, 1, `${target}/replace: only replacement interval armed`);
+                mgr.disconnectMicrophone();
+            }
+        }
+    }
+});
+
+test("LiveVideoOutputManager.recordChunk() and _finishRecording() re-check WeakMap ownership after array push getters", () => {
+    class FakeBlob {
+        constructor(parts, opts) {
+            this.parts = Array.from(parts);
+            this.type = opts && opts.type;
+        }
+    }
+    const createEnv = () =>
+        loadScript("live-media-manager.js", ["LiveVideoOutputManager"], {
+            Blob: FakeBlob,
+            MediaSource: class FakeMediaSource {
+                constructor() {
+                    this.readyState = "open";
+                }
+                addEventListener() {}
+            },
+            URL: {
+                createObjectURL: () => "blob:fake-url",
+                revokeObjectURL() {},
+            },
+            console: { log() {}, warn() {}, error() {} },
+        });
+
+    // 1. recordChunk(): recordedChunks.push getter triggers resetPlayer(), clearRecordedChunks(),
+    //    initMediaSource(), _finishRecording(), or nested recordChunk().
+    for (const action of ["reset", "clear", "init", "finish", "nestedRecord"]) {
+        const { LiveVideoOutputManager } = createEnv();
+        const vid = new LiveVideoOutputManager();
+        let reentered = false;
+        let stalePushCalls = 0;
+        const arr = [];
+        Object.defineProperty(arr, "push", {
+            configurable: true,
+            get() {
+                if (!reentered) {
+                    reentered = true;
+                    if (action === "reset") vid.resetPlayer();
+                    else if (action === "clear") vid.clearRecordedChunks();
+                    else if (action === "init") vid.initMediaSource();
+                    else if (action === "finish") vid._finishRecording();
+                    else vid.recordChunk(new ArrayBuffer(12));
+                    return function (...args) {
+                        stalePushCalls++;
+                        return Array.prototype.push.apply(this, args);
+                    };
+                }
+                return Array.prototype.push;
+            },
+        });
+        vid.recordedChunks = arr;
+        vid.recordChunk(new ArrayBuffer(8));
+        assert.equal(reentered, true, `recordChunk/${action}: push getter ran`);
+        assert.equal(stalePushCalls, 0, `recordChunk/${action}: stale push not invoked`);
+        if (action === "nestedRecord") {
+            assert.equal(vid.recordedBytes, 12, "recordChunk/nestedRecord: outer call did not clobber nested recordedBytes");
+            assert.equal(arr.length, 1, "recordChunk/nestedRecord: only nested chunk recorded");
+        } else {
+            assert.equal(arr.length, 0, `recordChunk/${action}: stale array untouched`);
+            assert.equal(vid.recordedBytes, 0, `recordChunk/${action}: recordedBytes not incremented by stale call`);
+        }
+    }
+
+    // 1b. recordChunk(): throwing recordedChunks.push getter after resetPlayer() skips catch-path fallback write.
+    {
+        const { LiveVideoOutputManager } = createEnv();
+        const vid = new LiveVideoOutputManager();
+        let reentered = false;
+        const arr = [];
+        Object.defineProperty(arr, "push", {
+            configurable: true,
+            get() {
+                if (!reentered) {
+                    reentered = true;
+                    vid.resetPlayer();
+                    throw new Error("push getter boom after reset");
+                }
+                return Array.prototype.push;
+            },
+        });
+        vid.recordedChunks = arr;
+        assert.doesNotThrow(() => vid.recordChunk(new ArrayBuffer(8)));
+        assert.equal(reentered, true);
+        assert.equal(vid.recordedChunks.length, 0);
+        assert.equal(vid.recordedBytes, 0);
+    }
+
+    // 2. _finishRecording(): finishedRecordings.push getter triggers clearRecordedChunks(),
+    //    resetPlayer(), initMediaSource(), or nested _finishRecording().
+    for (const action of ["clear", "reset", "init", "nestedFinish"]) {
+        const { LiveVideoOutputManager } = createEnv();
+        const vid = new LiveVideoOutputManager();
+        let reentered = false;
+        let stalePushCalls = 0;
+        const finished = [];
+        Object.defineProperty(finished, "push", {
+            configurable: true,
+            get() {
+                if (!reentered) {
+                    reentered = true;
+                    if (action === "clear") vid.clearRecordedChunks();
+                    else if (action === "reset") vid.resetPlayer();
+                    else if (action === "init") vid.initMediaSource();
+                    else {
+                        vid.recordedChunks = [new ArrayBuffer(16)];
+                        vid._finishRecording();
+                    }
+                    return function (...args) {
+                        stalePushCalls++;
+                        return Array.prototype.push.apply(this, args);
+                    };
+                }
+                return Array.prototype.push;
+            },
+        });
+        vid.recordedChunks = [new ArrayBuffer(8)];
+        vid.finishedRecordings = finished;
+        const result = vid._finishRecording();
+        assert.equal(reentered, true, `_finishRecording/${action}: push getter ran`);
+        assert.equal(stalePushCalls, 0, `_finishRecording/${action}: stale push not invoked`);
+        assert.equal(result, null, `_finishRecording/${action}: superseded call returns null`);
+        if (action === "nestedFinish") {
+            assert.equal(finished.length, 1, "_finishRecording/nestedFinish: only nested recording pushed");
+            assert.equal(finished[0].parts[0].byteLength, 16);
+        } else {
+            assert.equal(finished.length, 0, `_finishRecording/${action}: stale array untouched`);
+            assert.equal(vid.finishedRecordings.length, 0, `_finishRecording/${action}: finishedRecordings stays empty`);
+        }
+    }
+
+    // 2b. _finishRecording(): throwing finishedRecordings.push getter after clearRecordedChunks() skips catch-path write.
+    {
+        const { LiveVideoOutputManager } = createEnv();
+        const vid = new LiveVideoOutputManager();
+        let reentered = false;
+        const finished = [];
+        Object.defineProperty(finished, "push", {
+            configurable: true,
+            get() {
+                if (!reentered) {
+                    reentered = true;
+                    vid.clearRecordedChunks();
+                    throw new Error("finished push getter boom after clear");
+                }
+                return Array.prototype.push;
+            },
+        });
+        vid.recordedChunks = [new ArrayBuffer(8)];
+        vid.finishedRecordings = finished;
+        const result = vid._finishRecording();
+        assert.equal(reentered, true);
+        assert.equal(result, null);
+        assert.equal(vid.finishedRecordings.length, 0);
+    }
+});
