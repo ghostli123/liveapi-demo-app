@@ -964,6 +964,38 @@ const bandwidthStopCounts = new WeakMap();
 const bandwidthArmCounts = new WeakMap();
 
 /**
+ * Counts `bandwidthText` updates via `GeminiLiveAPI.prototype._setBandwidthText()`
+ * per instance so `runGeminiTeardownMethodIf()` does not duplicate a DOM write
+ * when a `_setBandwidthText` override delegates to the prototype and then throws.
+ * @type {WeakMap<object, number>}
+ */
+const bandwidthTextCounts = new WeakMap();
+
+/**
+ * Counts `GeminiLiveAPI.prototype.abandonSession()` runs per instance so
+ * `runGeminiTeardownMethodIf()` does not send a duplicate disconnect POST when
+ * an `abandonSession` override delegates to the prototype and then throws.
+ * @type {WeakMap<object, number>}
+ */
+const abandonSessionCounts = new WeakMap();
+
+/**
+ * Counts `GeminiLiveAPI.prototype._reportError()` runs per instance so
+ * `runGeminiTeardownMethodIf()` does not double-report when a `_reportError`
+ * override delegates to the prototype and then throws.
+ * @type {WeakMap<object, number>}
+ */
+const reportErrorCounts = new WeakMap();
+
+/**
+ * Counts `GeminiLiveAPI.prototype._reportIdleTimeout()` runs per instance so
+ * `runGeminiTeardownMethodIf()` does not double-report when a
+ * `_reportIdleTimeout` override delegates to the prototype and then throws.
+ * @type {WeakMap<object, number>}
+ */
+const reportIdleTimeoutCounts = new WeakMap();
+
+/**
  * Monotonic generation counter and active per-ID / per-element ownership maps
  * for `_setBandwidthText()`, so a stale outer DOM lookup never overwrites a
  * newer re-entrant write to the same ID or element.
@@ -1315,13 +1347,34 @@ const GEMINI_TEARDOWN_COUNTER_MAPS = {
     _teardownSession: sessionTeardownCounts,
     _teardownSessionQuietly: sessionTeardownCounts,
     disconnect: sessionTeardownCounts,
+    abandonSession: abandonSessionCounts,
+    _reportError: reportErrorCounts,
+    _reportIdleTimeout: reportIdleTimeoutCounts,
+    _setBandwidthText: bandwidthTextCounts,
+};
+
+/** @type {Partial<Record<string, WeakMap<object, number>>>} */
+const GEMINI_TEARDOWN_DELEGATION_COUNTER_MAPS = {
+    clearSetupTimer: setupTimerClearCounts,
+    clearIdleTimer: idleTimerClearCounts,
+    stopUpdateBandwidthUsage: bandwidthStopCounts,
+    cancelPrepare: cancelPrepareCounts,
+    _closeWebRtcManager: webRtcCloseCounts,
+    _teardownSession: sessionTeardownCounts,
+    _teardownSessionQuietly: sessionTeardownCounts,
+    disconnect: disconnectCounts,
+    abandonSession: abandonSessionCounts,
+    _reportError: reportErrorCounts,
+    _reportIdleTimeout: reportIdleTimeoutCounts,
+    _setBandwidthText: bandwidthTextCounts,
 };
 
 /**
  * Invokes a teardown or bandwidth helper on `instance` while `shouldRun()`
  * remains true, falling back to the prototype implementation if the property
  * has a throwing getter, is not a function, or throws, unless `shouldRun()`
- * flipped false during the lookup or call.
+ * flipped false or the override already delegated to the prototype during the
+ * lookup or call.
  * @param {GeminiLiveAPI} instance
  * @param {"clearSetupTimer" | "stopUpdateBandwidthUsage" | "clearIdleTimer" | "_closeWebRtcManager" | "cancelPrepare" | "_setBandwidthText" | "_teardownSession" | "_teardownSessionQuietly" | "disconnect" | "abandonSession" | "_reportError" | "_reportIdleTimeout"} methodName
  * @param {(() => boolean) | null} shouldRun
@@ -1335,6 +1388,15 @@ function runGeminiTeardownMethodIf(instance, methodName, shouldRun, ...args) {
     const beforeCount = counterMap ? getApiCounter(counterMap, instance) : 0;
     const beforeDisconnectCount =
         methodName === "disconnect" ? getApiCounter(disconnectCounts, instance) : 0;
+    const delegationCounterMap = GEMINI_TEARDOWN_DELEGATION_COUNTER_MAPS[methodName];
+    const beforeDelegationCount =
+        delegationCounterMap === counterMap
+            ? beforeCount
+            : delegationCounterMap === disconnectCounts
+              ? beforeDisconnectCount
+              : delegationCounterMap
+                ? getApiCounter(delegationCounterMap, instance)
+                : 0;
     /** @type {unknown} */
     let called = null;
     try {
@@ -1362,6 +1424,12 @@ function runGeminiTeardownMethodIf(instance, methodName, shouldRun, ...args) {
         return ok;
     } catch {
         if (shouldRun && !shouldRun()) return false;
+        if (
+            delegationCounterMap &&
+            getApiCounter(delegationCounterMap, instance) !== beforeDelegationCount
+        ) {
+            return false;
+        }
         if (called !== fallback) {
             return runGeminiTeardownFallback(instance, methodName, ...args);
         }
@@ -2069,6 +2137,7 @@ class GeminiLiveAPI {
      * @param {string} sessionId
      */
     abandonSession(sessionId) {
+        bumpApiCounter(abandonSessionCounts, this);
         markAbandonedSession(this, sessionId);
         try {
             const controlUrl = this.controlUrl;
@@ -2388,6 +2457,7 @@ class GeminiLiveAPI {
      * @param {string} message
      */
     _reportError(message) {
+        bumpApiCounter(reportErrorCounts, this);
         const startBefore = getApiCounter(sessionStartCounts, this);
         const teardownBefore = getApiCounter(sessionTeardownCounts, this);
         const disconnectBefore = getApiCounter(disconnectCounts, this);
@@ -2413,6 +2483,7 @@ class GeminiLiveAPI {
      * @param {string} message
      */
     _reportIdleTimeout(message) {
+        bumpApiCounter(reportIdleTimeoutCounts, this);
         const startBefore = getApiCounter(sessionStartCounts, this);
         const teardownBefore = getApiCounter(sessionTeardownCounts, this);
         const disconnectBefore = getApiCounter(disconnectCounts, this);
@@ -2476,8 +2547,16 @@ class GeminiLiveAPI {
             // Don't abandon if a replacement setupWebSocketToService() took over the same sessionId.
             const wsSetupChanged =
                 getApiCounter(setupWsAttemptCounts, this) !== getExpectedSetupWsCount();
-            if (wsSetupChanged && readErrorProp(this, "sessionId") === sessionId) {
-                return false;
+            if (wsSetupChanged) {
+                const currentSessionId = readErrorProp(this, "sessionId");
+                if (
+                    openRecord.abandoned ||
+                    openRecord.teardownHandledWs ||
+                    getApiCounter(wsCloseCounts, this) !== wsCloseBefore ||
+                    currentSessionId === sessionId
+                ) {
+                    return false;
+                }
             }
             return true;
         };
@@ -4906,6 +4985,7 @@ class GeminiLiveAPI {
      * @param {string} text
      */
     _setBandwidthText(id, text) {
+        bumpApiCounter(bandwidthTextCounts, this);
         const stopBefore = getApiCounter(bandwidthStopCounts, this);
         const armBefore = getApiCounter(bandwidthArmCounts, this);
         const setupWsBefore = getApiCounter(setupWsAttemptCounts, this);
@@ -5048,7 +5128,8 @@ class GeminiLiveAPI {
                         if (isSuperseded()) {
                             if (
                                 getApiCounter(bandwidthArmCounts, this) === armSeq &&
-                                readErrorProp(this, "history") === nextHistory
+                                readErrorProp(this, "history") === nextHistory &&
+                                getApiCounter(bandwidthArmCounts, this) === armSeq
                             ) {
                                 try {
                                     this.history = [];

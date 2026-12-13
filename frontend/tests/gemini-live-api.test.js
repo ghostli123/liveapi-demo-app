@@ -26528,3 +26528,322 @@ test("setupWebSocketToService() and updateBandwidthUsage() re-check WeakMap owne
         assert.ok(!clearedIntervals.includes(replacementInt), `bandwidth (${scenario}): replacement untouched`);
     }
 });
+
+test("updateBandwidthUsage() history rollback and openPreparedWebSocket() shouldAbandonSupersededSession() re-check WeakMap ownership after field reads", () => {
+    // 1. updateBandwidthUsage() tick history rollback: re-entrant updateBandwidthUsage()
+    //    inside this.history getter during superseded rollback preserves replacement history,
+    //    while a non-reentrant superseded rollback still resets stale history to [].
+    for (const scenario of ["reenter-replacement", "non-reentrant-reset"]) {
+        const tickFns = [];
+        let nextInt = 10;
+        const { GeminiLiveAPI } = loadScript("gemini-live-api.js", ["GeminiLiveAPI"], {
+            console: { log() {}, warn() {}, error() {} },
+            setInterval: (fn) => {
+                tickFns.push(fn);
+                return ++nextInt;
+            },
+            clearInterval: () => {},
+        });
+        const api = new GeminiLiveAPI("ws://localhost:18731/ws", "/api/control", "/api/post_endpoint");
+        let slot = Object.freeze([]); // force fallback nextHistory write path
+        let firstNextHistory = null;
+        let replacementHistory = null;
+        let triggerRollback = false;
+        let reentered = false;
+        Object.defineProperty(api, "history", {
+            configurable: true,
+            get() {
+                if (triggerRollback && scenario === "reenter-replacement" && !reentered) {
+                    reentered = true;
+                    api.updateBandwidthUsage();
+                    slot = [{ uploadKbps: 9, downloadKbps: 9, totalKbps: 18 }];
+                    replacementHistory = slot;
+                    return firstNextHistory;
+                }
+                return slot;
+            },
+            set(v) {
+                if (firstNextHistory === null && Array.isArray(v) && v.length === 1) {
+                    firstNextHistory = v;
+                    slot = v;
+                    api.stopUpdateBandwidthUsage(); // triggers isSuperseded() without bumping armSeq
+                    slot = v;
+                    triggerRollback = true;
+                    return;
+                }
+                slot = v;
+            },
+        });
+        api.updateBandwidthUsage();
+        tickFns[0]();
+        if (scenario === "reenter-replacement") {
+            assert.equal(reentered, true, "history rollback: reentered");
+            assert.notEqual(replacementHistory, null, "history rollback: replacement created");
+            assert.equal(slot, replacementHistory, "history rollback: replacement history preserved");
+        } else {
+            assert.deepEqual(
+                JSON.parse(JSON.stringify(slot)),
+                [],
+                "history rollback: non-reentrant superseded history still cleared"
+            );
+        }
+    }
+
+    // 2. openPreparedWebSocket() shouldAbandonSupersededSession(): re-entrant abandonSession(),
+    //    _teardownSession(), or webSocket.onclose inside this.sessionId getter stops double-abandon,
+    //    while a non-reentrant different sessionId still abandons once.
+    for (const scenario of ["reenter-abandon", "reenter-teardown", "reenter-ws-close", "different-sid"]) {
+        const sockets = [];
+        class FakeWS {
+            constructor() {
+                this.readyState = 1;
+                this.onclose = null;
+                sockets.push(this);
+            }
+            send() {}
+            close() {}
+        }
+        FakeWS.CONNECTING = 0;
+        FakeWS.OPEN = 1;
+        FakeWS.CLOSED = 3;
+        const { GeminiLiveAPI } = loadScript("gemini-live-api.js", ["GeminiLiveAPI"], {
+            console: { log() {}, warn() {}, error() {} },
+            WebSocket: FakeWS,
+            setTimeout: () => 1,
+            clearTimeout: () => {},
+            setInterval: () => 2,
+            clearInterval: () => {},
+        });
+        const api = new GeminiLiveAPI("ws://localhost:18731/ws", "/api/control", "/api/post_endpoint");
+        api.sendInitialSetupMessages = () => Promise.resolve();
+        const abandoned = [];
+        api.abandonSession = function (sid) {
+            abandoned.push(sid);
+            return GeminiLiveAPI.prototype.abandonSession.call(this, sid);
+        };
+        api.sendPostRequest = () => Promise.resolve({});
+        let sessionIdSlot = "s-orig";
+        let reentered = false;
+        let triggerGetter = false;
+        Object.defineProperty(api, "sessionId", {
+            configurable: true,
+            get() {
+                if (triggerGetter && !reentered) {
+                    reentered = true;
+                    if (scenario === "reenter-abandon") {
+                        api.abandonSession("s-orig");
+                    } else if (scenario === "reenter-teardown") {
+                        api._teardownSession({ abandonConnecting: false });
+                    } else if (scenario === "reenter-ws-close") {
+                        sockets[0].onopen();
+                        sockets[0].onclose({ code: 1000, reason: "" });
+                    }
+                    return "s-other";
+                }
+                return sessionIdSlot;
+            },
+            set(v) {
+                sessionIdSlot = v;
+            },
+        });
+        const origSetup = GeminiLiveAPI.prototype.setupWebSocketToService;
+        Object.defineProperty(api, "setupWebSocketToService", {
+            configurable: true,
+            get() {
+                if (!triggerGetter) {
+                    origSetup.call(api);
+                    triggerGetter = true;
+                }
+                return origSetup;
+            },
+        });
+        api.openPreparedWebSocket("s-orig");
+        assert.equal(reentered, true, `shouldAbandon (${scenario}): getter ran`);
+        if (scenario === "reenter-abandon") {
+            assert.deepEqual(abandoned, ["s-orig"], "reenter-abandon: abandoned once, not twice");
+        } else if (scenario === "reenter-teardown" || scenario === "reenter-ws-close") {
+            assert.deepEqual(abandoned, [], `${scenario}: skipped redundant abandon`);
+        } else {
+            assert.deepEqual(abandoned, ["s-orig"], "different-sid: superseded session still abandoned once");
+        }
+    }
+});
+
+test("runGeminiTeardownMethodIf() skips duplicate prototype fallbacks after delegating abandonSession, _reportError, _reportIdleTimeout, and _setBandwidthText overrides throw", async () => {
+    const baseGlobals = (extra = {}) => ({
+        console: { log() {}, warn() {}, error() {} },
+        performance: { now: () => 1000 },
+        AbortController,
+        setTimeout: () => 1,
+        clearTimeout: () => {},
+        setInterval: () => 2,
+        clearInterval: () => {},
+        ...extra,
+    });
+
+    // 1. abandonSession: throwing override/getter that already delegated to prototype sends
+    //    only one disconnect POST, while throwing without delegating still falls back.
+    for (const mode of ["override-delegate-throw", "getter-delegate-throw", "override-throw-no-delegate"]) {
+        const { GeminiLiveAPI } = loadScript("gemini-live-api.js", ["GeminiLiveAPI"], baseGlobals());
+        const api = new GeminiLiveAPI("ws://localhost:18731/ws", "/api/control", "/api/post_endpoint");
+        const posts = [];
+        api.sendPostRequest = (_url, body) => {
+            posts.push(body);
+            return Promise.resolve({});
+        };
+        if (mode === "override-delegate-throw") {
+            api.abandonSession = function (sid) {
+                GeminiLiveAPI.prototype.abandonSession.call(this, sid);
+                throw new Error("abandonSession post-delegate boom");
+            };
+        } else if (mode === "getter-delegate-throw") {
+            let delegated = false;
+            Object.defineProperty(api, "abandonSession", {
+                configurable: true,
+                get() {
+                    if (!delegated) {
+                        delegated = true;
+                        GeminiLiveAPI.prototype.abandonSession.call(this, api.sessionId || "s-getter");
+                    }
+                    throw new Error("abandonSession getter boom");
+                },
+            });
+        } else {
+            api.abandonSession = () => {
+                throw new Error("abandonSession pre-delegate boom");
+            };
+        }
+        api.initBackendService = async () => {
+            api.disconnect();
+            return { project_id: "p" };
+        };
+        await api.prepare(api.connectAttempt);
+        const disconnectPosts = posts.filter((p) => p && p.command === "disconnect");
+        assert.equal(disconnectPosts.length, 1, `abandonSession (${mode}): exactly 1 disconnect POST`);
+    }
+
+    // 2. _reportError: throwing override/getter that already delegated to prototype notifies
+    //    onErrorMessage once, while throwing without delegating still falls back.
+    for (const mode of ["override-delegate-throw", "getter-delegate-throw", "override-throw-no-delegate"]) {
+        const { GeminiLiveAPI } = loadScript("gemini-live-api.js", ["GeminiLiveAPI"], baseGlobals());
+        const api = new GeminiLiveAPI("ws://localhost:18731/ws", "/api/control", "/api/post_endpoint");
+        const errors = [];
+        api.onErrorMessage = (msg) => errors.push(msg);
+        if (mode === "override-delegate-throw") {
+            api._reportError = function (msg) {
+                GeminiLiveAPI.prototype._reportError.call(this, msg);
+                throw new Error("_reportError post-delegate boom");
+            };
+        } else if (mode === "getter-delegate-throw") {
+            Object.defineProperty(api, "_reportError", {
+                configurable: true,
+                get() {
+                    GeminiLiveAPI.prototype._reportError.call(this, "from-getter");
+                    throw new Error("_reportError getter boom");
+                },
+            });
+        } else {
+            api._reportError = () => {
+                throw new Error("_reportError pre-delegate boom");
+            };
+        }
+        api.initBackendService = () => Promise.reject(new Error("boom"));
+        await api.prepare(api.connectAttempt).catch(() => {});
+        assert.equal(errors.length, 1, `_reportError (${mode}): onErrorMessage fired once`);
+    }
+
+    // 3. _reportIdleTimeout: throwing override/getter that already delegated to prototype
+    //    notifies onIdleTimeout once, while throwing without delegating still falls back.
+    for (const mode of ["override-delegate-throw", "getter-delegate-throw", "override-throw-no-delegate"]) {
+        let now = 1000;
+        const timers = [];
+        const { GeminiLiveAPI } = loadScript(
+            "gemini-live-api.js",
+            ["GeminiLiveAPI"],
+            baseGlobals({
+                performance: { now: () => now },
+                setTimeout: (fn) => {
+                    timers.push(fn);
+                    return timers.length;
+                },
+                clearTimeout: () => {},
+            })
+        );
+        const api = new GeminiLiveAPI("ws://localhost:18731/ws", "/api/control", "/api/post_endpoint");
+        api.idleTimeoutMs = 5000;
+        const timeouts = [];
+        api.onIdleTimeout = (msg) => timeouts.push(msg);
+        if (mode === "override-delegate-throw") {
+            api._reportIdleTimeout = function (msg) {
+                GeminiLiveAPI.prototype._reportIdleTimeout.call(this, msg);
+                throw new Error("_reportIdleTimeout post-delegate boom");
+            };
+        } else if (mode === "getter-delegate-throw") {
+            Object.defineProperty(api, "_reportIdleTimeout", {
+                configurable: true,
+                get() {
+                    GeminiLiveAPI.prototype._reportIdleTimeout.call(this, "idle-from-getter");
+                    throw new Error("_reportIdleTimeout getter boom");
+                },
+            });
+        } else {
+            api._reportIdleTimeout = () => {
+                throw new Error("_reportIdleTimeout pre-delegate boom");
+            };
+        }
+        api.startIdleTimer();
+        now = 7000;
+        timers[0]();
+        assert.equal(timeouts.length, 1, `_reportIdleTimeout (${mode}): onIdleTimeout fired once`);
+    }
+
+    // 4. _setBandwidthText: throwing override/getter that already delegated to prototype
+    //    writes DOM textContent once per readout, while throwing without delegating still falls back.
+    for (const mode of ["override-delegate-throw", "getter-delegate-throw", "override-throw-no-delegate"]) {
+        const writes = { "upload-speed": [], "download-speed": [] };
+        const makeEl = (id) => ({
+            set textContent(v) {
+                writes[id].push(v);
+            },
+            get textContent() {
+                return writes[id][writes[id].length - 1] || "";
+            },
+        });
+        const els = {
+            "upload-speed": makeEl("upload-speed"),
+            "download-speed": makeEl("download-speed"),
+        };
+        const { GeminiLiveAPI } = loadScript(
+            "gemini-live-api.js",
+            ["GeminiLiveAPI"],
+            baseGlobals({
+                document: { getElementById: (id) => els[id] || null },
+            })
+        );
+        const api = new GeminiLiveAPI("ws://localhost:18731/ws", "/api/control", "/api/post_endpoint");
+        if (mode === "override-delegate-throw") {
+            api._setBandwidthText = function (id, text) {
+                GeminiLiveAPI.prototype._setBandwidthText.call(this, id, text);
+                throw new Error("_setBandwidthText post-delegate boom");
+            };
+        } else if (mode === "getter-delegate-throw") {
+            let getterCalls = 0;
+            Object.defineProperty(api, "_setBandwidthText", {
+                configurable: true,
+                get() {
+                    getterCalls++;
+                    const targetId = getterCalls === 1 ? "upload-speed" : "download-speed";
+                    GeminiLiveAPI.prototype._setBandwidthText.call(this, targetId, "0.00");
+                    throw new Error("_setBandwidthText getter boom");
+                },
+            });
+        } else {
+            api._setBandwidthText = () => {
+                throw new Error("_setBandwidthText pre-delegate boom");
+            };
+        }
+        api.stopUpdateBandwidthUsage();
+        assert.deepEqual(writes["upload-speed"], ["0.00"], `_setBandwidthText (${mode}): upload written once`);
+        assert.deepEqual(writes["download-speed"], ["0.00"], `_setBandwidthText (${mode}): download written once`);
+    }
+});
