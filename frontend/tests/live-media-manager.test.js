@@ -42588,3 +42588,448 @@ test("runAudioOutputMethod() and runVideoOutputMethod() re-check lifecycle owner
         assert.equal(clearCalls, 0);
     }
 });
+
+test("G3RtcWebRtcManager startMicrophone, attachVideoStream, and completeSession connectTimer preserve replacement fields on re-entrant clearOwnedMediaField reads", async () => {
+    // 1a. startMicrophone(): micStream getter re-entering startMicrophone() in onTrackEnded catch,
+    //     releaseIfStillOwned(), micGeneration catch, and _replaceTrack catch preserves replacement micStream.
+    {
+        for (const mode of ["onTrackEndedCatch", "releaseIfStillOwned", "micGenCatch", "replaceTrackCatch"]) {
+            let gumCalls = 0;
+            let resolveSecond = null;
+            let stopCount1 = 0;
+            let stopCount2 = 0;
+            const makeTrack = (onStop, throwOnAdd = false) => ({
+                kind: "audio",
+                readyState: "live",
+                stop() {
+                    onStop();
+                },
+                addEventListener() {
+                    if (throwOnAdd) throw new Error("addEventListener boom");
+                },
+            });
+            const track1 = makeTrack(() => {
+                stopCount1++;
+            }, mode === "onTrackEndedCatch");
+            const track2 = makeTrack(() => {
+                stopCount2++;
+            }, false);
+            const stream1 = { id: 1, getTracks: () => [track1], getAudioTracks: () => [track1] };
+            const stream2 = { id: 2, getTracks: () => [track2], getAudioTracks: () => [track2] };
+            const { G3RtcWebRtcManager } = loadScript("live-media-manager.js", ["G3RtcWebRtcManager"], {
+                navigator: {
+                    mediaDevices: {
+                        getUserMedia: () => {
+                            gumCalls++;
+                            if (gumCalls === 1) return Promise.resolve(stream1);
+                            return new Promise((r) => {
+                                resolveSecond = r;
+                            });
+                        },
+                    },
+                },
+                console: { log() {}, warn() {}, error() {} },
+            });
+            const rtc = new G3RtcWebRtcManager(null);
+            if (mode === "replaceTrackCatch") {
+                rtc.audioSender = {
+                    replaceTrack() {
+                        return Promise.reject(new Error("replaceTrack boom"));
+                    },
+                };
+            }
+            let backing = null;
+            let gen = 0;
+            let reentered = false;
+            let secondPromise = null;
+            let genReadCount = 0;
+            Object.defineProperty(rtc, "micGeneration", {
+                configurable: true,
+                get() {
+                    genReadCount++;
+                    if (mode === "releaseIfStillOwned" && backing === stream1 && genReadCount === 3) {
+                        return gen + 99;
+                    }
+                    if (mode === "micGenCatch" && backing === stream1 && genReadCount === 3) {
+                        throw new Error("micGen boom");
+                    }
+                    return gen;
+                },
+                set(v) {
+                    gen = v;
+                },
+            });
+            Object.defineProperty(rtc, "micStream", {
+                configurable: true,
+                get() {
+                    if (!reentered && backing === stream1) {
+                        reentered = true;
+                        secondPromise = rtc.startMicrophone();
+                        backing = stream2;
+                        if (mode === "onTrackEndedCatch" || mode === "micGenCatch") {
+                            throw new Error("micStream getter boom");
+                        }
+                        return stream1;
+                    }
+                    return backing;
+                },
+                set(v) {
+                    backing = v;
+                },
+            });
+            if (mode === "releaseIfStillOwned" || mode === "replaceTrackCatch") {
+                await rtc.startMicrophone();
+            } else {
+                await assert.rejects(() => rtc.startMicrophone(), /boom/);
+            }
+            assert.equal(reentered, true, `${mode}: should trigger re-entry`);
+            assert.equal(backing, stream2, `${mode}: replacement micStream preserved`);
+            assert.equal(stopCount1, 1, `${mode}: stream1 stopped once`);
+            assert.equal(stopCount2, 0, `${mode}: stream2 still live`);
+            if (resolveSecond) {
+                if (mode === "replaceTrackCatch") {
+                    rtc.audioSender = null;
+                }
+                resolveSecond(stream2);
+                await secondPromise;
+            }
+            assert.equal(backing, stream2, `${mode}: replacement micStream stays active`);
+        }
+    }
+
+    // 1b. attachVideoStream(): videoTrack getter re-entering attachVideoStream() in setter catch
+    //     and releaseIfStillOwned() (throwing and stale-return getters) preserves replacement videoTrack.
+    {
+        for (const mode of ["setterCatchThrow", "releaseThrow", "releaseStaleReturn"]) {
+            const { G3RtcWebRtcManager } = loadScript("live-media-manager.js", ["G3RtcWebRtcManager"], {
+                console: { log() {}, warn() {}, error() {} },
+            });
+            const rtc = new G3RtcWebRtcManager(null);
+            const track1 = { id: 1, kind: "video", readyState: "live", stop() {} };
+            const track2 = { id: 2, kind: "video", readyState: "live", stop() {} };
+            let backing = null;
+            let gen = 0;
+            let reentered = false;
+            let throwGenOnce = mode === "releaseThrow" || mode === "releaseStaleReturn";
+            let throwSetOnce = mode === "setterCatchThrow";
+            Object.defineProperty(rtc, "videoGeneration", {
+                configurable: true,
+                get() {
+                    if (throwGenOnce && backing === track1) {
+                        throwGenOnce = false;
+                        throw new Error("videoGen boom");
+                    }
+                    return gen;
+                },
+                set(v) {
+                    gen = v;
+                },
+            });
+            Object.defineProperty(rtc, "videoTrack", {
+                configurable: true,
+                get() {
+                    if (!reentered && backing === track1) {
+                        reentered = true;
+                        void rtc.attachVideoStream({ getVideoTracks: () => [track2] });
+                        if (mode === "releaseStaleReturn") {
+                            return track1;
+                        }
+                        throw new Error("videoTrack getter boom");
+                    }
+                    return backing;
+                },
+                set(v) {
+                    backing = v;
+                    if (throwSetOnce && v === track1) {
+                        throwSetOnce = false;
+                        throw new Error("videoTrack setter boom");
+                    }
+                },
+            });
+            await assert.rejects(() => rtc.attachVideoStream({ getVideoTracks: () => [track1] }), /boom/);
+            assert.equal(reentered, true, `${mode}: should trigger re-entry`);
+            assert.equal(backing, track2, `${mode}: replacement videoTrack preserved`);
+        }
+    }
+
+    // 1c. completeSession() connectTimer callback: connectTimer getter (stale-return or throwing +
+    //     pc getter) triggering close() and a replacement timer preserves replacement connectTimer.
+    {
+        for (const mode of ["staleReturn", "throwAndPcReenter"]) {
+            let timerCb = null;
+            let nextTimerId = 10;
+            let failCalls = 0;
+            const { G3RtcWebRtcManager } = loadScript("live-media-manager.js", ["G3RtcWebRtcManager"], {
+                setInterval: () => 1,
+                clearInterval() {},
+                setTimeout: (fn) => {
+                    timerCb = fn;
+                    return ++nextTimerId;
+                },
+                clearTimeout() {},
+                document: { getElementById: () => null },
+                console: { log() {}, warn() {}, error() {} },
+            });
+            const rtc = new G3RtcWebRtcManager(null);
+            rtc._failConnection = () => {
+                failCalls++;
+            };
+            const pc1 = { connectionState: "connecting", setRemoteDescription: async () => {} };
+            let currentPc = pc1;
+            Object.defineProperty(rtc, "pc", {
+                configurable: true,
+                get() {
+                    if (mode === "throwAndPcReenter" && pcReadShouldReenter) {
+                        pcReadShouldReenter = false;
+                        rtc.close();
+                        timerBacking = 999;
+                        return currentPc;
+                    }
+                    return currentPc;
+                },
+                set(v) {
+                    currentPc = v;
+                },
+            });
+            let pcReadShouldReenter = false;
+            await rtc.completeSession("v=0\r\n");
+            const firstCb = timerCb;
+            const firstTimer = rtc.connectTimer;
+            let timerBacking = firstTimer;
+            let reentered = false;
+            Object.defineProperty(rtc, "connectTimer", {
+                configurable: true,
+                get() {
+                    if (!reentered) {
+                        reentered = true;
+                        if (mode === "staleReturn") {
+                            rtc.close();
+                            timerBacking = 999;
+                            return firstTimer;
+                        }
+                        pcReadShouldReenter = true;
+                        throw new Error("connectTimer getter boom");
+                    }
+                    return timerBacking;
+                },
+                set(v) {
+                    timerBacking = v;
+                },
+            });
+            firstCb();
+            assert.equal(reentered, true, `${mode}: should trigger re-entry`);
+            assert.equal(timerBacking, 999, `${mode}: replacement connectTimer preserved`);
+            assert.equal(failCalls, 0, `${mode}: superseded timeout skips _failConnection`);
+        }
+    }
+});
+
+test("MicLevelMeter.start and LiveAudioOutputManager preserve replacement fields on re-entrant clearOwnedMediaField reads", async () => {
+    // 2a. MicLevelMeter.start() catch: context getter re-entering start() (throwing or stale-return)
+    //     when generation is unreadable preserves replacement context and still closes createdContext once.
+    {
+        for (const mode of ["throwGetter", "staleReturn"]) {
+            const created = [];
+            let analyserThrew = false;
+            const { MicLevelMeter } = loadScript("live-media-manager.js", ["MicLevelMeter"], {
+                AudioContext: class {
+                    constructor() {
+                        this.id = created.length + 1;
+                        this.state = "running";
+                        this.closeCalls = 0;
+                        created.push(this);
+                    }
+                    createAnalyser() {
+                        if (this.id === 1) {
+                            analyserThrew = true;
+                            throw new Error("analyser boom");
+                        }
+                        return { fftSize: 4, getFloatTimeDomainData() {} };
+                    }
+                    createMediaStreamSource() {
+                        return { connect() {} };
+                    }
+                    close() {
+                        this.closeCalls++;
+                        this.state = "closed";
+                        return Promise.resolve();
+                    }
+                },
+                requestAnimationFrame: () => 1,
+                cancelAnimationFrame() {},
+                console: { log() {}, warn() {}, error() {} },
+            });
+            const meter = new MicLevelMeter(() => {});
+            let gen = 0;
+            let ctxBacking = null;
+            let reentered = false;
+            let throwCatchGenOnce = true;
+            Object.defineProperty(meter, "generation", {
+                configurable: true,
+                get() {
+                    // Throw on the catch block's generation read so execution reaches clearOwnedMediaField().
+                    if (analyserThrew && throwCatchGenOnce) {
+                        throwCatchGenOnce = false;
+                        throw new Error("generation getter boom");
+                    }
+                    return gen;
+                },
+                set(v) {
+                    gen = v;
+                },
+            });
+            Object.defineProperty(meter, "context", {
+                configurable: true,
+                get() {
+                    if (!reentered && ctxBacking && ctxBacking.id === 1 && analyserThrew) {
+                        reentered = true;
+                        const staleCtx = ctxBacking;
+                        meter.start({ fake: true });
+                        if (mode === "staleReturn") {
+                            return staleCtx;
+                        }
+                        throw new Error("context getter boom");
+                    }
+                    return ctxBacking;
+                },
+                set(v) {
+                    ctxBacking = v;
+                },
+            });
+            assert.throws(() => meter.start({ fake: true }), /analyser boom/);
+            assert.equal(reentered, true, `${mode}: should trigger re-entry`);
+            assert.equal(created.length, 2, `${mode}: created both contexts`);
+            assert.equal(ctxBacking, created[1], `${mode}: replacement context preserved`);
+            assert.equal(created[0].closeCalls, 1, `${mode}: failed start context closed once`);
+            assert.equal(created[1].closeCalls, 0, `${mode}: replacement context still open`);
+        }
+    }
+
+    // 2b. LiveAudioOutputManager._initializeAudioContext(): stale-context clearOwnedMediaField()
+    //     preserves a replacement audioContext created inside this.audioContext getter.
+    {
+        const created = [];
+        const { LiveAudioOutputManager } = loadScript("live-media-manager.js", ["LiveAudioOutputManager"], {
+            AudioContext: class {
+                constructor() {
+                    this.id = created.length + 1;
+                    this.state = "running";
+                    this.closeCalls = 0;
+                    this.destination = {};
+                    this.audioWorklet = { addModule: () => new Promise(() => {}) };
+                    created.push(this);
+                }
+                close() {
+                    this.closeCalls++;
+                    this.state = "closed";
+                    return Promise.resolve();
+                }
+            },
+            performance: { now: () => 1000 },
+            console: { log() {}, warn() {}, error() {} },
+        });
+        const out = new LiveAudioOutputManager();
+        const staleCtx = {
+            id: "stale",
+            state: "running",
+            closeCalls: 0,
+            close() {
+                this.closeCalls++;
+                this.state = "closed";
+                return Promise.resolve();
+            },
+        };
+        const staleNode = { port: { postMessage() {} }, disconnect() {} };
+        let ctxBacking = staleCtx;
+        let nodeBacking = staleNode;
+        let triggeredClose = false;
+        let reenteredInit = false;
+        Object.defineProperty(out, "workletNode", {
+            configurable: true,
+            get() {
+                return nodeBacking;
+            },
+            set(v) {
+                nodeBacking = v;
+                if (!triggeredClose && v === null) {
+                    triggeredClose = true;
+                    out.close();
+                    ctxBacking = staleCtx;
+                    readyToReenter = true;
+                }
+            },
+        });
+        let readyToReenter = false;
+        Object.defineProperty(out, "audioContext", {
+            configurable: true,
+            get() {
+                if (readyToReenter && !reenteredInit && ctxBacking === staleCtx) {
+                    reenteredInit = true;
+                    ctxBacking = null;
+                    void out.initializeAudioContext();
+                    return staleCtx;
+                }
+                return ctxBacking;
+            },
+            set(v) {
+                ctxBacking = v;
+            },
+        });
+        const supersededPromise = out.initializeAudioContext();
+        await assert.rejects(() => supersededPromise, /superseded/i);
+        assert.equal(triggeredClose, true);
+        assert.equal(reenteredInit, true);
+        assert.equal(created.length, 1);
+        assert.equal(ctxBacking, created[0]);
+        assert.equal(staleCtx.closeCalls, 1);
+    }
+
+    // 2c. LiveAudioOutputManager.processorFailed() and backOff(): failed getter re-entering backOff()
+    //     while returning stale failed1 preserves replacement failed2.
+    {
+        for (const mode of ["backOff", "processorFailed"]) {
+            const { LiveAudioOutputManager } = loadScript("live-media-manager.js", ["LiveAudioOutputManager"], {
+                performance: { now: () => 1000 },
+                console: { log() {}, warn() {}, error() {} },
+            });
+            const out = new LiveAudioOutputManager();
+            const failed2 = Promise.reject(new Error("fail 2"));
+            failed2.catch(() => {});
+            let failedBacking = null;
+            let reenteredSet = false;
+            let reenteredGet = false;
+            let capturedFirstFailed = null;
+            Object.defineProperty(out, "failed", {
+                configurable: true,
+                get() {
+                    if (reenteredSet && !reenteredGet) {
+                        reenteredGet = true;
+                        out.backOff(failed2);
+                        return capturedFirstFailed;
+                    }
+                    return failedBacking;
+                },
+                set(v) {
+                    failedBacking = v;
+                    if (!reenteredSet && v !== null) {
+                        reenteredSet = true;
+                        capturedFirstFailed = v;
+                        out.close();
+                    }
+                },
+            });
+            if (mode === "backOff") {
+                const failed1 = Promise.reject(new Error("fail 1"));
+                failed1.catch(() => {});
+                out.backOff(failed1);
+            } else {
+                const workletNode = { disconnect() {} };
+                out.workletNode = workletNode;
+                out.processorFailed(workletNode, new Error("crash"));
+            }
+            assert.equal(reenteredSet, true, `${mode}: setter triggered close`);
+            assert.equal(reenteredGet, true, `${mode}: getter triggered replacement backOff`);
+            assert.equal(failedBacking, failed2, `${mode}: replacement failed2 preserved`);
+        }
+    }
+});

@@ -308,19 +308,25 @@ function writeTeardownField(write) {
  * Clears `target[key]` to `null` via `writeTeardownField()` when its current
  * value equals `expectedValue` or cannot be read (throwing getter), while
  * preserving readable replacement values. Pass `canClearOnReadError` returning
- * `false` when a readable peer field proves a newer owner replaced the slot.
+ * `false` when a readable peer field proves a newer owner replaced the slot,
+ * and `shouldClearAfterRead` returning `false` when reading `target[key]`
+ * triggered a re-entrant replacement or teardown that took ownership.
  * @param {object} target
  * @param {string} key
  * @param {*} expectedValue
- * @param {(() => boolean)=} canClearOnReadError
+ * @param {(() => boolean) | null} [canClearOnReadError]
+ * @param {(() => boolean) | null} [shouldClearAfterRead]
  * @returns {boolean} True when the field matched or was unreadable without replacement.
  */
-function clearOwnedMediaField(target, key, expectedValue, canClearOnReadError) {
+function clearOwnedMediaField(target, key, expectedValue, canClearOnReadError = null, shouldClearAfterRead = null) {
     let shouldClear;
     try {
         shouldClear = /** @type {Record<string, unknown>} */ (target)[key] === expectedValue;
     } catch {
         shouldClear = typeof canClearOnReadError === "function" ? Boolean(canClearOnReadError()) : true;
+    }
+    if (shouldClear && typeof shouldClearAfterRead === "function") {
+        shouldClear = Boolean(shouldClearAfterRead());
     }
     if (shouldClear) {
         writeTeardownField(() => {
@@ -1409,7 +1415,15 @@ class LiveAudioOutputManager {
                         }
                     };
                     if (isSuperseded()) {
-                        clearOwnedMediaField(this, "audioContext", currentAudioContext, () => false);
+                        if (!isReplaced()) {
+                            clearOwnedMediaField(
+                                this,
+                                "audioContext",
+                                currentAudioContext,
+                                () => false,
+                                () => !isReplaced()
+                            );
+                        }
                         closeStaleContext();
                         return { ready: rejectedSuperseded(), audioContext: null };
                     }
@@ -1882,7 +1896,7 @@ class LiveAudioOutputManager {
             });
             if (isSuperseded()) {
                 if (wasResetOnly()) {
-                    clearOwnedMediaField(this, "failed", failed, () => false);
+                    clearOwnedMediaField(this, "failed", failed, () => false, wasResetOnly);
                 }
                 return;
             }
@@ -2004,7 +2018,7 @@ class LiveAudioOutputManager {
             this.failed = failed;
         });
         if (isSuperseded() && wasResetOnly()) {
-            clearOwnedMediaField(this, "failed", failed, () => false);
+            clearOwnedMediaField(this, "failed", failed, () => false, wasResetOnly);
         }
     }
 
@@ -3742,7 +3756,18 @@ class MicLevelMeter {
                 }
             }
             if (createdContext && !contextOwnedByStop) {
-                clearOwnedMediaField(this, "context", createdContext, () => !generationReplaced);
+                if ((micLevelMeterStartCounts.get(this) || 0) === startCount) {
+                    const stopCountBeforeClear = micLevelMeterStopCounts.get(this) || 0;
+                    clearOwnedMediaField(
+                        this,
+                        "context",
+                        createdContext,
+                        () => !generationReplaced,
+                        () =>
+                            (micLevelMeterStartCounts.get(this) || 0) === startCount &&
+                            (micLevelMeterStopCounts.get(this) || 0) === stopCountBeforeClear
+                    );
+                }
                 if (!closedMicLevelContexts.has(createdContext)) {
                     closeAudioContext(createdContext);
                 }
@@ -7770,15 +7795,21 @@ class G3RtcWebRtcManager {
                         /** @type {RTCPeerConnection | null} */
                         let cachedCurrentPc = null;
                         if (connectTimerAttempted) {
-                            clearOwnedMediaField(this, "connectTimer", timer, () => {
-                                try {
-                                    cachedCurrentPc = this.pc;
-                                    hasCurrentPc = true;
-                                    return !cachedCurrentPc || cachedCurrentPc === pc;
-                                } catch {
-                                    return true;
-                                }
-                            });
+                            clearOwnedMediaField(
+                                this,
+                                "connectTimer",
+                                timer,
+                                () => {
+                                    try {
+                                        cachedCurrentPc = this.pc;
+                                        hasCurrentPc = true;
+                                        return !cachedCurrentPc || cachedCurrentPc === pc;
+                                    } catch {
+                                        return true;
+                                    }
+                                },
+                                () => !isTimerSuperseded()
+                            );
                         }
                         if (isTimerSuperseded()) {
                             return;
@@ -7970,7 +8001,7 @@ class G3RtcWebRtcManager {
                 audioTrack = audioTracks[0] || null;
             } catch (error) {
                 if (micStreamAttempted && !isSupersededByNewerStart()) {
-                    clearOwnedMediaField(this, "micStream", stream);
+                    clearOwnedMediaField(this, "micStream", stream, null, () => !isSupersededByNewerStart());
                 }
                 stopStreamOnce();
                 throw error;
@@ -7985,7 +8016,7 @@ class G3RtcWebRtcManager {
                 if (isSupersededByNewerStart()) {
                     return false;
                 }
-                if (clearOwnedMediaField(this, "micStream", stream)) {
+                if (clearOwnedMediaField(this, "micStream", stream, null, () => !isSupersededByNewerStart())) {
                     stopStreamOnce();
                     return true;
                 }
@@ -8001,7 +8032,7 @@ class G3RtcWebRtcManager {
                 currentGeneration = this.micGeneration;
             } catch (error) {
                 if (!isSupersededByNewerStart()) {
-                    clearOwnedMediaField(this, "micStream", stream);
+                    clearOwnedMediaField(this, "micStream", stream, null, () => !isSupersededByNewerStart());
                 }
                 stopStreamOnce();
                 throw error;
@@ -8075,7 +8106,7 @@ class G3RtcWebRtcManager {
                     }
                 } catch (error) {
                     if (!isSupersededByNewerStart()) {
-                        clearOwnedMediaField(this, "micStream", stream);
+                        clearOwnedMediaField(this, "micStream", stream, null, () => !isSupersededByNewerStart());
                     }
                     stopStreamOnce();
                     let superseded = isStopped() || isSupersededByNewerStart();
@@ -8316,7 +8347,7 @@ class G3RtcWebRtcManager {
             this.videoTrack = track;
         } catch (error) {
             if (track && !isSupersededByNewerAttach()) {
-                clearOwnedMediaField(this, "videoTrack", track);
+                clearOwnedMediaField(this, "videoTrack", track, null, () => !isSupersededByNewerAttach());
             }
             throw error;
         }
@@ -8332,7 +8363,7 @@ class G3RtcWebRtcManager {
             if (isSupersededByNewerAttach()) {
                 return false;
             }
-            return clearOwnedMediaField(this, "videoTrack", track);
+            return clearOwnedMediaField(this, "videoTrack", track, null, () => !isSupersededByNewerAttach());
         };
         if (isDetached() || isSupersededByNewerAttach()) {
             releaseIfStillOwned();
