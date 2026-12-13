@@ -51746,3 +51746,400 @@ test("G3RtcWebRtcManager.startMicrophone() and attachVideoStream() suppress stal
         assert.equal(rtc.videoSender.track, null);
     }
 });
+
+test("G3RtcWebRtcManager.initiateSession() and LiveVideoOutputManager.initMediaSource() re-check WeakMap ownership after remoteStream.addTrack, isTypeSupported, and URL.createObjectURL getters", async () => {
+    // 1a & 1b. G3RtcWebRtcManager.initiateSession(): re-entrant close() inside remoteStream.addTrack,
+    //    receiver, or track getters skips invoking addTrack for both audio and video recv transceivers.
+    for (const site of ["audio-addTrack", "audio-receiver", "audio-track", "video-addTrack", "video-receiver", "video-track"]) {
+        let reentered = false;
+        let addTrackCallsAfterClose = 0;
+        let rtc;
+        class FakePC {
+            constructor() {
+                this.iceGatheringState = "complete";
+                this.localDescription = { sdp: "v=0\r\n" };
+            }
+            createDataChannel() {
+                return { close() {} };
+            }
+            addTransceiver(kind) {
+                const isTargetKind = site.startsWith(`${kind}-`);
+                const trackObj = { kind };
+                const receiverObj = {};
+                Object.defineProperty(receiverObj, "track", {
+                    configurable: true,
+                    get() {
+                        if (isTargetKind && site.endsWith("-track") && !reentered) {
+                            reentered = true;
+                            rtc.close();
+                        }
+                        return trackObj;
+                    },
+                });
+                const transceiver = { mid: kind === "audio" ? "0" : "1", sender: { replaceTrack: async () => {} } };
+                Object.defineProperty(transceiver, "receiver", {
+                    configurable: true,
+                    get() {
+                        if (isTargetKind && site.endsWith("-receiver") && !reentered) {
+                            reentered = true;
+                            rtc.close();
+                        }
+                        return receiverObj;
+                    },
+                });
+                return transceiver;
+            }
+            setLocalDescription() {
+                return Promise.resolve();
+            }
+            close() {}
+            getSenders() {
+                return [];
+            }
+        }
+        class FakeMediaStream {
+            constructor() {
+                this.id = "ms-1";
+                this.addTrackReads = 0;
+            }
+            get addTrack() {
+                this.addTrackReads++;
+                const shouldClose =
+                    (site === "audio-addTrack" && this.addTrackReads === 1) ||
+                    (site === "video-addTrack" && this.addTrackReads === 2);
+                if (shouldClose && !reentered) {
+                    reentered = true;
+                    rtc.close();
+                }
+                return () => {
+                    if (reentered) addTrackCallsAfterClose++;
+                };
+            }
+        }
+        const { G3RtcWebRtcManager } = loadScript("live-media-manager.js", ["G3RtcWebRtcManager"], {
+            RTCPeerConnection: FakePC,
+            MediaStream: FakeMediaStream,
+            randomId: () => "g1",
+            console: { log() {}, warn() {}, error() {} },
+        });
+        rtc = new G3RtcWebRtcManager(null);
+        await assert.rejects(() => rtc.initiateSession({ wantsVideo: true }), /closed/);
+        assert.equal(reentered, true, `${site} triggered re-entrant close`);
+        assert.equal(addTrackCallsAfterClose, 0, `${site} skipped stale remoteStream.addTrack`);
+    }
+
+    // 2a. LiveVideoOutputManager.initMediaSource(): re-entrant resetPlayer() inside isTypeSupported,
+    //     URL, or URL.createObjectURL getters skips calling the stale method and leaks no blob URLs.
+    for (const site of ["isTypeSupported", "URL", "createObjectURL", "createObjectURL-body"]) {
+        let reentered = false;
+        let isTypeSupportedCallsAfterReset = 0;
+        let createObjectUrlCallsAfterReset = 0;
+        const revoked = [];
+        let vo;
+        const videoEl = {
+            style: {},
+            src: "",
+            addEventListener() {},
+            removeEventListener() {},
+            removeAttribute() {},
+            play: () => Promise.resolve(),
+        };
+        const fakeURL = {
+            revokeObjectURL(url) {
+                revoked.push(url);
+            },
+            get createObjectURL() {
+                if (site === "createObjectURL" && !reentered) {
+                    reentered = true;
+                    vo.resetPlayer();
+                }
+                return () => {
+                    if (site === "createObjectURL-body" && !reentered) {
+                        reentered = true;
+                        vo.resetPlayer();
+                        return "blob:revoked-after-reset";
+                    }
+                    if (reentered) createObjectUrlCallsAfterReset++;
+                    return "blob:leaked";
+                };
+            },
+        };
+        class FakeMediaSource {
+            static get isTypeSupported() {
+                if (site === "isTypeSupported" && !reentered) {
+                    reentered = true;
+                    vo.resetPlayer();
+                }
+                return () => {
+                    if (reentered) isTypeSupportedCallsAfterReset++;
+                    return true;
+                };
+            }
+            addEventListener() {}
+        }
+        const ctx = loadScript("live-media-manager.js", ["LiveVideoOutputManager", "globalThis"], {
+            MediaSource: FakeMediaSource,
+            URL: fakeURL,
+            document: { getElementById: (id) => (id === "video_player" ? videoEl : null) },
+            console: { log() {}, warn() {}, error() {} },
+        });
+        if (site === "URL") {
+            let urlReads = 0;
+            Object.defineProperty(ctx.globalThis, "URL", {
+                configurable: true,
+                get() {
+                    urlReads++;
+                    if (urlReads === 1 && !reentered) {
+                        reentered = true;
+                        vo.resetPlayer();
+                    }
+                    return fakeURL;
+                },
+            });
+        }
+        vo = new ctx.LiveVideoOutputManager();
+        vo.initMediaSource();
+        assert.equal(reentered, true, `${site} triggered re-entrant resetPlayer`);
+        assert.equal(isTypeSupportedCallsAfterReset, 0, `${site} skipped stale isTypeSupported`);
+        assert.equal(createObjectUrlCallsAfterReset, 0, `${site} skipped stale createObjectURL`);
+        assert.equal(vo.mediaSource, null, `${site} left mediaSource null`);
+        assert.equal(vo.objectUrl, null, `${site} left objectUrl null`);
+        if (site === "createObjectURL-body") {
+            assert.deepEqual(revoked, ["blob:revoked-after-reset"]);
+        } else {
+            assert.deepEqual(revoked, []);
+        }
+    }
+});
+
+test("LiveVideoOutputManager.playVideoChunk() and LiveAudioInputManager port.onmessage re-check WeakMap ownership after createElement, chunkQueue.push, and pcmData.push getters", async () => {
+    // 1. LiveVideoOutputManager.playVideoChunk() image path: re-entrant resetPlayer() inside
+    //    document, doc.createElement, or imgEl.style getters aborts before creating/styling/appending.
+    for (const site of ["document", "createElement", "imgStyle"]) {
+        let reentered = false;
+        let createElementCallsAfterReset = 0;
+        let styleWritesAfterReset = 0;
+        let appendCalls = 0;
+        let vo;
+        const parentEl = {
+            appendChild() {
+                appendCalls++;
+            },
+        };
+        const videoEl = { style: {}, parentElement: parentEl, removeAttribute() {} };
+        const fakeDoc = {
+            getElementById: (id) => (id === "video_player" ? videoEl : null),
+            get createElement() {
+                if (site === "createElement" && !reentered) {
+                    reentered = true;
+                    vo.resetPlayer();
+                }
+                return () => {
+                    if (reentered) createElementCallsAfterReset++;
+                    const styleObj = {
+                        set width(_v) {
+                            if (reentered) styleWritesAfterReset++;
+                        },
+                        set height(_v) {
+                            if (reentered) styleWritesAfterReset++;
+                        },
+                        set objectFit(_v) {
+                            if (reentered) styleWritesAfterReset++;
+                        },
+                    };
+                    return {
+                        id: "",
+                        src: "",
+                        get style() {
+                            if (site === "imgStyle" && !reentered) {
+                                reentered = true;
+                                vo.resetPlayer();
+                            }
+                            return styleObj;
+                        },
+                    };
+                };
+            },
+        };
+        const ctx = loadScript("live-media-manager.js", ["LiveVideoOutputManager", "globalThis"], {
+            document: fakeDoc,
+            console: { log() {}, warn() {}, error() {} },
+        });
+        if (site === "document") {
+            let docReads = 0;
+            Object.defineProperty(ctx.globalThis, "document", {
+                configurable: true,
+                get() {
+                    docReads++;
+                    // Reads 1-2 are getAvatarVideoElement() & getDocumentElementById("avatar_frame_img").
+                    if (docReads === 3 && !reentered) {
+                        reentered = true;
+                        vo.resetPlayer();
+                    }
+                    return fakeDoc;
+                },
+            });
+        }
+        vo = new ctx.LiveVideoOutputManager();
+        vo.playVideoChunk("AQID", "image/jpeg");
+        assert.equal(reentered, true, `${site} triggered re-entrant resetPlayer`);
+        assert.equal(createElementCallsAfterReset, 0, `${site} skipped stale createElement`);
+        assert.equal(styleWritesAfterReset, 0, `${site} skipped stale style writes`);
+        assert.equal(appendCalls, 0, `${site} skipped stale appendChild`);
+    }
+
+    // 2. LiveVideoOutputManager.playVideoChunk() MP4 path: re-entrant resetPlayer() inside
+    //    chunkQueue.push getter (both returning and throwing) skips push and queue writes,
+    //    while frozen chunkQueue still falls back to a fresh mutable copy when not superseded.
+    for (const throwGetter of [false, true]) {
+        let reentered = false;
+        let pushCallsAfterReset = 0;
+        const { LiveVideoOutputManager } = loadScript("live-media-manager.js", ["LiveVideoOutputManager"], {
+            atob: (s) => Buffer.from(s, "base64").toString("binary"),
+            document: { getElementById: () => null },
+            console: { log() {}, warn() {}, error() {} },
+        });
+        const vo = new LiveVideoOutputManager();
+        vo.mediaSource = { readyState: "open" };
+        vo.sourceBuffer = { updating: true, abort() {} };
+        const q = [];
+        Object.defineProperty(q, "push", {
+            configurable: true,
+            get() {
+                if (!reentered) {
+                    reentered = true;
+                    vo.resetPlayer();
+                    if (throwGetter) throw new Error("push getter boom");
+                }
+                return (...args) => {
+                    if (reentered) pushCallsAfterReset++;
+                    return Array.prototype.push.apply(q, args);
+                };
+            },
+        });
+        vo.chunkQueue = q;
+        vo.playVideoChunk("AQID", "video/mp4");
+        assert.equal(reentered, true);
+        assert.equal(pushCallsAfterReset, 0);
+        assert.equal(vo.chunkQueue.length, 0);
+        assert.equal(vo.queuedBytes, 0);
+    }
+    {
+        // Control: frozen chunkQueue without supersession still recovers via copy.
+        const { LiveVideoOutputManager } = loadScript("live-media-manager.js", ["LiveVideoOutputManager"], {
+            atob: (s) => Buffer.from(s, "base64").toString("binary"),
+            document: { getElementById: () => null },
+            console: { log() {}, warn() {}, error() {} },
+        });
+        const vo = new LiveVideoOutputManager();
+        vo.mediaSource = { readyState: "open" };
+        vo.sourceBuffer = { updating: true, abort() {} };
+        vo.chunkQueue = Object.freeze([]);
+        vo.playVideoChunk("AQID", "video/mp4");
+        assert.equal(vo.chunkQueue.length, 1);
+        assert.equal(vo.queuedBytes, 3);
+    }
+
+    // 3. LiveAudioInputManager.connectMicrophone() port.onmessage: re-entrant disconnectMicrophone()
+    //    inside pcmData.push getter (returning or throwing) skips push and keeps pcmData cleared,
+    //    while frozen pcmData still falls back to a fresh mutable copy when not disconnected.
+    for (const throwGetter of [false, true]) {
+        let reentered = false;
+        let pushCallsAfterDisconnect = 0;
+        let portRef = null;
+        class FakeAudioContext {
+            constructor() {
+                this.state = "running";
+                this.sampleRate = 16000;
+                this.audioWorklet = { addModule: async () => {} };
+            }
+            createMediaStreamSource() {
+                return { connect() {}, disconnect() {} };
+            }
+            close() {
+                this.state = "closed";
+                return Promise.resolve();
+            }
+        }
+        class FakeAudioWorkletNode {
+            constructor() {
+                this.port = { onmessage: null, postMessage() {} };
+                portRef = this.port;
+            }
+            disconnect() {}
+        }
+        const track = { kind: "audio", readyState: "live", stop() {}, addEventListener() {} };
+        const stream = { getTracks: () => [track], getAudioTracks: () => [track] };
+        const { LiveAudioInputManager } = loadScript("live-media-manager.js", ["LiveAudioInputManager"], {
+            AudioContext: FakeAudioContext,
+            AudioWorkletNode: FakeAudioWorkletNode,
+            navigator: { mediaDevices: { getUserMedia: async () => stream } },
+            setInterval: () => 1,
+            clearInterval() {},
+            console: { log() {}, warn() {}, error() {} },
+        });
+        const ai = new LiveAudioInputManager();
+        await ai.connectMicrophone();
+        const buf = [];
+        Object.defineProperty(buf, "push", {
+            configurable: true,
+            get() {
+                if (!reentered) {
+                    reentered = true;
+                    ai.disconnectMicrophone();
+                    if (throwGetter) throw new Error("pcmData push getter boom");
+                }
+                return (...args) => {
+                    if (reentered) pushCallsAfterDisconnect++;
+                    return Array.prototype.push.apply(buf, args);
+                };
+            },
+        });
+        ai.pcmData = buf;
+        portRef.onmessage({ data: new Int16Array([123, 456]) });
+        assert.equal(reentered, true);
+        assert.equal(pushCallsAfterDisconnect, 0);
+        assert.equal(ai.pcmData.length, 0);
+    }
+    {
+        // Control: frozen pcmData without disconnect still recovers via copy.
+        let portRef = null;
+        class FakeAudioContext {
+            constructor() {
+                this.state = "running";
+                this.sampleRate = 16000;
+                this.audioWorklet = { addModule: async () => {} };
+            }
+            createMediaStreamSource() {
+                return { connect() {}, disconnect() {} };
+            }
+            close() {
+                this.state = "closed";
+                return Promise.resolve();
+            }
+        }
+        class FakeAudioWorkletNode {
+            constructor() {
+                this.port = { onmessage: null, postMessage() {} };
+                portRef = this.port;
+            }
+            disconnect() {}
+        }
+        const track = { kind: "audio", readyState: "live", stop() {}, addEventListener() {} };
+        const stream = { getTracks: () => [track], getAudioTracks: () => [track] };
+        const { LiveAudioInputManager } = loadScript("live-media-manager.js", ["LiveAudioInputManager"], {
+            AudioContext: FakeAudioContext,
+            AudioWorkletNode: FakeAudioWorkletNode,
+            navigator: { mediaDevices: { getUserMedia: async () => stream } },
+            setInterval: () => 1,
+            clearInterval() {},
+            console: { log() {}, warn() {}, error() {} },
+        });
+        const ai = new LiveAudioInputManager();
+        await ai.connectMicrophone();
+        ai.pcmData = Object.freeze([]);
+        portRef.onmessage({ data: new Int16Array([123, 456]) });
+        assert.deepEqual(JSON.parse(JSON.stringify(ai.pcmData)), [123, 456]);
+        ai.disconnectMicrophone();
+    }
+});

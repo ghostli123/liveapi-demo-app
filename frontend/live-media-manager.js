@@ -3207,7 +3207,9 @@ class LiveAudioInputManager {
                         const sample = samples[i];
                         if (isDisconnected()) return;
                         try {
-                            pcmData.push(sample);
+                            const push = pcmData.push;
+                            if (isDisconnected()) return;
+                            push.call(pcmData, sample);
                         } catch {
                             if (isDisconnected()) return;
                             const priorLen = readArrayLength(pcmData);
@@ -5918,10 +5920,12 @@ class LiveVideoOutputManager {
         if (MediaSourceClass) {
             try {
                 const isTypeSupported = MediaSourceClass.isTypeSupported;
+                if (isSuperseded()) return;
                 if (typeof isTypeSupported === "function") {
                     codecSupported = Boolean(isTypeSupported.call(MediaSourceClass, codec));
                 }
             } catch (e) {
+                if (isSuperseded()) return;
                 console.warn("MediaSource.isTypeSupported warning:", e);
             }
         }
@@ -5935,7 +5939,11 @@ class LiveVideoOutputManager {
 
         const mediaSource = new MediaSourceClass();
         if (isSuperseded()) return;
-        const objectUrl = URL.createObjectURL(mediaSource);
+        const urlApi = URL;
+        if (isSuperseded()) return;
+        const createObjectUrl = urlApi.createObjectURL;
+        if (isSuperseded()) return;
+        const objectUrl = createObjectUrl.call(urlApi, mediaSource);
         const initRecord = { manager: this, objectUrl, revoked: false };
         activeVideoOutputInits.push(initRecord);
         let mediaSourceAttempted = false;
@@ -6309,13 +6317,16 @@ class LiveVideoOutputManager {
                 if (appendChild) {
                     try {
                         const doc = globalThis.document;
+                        if (isFrameSuperseded()) return;
                         if (doc) {
                             const createElement = doc.createElement;
+                            if (isFrameSuperseded()) return;
                             if (typeof createElement === "function") {
                                 imgEl = /** @type {HTMLImageElement | null} */ (createElement.call(doc, "img"));
                             }
                         }
                     } catch (e) {
+                        if (isFrameSuperseded()) return;
                         console.warn("playVideoChunk image create warning:", e);
                         imgEl = null;
                     }
@@ -6324,24 +6335,28 @@ class LiveVideoOutputManager {
                         try {
                             imgEl.id = "avatar_frame_img";
                         } catch (e) {
+                            if (isFrameSuperseded()) return;
                             console.warn("playVideoChunk image id init warning:", e);
                         }
                         if (isFrameSuperseded()) return;
                         try {
                             imgStyleRead = true;
                             imgStyle = imgEl.style;
+                            if (isFrameSuperseded()) return;
                             if (imgStyle) {
                                 imgStyle.width = "100%";
                                 imgStyle.height = "100%";
                                 imgStyle.objectFit = "contain";
                             }
                         } catch (e) {
+                            if (isFrameSuperseded()) return;
                             console.warn("playVideoChunk image style init warning:", e);
                         }
                         if (isFrameSuperseded()) return;
                         try {
                             appendChild.call(parentElement, imgEl);
                         } catch (e) {
+                            if (isFrameSuperseded()) return;
                             console.warn("playVideoChunk image append warning:", e);
                             imgEl = null;
                             imgStyle = null;
@@ -6440,7 +6455,9 @@ class LiveVideoOutputManager {
             if (isSuperseded()) return;
         }
         try {
-            chunkQueue.push(arrayBuffer);
+            const push = chunkQueue.push;
+            if (isSuperseded()) return;
+            push.call(chunkQueue, arrayBuffer);
         } catch {
             if (isSuperseded()) return;
             chunkQueue =
@@ -7735,7 +7752,13 @@ class G3RtcWebRtcManager {
                 direction: "recvonly",
             });
             ensureOpen();
-            remoteStream.addTrack(recvAudioTransceiver.receiver.track);
+            const addRecvAudioTrack = remoteStream.addTrack;
+            ensureOpen();
+            const recvAudioReceiver = recvAudioTransceiver.receiver;
+            ensureOpen();
+            const recvAudioTrack = recvAudioReceiver.track;
+            ensureOpen();
+            addRecvAudioTrack.call(remoteStream, recvAudioTrack);
             ensureOpen();
             transceiverToGroupId.set(recvAudioTransceiver, recvGroupId);
 
@@ -7746,7 +7769,13 @@ class G3RtcWebRtcManager {
                     direction: "recvonly",
                 });
                 ensureOpen();
-                remoteStream.addTrack(recvVideoTransceiver.receiver.track);
+                const addRecvVideoTrack = remoteStream.addTrack;
+                ensureOpen();
+                const recvVideoReceiver = recvVideoTransceiver.receiver;
+                ensureOpen();
+                const recvVideoTrack = recvVideoReceiver.track;
+                ensureOpen();
+                addRecvVideoTrack.call(remoteStream, recvVideoTrack);
                 ensureOpen();
                 transceiverToGroupId.set(recvVideoTransceiver, recvGroupId);
             }
