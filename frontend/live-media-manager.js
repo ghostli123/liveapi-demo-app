@@ -1726,31 +1726,11 @@ class LiveAudioOutputManager {
         const rollbackSyncSetup = () => {
             aborted = true;
             supersededAudioOutputPromises.add(ready);
-            if (audioContextAttempted) {
-                let clearAudioContext = !isReplaced();
-                try {
-                    clearAudioContext = this.audioContext === audioContext;
-                } catch {
-                    // Best effort: getter threw after assignment, so clear unless replaced.
-                }
-                if (clearAudioContext) {
-                    writeTeardownField(() => {
-                        this.audioContext = null;
-                    });
-                }
+            if (audioContextAttempted && !isReplaced()) {
+                clearOwnedMediaField(this, "audioContext", audioContext, () => !isReplaced(), () => !isReplaced());
             }
-            if (readyAttempted) {
-                let clearReady = !isReplaced();
-                try {
-                    clearReady = this.ready === ready;
-                } catch {
-                    // Best effort: getter threw after assignment, so clear unless replaced.
-                }
-                if (clearReady) {
-                    writeTeardownField(() => {
-                        this.ready = null;
-                    });
-                }
+            if (readyAttempted && !isReplaced()) {
+                clearOwnedMediaField(this, "ready", ready, () => !isReplaced(), () => !isReplaced());
             }
             closeOnce();
             unregisterAudioOutputInit(this, initRecord);
@@ -2438,9 +2418,9 @@ class LiveAudioInputManager {
             shouldRun: () => (audioInputConnectCounts.get(this) || 0) === connectCount,
         });
         const disconnectCount = audioInputDisconnectCounts.get(this) || 0;
+        const isReplacedByNewerConnect = () => (audioInputConnectCounts.get(this) || 0) !== connectCount;
         const isDisconnected = () =>
-            (audioInputDisconnectCounts.get(this) || 0) !== disconnectCount ||
-            (audioInputConnectCounts.get(this) || 0) !== connectCount;
+            (audioInputDisconnectCounts.get(this) || 0) !== disconnectCount || isReplacedByNewerConnect();
         const generation = this.generation;
         if (isDisconnected()) return;
         /** @returns {{ ok: true, value: number } | { ok: false, error: unknown }} */
@@ -2504,18 +2484,17 @@ class LiveAudioInputManager {
                 targetStream && (!isWeakKey(targetStream) || !releasedAudioInputResources.has(targetStream))
             );
             if (!called && (needContext || needStream)) {
-                const allowFieldClears = !releaseLifecycleChanged();
                 if (needStream) {
                     if (isWeakKey(targetStream)) releasedAudioInputResources.add(targetStream);
                     stopStreamTracks(targetStream, "microphone");
-                    if (allowFieldClears && options && options.clearStreamField) {
+                    if (!releaseLifecycleChanged() && options && options.clearStreamField) {
                         writeTeardownField(() => {
                             this.stream = null;
                         });
                     }
                 }
                 if (needContext) {
-                    if (allowFieldClears && options && options.clearAudioContextField) {
+                    if (!releaseLifecycleChanged() && options && options.clearAudioContextField) {
                         writeTeardownField(() => {
                             this.audioContext = null;
                         });
@@ -2532,16 +2511,23 @@ class LiveAudioInputManager {
          * getter or non-storing setter).
          */
         const releaseIfStillOwned = () => {
+            const procState =
+                !isReplacedByNewerConnect() && createdProcessor
+                    ? readOwnedFieldState(() => this.processor, createdProcessor)
+                    : "empty";
+            const ctxState = !isReplacedByNewerConnect()
+                ? readOwnedFieldState(() => this.audioContext, audioContext)
+                : "empty";
+            const streamState =
+                !isReplacedByNewerConnect() && stream ? readOwnedFieldState(() => this.stream, stream) : "empty";
             const disconnectedSince = (audioInputDisconnectCounts.get(this) || 0) !== disconnectCount;
-            const procState = createdProcessor ? readOwnedFieldState(() => this.processor, createdProcessor) : "empty";
-            const ctxState = readOwnedFieldState(() => this.audioContext, audioContext);
-            const streamState = stream ? readOwnedFieldState(() => this.stream, stream) : "empty";
             const peerReplaced = procState === "replaced" || ctxState === "replaced" || streamState === "replaced";
 
             if (createdProcessor) {
                 if (
-                    procState === "match" ||
-                    (processorAttempted && procState === "unreadable" && !disconnectedSince && !peerReplaced)
+                    !isReplacedByNewerConnect() &&
+                    (procState === "match" ||
+                        (processorAttempted && procState === "unreadable" && !disconnectedSince && !peerReplaced))
                 ) {
                     writeTeardownField(() => {
                         this.processor = null;
@@ -2555,12 +2541,15 @@ class LiveAudioInputManager {
                     disconnectLocalProcessor();
                 }
             }
+            const canClearFields = !isReplacedByNewerConnect();
             const clearContextField =
-                ctxState === "match" ||
-                (audioContextAttempted && ctxState === "unreadable" && !disconnectedSince && !peerReplaced);
+                canClearFields &&
+                (ctxState === "match" ||
+                    (audioContextAttempted && ctxState === "unreadable" && !disconnectedSince && !peerReplaced));
             const clearStreamField =
-                streamState === "match" ||
-                (streamAttempted && streamState === "unreadable" && !disconnectedSince && !peerReplaced);
+                canClearFields &&
+                (streamState === "match" ||
+                    (streamAttempted && streamState === "unreadable" && !disconnectedSince && !peerReplaced));
             const releaseContext =
                 clearContextField || !isWeakKey(audioContext) || !releasedAudioInputResources.has(audioContext)
                     ? audioContext
@@ -2669,26 +2658,36 @@ class LiveAudioInputManager {
             });
             return;
         }
+        /**
+         * Releases this connect's audioContext (and optional unstored stream)
+         * after re-checking WeakMap ownership so a re-entrant replacement
+         * connectMicrophone() inside this.audioContext getter is never wiped.
+         * @param {MediaStream | null} targetStream
+         * @returns {boolean} True when this connect has been disconnected or replaced.
+         */
+        const releasePreStreamResources = (targetStream) => {
+            const ctxState = !isReplacedByNewerConnect()
+                ? readOwnedFieldState(() => this.audioContext, audioContext)
+                : "empty";
+            const disconnectedSince = isDisconnected();
+            releaseLocalResources(audioContext, targetStream, {
+                clearAudioContextField:
+                    !isReplacedByNewerConnect() &&
+                    (ctxState === "match" || (ctxState === "unreadable" && !disconnectedSince)),
+                clearStreamField: false,
+                audioContextState: ctxState,
+            });
+            return disconnectedSince;
+        };
         try {
             audioContextAttempted = true;
             this.audioContext = audioContext;
         } catch (error) {
-            const disconnectedSince = isDisconnected();
-            const ctxState = readOwnedFieldState(() => this.audioContext, audioContext);
-            releaseLocalResources(audioContext, null, {
-                clearAudioContextField: ctxState === "match" || (ctxState === "unreadable" && !disconnectedSince),
-                clearStreamField: false,
-                audioContextState: ctxState,
-            });
+            releasePreStreamResources(null);
             throw error;
         }
         if (isDisconnected()) {
-            const ctxState = readOwnedFieldState(() => this.audioContext, audioContext);
-            releaseLocalResources(audioContext, null, {
-                clearAudioContextField: ctxState === "match",
-                clearStreamField: false,
-                audioContextState: ctxState,
-            });
+            releasePreStreamResources(null);
             return;
         }
 
@@ -2702,12 +2701,7 @@ class LiveAudioInputManager {
         try {
             const deviceId = this.deviceId;
             if (isDisconnected()) {
-                const ctxState = readOwnedFieldState(() => this.audioContext, audioContext);
-                releaseLocalResources(audioContext, null, {
-                    clearAudioContextField: ctxState === "match",
-                    clearStreamField: false,
-                    audioContextState: ctxState,
-                });
+                releasePreStreamResources(null);
                 return;
             }
             if (deviceId) {
@@ -2715,13 +2709,7 @@ class LiveAudioInputManager {
             }
             stream = await navigator.mediaDevices.getUserMedia(constraints);
         } catch (error) {
-            const disconnectedSince = isDisconnected();
-            const ctxState = readOwnedFieldState(() => this.audioContext, audioContext);
-            releaseLocalResources(audioContext, null, {
-                clearAudioContextField: ctxState === "match" || (ctxState === "unreadable" && !disconnectedSince),
-                clearStreamField: false,
-                audioContextState: ctxState,
-            });
+            const disconnectedSince = releasePreStreamResources(null);
             // A refusal for a connect that was superseded while the prompt was
             // open isn't reported: the caller would turn off the newer mic.
             if (disconnectedSince) return;
@@ -2730,34 +2718,17 @@ class LiveAudioInputManager {
             throw error;
         }
         if (isDisconnected()) {
-            const ctxState = readOwnedFieldState(() => this.audioContext, audioContext);
-            releaseLocalResources(audioContext, stream, {
-                clearAudioContextField: ctxState === "match",
-                clearStreamField: false,
-                audioContextState: ctxState,
-            });
+            releasePreStreamResources(stream);
             return;
         }
         const genAfterMic = readGeneration();
         if (!genAfterMic.ok) {
-            const disconnectedSince = isDisconnected();
-            const ctxState = readOwnedFieldState(() => this.audioContext, audioContext);
-            releaseLocalResources(audioContext, stream, {
-                clearAudioContextField: ctxState === "match" || (ctxState === "unreadable" && !disconnectedSince),
-                clearStreamField: false,
-                audioContextState: ctxState,
-            });
+            const disconnectedSince = releasePreStreamResources(stream);
             if (disconnectedSince) return;
             throw genAfterMic.error;
         }
         if (generation !== genAfterMic.value || isDisconnected()) {
-            const disconnectedSince = isDisconnected();
-            const ctxState = readOwnedFieldState(() => this.audioContext, audioContext);
-            releaseLocalResources(audioContext, stream, {
-                clearAudioContextField: ctxState === "match" || (ctxState === "unreadable" && !disconnectedSince),
-                clearStreamField: false,
-                audioContextState: ctxState,
-            });
+            releasePreStreamResources(stream);
             return;
         }
         // Held before the worklet module loads, so a disconnectMicrophone()
@@ -2766,15 +2737,22 @@ class LiveAudioInputManager {
             streamAttempted = true;
             this.stream = stream;
         } catch (error) {
+            const ctxState = !isReplacedByNewerConnect()
+                ? readOwnedFieldState(() => this.audioContext, audioContext)
+                : "empty";
+            const streamState = !isReplacedByNewerConnect()
+                ? readOwnedFieldState(() => this.stream, stream)
+                : "empty";
             const disconnectedSince = isDisconnected();
-            const ctxState = readOwnedFieldState(() => this.audioContext, audioContext);
-            const streamState = readOwnedFieldState(() => this.stream, stream);
             const peerReplaced = ctxState === "replaced" || streamState === "replaced";
+            const canClearFields = !isReplacedByNewerConnect();
             releaseLocalResources(audioContext, stream, {
                 clearAudioContextField:
-                    ctxState === "match" || (ctxState === "unreadable" && !disconnectedSince && !peerReplaced),
+                    canClearFields &&
+                    (ctxState === "match" || (ctxState === "unreadable" && !disconnectedSince && !peerReplaced)),
                 clearStreamField:
-                    streamState === "match" || (streamState === "unreadable" && !disconnectedSince && !peerReplaced),
+                    canClearFields &&
+                    (streamState === "match" || (streamState === "unreadable" && !disconnectedSince && !peerReplaced)),
                 audioContextState: ctxState,
                 streamState,
             });
@@ -3058,27 +3036,46 @@ class LiveAudioInputManager {
                 return;
             }
 
-            const rollbackInterval = (targetInterval) => {
+            const isTargetIntervalCleared = (targetInterval) => {
                 const cleared = audioInputClearedIntervals.get(this);
-                const alreadyCleared = Boolean(
-                    cleared && cleared.count > disconnectCount && cleared.interval === targetInterval
-                );
-                const intervalState = readOwnedFieldState(
-                    () => /** @type {unknown} */ (this.interval),
-                    targetInterval
-                );
-                const procState = createdProcessor
-                    ? readOwnedFieldState(() => this.processor, createdProcessor)
-                    : "empty";
-                const ctxState = readOwnedFieldState(() => this.audioContext, audioContext);
-                const streamState = stream ? readOwnedFieldState(() => this.stream, stream) : "empty";
-                const peerReplaced = procState === "replaced" || ctxState === "replaced" || streamState === "replaced";
-                if (intervalState === "match" || (intervalState === "unreadable" && !peerReplaced && !alreadyCleared)) {
-                    writeTeardownField(() => {
-                        this.interval = null;
-                    });
+                return Boolean(cleared && cleared.count > disconnectCount && cleared.interval === targetInterval);
+            };
+            const rollbackInterval = (targetInterval) => {
+                if (!isReplacedByNewerConnect()) {
+                    const intervalState = readOwnedFieldState(
+                        () => /** @type {unknown} */ (this.interval),
+                        targetInterval
+                    );
+                    if (!isReplacedByNewerConnect()) {
+                        let peerReplaced = false;
+                        if (intervalState === "unreadable") {
+                            const procState = createdProcessor
+                                ? readOwnedFieldState(() => this.processor, createdProcessor)
+                                : "empty";
+                            const ctxState = !isReplacedByNewerConnect()
+                                ? readOwnedFieldState(() => this.audioContext, audioContext)
+                                : "empty";
+                            const streamState =
+                                !isReplacedByNewerConnect() && stream
+                                    ? readOwnedFieldState(() => this.stream, stream)
+                                    : "empty";
+                            peerReplaced =
+                                procState === "replaced" || ctxState === "replaced" || streamState === "replaced";
+                        }
+                        if (
+                            !isReplacedByNewerConnect() &&
+                            (intervalState === "match" ||
+                                (intervalState === "unreadable" &&
+                                    !peerReplaced &&
+                                    !isTargetIntervalCleared(targetInterval)))
+                        ) {
+                            writeTeardownField(() => {
+                                this.interval = null;
+                            });
+                        }
+                    }
                 }
-                if (!alreadyCleared) {
+                if (!isTargetIntervalCleared(targetInterval)) {
                     clearIntervalQuietly(targetInterval);
                 }
             };
@@ -3233,6 +3230,8 @@ class LiveAudioInputManager {
      * }} [options]
      */
     _releaseConnectResources(audioContext, stream = null, options = undefined) {
+        const connectBefore = audioInputConnectCounts.get(this) || 0;
+        const isReplaced = () => (audioInputConnectCounts.get(this) || 0) !== connectBefore;
         if (stream) {
             const alreadyReleased = isWeakKey(stream) && releasedAudioInputResources.has(stream);
             if (!alreadyReleased) {
@@ -3240,15 +3239,16 @@ class LiveAudioInputManager {
                 stopStreamTracks(stream, "microphone");
             }
             const clearStream =
-                options && typeof options.clearStreamField === "boolean"
+                !isReplaced() &&
+                (options && typeof options.clearStreamField === "boolean"
                     ? options.clearStreamField
                     : (() => {
                           const state =
                               options && options.streamState
                                   ? options.streamState
                                   : readOwnedFieldState(() => this.stream, stream);
-                          return state === "match" || state === "unreadable";
-                      })();
+                          return !isReplaced() && (state === "match" || state === "unreadable");
+                      })());
             if (clearStream) {
                 writeTeardownField(() => {
                     this.stream = null;
@@ -3257,15 +3257,16 @@ class LiveAudioInputManager {
         }
         if (audioContext) {
             const clearAudioContext =
-                options && typeof options.clearAudioContextField === "boolean"
+                !isReplaced() &&
+                (options && typeof options.clearAudioContextField === "boolean"
                     ? options.clearAudioContextField
                     : (() => {
                           const state =
                               options && options.audioContextState
                                   ? options.audioContextState
                                   : readOwnedFieldState(() => this.audioContext, audioContext);
-                          return state === "match" || state === "unreadable";
-                      })();
+                          return !isReplaced() && (state === "match" || state === "unreadable");
+                      })());
             if (clearAudioContext) {
                 writeTeardownField(() => {
                     this.audioContext = null;
@@ -3606,25 +3607,34 @@ class MicLevelMeter {
                         const armRecord = { meter: this, cancelledFrames: new Set() };
                         activeMicLevelFrameArms.push(armRecord);
                         const rollbackFrame = (targetFrame) => {
-                            const alreadyCancelled = armRecord.cancelledFrames.has(targetFrame);
-                            const frameState = readOwnedFieldState(
-                                () => /** @type {unknown} */ (this.frame),
-                                targetFrame
-                            );
-                            const ctxState = readOwnedFieldState(() => this.context, context);
-                            const supersededByArm = (micLevelMeterFrameArmCounts.get(this) || 0) !== armCount;
-                            if (
-                                frameState === "match" ||
-                                (frameState === "unreadable" &&
-                                    ctxState !== "replaced" &&
-                                    !supersededByArm &&
-                                    !alreadyCancelled)
-                            ) {
-                                writeTeardownField(() => {
-                                    this.frame = null;
-                                });
+                            const isFrameReplaced = () =>
+                                (micLevelMeterStartCounts.get(this) || 0) !== startCount ||
+                                (micLevelMeterFrameArmCounts.get(this) || 0) !== armCount;
+                            if (!isFrameReplaced()) {
+                                const frameState = readOwnedFieldState(
+                                    () => /** @type {unknown} */ (this.frame),
+                                    targetFrame
+                                );
+                                if (!isFrameReplaced()) {
+                                    const ctxState =
+                                        frameState === "unreadable"
+                                            ? readOwnedFieldState(() => this.context, context)
+                                            : "empty";
+                                    const alreadyCancelled = armRecord.cancelledFrames.has(targetFrame);
+                                    if (
+                                        !isFrameReplaced() &&
+                                        (frameState === "match" ||
+                                            (frameState === "unreadable" &&
+                                                ctxState !== "replaced" &&
+                                                !alreadyCancelled))
+                                    ) {
+                                        writeTeardownField(() => {
+                                            this.frame = null;
+                                        });
+                                    }
+                                }
                             }
-                            if (!alreadyCancelled) {
+                            if (!armRecord.cancelledFrames.has(targetFrame)) {
                                 cancelAnimationFrameQuietly(targetFrame);
                             }
                         };
@@ -4404,27 +4414,30 @@ class LiveFrameSource {
         const armRecord = { source: this, clearedIntervals: new Set() };
         activeFrameSourceTimerArms.push(armRecord);
         const rollbackInterval = (targetInterval) => {
-            const alreadyCleared = armRecord.clearedIntervals.has(targetInterval);
-            const intervalState = readOwnedFieldState(
-                () => /** @type {unknown} */ (this.interval),
-                targetInterval
-            );
-            const streamState = readOwnedFieldState(() => this.stream, stream);
-            const replacedByNewAttach = (frameSourceAttachCounts.get(this) || 0) !== attachCount;
-            const replacedByNewArm = (frameSourceTimerArmCounts.get(this) || 0) !== armCount;
-            if (
-                intervalState === "match" ||
-                (intervalState === "unreadable" &&
-                    streamState !== "replaced" &&
-                    !replacedByNewAttach &&
-                    !replacedByNewArm &&
-                    !alreadyCleared)
-            ) {
-                writeTeardownField(() => {
-                    this.interval = null;
-                });
+            const isIntervalReplaced = () =>
+                (frameSourceAttachCounts.get(this) || 0) !== attachCount ||
+                (frameSourceTimerArmCounts.get(this) || 0) !== armCount;
+            if (!isIntervalReplaced()) {
+                const intervalState = readOwnedFieldState(
+                    () => /** @type {unknown} */ (this.interval),
+                    targetInterval
+                );
+                if (!isIntervalReplaced()) {
+                    const streamState =
+                        intervalState === "unreadable" ? readOwnedFieldState(() => this.stream, stream) : "empty";
+                    const alreadyCleared = armRecord.clearedIntervals.has(targetInterval);
+                    if (
+                        !isIntervalReplaced() &&
+                        (intervalState === "match" ||
+                            (intervalState === "unreadable" && streamState !== "replaced" && !alreadyCleared))
+                    ) {
+                        writeTeardownField(() => {
+                            this.interval = null;
+                        });
+                    }
+                }
             }
-            if (!alreadyCleared) {
+            if (!armRecord.clearedIntervals.has(targetInterval)) {
                 clearIntervalQuietly(targetInterval);
             }
         };
@@ -5483,31 +5496,11 @@ class LiveVideoOutputManager {
         let videoSrcAttempted = false;
         let videoSrcAssigned = false;
         const rollbackInit = () => {
-            if (mediaSourceAttempted) {
-                let clearMediaSource = !isReplaced();
-                try {
-                    clearMediaSource = this.mediaSource === mediaSource;
-                } catch {
-                    // Best effort: getter threw after assignment, so clear unless replaced.
-                }
-                if (clearMediaSource) {
-                    writeTeardownField(() => {
-                        this.mediaSource = null;
-                    });
-                }
+            if (mediaSourceAttempted && !isReplaced()) {
+                clearOwnedMediaField(this, "mediaSource", mediaSource, () => !isReplaced(), () => !isReplaced());
             }
-            if (objectUrlAttempted) {
-                let clearObjectUrl = !isReplaced();
-                try {
-                    clearObjectUrl = this.objectUrl === objectUrl;
-                } catch {
-                    // Best effort: getter threw after assignment, so clear unless replaced.
-                }
-                if (clearObjectUrl) {
-                    writeTeardownField(() => {
-                        this.objectUrl = null;
-                    });
-                }
+            if (objectUrlAttempted && !isReplaced()) {
+                clearOwnedMediaField(this, "objectUrl", objectUrl, () => !isReplaced(), () => !isReplaced());
             }
             if (videoSrcAttempted) {
                 clearMatchingVideoSrc(video, objectUrl, videoSrcAssigned && !isReplaced(), "initMediaSource");
@@ -5555,18 +5548,14 @@ class LiveVideoOutputManager {
                 let sourceBufferAttempted = false;
                 let initializedAttempted = false;
                 const rollbackSourceOpen = () => {
-                    if (sourceBufferAttempted && sourceBuffer) {
-                        let clearSourceBuffer = !isReplaced();
-                        try {
-                            clearSourceBuffer = this.sourceBuffer === sourceBuffer;
-                        } catch {
-                            // Best effort: getter threw after assignment, so clear unless replaced.
-                        }
-                        if (clearSourceBuffer) {
-                            writeTeardownField(() => {
-                                this.sourceBuffer = null;
-                            });
-                        }
+                    if (sourceBufferAttempted && sourceBuffer && !isReplaced()) {
+                        clearOwnedMediaField(
+                            this,
+                            "sourceBuffer",
+                            sourceBuffer,
+                            () => !isReplaced(),
+                            () => !isReplaced()
+                        );
                     }
                     if (initializedAttempted && !isReplaced()) {
                         writeTeardownField(() => {

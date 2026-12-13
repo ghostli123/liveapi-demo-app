@@ -43033,3 +43033,675 @@ test("MicLevelMeter.start and LiveAudioOutputManager preserve replacement fields
         }
     }
 });
+
+test("LiveAudioOutputManager rollbackSyncSetup and LiveVideoOutputManager rollbackInit/rollbackSourceOpen re-check WeakMap ownership after field reads", async () => {
+    // 1a. LiveAudioOutputManager._initializeAudioContext() rollbackSyncSetup():
+    //     both throwing audioContext getter and stale-return ready getter re-entering
+    //     close() + _initializeAudioContext() preserve the replacement context and ready promise.
+    for (const mode of ["throwAudioContext", "staleReady"]) {
+        let nextCtx = 0;
+        const created = [];
+        const { LiveAudioOutputManager } = loadScript("live-media-manager.js", ["LiveAudioOutputManager"], {
+            AudioContext: class {
+                constructor() {
+                    this.id = ++nextCtx;
+                    this.state = "running";
+                    this.closeCalls = 0;
+                    this.audioWorklet = { addModule: () => new Promise(() => {}) };
+                    created.push(this);
+                }
+                close() {
+                    this.closeCalls++;
+                    this.state = "closed";
+                    return Promise.resolve();
+                }
+            },
+            AudioWorkletNode: class {},
+            setTimeout: () => 1,
+            clearTimeout() {},
+            console: { log() {}, warn() {}, error() {} },
+        });
+        const out = new LiveAudioOutputManager();
+        let ctxBacking = null;
+        let readyBacking = null;
+        let reentered = false;
+        let readySetCount = 0;
+        Object.defineProperty(out, "audioContext", {
+            configurable: true,
+            get() {
+                if (mode === "throwAudioContext" && !reentered && ctxBacking && ctxBacking.id === 1) {
+                    reentered = true;
+                    out.close();
+                    out._initializeAudioContext();
+                    throw new Error("ctx getter boom");
+                }
+                return ctxBacking;
+            },
+            set(v) {
+                ctxBacking = v;
+            },
+        });
+        Object.defineProperty(out, "ready", {
+            configurable: true,
+            get() {
+                const prev = readyBacking;
+                if (mode === "staleReady" && !reentered && prev !== null) {
+                    reentered = true;
+                    out.close();
+                    out._initializeAudioContext();
+                    return prev;
+                }
+                return readyBacking;
+            },
+            set(v) {
+                if (v !== null) {
+                    readySetCount++;
+                    if (readySetCount === 1) {
+                        if (mode === "throwAudioContext") {
+                            throw new Error("ready setter boom");
+                        }
+                        readyBacking = v;
+                        throw new Error("ready setter post-store boom");
+                    }
+                }
+                readyBacking = v;
+            },
+        });
+        assert.throws(() => out._initializeAudioContext(), /ready setter/);
+        assert.equal(reentered, true, `${mode}: getter re-entered`);
+        assert.equal(created.length, 2, `${mode}: replacement context created`);
+        assert.equal(ctxBacking, created[1], `${mode}: replacement audioContext preserved`);
+        assert.notEqual(readyBacking, null, `${mode}: replacement ready preserved`);
+        assert.equal(created[0].closeCalls, 1, `${mode}: stale context closed once`);
+    }
+
+    // 1b. LiveVideoOutputManager.initMediaSource() rollbackInit():
+    //     throwing mediaSource getter and stale-return objectUrl getter re-entering
+    //     initMediaSource() preserve the replacement mediaSource and objectUrl.
+    for (const mode of ["throwMediaSource", "staleObjectUrl"]) {
+        let nextMs = 0;
+        const created = [];
+        const revoked = [];
+        const { LiveVideoOutputManager } = loadScript("live-media-manager.js", ["LiveVideoOutputManager"], {
+            MediaSource: class {
+                static isTypeSupported() {
+                    return true;
+                }
+                constructor() {
+                    this.id = ++nextMs;
+                    this.readyState = "closed";
+                    created.push(this);
+                }
+                addEventListener() {}
+            },
+            URL: {
+                createObjectURL: (ms) => `blob:${ms.id}`,
+                revokeObjectURL: (url) => revoked.push(url),
+            },
+            document: {
+                getElementById: () => ({
+                    src: "",
+                    getAttribute() {
+                        return this.src;
+                    },
+                    removeAttribute() {
+                        this.src = "";
+                    },
+                    load() {},
+                    play: () => Promise.resolve(),
+                    addEventListener() {},
+                }),
+            },
+            console: { log() {}, warn() {}, error() {} },
+        });
+        const vid = new LiveVideoOutputManager("avatar");
+        let msBacking = null;
+        let urlBacking = null;
+        let reentered = false;
+        let urlSetCount = 0;
+        Object.defineProperty(vid, "mediaSource", {
+            configurable: true,
+            get() {
+                if (mode === "throwMediaSource" && !reentered && msBacking && msBacking.id === 1) {
+                    reentered = true;
+                    vid.initMediaSource();
+                    throw new Error("ms getter boom");
+                }
+                return msBacking;
+            },
+            set(v) {
+                msBacking = v;
+            },
+        });
+        Object.defineProperty(vid, "objectUrl", {
+            configurable: true,
+            get() {
+                const prev = urlBacking;
+                if (mode === "staleObjectUrl" && !reentered && prev === "blob:1") {
+                    reentered = true;
+                    vid.initMediaSource();
+                    return prev;
+                }
+                return urlBacking;
+            },
+            set(v) {
+                if (v !== null) {
+                    urlSetCount++;
+                    if (urlSetCount === 1) {
+                        if (mode === "throwMediaSource") {
+                            throw new Error("url setter boom");
+                        }
+                        urlBacking = v;
+                        throw new Error("url setter post-store boom");
+                    }
+                }
+                urlBacking = v;
+            },
+        });
+        assert.throws(() => vid.initMediaSource(), /url setter/);
+        assert.equal(reentered, true, `${mode}: getter re-entered`);
+        assert.equal(created.length, 2, `${mode}: replacement mediaSource created`);
+        assert.equal(msBacking, created[1], `${mode}: replacement mediaSource preserved`);
+        assert.equal(urlBacking, "blob:2", `${mode}: replacement objectUrl preserved`);
+        assert.ok(revoked.includes("blob:1"), `${mode}: stale objectUrl revoked`);
+    }
+
+    // 1c. LiveVideoOutputManager.initMediaSource() rollbackSourceOpen():
+    //     throwing and stale-return sourceBuffer getters re-entering initMediaSource()
+    //     preserve the replacement sourceBuffer and initialized flag.
+    for (const mode of ["throwSourceBuffer", "staleSourceBuffer"]) {
+        let nextMs = 0;
+        const createdMs = [];
+        const createdSb = [];
+        const { LiveVideoOutputManager } = loadScript("live-media-manager.js", ["LiveVideoOutputManager"], {
+            MediaSource: class {
+                static isTypeSupported() {
+                    return true;
+                }
+                constructor() {
+                    this.id = ++nextMs;
+                    this.readyState = "open";
+                    this.listeners = {};
+                    createdMs.push(this);
+                }
+                addEventListener(type, fn) {
+                    this.listeners[type] = fn;
+                }
+                addSourceBuffer() {
+                    const sb = { id: this.id, updating: false, addEventListener() {} };
+                    createdSb.push(sb);
+                    return sb;
+                }
+            },
+            URL: {
+                createObjectURL: (ms) => `blob:${ms.id}`,
+                revokeObjectURL() {},
+            },
+            document: {
+                getElementById: () => ({
+                    src: "",
+                    getAttribute() {
+                        return this.src;
+                    },
+                    removeAttribute() {
+                        this.src = "";
+                    },
+                    load() {},
+                    play: () => Promise.resolve(),
+                    addEventListener() {},
+                }),
+            },
+            console: { log() {}, warn() {}, error() {} },
+        });
+        const vid = new LiveVideoOutputManager("avatar");
+        let sbBacking = null;
+        let initBacking = false;
+        let reentered = false;
+        let sbReadInRollback = false;
+        Object.defineProperty(vid, "sourceBuffer", {
+            configurable: true,
+            get() {
+                const prev = sbBacking;
+                if (sbReadInRollback && !reentered && prev && prev.id === 1) {
+                    reentered = true;
+                    vid.initMediaSource();
+                    createdMs[1].listeners.sourceopen();
+                    if (mode === "throwSourceBuffer") {
+                        throw new Error("sb getter boom");
+                    }
+                    return prev;
+                }
+                return sbBacking;
+            },
+            set(v) {
+                sbBacking = v;
+            },
+        });
+        let initSetCount = 0;
+        Object.defineProperty(vid, "initialized", {
+            configurable: true,
+            get() {
+                return initBacking;
+            },
+            set(v) {
+                if (v === true) {
+                    initSetCount++;
+                    if (initSetCount === 1) {
+                        sbReadInRollback = true;
+                        vid.resetPlayer();
+                    }
+                }
+                initBacking = v;
+            },
+        });
+        vid.initMediaSource();
+        createdMs[0].listeners.sourceopen();
+        assert.equal(reentered, true, `${mode}: getter re-entered initMediaSource`);
+        assert.equal(createdSb.length, 2, `${mode}: replacement sourceBuffer created`);
+        assert.equal(sbBacking, createdSb[1], `${mode}: replacement sourceBuffer preserved`);
+        assert.equal(initBacking, true, `${mode}: replacement initialized preserved`);
+    }
+});
+
+test("MicLevelMeter rollbackFrame, LiveFrameSource rollbackInterval, and LiveAudioInputManager rollback helpers re-check WeakMap ownership after field reads", async () => {
+    // 2a. MicLevelMeter.start() rollbackFrame():
+    //     both stale-return and throwing this.frame getters re-entering start()
+    //     preserve the replacement frame while cancelling the stale frame.
+    for (const mode of ["staleFrame", "throwFrame"]) {
+        let nextFrame = 10;
+        const cancelled = [];
+        const { MicLevelMeter } = loadScript("live-media-manager.js", ["MicLevelMeter"], {
+            AudioContext: class {
+                constructor() {
+                    this.state = "running";
+                }
+                createAnalyser() {
+                    return { fftSize: 512, getFloatTimeDomainData() {} };
+                }
+                createMediaStreamSource() {
+                    return { connect() {} };
+                }
+                close() {
+                    this.state = "closed";
+                    return Promise.resolve();
+                }
+            },
+            requestAnimationFrame: () => ++nextFrame,
+            cancelAnimationFrame: (id) => cancelled.push(id),
+            Float32Array,
+            console: { log() {}, warn() {}, error() {} },
+        });
+        const meter = new MicLevelMeter(() => {});
+        let frameBacking = null;
+        let reentered = false;
+        let setCount = 0;
+        Object.defineProperty(meter, "frame", {
+            configurable: true,
+            get() {
+                const prev = frameBacking;
+                if (!reentered && prev === 11) {
+                    reentered = true;
+                    meter.start({});
+                    if (mode === "throwFrame") throw new Error("frame getter boom");
+                    return prev;
+                }
+                return frameBacking;
+            },
+            set(v) {
+                frameBacking = v;
+                if (v !== null) {
+                    setCount++;
+                    if (setCount === 1) throw new Error("frame setter boom");
+                }
+            },
+        });
+        assert.throws(() => meter.start({}), /frame setter boom/);
+        assert.equal(reentered, true, `${mode}: getter re-entered start()`);
+        assert.equal(nextFrame, 12, `${mode}: replacement frame armed`);
+        assert.equal(frameBacking, 12, `${mode}: replacement frame preserved`);
+        assert.deepStrictEqual(cancelled, [11], `${mode}: stale frame cancelled once`);
+    }
+
+    // 2b. LiveFrameSource.startSendingFrames() rollbackInterval():
+    //     both stale-return and throwing this.interval getters re-entering
+    //     startSendingFrames() preserve the replacement interval while clearing the stale one.
+    for (const mode of ["staleInterval", "throwInterval"]) {
+        let nextInt = 20;
+        const cleared = [];
+        const { LiveFrameSource } = loadScript("live-media-manager.js", ["LiveFrameSource"], {
+            setInterval: () => ++nextInt,
+            clearInterval: (id) => cleared.push(id),
+            console: { log() {}, warn() {}, error() {} },
+        });
+        const src = new LiveFrameSource("vid", "can");
+        src.stream = { id: "s1" };
+        let intBacking = null;
+        let reentered = false;
+        let setCount = 0;
+        Object.defineProperty(src, "interval", {
+            configurable: true,
+            get() {
+                const prev = intBacking;
+                if (!reentered && prev === 21) {
+                    reentered = true;
+                    intBacking = null;
+                    src.startSendingFrames();
+                    if (mode === "throwInterval") throw new Error("interval getter boom");
+                    return prev;
+                }
+                return intBacking;
+            },
+            set(v) {
+                setCount++;
+                intBacking = v;
+                if (setCount === 1) throw new Error("interval setter boom");
+            },
+        });
+        assert.throws(() => src.startSendingFrames(), /interval setter boom/);
+        assert.equal(reentered, true, `${mode}: getter re-entered startSendingFrames()`);
+        assert.equal(nextInt, 22, `${mode}: replacement interval armed`);
+        assert.equal(intBacking, 22, `${mode}: replacement interval preserved`);
+        assert.deepStrictEqual(cleared, [21], `${mode}: stale interval cleared once`);
+    }
+
+    // 2c. LiveAudioInputManager.connectMicrophone() releasePreStreamResources():
+    //     stale-return and throwing this.audioContext getters re-entering connectMicrophone()
+    //     preserve the replacement audioContext and stop the stale stream.
+    for (const mode of ["staleCtx", "throwCtx"]) {
+        let nextCtx = 0;
+        let gumCall = 0;
+        let resolveGum1;
+        let track1Stops = 0;
+        const createdCtxs = [];
+        const { LiveAudioInputManager } = loadScript("live-media-manager.js", ["LiveAudioInputManager"], {
+            AudioContext: class {
+                constructor() {
+                    this.id = ++nextCtx;
+                    this.state = "running";
+                    this.closeCalls = 0;
+                    this.audioWorklet = { addModule: async () => {} };
+                    createdCtxs.push(this);
+                }
+                createMediaStreamSource() {
+                    return { connect() {} };
+                }
+                close() {
+                    this.closeCalls++;
+                    this.state = "closed";
+                    return Promise.resolve();
+                }
+            },
+            AudioWorkletNode: class {
+                constructor() {
+                    this.port = { onmessage: null };
+                }
+                connect() {}
+                disconnect() {}
+            },
+            navigator: {
+                mediaDevices: {
+                    getUserMedia: () => {
+                        gumCall++;
+                        if (gumCall === 1) {
+                            return new Promise((r) => {
+                                resolveGum1 = r;
+                            });
+                        }
+                        return new Promise(() => {});
+                    },
+                },
+            },
+            setInterval: () => 1,
+            clearInterval() {},
+            console: { log() {}, warn() {}, error() {} },
+        });
+        const mgr = new LiveAudioInputManager();
+        let ctxBacking = null;
+        let reentered = false;
+        Object.defineProperty(mgr, "audioContext", {
+            configurable: true,
+            get() {
+                const prev = ctxBacking;
+                if (!reentered && prev && prev.id === 1) {
+                    reentered = true;
+                    void mgr.connectMicrophone();
+                    if (mode === "throwCtx") throw new Error("ctx getter boom");
+                    return prev;
+                }
+                return ctxBacking;
+            },
+            set(v) {
+                ctxBacking = v;
+            },
+        });
+        const p1 = mgr.connectMicrophone();
+        mgr.generation++;
+        const t1 = {
+            kind: "audio",
+            readyState: "live",
+            stop() {
+                track1Stops++;
+            },
+            addEventListener() {},
+        };
+        resolveGum1({ getTracks: () => [t1], getAudioTracks: () => [t1] });
+        await p1;
+        assert.equal(reentered, true, `${mode}: getter re-entered connectMicrophone()`);
+        assert.equal(createdCtxs.length, 2, `${mode}: replacement audioContext created`);
+        assert.equal(ctxBacking, createdCtxs[1], `${mode}: replacement audioContext preserved`);
+        assert.equal(track1Stops, 1, `${mode}: stale stream stopped`);
+        assert.equal(createdCtxs[0].closeCalls, 1, `${mode}: stale audioContext closed`);
+    }
+
+    // 2d. LiveAudioInputManager.connectMicrophone() releaseIfStillOwned() (post-stream):
+    //     stale-return this.stream getter re-entering connectMicrophone() preserves
+    //     the replacement audioContext and stream without wiping this.stream after re-entry.
+    {
+        let nextCtx = 0;
+        let gumCall = 0;
+        let resolveWorklet1;
+        let signalWorklet1;
+        const worklet1Called = new Promise((r) => {
+            signalWorklet1 = r;
+        });
+        let signalGum2;
+        const gum2Resolved = new Promise((r) => {
+            signalGum2 = r;
+        });
+        let track1Stops = 0;
+        const createdCtxs = [];
+        const { LiveAudioInputManager } = loadScript("live-media-manager.js", ["LiveAudioInputManager"], {
+            AudioContext: class {
+                constructor() {
+                    this.id = ++nextCtx;
+                    this.state = "running";
+                    this.closeCalls = 0;
+                    this.audioWorklet = {
+                        addModule: () => {
+                            if (this.id === 1) {
+                                signalWorklet1();
+                                return new Promise((r) => {
+                                    resolveWorklet1 = r;
+                                });
+                            }
+                            return new Promise(() => {});
+                        },
+                    };
+                    createdCtxs.push(this);
+                }
+                createMediaStreamSource() {
+                    return { connect() {} };
+                }
+                close() {
+                    this.closeCalls++;
+                    this.state = "closed";
+                    return Promise.resolve();
+                }
+            },
+            AudioWorkletNode: class {
+                constructor() {
+                    this.port = { onmessage: null };
+                }
+                connect() {}
+                disconnect() {}
+            },
+            navigator: {
+                mediaDevices: {
+                    getUserMedia: () => {
+                        gumCall++;
+                        if (gumCall === 1) {
+                            const t1 = {
+                                kind: "audio",
+                                readyState: "live",
+                                stop() {
+                                    track1Stops++;
+                                },
+                                addEventListener() {},
+                            };
+                            return Promise.resolve({
+                                id: "s1",
+                                getTracks: () => [t1],
+                                getAudioTracks: () => [t1],
+                            });
+                        }
+                        const t2 = { kind: "audio", readyState: "live", stop() {}, addEventListener() {} };
+                        const s2 = { id: "s2", getTracks: () => [t2], getAudioTracks: () => [t2] };
+                        signalGum2();
+                        return Promise.resolve(s2);
+                    },
+                },
+            },
+            setInterval: () => 1,
+            clearInterval() {},
+            console: { log() {}, warn() {}, error() {} },
+        });
+        const mgr = new LiveAudioInputManager();
+        let streamBacking = null;
+        let reentered = false;
+        let triggerReenter = false;
+        let inReentry = false;
+        let streamNullWritesAfterReenter = 0;
+        Object.defineProperty(mgr, "stream", {
+            configurable: true,
+            get() {
+                const prev = streamBacking;
+                if (triggerReenter && !reentered && prev && prev.id === "s1") {
+                    reentered = true;
+                    inReentry = true;
+                    try {
+                        void mgr.connectMicrophone();
+                    } finally {
+                        inReentry = false;
+                    }
+                    return prev;
+                }
+                return streamBacking;
+            },
+            set(v) {
+                if (reentered && !inReentry && v === null) {
+                    streamNullWritesAfterReenter++;
+                }
+                streamBacking = v;
+            },
+        });
+        const p1 = mgr.connectMicrophone();
+        await worklet1Called;
+        triggerReenter = true;
+        mgr.generation++;
+        resolveWorklet1();
+        await p1;
+        await gum2Resolved;
+        await Promise.resolve();
+        await Promise.resolve();
+        assert.equal(reentered, true, "stream getter re-entered connectMicrophone()");
+        assert.equal(streamNullWritesAfterReenter, 0, "no stale stream=null write after re-entry");
+        assert.equal(createdCtxs.length, 2, "replacement audioContext created");
+        assert.equal(mgr.audioContext, createdCtxs[1], "replacement audioContext preserved");
+        assert.equal(streamBacking && streamBacking.id, "s2", "replacement stream preserved");
+        assert.equal(track1Stops, 1, "stale stream stopped");
+    }
+
+    // 2e. LiveAudioInputManager.connectMicrophone() rollbackInterval():
+    //     both stale-return and throwing this.interval getters re-entering
+    //     connectMicrophone() skip stale interval=null writes and avoid double-clearing.
+    for (const mode of ["staleInterval", "throwInterval"]) {
+        let nextInt = 30;
+        const cleared = [];
+        const { LiveAudioInputManager } = loadScript("live-media-manager.js", ["LiveAudioInputManager"], {
+            AudioContext: class {
+                constructor() {
+                    this.state = "running";
+                    this.audioWorklet = { addModule: async () => {} };
+                }
+                createMediaStreamSource() {
+                    return { connect() {} };
+                }
+                close() {
+                    this.state = "closed";
+                    return Promise.resolve();
+                }
+            },
+            AudioWorkletNode: class {
+                constructor() {
+                    this.port = { onmessage: null };
+                }
+                connect() {}
+                disconnect() {}
+            },
+            navigator: {
+                mediaDevices: {
+                    getUserMedia: async () => {
+                        const t = { kind: "audio", readyState: "live", stop() {}, addEventListener() {} };
+                        return { getTracks: () => [t], getAudioTracks: () => [t] };
+                    },
+                },
+            },
+            setInterval: () => ++nextInt,
+            clearInterval: (id) => cleared.push(id),
+            console: { log() {}, warn() {}, error() {} },
+        });
+        const mgr = new LiveAudioInputManager();
+        let intBacking = null;
+        let reentered = false;
+        let inReentry = false;
+        let nullWritesAfterReenter = 0;
+        let setCount = 0;
+        let replacementPromise = null;
+        Object.defineProperty(mgr, "interval", {
+            configurable: true,
+            get() {
+                const prev = intBacking;
+                if (!reentered && prev === 31) {
+                    reentered = true;
+                    inReentry = true;
+                    try {
+                        replacementPromise = mgr.connectMicrophone();
+                    } finally {
+                        inReentry = false;
+                    }
+                    if (mode === "throwInterval") throw new Error("interval getter boom");
+                    return prev;
+                }
+                return intBacking;
+            },
+            set(v) {
+                if (reentered && !inReentry && v === null) {
+                    nullWritesAfterReenter++;
+                }
+                intBacking = v;
+                if (v !== null) {
+                    setCount++;
+                    if (setCount === 1) throw new Error("interval setter boom");
+                }
+            },
+        });
+        await assert.rejects(() => mgr.connectMicrophone(), /interval setter boom/);
+        assert.equal(nullWritesAfterReenter, 0, `${mode}: no stale interval=null write after re-entry`);
+        assert.ok(replacementPromise, `${mode}: replacement connectMicrophone started`);
+        await replacementPromise;
+        assert.equal(reentered, true, `${mode}: getter re-entered connectMicrophone()`);
+        assert.equal(nextInt, 32, `${mode}: replacement interval armed`);
+        assert.equal(intBacking, 32, `${mode}: replacement interval preserved`);
+        assert.deepStrictEqual(cleared, [31], `${mode}: stale interval cleared once`);
+    }
+});
