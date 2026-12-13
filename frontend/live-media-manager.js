@@ -1550,15 +1550,19 @@ class LiveAudioOutputManager {
                 } catch {
                     // Best effort; aborted suppresses error reporting and backoff below.
                 }
-                try {
-                    this.audioContext = null;
-                } catch {
-                    // Best effort; continue cleanup.
+                if (!isReplaced()) {
+                    try {
+                        this.audioContext = null;
+                    } catch {
+                        // Best effort; continue cleanup.
+                    }
                 }
-                try {
-                    this.ready = null;
-                } catch {
-                    // Best effort; continue cleanup.
+                if (!isReplaced()) {
+                    try {
+                        this.ready = null;
+                    } catch {
+                        // Best effort; continue cleanup.
+                    }
                 }
                 throw new Error("Audio context closed during initialization");
             }
@@ -1586,22 +1590,25 @@ class LiveAudioOutputManager {
                     const beforeResumeCount = audioOutputResumeCounts.get(this) || 0;
                     const beforeInitCount = audioOutputInitCounts.get(this) || 0;
                     const beforeCrashCount = audioOutputCrashCounts.get(this) || 0;
+                    const lifecycleChanged = () =>
+                        (audioOutputCloseCounts.get(this) || 0) !== beforeCloseCount ||
+                        (audioOutputResumeCounts.get(this) || 0) !== beforeResumeCount ||
+                        (audioOutputInitCounts.get(this) || 0) !== beforeInitCount ||
+                        (audioOutputCrashCounts.get(this) || 0) !== beforeCrashCount;
                     /** @type {unknown} */
                     let called = null;
                     try {
                         const handler = this.processorFailed;
+                        if (lifecycleChanged()) {
+                            return;
+                        }
                         if (typeof handler !== "function") {
                             throw new TypeError("processorFailed is not a function");
                         }
                         called = handler;
                         handler.call(this, workletNode, event);
                     } catch {
-                        const lifecycleChanged =
-                            (audioOutputCloseCounts.get(this) || 0) !== beforeCloseCount ||
-                            (audioOutputResumeCounts.get(this) || 0) !== beforeResumeCount ||
-                            (audioOutputInitCounts.get(this) || 0) !== beforeInitCount ||
-                            (audioOutputCrashCounts.get(this) || 0) !== beforeCrashCount;
-                        if (!lifecycleChanged && called !== fallback && typeof fallback === "function") {
+                        if (!lifecycleChanged() && called !== fallback && typeof fallback === "function") {
                             try {
                                 fallback.call(this, workletNode, event);
                             } catch {
@@ -3436,6 +3443,14 @@ const micLevelMeterStartCounts = new WeakMap();
 const micLevelMeterFrameArmCounts = new WeakMap();
 
 /**
+ * Counts prototype `_emitLevel()` runs per MicLevelMeter so `stop()` does not
+ * run the fallback `_emitLevel(0)` a second time when an override delegates to
+ * `MicLevelMeter.prototype._emitLevel` and then throws.
+ * @type {WeakMap<object, number>}
+ */
+const micLevelMeterEmitCounts = new WeakMap();
+
+/**
  * Tracks AudioContext instances already closed by MicLevelMeter.stop() so
  * superseded start() rollbacks do not close the same context twice.
  * @type {WeakSet<object>}
@@ -3515,6 +3530,9 @@ class MicLevelMeter {
 
     /** @param {number} level */
     _emitLevel(level) {
+        if (isWeakKey(this)) {
+            micLevelMeterEmitCounts.set(this, (micLevelMeterEmitCounts.get(this) || 0) + 1);
+        }
         const onLevel = this.onLevel;
         if (typeof onLevel === "function") onLevel.call(this, level);
     }
@@ -3544,7 +3562,7 @@ class MicLevelMeter {
                 throw new Error("AudioContext is not supported in this browser");
             }
             const context = new AudioContextCtor();
-            if (this.generation !== generation || (micLevelMeterStopCounts.get(this) || 0) !== startStopCount) {
+            if (!isStartCurrent() || this.generation !== generation || !isStartCurrent()) {
                 closeAudioContext(context);
                 return;
             }
@@ -3562,10 +3580,17 @@ class MicLevelMeter {
                     // Best effort; the meter still reads silence if resume is blocked.
                 }
             }
-            const stoppedDuringSetup = (micLevelMeterStopCounts.get(this) || 0) !== startStopCount;
+            if ((micLevelMeterStartCounts.get(this) || 0) !== startCount) {
+                if (!closedMicLevelContexts.has(context)) {
+                    closeAudioContext(context);
+                }
+                return;
+            }
             const currentContext = this.context;
-            if (stoppedDuringSetup || currentContext !== context) {
-                if (currentContext === context) {
+            const replacedDuringSetup = (micLevelMeterStartCounts.get(this) || 0) !== startCount;
+            const stoppedDuringSetup = (micLevelMeterStopCounts.get(this) || 0) !== startStopCount;
+            if (replacedDuringSetup || stoppedDuringSetup || currentContext !== context) {
+                if (!replacedDuringSetup && currentContext === context) {
                     writeTeardownField(() => {
                         this.context = null;
                     });
@@ -3847,12 +3872,13 @@ class MicLevelMeter {
             this.stopping = true;
         });
         const fallbackEmitLevel = MicLevelMeter.prototype._emitLevel;
+        const beforeEmitCount = micLevelMeterEmitCounts.get(this) || 0;
         /** @type {unknown} */
         let calledEmitLevel = null;
         try {
             if (!isSuperseded()) {
                 const emitLevel = /** @type {unknown} */ (this._emitLevel);
-                if (!isSuperseded()) {
+                if (!isSuperseded() && (micLevelMeterEmitCounts.get(this) || 0) === beforeEmitCount) {
                     if (typeof emitLevel === "function") {
                         calledEmitLevel = emitLevel;
                         emitLevel.call(this, 0);
@@ -3864,7 +3890,12 @@ class MicLevelMeter {
             }
         } catch (error) {
             console.error("Error in MicLevelMeter stop:", error);
-            if (!isRestarted() && calledEmitLevel !== fallbackEmitLevel && typeof fallbackEmitLevel === "function") {
+            if (
+                !isRestarted() &&
+                (micLevelMeterEmitCounts.get(this) || 0) === beforeEmitCount &&
+                calledEmitLevel !== fallbackEmitLevel &&
+                typeof fallbackEmitLevel === "function"
+            ) {
                 try {
                     fallbackEmitLevel.call(this, 0);
                 } catch (fallbackError) {

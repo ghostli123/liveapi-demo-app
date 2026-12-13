@@ -44507,3 +44507,273 @@ test("LiveVideoOutputManager.initMediaSource sourceopen catch re-checks WeakMap 
         assert.equal(markUnplayableCalls, 0, `${mode}: markUnplayable not called on replacement`);
     }
 });
+
+test("LiveAudioOutputManager onprocessorerror and closed-context cleanup re-check WeakMap ownership", async () => {
+    // 1. workletNode.onprocessorerror: this.processorFailed getter triggering close(), resume(),
+    //    or replacement initializeAudioContext() skips invoking the returned stale handler.
+    for (const action of ["close", "resume", "init", "delegate-throw"]) {
+        let createdNode = null;
+        const { LiveAudioOutputManager } = loadScript("live-media-manager.js", ["LiveAudioOutputManager"], {
+            AudioContext: class {
+                constructor() {
+                    this.state = "running";
+                    this.destination = {};
+                    this.audioWorklet = { addModule: () => Promise.resolve() };
+                }
+                resume() {
+                    return Promise.resolve();
+                }
+                close() {
+                    this.state = "closed";
+                    return Promise.resolve();
+                }
+            },
+            AudioWorkletNode: class {
+                constructor() {
+                    this.port = { postMessage() {} };
+                    createdNode = this;
+                }
+                connect() {}
+                disconnect() {}
+            },
+            performance: { now: () => 1000 },
+            console: { log() {}, warn() {}, error() {} },
+        });
+        const out = new LiveAudioOutputManager();
+        await out.initializeAudioContext();
+        const firstNode = createdNode;
+        let reentered = false;
+        let staleHandlerCalls = 0;
+        let reportCalls = 0;
+        out.onPlayerError = () => {
+            reportCalls++;
+        };
+        const origProto = LiveAudioOutputManager.prototype.processorFailed;
+        if (action === "delegate-throw") {
+            out.processorFailed = function (node, ev) {
+                origProto.call(this, node, ev);
+                throw new Error("post-delegate boom");
+            };
+        } else {
+            Object.defineProperty(out, "processorFailed", {
+                configurable: true,
+                get() {
+                    if (!reentered) {
+                        reentered = true;
+                        Object.defineProperty(out, "processorFailed", {
+                            configurable: true,
+                            writable: true,
+                            value: origProto,
+                        });
+                        if (action === "close") {
+                            out.close();
+                        } else if (action === "resume") {
+                            out.resume();
+                        } else {
+                            out.close();
+                            void out.initializeAudioContext();
+                        }
+                    }
+                    return () => {
+                        staleHandlerCalls++;
+                    };
+                },
+            });
+        }
+        firstNode.onprocessorerror(new Error("worklet boom"));
+        if (action === "delegate-throw") {
+            assert.equal(reportCalls, 1, "delegate-throw: processorFailed fallback not duplicated");
+        } else {
+            assert.equal(reentered, true, `${action}: getter re-entered`);
+            assert.equal(staleHandlerCalls, 0, `${action}: stale processorFailed handler skipped`);
+            assert.equal(reportCalls, 0, `${action}: no stale error reported`);
+        }
+    }
+
+    // 2. _initializeAudioContext() contextState === "closed": re-entrant initializeAudioContext()
+    //    inside this.generation setter or this.audioContext setter preserves replacement audioContext/ready.
+    for (const hook of ["generationSetter", "audioContextSetter"]) {
+        const created = [];
+        const pending = [];
+        const { LiveAudioOutputManager } = loadScript("live-media-manager.js", ["LiveAudioOutputManager"], {
+            AudioContext: class {
+                constructor() {
+                    this.id = created.length + 1;
+                    this.state = "running";
+                    this.destination = {};
+                    this.audioWorklet = {
+                        addModule: () =>
+                            new Promise((resolve) => {
+                                pending.push(resolve);
+                            }),
+                    };
+                    created.push(this);
+                }
+                close() {
+                    this.state = "closed";
+                    return Promise.resolve();
+                }
+            },
+            performance: { now: () => 1000 },
+            console: { log() {}, warn() {}, error() {} },
+        });
+        const out = new LiveAudioOutputManager();
+        const p1 = out.initializeAudioContext();
+        p1.catch(() => {});
+        let reentered = false;
+        if (hook === "generationSetter") {
+            let gen = 0;
+            Object.defineProperty(out, "generation", {
+                configurable: true,
+                get() {
+                    return gen;
+                },
+                set(v) {
+                    gen = v;
+                    if (!reentered && created[0].state === "closed") {
+                        reentered = true;
+                        out.audioContext = null;
+                        out.ready = null;
+                        void out.initializeAudioContext();
+                    }
+                },
+            });
+        } else {
+            let backingAc = out.audioContext;
+            Object.defineProperty(out, "audioContext", {
+                configurable: true,
+                get() {
+                    return backingAc;
+                },
+                set(v) {
+                    backingAc = v;
+                    if (v === null && !reentered && created[0].state === "closed") {
+                        reentered = true;
+                        out.ready = null;
+                        void out.initializeAudioContext();
+                    }
+                },
+            });
+        }
+        created[0].state = "closed";
+        pending[0]();
+        await new Promise((r) => setTimeout(r, 20));
+        assert.equal(reentered, true, `${hook}: re-entered initializeAudioContext`);
+        assert.equal(created.length, 2, `${hook}: replacement AudioContext created`);
+        assert.equal(out.audioContext && out.audioContext.id, 2, `${hook}: replacement audioContext preserved`);
+        assert.notEqual(out.ready, null, `${hook}: replacement ready preserved`);
+    }
+});
+
+test("MicLevelMeter.start() stoppedDuringSetup and MicLevelMeter.stop() _emitLevel re-check WeakMap ownership and delegation", () => {
+    // 1. MicLevelMeter.stop(): _emitLevel override or getter delegating to prototype._emitLevel
+    //    then throwing fires onLevel(0) once; non-delegating throw still falls back to prototype.
+    for (const mode of ["override-delegate-throw", "getter-delegate-throw", "getter-delegate-return", "override-throw-no-delegate"]) {
+        const levels = [];
+        const { MicLevelMeter } = loadScript("live-media-manager.js", ["MicLevelMeter"], {
+            cancelAnimationFrame() {},
+            console: { log() {}, warn() {}, error() {} },
+        });
+        const meter = new MicLevelMeter((v) => levels.push(v));
+        const origEmit = MicLevelMeter.prototype._emitLevel;
+        if (mode === "override-delegate-throw") {
+            meter._emitLevel = function (v) {
+                origEmit.call(this, v);
+                throw new Error("after delegate boom");
+            };
+        } else if (mode === "getter-delegate-throw") {
+            Object.defineProperty(meter, "_emitLevel", {
+                configurable: true,
+                get() {
+                    origEmit.call(this, 0);
+                    throw new Error("getter delegate boom");
+                },
+            });
+        } else if (mode === "getter-delegate-return") {
+            Object.defineProperty(meter, "_emitLevel", {
+                configurable: true,
+                get() {
+                    origEmit.call(this, 0);
+                    return (v) => levels.push(v);
+                },
+            });
+        } else {
+            meter._emitLevel = () => {
+                throw new Error("no delegate boom");
+            };
+        }
+        meter.stop();
+        assert.deepEqual(levels, [0], `${mode}: onLevel(0) fired exactly once`);
+    }
+
+    // 2. MicLevelMeter.start(): re-entrant start() inside this.context getter (with or without prior stop())
+    //    or inside context.resume() preserves replacement context and closes only the stale context.
+    for (const mode of ["stop-then-context-getter", "context-getter-only", "resume-starts-replacement"]) {
+        const created = [];
+        let resumeDone = false;
+        let reentered = false;
+        const { MicLevelMeter } = loadScript("live-media-manager.js", ["MicLevelMeter"], {
+            AudioContext: class {
+                constructor() {
+                    this.id = created.length + 1;
+                    this.state = this.id === 1 ? "suspended" : "running";
+                    this.closed = 0;
+                    created.push(this);
+                }
+                resume() {
+                    if (this.id === 1) {
+                        if (mode === "stop-then-context-getter") {
+                            meter.stop();
+                        } else if (mode === "resume-starts-replacement") {
+                            reentered = true;
+                            meter.start({ fake: true });
+                        }
+                        resumeDone = true;
+                    }
+                    return Promise.resolve();
+                }
+                createAnalyser() {
+                    return { fftSize: 4, getFloatTimeDomainData() {} };
+                }
+                createMediaStreamSource() {
+                    return { connect() {} };
+                }
+                close() {
+                    this.closed++;
+                    this.state = "closed";
+                    return Promise.resolve();
+                }
+            },
+            requestAnimationFrame: () => 1,
+            cancelAnimationFrame() {},
+            console: { log() {}, warn() {}, error() {} },
+        });
+        const meter = new MicLevelMeter(() => {});
+        let ctxBacking = null;
+        Object.defineProperty(meter, "context", {
+            configurable: true,
+            get() {
+                if (
+                    (mode === "stop-then-context-getter" || mode === "context-getter-only") &&
+                    resumeDone &&
+                    !reentered
+                ) {
+                    reentered = true;
+                    const stale = created[0];
+                    meter.start({ fake: true });
+                    return stale;
+                }
+                return ctxBacking;
+            },
+            set(v) {
+                ctxBacking = v;
+            },
+        });
+        meter.start({ fake: true });
+        assert.equal(reentered, true, `${mode}: re-entered start()`);
+        assert.equal(created.length, 2, `${mode}: replacement context created`);
+        assert.equal(ctxBacking && ctxBacking.id, 2, `${mode}: replacement context preserved`);
+        assert.equal(created[0].closed, 1, `${mode}: stale context closed once`);
+        assert.equal(created[1].closed, 0, `${mode}: replacement context kept open`);
+    }
+});

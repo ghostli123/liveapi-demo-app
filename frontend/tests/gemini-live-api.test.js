@@ -26847,3 +26847,58 @@ test("runGeminiTeardownMethodIf() skips duplicate prototype fallbacks after dele
         assert.deepEqual(writes["download-speed"], ["0.00"], `_setBandwidthText (${mode}): download written once`);
     }
 });
+
+test("GeminiLiveAPI._teardownSessionQuietly() skips duplicate prototype fallback after delegating overrides or getters", () => {
+    for (const mode of [
+        "override-delegate-throw",
+        "getter-delegate-throw",
+        "getter-delegate-return",
+        "override-throw-no-delegate",
+    ]) {
+        const { GeminiLiveAPI } = loadScript("gemini-live-api.js", ["GeminiLiveAPI"], {
+            WebSocket: { OPEN: 1, CONNECTING: 0, CLOSING: 2, CLOSED: 3 },
+            console: { log() {}, warn() {}, error() {} },
+        });
+        const api = new GeminiLiveAPI("ws://localhost:18731/ws", "/api/control", "/api/post_endpoint");
+        let clearSetupCalls = 0;
+        api.clearSetupTimer = () => {
+            clearSetupCalls++;
+        };
+        const origProto = GeminiLiveAPI.prototype._teardownSession;
+        if (mode === "override-delegate-throw") {
+            api._teardownSession = function (opts) {
+                origProto.call(this, opts);
+                throw new Error("after delegate boom");
+            };
+        } else if (mode === "getter-delegate-throw") {
+            Object.defineProperty(api, "_teardownSession", {
+                configurable: true,
+                get() {
+                    origProto.call(this);
+                    throw new Error("getter delegate boom");
+                },
+            });
+        } else if (mode === "getter-delegate-return") {
+            Object.defineProperty(api, "_teardownSession", {
+                configurable: true,
+                get() {
+                    origProto.call(this);
+                    return () => {
+                        clearSetupCalls++;
+                    };
+                },
+            });
+        } else {
+            api._teardownSession = () => {
+                throw new Error("no delegate boom");
+            };
+        }
+        const ok = api._teardownSessionQuietly();
+        assert.equal(clearSetupCalls, 1, `${mode}: _teardownSession ran exactly once`);
+        assert.equal(
+            ok,
+            mode === "override-throw-no-delegate",
+            `${mode}: returns true only when fallback completes teardown`
+        );
+    }
+});

@@ -2411,6 +2411,7 @@ class GeminiLiveAPI {
         const startBefore = getApiCounter(sessionStartCounts, this);
         const prepareBefore = getApiCounter(prepareAttemptCounts, this);
         const setupWsBefore = getApiCounter(setupWsAttemptCounts, this);
+        const teardownBefore = getApiCounter(sessionTeardownCounts, this);
         const isReplaced = () =>
             getApiCounter(sessionStartCounts, this) !== startBefore ||
             getApiCounter(prepareAttemptCounts, this) !== prepareBefore ||
@@ -2420,7 +2421,7 @@ class GeminiLiveAPI {
         let called = null;
         try {
             const method = this._teardownSession;
-            if (isReplaced()) {
+            if (isReplaced() || getApiCounter(sessionTeardownCounts, this) !== teardownBefore) {
                 return false;
             }
             if (typeof method !== "function") {
@@ -2434,7 +2435,12 @@ class GeminiLiveAPI {
             }
             return true;
         } catch {
-            if (isReplaced() || called === fallback || typeof fallback !== "function") {
+            if (
+                isReplaced() ||
+                getApiCounter(sessionTeardownCounts, this) !== teardownBefore ||
+                called === fallback ||
+                typeof fallback !== "function"
+            ) {
                 return false;
             }
             try {
