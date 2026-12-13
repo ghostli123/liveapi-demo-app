@@ -47661,3 +47661,410 @@ test("LiveAudioOutputManager._initializeAudioContext() re-checks WeakMap ownersh
         }
     }
 });
+
+test("G3RtcWebRtcManager.completeSession() re-checks WeakMap ownership after every this.pc read", async () => {
+    const loadRtc = (extraGlobals = {}) =>
+        loadScript("live-media-manager.js", ["G3RtcWebRtcManager"], {
+            window: { setInterval, clearInterval, setTimeout, clearTimeout },
+            document: { getElementById: () => null },
+            console: { log() {}, warn() {}, error() {} },
+            performance: { now: () => 2000 },
+            setTimeout: () => 1,
+            clearTimeout() {},
+            setInterval: () => 2,
+            clearInterval() {},
+            ...extraGlobals,
+        });
+
+    // 1. Re-entrant close() inside this.pc getter right after reading connectionState
+    //    or after clearOwnedConnectTimer() stops before reading this.startStatsPolling.
+    for (const phase of ["post-connectionState", "post-clearConnectTimer"]) {
+        let statsGetterReads = 0;
+        let statsStarts = 0;
+        let reentered = false;
+        let connStateRead = false;
+        let clearConnectRan = false;
+        const { G3RtcWebRtcManager } = loadRtc();
+        const rtc = new G3RtcWebRtcManager(null);
+        const pc1 = {
+            setRemoteDescription: async () => {},
+            get connectionState() {
+                connStateRead = true;
+                return "connecting";
+            },
+            close() {},
+            getSenders: () => [],
+        };
+        let backingPc = pc1;
+        const origClearConnect = rtc.clearConnectTimer;
+        rtc.clearConnectTimer = function () {
+            clearConnectRan = true;
+            return origClearConnect.call(this);
+        };
+        Object.defineProperty(rtc, "startStatsPolling", {
+            configurable: true,
+            get() {
+                statsGetterReads++;
+                return () => {
+                    statsStarts++;
+                };
+            },
+        });
+        Object.defineProperty(rtc, "pc", {
+            configurable: true,
+            get() {
+                const trigger = phase === "post-connectionState" ? connStateRead : clearConnectRan;
+                if (trigger && !reentered) {
+                    reentered = true;
+                    rtc.close();
+                    return pc1;
+                }
+                return backingPc;
+            },
+            set(v) {
+                backingPc = v;
+            },
+        });
+        await rtc.completeSession("v=0\r\n");
+        assert.equal(reentered, true, `${phase}: this.pc getter re-entered close()`);
+        assert.equal(statsGetterReads, 0, `${phase}: startStatsPolling getter not read after close()`);
+        assert.equal(statsStarts, 0, `${phase}: startStatsPolling not invoked after close()`);
+    }
+
+    // 2. Re-entrant close() inside this.pc getter after reading this.startStatsPolling
+    //    stops before invoking startStatsPolling.call(this).
+    {
+        let statsStarts = 0;
+        let reentered = false;
+        let readStartStats = false;
+        const { G3RtcWebRtcManager } = loadRtc();
+        const rtc = new G3RtcWebRtcManager(null);
+        const pc1 = {
+            setRemoteDescription: async () => {},
+            connectionState: "connecting",
+            close() {},
+            getSenders: () => [],
+        };
+        let backingPc = pc1;
+        Object.defineProperty(rtc, "startStatsPolling", {
+            configurable: true,
+            get() {
+                readStartStats = true;
+                return () => {
+                    statsStarts++;
+                };
+            },
+        });
+        Object.defineProperty(rtc, "pc", {
+            configurable: true,
+            get() {
+                if (readStartStats && !reentered) {
+                    reentered = true;
+                    rtc.close();
+                    return pc1;
+                }
+                return backingPc;
+            },
+            set(v) {
+                backingPc = v;
+            },
+        });
+        await rtc.completeSession("v=0\r\n");
+        assert.equal(reentered, true, "post-startStatsPolling-getter: this.pc getter re-entered close()");
+        assert.equal(statsStarts, 0, "post-startStatsPolling-getter: startStatsPolling not invoked after close()");
+    }
+
+    // 3. Re-entrant close() inside this.pc getter after invoking startStatsPolling
+    //    or after reading this.hasConnected stops before reading hasConnected / arming setTimeout.
+    for (const phase of ["post-startStatsPolling-call", "post-hasConnected"]) {
+        let hasConnectedReads = 0;
+        let timeoutsScheduled = 0;
+        let statsRan = false;
+        let reentered = false;
+        const { G3RtcWebRtcManager } = loadRtc({
+            setTimeout: () => ++timeoutsScheduled,
+        });
+        const rtc = new G3RtcWebRtcManager(null);
+        const pc1 = {
+            setRemoteDescription: async () => {},
+            connectionState: "connecting",
+            close() {},
+            getSenders: () => [],
+        };
+        let backingPc = pc1;
+        rtc.startStatsPolling = () => {
+            statsRan = true;
+        };
+        Object.defineProperty(rtc, "hasConnected", {
+            configurable: true,
+            get() {
+                hasConnectedReads++;
+                return false;
+            },
+            set() {},
+        });
+        Object.defineProperty(rtc, "pc", {
+            configurable: true,
+            get() {
+                const trigger = phase === "post-startStatsPolling-call" ? statsRan : hasConnectedReads > 0;
+                if (trigger && !reentered) {
+                    reentered = true;
+                    rtc.close();
+                    return pc1;
+                }
+                return backingPc;
+            },
+            set(v) {
+                backingPc = v;
+            },
+        });
+        await rtc.completeSession("v=0\r\n");
+        assert.equal(reentered, true, `${phase}: this.pc getter re-entered close()`);
+        assert.equal(timeoutsScheduled, 0, `${phase}: connectTimer not scheduled after close()`);
+        if (phase === "post-startStatsPolling-call") {
+            assert.equal(hasConnectedReads, 0, `${phase}: hasConnected not read after close()`);
+        }
+    }
+
+    // 4. isStillOwned() pre-store and post-store: re-entrant close() inside this.pc getter
+    //    returning stale pc1 prevents writing this.connectTimer (pre-store) and clears/rolls back
+    //    the timer (post-store) while clearing the timeout.
+    for (const phase of ["pre-store", "post-store"]) {
+        let timeouts = 0;
+        const cleared = [];
+        let timerScheduled = false;
+        let timerStored = false;
+        let reentered = false;
+        let timerWritesAfterClose = 0;
+        let stopStatsGetterReadsAfterClose = 0;
+        const { G3RtcWebRtcManager } = loadRtc({
+            setTimeout: () => {
+                timerScheduled = true;
+                return ++timeouts;
+            },
+            clearTimeout: (id) => cleared.push(id),
+        });
+        const rtc = new G3RtcWebRtcManager(null);
+        const pc1 = {
+            setRemoteDescription: async () => {},
+            connectionState: "connecting",
+            close() {},
+            getSenders: () => [],
+        };
+        let backingPc = pc1;
+        let backingTimer = null;
+        rtc.startStatsPolling = () => {};
+        const origStopStats = rtc.stopStatsPolling;
+        Object.defineProperty(rtc, "stopStatsPolling", {
+            configurable: true,
+            get() {
+                if (reentered) stopStatsGetterReadsAfterClose++;
+                return origStopStats;
+            },
+        });
+        Object.defineProperty(rtc, "connectTimer", {
+            configurable: true,
+            get: () => {
+                if (phase === "post-store" && reentered) {
+                    throw new Error("connectTimer unreadable during close");
+                }
+                return backingTimer;
+            },
+            set(v) {
+                if (reentered && v !== null) timerWritesAfterClose++;
+                backingTimer = v;
+                if (v !== null) timerStored = true;
+            },
+        });
+        Object.defineProperty(rtc, "pc", {
+            configurable: true,
+            get() {
+                const trigger = phase === "pre-store" ? timerScheduled : timerStored;
+                if (trigger && !reentered) {
+                    reentered = true;
+                    rtc.close();
+                    return pc1;
+                }
+                return backingPc;
+            },
+            set(v) {
+                backingPc = v;
+            },
+        });
+        await rtc.completeSession("v=0\r\n");
+        assert.equal(reentered, true, `${phase}: isStillOwned() this.pc getter re-entered close()`);
+        assert.equal(timerWritesAfterClose, 0, `${phase}: connectTimer not written after close()`);
+        assert.deepStrictEqual(cleared, [1], `${phase}: armed connectTimer cleared once`);
+        assert.equal(backingTimer, null, `${phase}: connectTimer cleared to null`);
+        assert.equal(
+            stopStatsGetterReadsAfterClose,
+            1,
+            `${phase}: stopStatsPolling read only once (by close()), not again after close()`
+        );
+    }
+});
+
+test("G3RtcWebRtcManager.startStatsPolling() tick re-checks WeakMap ownership after pc, getStats, isTickCurrent, and stats.forEach reads", async () => {
+    const loadRtc = (extraGlobals = {}) =>
+        loadScript("live-media-manager.js", ["G3RtcWebRtcManager"], {
+            window: { setInterval, clearInterval, setTimeout, clearTimeout },
+            document: { getElementById: () => null },
+            console: { log() {}, warn() {}, error() {} },
+            performance: { now: () => 2000 },
+            setTimeout: () => 1,
+            clearTimeout() {},
+            setInterval: () => 2,
+            clearInterval() {},
+            ...extraGlobals,
+        });
+
+    // 1. Re-entrant stopStatsPolling() or close() inside this.pc getter or pc.getStats getter
+    //    at tick entry skips invoking pc.getStats().
+    for (const [site, action] of [
+        ["pc-getter", "stop"],
+        ["pc-getter", "close"],
+        ["getStats-getter", "stop"],
+        ["getStats-getter", "close"],
+    ]) {
+        let tickFn = null;
+        let getStatsCalls = 0;
+        let reentered = false;
+        const { G3RtcWebRtcManager } = loadRtc({
+            setInterval: (fn) => {
+                tickFn = fn;
+                return 7;
+            },
+        });
+        const rtc = new G3RtcWebRtcManager(null);
+        const pc1 = {
+            close() {},
+            getSenders: () => [],
+        };
+        const invokeAction = () => {
+            if (action === "close") rtc.close();
+            else rtc.stopStatsPolling();
+        };
+        Object.defineProperty(pc1, "getStats", {
+            configurable: true,
+            get() {
+                if (site === "getStats-getter" && !reentered) {
+                    reentered = true;
+                    invokeAction();
+                }
+                return async () => {
+                    getStatsCalls++;
+                    return new Map();
+                };
+            },
+        });
+        let backingPc = pc1;
+        let inTick = false;
+        Object.defineProperty(rtc, "pc", {
+            configurable: true,
+            get() {
+                if (site === "pc-getter" && inTick && !reentered) {
+                    reentered = true;
+                    invokeAction();
+                    return pc1;
+                }
+                return backingPc;
+            },
+            set(v) {
+                backingPc = v;
+            },
+        });
+        rtc.startStatsPolling();
+        inTick = true;
+        await tickFn();
+        inTick = false;
+        assert.equal(reentered, true, `${site}/${action}: re-entered inside getter`);
+        assert.equal(getStatsCalls, 0, `${site}/${action}: pc.getStats() not called after supersede`);
+    }
+
+    // 2. Re-entrant close() inside stats.forEach getter skips invoking forEach.
+    {
+        let tickFn = null;
+        let forEachCalls = 0;
+        let reentered = false;
+        const { G3RtcWebRtcManager } = loadRtc({
+            setInterval: (fn) => {
+                tickFn = fn;
+                return 8;
+            },
+        });
+        const rtc = new G3RtcWebRtcManager(null);
+        const fakeStats = {};
+        Object.defineProperty(fakeStats, "forEach", {
+            configurable: true,
+            get() {
+                if (!reentered) {
+                    reentered = true;
+                    rtc.close();
+                }
+                return () => {
+                    forEachCalls++;
+                };
+            },
+        });
+        rtc.pc = {
+            getStats: async () => fakeStats,
+            close() {},
+            getSenders: () => [],
+        };
+        rtc.startStatsPolling();
+        await tickFn();
+        assert.equal(reentered, true, "stats.forEach getter re-entered close()");
+        assert.equal(forEachCalls, 0, "stats.forEach not invoked after close()");
+    }
+
+    // 3. Re-entrant close() inside isTickCurrent() this.pc getter returning stale pc1
+    //    stops before overwriting #webrtc-fps or lastBytesReceived.
+    {
+        let tickFn = null;
+        let reentered = false;
+        const fpsEl = { textContent: "--" };
+        let readFpsEl = false;
+        const { G3RtcWebRtcManager } = loadRtc({
+            document: {
+                getElementById: (id) => {
+                    if (id === "webrtc-fps") {
+                        readFpsEl = true;
+                        return fpsEl;
+                    }
+                    return null;
+                },
+            },
+            setInterval: (fn) => {
+                tickFn = fn;
+                return 9;
+            },
+        });
+        const rtc = new G3RtcWebRtcManager(null);
+        const pc1 = {
+            getStats: async () => [
+                { type: "inbound-rtp", kind: "video", bytesReceived: 5000, packetsLost: 0, framesPerSecond: 30 },
+            ],
+            close() {},
+            getSenders: () => [],
+        };
+        let backingPc = pc1;
+        Object.defineProperty(rtc, "pc", {
+            configurable: true,
+            get() {
+                if (readFpsEl && !reentered) {
+                    reentered = true;
+                    rtc.close();
+                    return pc1;
+                }
+                return backingPc;
+            },
+            set(v) {
+                backingPc = v;
+            },
+        });
+        rtc.startStatsPolling();
+        await tickFn();
+        assert.equal(reentered, true, "isTickCurrent() this.pc getter re-entered close()");
+        assert.equal(fpsEl.textContent, "--", "closed manager #webrtc-fps not overwritten with stale FPS");
+    }
+});

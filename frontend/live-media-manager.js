@@ -8002,7 +8002,7 @@ class G3RtcWebRtcManager {
             }
             return;
         }
-        if (!isSessionOwned() || this.pc !== pc) return;
+        if (!isSessionOwned() || this.pc !== pc || !isSessionOwned()) return;
         if (connectionState === "failed" || connectionState === "closed") {
             stopOwnedStatsPolling();
             if (isSessionOwned() && readTeardownField(() => this.pc) === pc && isSessionOwned()) {
@@ -8015,7 +8015,7 @@ class G3RtcWebRtcManager {
         // once connected (see onconnectionstatechange above), and skipped if
         // the connection already connected or ended during setRemoteDescription.
         clearOwnedConnectTimer();
-        if (!isSessionOwned() || this.pc !== pc) {
+        if (!isSessionOwned() || this.pc !== pc || !isSessionOwned()) {
             return;
         }
         const statsStartCountBeforeStart = g3RtcStatsStartCounts.get(this) || 0;
@@ -8026,7 +8026,7 @@ class G3RtcWebRtcManager {
         } catch (error) {
             console.warn("[WebRTC] Could not start stats polling:", error);
         }
-        if (!isSessionOwned() || this.pc !== pc) {
+        if (!isSessionOwned() || this.pc !== pc || !isSessionOwned()) {
             return;
         }
         let statsPollingInvoked = false;
@@ -8058,7 +8058,7 @@ class G3RtcWebRtcManager {
         };
 
         try {
-            if (!isSessionOwned() || this.pc !== pc) {
+            if (!isSessionOwned() || this.pc !== pc || !isSessionOwned()) {
                 if (shouldStopOwnedStats()) {
                     runWebRtcTeardownMethod(this, "stopStatsPolling", { shouldRun: shouldStopOwnedStats });
                 }
@@ -8068,7 +8068,7 @@ class G3RtcWebRtcManager {
             const armCount = (g3RtcConnectTimerArmCounts.get(this) || 0) + 1;
             g3RtcConnectTimerArmCounts.set(this, armCount);
             if (connectionState !== "connected" && !this.hasConnected) {
-                if (!isSessionOwned() || this.pc !== pc) {
+                if (!isSessionOwned() || this.pc !== pc || !isSessionOwned()) {
                     if (shouldStopOwnedStats()) {
                         runWebRtcTeardownMethod(this, "stopStatsPolling", { shouldRun: shouldStopOwnedStats });
                     }
@@ -8095,12 +8095,12 @@ class G3RtcWebRtcManager {
                         return false;
                     }
                 };
-                const isStillOwned = () =>
+                const isConnectTimerOwned = () =>
                     (g3RtcCloseCounts.get(this) || 0) === closeCount &&
                     (g3RtcInitiateCounts.get(this) || 0) === initiateCount &&
                     (g3RtcConnectTimerClearCounts.get(this) || 0) === clearCount &&
-                    (g3RtcConnectTimerArmCounts.get(this) || 0) === armCount &&
-                    pcStillMatches();
+                    (g3RtcConnectTimerArmCounts.get(this) || 0) === armCount;
+                const isStillOwned = () => isConnectTimerOwned() && pcStillMatches() && isConnectTimerOwned();
                 const rollbackConnectTimer = (targetTimer) => {
                     connectTimerDisarmed = true;
                     const closeBeforeRead = g3RtcCloseCounts.get(this) || 0;
@@ -8205,7 +8205,7 @@ class G3RtcWebRtcManager {
                         if (!armRecord.clearedTimers.has(timer)) {
                             clearTimeoutQuietly(timer);
                         }
-                        if (shouldStopOwnedStats() && !pcStillMatches()) {
+                        if (shouldStopOwnedStats() && !pcStillMatches() && shouldStopOwnedStats()) {
                             runWebRtcTeardownMethod(this, "stopStatsPolling", { shouldRun: shouldStopOwnedStats });
                         }
                         return;
@@ -8219,7 +8219,7 @@ class G3RtcWebRtcManager {
                     }
                     if (!isStillOwned()) {
                         rollbackConnectTimer(timer);
-                        if (shouldStopOwnedStats() && !pcStillMatches()) {
+                        if (shouldStopOwnedStats() && !pcStillMatches() && shouldStopOwnedStats()) {
                             runWebRtcTeardownMethod(this, "stopStatsPolling", { shouldRun: shouldStopOwnedStats });
                         }
                     }
@@ -8989,11 +8989,14 @@ class G3RtcWebRtcManager {
                     try {
                         if (disarmed || !isPollOwned()) return;
                         const pc = this.pc;
-                        if (!pc) return;
-                        const stats = await pc.getStats();
+                        if (disarmed || !isPollOwned() || !pc) return;
+                        const getStats = pc.getStats;
+                        if (disarmed || !isPollOwned()) return;
+                        const stats = await getStats.call(pc);
                         // Chrome still delivers stats after close(); a newer session
                         // reset the counters, and a closed one shows nothing.
-                        const isTickCurrent = () => !disarmed && isPollOwned() && this.pc === pc;
+                        const isTickCurrent = () =>
+                            !disarmed && isPollOwned() && this.pc === pc && !disarmed && isPollOwned();
                         if (!isTickCurrent()) return;
                         let bytesReceived = 0;
                         let hasBytesReceived = false;
@@ -9003,6 +9006,7 @@ class G3RtcWebRtcManager {
                         let framesPerSecond = /** @type {number | null} */ (null);
 
                         const forEach = stats ? stats.forEach : null;
+                        if (!isTickCurrent()) return;
                         if (typeof forEach === "function") {
                             forEach.call(stats, (report) => {
                                 try {
