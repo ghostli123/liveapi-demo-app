@@ -50999,3 +50999,532 @@ test("MicLevelMeter.start() and runTick() re-check WeakMap ownership after Audio
         meter.stop();
     }
 });
+
+test("LiveAudioInputManager, LiveVideoManager, LiveScreenManager, and G3RtcWebRtcManager re-check WeakMap ownership after navigator.mediaDevices prompt getters", async () => {
+    const makeStream = (kind = "audio") => {
+        const track = fakeTrack(kind);
+        return {
+            track,
+            getTracks: () => [track],
+            getAudioTracks: () => (kind === "audio" ? [track] : []),
+            getVideoTracks: () => (kind === "video" ? [track] : []),
+        };
+    };
+
+    // 1. LiveAudioInputManager.connectMicrophone(): re-entrant disconnectMicrophone() or replacement connectMicrophone()
+    //    inside navigator.mediaDevices or mediaDevices.getUserMedia getter must close stale context and skip stale prompt.
+    for (const getterName of ["mediaDevices", "getUserMedia"]) {
+        for (const action of ["disconnect", "replace"]) {
+            let mgr;
+            let reentered = false;
+            let staleGumCalls = 0;
+            let replacementGumCalls = 0;
+            let replacementPromise = null;
+            const createdContexts = [];
+            const replacementStream = makeStream("audio");
+            const replacementWorkletPort = { onmessage: null };
+
+            class FakeAudioContext {
+                constructor() {
+                    this.state = "running";
+                    this.closed = 0;
+                    this.audioWorklet = { addModule: async () => {} };
+                    this.createMediaStreamSource = () => ({ connect() {} });
+                    createdContexts.push(this);
+                }
+                close() {
+                    this.closed++;
+                    this.state = "closed";
+                    return Promise.resolve();
+                }
+            }
+            class FakeAudioWorkletNode {
+                constructor() {
+                    this.port = replacementWorkletPort;
+                }
+                disconnect() {}
+            }
+
+            const triggerReentry = () => {
+                reentered = true;
+                if (action === "disconnect") {
+                    mgr.disconnectMicrophone();
+                } else {
+                    replacementPromise = mgr.connectMicrophone();
+                }
+            };
+
+            const replacementMediaDevices = {
+                getUserMedia: async () => {
+                    replacementGumCalls++;
+                    return replacementStream;
+                },
+            };
+            const firstMediaDevices = {};
+            if (getterName === "getUserMedia") {
+                Object.defineProperty(firstMediaDevices, "getUserMedia", {
+                    configurable: true,
+                    get() {
+                        if (!reentered) {
+                            triggerReentry();
+                            return () => {
+                                staleGumCalls++;
+                                return Promise.resolve(makeStream("audio"));
+                            };
+                        }
+                        return replacementMediaDevices.getUserMedia;
+                    },
+                });
+            } else {
+                firstMediaDevices.getUserMedia = () => {
+                    staleGumCalls++;
+                    return Promise.resolve(makeStream("audio"));
+                };
+            }
+
+            const nav = {};
+            if (getterName === "mediaDevices") {
+                Object.defineProperty(nav, "mediaDevices", {
+                    configurable: true,
+                    get() {
+                        if (!reentered) {
+                            triggerReentry();
+                            return firstMediaDevices;
+                        }
+                        return replacementMediaDevices;
+                    },
+                });
+            } else {
+                nav.mediaDevices = firstMediaDevices;
+            }
+
+            const { LiveAudioInputManager } = loadScript("live-media-manager.js", ["LiveAudioInputManager"], {
+                AudioContext: FakeAudioContext,
+                AudioWorkletNode: FakeAudioWorkletNode,
+                navigator: nav,
+                setInterval: () => 1,
+                clearInterval() {},
+                console: { log() {}, warn() {}, error() {} },
+            });
+            mgr = new LiveAudioInputManager();
+            await mgr.connectMicrophone();
+            if (replacementPromise) await replacementPromise;
+
+            const label = `connectMicrophone/${getterName}/${action}`;
+            assert.equal(reentered, true, `${label}: getter ran`);
+            assert.equal(staleGumCalls, 0, `${label}: stale getUserMedia not invoked`);
+            assert.equal(createdContexts[0].closed, 1, `${label}: stale AudioContext closed once`);
+            if (action === "disconnect") {
+                assert.equal(mgr.audioContext, null, `${label}: audioContext cleared`);
+                assert.equal(mgr.stream, null, `${label}: stream cleared`);
+            } else {
+                assert.equal(replacementGumCalls, 1, `${label}: replacement getUserMedia ran`);
+                assert.equal(createdContexts.length, 2, `${label}: replacement context created`);
+                assert.equal(createdContexts[1].closed, 0, `${label}: replacement context intact`);
+                assert.equal(mgr.audioContext, createdContexts[1], `${label}: replacement context kept`);
+                assert.equal(mgr.stream, replacementStream, `${label}: replacement stream kept`);
+                mgr.disconnectMicrophone();
+            }
+        }
+    }
+
+    // 2. LiveVideoManager.startWebcam(): re-entrant stopWebcam() or replacement startWebcam()
+    //    inside navigator.mediaDevices or mediaDevices.getUserMedia getter must return false without invoking stale prompt.
+    for (const getterName of ["mediaDevices", "getUserMedia"]) {
+        for (const action of ["stop", "replace"]) {
+            let mgr;
+            let reentered = false;
+            let staleGumCalls = 0;
+            let replacementGumCalls = 0;
+            let replacementPromise = null;
+            const replacementStream = makeStream("video");
+
+            const triggerReentry = () => {
+                reentered = true;
+                if (action === "stop") {
+                    mgr.stopWebcam();
+                } else {
+                    replacementPromise = mgr.startWebcam({ sendFrames: false });
+                }
+            };
+
+            const replacementMediaDevices = {
+                getUserMedia: async () => {
+                    replacementGumCalls++;
+                    return replacementStream;
+                },
+            };
+            const firstMediaDevices = {};
+            if (getterName === "getUserMedia") {
+                Object.defineProperty(firstMediaDevices, "getUserMedia", {
+                    configurable: true,
+                    get() {
+                        if (!reentered) {
+                            triggerReentry();
+                            return () => {
+                                staleGumCalls++;
+                                return Promise.resolve(makeStream("video"));
+                            };
+                        }
+                        return replacementMediaDevices.getUserMedia;
+                    },
+                });
+            } else {
+                firstMediaDevices.getUserMedia = () => {
+                    staleGumCalls++;
+                    return Promise.resolve(makeStream("video"));
+                };
+            }
+
+            const nav = {};
+            if (getterName === "mediaDevices") {
+                Object.defineProperty(nav, "mediaDevices", {
+                    configurable: true,
+                    get() {
+                        if (!reentered) {
+                            triggerReentry();
+                            return firstMediaDevices;
+                        }
+                        return replacementMediaDevices;
+                    },
+                });
+            } else {
+                nav.mediaDevices = firstMediaDevices;
+            }
+
+            const { LiveVideoManager } = loadScript("live-media-manager.js", ["LiveVideoManager"], {
+                navigator: nav,
+                console: { log() {}, warn() {}, error() {} },
+            });
+            mgr = new LiveVideoManager(null, null);
+            const started = await mgr.startWebcam({ sendFrames: false });
+            const replacementStarted = replacementPromise ? await replacementPromise : null;
+
+            const label = `startWebcam/${getterName}/${action}`;
+            assert.equal(reentered, true, `${label}: getter ran`);
+            assert.equal(started, false, `${label}: superseded startWebcam returns false`);
+            assert.equal(staleGumCalls, 0, `${label}: stale getUserMedia not invoked`);
+            if (action === "stop") {
+                assert.equal(mgr.stream, null, `${label}: stream remains null`);
+            } else {
+                assert.equal(replacementStarted, true, `${label}: replacement startWebcam succeeds`);
+                assert.equal(replacementGumCalls, 1, `${label}: replacement getUserMedia ran`);
+                assert.equal(mgr.stream, replacementStream, `${label}: replacement stream kept`);
+                assert.equal(replacementStream.track.readyState, "live", `${label}: replacement track live`);
+                mgr.stopWebcam();
+            }
+        }
+    }
+
+    // 3. LiveScreenManager.startCapture(): re-entrant stopCapture() or replacement startCapture()
+    //    inside navigator.mediaDevices or mediaDevices.getDisplayMedia getter must return false without invoking stale prompt.
+    for (const getterName of ["mediaDevices", "getDisplayMedia"]) {
+        for (const action of ["stop", "replace"]) {
+            let mgr;
+            let reentered = false;
+            let staleGdmCalls = 0;
+            let replacementGdmCalls = 0;
+            let replacementPromise = null;
+            const replacementStream = makeStream("video");
+
+            const triggerReentry = () => {
+                reentered = true;
+                if (action === "stop") {
+                    mgr.stopCapture();
+                } else {
+                    replacementPromise = mgr.startCapture({ sendFrames: false });
+                }
+            };
+
+            const replacementMediaDevices = {
+                getDisplayMedia: async () => {
+                    replacementGdmCalls++;
+                    return replacementStream;
+                },
+            };
+            const firstMediaDevices = {};
+            if (getterName === "getDisplayMedia") {
+                Object.defineProperty(firstMediaDevices, "getDisplayMedia", {
+                    configurable: true,
+                    get() {
+                        if (!reentered) {
+                            triggerReentry();
+                            return () => {
+                                staleGdmCalls++;
+                                return Promise.resolve(makeStream("video"));
+                            };
+                        }
+                        return replacementMediaDevices.getDisplayMedia;
+                    },
+                });
+            } else {
+                firstMediaDevices.getDisplayMedia = () => {
+                    staleGdmCalls++;
+                    return Promise.resolve(makeStream("video"));
+                };
+            }
+
+            const nav = {};
+            if (getterName === "mediaDevices") {
+                Object.defineProperty(nav, "mediaDevices", {
+                    configurable: true,
+                    get() {
+                        if (!reentered) {
+                            triggerReentry();
+                            return firstMediaDevices;
+                        }
+                        return replacementMediaDevices;
+                    },
+                });
+            } else {
+                nav.mediaDevices = firstMediaDevices;
+            }
+
+            const { LiveScreenManager } = loadScript("live-media-manager.js", ["LiveScreenManager"], {
+                navigator: nav,
+                console: { log() {}, warn() {}, error() {} },
+            });
+            mgr = new LiveScreenManager(null, null);
+            const started = await mgr.startCapture({ sendFrames: false });
+            const replacementStarted = replacementPromise ? await replacementPromise : null;
+
+            const label = `startCapture/${getterName}/${action}`;
+            assert.equal(reentered, true, `${label}: getter ran`);
+            assert.equal(started, false, `${label}: superseded startCapture returns false`);
+            assert.equal(staleGdmCalls, 0, `${label}: stale getDisplayMedia not invoked`);
+            if (action === "stop") {
+                assert.equal(mgr.stream, null, `${label}: stream remains null`);
+            } else {
+                assert.equal(replacementStarted, true, `${label}: replacement startCapture succeeds`);
+                assert.equal(replacementGdmCalls, 1, `${label}: replacement getDisplayMedia ran`);
+                assert.equal(mgr.stream, replacementStream, `${label}: replacement stream kept`);
+                assert.equal(replacementStream.track.readyState, "live", `${label}: replacement track live`);
+                mgr.stopCapture();
+            }
+        }
+    }
+
+    // 4. G3RtcWebRtcManager.startMicrophone(): re-entrant stopMicrophone(), close(), or replacement startMicrophone()
+    //    inside navigator.mediaDevices or mediaDevices.getUserMedia getter must not invoke stale prompt.
+    for (const getterName of ["mediaDevices", "getUserMedia"]) {
+        for (const action of ["stop", "close", "replace"]) {
+            let mgr;
+            let reentered = false;
+            let staleGumCalls = 0;
+            let replacementGumCalls = 0;
+            let replacementPromise = null;
+            const replacementStream = makeStream("audio");
+
+            const triggerReentry = () => {
+                reentered = true;
+                if (action === "stop") {
+                    mgr.stopMicrophone();
+                } else if (action === "close") {
+                    mgr.close();
+                } else {
+                    replacementPromise = mgr.startMicrophone();
+                }
+            };
+
+            const replacementMediaDevices = {
+                getUserMedia: async () => {
+                    replacementGumCalls++;
+                    return replacementStream;
+                },
+            };
+            const firstMediaDevices = {};
+            if (getterName === "getUserMedia") {
+                Object.defineProperty(firstMediaDevices, "getUserMedia", {
+                    configurable: true,
+                    get() {
+                        if (!reentered) {
+                            triggerReentry();
+                            return () => {
+                                staleGumCalls++;
+                                return Promise.resolve(makeStream("audio"));
+                            };
+                        }
+                        return replacementMediaDevices.getUserMedia;
+                    },
+                });
+            } else {
+                firstMediaDevices.getUserMedia = () => {
+                    staleGumCalls++;
+                    return Promise.resolve(makeStream("audio"));
+                };
+            }
+
+            const nav = {};
+            if (getterName === "mediaDevices") {
+                Object.defineProperty(nav, "mediaDevices", {
+                    configurable: true,
+                    get() {
+                        if (!reentered) {
+                            triggerReentry();
+                            return firstMediaDevices;
+                        }
+                        return replacementMediaDevices;
+                    },
+                });
+            } else {
+                nav.mediaDevices = firstMediaDevices;
+            }
+
+            const { G3RtcWebRtcManager } = loadScript("live-media-manager.js", ["G3RtcWebRtcManager"], {
+                navigator: nav,
+                console: { log() {}, warn() {}, error() {} },
+            });
+            mgr = new G3RtcWebRtcManager();
+            await mgr.startMicrophone();
+            if (replacementPromise) await replacementPromise;
+
+            const label = `g3RtcStartMicrophone/${getterName}/${action}`;
+            assert.equal(reentered, true, `${label}: getter ran`);
+            assert.equal(staleGumCalls, 0, `${label}: stale getUserMedia not invoked`);
+            if (action === "replace") {
+                assert.equal(replacementGumCalls, 1, `${label}: replacement getUserMedia ran`);
+                assert.equal(mgr.micStream, replacementStream, `${label}: replacement micStream kept`);
+                assert.equal(replacementStream.track.readyState, "live", `${label}: replacement track live`);
+                mgr.stopMicrophone();
+            } else {
+                assert.equal(mgr.micStream, null, `${label}: micStream remains null`);
+            }
+        }
+    }
+});
+
+test("LiveFrameSource.newFrame() re-checks WeakMap ownership after frameData.then getter while suppressing stale native Promise rejections", async () => {
+    const unhandled = [];
+    const onUnhandled = (reason) => unhandled.push(reason);
+    process.on("unhandledRejection", onUnhandled);
+    try {
+        const makeVideoStream = () => {
+            const track = fakeTrack("video");
+            return { getTracks: () => [track], getVideoTracks: () => [track] };
+        };
+
+        // 1. Re-entrant _detach() or _attach() inside frameData.then getter must not invoke returned then().
+        for (const action of ["detach", "reattach"]) {
+            const errors = [];
+            let reentered = false;
+            let staleThenCalls = 0;
+            const { LiveFrameSource } = loadScript("live-media-manager.js", ["LiveFrameSource"], {
+                console: { log() {}, warn() {}, error: (...args) => errors.push(args) },
+            });
+            const src = new LiveFrameSource(null, null);
+            src._attach(makeVideoStream(), false);
+            src.captureFrameB64 = () => ({
+                get then() {
+                    if (!reentered) {
+                        reentered = true;
+                        if (action === "detach") {
+                            src._detach();
+                        } else {
+                            src._attach(makeVideoStream(), false);
+                        }
+                    }
+                    return () => {
+                        staleThenCalls++;
+                    };
+                },
+            });
+            src.newFrame();
+            assert.equal(reentered, true, `${action}: then getter ran`);
+            assert.equal(staleThenCalls, 0, `${action}: stale then() not invoked`);
+            assert.deepEqual(errors, [], `${action}: no stale error logged`);
+            src._detach();
+        }
+
+        // 2. When captureFrameB64() already detached/re-attached before returning a custom thenable,
+        //    frameData.then getter is not read at all.
+        for (const action of ["detach", "reattach"]) {
+            const errors = [];
+            let thenGetterReads = 0;
+            let staleThenCalls = 0;
+            const { LiveFrameSource } = loadScript("live-media-manager.js", ["LiveFrameSource"], {
+                console: { log() {}, warn() {}, error: (...args) => errors.push(args) },
+            });
+            const src = new LiveFrameSource(null, null);
+            src._attach(makeVideoStream(), false);
+            src.captureFrameB64 = () => {
+                if (action === "detach") src._detach();
+                else src._attach(makeVideoStream(), false);
+                return {
+                    get then() {
+                        thenGetterReads++;
+                        return () => {
+                            staleThenCalls++;
+                        };
+                    },
+                };
+            };
+            src.newFrame();
+            assert.equal(thenGetterReads, 0, `${action}: stale custom thenable getter skipped`);
+            assert.equal(staleThenCalls, 0, `${action}: stale then() not invoked`);
+            assert.deepEqual(errors, [], `${action}: no error logged`);
+            src._detach();
+        }
+
+        // 3. Stale native rejected Promise (before or during custom .then getter, including throwing getter)
+        //    suppresses unhandledRejection without invoking custom then() or logging stale errors.
+        for (const mode of ["detachedBeforeReturn", "detachedInThenGetter", "detachedAndThrowInThenGetter"]) {
+            const errors = [];
+            let staleCustomThenCalls = 0;
+            const { LiveFrameSource } = loadScript("live-media-manager.js", ["LiveFrameSource"], {
+                console: { log() {}, warn() {}, error: (...args) => errors.push(args) },
+            });
+            const src = new LiveFrameSource(null, null);
+            src._attach(makeVideoStream(), false);
+            src.captureFrameB64 = () => {
+                const rejected = Promise.reject(new Error(`stale-${mode}`));
+                if (mode === "detachedBeforeReturn") {
+                    src._detach();
+                } else {
+                    Object.defineProperty(rejected, "then", {
+                        configurable: true,
+                        get() {
+                            src._detach();
+                            if (mode === "detachedAndThrowInThenGetter") {
+                                throw new Error("then getter boom after detach");
+                            }
+                            return () => {
+                                staleCustomThenCalls++;
+                            };
+                        },
+                    });
+                }
+                return rejected;
+            };
+            src.newFrame();
+            await new Promise((r) => setTimeout(r, 0));
+            assert.equal(staleCustomThenCalls, 0, `${mode}: stale custom then() not invoked`);
+            assert.deepEqual(errors, [], `${mode}: stale error suppressed`);
+        }
+
+        // 4. Non-superseded rejecting thenable still logs its rejection once.
+        {
+            const errors = [];
+            let thenCalls = 0;
+            const { LiveFrameSource } = loadScript("live-media-manager.js", ["LiveFrameSource"], {
+                console: { log() {}, warn() {}, error: (...args) => errors.push(args) },
+            });
+            const src = new LiveFrameSource(null, null);
+            src._attach(makeVideoStream(), false);
+            src.captureFrameB64 = () => ({
+                then(_onFulfilled, onRejected) {
+                    thenCalls++;
+                    onRejected(new Error("current async capture error"));
+                },
+            });
+            src.newFrame();
+            assert.equal(thenCalls, 1);
+            assert.equal(errors.length, 1);
+            src._detach();
+        }
+
+        await new Promise((r) => setTimeout(r, 0));
+        assert.deepEqual(unhandled, []);
+    } finally {
+        process.off("unhandledRejection", onUnhandled);
+    }
+});

@@ -2904,7 +2904,22 @@ class LiveAudioInputManager {
             if (deviceId) {
                 constraints.audio.deviceId = { exact: deviceId };
             }
-            stream = await navigator.mediaDevices.getUserMedia(constraints);
+            const nav = navigator;
+            if (isDisconnected()) {
+                releasePreStreamResources(null);
+                return;
+            }
+            const mediaDevices = nav.mediaDevices;
+            if (isDisconnected()) {
+                releasePreStreamResources(null);
+                return;
+            }
+            const getUserMedia = mediaDevices.getUserMedia;
+            if (isDisconnected()) {
+                releasePreStreamResources(null);
+                return;
+            }
+            stream = await getUserMedia.call(mediaDevices, constraints);
         } catch (error) {
             const disconnectedSince = releasePreStreamResources(null);
             // A refusal for a connect that was superseded while the prompt was
@@ -4976,8 +4991,23 @@ class LiveFrameSource {
             return;
         }
         if (frameData && (typeof frameData === "object" || typeof frameData === "function")) {
+            const suppressNativePromiseRejection = () => {
+                try {
+                    Promise.prototype.then.call(frameData, undefined, () => {});
+                } catch {
+                    // Non-Promise thenable or hostile constructor: skip stale invocation.
+                }
+            };
+            if (isSuperseded()) {
+                suppressNativePromiseRejection();
+                return;
+            }
             try {
                 const then = /** @type {{then?: unknown}} */ (frameData).then;
+                if (isSuperseded()) {
+                    suppressNativePromiseRejection();
+                    return;
+                }
                 if (typeof then === "function") {
                     then.call(frameData, undefined, (error) => {
                         if (isSuperseded()) return;
@@ -4985,6 +5015,7 @@ class LiveFrameSource {
                     });
                 }
             } catch (error) {
+                suppressNativePromiseRejection();
                 if (isSuperseded()) return;
                 console.error("Error capturing video frame:", error);
             }
@@ -5028,7 +5059,19 @@ class LiveVideoManager extends LiveFrameSource {
             if (isSupersededByLifecycle() || generation !== this.generation || isSupersededByLifecycle()) {
                 return false;
             }
-            stream = await navigator.mediaDevices.getUserMedia({
+            const nav = navigator;
+            if (isSupersededByLifecycle()) {
+                return false;
+            }
+            const mediaDevices = nav.mediaDevices;
+            if (isSupersededByLifecycle()) {
+                return false;
+            }
+            const getUserMedia = mediaDevices.getUserMedia;
+            if (isSupersededByLifecycle()) {
+                return false;
+            }
+            stream = await getUserMedia.call(mediaDevices, {
                 video: deviceId ? { deviceId: { exact: deviceId } } : true,
             });
         } catch (error) {
@@ -5108,7 +5151,19 @@ class LiveScreenManager extends LiveFrameSource {
             (frameSourceAttachCounts.get(this) || 0) !== attachCount;
         let stream;
         try {
-            stream = await navigator.mediaDevices.getDisplayMedia();
+            const nav = navigator;
+            if (isSupersededByLifecycle()) {
+                return false;
+            }
+            const mediaDevices = nav.mediaDevices;
+            if (isSupersededByLifecycle()) {
+                return false;
+            }
+            const getDisplayMedia = mediaDevices.getDisplayMedia;
+            if (isSupersededByLifecycle()) {
+                return false;
+            }
+            stream = await getDisplayMedia.call(mediaDevices);
         } catch (error) {
             if (isSupersededByLifecycle()) return false;
             let superseded = false;
@@ -8475,7 +8530,19 @@ class G3RtcWebRtcManager {
         }
         let stream;
         try {
-            stream = await navigator.mediaDevices.getUserMedia({
+            const nav = navigator;
+            if (isStopped() || isSupersededByNewerStart()) {
+                return;
+            }
+            const mediaDevices = nav.mediaDevices;
+            if (isStopped() || isSupersededByNewerStart()) {
+                return;
+            }
+            const getUserMedia = mediaDevices.getUserMedia;
+            if (isStopped() || isSupersededByNewerStart()) {
+                return;
+            }
+            stream = await getUserMedia.call(mediaDevices, {
                 audio: audioConstraints,
             });
         } catch (error) {
