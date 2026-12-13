@@ -48068,3 +48068,441 @@ test("G3RtcWebRtcManager.startStatsPolling() tick re-checks WeakMap ownership af
         assert.equal(fpsEl.textContent, "--", "closed manager #webrtc-fps not overwritten with stale FPS");
     }
 });
+
+test("LiveVideoOutputManager.processQueue() and appendNextChunk() re-check WeakMap lifecycle ownership after method-getter reads", () => {
+    const loadVid = () => {
+        let nextUrl = 0;
+        const video = {
+            currentTime: 100,
+            style: {},
+            getAttribute: () => "",
+            removeAttribute() {},
+            load() {},
+            play: () => Promise.resolve(),
+            addEventListener() {},
+        };
+        const { LiveVideoOutputManager } = loadScript("live-media-manager.js", ["LiveVideoOutputManager"], {
+            document: {
+                getElementById: (id) => (id === "video_player" ? video : null),
+            },
+            MediaSource: class FakeMediaSource {
+                constructor() {
+                    this.readyState = "open";
+                }
+                static isTypeSupported() {
+                    return true;
+                }
+                addEventListener() {}
+                addSourceBuffer() {
+                    return { updating: false, addEventListener() {}, appendBuffer() {} };
+                }
+            },
+            URL: {
+                createObjectURL: () => `blob:test-${++nextUrl}`,
+                revokeObjectURL() {},
+            },
+            console: { log() {}, warn() {}, error() {} },
+        });
+        return { LiveVideoOutputManager, video };
+    };
+
+    const triggerAction = (mgr, action) => {
+        if (action === "reset") {
+            mgr.resetPlayer();
+        } else if (action === "init") {
+            mgr.initMediaSource();
+        } else {
+            mgr.failPlayback("superseded", "Video stopped");
+        }
+    };
+
+    // 1. processQueue(): this.trimBufferIfLarge and this.appendNextChunk getters.
+    for (const site of ["trimBufferIfLarge", "appendNextChunk"]) {
+        for (const action of ["reset", "init", "fail"]) {
+            const { LiveVideoOutputManager } = loadVid();
+            const mgr = new LiveVideoOutputManager();
+            mgr.initialized = true;
+            mgr.sourceBuffer = { updating: false, appendBuffer() {} };
+            mgr.mediaSource = { readyState: "open" };
+            mgr.chunkQueue = [new ArrayBuffer(4)];
+            mgr.queuedBytes = 4;
+            if (site === "appendNextChunk") {
+                mgr.trimBufferIfLarge = () => false;
+            }
+            let reentered = false;
+            let staleCalls = 0;
+            Object.defineProperty(mgr, site, {
+                configurable: true,
+                get() {
+                    if (!reentered) {
+                        reentered = true;
+                        triggerAction(mgr, action);
+                    }
+                    return () => {
+                        staleCalls++;
+                        return false;
+                    };
+                },
+            });
+            mgr.processQueue();
+            assert.equal(reentered, true, `processQueue/${site}/${action}: getter ran`);
+            assert.equal(staleCalls, 0, `processQueue/${site}/${action}: stale method not invoked`);
+        }
+    }
+
+    // 2. appendNextChunk(): queue.shift and sourceBuffer.appendBuffer getters.
+    for (const site of ["queue.shift", "sourceBuffer.appendBuffer"]) {
+        for (const action of ["reset", "init", "fail"]) {
+            const { LiveVideoOutputManager } = loadVid();
+            const mgr = new LiveVideoOutputManager();
+            const chunk = new ArrayBuffer(4);
+            const queue = [chunk];
+            let reentered = false;
+            let staleCalls = 0;
+            if (site === "queue.shift") {
+                Object.defineProperty(queue, "shift", {
+                    configurable: true,
+                    get() {
+                        if (!reentered) {
+                            reentered = true;
+                            triggerAction(mgr, action);
+                        }
+                        return () => {
+                            staleCalls++;
+                            return chunk;
+                        };
+                    },
+                });
+            }
+            const sb = {};
+            if (site === "sourceBuffer.appendBuffer") {
+                Object.defineProperty(sb, "appendBuffer", {
+                    configurable: true,
+                    get() {
+                        if (!reentered) {
+                            reentered = true;
+                            triggerAction(mgr, action);
+                        }
+                        return () => {
+                            staleCalls++;
+                        };
+                    },
+                });
+            } else {
+                sb.appendBuffer = () => {
+                    staleCalls++;
+                };
+            }
+            mgr.chunkQueue = queue;
+            mgr.queuedBytes = 4;
+            mgr.appendNextChunk(sb);
+            assert.equal(reentered, true, `appendNextChunk/${site}/${action}: getter ran`);
+            assert.equal(staleCalls, 0, `appendNextChunk/${site}/${action}: stale method not invoked`);
+        }
+    }
+
+    // 3. appendNextChunk() QuotaExceededError recovery: queue.unshift, this.trimBuffer,
+    //    this.dropStaleBuffer, and drop-path queue.shift getters.
+    for (const site of ["queue.unshift", "trimBuffer", "dropStaleBuffer", "drop.shift"]) {
+        for (const action of ["reset", "init", "fail"]) {
+            const { LiveVideoOutputManager } = loadVid();
+            const mgr = new LiveVideoOutputManager();
+            const chunk = new ArrayBuffer(4);
+            const queue = [chunk];
+            let reentered = false;
+            let staleCalls = 0;
+            const sb = {
+                appendBuffer() {
+                    const err = new Error("quota");
+                    err.name = "QuotaExceededError";
+                    throw err;
+                },
+            };
+            if (site === "queue.unshift") {
+                Object.defineProperty(queue, "unshift", {
+                    configurable: true,
+                    get() {
+                        if (!reentered) {
+                            reentered = true;
+                            triggerAction(mgr, action);
+                        }
+                        return () => {
+                            staleCalls++;
+                            return 1;
+                        };
+                    },
+                });
+            } else if (site === "trimBuffer") {
+                Object.defineProperty(mgr, "trimBuffer", {
+                    configurable: true,
+                    get() {
+                        if (!reentered) {
+                            reentered = true;
+                            triggerAction(mgr, action);
+                        }
+                        return () => {
+                            staleCalls++;
+                            return true;
+                        };
+                    },
+                });
+            } else if (site === "dropStaleBuffer") {
+                mgr.trimBuffer = () => false;
+                Object.defineProperty(mgr, "dropStaleBuffer", {
+                    configurable: true,
+                    get() {
+                        if (!reentered) {
+                            reentered = true;
+                            triggerAction(mgr, action);
+                        }
+                        return () => {
+                            staleCalls++;
+                            return true;
+                        };
+                    },
+                });
+            } else {
+                mgr.trimBuffer = () => false;
+                mgr.dropStaleBuffer = () => false;
+                let shiftReads = 0;
+                Object.defineProperty(queue, "shift", {
+                    configurable: true,
+                    get() {
+                        shiftReads++;
+                        if (shiftReads === 2 && !reentered) {
+                            reentered = true;
+                            triggerAction(mgr, action);
+                            return () => {
+                                staleCalls++;
+                                return chunk;
+                            };
+                        }
+                        return Array.prototype.shift;
+                    },
+                });
+            }
+            mgr.chunkQueue = queue;
+            mgr.queuedBytes = 4;
+            mgr.appendNextChunk(sb);
+            assert.equal(reentered, true, `quota/${site}/${action}: getter ran`);
+            assert.equal(staleCalls, 0, `quota/${site}/${action}: stale method not invoked`);
+        }
+    }
+});
+
+test("LiveVideoOutputManager.trimBuffer(), trimBufferIfLarge(), dropStaleBuffer(), and _removeBufferRange() re-check WeakMap lifecycle ownership after method-getter reads", () => {
+    const loadVid = () => {
+        let nextUrl = 0;
+        const warnings = [];
+        const video = {
+            currentTime: 100,
+            style: {},
+            getAttribute: () => "",
+            removeAttribute() {},
+            load() {},
+            play: () => Promise.resolve(),
+            addEventListener() {},
+        };
+        const { LiveVideoOutputManager } = loadScript("live-media-manager.js", ["LiveVideoOutputManager"], {
+            document: {
+                getElementById: (id) => (id === "video_player" ? video : null),
+            },
+            MediaSource: class FakeMediaSource {
+                constructor() {
+                    this.readyState = "open";
+                }
+                static isTypeSupported() {
+                    return true;
+                }
+                addEventListener() {}
+                addSourceBuffer() {
+                    return { updating: false, addEventListener() {}, appendBuffer() {} };
+                }
+            },
+            URL: {
+                createObjectURL: () => `blob:test-${++nextUrl}`,
+                revokeObjectURL() {},
+            },
+            console: {
+                log() {},
+                warn: (...args) => warnings.push(args),
+                error() {},
+            },
+        });
+        return { LiveVideoOutputManager, video, warnings };
+    };
+
+    const triggerAction = (mgr, action) => {
+        if (action === "reset") {
+            mgr.resetPlayer();
+        } else if (action === "init") {
+            mgr.initMediaSource();
+        } else {
+            mgr.failPlayback("superseded", "Video stopped");
+        }
+    };
+
+    // 1. trimBuffer() and trimBufferIfLarge(): buffered.start and this._removeBufferRange getters.
+    for (const method of ["trimBuffer", "trimBufferIfLarge"]) {
+        for (const site of ["buffered.start", "_removeBufferRange"]) {
+            for (const action of ["reset", "init", "fail"]) {
+                const { LiveVideoOutputManager } = loadVid();
+                const mgr = new LiveVideoOutputManager();
+                let reentered = false;
+                let staleCalls = 0;
+                const buffered = { length: 1, end: () => 100 };
+                if (site === "buffered.start") {
+                    Object.defineProperty(buffered, "start", {
+                        configurable: true,
+                        get() {
+                            if (!reentered) {
+                                reentered = true;
+                                triggerAction(mgr, action);
+                            }
+                            return () => {
+                                staleCalls++;
+                                return 0;
+                            };
+                        },
+                    });
+                } else {
+                    buffered.start = () => 0;
+                    Object.defineProperty(mgr, "_removeBufferRange", {
+                        configurable: true,
+                        get() {
+                            if (!reentered) {
+                                reentered = true;
+                                triggerAction(mgr, action);
+                            }
+                            return () => {
+                                staleCalls++;
+                                return true;
+                            };
+                        },
+                    });
+                }
+                const sb = {
+                    buffered,
+                    remove() {
+                        staleCalls++;
+                    },
+                };
+                const started = method === "trimBuffer" ? mgr.trimBuffer(1, null, sb) : mgr.trimBufferIfLarge(sb);
+                assert.equal(reentered, true, `${method}/${site}/${action}: getter ran`);
+                assert.equal(started, false, `${method}/${site}/${action}: returns false`);
+                assert.equal(staleCalls, 0, `${method}/${site}/${action}: stale method not invoked`);
+            }
+        }
+    }
+
+    // 2. dropStaleBuffer(): buffered.start, buffered.end, and sb.remove getters,
+    //    plus quiet catch when sb.remove supersedes and throws.
+    for (const site of ["buffered.start", "buffered.end", "sb.remove"]) {
+        for (const action of ["reset", "init", "fail"]) {
+            const { LiveVideoOutputManager, video, warnings } = loadVid();
+            video.currentTime = 0;
+            const mgr = new LiveVideoOutputManager();
+            let reentered = false;
+            let staleCalls = 0;
+            const buffered = { length: 1 };
+            if (site === "buffered.start") {
+                Object.defineProperty(buffered, "start", {
+                    configurable: true,
+                    get() {
+                        if (!reentered) {
+                            reentered = true;
+                            triggerAction(mgr, action);
+                        }
+                        return () => {
+                            staleCalls++;
+                            return 0;
+                        };
+                    },
+                });
+                buffered.end = () => 100;
+            } else if (site === "buffered.end") {
+                buffered.start = () => 0;
+                Object.defineProperty(buffered, "end", {
+                    configurable: true,
+                    get() {
+                        if (!reentered) {
+                            reentered = true;
+                            triggerAction(mgr, action);
+                        }
+                        return () => {
+                            staleCalls++;
+                            return 100;
+                        };
+                    },
+                });
+            } else {
+                buffered.start = () => 0;
+                buffered.end = () => 100;
+            }
+            const sb = { buffered };
+            if (site === "sb.remove") {
+                Object.defineProperty(sb, "remove", {
+                    configurable: true,
+                    get() {
+                        if (!reentered) {
+                            reentered = true;
+                            triggerAction(mgr, action);
+                        }
+                        return () => {
+                            staleCalls++;
+                        };
+                    },
+                });
+            } else {
+                sb.remove = () => {
+                    staleCalls++;
+                };
+            }
+            const started = mgr.dropStaleBuffer(sb);
+            assert.equal(reentered, true, `dropStaleBuffer/${site}/${action}: getter ran`);
+            assert.equal(started, false, `dropStaleBuffer/${site}/${action}: returns false`);
+            assert.equal(staleCalls, 0, `dropStaleBuffer/${site}/${action}: stale method not invoked`);
+            assert.equal(video.currentTime, 0, `dropStaleBuffer/${site}/${action}: playhead untouched`);
+            assert.equal(warnings.length, 0, `dropStaleBuffer/${site}/${action}: no stale warnings`);
+        }
+    }
+
+    // 3. _removeBufferRange(): sourceBuffer.remove getter and superseded catch suppression.
+    for (const action of ["reset", "init", "fail"]) {
+        const { LiveVideoOutputManager, warnings } = loadVid();
+        const mgr = new LiveVideoOutputManager();
+        let reentered = false;
+        let staleCalls = 0;
+        const sb = {};
+        Object.defineProperty(sb, "remove", {
+            configurable: true,
+            get() {
+                if (!reentered) {
+                    reentered = true;
+                    triggerAction(mgr, action);
+                }
+                return () => {
+                    staleCalls++;
+                };
+            },
+        });
+        assert.equal(mgr._removeBufferRange(sb, 0, 50), false, `_removeBufferRange/${action}: returns false`);
+        assert.equal(reentered, true, `_removeBufferRange/${action}: getter ran`);
+        assert.equal(staleCalls, 0, `_removeBufferRange/${action}: stale remove not invoked`);
+        assert.equal(warnings.length, 0, `_removeBufferRange/${action}: no stale warnings`);
+
+        // Throwing remove() after re-entrant supersede suppresses stale console.warn.
+        const mgr2 = new LiveVideoOutputManager();
+        let reenteredThrow = false;
+        const sbThrow = {
+            remove() {
+                reenteredThrow = true;
+                triggerAction(mgr2, action);
+                throw new Error("stale remove error");
+            },
+        };
+        assert.equal(mgr2._removeBufferRange(sbThrow, 0, 50), false, `_removeBufferRange/throw/${action}`);
+        assert.equal(reenteredThrow, true);
+        assert.equal(warnings.length, 0, `_removeBufferRange/throw/${action}: suppressed stale warn`);
+    }
+});

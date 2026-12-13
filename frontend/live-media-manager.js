@@ -6387,13 +6387,17 @@ class LiveVideoOutputManager {
      * @returns {boolean} Whether a removal started (wait for updateend).
      */
     _removeBufferRange(sourceBuffer, bufferStart, removeEnd) {
+        const isSuperseded = trackVideoOutputLifecycle(this);
         if (!Number.isFinite(bufferStart) || !Number.isFinite(removeEnd) || removeEnd <= bufferStart) {
             return false;
         }
         try {
-            sourceBuffer.remove(bufferStart, removeEnd);
+            const remove = sourceBuffer.remove;
+            if (isSuperseded()) return false;
+            remove.call(sourceBuffer, bufferStart, removeEnd);
             return true;
         } catch (e) {
+            if (isSuperseded()) return false;
             console.warn("Error trimming video buffer:", e);
             return false;
         }
@@ -6416,12 +6420,16 @@ class LiveVideoOutputManager {
         if (!buffered || isSuperseded()) return false;
         const bufferedLength = buffered.length;
         if (isSuperseded() || !Number.isInteger(bufferedLength) || bufferedLength <= 0) return false;
-        const bufferStart = buffered.start(0);
+        const start = buffered.start;
+        if (isSuperseded()) return false;
+        const bufferStart = start.call(buffered, 0);
         if (isSuperseded()) return false;
         const currentTime = readVideoCurrentTime(video);
         if (isSuperseded() || currentTime === null) return false;
         const removeEnd = currentTime - keepSeconds;
-        return this._removeBufferRange(sb, bufferStart, removeEnd);
+        const removeBufferRange = this._removeBufferRange;
+        if (isSuperseded()) return false;
+        return removeBufferRange.call(this, sb, bufferStart, removeEnd);
     }
 
     /**
@@ -6453,7 +6461,9 @@ class LiveVideoOutputManager {
                 return;
             }
             // Trim in batches of VIDEO_BACK_BUFFER_S rather than on every append.
-            if (this.trimBufferIfLarge(sourceBuffer) || isSuperseded()) return;
+            const trimBufferIfLarge = this.trimBufferIfLarge;
+            if (isSuperseded()) return;
+            if (trimBufferIfLarge.call(this, sourceBuffer) || isSuperseded()) return;
             const queue = chunkQueue || this.chunkQueue;
             if (isSuperseded()) return;
             const queueLen = isArrayValue(queue) ? readArrayLength(queue) : null;
@@ -6468,7 +6478,11 @@ class LiveVideoOutputManager {
                 });
                 return;
             }
-            if (queueLen > 0) this.appendNextChunk(sourceBuffer, queue, queuedBytes);
+            if (queueLen > 0) {
+                const appendNextChunk = this.appendNextChunk;
+                if (isSuperseded()) return;
+                appendNextChunk.call(this, sourceBuffer, queue, queuedBytes);
+            }
         } catch (e) {
             if (isSuperseded()) return;
             // Besides a full buffer, the SourceBuffer only throws when it can't
@@ -6503,7 +6517,9 @@ class LiveVideoOutputManager {
         if (queueLen === 0) return;
         let chunk;
         try {
-            chunk = queue.shift();
+            const shift = queue.shift;
+            if (isSuperseded()) return;
+            chunk = shift.call(queue);
         } catch {
             if (isSuperseded()) return;
             const copy = copyArrayItems(queue, queueLen);
@@ -6521,7 +6537,9 @@ class LiveVideoOutputManager {
         this.queuedBytes = remainingQueuedBytes;
         if (isSuperseded()) return;
         try {
-            sourceBuffer.appendBuffer(chunk);
+            const appendBuffer = sourceBuffer.appendBuffer;
+            if (isSuperseded()) return;
+            appendBuffer.call(sourceBuffer, chunk);
         } catch (e) {
             if (isSuperseded()) return;
             const errName = mediaErrorName(e);
@@ -6529,7 +6547,9 @@ class LiveVideoOutputManager {
             if (errName !== "QuotaExceededError") throw e;
             // Make room and retry the same chunk on updateend.
             try {
-                queue.unshift(chunk);
+                const unshift = queue.unshift;
+                if (isSuperseded()) return;
+                unshift.call(queue, chunk);
             } catch {
                 if (isSuperseded()) return;
                 const restLen = readArrayLength(queue);
@@ -6542,14 +6562,20 @@ class LiveVideoOutputManager {
             const restoredQueuedBytes = remainingQueuedBytes + chunkBytes;
             this.queuedBytes = restoredQueuedBytes;
             if (isSuperseded()) return;
-            const trimmed = this.trimBuffer(1, null, sourceBuffer);
+            const trimBuffer = this.trimBuffer;
+            if (isSuperseded()) return;
+            const trimmed = trimBuffer.call(this, 1, null, sourceBuffer);
             if (isSuperseded() || trimmed) return;
-            const droppedStale = this.dropStaleBuffer(sourceBuffer);
+            const dropStaleBuffer = this.dropStaleBuffer;
+            if (isSuperseded()) return;
+            const droppedStale = dropStaleBuffer.call(this, sourceBuffer);
             if (isSuperseded() || droppedStale) return;
             console.error("Video buffer full and nothing to trim; dropping chunk.");
             let dropped;
             try {
-                dropped = queue.shift();
+                const shift = queue.shift;
+                if (isSuperseded()) return;
+                dropped = shift.call(queue);
             } catch {
                 if (isSuperseded()) return;
                 const dropLen = readArrayLength(queue);
@@ -6587,17 +6613,24 @@ class LiveVideoOutputManager {
         if (!buffered || isSuperseded()) return false;
         const bufferedLength = buffered.length;
         if (isSuperseded() || !Number.isInteger(bufferedLength) || bufferedLength <= 0) return false;
-        const bufferStart = buffered.start(0);
+        const start = buffered.start;
         if (isSuperseded()) return false;
-        const liveEdge = buffered.end(bufferedLength - 1);
+        const bufferStart = start.call(buffered, 0);
+        if (isSuperseded()) return false;
+        const end = buffered.end;
+        if (isSuperseded()) return false;
+        const liveEdge = end.call(buffered, bufferedLength - 1);
         if (isSuperseded()) return false;
         const removeEnd = liveEdge - VIDEO_BACK_BUFFER_S;
         if (!Number.isFinite(bufferStart) || !Number.isFinite(removeEnd) || removeEnd <= bufferStart) {
             return false;
         }
         try {
-            sb.remove(bufferStart, removeEnd);
+            const remove = sb.remove;
+            if (isSuperseded()) return false;
+            remove.call(sb, bufferStart, removeEnd);
         } catch (e) {
+            if (isSuperseded()) return false;
             console.warn("Error dropping stale video:", e);
             return false;
         }
@@ -6608,7 +6641,9 @@ class LiveVideoOutputManager {
                 video.currentTime = liveEdge - 0.3;
             }
         } catch (e) {
-            console.warn("Error seeking video to live edge:", e);
+            if (!isSuperseded()) {
+                console.warn("Error seeking video to live edge:", e);
+            }
         }
         return true;
     }
@@ -6629,7 +6664,9 @@ class LiveVideoOutputManager {
         if (!buffered || isSuperseded()) return false;
         const bufferedLength = buffered.length;
         if (isSuperseded() || !Number.isInteger(bufferedLength) || bufferedLength <= 0) return false;
-        const bufferStart = buffered.start(0);
+        const start = buffered.start;
+        if (isSuperseded()) return false;
+        const bufferStart = start.call(buffered, 0);
         if (isSuperseded()) return false;
         const currentTime = readVideoCurrentTime(video);
         if (
@@ -6640,7 +6677,9 @@ class LiveVideoOutputManager {
         ) {
             return false;
         }
-        return this._removeBufferRange(sb, bufferStart, currentTime - VIDEO_BACK_BUFFER_S);
+        const removeBufferRange = this._removeBufferRange;
+        if (isSuperseded()) return false;
+        return removeBufferRange.call(this, sb, bufferStart, currentTime - VIDEO_BACK_BUFFER_S);
     }
 
     /**
