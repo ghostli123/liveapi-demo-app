@@ -49613,3 +49613,384 @@ test("G3RtcWebRtcManager.initiateSession() re-checks WeakMap ownership after _re
         }
     }
 });
+
+test("G3RtcWebRtcManager.startMicrophone() and attachVideoStream() re-check WeakMap ownership after _replaceTrack getters", async () => {
+    const makeHarness = () => {
+        const createdPcs = [];
+        const makePc = () => {
+            const pc = {
+                closed: 0,
+                createDataChannel: () => ({ close() {} }),
+                addTransceiver: (kind) => ({
+                    mid: kind === "audio" ? "0" : "1",
+                    sender: { replaceTrack: async () => {} },
+                    receiver: { track: { kind } },
+                }),
+                setLocalDescription: async () => {},
+                localDescription: { sdp: "v=0\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\na=mid:0\r\n" },
+                iceGatheringState: "complete",
+                addEventListener() {},
+                removeEventListener() {},
+                close() {
+                    this.closed++;
+                },
+            };
+            createdPcs.push(pc);
+            return pc;
+        };
+        const tracks = [];
+        const makeStream = (kind) => {
+            const track = {
+                kind,
+                readyState: "live",
+                stopped: 0,
+                stop() {
+                    this.stopped++;
+                    this.readyState = "ended";
+                },
+                addEventListener() {},
+                removeEventListener() {},
+            };
+            tracks.push(track);
+            return {
+                track,
+                getTracks: () => [track],
+                getAudioTracks: () => (kind === "audio" ? [track] : []),
+                getVideoTracks: () => (kind === "video" ? [track] : []),
+            };
+        };
+        const { G3RtcWebRtcManager } = loadScript("live-media-manager.js", ["G3RtcWebRtcManager"], {
+            RTCPeerConnection: function () {
+                return makePc();
+            },
+            MediaStream: class {
+                constructor() {
+                    this.id = `ms-${createdPcs.length}`;
+                }
+                addTrack() {}
+            },
+            navigator: {
+                mediaDevices: {
+                    getUserMedia: async () => makeStream("audio"),
+                },
+            },
+            randomId: () => `uuid-${createdPcs.length}`,
+            console: { log() {}, warn() {}, error() {} },
+        });
+        return { G3RtcWebRtcManager, createdPcs, tracks, makeStream };
+    };
+
+    // 1. startMicrophone(): this._replaceTrack getter re-entrantly triggers stop, restart, close, or initiateSession.
+    for (const action of ["stop", "restart", "close", "initiate"]) {
+        const { G3RtcWebRtcManager, createdPcs, tracks } = makeHarness();
+        const rtc = new G3RtcWebRtcManager();
+        const origReplace = G3RtcWebRtcManager.prototype._replaceTrack;
+        rtc.audioSender = { replaceTrack: async () => {} };
+        let reentered = false;
+        let staleReplaceCalls = 0;
+        let replacementPromise = null;
+        Object.defineProperty(rtc, "_replaceTrack", {
+            configurable: true,
+            get() {
+                if (!reentered) {
+                    reentered = true;
+                    if (action === "stop") rtc.stopMicrophone();
+                    else if (action === "restart") replacementPromise = rtc.startMicrophone();
+                    else if (action === "close") rtc.close({ keepLocalMedia: true });
+                    else replacementPromise = rtc.initiateSession({ wantsVideo: false });
+                    return function (...args) {
+                        staleReplaceCalls++;
+                        return origReplace.apply(this, args);
+                    };
+                }
+                return origReplace;
+            },
+        });
+        await rtc.startMicrophone();
+        if (replacementPromise) await replacementPromise;
+        assert.equal(reentered, true, `startMicrophone/${action}: getter ran`);
+        assert.equal(staleReplaceCalls, 0, `startMicrophone/${action}: stale _replaceTrack not invoked`);
+        if (action === "stop") {
+            assert.equal(tracks[0].stopped, 1, "startMicrophone/stop: stale mic track stopped once");
+            assert.equal(rtc.micStream, null, "startMicrophone/stop: micStream cleared");
+        } else if (action === "restart") {
+            assert.equal(tracks[0].stopped, 1, "startMicrophone/restart: stale mic track stopped once");
+            assert.equal(tracks[1].stopped, 0, "startMicrophone/restart: replacement mic track kept live");
+            assert.equal(rtc.micStream.getAudioTracks()[0], tracks[1], "startMicrophone/restart: replacement micStream preserved");
+        } else if (action === "close") {
+            assert.equal(tracks[0].stopped, 0, "startMicrophone/close: keepLocalMedia keeps mic track live");
+            assert.ok(rtc.micStream, "startMicrophone/close: micStream preserved across close");
+        } else {
+            assert.equal(tracks[0].stopped, 0, "startMicrophone/initiate: mic track kept live across renegotiation");
+            assert.equal(rtc.pc, createdPcs[0], "startMicrophone/initiate: replacement pc preserved");
+        }
+    }
+
+    // 2. attachVideoStream(): this._replaceTrack getter re-entrantly triggers detach, reattach, close, or initiateSession.
+    for (const action of ["detach", "reattach", "close", "initiate"]) {
+        const { G3RtcWebRtcManager, createdPcs, makeStream } = makeHarness();
+        const rtc = new G3RtcWebRtcManager();
+        const origReplace = G3RtcWebRtcManager.prototype._replaceTrack;
+        const firstStream = makeStream("video");
+        const secondStream = makeStream("video");
+        rtc.videoSender = { replaceTrack: async () => {} };
+        let reentered = false;
+        let staleReplaceCalls = 0;
+        let replacementPromise = null;
+        Object.defineProperty(rtc, "_replaceTrack", {
+            configurable: true,
+            get() {
+                if (!reentered) {
+                    reentered = true;
+                    if (action === "detach") rtc.detachVideoStream();
+                    else if (action === "reattach") replacementPromise = rtc.attachVideoStream(secondStream);
+                    else if (action === "close") rtc.close({ keepLocalMedia: true });
+                    else replacementPromise = rtc.initiateSession({ wantsVideo: true });
+                    return function (...args) {
+                        staleReplaceCalls++;
+                        return origReplace.apply(this, args);
+                    };
+                }
+                return origReplace;
+            },
+        });
+        await rtc.attachVideoStream(firstStream);
+        if (replacementPromise) await replacementPromise;
+        assert.equal(reentered, true, `attachVideoStream/${action}: getter ran`);
+        assert.equal(staleReplaceCalls, 0, `attachVideoStream/${action}: stale _replaceTrack not invoked`);
+        if (action === "detach") {
+            assert.equal(rtc.videoTrack, null, "attachVideoStream/detach: videoTrack cleared");
+        } else if (action === "reattach") {
+            assert.equal(rtc.videoTrack, secondStream.track, "attachVideoStream/reattach: replacement videoTrack preserved");
+        } else if (action === "close") {
+            assert.equal(rtc.videoTrack, firstStream.track, "attachVideoStream/close: videoTrack preserved across close");
+        } else {
+            assert.equal(rtc.videoTrack, firstStream.track, "attachVideoStream/initiate: videoTrack preserved");
+            assert.equal(rtc.pc, createdPcs[0], "attachVideoStream/initiate: replacement pc preserved");
+        }
+    }
+});
+
+test("G3RtcWebRtcManager.initiateSession() and completeSession() re-check WeakMap ownership after peer-connection method getters", async () => {
+    const makeHarness = (pcCustomizer) => {
+        const createdPcs = [];
+        const makePc = () => {
+            const index = createdPcs.length;
+            const pc = {
+                closed: 0,
+                createDataChannel: () => ({ close() {} }),
+                addTransceiver: (kind) => ({
+                    mid: kind === "audio" ? "0" : "1",
+                    sender: { replaceTrack: async () => {} },
+                    receiver: { track: { kind } },
+                }),
+                setLocalDescription: async () => {},
+                setRemoteDescription: async () => {},
+                localDescription: { sdp: "v=0\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\na=mid:0\r\n" },
+                iceGatheringState: "complete",
+                connectionState: "connecting",
+                addEventListener() {},
+                removeEventListener() {},
+                getStats: async () => new Map(),
+                close() {
+                    this.closed++;
+                },
+            };
+            createdPcs.push(pc);
+            if (pcCustomizer) pcCustomizer(pc, index);
+            return pc;
+        };
+        let timersArmed = 0;
+        let intervalsArmed = 0;
+        const { G3RtcWebRtcManager } = loadScript("live-media-manager.js", ["G3RtcWebRtcManager"], {
+            RTCPeerConnection: function () {
+                return makePc();
+            },
+            MediaStream: class {
+                constructor() {
+                    this.id = `ms-${createdPcs.length}`;
+                }
+                addTrack() {}
+            },
+            randomId: () => `uuid-${createdPcs.length}`,
+            setTimeout: () => ++timersArmed,
+            clearTimeout() {},
+            setInterval: () => ++intervalsArmed,
+            clearInterval() {},
+            console: { log() {}, warn() {}, error() {} },
+        });
+        return {
+            G3RtcWebRtcManager,
+            createdPcs,
+            getTimersArmed: () => timersArmed,
+            getIntervalsArmed: () => intervalsArmed,
+        };
+    };
+
+    // 1. initiateSession(): pc.createDataChannel getter triggers close() or replacement initiateSession().
+    for (const action of ["close", "replace"]) {
+        let rtc;
+        let reentered = false;
+        let staleDcCalls = 0;
+        let replacementPromise = null;
+        const { G3RtcWebRtcManager, createdPcs } = makeHarness((pc, index) => {
+            if (index !== 0) return;
+            const origDc = pc.createDataChannel;
+            Object.defineProperty(pc, "createDataChannel", {
+                configurable: true,
+                get() {
+                    if (!reentered) {
+                        reentered = true;
+                        if (action === "close") rtc.close();
+                        else replacementPromise = rtc.initiateSession({ wantsVideo: false });
+                    }
+                    return function (...args) {
+                        staleDcCalls++;
+                        return origDc.apply(this, args);
+                    };
+                },
+            });
+        });
+        rtc = new G3RtcWebRtcManager();
+        await assert.rejects(() => rtc.initiateSession({ wantsVideo: false }), /The WebRTC session was closed/);
+        assert.equal(reentered, true, `createDataChannel/${action}: getter ran`);
+        assert.equal(staleDcCalls, 0, `createDataChannel/${action}: stale createDataChannel not invoked`);
+        assert.equal(createdPcs[0].closed, 1, `createDataChannel/${action}: stale pc closed once`);
+        if (action === "replace") {
+            const replacementSdp = await replacementPromise;
+            assert.equal(typeof replacementSdp, "string");
+            assert.equal(createdPcs.length, 2);
+            assert.equal(createdPcs[1].closed, 0);
+            assert.equal(rtc.pc, createdPcs[1]);
+        }
+    }
+
+    // 2. initiateSession(): pc.addTransceiver getter triggers close() or replacement initiateSession() at each of the 4 calls.
+    for (const targetCall of [1, 2, 3, 4]) {
+        for (const action of ["close", "replace"]) {
+            let rtc;
+            let reads = 0;
+            let reentered = false;
+            let staleCalls = 0;
+            let replacementPromise = null;
+            const { G3RtcWebRtcManager, createdPcs } = makeHarness((pc, index) => {
+                if (index !== 0) return;
+                const origAdd = pc.addTransceiver;
+                Object.defineProperty(pc, "addTransceiver", {
+                    configurable: true,
+                    get() {
+                        reads++;
+                        if (reads === targetCall) {
+                            reentered = true;
+                            if (action === "close") rtc.close();
+                            else replacementPromise = rtc.initiateSession({ wantsVideo: true });
+                            return function (...args) {
+                                staleCalls++;
+                                return origAdd.apply(this, args);
+                            };
+                        }
+                        return origAdd;
+                    },
+                });
+            });
+            rtc = new G3RtcWebRtcManager();
+            await assert.rejects(() => rtc.initiateSession({ wantsVideo: true }), /The WebRTC session was closed/);
+            assert.equal(reentered, true, `addTransceiver#${targetCall}/${action}: getter ran`);
+            assert.equal(staleCalls, 0, `addTransceiver#${targetCall}/${action}: stale addTransceiver not invoked`);
+            assert.equal(createdPcs[0].closed, 1, `addTransceiver#${targetCall}/${action}: stale pc closed once`);
+            if (action === "replace") {
+                const replacementSdp = await replacementPromise;
+                assert.equal(typeof replacementSdp, "string");
+                assert.equal(createdPcs.length, 2);
+                assert.equal(createdPcs[1].closed, 0);
+                assert.equal(rtc.pc, createdPcs[1]);
+            }
+        }
+    }
+
+    // 3. initiateSession(): pc.setLocalDescription getter triggers close() or replacement initiateSession() on 1st and 2nd calls.
+    for (const targetCall of [1, 2]) {
+        for (const action of ["close", "replace"]) {
+            let rtc;
+            let reads = 0;
+            let reentered = false;
+            let staleCalls = 0;
+            let replacementPromise = null;
+            const { G3RtcWebRtcManager, createdPcs } = makeHarness((pc, index) => {
+                if (index !== 0) return;
+                const origSld = pc.setLocalDescription;
+                Object.defineProperty(pc, "setLocalDescription", {
+                    configurable: true,
+                    get() {
+                        reads++;
+                        if (reads === targetCall) {
+                            reentered = true;
+                            if (action === "close") rtc.close();
+                            else replacementPromise = rtc.initiateSession({ wantsVideo: false });
+                            return function (...args) {
+                                staleCalls++;
+                                return origSld.apply(this, args);
+                            };
+                        }
+                        return origSld;
+                    },
+                });
+            });
+            rtc = new G3RtcWebRtcManager();
+            await assert.rejects(() => rtc.initiateSession({ wantsVideo: false }), /The WebRTC session was closed/);
+            assert.equal(reentered, true, `setLocalDescription#${targetCall}/${action}: getter ran`);
+            assert.equal(staleCalls, 0, `setLocalDescription#${targetCall}/${action}: stale setLocalDescription not invoked`);
+            assert.equal(createdPcs[0].closed, 1, `setLocalDescription#${targetCall}/${action}: stale pc closed once`);
+            if (action === "replace") {
+                const replacementSdp = await replacementPromise;
+                assert.equal(typeof replacementSdp, "string");
+                assert.equal(createdPcs.length, 2);
+                assert.equal(createdPcs[1].closed, 0);
+                assert.equal(rtc.pc, createdPcs[1]);
+            }
+        }
+    }
+
+    // 4. completeSession(): pc.setRemoteDescription getter triggers close(), replacement initiateSession(), or direct pc swap.
+    for (const action of ["close", "replace", "swap"]) {
+        let rtc;
+        let reentered = false;
+        let staleSrdCalls = 0;
+        let replacementPromise = null;
+        const { G3RtcWebRtcManager, createdPcs, getTimersArmed, getIntervalsArmed } = makeHarness();
+        rtc = new G3RtcWebRtcManager();
+        const stalePc = {
+            closed: 0,
+            connectionState: "connecting",
+            close() {
+                this.closed++;
+            },
+            get setRemoteDescription() {
+                if (!reentered) {
+                    reentered = true;
+                    if (action === "close") rtc.close();
+                    else if (action === "replace") replacementPromise = rtc.initiateSession({ wantsVideo: false });
+                    else rtc.pc = { close() {} };
+                }
+                return async () => {
+                    staleSrdCalls++;
+                };
+            },
+        };
+        rtc.pc = stalePc;
+        await rtc.completeSession("v=0\r\n");
+        assert.equal(reentered, true, `completeSession/${action}: getter ran`);
+        assert.equal(staleSrdCalls, 0, `completeSession/${action}: stale setRemoteDescription not invoked`);
+        assert.equal(getTimersArmed(), 0, `completeSession/${action}: connectTimer not armed`);
+        assert.equal(getIntervalsArmed(), 0, `completeSession/${action}: stats polling not started`);
+        if (action === "close") {
+            assert.equal(stalePc.closed, 1, "completeSession/close: stale pc closed once");
+        } else if (action === "replace") {
+            const replacementSdp = await replacementPromise;
+            assert.equal(typeof replacementSdp, "string");
+            assert.equal(createdPcs.length, 1);
+            assert.equal(rtc.pc, createdPcs[0]);
+            assert.equal(stalePc.closed, 1, "completeSession/replace: stale pc closed by replacement initiateSession");
+        }
+    }
+});

@@ -7507,7 +7507,9 @@ class G3RtcWebRtcManager {
             };
             ensureOpen();
 
-            createdDataChannel = pc.createDataChannel("g3rtc-media-stats");
+            const createDataChannel = pc.createDataChannel;
+            ensureOpen();
+            createdDataChannel = createDataChannel.call(pc, "g3rtc-media-stats");
             ensureOpen();
             dataChannelAttempted = true;
             this.dataChannel = createdDataChannel;
@@ -7518,7 +7520,9 @@ class G3RtcWebRtcManager {
             const sendStreamGroupId = randomId();
             ensureOpen();
 
-            const sendAudioTransceiver = pc.addTransceiver("audio", {
+            const addSendAudioTransceiver = pc.addTransceiver;
+            ensureOpen();
+            const sendAudioTransceiver = addSendAudioTransceiver.call(pc, "audio", {
                 direction: "sendonly",
             });
             ensureOpen();
@@ -7528,7 +7532,9 @@ class G3RtcWebRtcManager {
             ensureOpen();
             transceiverToGroupId.set(sendAudioTransceiver, sendStreamGroupId);
 
-            const sendVideoTransceiver = pc.addTransceiver("video", {
+            const addSendVideoTransceiver = pc.addTransceiver;
+            ensureOpen();
+            const sendVideoTransceiver = addSendVideoTransceiver.call(pc, "video", {
                 direction: "sendonly",
             });
             ensureOpen();
@@ -7582,7 +7588,9 @@ class G3RtcWebRtcManager {
             const recvGroupId = remoteStream.id || randomId();
             ensureOpen();
 
-            const recvAudioTransceiver = pc.addTransceiver("audio", {
+            const addRecvAudioTransceiver = pc.addTransceiver;
+            ensureOpen();
+            const recvAudioTransceiver = addRecvAudioTransceiver.call(pc, "audio", {
                 direction: "recvonly",
             });
             ensureOpen();
@@ -7591,7 +7599,9 @@ class G3RtcWebRtcManager {
             transceiverToGroupId.set(recvAudioTransceiver, recvGroupId);
 
             if (wantsVideo) {
-                const recvVideoTransceiver = pc.addTransceiver("video", {
+                const addRecvVideoTransceiver = pc.addTransceiver;
+                ensureOpen();
+                const recvVideoTransceiver = addRecvVideoTransceiver.call(pc, "video", {
                     direction: "recvonly",
                 });
                 ensureOpen();
@@ -7600,13 +7610,19 @@ class G3RtcWebRtcManager {
                 transceiverToGroupId.set(recvVideoTransceiver, recvGroupId);
             }
 
-            await pc.setLocalDescription();
+            const setLocalDescription = /** @type {() => Promise<void>} */ (pc.setLocalDescription);
+            ensureOpen();
+            await setLocalDescription.call(pc);
             ensureOpen();
             const waitForIceGathering = this.waitForIceGathering;
             ensureOpen();
             await waitForIceGathering.call(this, WEBRTC_ICE_GATHERING_TIMEOUT_MS);
             ensureOpen();
-            await pc.setLocalDescription();
+            const setFinalLocalDescription = /** @type {() => Promise<void>} */ (
+                pc.setLocalDescription
+            );
+            ensureOpen();
+            await setFinalLocalDescription.call(pc);
             ensureOpen();
 
             const midToGroupId = new Map();
@@ -7987,7 +8003,11 @@ class G3RtcWebRtcManager {
         const isSessionOwned = () =>
             (g3RtcCloseCounts.get(this) || 0) === closeCount &&
             (g3RtcInitiateCounts.get(this) || 0) === initiateCount;
-        await pc.setRemoteDescription({
+        const setRemoteDescription = /** @type {(desc: RTCSessionDescriptionInit) => Promise<void>} */ (
+            pc.setRemoteDescription
+        );
+        if (!isSessionOwned() || this.pc !== pc || !isSessionOwned()) return;
+        await setRemoteDescription.call(pc, {
             type: "answer",
             sdp: G3RtcWebRtcManager.fixAnswerSdp(answerSdp),
         });
@@ -8550,7 +8570,20 @@ class G3RtcWebRtcManager {
                         ) {
                             return;
                         }
-                        await this._replaceTrack(
+                        const replaceTrack = this._replaceTrack;
+                        if (isStopped() || isSupersededByNewerStart()) {
+                            releaseIfStillOwned();
+                            stopStreamOnce();
+                            return;
+                        }
+                        if (
+                            (g3RtcCloseCounts.get(this) || 0) !== closeCountBeforeSender ||
+                            (g3RtcInitiateCounts.get(this) || 0) !== initiateCountBeforeSender
+                        ) {
+                            return;
+                        }
+                        await replaceTrack.call(
+                            this,
                             audioSender,
                             audioTrack,
                             () => isStopped() || isSupersededByNewerStart()
@@ -8885,7 +8918,19 @@ class G3RtcWebRtcManager {
                 ) {
                     return;
                 }
-                await this._replaceTrack(
+                const replaceTrack = this._replaceTrack;
+                if (isDetached() || isSupersededByNewerAttach()) {
+                    releaseIfStillOwned();
+                    return;
+                }
+                if (
+                    (g3RtcCloseCounts.get(this) || 0) !== closeCountBeforeSender ||
+                    (g3RtcInitiateCounts.get(this) || 0) !== initiateCountBeforeSender
+                ) {
+                    return;
+                }
+                await replaceTrack.call(
+                    this,
                     videoSender,
                     track,
                     () => isDetached() || isSupersededByNewerAttach()
