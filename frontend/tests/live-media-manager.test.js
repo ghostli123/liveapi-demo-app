@@ -49296,3 +49296,320 @@ test("MicLevelMeter.start() onFrame() re-checks WeakMap lifecycle ownership afte
         }
     }
 });
+
+test("MicLevelMeter.start() and LiveVideoOutputManager.initMediaSource() re-check WeakMap ownership after generation and attachVideoListeners getters", () => {
+    // 1. MicLevelMeter.start(): this.generation getter calls stop() or start(stream2) while returning stale generation.
+    for (const action of ["stop", "start"]) {
+        const contexts = [];
+        let nextFrameId = 1;
+        const { MicLevelMeter } = loadScript("live-media-manager.js", ["MicLevelMeter"], {
+            AudioContext: class {
+                constructor() {
+                    this.state = "running";
+                    this.closed = 0;
+                    contexts.push(this);
+                }
+                createAnalyser() {
+                    return { fftSize: 512, getFloatTimeDomainData() {} };
+                }
+                createMediaStreamSource() {
+                    return { connect() {} };
+                }
+                close() {
+                    this.closed++;
+                    this.state = "closed";
+                    return Promise.resolve();
+                }
+            },
+            requestAnimationFrame: () => nextFrameId++,
+            cancelAnimationFrame() {},
+            console: { log() {}, warn() {}, error() {} },
+        });
+        const meter = new MicLevelMeter(() => {});
+        let gen = 0;
+        let genReads = 0;
+        let reentered = false;
+        Object.defineProperty(meter, "generation", {
+            configurable: true,
+            get() {
+                genReads++;
+                // Read 1 is ++this.generation; Read 2 is this.generation !== generation.
+                if (genReads === 2 && !reentered) {
+                    reentered = true;
+                    const stale = gen;
+                    if (action === "stop") meter.stop();
+                    else meter.start({ id: "replacement" });
+                    return stale;
+                }
+                return gen;
+            },
+            set(v) {
+                gen = v;
+            },
+        });
+        meter.start({ id: "initial" });
+        assert.equal(reentered, true, `MicLevelMeter.start/${action}: getter ran`);
+        if (action === "stop") {
+            assert.equal(contexts.length, 0, "MicLevelMeter.start/stop: no AudioContext constructed");
+            assert.equal(meter.context, null);
+            assert.equal(meter.frame, null);
+        } else {
+            assert.equal(contexts.length, 1, "MicLevelMeter.start/start: only replacement constructed AudioContext");
+            assert.equal(contexts[0].closed, 0, "MicLevelMeter.start/start: replacement context untouched");
+            assert.equal(meter.context, contexts[0], "MicLevelMeter.start/start: replacement context preserved");
+            assert.equal(meter.frame, 1, "MicLevelMeter.start/start: replacement frame preserved");
+        }
+    }
+
+    // 2. LiveVideoOutputManager.initMediaSource(): this.attachVideoListeners getter calls resetPlayer(),
+    //    initMediaSource(), or failPlayback().
+    for (const action of ["reset", "replace", "fail"]) {
+        let nextUrlId = 1;
+        const revoked = [];
+        let playCalls = 0;
+        const createdSources = [];
+        class FakeMediaSource {
+            constructor() {
+                this.readyState = "open";
+                createdSources.push(this);
+            }
+            addEventListener() {}
+            static isTypeSupported() {
+                return true;
+            }
+        }
+        const videoEl = {
+            style: { display: "" },
+            src: "",
+            addEventListener() {},
+            getAttribute(name) {
+                return name === "src" ? this.src : null;
+            },
+            pause() {},
+            removeAttribute(name) {
+                if (name === "src") this.src = "";
+            },
+            load() {},
+            play() {
+                playCalls++;
+                return Promise.resolve();
+            },
+        };
+        const { LiveVideoOutputManager } = loadScript("live-media-manager.js", ["LiveVideoOutputManager"], {
+            MediaSource: FakeMediaSource,
+            URL: {
+                createObjectURL: () => `blob:v${nextUrlId++}`,
+                revokeObjectURL(url) {
+                    revoked.push(url);
+                },
+            },
+            document: { getElementById: (id) => (id === "video_player" ? videoEl : null) },
+            console: { log() {}, warn() {}, error() {} },
+        });
+        const vo = new LiveVideoOutputManager();
+        let reentered = false;
+        let staleAttachCalls = 0;
+        let replacementAttachCalls = 0;
+        Object.defineProperty(vo, "attachVideoListeners", {
+            configurable: true,
+            get() {
+                if (!reentered) {
+                    reentered = true;
+                    if (action === "reset") vo.resetPlayer();
+                    else if (action === "replace") vo.initMediaSource();
+                    else vo.failPlayback("failed in getter", null);
+                    return () => {
+                        staleAttachCalls++;
+                    };
+                }
+                return () => {
+                    replacementAttachCalls++;
+                };
+            },
+        });
+        vo.initMediaSource();
+        assert.equal(reentered, true, `initMediaSource/${action}: getter ran`);
+        assert.equal(staleAttachCalls, 0, `initMediaSource/${action}: stale attachVideoListeners not invoked`);
+        if (action === "reset") {
+            assert.equal(playCalls, 0, "initMediaSource/reset: video.play not called");
+            assert.equal(videoEl.src, "", "initMediaSource/reset: video.src cleared");
+            assert.ok(revoked.includes("blob:v1"), "initMediaSource/reset: stale URL revoked");
+        } else if (action === "replace") {
+            assert.equal(replacementAttachCalls, 1, "initMediaSource/replace: replacement attached once");
+            assert.equal(playCalls, 1, "initMediaSource/replace: only replacement played");
+            assert.equal(vo.mediaSource, createdSources[1], "initMediaSource/replace: replacement MediaSource preserved");
+            assert.equal(videoEl.src, "blob:v2", "initMediaSource/replace: replacement video.src preserved");
+            assert.ok(revoked.includes("blob:v1"), "initMediaSource/replace: stale URL revoked");
+            assert.ok(!revoked.includes("blob:v2"), "initMediaSource/replace: replacement URL not revoked");
+        } else {
+            assert.equal(playCalls, 0, "initMediaSource/fail: video.play not called after failPlayback");
+            assert.equal(vo.playbackFailed, true, "initMediaSource/fail: playbackFailed preserved");
+        }
+    }
+});
+
+test("G3RtcWebRtcManager.initiateSession() re-checks WeakMap ownership after _replaceTrack and waitForIceGathering getters", async () => {
+    const makeHarness = () => {
+        const createdPcs = [];
+        const makePc = () => {
+            const pc = {
+                closed: 0,
+                createDataChannel: () => ({ close() {} }),
+                addTransceiver: (kind) => ({
+                    mid: kind === "audio" ? "0" : "1",
+                    sender: { replaceTrack: async () => {} },
+                    receiver: { track: { kind } },
+                }),
+                setLocalDescription: async () => {},
+                localDescription: { sdp: "v=0\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\na=mid:0\r\n" },
+                iceGatheringState: "complete",
+                addEventListener() {},
+                removeEventListener() {},
+                close() {
+                    this.closed++;
+                },
+            };
+            createdPcs.push(pc);
+            return pc;
+        };
+        const { G3RtcWebRtcManager } = loadScript("live-media-manager.js", ["G3RtcWebRtcManager"], {
+            RTCPeerConnection: function () {
+                return makePc();
+            },
+            MediaStream: class {
+                constructor() {
+                    this.id = `ms-${createdPcs.length}`;
+                }
+                addTrack() {}
+            },
+            navigator: {
+                mediaDevices: {
+                    getUserMedia: async () => {
+                        const track = { readyState: "live", stop() {}, addEventListener() {}, removeEventListener() {} };
+                        return { getAudioTracks: () => [track], getTracks: () => [track] };
+                    },
+                },
+            },
+            randomId: () => `uuid-${createdPcs.length}`,
+            console: { log() {}, warn() {}, error() {} },
+        });
+        return { G3RtcWebRtcManager, createdPcs };
+    };
+
+    // 1. Audio this._replaceTrack getter re-entrantly triggers stopMicrophone(), startMicrophone(), or close().
+    for (const action of ["stop", "restart", "close"]) {
+        const { G3RtcWebRtcManager, createdPcs } = makeHarness();
+        const rtc = new G3RtcWebRtcManager();
+        const origReplace = G3RtcWebRtcManager.prototype._replaceTrack;
+        const micTrack = { readyState: "live", stop() {} };
+        rtc.micStream = { getAudioTracks: () => [micTrack], getTracks: () => [micTrack] };
+        let reentered = false;
+        let staleReplaceCalls = 0;
+        let startPromise = null;
+        Object.defineProperty(rtc, "_replaceTrack", {
+            configurable: true,
+            get() {
+                if (!reentered) {
+                    reentered = true;
+                    if (action === "stop") rtc.stopMicrophone();
+                    else if (action === "restart") startPromise = rtc.startMicrophone();
+                    else rtc.close({ keepLocalMedia: true });
+                    return function (...args) {
+                        staleReplaceCalls++;
+                        return origReplace.apply(this, args);
+                    };
+                }
+                return origReplace;
+            },
+        });
+        if (action === "close") {
+            await assert.rejects(() => rtc.initiateSession({ wantsVideo: false }), /The WebRTC session was closed/);
+            assert.equal(createdPcs[0].closed, 1, "audio _replaceTrack/close: pc closed once");
+        } else {
+            const sdp = await rtc.initiateSession({ wantsVideo: false });
+            assert.equal(typeof sdp, "string");
+            if (startPromise) await startPromise;
+        }
+        assert.equal(reentered, true, `audio _replaceTrack/${action}: getter ran`);
+        assert.equal(staleReplaceCalls, 0, `audio _replaceTrack/${action}: stale _replaceTrack not invoked`);
+    }
+
+    // 2. Video this._replaceTrack getter re-entrantly triggers detachVideoStream(), attachVideoStream(), or close().
+    for (const action of ["detach", "reattach", "close"]) {
+        const { G3RtcWebRtcManager, createdPcs } = makeHarness();
+        const rtc = new G3RtcWebRtcManager();
+        const origReplace = G3RtcWebRtcManager.prototype._replaceTrack;
+        rtc.videoTrack = { readyState: "live", stop() {} };
+        let reentered = false;
+        let staleReplaceCalls = 0;
+        let attachPromise = null;
+        Object.defineProperty(rtc, "_replaceTrack", {
+            configurable: true,
+            get() {
+                if (!reentered) {
+                    reentered = true;
+                    if (action === "detach") rtc.detachVideoStream();
+                    else if (action === "reattach") {
+                        const newTrack = { readyState: "live", stop() {} };
+                        attachPromise = rtc.attachVideoStream({ getVideoTracks: () => [newTrack] });
+                    } else {
+                        rtc.close({ keepLocalMedia: true });
+                    }
+                    return function (...args) {
+                        staleReplaceCalls++;
+                        return origReplace.apply(this, args);
+                    };
+                }
+                return origReplace;
+            },
+        });
+        if (action === "close") {
+            await assert.rejects(() => rtc.initiateSession({ wantsVideo: true }), /The WebRTC session was closed/);
+            assert.equal(createdPcs[0].closed, 1, "video _replaceTrack/close: pc closed once");
+        } else {
+            const sdp = await rtc.initiateSession({ wantsVideo: true });
+            assert.equal(typeof sdp, "string");
+            if (attachPromise) await attachPromise;
+        }
+        assert.equal(reentered, true, `video _replaceTrack/${action}: getter ran`);
+        assert.equal(staleReplaceCalls, 0, `video _replaceTrack/${action}: stale _replaceTrack not invoked`);
+    }
+
+    // 3. this.waitForIceGathering getter re-entrantly triggers close() or replacement initiateSession().
+    for (const action of ["close", "replace"]) {
+        const { G3RtcWebRtcManager, createdPcs } = makeHarness();
+        const rtc = new G3RtcWebRtcManager();
+        let reentered = false;
+        let staleWaitCalls = 0;
+        let replacementWaitCalls = 0;
+        let replacementPromise = null;
+        Object.defineProperty(rtc, "waitForIceGathering", {
+            configurable: true,
+            get() {
+                if (!reentered) {
+                    reentered = true;
+                    if (action === "close") rtc.close({ keepLocalMedia: true });
+                    else replacementPromise = rtc.initiateSession({ wantsVideo: false });
+                    return async () => {
+                        staleWaitCalls++;
+                    };
+                }
+                return async () => {
+                    replacementWaitCalls++;
+                };
+            },
+        });
+        await assert.rejects(() => rtc.initiateSession({ wantsVideo: false }), /The WebRTC session was closed/);
+        assert.equal(reentered, true, `waitForIceGathering/${action}: getter ran`);
+        assert.equal(staleWaitCalls, 0, `waitForIceGathering/${action}: stale waitForIceGathering not invoked`);
+        assert.equal(createdPcs[0].closed, 1, `waitForIceGathering/${action}: stale pc closed once`);
+        if (action === "replace") {
+            const replacementSdp = await replacementPromise;
+            assert.equal(typeof replacementSdp, "string");
+            assert.equal(replacementWaitCalls, 1, "waitForIceGathering/replace: replacement waited once");
+            assert.equal(createdPcs.length, 2, "waitForIceGathering/replace: replacement pc created");
+            assert.equal(createdPcs[1].closed, 0, "waitForIceGathering/replace: replacement pc still open");
+            assert.equal(rtc.pc, createdPcs[1], "waitForIceGathering/replace: replacement pc preserved");
+        }
+    }
+});

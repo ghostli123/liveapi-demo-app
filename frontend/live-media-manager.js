@@ -3716,17 +3716,13 @@ class MicLevelMeter {
         micLevelMeterStartCounts.set(this, startCount);
         const generation = ++this.generation;
         runMicLevelMeterStop(this, () => (micLevelMeterStartCounts.get(this) || 0) === startCount);
-        if (
-            !stream ||
-            (micLevelMeterStartCounts.get(this) || 0) !== startCount ||
-            this.generation !== generation
-        ) {
-            return;
-        }
         const startStopCount = micLevelMeterStopCounts.get(this) || 0;
         const isStartCurrent = () =>
             (micLevelMeterStartCounts.get(this) || 0) === startCount &&
             (micLevelMeterStopCounts.get(this) || 0) === startStopCount;
+        if (!stream || !isStartCurrent() || this.generation !== generation || !isStartCurrent()) {
+            return;
+        }
         /** @type {AudioContext | null} */
         let createdContext = null;
         try {
@@ -5994,7 +5990,13 @@ class LiveVideoOutputManager {
                 rollbackInit();
                 return;
             }
-            this.attachVideoListeners(video);
+            const attachVideoListeners = this.attachVideoListeners;
+            if (isSuperseded()) {
+                rollbackInit();
+                return;
+            }
+            if (isStreamSuperseded()) return;
+            attachVideoListeners.call(this, video);
             if (isSuperseded()) {
                 rollbackInit();
                 return;
@@ -7548,8 +7550,12 @@ class G3RtcWebRtcManager {
             const micTrack = micTracks.find((track) => readTrackReadyState(track) === "live") || null;
             ensureOpen();
             if (micTrack && !isMicChanged()) {
-                await this._replaceTrack(sendAudioSender, micTrack, isMicChanged);
+                const replaceTrack = this._replaceTrack;
                 ensureOpen();
+                if (!isMicChanged()) {
+                    await replaceTrack.call(this, sendAudioSender, micTrack, isMicChanged);
+                    ensureOpen();
+                }
             }
             const videoDetachCount = g3RtcVideoDetachCounts.get(this) || 0;
             const videoAttachCount = g3RtcVideoAttachCounts.get(this) || 0;
@@ -7561,8 +7567,12 @@ class G3RtcWebRtcManager {
             const videoTrackLive = readTrackReadyState(videoTrack) === "live";
             ensureOpen();
             if (videoTrackLive && !isVideoChanged()) {
-                await this._replaceTrack(sendVideoSender, videoTrack, isVideoChanged);
+                const replaceTrack = this._replaceTrack;
                 ensureOpen();
+                if (!isVideoChanged()) {
+                    await replaceTrack.call(this, sendVideoSender, videoTrack, isVideoChanged);
+                    ensureOpen();
+                }
             }
 
             remoteStream = new MediaStream();
@@ -7592,7 +7602,9 @@ class G3RtcWebRtcManager {
 
             await pc.setLocalDescription();
             ensureOpen();
-            await this.waitForIceGathering(WEBRTC_ICE_GATHERING_TIMEOUT_MS);
+            const waitForIceGathering = this.waitForIceGathering;
+            ensureOpen();
+            await waitForIceGathering.call(this, WEBRTC_ICE_GATHERING_TIMEOUT_MS);
             ensureOpen();
             await pc.setLocalDescription();
             ensureOpen();
