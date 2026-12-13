@@ -2870,7 +2870,7 @@ class LiveAudioInputManager {
             // open isn't reported: the caller would turn off the newer mic.
             if (disconnectedSince) return;
             const gen = readGeneration();
-            if (gen.ok && generation !== gen.value) return;
+            if (isDisconnected() || (gen.ok && generation !== gen.value)) return;
             throw error;
         }
         if (isDisconnected()) {
@@ -2981,7 +2981,7 @@ class LiveAudioInputManager {
                 return;
             }
             const gen = readGeneration();
-            if (gen.ok && generation !== gen.value) {
+            if (isDisconnected() || (gen.ok && generation !== gen.value)) {
                 releaseIfStillOwned();
                 return;
             }
@@ -4928,7 +4928,7 @@ class LiveVideoManager extends LiveFrameSource {
         let stream;
         try {
             const deviceId = this.deviceId;
-            if (isSupersededByLifecycle() || generation !== this.generation) {
+            if (isSupersededByLifecycle() || generation !== this.generation || isSupersededByLifecycle()) {
                 return false;
             }
             stream = await navigator.mediaDevices.getUserMedia({
@@ -4943,7 +4943,7 @@ class LiveVideoManager extends LiveFrameSource {
             } catch {
                 // Treat unreadable generation as still current so the error surfaces.
             }
-            if (superseded) return false;
+            if (superseded || isSupersededByLifecycle()) return false;
             throw error;
         }
         if (isSupersededByLifecycle()) {
@@ -5020,7 +5020,7 @@ class LiveScreenManager extends LiveFrameSource {
             } catch {
                 // Treat unreadable generation as still current so the error surfaces.
             }
-            if (superseded) return false;
+            if (superseded || isSupersededByLifecycle()) return false;
             throw error;
         }
         if (isSupersededByLifecycle()) {
@@ -8291,7 +8291,7 @@ class G3RtcWebRtcManager {
                     // Treat unreadable generation as still current so the error surfaces.
                 }
             }
-            if (superseded) return;
+            if (superseded || isStopped() || isSupersededByNewerStart()) return;
             throw error;
         }
         /** @type {{ manager: G3RtcWebRtcManager, stoppedStreams: Set<unknown> }} */
@@ -8477,7 +8477,7 @@ class G3RtcWebRtcManager {
                             // Treat unreadable generation as still current so the error surfaces.
                         }
                     }
-                    if (superseded) return;
+                    if (superseded || isStopped() || isSupersededByNewerStart()) return;
                     throw error;
                 }
                 if (audioSender) {
@@ -8809,7 +8809,7 @@ class G3RtcWebRtcManager {
                 }
             }
             releaseIfStillOwned();
-            if (superseded) {
+            if (superseded || isDetached() || isSupersededByNewerAttach()) {
                 return;
             }
             throw error;

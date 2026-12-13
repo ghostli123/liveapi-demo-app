@@ -46939,3 +46939,294 @@ test("runAudioInputMethod() _releaseConnectResources and _closeAudioContext fall
         assert.equal(staleNullCloseCalls, 0, "input null-context stale handler skipped");
     }
 });
+
+test("LiveVideoManager.startWebcam() and LiveScreenManager.startCapture() re-check WeakMap lifecycle ownership after generation reads", async () => {
+    // 1. LiveVideoManager.startWebcam(): pre-getUserMedia generation getter re-entering stopWebcam()
+    //    while returning stale generation skips getUserMedia and resolves false.
+    {
+        let gumCalls = 0;
+        const { LiveVideoManager } = loadScript("live-media-manager.js", ["LiveVideoManager"], {
+            navigator: {
+                mediaDevices: {
+                    getUserMedia: async () => {
+                        gumCalls++;
+                        return { getVideoTracks: () => [], getTracks: () => [] };
+                    },
+                },
+            },
+            console: { log() {}, warn() {}, error() {} },
+        });
+        const vm = new LiveVideoManager(null, null);
+        let gen = 0;
+        let reads = 0;
+        let reentered = false;
+        Object.defineProperty(vm, "generation", {
+            configurable: true,
+            get() {
+                reads++;
+                if (reads === 2 && !reentered) {
+                    reentered = true;
+                    vm.stopWebcam();
+                    return 1;
+                }
+                return gen;
+            },
+            set(v) {
+                gen = v;
+            },
+        });
+        const ok = await vm.startWebcam({ sendFrames: false });
+        assert.equal(reentered, true, "pre-gUM generation getter re-entered");
+        assert.equal(ok, false, "pre-gUM superseded startWebcam returns false");
+        assert.equal(gumCalls, 0, "getUserMedia not called after pre-gUM stopWebcam()");
+    }
+
+    // 2. LiveVideoManager.startWebcam() and LiveScreenManager.startCapture() prompt catches:
+    //    generation getter re-entering stop/replace while returning stale generation or throwing
+    //    suppresses the stale error; non-reentrant getter throw still rejects with original error.
+    for (const [ManagerName, startMethod, stopMethod, apiMethod] of [
+        ["LiveVideoManager", "startWebcam", "stopWebcam", "getUserMedia"],
+        ["LiveScreenManager", "startCapture", "stopCapture", "getDisplayMedia"],
+    ]) {
+        for (const mode of ["stale-return", "reenter-throw", "plain-throw"]) {
+            let failed = false;
+            const exports = loadScript("live-media-manager.js", [ManagerName], {
+                navigator: {
+                    mediaDevices: {
+                        [apiMethod]: async () => {
+                            failed = true;
+                            throw new Error(`${apiMethod} denied`);
+                        },
+                    },
+                },
+                console: { log() {}, warn() {}, error() {} },
+            });
+            const mgr = new exports[ManagerName](null, null);
+            let gen = 0;
+            let reentered = false;
+            Object.defineProperty(mgr, "generation", {
+                configurable: true,
+                get() {
+                    if (failed && !reentered) {
+                        reentered = true;
+                        if (mode !== "plain-throw") {
+                            mgr[stopMethod]();
+                        }
+                        if (mode === "reenter-throw" || mode === "plain-throw") {
+                            throw new Error("gen getter boom");
+                        }
+                        return 1;
+                    }
+                    return gen;
+                },
+                set(v) {
+                    gen = v;
+                },
+            });
+            if (mode === "plain-throw") {
+                await assert.rejects(() => mgr[startMethod]({ sendFrames: false }), new RegExp(`${apiMethod} denied`));
+            } else {
+                const ok = await mgr[startMethod]({ sendFrames: false });
+                assert.equal(ok, false, `${ManagerName}/${mode}: returns false after re-entrant ${stopMethod}`);
+            }
+            assert.equal(reentered, true, `${ManagerName}/${mode}: generation getter ran in catch`);
+        }
+    }
+});
+
+test("LiveAudioInputManager.connectMicrophone() and G3RtcWebRtcManager prompt/replaceTrack catches re-check WeakMap ownership after generation reads", async () => {
+    // 1. LiveAudioInputManager.connectMicrophone() getUserMedia and addModule catches:
+    //    re-entrant disconnectMicrophone() (or replacement connect) inside this.generation getter
+    //    suppresses stale error and avoids cleanupOnFailure(); non-reentrant throw still rejects.
+    for (const stage of ["gum", "addModule"]) {
+        for (const mode of ["stale-return", "reenter-throw", "plain-throw"]) {
+            let failed = false;
+            let ctxCloseCalls = 0;
+            let streamStopCalls = 0;
+            const { LiveAudioInputManager } = loadScript("live-media-manager.js", ["LiveAudioInputManager"], {
+                window: {
+                    AudioContext: class {
+                        constructor() {
+                            this.state = "running";
+                            this.audioWorklet = {
+                                addModule: async () => {
+                                    failed = true;
+                                    throw new Error("worklet load boom");
+                                },
+                            };
+                        }
+                        close() {
+                            ctxCloseCalls++;
+                            this.state = "closed";
+                            return Promise.resolve();
+                        }
+                    },
+                },
+                navigator: {
+                    mediaDevices: {
+                        getUserMedia: async () => {
+                            if (stage === "gum") {
+                                failed = true;
+                                throw new Error("mic denied");
+                            }
+                            const track = {
+                                readyState: "live",
+                                addEventListener() {},
+                                stop() {
+                                    streamStopCalls++;
+                                },
+                            };
+                            return {
+                                getAudioTracks: () => [track],
+                                getTracks: () => [track],
+                            };
+                        },
+                    },
+                },
+                console: { log() {}, warn() {}, error() {} },
+                setTimeout,
+                clearTimeout,
+                setInterval,
+                clearInterval,
+            });
+            const inp = new LiveAudioInputManager();
+            let gen = 0;
+            let reentered = false;
+            let disconnectCallsAfterFail = 0;
+            const origDisconnect = LiveAudioInputManager.prototype.disconnectMicrophone;
+            inp.disconnectMicrophone = function (...args) {
+                if (failed) disconnectCallsAfterFail++;
+                return origDisconnect.apply(this, args);
+            };
+            Object.defineProperty(inp, "generation", {
+                configurable: true,
+                get() {
+                    if (failed && !reentered) {
+                        reentered = true;
+                        if (mode !== "plain-throw") {
+                            inp.disconnectMicrophone();
+                        }
+                        if (mode === "reenter-throw" || mode === "plain-throw") {
+                            throw new Error("gen getter boom");
+                        }
+                        return 1;
+                    }
+                    return gen;
+                },
+                set(v) {
+                    gen = v;
+                },
+            });
+            if (mode === "plain-throw") {
+                await assert.rejects(
+                    () => inp.connectMicrophone(),
+                    stage === "gum" ? /mic denied/ : /worklet load boom/
+                );
+                assert.equal(
+                    disconnectCallsAfterFail,
+                    stage === "addModule" ? 1 : 0,
+                    `${stage}/plain-throw: expected post-fail disconnect count`
+                );
+            } else {
+                await inp.connectMicrophone();
+                assert.equal(
+                    disconnectCallsAfterFail,
+                    1,
+                    `${stage}/${mode}: disconnect runs only from re-entrant call`
+                );
+            }
+            assert.equal(reentered, true, `${stage}/${mode}: generation getter ran in catch`);
+            assert.equal(ctxCloseCalls, 1, `${stage}/${mode}: audioContext closed once`);
+            if (stage === "addModule") {
+                assert.equal(streamStopCalls, 1, `${stage}/${mode}: stream stopped once`);
+            }
+        }
+    }
+
+    // 2. G3RtcWebRtcManager.startMicrophone() getUserMedia & _replaceTrack catches and
+    //    attachVideoStream() _replaceTrack catch: re-entrant stop/detach inside generation getter
+    //    suppresses stale error for stale-return and throwing getters; plain throw still rejects.
+    for (const scenario of ["rtc-mic-gum", "rtc-mic-replace", "rtc-video-replace"]) {
+        for (const mode of ["stale-return", "reenter-throw", "plain-throw"]) {
+            let failed = false;
+            const { G3RtcWebRtcManager } = loadScript("live-media-manager.js", ["G3RtcWebRtcManager"], {
+                navigator: {
+                    mediaDevices: {
+                        getUserMedia: async () => {
+                            if (scenario === "rtc-mic-gum") {
+                                failed = true;
+                                throw new Error("rtc mic denied");
+                            }
+                            const track = { readyState: "live", addEventListener() {}, stop() {} };
+                            return { getAudioTracks: () => [track], getTracks: () => [track] };
+                        },
+                    },
+                },
+                console: { log() {}, warn() {}, error() {} },
+                setTimeout,
+                clearTimeout,
+            });
+            const rtc = new G3RtcWebRtcManager();
+            const isVideo = scenario === "rtc-video-replace";
+            const genProp = isVideo ? "videoGeneration" : "micGeneration";
+            const stopMethod = isVideo ? "detachVideoStream" : "stopMicrophone";
+            if (scenario === "rtc-mic-replace") {
+                rtc.audioSender = {
+                    replaceTrack: async (track) => {
+                        if (!track) return;
+                        failed = true;
+                        throw new Error("replace audio boom");
+                    },
+                };
+            } else if (scenario === "rtc-video-replace") {
+                rtc.videoSender = {
+                    replaceTrack: async (track) => {
+                        if (!track) return;
+                        failed = true;
+                        throw new Error("replace video boom");
+                    },
+                };
+            }
+            let gen = 0;
+            let reentered = false;
+            Object.defineProperty(rtc, genProp, {
+                configurable: true,
+                get() {
+                    if (failed && !reentered) {
+                        reentered = true;
+                        if (mode !== "plain-throw") {
+                            rtc[stopMethod]();
+                        }
+                        if (mode === "reenter-throw" || mode === "plain-throw") {
+                            throw new Error("rtc gen getter boom");
+                        }
+                        return 1;
+                    }
+                    return gen;
+                },
+                set(v) {
+                    gen = v;
+                },
+            });
+            const run = () =>
+                isVideo
+                    ? rtc.attachVideoStream({
+                          getVideoTracks: () => [{ readyState: "live", stop() {} }],
+                      })
+                    : rtc.startMicrophone();
+            if (mode === "plain-throw") {
+                await assert.rejects(
+                    run,
+                    scenario === "rtc-mic-gum"
+                        ? /rtc mic denied/
+                        : scenario === "rtc-mic-replace"
+                          ? /replace audio boom/
+                          : /replace video boom/
+                );
+            } else {
+                await run();
+            }
+            assert.equal(reentered, true, `${scenario}/${mode}: ${genProp} getter ran in catch`);
+        }
+    }
+});
