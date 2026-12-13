@@ -45975,3 +45975,475 @@ test("G3RtcWebRtcManager waitForIceGathering, startMicrophone, and attachVideoSt
         assert.equal(staleStateReadsAfterClose, 0, `${hook}: stale pc.iceGatheringState not read after close()`);
     }
 });
+
+test("runWebRtcTeardownMethod() tracks WeakMap delegation counts for _clearSenderTrack, _failConnection, and other teardown helpers", async () => {
+    const baseGlobals = (extra = {}) => ({
+        console: { log() {}, warn() {}, error() {} },
+        performance: { now: () => 1000 },
+        setTimeout,
+        clearTimeout,
+        setInterval,
+        clearInterval,
+        randomId: () => "id1",
+        MediaStream: class {
+            addTrack() {}
+            getTracks() {
+                return [];
+            }
+        },
+        ...extra,
+    });
+
+    // 1. _clearSenderTrack: delegating-then-throwing override and getter-delegating override
+    //    only call sender.replaceTrack(null) once; non-delegating throw still falls back to prototype.
+    {
+        const { G3RtcWebRtcManager } = loadScript("live-media-manager.js", ["G3RtcWebRtcManager"], baseGlobals());
+        const mgr = new G3RtcWebRtcManager(null);
+        const replaceCalls = [];
+        mgr.audioSender = {
+            replaceTrack(v) {
+                replaceCalls.push(v);
+                return Promise.resolve();
+            },
+        };
+        mgr._clearSenderTrack = function (sender) {
+            G3RtcWebRtcManager.prototype._clearSenderTrack.call(this, sender);
+            throw new Error("_clearSenderTrack post-delegate boom");
+        };
+        mgr.stopMicrophone();
+        assert.deepEqual(replaceCalls, [null], "_clearSenderTrack post-delegate throw does not double-run prototype");
+
+        // Getter that delegates to prototype and returns a stale function does not double-run.
+        const getterReplaceCalls = [];
+        let staleFnCalls = 0;
+        const mgr2 = new G3RtcWebRtcManager(null);
+        const videoSender = {
+            replaceTrack(v) {
+                getterReplaceCalls.push(v);
+                return Promise.resolve();
+            },
+        };
+        mgr2.videoSender = videoSender;
+        Object.defineProperty(mgr2, "_clearSenderTrack", {
+            configurable: true,
+            get() {
+                G3RtcWebRtcManager.prototype._clearSenderTrack.call(mgr2, videoSender);
+                return () => {
+                    staleFnCalls++;
+                };
+            },
+        });
+        mgr2.detachVideoStream();
+        assert.deepEqual(getterReplaceCalls, [null], "_clearSenderTrack getter delegation ran once");
+        assert.equal(staleFnCalls, 0, "_clearSenderTrack getter delegation skipped stale returned function");
+
+        // Non-delegating throw still falls back to prototype.
+        const fallbackReplaceCalls = [];
+        const mgr3 = new G3RtcWebRtcManager(null);
+        mgr3.audioSender = {
+            replaceTrack(v) {
+                fallbackReplaceCalls.push(v);
+                return Promise.resolve();
+            },
+        };
+        mgr3._clearSenderTrack = () => {
+            throw new Error("_clearSenderTrack non-delegating boom");
+        };
+        mgr3.stopMicrophone();
+        assert.deepEqual(fallbackReplaceCalls, [null], "_clearSenderTrack non-delegating throw still runs fallback");
+    }
+
+    // 2. _failConnection: delegating-then-throwing override and getter-delegating override
+    //    fire onConnectionFailed once; non-delegating throw still falls back to prototype.
+    {
+        class FakeRTCPC {
+            constructor() {
+                this.connectionState = "new";
+                this.iceGatheringState = "complete";
+                this.onconnectionstatechange = null;
+            }
+            addTransceiver() {
+                return { sender: { replaceTrack: () => Promise.resolve() }, receiver: { track: {} } };
+            }
+            createDataChannel() {
+                return { close() {} };
+            }
+            createOffer() {
+                return Promise.resolve({ type: "offer", sdp: "v=0\r\n" });
+            }
+            setLocalDescription() {
+                return Promise.resolve();
+            }
+            setRemoteDescription() {
+                return Promise.resolve();
+            }
+            addEventListener() {}
+            removeEventListener() {}
+            close() {}
+            get localDescription() {
+                return { sdp: "v=0\r\n" };
+            }
+        }
+        const { G3RtcWebRtcManager } = loadScript(
+            "live-media-manager.js",
+            ["G3RtcWebRtcManager"],
+            baseGlobals({ RTCPeerConnection: FakeRTCPC })
+        );
+        const mgr = new G3RtcWebRtcManager(null);
+        let failCount = 0;
+        mgr.onConnectionFailed = () => {
+            failCount++;
+        };
+        await mgr.initiateSession({ wantsVideo: false });
+        mgr._failConnection = function () {
+            G3RtcWebRtcManager.prototype._failConnection.call(this);
+            throw new Error("_failConnection post-delegate boom");
+        };
+        mgr.pc.connectionState = "failed";
+        mgr.pc.onconnectionstatechange();
+        assert.equal(failCount, 1, "_failConnection post-delegate throw fires onConnectionFailed once");
+
+        const mgr2 = new G3RtcWebRtcManager(null);
+        let failCount2 = 0;
+        let staleFailCalls = 0;
+        mgr2.onConnectionFailed = () => {
+            failCount2++;
+        };
+        await mgr2.initiateSession({ wantsVideo: false });
+        Object.defineProperty(mgr2, "_failConnection", {
+            configurable: true,
+            get() {
+                G3RtcWebRtcManager.prototype._failConnection.call(mgr2);
+                return () => {
+                    staleFailCalls++;
+                };
+            },
+        });
+        mgr2.pc.connectionState = "failed";
+        mgr2.pc.onconnectionstatechange();
+        assert.equal(failCount2, 1, "_failConnection getter delegation fires onConnectionFailed once");
+        assert.equal(staleFailCalls, 0, "_failConnection getter delegation skipped stale returned function");
+
+        const mgr3 = new G3RtcWebRtcManager(null);
+        let failCount3 = 0;
+        mgr3.onConnectionFailed = () => {
+            failCount3++;
+        };
+        await mgr3.initiateSession({ wantsVideo: false });
+        mgr3._failConnection = () => {
+            throw new Error("_failConnection non-delegating boom");
+        };
+        mgr3.pc.connectionState = "failed";
+        mgr3.pc.onconnectionstatechange();
+        assert.equal(failCount3, 1, "_failConnection non-delegating throw still falls back to prototype");
+    }
+
+    // 3. Other tracked teardown methods (stopMicrophone, detachVideoStream, stopStatsPolling, clearConnectTimer)
+    //    do not double-run prototype in catch after a delegating-then-throwing override inside close().
+    {
+        const clearedIntervals = [];
+        const clearedTimeouts = [];
+        const { G3RtcWebRtcManager } = loadScript(
+            "live-media-manager.js",
+            ["G3RtcWebRtcManager"],
+            baseGlobals({
+                clearInterval: (id) => clearedIntervals.push(id),
+                clearTimeout: (id) => clearedTimeouts.push(id),
+            })
+        );
+        const mgr = new G3RtcWebRtcManager(null);
+        const micReplaceCalls = [];
+        const vidReplaceCalls = [];
+        mgr.statsInterval = 41;
+        mgr.connectTimer = 42;
+        mgr.audioSender = {
+            replaceTrack(v) {
+                micReplaceCalls.push(v);
+                return Promise.resolve();
+            },
+        };
+        mgr.videoSender = {
+            replaceTrack(v) {
+                vidReplaceCalls.push(v);
+                return Promise.resolve();
+            },
+        };
+        for (const name of ["stopStatsPolling", "clearConnectTimer", "stopMicrophone", "detachVideoStream"]) {
+            mgr[name] = function () {
+                G3RtcWebRtcManager.prototype[name].call(this);
+                throw new Error(`${name} post-delegate boom`);
+            };
+        }
+        mgr.close();
+        assert.deepEqual(clearedIntervals, [41], "stopStatsPolling post-delegate throw clears interval once");
+        assert.deepEqual(clearedTimeouts, [42], "clearConnectTimer post-delegate throw clears timeout once");
+        assert.deepEqual(micReplaceCalls, [null], "stopMicrophone post-delegate throw clears audioSender once");
+        assert.deepEqual(vidReplaceCalls, [null], "detachVideoStream post-delegate throw clears videoSender once");
+        assert.equal(mgr.micGeneration, 1, "stopMicrophone post-delegate throw bumps micGeneration once");
+        assert.equal(mgr.videoGeneration, 1, "detachVideoStream post-delegate throw bumps videoGeneration once");
+    }
+});
+
+test("runAudioOutputMethod() and runVideoOutputMethod() track WeakMap delegation counts for resumeContext, _resumeAudioContext, hideAvatarFrame, and markUnplayable", () => {
+    const baseGlobals = (extra = {}) => ({
+        console: { log() {}, warn() {}, error() {} },
+        performance: { now: () => 1000 },
+        setTimeout,
+        clearTimeout,
+        ...extra,
+    });
+
+    // 1. runAudioOutputMethod(resumeContext): delegating-then-throwing override and getter delegation
+    //    only invoke audioContext.resume() once; non-delegating throw still falls back to prototype.
+    {
+        const { LiveAudioOutputManager } = loadScript(
+            "live-media-manager.js",
+            ["LiveAudioOutputManager"],
+            baseGlobals()
+        );
+        const mgr = new LiveAudioOutputManager();
+        let resumeCalls = 0;
+        mgr.audioContext = {
+            state: "suspended",
+            resume() {
+                resumeCalls++;
+                return Promise.resolve();
+            },
+        };
+        mgr.ready = Promise.resolve();
+        mgr.workletNode = { port: { postMessage() {} } };
+        mgr.resumeContext = function (...args) {
+            LiveAudioOutputManager.prototype.resumeContext.apply(this, args);
+            throw new Error("resumeContext post-delegate boom");
+        };
+        mgr.resume();
+        assert.equal(resumeCalls, 1, "resumeContext post-delegate throw invokes audioContext.resume() once");
+
+        const mgr2 = new LiveAudioOutputManager();
+        let resumeCalls2 = 0;
+        let staleResumeCalls = 0;
+        mgr2.audioContext = {
+            state: "suspended",
+            resume() {
+                resumeCalls2++;
+                return Promise.resolve();
+            },
+        };
+        mgr2.ready = Promise.resolve();
+        mgr2.workletNode = { port: { postMessage() {} } };
+        Object.defineProperty(mgr2, "resumeContext", {
+            configurable: true,
+            get() {
+                LiveAudioOutputManager.prototype.resumeContext.call(mgr2, mgr2.audioContext, mgr2.ready, mgr2.workletNode);
+                return () => {
+                    staleResumeCalls++;
+                };
+            },
+        });
+        mgr2.resume();
+        assert.equal(resumeCalls2, 1, "resumeContext getter delegation invokes audioContext.resume() once");
+        assert.equal(staleResumeCalls, 0, "resumeContext getter delegation skipped stale returned function");
+
+        const mgr3 = new LiveAudioOutputManager();
+        let resumeCalls3 = 0;
+        mgr3.audioContext = {
+            state: "suspended",
+            resume() {
+                resumeCalls3++;
+                return Promise.resolve();
+            },
+        };
+        mgr3.ready = Promise.resolve();
+        mgr3.workletNode = { port: { postMessage() {} } };
+        mgr3.resumeContext = () => {
+            throw new Error("resumeContext non-delegating boom");
+        };
+        mgr3.resume();
+        assert.equal(resumeCalls3, 1, "resumeContext non-delegating throw still falls back to prototype");
+    }
+
+    // 2. runAudioOutputMethod(_resumeAudioContext): delegating-then-throwing override via resumeContext()
+    //    and playAudioChunk() only invokes audioContext.resume() once; non-delegating throw still falls back.
+    {
+        const { LiveAudioOutputManager } = loadScript(
+            "live-media-manager.js",
+            ["LiveAudioOutputManager"],
+            baseGlobals({ atob: (s) => Buffer.from(s, "base64").toString("binary") })
+        );
+        const mgr = new LiveAudioOutputManager();
+        let resumeCalls = 0;
+        mgr.audioContext = {
+            state: "suspended",
+            resume() {
+                resumeCalls++;
+                return Promise.resolve();
+            },
+        };
+        mgr.ready = Promise.resolve({ port: { postMessage() {} } });
+        mgr.workletNode = { port: { postMessage() {} } };
+        mgr._resumeAudioContext = function (ctx) {
+            LiveAudioOutputManager.prototype._resumeAudioContext.call(this, ctx);
+            throw new Error("_resumeAudioContext post-delegate boom");
+        };
+        mgr.resumeContext();
+        assert.equal(resumeCalls, 1, "_resumeAudioContext post-delegate throw via resumeContext() calls resume() once");
+
+        mgr.playAudioChunk(Buffer.from([0, 0, 1, 0]).toString("base64"));
+        assert.equal(resumeCalls, 2, "_resumeAudioContext post-delegate throw via playAudioChunk() calls resume() once");
+
+        const mgr2 = new LiveAudioOutputManager();
+        let resumeCalls2 = 0;
+        mgr2.audioContext = {
+            state: "suspended",
+            resume() {
+                resumeCalls2++;
+                return Promise.resolve();
+            },
+        };
+        mgr2.ready = Promise.resolve();
+        mgr2._resumeAudioContext = () => {
+            throw new Error("_resumeAudioContext non-delegating boom");
+        };
+        mgr2.resumeContext();
+        assert.equal(resumeCalls2, 1, "_resumeAudioContext non-delegating throw still falls back to prototype");
+    }
+
+    // 3. runVideoOutputMethod(hideAvatarFrame): delegating-then-throwing override and getter delegation
+    //    only run removeAttribute("src") once; non-delegating throw still falls back to prototype.
+    {
+        const removes = [];
+        const imgEl = {
+            style: { display: "block" },
+            removeAttribute(attr) {
+                removes.push(attr);
+            },
+        };
+        const { LiveVideoOutputManager } = loadScript(
+            "live-media-manager.js",
+            ["LiveVideoOutputManager"],
+            baseGlobals({
+                document: {
+                    getElementById: (id) => (id === "avatar_frame_img" ? imgEl : null),
+                },
+            })
+        );
+        const mgr = new LiveVideoOutputManager();
+        mgr.hideAvatarFrame = function () {
+            LiveVideoOutputManager.prototype.hideAvatarFrame.call(this);
+            throw new Error("hideAvatarFrame post-delegate boom");
+        };
+        mgr.resetPlayer();
+        assert.deepEqual(removes, ["src"], "hideAvatarFrame post-delegate throw removes src once");
+
+        removes.length = 0;
+        let staleHideCalls = 0;
+        const mgr2 = new LiveVideoOutputManager();
+        Object.defineProperty(mgr2, "hideAvatarFrame", {
+            configurable: true,
+            get() {
+                LiveVideoOutputManager.prototype.hideAvatarFrame.call(mgr2);
+                return () => {
+                    staleHideCalls++;
+                };
+            },
+        });
+        mgr2.resetPlayer();
+        assert.deepEqual(removes, ["src"], "hideAvatarFrame getter delegation removes src once");
+        assert.equal(staleHideCalls, 0, "hideAvatarFrame getter delegation skipped stale returned function");
+
+        removes.length = 0;
+        const mgr3 = new LiveVideoOutputManager();
+        mgr3.hideAvatarFrame = () => {
+            throw new Error("hideAvatarFrame non-delegating boom");
+        };
+        mgr3.resetPlayer();
+        assert.deepEqual(removes, ["src"], "hideAvatarFrame non-delegating throw still falls back to prototype");
+    }
+
+    // 4. runVideoOutputMethod(markUnplayable): delegating-then-throwing override and getter delegation
+    //    only write unplayableDetail once; non-delegating throw still falls back to prototype.
+    {
+        const videoEl = {
+            style: {},
+            addEventListener() {},
+            getAttribute() {
+                return null;
+            },
+            removeAttribute() {},
+            pause() {},
+        };
+        const { LiveVideoOutputManager } = loadScript(
+            "live-media-manager.js",
+            ["LiveVideoOutputManager"],
+            baseGlobals({
+                document: {
+                    getElementById: (id) => (id === "video_player" ? videoEl : null),
+                },
+                MediaSource: class {
+                    static isTypeSupported() {
+                        return false;
+                    }
+                },
+            })
+        );
+        const detailWrites = [];
+        const mgr = new LiveVideoOutputManager();
+        Object.defineProperty(mgr, "unplayableDetail", {
+            configurable: true,
+            get() {
+                return detailWrites[detailWrites.length - 1] || null;
+            },
+            set(v) {
+                if (v !== null) detailWrites.push(v);
+            },
+        });
+        mgr.markUnplayable = function (detail) {
+            LiveVideoOutputManager.prototype.markUnplayable.call(this, detail);
+            throw new Error("markUnplayable post-delegate boom");
+        };
+        mgr.initMediaSource();
+        assert.equal(detailWrites.length, 1, "markUnplayable post-delegate throw writes unplayableDetail once");
+
+        const detailWrites2 = [];
+        let staleMarkCalls = 0;
+        const mgr2 = new LiveVideoOutputManager();
+        Object.defineProperty(mgr2, "unplayableDetail", {
+            configurable: true,
+            get() {
+                return detailWrites2[detailWrites2.length - 1] || null;
+            },
+            set(v) {
+                if (v !== null) detailWrites2.push(v);
+            },
+        });
+        Object.defineProperty(mgr2, "markUnplayable", {
+            configurable: true,
+            get() {
+                LiveVideoOutputManager.prototype.markUnplayable.call(mgr2, "unsupported");
+                return () => {
+                    staleMarkCalls++;
+                };
+            },
+        });
+        mgr2.initMediaSource();
+        assert.equal(detailWrites2.length, 1, "markUnplayable getter delegation writes unplayableDetail once");
+        assert.equal(staleMarkCalls, 0, "markUnplayable getter delegation skipped stale returned function");
+
+        const detailWrites3 = [];
+        const mgr3 = new LiveVideoOutputManager();
+        Object.defineProperty(mgr3, "unplayableDetail", {
+            configurable: true,
+            get() {
+                return detailWrites3[detailWrites3.length - 1] || null;
+            },
+            set(v) {
+                if (v !== null) detailWrites3.push(v);
+            },
+        });
+        mgr3.markUnplayable = () => {
+            throw new Error("markUnplayable non-delegating boom");
+        };
+        mgr3.initMediaSource();
+        assert.equal(detailWrites3.length, 1, "markUnplayable non-delegating throw still falls back to prototype");
+    }
+});

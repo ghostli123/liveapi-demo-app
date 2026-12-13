@@ -514,6 +514,22 @@ const audioOutputBackOffCounts = new WeakMap();
 const audioOutputReportCounts = new WeakMap();
 
 /**
+ * Counts resumeContext() runs per LiveAudioOutputManager so
+ * runAudioOutputMethod() does not invoke prototype.resumeContext a second time
+ * when a throwing override already delegated to it.
+ * @type {WeakMap<object, number>}
+ */
+const audioOutputResumeContextCounts = new WeakMap();
+
+/**
+ * Counts _resumeAudioContext() runs per LiveAudioOutputManager so
+ * runAudioOutputMethod() does not invoke prototype._resumeAudioContext a second
+ * time when a throwing override already delegated to it.
+ * @type {WeakMap<object, number>}
+ */
+const audioOutputResumeAudioContextCounts = new WeakMap();
+
+/**
  * Counts _initializeAudioContext()'s own pre-init teardown close() calls for
  * externally closed contexts so playAudioChunk() distinguishes that cleanup
  * from an external or re-entrant close().
@@ -651,6 +667,8 @@ function runAudioOutputMethod(manager, methodName, ...args) {
     const beforeCrashCount = audioOutputCrashCounts.get(manager) || 0;
     const beforeBackOffCount = audioOutputBackOffCounts.get(manager) || 0;
     const beforeReportCount = audioOutputReportCounts.get(manager) || 0;
+    const beforeResumeContextCount = audioOutputResumeContextCounts.get(manager) || 0;
+    const beforeResumeAudioContextCount = audioOutputResumeAudioContextCounts.get(manager) || 0;
     const coreLifecycleChanged = () =>
         (audioOutputCloseCounts.get(manager) || 0) !== beforeCloseCount ||
         (audioOutputResumeCounts.get(manager) || 0) !== beforeResumeCount ||
@@ -660,7 +678,11 @@ function runAudioOutputMethod(manager, methodName, ...args) {
         coreLifecycleChanged() ||
         ((methodName === "backOff" || methodName === "resumeContext" || methodName === "_resumeAudioContext") &&
             (audioOutputBackOffCounts.get(manager) || 0) !== beforeBackOffCount) ||
-        (methodName === "reportFailure" && (audioOutputReportCounts.get(manager) || 0) !== beforeReportCount);
+        (methodName === "reportFailure" && (audioOutputReportCounts.get(manager) || 0) !== beforeReportCount) ||
+        (methodName === "resumeContext" &&
+            (audioOutputResumeContextCounts.get(manager) || 0) !== beforeResumeContextCount) ||
+        (methodName === "_resumeAudioContext" &&
+            (audioOutputResumeAudioContextCounts.get(manager) || 0) !== beforeResumeAudioContextCount);
     /** @type {unknown} */
     let called = null;
     try {
@@ -1178,6 +1200,7 @@ class LiveAudioOutputManager {
 
     /** @param {AudioContext | null} audioContext */
     _resumeAudioContext(audioContext) {
+        audioOutputResumeAudioContextCounts.set(this, (audioOutputResumeAudioContextCounts.get(this) || 0) + 1);
         const closeCount = audioOutputCloseCounts.get(this) || 0;
         const initCount = audioOutputInitCounts.get(this) || 0;
         const crashCount = audioOutputCrashCounts.get(this) || 0;
@@ -1205,6 +1228,7 @@ class LiveAudioOutputManager {
      * @param {AudioWorkletNode | null} [cachedWorkletNode] - Already-read this.workletNode, if available.
      */
     resumeContext(cachedAudioContext, cachedReady, cachedWorkletNode) {
+        audioOutputResumeContextCounts.set(this, (audioOutputResumeContextCounts.get(this) || 0) + 1);
         // Failures are logged where they happen; Connect goes on without sound.
         let init;
         try {
@@ -5295,6 +5319,22 @@ const videoOutputFinishRecordingCounts = new WeakMap();
 const videoOutputFrameCounts = new WeakMap();
 
 /**
+ * Counts hideAvatarFrame() runs per LiveVideoOutputManager so
+ * runVideoOutputMethod() does not invoke prototype.hideAvatarFrame a second
+ * time when a throwing override already delegated to it.
+ * @type {WeakMap<object, number>}
+ */
+const videoOutputHideFrameCounts = new WeakMap();
+
+/**
+ * Counts markUnplayable() runs per LiveVideoOutputManager so
+ * runVideoOutputMethod() does not invoke prototype.markUnplayable a second time
+ * when a throwing override already delegated to it.
+ * @type {WeakMap<object, number>}
+ */
+const videoOutputMarkUnplayableCounts = new WeakMap();
+
+/**
  * Snapshots reset, init, and fail counts for a LiveVideoOutputManager and
  * returns a predicate that becomes true as soon as any lifecycle transition
  * runs (without reading any instance properties).
@@ -5378,13 +5418,19 @@ function runVideoOutputMethod(manager, methodName, options = {}) {
     const beforeClearCount = videoOutputRecordClearCounts.get(manager) || 0;
     const beforeFinishCount = videoOutputFinishRecordingCounts.get(manager) || 0;
     const beforeFrameCount = videoOutputFrameCounts.get(manager) || 0;
+    const beforeHideFrameCount = videoOutputHideFrameCounts.get(manager) || 0;
+    const beforeMarkUnplayableCount = videoOutputMarkUnplayableCounts.get(manager) || 0;
     const hasLifecycleChanged = () => {
         const resetOrInitChanged =
             (videoOutputResetCounts.get(manager) || 0) !== beforeResetCount ||
             (videoOutputInitCounts.get(manager) || 0) !== beforeInitCount;
         return (
-            ((methodName === "failPlayback" || methodName === "markUnplayable") &&
+            (methodName === "failPlayback" &&
                 (resetOrInitChanged || (videoOutputFailCounts.get(manager) || 0) !== beforeFailCount)) ||
+            (methodName === "markUnplayable" &&
+                (resetOrInitChanged ||
+                    (videoOutputFailCounts.get(manager) || 0) !== beforeFailCount ||
+                    (videoOutputMarkUnplayableCounts.get(manager) || 0) !== beforeMarkUnplayableCount)) ||
             ((methodName === "finishRecording" || methodName === "_finishRecording") &&
                 (resetOrInitChanged ||
                     (videoOutputRecordClearCounts.get(manager) || 0) !== beforeClearCount ||
@@ -5392,7 +5438,9 @@ function runVideoOutputMethod(manager, methodName, options = {}) {
             (methodName === "clearRecordedChunks" &&
                 (resetOrInitChanged || (videoOutputRecordClearCounts.get(manager) || 0) !== beforeClearCount)) ||
             (methodName === "hideAvatarFrame" &&
-                (resetOrInitChanged || (videoOutputFrameCounts.get(manager) || 0) !== beforeFrameCount))
+                (resetOrInitChanged ||
+                    (videoOutputFrameCounts.get(manager) || 0) !== beforeFrameCount ||
+                    (videoOutputHideFrameCounts.get(manager) || 0) !== beforeHideFrameCount))
         );
     };
     /** @type {unknown} */
@@ -5488,6 +5536,7 @@ class LiveVideoOutputManager {
 
     /** Hides and clears the JPEG avatar frame image, if one was created. */
     hideAvatarFrame() {
+        videoOutputHideFrameCounts.set(this, (videoOutputHideFrameCounts.get(this) || 0) + 1);
         const frameBefore = videoOutputFrameCounts.get(this) || 0;
         const imgEl = getAvatarFrameElement();
         if (!imgEl || (videoOutputFrameCounts.get(this) || 0) !== frameBefore) return;
@@ -6099,6 +6148,7 @@ class LiveVideoOutputManager {
      * @param {string} detail - Logged to the console when reported.
      */
     markUnplayable(detail) {
+        videoOutputMarkUnplayableCounts.set(this, (videoOutputMarkUnplayableCounts.get(this) || 0) + 1);
         const isSuperseded = trackVideoOutputLifecycle(this);
         let wroteDetail = false;
         try {
@@ -6922,13 +6972,31 @@ const g3RtcVideoDetachCounts = new WeakMap();
  */
 const g3RtcVideoAttachCounts = new WeakMap();
 
+/**
+ * Counts _clearSenderTrack() runs per G3RtcWebRtcManager so
+ * runWebRtcTeardownMethod() does not invoke prototype._clearSenderTrack a
+ * second time when a throwing override already delegated to it.
+ * @type {WeakMap<object, number>}
+ */
+const g3RtcClearSenderTrackCounts = new WeakMap();
+
+/**
+ * Counts _failConnection() runs per G3RtcWebRtcManager so
+ * runWebRtcTeardownMethod() does not invoke prototype._failConnection a second
+ * time when a throwing override already delegated to it.
+ * @type {WeakMap<object, number>}
+ */
+const g3RtcFailConnectionCounts = new WeakMap();
+
 /** @type {Record<string, WeakMap<object, number>>} */
 const g3RtcTeardownCounters = {
     close: g3RtcCloseCounts,
     stopStatsPolling: g3RtcStatsStopCounts,
     clearConnectTimer: g3RtcConnectTimerClearCounts,
+    _failConnection: g3RtcFailConnectionCounts,
     stopMicrophone: g3RtcMicStopCounts,
     detachVideoStream: g3RtcVideoDetachCounts,
+    _clearSenderTrack: g3RtcClearSenderTrackCounts,
 };
 
 /**
@@ -6951,11 +7019,12 @@ function runWebRtcTeardownMethod(manager, methodName, options = {}) {
         ? g3RtcTeardownCounters[methodName]
         : null;
     const beforeCount = counterMap ? counterMap.get(manager) || 0 : 0;
+    const delegatedToPrototype = () => counterMap !== null && (counterMap.get(manager) || 0) !== beforeCount;
     /** @type {unknown} */
     let called = null;
     try {
         const method = /** @type {unknown} */ (manager[methodName]);
-        if (shouldRun && !shouldRun()) return false;
+        if (delegatedToPrototype() || (shouldRun && !shouldRun())) return false;
         if (typeof method !== "function") {
             throw new TypeError(`${methodName} is not a function`);
         }
@@ -6978,6 +7047,9 @@ function runWebRtcTeardownMethod(manager, methodName, options = {}) {
         }
         if (warnLabel) {
             console.warn(warnLabel, error);
+        }
+        if (delegatedToPrototype()) {
+            return false;
         }
         if (called !== fallback && typeof fallback === "function") {
             try {
@@ -8408,6 +8480,7 @@ class G3RtcWebRtcManager {
      * @param {RTCRtpSender | null} sender
      */
     _clearSenderTrack(sender) {
+        g3RtcClearSenderTrackCounts.set(this, (g3RtcClearSenderTrackCounts.get(this) || 0) + 1);
         if (!sender) return;
         try {
             const replaceTrack = sender.replaceTrack;
@@ -9011,6 +9084,7 @@ class G3RtcWebRtcManager {
      * letting synchronous teardown close() calls overwrite "failed" with "closed".
      */
     _failConnection() {
+        g3RtcFailConnectionCounts.set(this, (g3RtcFailConnectionCounts.get(this) || 0) + 1);
         const closeCount = g3RtcCloseCounts.get(this) || 0;
         const initiateCount = g3RtcInitiateCounts.get(this) || 0;
         const isSuperseded = () =>
