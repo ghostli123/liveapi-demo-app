@@ -47230,3 +47230,434 @@ test("LiveAudioInputManager.connectMicrophone() and G3RtcWebRtcManager prompt/re
         }
     }
 });
+
+test("G3RtcWebRtcManager.startStatsPolling() preserves replacement pc owner and re-checks poll ownership after pc reads", async () => {
+    // 1. 702-F1: initial this.pc getter in startStatsPolling() swaps to pc2, starts polling for pc2,
+    //    and returns stale pc1 (or throws); completeSession(pc1) must not stop pc2's statsInterval.
+    for (const mode of ["stale-return", "reenter-throw"]) {
+        const intervals = [];
+        const cleared = [];
+        const { G3RtcWebRtcManager } = loadScript("live-media-manager.js", ["G3RtcWebRtcManager"], {
+            setInterval: (fn) => {
+                const id = intervals.length + 1;
+                intervals.push({ id, fn });
+                return id;
+            },
+            clearInterval: (id) => cleared.push(id),
+            setTimeout: () => 1,
+            clearTimeout() {},
+            performance: { now: () => 1000 },
+            console: { log() {}, warn() {}, error() {} },
+        });
+        const rtc = new G3RtcWebRtcManager(null);
+        const pc1 = {
+            connectionState: "connected",
+            setRemoteDescription: async () => {},
+            getStats: async () => [],
+            close() {},
+        };
+        const pc2 = {
+            connectionState: "connected",
+            setRemoteDescription: async () => {},
+            getStats: async () => [],
+            close() {},
+        };
+        let pcVal = pc1;
+        let pcReadsInPolling = 0;
+        let pollingActive = false;
+        let reentered = false;
+        Object.defineProperty(rtc, "pc", {
+            configurable: true,
+            get() {
+                if (pollingActive) {
+                    pcReadsInPolling++;
+                    if (pcReadsInPolling === 1) {
+                        pollingActive = false;
+                        reentered = true;
+                        pcVal = pc2;
+                        rtc.startStatsPolling();
+                        if (mode === "reenter-throw") {
+                            throw new Error("pc getter boom");
+                        }
+                        return pc1;
+                    }
+                }
+                return pcVal;
+            },
+            set(v) {
+                pcVal = v;
+            },
+        });
+        const origStartPolling = rtc.startStatsPolling;
+        rtc.startStatsPolling = function () {
+            pollingActive = true;
+            return origStartPolling.call(this);
+        };
+        await rtc.completeSession("v=0\r\n");
+        assert.equal(reentered, true, `${mode}: initial pc getter re-entered startStatsPolling`);
+        assert.deepEqual(cleared, [], `${mode}: pc2 live statsInterval was preserved`);
+        assert.equal(rtc.statsInterval, 1, `${mode}: replacement statsInterval stays active`);
+    }
+
+    // 2. 702-F1: isPcChanged() re-checks isPollOwned() after reading this.pc for both stale-return and throwing getters.
+    for (const action of ["close", "stop", "nested"]) {
+        for (const mode of ["stale-return", "reenter-throw"]) {
+            const intervals = [];
+            const cleared = [];
+            const { G3RtcWebRtcManager } = loadScript("live-media-manager.js", ["G3RtcWebRtcManager"], {
+                setInterval: (fn) => {
+                    const id = intervals.length + 1;
+                    intervals.push({ id, fn });
+                    return id;
+                },
+                clearInterval: (id) => cleared.push(id),
+                performance: { now: () => 1000 },
+                console: { log() {}, warn() {}, error() {} },
+            });
+            const rtc = new G3RtcWebRtcManager(null);
+            const pc1 = { getStats: async () => [], close() {} };
+            let pcVal = pc1;
+            let pcReads = 0;
+            let reentered = false;
+            Object.defineProperty(rtc, "pc", {
+                configurable: true,
+                get() {
+                    pcReads++;
+                    // Read 1 captures initialPc; Read 2 runs inside isOwned() -> isPcChanged().
+                    if (pcReads === 2 && !reentered) {
+                        reentered = true;
+                        if (action === "close") rtc.close();
+                        else if (action === "stop") rtc.stopStatsPolling();
+                        else rtc.startStatsPolling();
+                        if (mode === "reenter-throw") {
+                            throw new Error("isPcChanged pc getter boom");
+                        }
+                        return pc1;
+                    }
+                    return pcVal;
+                },
+                set(v) {
+                    pcVal = v;
+                },
+            });
+            rtc.startStatsPolling();
+            assert.equal(reentered, true, `${action}/${mode}: isPcChanged pc getter re-entered`);
+            if (action === "nested") {
+                assert.equal(intervals.length, 1, `${action}/${mode}: only nested startStatsPolling armed an interval`);
+                assert.equal(rtc.statsInterval, 1, `${action}/${mode}: nested interval preserved`);
+                assert.deepEqual(cleared, [], `${action}/${mode}: nested interval not cleared`);
+            } else {
+                assert.equal(intervals.length, 0, `${action}/${mode}: superseded startStatsPolling armed no interval`);
+                assert.equal(rtc.statsInterval, null, `${action}/${mode}: statsInterval stays null`);
+            }
+        }
+    }
+});
+
+test("LiveVideoOutputManager.initMediaSource() treats failPlayback() as stream supersession across sourceopen, updateend, and playVideoElement", async () => {
+    class FakeMediaSource {
+        constructor() {
+            this.readyState = "open";
+            this.listeners = {};
+        }
+        addEventListener(type, fn) {
+            (this.listeners[type] ||= []).push(fn);
+        }
+        addSourceBuffer() {
+            throw new Error("should be overridden");
+        }
+        static isTypeSupported() {
+            return true;
+        }
+    }
+    const makeVideoEl = (playImpl = () => Promise.resolve()) => {
+        const videoEl = {
+            style: {},
+            src: "",
+            addEventListener() {},
+            getAttribute: () => videoEl.src,
+            pause() {},
+            removeAttribute() {},
+            load() {},
+            play: playImpl,
+        };
+        return videoEl;
+    };
+
+    // 1. 702-F2a: addSourceBuffer() triggers failPlayback() and throws -> sourceopen catch skips markUnplayable().
+    {
+        const videoEl = makeVideoEl();
+        const { LiveVideoOutputManager } = loadScript("live-media-manager.js", ["LiveVideoOutputManager"], {
+            MediaSource: FakeMediaSource,
+            URL: { createObjectURL: () => "blob:v1", revokeObjectURL() {} },
+            document: { getElementById: (id) => (id === "video_player" ? videoEl : null) },
+            console: { log() {}, warn() {}, error() {} },
+        });
+        const vo = new LiveVideoOutputManager();
+        let markUnplayableCalls = 0;
+        const origMark = vo.markUnplayable;
+        vo.markUnplayable = function (...args) {
+            markUnplayableCalls++;
+            return origMark.apply(this, args);
+        };
+        vo.initMediaSource();
+        const ms = vo.mediaSource;
+        ms.addSourceBuffer = () => {
+            vo.failPlayback("queue overflow", "stopped");
+            throw new Error("addSourceBuffer boom");
+        };
+        ms.listeners.sourceopen[0]();
+        assert.equal(vo.playbackFailed, true, "failPlayback recorded failure");
+        assert.equal(vo.unplayableDetail, null, "sourceopen catch did not overwrite unplayableDetail");
+        assert.equal(markUnplayableCalls, 0, "markUnplayable skipped after failPlayback");
+    }
+
+    // 2. 702-F2b: addSourceBuffer() triggers failPlayback() and returns SourceBuffer -> sourceopen aborts
+    //    without setting sourceBuffer/initialized or calling processQueue(), and updateend after failPlayback()
+    //    skips processQueue() even on a frozen instance.
+    {
+        const videoEl = makeVideoEl();
+        const { LiveVideoOutputManager } = loadScript("live-media-manager.js", ["LiveVideoOutputManager"], {
+            MediaSource: FakeMediaSource,
+            URL: { createObjectURL: () => "blob:v2", revokeObjectURL() {} },
+            document: { getElementById: (id) => (id === "video_player" ? videoEl : null) },
+            console: { log() {}, warn() {}, error() {} },
+        });
+        const vo = new LiveVideoOutputManager();
+        let processCalls = 0;
+        vo.processQueue = () => {
+            processCalls++;
+        };
+        vo.initMediaSource();
+        const ms = vo.mediaSource;
+        ms.addSourceBuffer = () => {
+            vo.failPlayback("queue overflow", "stopped");
+            return { addEventListener() {} };
+        };
+        ms.listeners.sourceopen[0]();
+        assert.equal(vo.sourceBuffer, null, "sourceBuffer not stored after failPlayback");
+        assert.equal(vo.initialized, false, "initialized stays false after failPlayback");
+        assert.equal(processCalls, 0, "processQueue skipped after failPlayback");
+
+        // Frozen instance: updateend firing after failPlayback() skips processQueue().
+        const vo2 = new LiveVideoOutputManager();
+        let frozenProcessCalls = 0;
+        vo2.processQueue = () => {
+            frozenProcessCalls++;
+        };
+        let updateEndListener = null;
+        vo2.initMediaSource();
+        vo2.mediaSource.addSourceBuffer = () => ({
+            addEventListener(type, fn) {
+                if (type === "updateend") updateEndListener = fn;
+            },
+        });
+        vo2.mediaSource.listeners.sourceopen[0]();
+        assert.equal(frozenProcessCalls, 1, "initial sourceopen ran processQueue once");
+        Object.freeze(vo2);
+        vo2.failPlayback("frozen failure", "stopped");
+        updateEndListener();
+        assert.equal(frozenProcessCalls, 1, "updateend skipped processQueue after failPlayback on frozen instance");
+    }
+
+    // 3. 702-F2c: on a frozen instance (or when failPlayback runs inside playbackFailed getter),
+    //    playVideoElement NotAllowedError rejection suppresses onAutoplayBlocked().
+    for (const mode of ["frozen", "getter-reenter"]) {
+        let autoplayBlocked = 0;
+        const videoEl = makeVideoEl(() =>
+            Promise.reject(Object.assign(new Error("blocked"), { name: "NotAllowedError" }))
+        );
+        const { LiveVideoOutputManager } = loadScript("live-media-manager.js", ["LiveVideoOutputManager"], {
+            MediaSource: FakeMediaSource,
+            URL: { createObjectURL: () => "blob:v3", revokeObjectURL() {} },
+            document: { getElementById: (id) => (id === "video_player" ? videoEl : null) },
+            console: { log() {}, warn() {}, error() {} },
+        });
+        const vo = new LiveVideoOutputManager();
+        vo.onAutoplayBlocked = () => {
+            autoplayBlocked++;
+        };
+        vo.initMediaSource();
+        if (mode === "frozen") {
+            Object.freeze(vo);
+            vo.failPlayback("queue overflow", "stopped");
+        } else {
+            let failedVal = false;
+            let triggered = false;
+            Object.defineProperty(vo, "playbackFailed", {
+                configurable: true,
+                get() {
+                    if (!triggered) {
+                        triggered = true;
+                        vo.failPlayback("late fail", "stopped");
+                        return false;
+                    }
+                    return failedVal;
+                },
+                set(v) {
+                    failedVal = v;
+                },
+            });
+        }
+        await Promise.resolve();
+        await Promise.resolve();
+        assert.equal(autoplayBlocked, 0, `${mode}: onAutoplayBlocked suppressed after failPlayback`);
+    }
+
+    // 4. 702-F2 rollback: store-then-throw this.initialized setter that calls failPlayback()
+    //    still rolls back initialized=false and skips markUnplayable().
+    {
+        const videoEl = makeVideoEl();
+        const { LiveVideoOutputManager } = loadScript("live-media-manager.js", ["LiveVideoOutputManager"], {
+            MediaSource: FakeMediaSource,
+            URL: { createObjectURL: () => "blob:v4", revokeObjectURL() {} },
+            document: { getElementById: (id) => (id === "video_player" ? videoEl : null) },
+            console: { log() {}, warn() {}, error() {} },
+        });
+        const vo = new LiveVideoOutputManager();
+        vo.initMediaSource();
+        const sb = { addEventListener() {} };
+        vo.mediaSource.addSourceBuffer = () => sb;
+        let initVal = false;
+        let tripped = false;
+        Object.defineProperty(vo, "initialized", {
+            configurable: true,
+            get() {
+                return initVal;
+            },
+            set(v) {
+                initVal = v;
+                if (v === true && !tripped) {
+                    tripped = true;
+                    vo.failPlayback("fail inside initialized setter", null);
+                    throw new Error("initialized setter boom");
+                }
+            },
+        });
+        vo.mediaSource.listeners.sourceopen[0]();
+        assert.equal(vo.initialized, false, "store-then-throw initialized setter rolled back to false");
+        assert.equal(vo.sourceBuffer, null, "sourceBuffer rolled back on initialized setter throw");
+        assert.equal(vo.unplayableDetail, null, "markUnplayable skipped after failPlayback in initialized setter");
+    }
+});
+
+test("LiveAudioOutputManager._initializeAudioContext() re-checks WeakMap ownership after generation reads in loaded.then and checkCurrent", async () => {
+    for (const site of ["entry", "post-state", "final-checkCurrent-close", "final-checkCurrent-resume"]) {
+        let contextCloseCalls = 0;
+        let stateReadsAfterReenter = 0;
+        let reenterDone = false;
+        let workletConstructs = 0;
+        let workletDisconnects = 0;
+        let backOffCalls = 0;
+        const { LiveAudioOutputManager } = loadScript("live-media-manager.js", ["LiveAudioOutputManager"], {
+            AudioContext: class {
+                constructor() {
+                    this._state = "running";
+                    this.destination = {};
+                    this.audioWorklet = { addModule: () => Promise.resolve() };
+                }
+                get state() {
+                    if (reenterDone) stateReadsAfterReenter++;
+                    return this._state;
+                }
+                close() {
+                    contextCloseCalls++;
+                    this._state = "closed";
+                    return Promise.resolve();
+                }
+            },
+            AudioWorkletNode: class {
+                constructor() {
+                    workletConstructs++;
+                    this.port = { postMessage() {} };
+                }
+                connect() {}
+                disconnect() {
+                    workletDisconnects++;
+                }
+            },
+            performance: { now: () => 1000 },
+            console: { log() {}, warn() {}, error() {} },
+        });
+        const ao = new LiveAudioOutputManager();
+        const origBackOff = ao.backOff;
+        ao.backOff = function (...args) {
+            backOffCalls++;
+            return origBackOff.apply(this, args);
+        };
+        let genVal = 0;
+        let genReads = 0;
+        let triggerNext = false;
+        let reentered = false;
+        const triggerSite = () => {
+            reentered = true;
+            if (site === "final-checkCurrent-resume") {
+                ao.resume();
+            } else {
+                ao.close();
+            }
+            reenterDone = true;
+        };
+        Object.defineProperty(ao, "generation", {
+            configurable: true,
+            get() {
+                genReads++;
+                // Read 1 captures `const generation = this.generation` before AudioContext construction.
+                // Read 2 is entry check in loaded.then; Read 3 is post-readAudioContextState check.
+                if (
+                    !reentered &&
+                    ((site === "entry" && genReads === 2) ||
+                        (site === "post-state" && genReads === 3) ||
+                        (triggerNext &&
+                            (site === "final-checkCurrent-close" || site === "final-checkCurrent-resume")))
+                ) {
+                    triggerNext = false;
+                    const prev = genVal;
+                    triggerSite();
+                    return prev;
+                }
+                return genVal;
+            },
+            set(v) {
+                genVal = v;
+            },
+        });
+        if (site === "final-checkCurrent-close" || site === "final-checkCurrent-resume") {
+            let retryDelay = 0;
+            Object.defineProperty(ao, "retryDelayMs", {
+                configurable: true,
+                get() {
+                    return retryDelay;
+                },
+                set(v) {
+                    retryDelay = v;
+                    if (v === 0 && genReads >= 2) {
+                        triggerNext = true;
+                    }
+                },
+            });
+        }
+
+        await assert.rejects(
+            () => ao.initializeAudioContext(),
+            /Audio player initialization superseded/,
+            `${site}: initializeAudioContext rejects as superseded`
+        );
+        assert.equal(reentered, true, `${site}: generation getter re-entered`);
+        assert.equal(backOffCalls, 0, `${site}: superseded init did not back off`);
+        assert.equal(contextCloseCalls, 1, `${site}: superseded AudioContext closed once`);
+        if (site === "entry" || site === "post-state") {
+            assert.equal(workletConstructs, 0, `${site}: AudioWorkletNode not constructed after supersede`);
+            if (site === "entry") {
+                assert.equal(
+                    stateReadsAfterReenter,
+                    0,
+                    `${site}: audioContext.state not read after supersede in entry generation check`
+                );
+            }
+        } else {
+            assert.equal(workletConstructs, 1, `${site}: AudioWorkletNode was constructed before final checkCurrent`);
+            assert.equal(workletDisconnects, 1, `${site}: superseded AudioWorkletNode was disconnected`);
+        }
+    }
+});
