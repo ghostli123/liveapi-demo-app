@@ -630,45 +630,63 @@ function isAudioOutputWorkletReleased(manager, workletNode) {
  * Runs a LiveAudioOutputManager cleanup or recovery helper in isolation,
  * falling back to the prototype method if the property getter throws, is not a
  * function, or throws during execution (without double-running when the
- * prototype itself ran).
+ * prototype itself ran). Aborts before invoking the method or prototype
+ * fallback if a re-entrant lifecycle call changes ownership.
  * @param {LiveAudioOutputManager} manager
  * @param {"close" | "resumeContext" | "_resumeAudioContext" | "reportFailure" | "backOff"} methodName
  * @param {...any} args
+ * @returns {boolean}
  */
 function runAudioOutputMethod(manager, methodName, ...args) {
     const fallback = /** @type {(...a: any[]) => any} */ (LiveAudioOutputManager.prototype[methodName]);
     const beforeCloseCount = audioOutputCloseCounts.get(manager) || 0;
     const beforeResumeCount = audioOutputResumeCounts.get(manager) || 0;
     const beforeInitCount = audioOutputInitCounts.get(manager) || 0;
+    const beforeCrashCount = audioOutputCrashCounts.get(manager) || 0;
+    const beforeBackOffCount = audioOutputBackOffCounts.get(manager) || 0;
+    const beforeReportCount = audioOutputReportCounts.get(manager) || 0;
+    const coreLifecycleChanged = () =>
+        (audioOutputCloseCounts.get(manager) || 0) !== beforeCloseCount ||
+        (audioOutputResumeCounts.get(manager) || 0) !== beforeResumeCount ||
+        (audioOutputInitCounts.get(manager) || 0) !== beforeInitCount ||
+        (audioOutputCrashCounts.get(manager) || 0) !== beforeCrashCount;
+    const lifecycleChanged = () =>
+        coreLifecycleChanged() ||
+        ((methodName === "backOff" || methodName === "resumeContext" || methodName === "_resumeAudioContext") &&
+            (audioOutputBackOffCounts.get(manager) || 0) !== beforeBackOffCount) ||
+        (methodName === "reportFailure" && (audioOutputReportCounts.get(manager) || 0) !== beforeReportCount);
     /** @type {unknown} */
     let called = null;
     try {
         const method = /** @type {unknown} */ (manager[methodName]);
+        if (lifecycleChanged()) return false;
         if (typeof method !== "function") {
             throw new TypeError(`${methodName} is not a function`);
         }
         called = method;
         /** @type {(...a: any[]) => any} */ (method).apply(manager, args);
-        if (
-            methodName === "close" &&
-            (audioOutputCloseCounts.get(manager) || 0) === beforeCloseCount &&
-            (audioOutputResumeCounts.get(manager) || 0) === beforeResumeCount &&
-            (audioOutputInitCounts.get(manager) || 0) === beforeInitCount
-        ) {
+        if (methodName === "close" && !coreLifecycleChanged()) {
             audioOutputCloseCounts.set(manager, beforeCloseCount + 1);
         }
+        return true;
     } catch {
-        const lifecycleChanged =
-            (audioOutputCloseCounts.get(manager) || 0) !== beforeCloseCount ||
-            (audioOutputResumeCounts.get(manager) || 0) !== beforeResumeCount ||
-            (audioOutputInitCounts.get(manager) || 0) !== beforeInitCount;
-        if (!lifecycleChanged && called !== fallback && typeof fallback === "function") {
+        if (!lifecycleChanged() && called !== fallback && typeof fallback === "function") {
             try {
                 fallback.apply(manager, args);
+                return true;
             } catch {
                 // Best effort; never let audio output cleanup or resume throw.
             }
+            return false;
         }
+        return (
+            methodName === "close" &&
+            called !== null &&
+            (audioOutputCloseCounts.get(manager) || 0) === beforeCloseCount + 1 &&
+            (audioOutputResumeCounts.get(manager) || 0) === beforeResumeCount &&
+            (audioOutputInitCounts.get(manager) || 0) === beforeInitCount &&
+            (audioOutputCrashCounts.get(manager) || 0) === beforeCrashCount
+        );
     }
 }
 
@@ -1100,7 +1118,7 @@ class LiveAudioOutputManager {
         const contextState = readAudioContextState(audioContext);
         if (isSuperseded()) return;
         if (contextState === "closed") {
-            runAudioOutputMethod(this, "close", audioContext);
+            if (!runAudioOutputMethod(this, "close", audioContext)) return;
             expectedCloseCount += 1;
             if (isSuperseded()) return;
             audioContext = null;
@@ -1110,7 +1128,7 @@ class LiveAudioOutputManager {
             workletNode = readTeardownField(() => this.workletNode);
             if (isSuperseded()) return;
             if ((ready && !workletNode) || (!ready && (audioContext || workletNode))) {
-                runAudioOutputMethod(this, "close", audioContext, workletNode);
+                if (!runAudioOutputMethod(this, "close", audioContext, workletNode)) return;
                 expectedCloseCount += 1;
                 if (isSuperseded()) return;
                 audioContext = null;
@@ -1281,10 +1299,11 @@ class LiveAudioOutputManager {
             return { ready: rejectedSuperseded(), audioContext: null };
         }
         if (currentContextState === "closed") {
-            if (hasCachedWorkletNode) {
-                runAudioOutputMethod(this, "close", currentAudioContext, staleWorkletNode || null);
-            } else {
-                runAudioOutputMethod(this, "close", currentAudioContext);
+            const ranClose = hasCachedWorkletNode
+                ? runAudioOutputMethod(this, "close", currentAudioContext, staleWorkletNode || null)
+                : runAudioOutputMethod(this, "close", currentAudioContext);
+            if (!ranClose) {
+                return { ready: rejectedSuperseded(), audioContext: null };
             }
             audioOutputSelfCloseCounts.set(this, (audioOutputSelfCloseCounts.get(this) || 0) + 1);
             expectedCloseCount += 1;
@@ -2318,25 +2337,43 @@ const audioInputClearedIntervals = new WeakMap();
  * Runs a LiveAudioInputManager teardown helper in isolation, falling back to
  * the prototype method if the property getter throws, is not a function, or
  * throws during execution (without double-running when the prototype itself
- * ran).
+ * ran). Aborts before invoking the method or prototype fallback if a
+ * re-entrant connectMicrophone()/disconnectMicrophone() changes lifecycle
+ * ownership (or `shouldRun()` returns false).
  * @param {LiveAudioInputManager} manager
  * @param {"_releaseConnectResources" | "disconnectMicrophone"} methodName
- * @param {...any} args
+ * @param {{ args?: any[], shouldRun?: (() => boolean) | null }} [options]
  * @returns {boolean}
  */
-function runAudioInputMethod(manager, methodName, ...args) {
+function runAudioInputMethod(manager, methodName, options = {}) {
+    const { args = [], shouldRun = null } = options;
+    if (shouldRun && !shouldRun()) return false;
     const fallback = /** @type {(...a: any[]) => any} */ (LiveAudioInputManager.prototype[methodName]);
+    const beforeConnectCount = audioInputConnectCounts.get(manager) || 0;
+    const beforeDisconnectCount = audioInputDisconnectCounts.get(manager) || 0;
+    const lifecycleChanged = () =>
+        (audioInputConnectCounts.get(manager) || 0) !== beforeConnectCount ||
+        (audioInputDisconnectCounts.get(manager) || 0) !== beforeDisconnectCount;
     /** @type {unknown} */
     let called = null;
     try {
         const method = /** @type {unknown} */ (manager[methodName]);
+        if (lifecycleChanged() || (shouldRun && !shouldRun())) return false;
         if (typeof method !== "function") {
             throw new TypeError(`${methodName} is not a function`);
         }
         called = method;
         /** @type {(...a: any[]) => any} */ (method).apply(manager, args);
+        if (
+            methodName === "disconnectMicrophone" &&
+            !lifecycleChanged() &&
+            (!shouldRun || shouldRun())
+        ) {
+            audioInputDisconnectCounts.set(manager, beforeDisconnectCount + 1);
+        }
         return true;
     } catch {
+        if (lifecycleChanged() || (shouldRun && !shouldRun())) return false;
         if (called !== fallback && typeof fallback === "function") {
             try {
                 fallback.apply(manager, args);
@@ -2383,7 +2420,9 @@ class LiveAudioInputManager {
         audioInputConnectCounts.set(this, connectCount);
         // Release any active mic/interval and bump generation to abandon a
         // connect still in flight.
-        runAudioInputMethod(this, "disconnectMicrophone");
+        runAudioInputMethod(this, "disconnectMicrophone", {
+            shouldRun: () => (audioInputConnectCounts.get(this) || 0) === connectCount,
+        });
         const disconnectCount = audioInputDisconnectCounts.get(this) || 0;
         const isDisconnected = () =>
             (audioInputDisconnectCounts.get(this) || 0) !== disconnectCount ||
@@ -2435,13 +2474,15 @@ class LiveAudioInputManager {
             }
         };
         const releaseLocalResources = (targetContext, targetStream, options) => {
-            const called = runAudioInputMethod(
-                this,
-                "_releaseConnectResources",
-                targetContext,
-                targetStream,
-                options
-            );
+            const connectBeforeRelease = audioInputConnectCounts.get(this) || 0;
+            const disconnectBeforeRelease = audioInputDisconnectCounts.get(this) || 0;
+            const releaseLifecycleChanged = () =>
+                (audioInputConnectCounts.get(this) || 0) !== connectBeforeRelease ||
+                (audioInputDisconnectCounts.get(this) || 0) !== disconnectBeforeRelease;
+            const called = runAudioInputMethod(this, "_releaseConnectResources", {
+                args: [targetContext, targetStream, options],
+                shouldRun: () => !releaseLifecycleChanged(),
+            });
             const needContext = Boolean(
                 targetContext && (!isWeakKey(targetContext) || !releasedAudioInputResources.has(targetContext))
             );
@@ -2449,17 +2490,18 @@ class LiveAudioInputManager {
                 targetStream && (!isWeakKey(targetStream) || !releasedAudioInputResources.has(targetStream))
             );
             if (!called && (needContext || needStream)) {
+                const allowFieldClears = !releaseLifecycleChanged();
                 if (needStream) {
                     if (isWeakKey(targetStream)) releasedAudioInputResources.add(targetStream);
                     stopStreamTracks(targetStream, "microphone");
-                    if (options && options.clearStreamField) {
+                    if (allowFieldClears && options && options.clearStreamField) {
                         writeTeardownField(() => {
                             this.stream = null;
                         });
                     }
                 }
                 if (needContext) {
-                    if (options && options.clearAudioContextField) {
+                    if (allowFieldClears && options && options.clearAudioContextField) {
                         writeTeardownField(() => {
                             this.audioContext = null;
                         });
@@ -2530,7 +2572,12 @@ class LiveAudioInputManager {
          * @param {boolean} isCurrentGeneration
          */
         const cleanupOnFailure = (isCurrentGeneration) => {
-            const disconnectedBefore = (audioInputDisconnectCounts.get(this) || 0) !== disconnectCount;
+            const disconnectBeforeCleanup = audioInputDisconnectCounts.get(this) || 0;
+            const connectBeforeCleanup = audioInputConnectCounts.get(this) || 0;
+            const cleanupLifecycleChanged = () =>
+                (audioInputDisconnectCounts.get(this) || 0) !== disconnectBeforeCleanup ||
+                (audioInputConnectCounts.get(this) || 0) !== connectBeforeCleanup;
+            const disconnectedBefore = disconnectBeforeCleanup !== disconnectCount;
             const ctxState = readOwnedFieldState(() => this.audioContext, audioContext);
             const streamState = stream ? readOwnedFieldState(() => this.stream, stream) : "empty";
             const procState = createdProcessor ? readOwnedFieldState(() => this.processor, createdProcessor) : "empty";
@@ -2539,9 +2586,12 @@ class LiveAudioInputManager {
             const ownsProcessor = Boolean(createdProcessor && procState === "match");
             const peerReplaced = ctxState === "replaced" || streamState === "replaced" || procState === "replaced";
             let ownedByDisconnect = false;
-            if (isCurrentGeneration || ownsAudioContext || ownsStream || ownsProcessor) {
-                ownedByDisconnect = runAudioInputMethod(this, "disconnectMicrophone");
+            if (!cleanupLifecycleChanged() && (isCurrentGeneration || ownsAudioContext || ownsStream || ownsProcessor)) {
+                ownedByDisconnect = runAudioInputMethod(this, "disconnectMicrophone", {
+                    shouldRun: () => !cleanupLifecycleChanged(),
+                });
             }
+            const connectReplacedDuringCleanup = (audioInputConnectCounts.get(this) || 0) !== connectBeforeCleanup;
             if (
                 createdProcessor &&
                 !(
@@ -2552,8 +2602,10 @@ class LiveAudioInputManager {
                 )
             ) {
                 if (
-                    procState === "match" ||
-                    (processorAttempted && procState === "unreadable" && !disconnectedBefore && !peerReplaced)
+                    !connectReplacedDuringCleanup &&
+                    (ownedByDisconnect || !cleanupLifecycleChanged()) &&
+                    (procState === "match" ||
+                        (processorAttempted && procState === "unreadable" && !disconnectedBefore && !peerReplaced))
                 ) {
                     writeTeardownField(() => {
                         this.processor = null;
@@ -2563,10 +2615,12 @@ class LiveAudioInputManager {
             }
             const clearContextField =
                 !ownedByDisconnect &&
+                !cleanupLifecycleChanged() &&
                 (ctxState === "match" ||
                     (audioContextAttempted && ctxState === "unreadable" && !disconnectedBefore && !peerReplaced));
             const clearStreamField =
                 !ownedByDisconnect &&
+                !cleanupLifecycleChanged() &&
                 (streamState === "match" ||
                     (streamAttempted && streamState === "unreadable" && !disconnectedBefore && !peerReplaced));
             const remainingContext =
@@ -3380,27 +3434,43 @@ const activeMicLevelFrameArms = [];
 /**
  * Runs MicLevelMeter.stop() in isolation, falling back to the prototype method
  * if the property getter throws, is not a function, or throws during execution
- * (without double-running when the prototype itself ran).
+ * (without double-running when the prototype itself ran). Aborts before
+ * invoking `stop` or the prototype fallback if a re-entrant start()/stop()
+ * changes lifecycle ownership (or `shouldRun()` returns false).
  * @param {MicLevelMeter} meter
+ * @param {(() => boolean) | null} [shouldRun]
  * @returns {boolean}
  */
-function runMicLevelMeterStop(meter) {
+function runMicLevelMeterStop(meter, shouldRun = null) {
+    if (shouldRun && !shouldRun()) return false;
     const fallback = MicLevelMeter.prototype.stop;
+    const beforeStartCount = micLevelMeterStartCounts.get(meter) || 0;
     const beforeStopCount = micLevelMeterStopCounts.get(meter) || 0;
+    const beforeFrameArmCount = micLevelMeterFrameArmCounts.get(meter) || 0;
+    const lifecycleChanged = () =>
+        (micLevelMeterStartCounts.get(meter) || 0) !== beforeStartCount ||
+        (micLevelMeterStopCounts.get(meter) || 0) !== beforeStopCount ||
+        (micLevelMeterFrameArmCounts.get(meter) || 0) !== beforeFrameArmCount;
     /** @type {unknown} */
     let called = null;
     try {
         const method = /** @type {unknown} */ (meter.stop);
+        if (lifecycleChanged() || (shouldRun && !shouldRun())) return false;
         if (typeof method !== "function") {
             throw new TypeError("stop is not a function");
         }
         called = method;
         method.call(meter);
-        if ((micLevelMeterStopCounts.get(meter) || 0) === beforeStopCount) {
+        if (
+            !lifecycleChanged() &&
+            (!shouldRun || shouldRun()) &&
+            (micLevelMeterStopCounts.get(meter) || 0) === beforeStopCount
+        ) {
             micLevelMeterStopCounts.set(meter, beforeStopCount + 1);
         }
         return true;
     } catch {
+        if (lifecycleChanged() || (shouldRun && !shouldRun())) return false;
         if (called !== fallback && typeof fallback === "function") {
             try {
                 fallback.call(meter);
@@ -3436,7 +3506,7 @@ class MicLevelMeter {
         const startCount = (micLevelMeterStartCounts.get(this) || 0) + 1;
         micLevelMeterStartCounts.set(this, startCount);
         const generation = ++this.generation;
-        runMicLevelMeterStop(this);
+        runMicLevelMeterStop(this, () => (micLevelMeterStartCounts.get(this) || 0) === startCount);
         if (
             !stream ||
             (micLevelMeterStartCounts.get(this) || 0) !== startCount ||
@@ -3445,6 +3515,9 @@ class MicLevelMeter {
             return;
         }
         const startStopCount = micLevelMeterStopCounts.get(this) || 0;
+        const isStartCurrent = () =>
+            (micLevelMeterStartCounts.get(this) || 0) === startCount &&
+            (micLevelMeterStopCounts.get(this) || 0) === startStopCount;
         /** @type {AudioContext | null} */
         let createdContext = null;
         try {
@@ -3491,13 +3564,13 @@ class MicLevelMeter {
             const runTick = () => {
                 if ((micLevelMeterStopCounts.get(this) || 0) !== startStopCount || this.context !== context) return;
                 if (readAudioContextState(context) === "closed") {
-                    runMicLevelMeterStop(this);
+                    runMicLevelMeterStop(this, isStartCurrent);
                     return;
                 }
                 analyser.getFloatTimeDomainData(samples);
                 if ((micLevelMeterStopCounts.get(this) || 0) !== startStopCount) return;
                 if (readAudioContextState(context) === "closed") {
-                    runMicLevelMeterStop(this);
+                    runMicLevelMeterStop(this, isStartCurrent);
                     return;
                 }
                 let sum = 0;
@@ -3511,7 +3584,7 @@ class MicLevelMeter {
                 emitLevel.call(this, level);
                 if ((micLevelMeterStopCounts.get(this) || 0) === startStopCount && this.context === context) {
                     if (readAudioContextState(context) === "closed") {
-                        runMicLevelMeterStop(this);
+                        runMicLevelMeterStop(this, isStartCurrent);
                     } else {
                         const armCount = (micLevelMeterFrameArmCounts.get(this) || 0) + 1;
                         micLevelMeterFrameArmCounts.set(this, armCount);
@@ -3562,7 +3635,12 @@ class MicLevelMeter {
                                     readTeardownField(() => this.context) === context &&
                                     readAudioContextState(context) === "closed"
                                 ) {
-                                    runMicLevelMeterStop(this);
+                                    runMicLevelMeterStop(
+                                        this,
+                                        () =>
+                                            isStartCurrent() &&
+                                            (micLevelMeterFrameArmCounts.get(this) || 0) === armCount
+                                    );
                                 }
                                 return;
                             }
@@ -3591,7 +3669,12 @@ class MicLevelMeter {
                                     readTeardownField(() => this.context) === context &&
                                     readAudioContextState(context) === "closed"
                                 ) {
-                                    runMicLevelMeterStop(this);
+                                    runMicLevelMeterStop(
+                                        this,
+                                        () =>
+                                            isStartCurrent() &&
+                                            (micLevelMeterFrameArmCounts.get(this) || 0) === armCount
+                                    );
                                 }
                             }
                         } finally {
@@ -3608,7 +3691,7 @@ class MicLevelMeter {
                     currentContext = this.context;
                 } catch (error) {
                     console.error("Error in MicLevelMeter tick:", error);
-                    runMicLevelMeterStop(this);
+                    runMicLevelMeterStop(this, isStartCurrent);
                     closeAudioContext(context);
                     return;
                 }
@@ -3628,7 +3711,7 @@ class MicLevelMeter {
                         stillCurrent = (micLevelMeterStopCounts.get(this) || 0) === startStopCount;
                     }
                     if (stillCurrent) {
-                        runMicLevelMeterStop(this);
+                        runMicLevelMeterStop(this, isStartCurrent);
                         if (!closedMicLevelContexts.has(context)) {
                             closeAudioContext(context);
                         }
@@ -3654,7 +3737,7 @@ class MicLevelMeter {
                 } catch {
                     contextOwnedByStop = false;
                 }
-                if (!runMicLevelMeterStop(this)) {
+                if (!runMicLevelMeterStop(this, isStartCurrent)) {
                     contextOwnedByStop = false;
                 }
             }
@@ -3858,19 +3941,40 @@ function clearPreviewSrcObject(previewVideoElement, stream, clearOnReadError = f
  * Attaches a newly granted stream via `source._attach(stream, sendFrames)` and
  * stops `stream` if an instance `_attach` getter/override throws or is not a
  * function (detaching `source` first if the override already stored `stream`
- * or left `source.stream` unreadable).
+ * or left `source.stream` unreadable). Aborts and stops only `stream` if a
+ * re-entrant attach/detach/stop/start (or `shouldRun()` becoming false) takes
+ * ownership while reading or invoking `_attach`.
  * @param {LiveFrameSource} source
  * @param {MediaStream} stream
  * @param {boolean} sendFrames
  * @param {string} label
+ * @param {(() => boolean) | null} [shouldRun]
  * @returns {boolean}
  */
-function runFrameSourceAttach(source, stream, sendFrames, label) {
+function runFrameSourceAttach(source, stream, sendFrames, label, shouldRun = null) {
+    const beforeAttachCount = frameSourceAttachCounts.get(source) || 0;
+    const beforeDetachCount = frameSourceDetachCounts.get(source) || 0;
+    const beforeStopCount = frameSourceStopCounts.get(source) || 0;
+    const beforeStartCount = frameSourceStartCounts.get(source) || 0;
+    const isSuperseded = () =>
+        (shouldRun ? !shouldRun() : false) ||
+        (frameSourceAttachCounts.get(source) || 0) !== beforeAttachCount ||
+        (frameSourceDetachCounts.get(source) || 0) !== beforeDetachCount ||
+        (frameSourceStopCounts.get(source) || 0) !== beforeStopCount ||
+        (frameSourceStartCounts.get(source) || 0) !== beforeStartCount;
+    if (isSuperseded()) {
+        stopStreamTracks(stream, label);
+        return false;
+    }
     const fallback = LiveFrameSource.prototype._attach;
     /** @type {unknown} */
     let called = null;
     try {
         const method = /** @type {any} */ (source)._attach;
+        if (isSuperseded()) {
+            stopStreamTracks(stream, label);
+            return false;
+        }
         if (typeof method !== "function") {
             throw new TypeError("_attach is not a function");
         }
@@ -3878,6 +3982,10 @@ function runFrameSourceAttach(source, stream, sendFrames, label) {
         return method.call(source, stream, sendFrames);
     } catch (error) {
         if (called !== fallback) {
+            if (called === null && isSuperseded()) {
+                stopStreamTracks(stream, label);
+                return false;
+            }
             let currentStream;
             let streamReadable = true;
             try {
@@ -3886,28 +3994,55 @@ function runFrameSourceAttach(source, stream, sendFrames, label) {
                 streamReadable = false;
             }
             const ownsStream = streamReadable && currentStream === stream;
+            const delegatedProtoOnly =
+                called !== null &&
+                ownsStream &&
+                (frameSourceAttachCounts.get(source) || 0) === beforeAttachCount + 1 &&
+                (frameSourceDetachCounts.get(source) || 0) === beforeDetachCount &&
+                (frameSourceStopCounts.get(source) || 0) === beforeStopCount &&
+                (frameSourceStartCounts.get(source) || 0) === beforeStartCount;
+            if (isSuperseded() && !delegatedProtoOnly) {
+                if (!ownsStream) {
+                    stopStreamTracks(stream, label);
+                }
+                return false;
+            }
             const shouldDetach = ownsStream || (called !== null && !streamReadable);
             /** @type {FrameSourceDetachOutcome} */
             const outcome = { protoRan: false, stoppedStream: null, clearedPreview: null };
             let stoppedByDetach = false;
             if (shouldDetach) {
-                const detached = runFrameSourceDetach(source, outcome);
-                if (!detached) {
+                const detachAttachCount = frameSourceAttachCounts.get(source) || 0;
+                const sameStreamOwner = () =>
+                    (frameSourceAttachCounts.get(source) || 0) === detachAttachCount &&
+                    (frameSourceStopCounts.get(source) || 0) === beforeStopCount &&
+                    (frameSourceStartCounts.get(source) || 0) === beforeStartCount;
+                const canStillCleanup = () =>
+                    sameStreamOwner() && (frameSourceDetachCounts.get(source) || 0) === beforeDetachCount;
+                const detached = runFrameSourceDetach(source, outcome, canStillCleanup);
+                if (!detached && canStillCleanup()) {
                     const interval = readTeardownField(() => /** @type {unknown} */ (source.interval));
-                    writeTeardownField(() => {
-                        source.interval = null;
-                    });
-                    clearIntervalQuietly(interval);
-                    writeTeardownField(() => {
-                        source.stream = null;
-                    });
+                    if (canStillCleanup()) {
+                        writeTeardownField(() => {
+                            source.interval = null;
+                        });
+                        clearIntervalQuietly(interval);
+                    }
+                    if (canStillCleanup()) {
+                        writeTeardownField(() => {
+                            source.stream = null;
+                        });
+                    }
                 }
                 stoppedByDetach = outcome.protoRan
                     ? outcome.stoppedStream === stream
                     : ownsStream && detached;
-                const previewVideoElement = readTeardownField(() => source.previewVideoElement);
+                const previewVideoElement = sameStreamOwner()
+                    ? readTeardownField(() => source.previewVideoElement)
+                    : null;
                 if (
                     previewVideoElement &&
+                    sameStreamOwner() &&
                     !(outcome.stoppedStream === stream && outcome.clearedPreview === previewVideoElement)
                 ) {
                     clearPreviewSrcObject(previewVideoElement, stream, !streamReadable);
@@ -4539,7 +4674,7 @@ class LiveVideoManager extends LiveFrameSource {
             stopStreamTracks(stream, "video");
             return false;
         }
-        return runFrameSourceAttach(this, stream, sendFrames, "video");
+        return runFrameSourceAttach(this, stream, sendFrames, "video", () => !isSupersededByLifecycle());
     }
 
     stopWebcam() {
@@ -4664,7 +4799,7 @@ class LiveScreenManager extends LiveFrameSource {
             stopStreamTracks(stream, "screen");
             return false;
         }
-        return runFrameSourceAttach(this, stream, sendFrames, "screen");
+        return runFrameSourceAttach(this, stream, sendFrames, "screen", () => !isSupersededByLifecycle());
     }
 
     stopCapture() {
@@ -5077,14 +5212,17 @@ function removeActiveVideoInit(record) {
  * Runs a LiveVideoOutputManager failure or teardown helper in isolation,
  * falling back to the prototype method if the property getter throws, is not a
  * function, or throws during execution (without double-running when the
- * prototype itself ran).
+ * prototype itself ran). Aborts before invoking the method, bumping fallback
+ * counters, or running the prototype fallback if a re-entrant lifecycle call
+ * changes ownership (or `options.shouldRun()` returns false).
  * @param {LiveVideoOutputManager} manager
  * @param {"failPlayback" | "markUnplayable" | "finishRecording" | "_finishRecording" | "clearRecordedChunks" | "hideAvatarFrame"} methodName
- * @param {{ args?: any[], errorLabel?: string }} [options]
+ * @param {{ args?: any[], errorLabel?: string, shouldRun?: (() => boolean) | null }} [options]
  * @returns {any}
  */
 function runVideoOutputMethod(manager, methodName, options = {}) {
-    const { args = [], errorLabel } = options;
+    const { args = [], errorLabel, shouldRun = null } = options;
+    if (shouldRun && !shouldRun()) return undefined;
     const fallback = /** @type {(...a: any[]) => any} */ (LiveVideoOutputManager.prototype[methodName]);
     const beforeResetCount = videoOutputResetCounts.get(manager) || 0;
     const beforeInitCount = videoOutputInitCounts.get(manager) || 0;
@@ -5092,20 +5230,45 @@ function runVideoOutputMethod(manager, methodName, options = {}) {
     const beforeClearCount = videoOutputRecordClearCounts.get(manager) || 0;
     const beforeFinishCount = videoOutputFinishRecordingCounts.get(manager) || 0;
     const beforeFrameCount = videoOutputFrameCounts.get(manager) || 0;
+    const hasLifecycleChanged = () => {
+        const resetOrInitChanged =
+            (videoOutputResetCounts.get(manager) || 0) !== beforeResetCount ||
+            (videoOutputInitCounts.get(manager) || 0) !== beforeInitCount;
+        return (
+            ((methodName === "failPlayback" || methodName === "markUnplayable") &&
+                (resetOrInitChanged || (videoOutputFailCounts.get(manager) || 0) !== beforeFailCount)) ||
+            ((methodName === "finishRecording" || methodName === "_finishRecording") &&
+                (resetOrInitChanged ||
+                    (videoOutputRecordClearCounts.get(manager) || 0) !== beforeClearCount ||
+                    (videoOutputFinishRecordingCounts.get(manager) || 0) !== beforeFinishCount)) ||
+            (methodName === "clearRecordedChunks" &&
+                (resetOrInitChanged || (videoOutputRecordClearCounts.get(manager) || 0) !== beforeClearCount)) ||
+            (methodName === "hideAvatarFrame" &&
+                (resetOrInitChanged || (videoOutputFrameCounts.get(manager) || 0) !== beforeFrameCount))
+        );
+    };
     /** @type {unknown} */
     let called = null;
     try {
         const method = /** @type {unknown} */ (manager[methodName]);
+        if (hasLifecycleChanged() || (shouldRun && !shouldRun())) return undefined;
         if (typeof method !== "function") {
             throw new TypeError(`${methodName} is not a function`);
         }
         called = method;
         const result = /** @type {(...a: any[]) => any} */ (method).apply(manager, args);
-        if (methodName === "failPlayback" && (videoOutputFailCounts.get(manager) || 0) === beforeFailCount) {
+        if (
+            methodName === "failPlayback" &&
+            !hasLifecycleChanged() &&
+            (!shouldRun || shouldRun()) &&
+            (videoOutputFailCounts.get(manager) || 0) === beforeFailCount
+        ) {
             videoOutputFailCounts.set(manager, beforeFailCount + 1);
         }
         if (
             methodName === "clearRecordedChunks" &&
+            !hasLifecycleChanged() &&
+            (!shouldRun || shouldRun()) &&
             (videoOutputRecordClearCounts.get(manager) || 0) === beforeClearCount
         ) {
             videoOutputRecordClearCounts.set(manager, beforeClearCount + 1);
@@ -5115,20 +5278,7 @@ function runVideoOutputMethod(manager, methodName, options = {}) {
         if (errorLabel) {
             console.error(errorLabel, error);
         }
-        const resetOrInitChanged =
-            (videoOutputResetCounts.get(manager) || 0) !== beforeResetCount ||
-            (videoOutputInitCounts.get(manager) || 0) !== beforeInitCount;
-        const lifecycleChanged =
-            ((methodName === "failPlayback" || methodName === "markUnplayable") &&
-                (resetOrInitChanged || (videoOutputFailCounts.get(manager) || 0) !== beforeFailCount)) ||
-            ((methodName === "finishRecording" || methodName === "_finishRecording") &&
-                (resetOrInitChanged ||
-                    (videoOutputRecordClearCounts.get(manager) || 0) !== beforeClearCount ||
-                    (videoOutputFinishRecordingCounts.get(manager) || 0) !== beforeFinishCount)) ||
-            (methodName === "clearRecordedChunks" && resetOrInitChanged) ||
-            (methodName === "hideAvatarFrame" &&
-                (resetOrInitChanged || (videoOutputFrameCounts.get(manager) || 0) !== beforeFrameCount));
-        if (lifecycleChanged) {
+        if (hasLifecycleChanged() || (shouldRun && !shouldRun())) {
             return undefined;
         }
         if (called !== fallback && typeof fallback === "function") {
@@ -6198,7 +6348,9 @@ class LiveVideoOutputManager {
             if (isRecordingSuperseded()) return;
             // Ends the file like Disconnect does, between two chunks; this
             // stream's later chunks are all left out.
-            runVideoOutputMethod(this, "finishRecording");
+            runVideoOutputMethod(this, "finishRecording", {
+                shouldRun: () => !isRecordingSuperseded(),
+            });
             if (isLifecycleOrChunkSuperseded()) return;
             const finishAfter = videoOutputFinishRecordingCounts.get(this) || 0;
             const isLimitCallbackSuperseded = () =>
@@ -6336,7 +6488,9 @@ class LiveVideoOutputManager {
     /** @returns {Blob[]} One MP4 per stream received since the last clear. */
     getRecordings() {
         const isClearedDuringFinish = trackVideoOutputRecordingClear(this);
-        const finalized = runVideoOutputMethod(this, "_finishRecording");
+        const finalized = runVideoOutputMethod(this, "_finishRecording", {
+            shouldRun: () => !isClearedDuringFinish(),
+        });
         if (!isClearedDuringFinish() && isArrayValue(finalized)) return finalized;
         const isClearedDuringRead = trackVideoOutputRecordingClear(this);
         const rawFinished = readTeardownField(() => this.finishedRecordings);
@@ -6434,7 +6588,9 @@ class LiveVideoOutputManager {
             writeTeardownField(write);
         }
         if (!isPlayerReplaced()) {
-            runVideoOutputMethod(this, "clearRecordedChunks");
+            runVideoOutputMethod(this, "clearRecordedChunks", {
+                shouldRun: () => !isPlayerReplaced(),
+            });
         }
 
         if (mediaSource) {
@@ -6451,7 +6607,9 @@ class LiveVideoOutputManager {
             }
         }
         if (!isFrameOrPlayerReplaced()) {
-            runVideoOutputMethod(this, "hideAvatarFrame");
+            runVideoOutputMethod(this, "hideAvatarFrame", {
+                shouldRun: () => !isFrameOrPlayerReplaced(),
+            });
         }
         if (!isFrameOrPlayerReplaced() || objectUrl) {
             const video = getAvatarVideoElement();
