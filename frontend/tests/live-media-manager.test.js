@@ -45191,3 +45191,382 @@ test("LiveFrameSource._attach() cleanupSuperseded and G3RtcWebRtcManager.initiat
         }
     }
 });
+
+test("G3RtcWebRtcManager.initiateSession() catch !pcClosedByClose re-checks WeakMap ownership after dataChannel and pc reads", async () => {
+    const cases = [
+        { name: "dataChannel getter returns stale dc1 after re-entrant initiateSession", stage: "dc", mode: "stale" },
+        { name: "dataChannel getter throws after re-entrant initiateSession", stage: "dc", mode: "throw" },
+        {
+            name: "dataChannel throws then pc fallback getter returns stale pc1 after re-entrant initiateSession",
+            stage: "dc",
+            mode: "pc-fallback-stale",
+        },
+        {
+            name: "dataChannel throws then pc fallback getter throws after re-entrant initiateSession",
+            stage: "dc",
+            mode: "pc-fallback-throw",
+        },
+        { name: "pc getter returns stale pc1 after re-entrant initiateSession", stage: "pc", mode: "stale" },
+        { name: "pc getter throws after re-entrant initiateSession", stage: "pc", mode: "throw" },
+    ];
+
+    for (const c of cases) {
+        const createdPcs = [];
+        const createdDcs = [];
+        let inCatchClose = false;
+        let closeFailedInCatch = false;
+        class FakePC {
+            constructor() {
+                this.id = createdPcs.length + 1;
+                this.closed = 0;
+                this.localDescription = { sdp: "v=0\r\n" };
+                createdPcs.push(this);
+            }
+            createDataChannel() {
+                if (c.stage === "pc" && this.id === 1) {
+                    inCatchClose = true;
+                    throw new Error("dc boom");
+                }
+                const dc = {
+                    id: createdDcs.length + 1,
+                    closed: 0,
+                    close() {
+                        this.closed++;
+                    },
+                };
+                createdDcs.push(dc);
+                return dc;
+            }
+            addTransceiver() {
+                if (c.stage === "dc" && this.id === 1) {
+                    inCatchClose = true;
+                    throw new Error("transceiver boom");
+                }
+                return { sender: { replaceTrack: () => Promise.resolve() }, receiver: { track: {} }, mid: "0" };
+            }
+            setLocalDescription() {
+                return new Promise(() => {});
+            }
+            createOffer() {
+                return new Promise(() => {});
+            }
+            close() {
+                this.closed++;
+            }
+            getSenders() {
+                return [];
+            }
+        }
+        const { G3RtcWebRtcManager } = loadScript("live-media-manager.js", ["G3RtcWebRtcManager"], {
+            RTCPeerConnection: FakePC,
+            MediaStream: class {
+                addTrack() {}
+            },
+            randomId: () => "id",
+            document: { getElementById: () => null },
+            console: { log() {}, warn() {}, error() {} },
+        });
+        const rtc = new G3RtcWebRtcManager(null);
+        const origProtoClose = G3RtcWebRtcManager.prototype.close;
+        G3RtcWebRtcManager.prototype.close = function (...args) {
+            if (inCatchClose) {
+                closeFailedInCatch = true;
+                throw new Error("proto close boom");
+            }
+            return origProtoClose.apply(this, args);
+        };
+        let pcBacking = null;
+        let dcBacking = null;
+        let reentered = false;
+        let dcReadThrew = false;
+        Object.defineProperty(rtc, "dataChannel", {
+            configurable: true,
+            get() {
+                if (c.stage === "dc" && closeFailedInCatch && !reentered) {
+                    if (c.mode === "pc-fallback-stale" || c.mode === "pc-fallback-throw") {
+                        dcReadThrew = true;
+                        throw new Error("dc unreadable");
+                    }
+                    reentered = true;
+                    inCatchClose = false;
+                    void rtc.initiateSession();
+                    if (c.mode === "throw") {
+                        throw new Error("dc getter boom");
+                    }
+                    return createdDcs[0];
+                }
+                return dcBacking;
+            },
+            set(v) {
+                dcBacking = v;
+            },
+        });
+        Object.defineProperty(rtc, "pc", {
+            configurable: true,
+            get() {
+                if (
+                    closeFailedInCatch &&
+                    !reentered &&
+                    (c.stage === "pc" || (c.stage === "dc" && dcReadThrew))
+                ) {
+                    reentered = true;
+                    inCatchClose = false;
+                    void rtc.initiateSession();
+                    if (c.mode === "throw" || c.mode === "pc-fallback-throw") {
+                        throw new Error("pc getter boom");
+                    }
+                    return createdPcs[0];
+                }
+                return pcBacking;
+            },
+            set(v) {
+                pcBacking = v;
+            },
+        });
+        await assert.rejects(
+            () => rtc.initiateSession(),
+            c.stage === "pc" ? /dc boom/ : /transceiver boom/,
+            c.name
+        );
+        assert.equal(reentered, true, `${c.name}: re-entered initiateSession()`);
+        assert.equal(createdPcs.length, 2, `${c.name}: replacement pc created`);
+        assert.equal(pcBacking, createdPcs[1], `${c.name}: replacement pc2 preserved`);
+        assert.equal(createdPcs[0].closed, 1, `${c.name}: stale pc1 closed once`);
+        assert.equal(createdPcs[1].closed, 0, `${c.name}: replacement pc2 kept open`);
+        if (c.stage === "dc") {
+            assert.equal(createdDcs.length, 2, `${c.name}: replacement dc created`);
+            assert.equal(dcBacking, createdDcs[1], `${c.name}: replacement dc2 preserved`);
+            assert.equal(createdDcs[0].closed, 1, `${c.name}: stale dc1 closed once`);
+            assert.equal(createdDcs[1].closed, 0, `${c.name}: replacement dc2 kept open`);
+        }
+    }
+});
+
+test("G3RtcWebRtcManager.initiateSession() showState/onconnectionstatechange and completeSession() videoEl.removeAttribute re-check WeakMap ownership", async () => {
+    // 1. initiateSession() showState("negotiating"): re-entrant close() inside getElementById keeps "closed".
+    {
+        const stateEl = { textContent: "" };
+        let reentered = false;
+        let pcCreated = false;
+        let rtc = null;
+        class FakePC {
+            constructor() {
+                pcCreated = true;
+                this.closed = 0;
+            }
+            createDataChannel() {
+                return { close() {} };
+            }
+            addTransceiver() {
+                return { sender: { replaceTrack: () => Promise.resolve() }, receiver: { track: {} }, mid: "0" };
+            }
+            setLocalDescription() {
+                return new Promise(() => {});
+            }
+            createOffer() {
+                return new Promise(() => {});
+            }
+            close() {
+                this.closed++;
+            }
+            getSenders() {
+                return [];
+            }
+        }
+        const { G3RtcWebRtcManager } = loadScript("live-media-manager.js", ["G3RtcWebRtcManager"], {
+            RTCPeerConnection: FakePC,
+            MediaStream: class {
+                addTrack() {}
+            },
+            randomId: () => "id",
+            document: {
+                getElementById: (id) => {
+                    if (id === "webrtc-state" && pcCreated && !reentered && rtc) {
+                        reentered = true;
+                        rtc.close();
+                    }
+                    return id === "webrtc-state" ? stateEl : null;
+                },
+            },
+            console: { log() {}, warn() {}, error() {} },
+        });
+        rtc = new G3RtcWebRtcManager(null);
+        await assert.rejects(() => rtc.initiateSession(), /closed/);
+        assert.equal(reentered, true);
+        assert.equal(stateEl.textContent, "closed");
+    }
+
+    // 2. pc.onconnectionstatechange: re-entrant initiateSession() or close() inside this.pc getter,
+    //    showState() getElementById, or showState() textContent setter does not clobber replacement state or hasConnected.
+    for (const hook of ["pc-getter", "showState-getElement", "showState-textSetter"]) {
+        const createdPcs = [];
+        let stateText = "";
+        let reentered = false;
+        let inStateChange = false;
+        let rtc = null;
+        const clearedTimers = [];
+        const stateEl = {};
+        Object.defineProperty(stateEl, "textContent", {
+            configurable: true,
+            get: () => stateText,
+            set(v) {
+                stateText = v;
+                if (hook === "showState-textSetter" && inStateChange && !reentered && rtc) {
+                    reentered = true;
+                    void rtc.initiateSession();
+                }
+            },
+        });
+        class FakePC {
+            constructor() {
+                this.id = createdPcs.length + 1;
+                this.connectionState = "connected";
+                createdPcs.push(this);
+            }
+            createDataChannel() {
+                return { close() {} };
+            }
+            addTransceiver() {
+                return { sender: { replaceTrack: () => Promise.resolve() }, receiver: { track: {} }, mid: "0" };
+            }
+            setLocalDescription() {
+                return new Promise(() => {});
+            }
+            createOffer() {
+                return new Promise(() => {});
+            }
+            close() {}
+            getSenders() {
+                return [];
+            }
+        }
+        const { G3RtcWebRtcManager } = loadScript("live-media-manager.js", ["G3RtcWebRtcManager"], {
+            RTCPeerConnection: FakePC,
+            MediaStream: class {
+                addTrack() {}
+            },
+            randomId: () => "id",
+            document: {
+                getElementById: (id) => {
+                    if (hook === "showState-getElement" && id === "webrtc-state" && inStateChange && !reentered && rtc) {
+                        reentered = true;
+                        rtc.close();
+                    }
+                    return id === "webrtc-state" ? stateEl : null;
+                },
+            },
+            clearTimeout: (id) => clearedTimers.push(id),
+            console: { log() {}, warn() {}, error() {} },
+        });
+        rtc = new G3RtcWebRtcManager(null);
+        void rtc.initiateSession();
+        let backingPc = rtc.pc;
+        if (hook === "pc-getter") {
+            Object.defineProperty(rtc, "pc", {
+                configurable: true,
+                get() {
+                    if (inStateChange && !reentered) {
+                        reentered = true;
+                        void rtc.initiateSession();
+                        return createdPcs[0];
+                    }
+                    return backingPc;
+                },
+                set(v) {
+                    backingPc = v;
+                },
+            });
+        }
+        inStateChange = true;
+        createdPcs[0].onconnectionstatechange();
+        inStateChange = false;
+        assert.equal(reentered, true, `${hook}: re-entered`);
+        assert.equal(rtc.hasConnected, false, `${hook}: replacement hasConnected untouched`);
+        if (hook === "showState-getElement") {
+            assert.equal(stateText, "closed", `${hook}: closed state preserved`);
+        } else {
+            assert.equal(createdPcs.length, 2, `${hook}: replacement pc created`);
+            assert.equal(stateText, "negotiating", `${hook}: replacement negotiating state preserved`);
+        }
+    }
+
+    // 3. completeSession(): videoEl.removeAttribute getter re-entering close() + installing replacement src
+    //    does not remove replacement src, attach srcObject, or call play(); and re-entrant this.pc getter
+    //    returning stale pc1 aborts before touching videoEl or starting timers.
+    for (const hook of ["removeAttribute-getter", "pc-getter"]) {
+        let currentSrc = "blob:old";
+        let reentered = false;
+        const removedAttrs = [];
+        let srcObjectWrites = 0;
+        let playCalls = 0;
+        let intervalCalls = 0;
+        let timeoutCalls = 0;
+        let rtc = null;
+        const videoEl = {
+            get removeAttribute() {
+                if (hook === "removeAttribute-getter" && !reentered && rtc) {
+                    reentered = true;
+                    rtc.close();
+                    currentSrc = "blob:new";
+                }
+                return (k) => {
+                    removedAttrs.push({ k, src: currentSrc });
+                    if (k === "src") currentSrc = null;
+                };
+            },
+            set srcObject(_v) {
+                srcObjectWrites++;
+            },
+            play() {
+                playCalls++;
+                return Promise.resolve();
+            },
+        };
+        const { G3RtcWebRtcManager } = loadScript("live-media-manager.js", ["G3RtcWebRtcManager"], {
+            document: { getElementById: () => null },
+            setInterval: () => ++intervalCalls,
+            clearInterval() {},
+            setTimeout: () => ++timeoutCalls,
+            clearTimeout() {},
+            console: { log() {}, warn() {}, error() {} },
+        });
+        rtc = new G3RtcWebRtcManager(videoEl);
+        const pc1 = {
+            setRemoteDescription: async () => {},
+            connectionState: "connecting",
+            close() {},
+            getSenders: () => [],
+        };
+        let backingPc = pc1;
+        let pcReads = 0;
+        if (hook === "pc-getter") {
+            Object.defineProperty(rtc, "pc", {
+                configurable: true,
+                get() {
+                    pcReads++;
+                    if (pcReads === 2 && !reentered) {
+                        reentered = true;
+                        rtc.close();
+                        currentSrc = "blob:new";
+                        return pc1;
+                    }
+                    return backingPc;
+                },
+                set(v) {
+                    backingPc = v;
+                },
+            });
+        } else {
+            rtc.pc = pc1;
+        }
+        rtc.remoteStream = { id: "rs1" };
+        await rtc.completeSession("v=0\r\n");
+        assert.equal(reentered, true, `${hook}: re-entered`);
+        assert.equal(currentSrc, "blob:new", `${hook}: replacement video src preserved`);
+        assert.deepEqual(removedAttrs, [], `${hook}: removeAttribute not called on replacement`);
+        assert.equal(srcObjectWrites, 0, `${hook}: srcObject not written`);
+        assert.equal(playCalls, 0, `${hook}: play() not called`);
+        assert.equal(intervalCalls, 0, `${hook}: stats polling not started`);
+        assert.equal(timeoutCalls, 0, `${hook}: connectTimer not armed`);
+    }
+});

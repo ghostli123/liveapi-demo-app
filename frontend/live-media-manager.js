@@ -7122,7 +7122,7 @@ class G3RtcWebRtcManager {
         // close() (e.g. Disconnect) or a newer initiateSession() may run while
         // this sets up or awaits; stop then instead of touching the newer connection.
         const ensureOpen = () => {
-            if (isSuperseded() || this.pc !== pc) {
+            if (isSuperseded() || this.pc !== pc || isSuperseded()) {
                 throw new Error("The WebRTC session was closed.");
             }
         };
@@ -7163,13 +7163,13 @@ class G3RtcWebRtcManager {
             ensureOpen();
             pcAssigned = true;
             // close() above showed "closed"; this connection is still being set up.
-            G3RtcWebRtcManager.showState("negotiating");
+            G3RtcWebRtcManager.showState("negotiating", () => !isSuperseded());
             ensureOpen();
             pc.onconnectionstatechange = () => {
                 const state = readPeerConnectionState(pc);
                 if (!state) return;
                 console.log("[WebRTC] connectionState:", state);
-                if (isSuperseded() || readTeardownField(() => this.pc) !== pc) return; // A newer session replaced this one.
+                if (isSuperseded() || readTeardownField(() => this.pc) !== pc || isSuperseded()) return; // A newer session replaced this one.
                 if (state === "failed") {
                     failed = true;
                     const connectTimerArmCount = g3RtcConnectTimerArmCounts.get(this) || 0;
@@ -7186,11 +7186,13 @@ class G3RtcWebRtcManager {
                     });
                     return;
                 }
-                G3RtcWebRtcManager.showState(state);
+                G3RtcWebRtcManager.showState(state, () => !isSuperseded());
+                if (isSuperseded()) return;
                 if (state === "connected") {
                     writeTeardownField(() => {
                         this.hasConnected = true;
                     });
+                    if (isSuperseded()) return;
                     // The connect timeout only covers getting connected. A later
                     // drop shows as "disconnected", which can recover, and then
                     // "failed" if it doesn't.
@@ -7390,7 +7392,7 @@ class G3RtcWebRtcManager {
             }
             if (ownsPc) {
                 let closeWillSeeDataChannel = false;
-                if (createdDataChannel && dataChannelAssigned) {
+                if (createdDataChannel && dataChannelAssigned && !isSuperseded()) {
                     try {
                         closeWillSeeDataChannel = this.dataChannel === createdDataChannel;
                     } catch {
@@ -7427,34 +7429,45 @@ class G3RtcWebRtcManager {
                     } catch {
                         // Best effort: getter threw after assignment; clear unless a
                         // replacement peer connection owns the manager, and still close below.
-                        try {
-                            const currentPc = this.pc;
-                            if (currentPc && currentPc !== pc) {
-                                clearDataChannelField = false;
+                        if (isSuperseded()) {
+                            clearDataChannelField = false;
+                        } else {
+                            try {
+                                const currentPc = this.pc;
+                                if (isSuperseded() || (currentPc && currentPc !== pc)) {
+                                    clearDataChannelField = false;
+                                }
+                            } catch {
+                                if (isSuperseded()) {
+                                    clearDataChannelField = false;
+                                }
+                                // Unreadable pc too; still clear below unless superseded.
                             }
-                        } catch {
-                            // Unreadable pc too; still clear below.
                         }
                     }
-                    if (clearDataChannelField) {
+                    if (clearDataChannelField && !isSuperseded()) {
                         writeTeardownField(() => {
                             this.dataChannel = null;
                         });
                     }
-                    if (stillOwnsDataChannel) {
+                    if (stillOwnsDataChannel || isSuperseded()) {
                         closeResourceOnce(createdDataChannel);
                     }
                 }
-                let stillOwnsPc = true;
-                try {
-                    stillOwnsPc = this.pc === pc;
-                } catch {
-                    // Best effort: getter threw after assignment, so clear and close below.
-                }
+                let stillOwnsPc = !isSuperseded();
                 if (stillOwnsPc) {
+                    try {
+                        stillOwnsPc = this.pc === pc;
+                    } catch {
+                        // Best effort: getter threw after assignment, so clear and close below.
+                    }
+                }
+                if (stillOwnsPc && !isSuperseded()) {
                     writeTeardownField(() => {
                         this.pc = null;
                     });
+                    closeResourceOnce(pc);
+                } else if (isSuperseded()) {
                     closeResourceOnce(pc);
                 }
             }
@@ -7671,7 +7684,7 @@ class G3RtcWebRtcManager {
         });
         // close() (e.g. Disconnect) or a newer session ran meanwhile; don't
         // start polling or a connect timer for a connection that's gone.
-        if (!isSessionOwned() || this.pc !== pc) return;
+        if (!isSessionOwned() || this.pc !== pc || !isSessionOwned()) return;
 
         /** @type {HTMLVideoElement | null} */
         let videoEl = null;
@@ -7686,25 +7699,26 @@ class G3RtcWebRtcManager {
         }
         /** @type {MediaStream | null} */
         let remoteStream = null;
-        if (videoEl) {
+        if (videoEl && isSessionOwned()) {
             try {
                 remoteStream = this.remoteStream;
             } catch (error) {
                 console.warn("[WebRTC] Error reading remoteStream:", error);
             }
         }
-        if (!isSessionOwned() || this.pc !== pc) return;
+        if (!isSessionOwned() || this.pc !== pc || !isSessionOwned()) return;
         if (videoEl && remoteStream) {
             try {
                 // Not `src = ""`, which makes Firefox try to load the page as media.
                 const removeAttribute = videoEl.removeAttribute;
+                if (!isSessionOwned()) return;
                 if (typeof removeAttribute === "function") {
                     removeAttribute.call(videoEl, "src");
                 }
             } catch (error) {
                 console.warn("[WebRTC] Error removing video src attribute:", error);
             }
-            if (!isSessionOwned() || this.pc !== pc) return;
+            if (!isSessionOwned() || this.pc !== pc || !isSessionOwned()) return;
             let attachedStream = false;
             try {
                 videoEl.srcObject = remoteStream;
@@ -7712,7 +7726,7 @@ class G3RtcWebRtcManager {
             } catch (error) {
                 console.warn("[WebRTC] Error setting video srcObject:", error);
             }
-            if (!isSessionOwned() || this.pc !== pc) return;
+            if (!isSessionOwned() || this.pc !== pc || !isSessionOwned()) return;
             if (attachedStream) {
                 // Leave `muted` alone: Connect unmutes in its click (script.js),
                 // and a resume renegotiates, so unmuting here would undo a mute
@@ -7728,7 +7742,7 @@ class G3RtcWebRtcManager {
                 });
                 // A synchronous videoEl.play() throw can invoke onAutoplayBlocked
                 // synchronously, which may close() or replace this session.
-                if (!isSessionOwned() || this.pc !== pc) return;
+                if (!isSessionOwned() || this.pc !== pc || !isSessionOwned()) return;
             }
         }
         const stopOwnedStatsPolling = () => {
