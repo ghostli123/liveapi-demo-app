@@ -641,9 +641,17 @@ function initApplicationManagers() {
     }
     if (doc) {
         const notePageActivity = () => {
+            const sessionAtStart = endSessionCount;
+            const connectAtStart = connectAttempt;
+            const resumeAtStart = resumeAttempt;
+            const isSameSession = () =>
+                endSessionCount === sessionAtStart &&
+                connectAttempt === connectAtStart &&
+                resumeAttempt === resumeAtStart;
             const currentApi = /** @type {GeminiLiveAPI | null | undefined} */ (readProp(AppState, "geminiLiveApi"));
+            if (!isSameSession() || !currentApi) return;
             const noteActivity = readProp(currentApi, "noteActivity");
-            if (currentApi && typeof noteActivity === "function") {
+            if (isSameSession() && typeof noteActivity === "function") {
                 runCleanupStep("note page activity", () => {
                     noteActivity.call(currentApi);
                 });
@@ -4655,12 +4663,15 @@ function newUserMessage() {
  * @returns {G3RtcWebRtcManager | null}
  */
 function webRtcManagerIfActive(api) {
+    const sessionAtStart = endSessionCount;
     const currentApi = arguments.length > 0 ? api : readProp(AppState, "geminiLiveApi");
-    if (!isWebRtcTransport(currentApi)) return null;
+    if (endSessionCount !== sessionAtStart) return null;
+    if (!isWebRtcTransport(currentApi) || endSessionCount !== sessionAtStart) return null;
     try {
-        return /** @type {G3RtcWebRtcManager | null} */ (
+        const webRtcManager = /** @type {G3RtcWebRtcManager | null} */ (
             /** @type {Record<string, unknown>} */ (currentApi).webRtcManager || null
         );
+        return endSessionCount === sessionAtStart ? webRtcManager : null;
     } catch (error) {
         console.error("Failed to read WebRTC manager:", error);
         return null;
@@ -4986,22 +4997,25 @@ function readAppStateWithFallback(key, defaultValue) {
 }
 
 /**
- * Clears `AppState[key]` to `null` when its current value equals `expectedValue`
- * or cannot be read (throwing getter), while preserving readable replacement
- * values. Pass `canClearOnReadError` returning `false` when a newer take has
- * already claimed the slot.
+ * Clears `AppState[key]` when it still holds `expectedValue` (and
+ * `canClearOnReadError` still confirms ownership) or cannot be read (throwing getter), while
+ * preserving readable replacement values. Pass `canClearOnReadError` returning
+ * `false` when a newer take has already claimed the slot.
  * @template {"mediaRecorder" | "cleanupRecording" | "cancelRecording"} K
  * @param {K} key
  * @param {(typeof AppState)[K]} expectedValue
  * @param {(() => boolean)=} canClearOnReadError
- * @returns {boolean} True when the field matched or was unreadable without replacement.
+ * @returns {boolean} True when the field matched or was unreadable while still owned.
  */
 function clearOwnedAppStateField(key, expectedValue, canClearOnReadError) {
     let shouldClear;
     try {
         shouldClear = AppState[key] === expectedValue;
     } catch {
-        shouldClear = typeof canClearOnReadError === "function" ? Boolean(canClearOnReadError()) : true;
+        shouldClear = true;
+    }
+    if (shouldClear && typeof canClearOnReadError === "function") {
+        shouldClear = Boolean(canClearOnReadError());
     }
     if (shouldClear) {
         runCleanupStep(`clear ${key}`, () => {
@@ -5195,7 +5209,8 @@ function stopAudioInput(api) {
     if (!isStillOwned()) return;
     runCleanupStep("micLevelMeter.stop", () => {
         const meter = AppState.micLevelMeter;
-        const stop = meter?.stop;
+        if (!isStillOwned() || !meter) return;
+        const stop = meter.stop;
         if (isStillOwned() && typeof stop === "function") {
             stop.call(meter);
         }
@@ -5208,7 +5223,8 @@ function stopAudioInput(api) {
     if (!isStillOwned()) return;
     runCleanupStep("webRtcManager.stopMicrophone", () => {
         const webRtcManager = currentApi?.webRtcManager;
-        const stopMicrophone = webRtcManager?.stopMicrophone;
+        if (!isStillOwned() || !webRtcManager) return;
+        const stopMicrophone = webRtcManager.stopMicrophone;
         if (isStillOwned() && typeof stopMicrophone === "function") {
             stopMicrophone.call(webRtcManager);
         }
@@ -5216,7 +5232,8 @@ function stopAudioInput(api) {
     if (!isStillOwned()) return;
     runCleanupStep("liveAudioInputManager.disconnectMicrophone", () => {
         const audioInput = AppState.liveAudioInputManager;
-        const disconnectMicrophone = audioInput?.disconnectMicrophone;
+        if (!isStillOwned() || !audioInput) return;
+        const disconnectMicrophone = audioInput.disconnectMicrophone;
         if (isStillOwned() && typeof disconnectMicrophone === "function") {
             disconnectMicrophone.call(audioInput);
         }
@@ -5962,16 +5979,18 @@ function cameraBtnClick() {
     if (!isStillOwned()) return;
     runCleanupStep("webRtcManager.detachVideoStream", () => {
         const webRtcManager = webRtcManagerIfActive();
-        const detachVideoStream = webRtcManager?.detachVideoStream;
-        if (isStillOwned() && webRtcManager && typeof detachVideoStream === "function") {
+        if (!isStillOwned() || !webRtcManager) return;
+        const detachVideoStream = webRtcManager.detachVideoStream;
+        if (isStillOwned() && typeof detachVideoStream === "function") {
             detachVideoStream.call(webRtcManager);
         }
     });
     if (!isStillOwned()) return;
     runCleanupStep("liveVideoManager.stopWebcam", () => {
         const videoManager = AppState.liveVideoManager;
-        const stopWebcam = videoManager?.stopWebcam;
-        if (isStillOwned() && videoManager && typeof stopWebcam === "function") {
+        if (!isStillOwned() || !videoManager) return;
+        const stopWebcam = videoManager.stopWebcam;
+        if (isStillOwned() && typeof stopWebcam === "function") {
             stopWebcam.call(videoManager);
         }
     });
@@ -6751,7 +6770,8 @@ function resetSessionResources(api) {
     if (!isCurrentSession()) return;
     runCleanupStep("liveVideoManager.stopWebcam", () => {
         const videoManager = AppState.liveVideoManager;
-        const stopWebcam = videoManager?.stopWebcam;
+        if (!isCurrentSession() || !videoManager) return;
+        const stopWebcam = videoManager.stopWebcam;
         if (isCurrentSession() && typeof stopWebcam === "function") {
             stopWebcam.call(videoManager);
         }
@@ -6759,7 +6779,8 @@ function resetSessionResources(api) {
     if (!isCurrentSession()) return;
     runCleanupStep("liveScreenManager.stopCapture", () => {
         const screenManager = AppState.liveScreenManager;
-        const stopCapture = screenManager?.stopCapture;
+        if (!isCurrentSession() || !screenManager) return;
+        const stopCapture = screenManager.stopCapture;
         if (isCurrentSession() && typeof stopCapture === "function") {
             stopCapture.call(screenManager);
         }
@@ -6810,7 +6831,8 @@ function endSession() {
     if (!isCurrentEnd()) return;
     runCleanupStep("liveAudioOutputManager.close", () => {
         const audioOutput = AppState.liveAudioOutputManager;
-        const close = audioOutput?.close;
+        if (!isCurrentEnd() || !audioOutput) return;
+        const close = audioOutput.close;
         if (isCurrentEnd() && typeof close === "function") {
             close.call(audioOutput);
         }
@@ -6850,7 +6872,8 @@ function endSession() {
     if (!isCurrentEnd()) return;
     runCleanupStep("liveVideoOutputManager.resetPlayer", () => {
         const videoOutput = AppState.liveVideoOutputManager;
-        const resetPlayer = videoOutput?.resetPlayer;
+        if (!isCurrentEnd() || !videoOutput) return;
+        const resetPlayer = videoOutput.resetPlayer;
         if (isCurrentEnd() && typeof resetPlayer === "function") {
             resetPlayer.call(videoOutput);
         }

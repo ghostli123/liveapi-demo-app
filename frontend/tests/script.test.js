@@ -205,6 +205,7 @@ function loadApp(globals = {}, { radios = [] } = {}) {
         "pendingFunctionCalls",
         "isWebRtcTransport",
         "webRtcManagerIfActive",
+        "clearOwnedAppStateField",
         "sendFramesIfWebSocket",
         "endAudioStream",
         "globalThis",
@@ -42809,6 +42810,543 @@ test("handleRecordClick() guards navigator/mediaDevices/getUserMedia getters, re
         } else {
             assert.equal(dialogs.length, 1);
             assert.match(dialogs[0], /New branded voice "Carol" has been created and selected/);
+        }
+    }
+});
+
+test("notePageActivity(), clearOwnedAppStateField(), and webRtcManagerIfActive() re-check ownership after getters", () => {
+    // 1. notePageActivity(): re-entrant endSession(), connectBtnClick(), or handleSessionResumptionReconnect()
+    //    inside AppState.geminiLiveApi or api.noteActivity getter skips stale reads/calls; normal path invokes once.
+    for (const site of ["apiGetter", "methodGetter"]) {
+        for (const trigger of ["endSession", "connect", "resume", "normal"]) {
+            if (site === "apiGetter" && trigger === "normal") continue;
+            const docListeners = {};
+            const docElements = new Map();
+            const { context } = loadApp({
+                document: {
+                    getElementById(id) {
+                        if (!docElements.has(id)) docElements.set(id, fakeElement(id));
+                        return docElements.get(id);
+                    },
+                    addEventListener(type, fn) {
+                        (docListeners[type] ||= []).push(fn);
+                    },
+                    querySelector: () => null,
+                    querySelectorAll: () => [],
+                    createElement: () => fakeElement(""),
+                    createTextNode: () => ({}),
+                    cookie: "",
+                    activeElement: null,
+                },
+            });
+            let methodGetterReads = 0;
+            let noteCalls = 0;
+            let noteReceiver = null;
+            let triggered = false;
+            const fireTrigger = () => {
+                if (triggered) return;
+                triggered = true;
+                if (trigger === "endSession") {
+                    context.endSession();
+                } else if (trigger === "connect") {
+                    context.connectBtnClick();
+                } else if (trigger === "resume") {
+                    context.handleSessionResumptionReconnect();
+                }
+            };
+            const api = {
+                resume: () => Promise.resolve(),
+                disconnect() {},
+            };
+            Object.defineProperty(api, "noteActivity", {
+                configurable: true,
+                get() {
+                    methodGetterReads++;
+                    if (site === "methodGetter" && trigger !== "normal") {
+                        fireTrigger();
+                    }
+                    return function () {
+                        noteCalls++;
+                        noteReceiver = this;
+                    };
+                },
+            });
+            if (site === "apiGetter") {
+                Object.defineProperty(context.AppState, "geminiLiveApi", {
+                    configurable: true,
+                    get() {
+                        fireTrigger();
+                        return api;
+                    },
+                    set() {},
+                });
+            } else {
+                context.AppState.geminiLiveApi = api;
+            }
+            const pointerHandlers = docListeners.pointerdown || [];
+            assert.ok(pointerHandlers.length > 0, "notePageActivity registered on pointerdown");
+            pointerHandlers[0]();
+            if (trigger === "normal") {
+                assert.equal(methodGetterReads, 1);
+                assert.equal(noteCalls, 1);
+                assert.equal(noteReceiver, api);
+            } else if (site === "apiGetter") {
+                assert.equal(triggered, true);
+                assert.equal(methodGetterReads, 0, `${site}/${trigger}: skips noteActivity getter`);
+                assert.equal(noteCalls, 0, `${site}/${trigger}: skips stale noteActivity call`);
+            } else {
+                assert.equal(triggered, true);
+                assert.equal(methodGetterReads, 1);
+                assert.equal(noteCalls, 0, `${site}/${trigger}: skips stale noteActivity call`);
+            }
+        }
+    }
+
+    // 2. clearOwnedAppStateField(): re-checks ownership predicate after a normal matching read as well as on throw,
+    //    skips predicate on mismatched replacement values, and clears normally when owned.
+    for (const mode of ["normalOwned", "normalNoPredicate", "supersededInGetter", "replacement", "throwOwned", "throwSuperseded"]) {
+        const { context } = loadApp();
+        const expected = { id: "expected-rec" };
+        const replacement = { id: "replacement-rec" };
+        let owned = mode !== "throwSuperseded";
+        let predicateCalls = 0;
+        const writes = [];
+        Object.defineProperty(context.AppState, "mediaRecorder", {
+            configurable: true,
+            get() {
+                if (mode === "supersededInGetter") {
+                    owned = false;
+                    return expected;
+                }
+                if (mode === "replacement") return replacement;
+                if (mode === "throwOwned" || mode === "throwSuperseded") {
+                    throw new Error("getter boom");
+                }
+                return expected;
+            },
+            set(v) {
+                writes.push(v);
+            },
+        });
+        const predicate =
+            mode === "normalNoPredicate"
+                ? undefined
+                : () => {
+                      predicateCalls++;
+                      return owned;
+                  };
+        const res = context.clearOwnedAppStateField("mediaRecorder", expected, predicate);
+        if (mode === "normalOwned") {
+            assert.equal(res, true);
+            assert.equal(predicateCalls, 1);
+            assert.deepEqual(writes, [null]);
+        } else if (mode === "normalNoPredicate") {
+            assert.equal(res, true);
+            assert.deepEqual(writes, [null]);
+        } else if (mode === "supersededInGetter") {
+            assert.equal(res, false);
+            assert.equal(predicateCalls, 1);
+            assert.deepEqual(writes, [], "must not clear field after getter hands off ownership");
+        } else if (mode === "replacement") {
+            assert.equal(res, false);
+            assert.equal(predicateCalls, 0);
+            assert.deepEqual(writes, []);
+        } else if (mode === "throwOwned") {
+            assert.equal(res, true);
+            assert.equal(predicateCalls, 1);
+            assert.deepEqual(writes, [null]);
+        } else if (mode === "throwSuperseded") {
+            assert.equal(res, false);
+            assert.equal(predicateCalls, 1);
+            assert.deepEqual(writes, []);
+        }
+    }
+
+    // 3. webRtcManagerIfActive(): returns null without reading later properties if endSession() fires inside
+    //    AppState.geminiLiveApi, api.transportMode, or api.webRtcManager getter, and returns manager normally.
+    for (const site of ["apiGetter", "transportGetter", "rtcGetter", "normal"]) {
+        const { context } = loadApp();
+        const rtc = { id: "rtc-mgr" };
+        let transportReads = 0;
+        let rtcReads = 0;
+        let hooked = false;
+        let inEnd = false;
+        const triggerEnd = () => {
+            inEnd = true;
+            try {
+                context.endSession();
+            } finally {
+                inEnd = false;
+            }
+        };
+        const api = {};
+        Object.defineProperty(api, "transportMode", {
+            configurable: true,
+            get() {
+                if (!inEnd) transportReads++;
+                if (site === "transportGetter" && !hooked) {
+                    hooked = true;
+                    triggerEnd();
+                }
+                return "webrtc";
+            },
+        });
+        Object.defineProperty(api, "webRtcManager", {
+            configurable: true,
+            get() {
+                if (!inEnd) rtcReads++;
+                if (site === "rtcGetter" && !hooked) {
+                    hooked = true;
+                    triggerEnd();
+                }
+                return rtc;
+            },
+        });
+        if (site === "apiGetter") {
+            Object.defineProperty(context.AppState, "geminiLiveApi", {
+                configurable: true,
+                get() {
+                    if (!hooked) {
+                        hooked = true;
+                        triggerEnd();
+                    }
+                    return api;
+                },
+                set() {},
+            });
+        } else {
+            context.AppState.geminiLiveApi = api;
+        }
+        const res = context.webRtcManagerIfActive();
+        if (site === "normal") {
+            assert.equal(res, rtc);
+            assert.equal(transportReads, 1);
+            assert.equal(rtcReads, 1);
+        } else if (site === "apiGetter") {
+            assert.equal(res, null);
+            assert.equal(transportReads, 0);
+            assert.equal(rtcReads, 0);
+        } else if (site === "transportGetter") {
+            assert.equal(res, null);
+            assert.equal(transportReads, 1);
+            assert.equal(rtcReads, 0);
+        } else {
+            assert.equal(res, null);
+            assert.equal(transportReads, 1);
+            assert.equal(rtcReads, 1);
+        }
+    }
+});
+
+test("stopAudioInput(), cameraBtnClick(), resetSessionResources(), and endSession() re-check ownership after manager getters", () => {
+    // 1. stopAudioInput(): re-entrant endSession() or micAttempt bump inside micLevelMeter, webRtcManager, or
+    //    liveAudioInputManager getter skips reading the manager's teardown method; normal path invokes all three.
+    for (const site of ["micLevelMeter", "webRtcManager", "liveAudioInputManager", "normal"]) {
+        for (const supersede of site === "normal" ? ["none"] : ["endSession", "micAttempt"]) {
+            const { context } = loadApp();
+            const methodReads = { micLevelMeter: 0, webRtcManager: 0, liveAudioInputManager: 0 };
+            const methodCalls = { micLevelMeter: 0, webRtcManager: 0, liveAudioInputManager: 0 };
+            const receivers = {};
+            let hooked = false;
+            let inTrigger = false;
+            const fireSupersede = () => {
+                inTrigger = true;
+                try {
+                    if (supersede === "endSession") {
+                        context.endSession();
+                    } else {
+                        context.AppState.micAttempt += 1;
+                    }
+                } finally {
+                    inTrigger = false;
+                }
+            };
+            const meter = {};
+            Object.defineProperty(meter, "stop", {
+                configurable: true,
+                get() {
+                    if (!inTrigger) methodReads.micLevelMeter++;
+                    return function () {
+                        if (!inTrigger) {
+                            methodCalls.micLevelMeter++;
+                            receivers.micLevelMeter = this;
+                        }
+                    };
+                },
+            });
+            const rtc = {};
+            Object.defineProperty(rtc, "stopMicrophone", {
+                configurable: true,
+                get() {
+                    if (!inTrigger) methodReads.webRtcManager++;
+                    return function () {
+                        if (!inTrigger) {
+                            methodCalls.webRtcManager++;
+                            receivers.webRtcManager = this;
+                        }
+                    };
+                },
+            });
+            const audioIn = {};
+            Object.defineProperty(audioIn, "disconnectMicrophone", {
+                configurable: true,
+                get() {
+                    if (!inTrigger) methodReads.liveAudioInputManager++;
+                    return function () {
+                        if (!inTrigger) {
+                            methodCalls.liveAudioInputManager++;
+                            receivers.liveAudioInputManager = this;
+                        }
+                    };
+                },
+            });
+            if (site === "micLevelMeter") {
+                Object.defineProperty(context.AppState, "micLevelMeter", {
+                    configurable: true,
+                    get() {
+                        if (!hooked) {
+                            hooked = true;
+                            fireSupersede();
+                        }
+                        return meter;
+                    },
+                    set() {},
+                });
+            } else {
+                context.AppState.micLevelMeter = meter;
+            }
+            if (site === "webRtcManager") {
+                Object.defineProperty(context.AppState.geminiLiveApi, "webRtcManager", {
+                    configurable: true,
+                    get() {
+                        if (!hooked) {
+                            hooked = true;
+                            fireSupersede();
+                        }
+                        return rtc;
+                    },
+                    set() {},
+                });
+            } else {
+                context.AppState.geminiLiveApi.webRtcManager = rtc;
+            }
+            if (site === "liveAudioInputManager") {
+                Object.defineProperty(context.AppState, "liveAudioInputManager", {
+                    configurable: true,
+                    get() {
+                        if (!hooked) {
+                            hooked = true;
+                            fireSupersede();
+                        }
+                        return audioIn;
+                    },
+                    set() {},
+                });
+            } else {
+                context.AppState.liveAudioInputManager = audioIn;
+            }
+            context.stopAudioInput();
+            if (site === "normal") {
+                assert.deepEqual(methodReads, { micLevelMeter: 1, webRtcManager: 1, liveAudioInputManager: 1 });
+                assert.deepEqual(methodCalls, { micLevelMeter: 1, webRtcManager: 1, liveAudioInputManager: 1 });
+                assert.equal(receivers.micLevelMeter, meter);
+                assert.equal(receivers.webRtcManager, rtc);
+                assert.equal(receivers.liveAudioInputManager, audioIn);
+            } else {
+                assert.equal(hooked, true);
+                assert.equal(methodReads[site], 0, `stopAudioInput/${site}/${supersede}: skips stale method getter`);
+                assert.equal(methodCalls[site], 0, `stopAudioInput/${site}/${supersede}: skips stale method call`);
+            }
+        }
+    }
+
+    // 2. cameraBtnClick(): re-entrant endSession() or videoAttempt bump inside webRtcManager or liveVideoManager
+    //    getter skips reading .detachVideoStream / .stopWebcam; normal path invokes both.
+    for (const site of ["webRtcManager", "liveVideoManager", "normal"]) {
+        for (const supersede of site === "normal" ? ["none"] : ["endSession", "videoAttempt"]) {
+            const { context } = loadApp();
+            const methodReads = { webRtcManager: 0, liveVideoManager: 0 };
+            const methodCalls = { webRtcManager: 0, liveVideoManager: 0 };
+            const receivers = {};
+            let hooked = false;
+            let inTrigger = false;
+            const fireSupersede = () => {
+                inTrigger = true;
+                try {
+                    if (supersede === "endSession") {
+                        context.endSession();
+                    } else {
+                        context.AppState.videoAttempt += 1;
+                    }
+                } finally {
+                    inTrigger = false;
+                }
+            };
+            context.AppState.geminiLiveApi.transportMode = "webrtc";
+            const rtc = {};
+            Object.defineProperty(rtc, "detachVideoStream", {
+                configurable: true,
+                get() {
+                    if (!inTrigger) methodReads.webRtcManager++;
+                    return function () {
+                        if (!inTrigger) {
+                            methodCalls.webRtcManager++;
+                            receivers.webRtcManager = this;
+                        }
+                    };
+                },
+            });
+            const videoMgr = {};
+            Object.defineProperty(videoMgr, "stopWebcam", {
+                configurable: true,
+                get() {
+                    if (!inTrigger) methodReads.liveVideoManager++;
+                    return function () {
+                        if (!inTrigger) {
+                            methodCalls.liveVideoManager++;
+                            receivers.liveVideoManager = this;
+                        }
+                    };
+                },
+            });
+            if (site === "webRtcManager") {
+                Object.defineProperty(context.AppState.geminiLiveApi, "webRtcManager", {
+                    configurable: true,
+                    get() {
+                        if (!hooked) {
+                            hooked = true;
+                            fireSupersede();
+                        }
+                        return rtc;
+                    },
+                    set() {},
+                });
+            } else {
+                context.AppState.geminiLiveApi.webRtcManager = rtc;
+            }
+            if (site === "liveVideoManager") {
+                Object.defineProperty(context.AppState, "liveVideoManager", {
+                    configurable: true,
+                    get() {
+                        if (!hooked) {
+                            hooked = true;
+                            fireSupersede();
+                        }
+                        return videoMgr;
+                    },
+                    set() {},
+                });
+            } else {
+                context.AppState.liveVideoManager = videoMgr;
+            }
+            context.cameraBtnClick();
+            if (site === "normal") {
+                assert.deepEqual(methodReads, { webRtcManager: 1, liveVideoManager: 1 });
+                assert.deepEqual(methodCalls, { webRtcManager: 1, liveVideoManager: 1 });
+                assert.equal(receivers.webRtcManager, rtc);
+                assert.equal(receivers.liveVideoManager, videoMgr);
+            } else {
+                assert.equal(hooked, true);
+                assert.equal(methodReads[site], 0, `cameraBtnClick/${site}/${supersede}: skips stale method getter`);
+                assert.equal(methodCalls[site], 0, `cameraBtnClick/${site}/${supersede}: skips stale method call`);
+            }
+        }
+    }
+
+    // 3. resetSessionResources() and endSession(): re-entrant endSession() inside liveVideoManager, liveScreenManager,
+    //    liveAudioOutputManager, or liveVideoOutputManager getter skips reading the stale manager's teardown method;
+    //    normal endSession() invokes all four with their respective managers as receiver.
+    for (const [site, prop] of [
+        ["liveVideoManager", "stopWebcam"],
+        ["liveScreenManager", "stopCapture"],
+        ["liveAudioOutputManager", "close"],
+        ["liveVideoOutputManager", "resetPlayer"],
+        ["normal", null],
+    ]) {
+        const { context } = loadApp();
+        const methodReads = {
+            liveVideoManager: 0,
+            liveScreenManager: 0,
+            liveAudioOutputManager: 0,
+            liveVideoOutputManager: 0,
+        };
+        const methodCalls = {
+            liveVideoManager: 0,
+            liveScreenManager: 0,
+            liveAudioOutputManager: 0,
+            liveVideoOutputManager: 0,
+        };
+        const receivers = {};
+        let hooked = false;
+        let inNestedEnd = false;
+        const managers = {};
+        for (const [key, methodName] of [
+            ["liveVideoManager", "stopWebcam"],
+            ["liveScreenManager", "stopCapture"],
+            ["liveAudioOutputManager", "close"],
+            ["liveVideoOutputManager", "resetPlayer"],
+        ]) {
+            const mgr = {};
+            Object.defineProperty(mgr, methodName, {
+                configurable: true,
+                get() {
+                    if (!inNestedEnd) methodReads[key]++;
+                    return function () {
+                        if (!inNestedEnd) {
+                            methodCalls[key]++;
+                            receivers[key] = this;
+                        }
+                    };
+                },
+            });
+            managers[key] = mgr;
+            if (site === key) {
+                let reads = 0;
+                // setAppStatus("disconnected") reads liveVideoOutputManager once before endSession()'s resetPlayer read.
+                const triggerOnRead = key === "liveVideoOutputManager" ? 2 : 1;
+                Object.defineProperty(context.AppState, key, {
+                    configurable: true,
+                    get() {
+                        if (!inNestedEnd) reads++;
+                        if (!hooked && reads === triggerOnRead) {
+                            hooked = true;
+                            inNestedEnd = true;
+                            try {
+                                context.endSession();
+                            } finally {
+                                inNestedEnd = false;
+                            }
+                        }
+                        return mgr;
+                    },
+                    set() {},
+                });
+            } else {
+                context.AppState[key] = mgr;
+            }
+        }
+        context.endSession();
+        if (site === "normal") {
+            assert.deepEqual(methodReads, {
+                liveVideoManager: 1,
+                liveScreenManager: 1,
+                liveAudioOutputManager: 1,
+                liveVideoOutputManager: 1,
+            });
+            assert.deepEqual(methodCalls, {
+                liveVideoManager: 1,
+                liveScreenManager: 1,
+                liveAudioOutputManager: 1,
+                liveVideoOutputManager: 1,
+            });
+            assert.equal(receivers.liveVideoManager, managers.liveVideoManager);
+            assert.equal(receivers.liveScreenManager, managers.liveScreenManager);
+            assert.equal(receivers.liveAudioOutputManager, managers.liveAudioOutputManager);
+            assert.equal(receivers.liveVideoOutputManager, managers.liveVideoOutputManager);
+        } else {
+            assert.equal(hooked, true);
+            assert.equal(methodReads[site], 0, `endSession/${site}.${prop}: skips stale method getter`);
+            assert.equal(methodCalls[site], 0, `endSession/${site}.${prop}: skips stale method call`);
         }
     }
 });
