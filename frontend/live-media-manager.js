@@ -6288,25 +6288,37 @@ class LiveVideoOutputManager {
 
     /** Hides and clears the JPEG avatar frame image, if one was created. */
     hideAvatarFrame() {
-        videoOutputHideFrameCounts.set(this, (videoOutputHideFrameCounts.get(this) || 0) + 1);
+        const hideGen = (videoOutputHideFrameCounts.get(this) || 0) + 1;
+        videoOutputHideFrameCounts.set(this, hideGen);
         const frameBefore = videoOutputFrameCounts.get(this) || 0;
+        const resetBefore = videoOutputResetCounts.get(this) || 0;
+        const initBefore = videoOutputInitCounts.get(this) || 0;
+        const isHideSuperseded = () =>
+            (videoOutputFrameCounts.get(this) || 0) !== frameBefore ||
+            (videoOutputHideFrameCounts.get(this) || 0) !== hideGen ||
+            (videoOutputResetCounts.get(this) || 0) !== resetBefore ||
+            (videoOutputInitCounts.get(this) || 0) !== initBefore;
         const imgEl = getAvatarFrameElement();
-        if (!imgEl || (videoOutputFrameCounts.get(this) || 0) !== frameBefore) return;
+        if (!imgEl || isHideSuperseded()) return;
         try {
             const style = imgEl.style;
-            if (style && (videoOutputFrameCounts.get(this) || 0) === frameBefore) style.display = "none";
+            if (style && !isHideSuperseded()) style.display = "none";
         } catch (e) {
-            console.warn("hideAvatarFrame style warning:", e);
+            if (!isHideSuperseded()) {
+                console.warn("hideAvatarFrame style warning:", e);
+            }
         }
-        if ((videoOutputFrameCounts.get(this) || 0) !== frameBefore) return;
+        if (isHideSuperseded()) return;
         try {
             // Not `src = ""`, which resolves to the page URL and fires an image error event.
             const removeAttribute = imgEl.removeAttribute;
-            if (typeof removeAttribute === "function" && (videoOutputFrameCounts.get(this) || 0) === frameBefore) {
+            if (typeof removeAttribute === "function" && !isHideSuperseded()) {
                 removeAttribute.call(imgEl, "src");
             }
         } catch (e) {
-            console.warn("hideAvatarFrame removeAttribute warning:", e);
+            if (!isHideSuperseded()) {
+                console.warn("hideAvatarFrame removeAttribute warning:", e);
+            }
         }
     }
 
@@ -6578,7 +6590,12 @@ class LiveVideoOutputManager {
                 rollbackInit();
                 return;
             }
-            addErrorListener.call(mediaSource, 'error', e => console.error('MediaSource error', e));
+            addErrorListener.call(mediaSource, 'error', e => {
+                if (isStreamSuperseded()) return;
+                if (readTeardownField(() => this.mediaSource) !== mediaSource) return;
+                if (isStreamSuperseded()) return;
+                console.error('MediaSource error', e);
+            });
             if (isStreamSuperseded()) {
                 rollbackInit();
                 return;
@@ -6788,10 +6805,12 @@ class LiveVideoOutputManager {
             videoOutputFrameCounts.set(this, frameGen);
             const resetBefore = videoOutputResetCounts.get(this) || 0;
             const initBefore = videoOutputInitCounts.get(this) || 0;
+            const hideBefore = videoOutputHideFrameCounts.get(this) || 0;
             const isFrameSuperseded = () =>
                 (videoOutputFrameCounts.get(this) || 0) !== frameGen ||
                 (videoOutputResetCounts.get(this) || 0) !== resetBefore ||
-                (videoOutputInitCounts.get(this) || 0) !== initBefore;
+                (videoOutputInitCounts.get(this) || 0) !== initBefore ||
+                (videoOutputHideFrameCounts.get(this) || 0) !== hideBefore;
 
             let imgEl = getAvatarFrameElement();
             if (isFrameSuperseded()) return;
@@ -6803,6 +6822,7 @@ class LiveVideoOutputManager {
                 try {
                     parentElement = video.parentElement;
                 } catch (e) {
+                    if (isFrameSuperseded()) return;
                     console.warn("playVideoChunk video parentElement warning:", e);
                 }
                 if (isFrameSuperseded()) return;
@@ -6819,6 +6839,7 @@ class LiveVideoOutputManager {
                         appendChild = candidate;
                     }
                 } catch (e) {
+                    if (isFrameSuperseded()) return;
                     console.warn("playVideoChunk image append warning:", e);
                 }
                 if (isFrameSuperseded()) return;
@@ -6878,6 +6899,7 @@ class LiveVideoOutputManager {
                     const style = video.style;
                     if (style && !isFrameSuperseded()) style.display = "none";
                 } catch (e) {
+                    if (isFrameSuperseded()) return;
                     console.warn("playVideoChunk video style warning:", e);
                 }
                 if (isFrameSuperseded()) return;
@@ -6888,12 +6910,14 @@ class LiveVideoOutputManager {
                     const style = imgStyleRead ? imgStyle : imgEl.style;
                     if (style && !isFrameSuperseded()) style.display = "block";
                 } catch (e) {
+                    if (isFrameSuperseded()) return;
                     console.warn("playVideoChunk image style warning:", e);
                 }
                 if (isFrameSuperseded()) return;
                 try {
                     imgEl.src = `data:${frameMime};base64,${trimmedChunk}`;
                 } catch (e) {
+                    if (isFrameSuperseded()) return;
                     console.warn("playVideoChunk image src warning:", e);
                 }
             }
@@ -6929,7 +6953,9 @@ class LiveVideoOutputManager {
                 }
             }
         } catch (error) {
-            console.warn("Error recording video chunk:", error);
+            if (!isRecordSuperseded()) {
+                console.warn("Error recording video chunk:", error);
+            }
         }
         if (isSuperseded()) return;
         if (this.playbackFailed || isSuperseded()) return;
@@ -8555,6 +8581,10 @@ class G3RtcWebRtcManager {
             const finish = () => {
                 if (settled) return;
                 settled = true;
+                const finishCloseCount = g3RtcCloseCounts.get(this) || 0;
+                const isFinishSuperseded = () =>
+                    (g3RtcCloseCounts.get(this) || 0) !== finishCloseCount ||
+                    (g3RtcInitiateCounts.get(this) || 0) !== initiateCount;
                 const activeTimer = timer;
                 timer = null;
                 if (activeTimer !== null && activeTimer !== undefined) {
@@ -8573,7 +8603,9 @@ class G3RtcWebRtcManager {
                             remove.call(sendersDropped, finish);
                         }
                     } catch (error) {
-                        console.warn("[WebRTC] Error removing sender-dropped listener:", error);
+                        if (!isFinishSuperseded()) {
+                            console.warn("[WebRTC] Error removing sender-dropped listener:", error);
+                        }
                     }
                 }
                 try {
@@ -8582,7 +8614,9 @@ class G3RtcWebRtcManager {
                         removeEventListener.call(pc, "icegatheringstatechange", checkState);
                     }
                 } catch (error) {
-                    console.warn("[WebRTC] Error removing icegatheringstatechange listener:", error);
+                    if (!isFinishSuperseded()) {
+                        console.warn("[WebRTC] Error removing icegatheringstatechange listener:", error);
+                    }
                 } finally {
                     resolve();
                 }
@@ -8595,7 +8629,9 @@ class G3RtcWebRtcManager {
                 }
                 addEventListener.call(pc, "icegatheringstatechange", checkState);
             } catch (error) {
-                console.warn("[WebRTC] Error listening for icegatheringstatechange:", error);
+                if (!isClosedOrCompleted()) {
+                    console.warn("[WebRTC] Error listening for icegatheringstatechange:", error);
+                }
                 resolve();
                 return;
             }
@@ -8607,7 +8643,9 @@ class G3RtcWebRtcManager {
             try {
                 timer = setTimeout(finish, effectiveTimeoutMs);
             } catch (error) {
-                console.warn("[WebRTC] Error scheduling ICE gathering timeout:", error);
+                if (!isClosedOrCompleted()) {
+                    console.warn("[WebRTC] Error scheduling ICE gathering timeout:", error);
+                }
                 finish();
                 return;
             }
@@ -8649,7 +8687,9 @@ class G3RtcWebRtcManager {
                                 remove.call(onSendersDropped, finish);
                             }
                         } catch (error) {
-                            console.warn("[WebRTC] Error removing sender-dropped listener:", error);
+                            if (!isClosed()) {
+                                console.warn("[WebRTC] Error removing sender-dropped listener:", error);
+                            }
                         }
                     } else {
                         registeredSendersDropped = onSendersDropped;
@@ -8659,7 +8699,10 @@ class G3RtcWebRtcManager {
                     }
                 }
             } catch (error) {
-                console.warn("[WebRTC] Error registering sender-dropped listener:", error);
+                const closedOrCompleted = isClosedOrCompleted();
+                if (!closedOrCompleted) {
+                    console.warn("[WebRTC] Error registering sender-dropped listener:", error);
+                }
                 if (addCalled && sendersDroppedCandidate && !registeredSendersDropped) {
                     if (settled) {
                         try {
@@ -8668,13 +8711,15 @@ class G3RtcWebRtcManager {
                                 remove.call(sendersDroppedCandidate, finish);
                             }
                         } catch (removeError) {
-                            console.warn("[WebRTC] Error removing sender-dropped listener:", removeError);
+                            if (!isClosed()) {
+                                console.warn("[WebRTC] Error removing sender-dropped listener:", removeError);
+                            }
                         }
-                    } else if (isClosedOrCompleted()) {
+                    } else if (closedOrCompleted) {
                         registeredSendersDropped = sendersDroppedCandidate;
                         finish();
                     }
-                } else if (!settled && isClosedOrCompleted()) {
+                } else if (!settled && closedOrCompleted) {
                     finish();
                 }
             }
@@ -8712,6 +8757,7 @@ class G3RtcWebRtcManager {
                     G3RtcWebRtcManager._getElementById("video_player")
                 );
         } catch (error) {
+            if (!isSessionOwned() || readTeardownField(() => this.pc) !== pc || !isSessionOwned()) return;
             console.warn("[WebRTC] Error looking up video_player:", error);
         }
         /** @type {MediaStream | null} */
@@ -8720,6 +8766,7 @@ class G3RtcWebRtcManager {
             try {
                 remoteStream = this.remoteStream;
             } catch (error) {
+                if (!isSessionOwned() || readTeardownField(() => this.pc) !== pc || !isSessionOwned()) return;
                 console.warn("[WebRTC] Error reading remoteStream:", error);
             }
         }
@@ -8735,6 +8782,7 @@ class G3RtcWebRtcManager {
                     removeAttribute.call(videoEl, "src");
                 }
             } catch (error) {
+                if (!isSessionOwned() || readTeardownField(() => this.pc) !== pc || !isSessionOwned()) return;
                 console.warn("[WebRTC] Error removing video src attribute:", error);
             }
             if (!isSessionOwned() || this.pc !== pc || !isSessionOwned()) return;
@@ -8743,6 +8791,7 @@ class G3RtcWebRtcManager {
                 videoEl.srcObject = remoteStream;
                 attachedStream = true;
             } catch (error) {
+                if (!isSessionOwned() || readTeardownField(() => this.pc) !== pc || !isSessionOwned()) return;
                 console.warn("[WebRTC] Error setting video srcObject:", error);
             }
             if (!isSessionOwned() || this.pc !== pc || !isSessionOwned()) return;

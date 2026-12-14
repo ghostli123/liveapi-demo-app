@@ -55813,3 +55813,511 @@ test("LiveAudioOutputManager and MicLevelMeter.start() onFrame() gate stale catc
         assert.equal(closeCalls4, 1, "onFrame owned runTick() throw closes context once");
     }
 });
+
+test("G3RtcWebRtcManager completeSession/waitForIceGathering and LiveVideoOutputManager initMediaSource/playVideoChunk/hideAvatarFrame gate stale catch and listener logs on lifecycle ownership", async () => {
+    // 1. G3RtcWebRtcManager.completeSession(): video_player, remoteStream, removeAttribute, and srcObject catches.
+    {
+        const makePc = () => ({
+            setRemoteDescription: async () => {},
+            connectionState: "connected",
+            getStats: async () => new Map(),
+            close() {},
+            getSenders: () => [],
+        });
+
+        for (const site of ["videoPlayerElement", "remoteStream", "removeAttribute", "srcObject"]) {
+            for (const supersedeMode of ["close", "swapPc", "none"]) {
+                const warns = [];
+                const { G3RtcWebRtcManager } = loadScript("live-media-manager.js", ["G3RtcWebRtcManager"], {
+                    console: { log() {}, warn: (...args) => warns.push(String(args[0])), error() {} },
+                    setInterval: () => 1,
+                    clearInterval() {},
+                    setTimeout: () => 2,
+                    clearTimeout() {},
+                });
+                const rtc = new G3RtcWebRtcManager(null);
+                const pc = makePc();
+                rtc.pc = pc;
+                const videoEl = {
+                    removeAttribute() {},
+                    srcObject: null,
+                    play() {
+                        return Promise.resolve();
+                    },
+                };
+                const stream = { id: "s1" };
+                const triggerSupersede = () => {
+                    if (supersedeMode === "close") rtc.close();
+                    else if (supersedeMode === "swapPc") rtc.pc = makePc();
+                };
+
+                if (site === "videoPlayerElement") {
+                    Object.defineProperty(rtc, "videoPlayerElement", {
+                        configurable: true,
+                        get() {
+                            triggerSupersede();
+                            throw new Error("videoPlayerElement boom");
+                        },
+                    });
+                } else {
+                    rtc.videoPlayerElement = videoEl;
+                }
+
+                if (site === "remoteStream") {
+                    Object.defineProperty(rtc, "remoteStream", {
+                        configurable: true,
+                        get() {
+                            triggerSupersede();
+                            throw new Error("remoteStream boom");
+                        },
+                    });
+                } else {
+                    rtc.remoteStream = stream;
+                }
+
+                if (site === "removeAttribute") {
+                    videoEl.removeAttribute = () => {
+                        triggerSupersede();
+                        throw new Error("removeAttribute boom");
+                    };
+                }
+
+                if (site === "srcObject") {
+                    Object.defineProperty(videoEl, "srcObject", {
+                        configurable: true,
+                        get() {
+                            return null;
+                        },
+                        set() {
+                            triggerSupersede();
+                            throw new Error("srcObject boom");
+                        },
+                    });
+                }
+
+                await rtc.completeSession("v=0\r\n");
+                if (supersedeMode === "none") {
+                    assert.equal(warns.length, 1, `completeSession active ${site} throw logs warning`);
+                } else {
+                    assert.deepEqual(warns, [], `completeSession superseded (${supersedeMode}) ${site} suppresses warning`);
+                }
+                rtc.close();
+            }
+        }
+    }
+
+    // 2. G3RtcWebRtcManager.waitForIceGathering(): addEventListener, setTimeout, onSendersDropped, and finish() catches.
+    {
+        // 2a. addEventListener throws after close() -> 0 warnings; active throw -> warns.
+        for (const closeInside of [true, false]) {
+            const warns = [];
+            const { G3RtcWebRtcManager } = loadScript("live-media-manager.js", ["G3RtcWebRtcManager"], {
+                console: { log() {}, warn: (...args) => warns.push(String(args[0])), error() {} },
+            });
+            const rtc = new G3RtcWebRtcManager(null);
+            rtc.pc = {
+                iceGatheringState: "gathering",
+                addEventListener() {
+                    if (closeInside) rtc.close();
+                    throw new Error("addEventListener boom");
+                },
+                removeEventListener() {},
+                close() {},
+                getSenders: () => [],
+            };
+            await rtc.waitForIceGathering(100);
+            if (closeInside) {
+                assert.deepEqual(warns, [], "waitForIceGathering addEventListener superseded suppresses warning");
+            } else {
+                assert.ok(warns.some((w) => w.includes("Error listening for icegatheringstatechange:")));
+            }
+        }
+
+        // 2b. setTimeout throws after close() -> 0 warnings; active throw -> warns.
+        for (const closeInside of [true, false]) {
+            const warns = [];
+            let rtc;
+            const { G3RtcWebRtcManager } = loadScript("live-media-manager.js", ["G3RtcWebRtcManager"], {
+                console: { log() {}, warn: (...args) => warns.push(String(args[0])), error() {} },
+                setTimeout() {
+                    if (closeInside) rtc.close();
+                    throw new Error("setTimeout boom");
+                },
+                clearTimeout() {},
+            });
+            rtc = new G3RtcWebRtcManager(null);
+            rtc.pc = {
+                iceGatheringState: "gathering",
+                addEventListener() {},
+                removeEventListener() {},
+                close() {},
+                getSenders: () => [],
+            };
+            await rtc.waitForIceGathering(100);
+            if (closeInside) {
+                assert.deepEqual(warns, [], "waitForIceGathering setTimeout superseded suppresses warning");
+            } else {
+                assert.ok(warns.some((w) => w.includes("Error scheduling ICE gathering timeout:")));
+            }
+        }
+
+        // 2c. onSendersDropped getter/add throws after close() -> 0 warnings; active throw -> warns.
+        for (const closeInside of [true, false]) {
+            const warns = [];
+            const timers = new Map();
+            let nextId = 1;
+            let stateListener = null;
+            const { G3RtcWebRtcManager } = loadScript("live-media-manager.js", ["G3RtcWebRtcManager"], {
+                console: { log() {}, warn: (...args) => warns.push(String(args[0])), error() {} },
+                setTimeout(fn) {
+                    const id = nextId++;
+                    timers.set(id, fn);
+                    return id;
+                },
+                clearTimeout(id) {
+                    timers.delete(id);
+                },
+            });
+            const rtc = new G3RtcWebRtcManager(null);
+            rtc.pc = {
+                iceGatheringState: "gathering",
+                addEventListener(_type, fn) {
+                    stateListener = fn;
+                },
+                removeEventListener() {},
+                close() {},
+                getSenders: () => [],
+            };
+            let tripped = false;
+            const fallbackSet = new Set();
+            Object.defineProperty(rtc, "onSendersDropped", {
+                configurable: true,
+                get() {
+                    if (!tripped) {
+                        tripped = true;
+                        if (closeInside) rtc.close();
+                        throw new Error("onSendersDropped boom");
+                    }
+                    return fallbackSet;
+                },
+            });
+            const p = rtc.waitForIceGathering(100);
+            if (!closeInside) {
+                rtc.pc.iceGatheringState = "complete";
+                stateListener();
+            }
+            await p;
+            if (closeInside) {
+                assert.deepEqual(warns, [], "waitForIceGathering onSendersDropped superseded suppresses warning");
+            } else {
+                assert.ok(warns.some((w) => w.includes("Error registering sender-dropped listener:")));
+            }
+        }
+
+        // 2d. onSendersDropped.add() closes (settling) and its delete() throws -> 0 warnings;
+        //     finish() delete/removeEventListener re-entrant close() -> 0 warnings.
+        {
+            const warns = [];
+            const { G3RtcWebRtcManager } = loadScript("live-media-manager.js", ["G3RtcWebRtcManager"], {
+                console: { log() {}, warn: (...args) => warns.push(String(args[0])), error() {} },
+                setTimeout: () => 1,
+                clearTimeout() {},
+            });
+            const rtc = new G3RtcWebRtcManager(null);
+            rtc.pc = {
+                iceGatheringState: "gathering",
+                addEventListener() {},
+                removeEventListener() {},
+                close() {},
+                getSenders: () => [],
+            };
+            rtc.onSendersDropped = {
+                add(fn) {
+                    rtc.close();
+                    fn();
+                },
+                delete() {
+                    throw new Error("delete after close boom");
+                },
+                forEach() {},
+                clear() {},
+            };
+            await rtc.waitForIceGathering(100);
+            assert.deepEqual(warns, [], "waitForIceGathering settled-during-add delete after close suppresses warning");
+
+            const warns2 = [];
+            let stateListener = null;
+            const { G3RtcWebRtcManager: Rtc2 } = loadScript("live-media-manager.js", ["G3RtcWebRtcManager"], {
+                console: { log() {}, warn: (...args) => warns2.push(String(args[0])), error() {} },
+                setTimeout: () => 1,
+                clearTimeout() {},
+            });
+            const rtc2 = new Rtc2(null);
+            rtc2.pc = {
+                iceGatheringState: "gathering",
+                addEventListener(_type, fn) {
+                    stateListener = fn;
+                },
+                removeEventListener() {
+                    rtc2.close();
+                    throw new Error("removeEventListener after re-entrant close boom");
+                },
+                close() {},
+                getSenders: () => [],
+            };
+            rtc2.onSendersDropped = {
+                add() {},
+                delete() {
+                    rtc2.close();
+                    throw new Error("delete after re-entrant close boom");
+                },
+                forEach() {},
+                clear() {},
+            };
+            const p2 = rtc2.waitForIceGathering(100);
+            rtc2.pc.iceGatheringState = "complete";
+            stateListener();
+            await p2;
+            assert.deepEqual(warns2, [], "waitForIceGathering finish() re-entrant close suppresses both cleanup warnings");
+        }
+    }
+
+    // 3. LiveVideoOutputManager.initMediaSource() MediaSource 'error' listener gates on lifecycle ownership.
+    {
+        for (const mode of ["resetPlayer", "reinit", "failPlayback", "swapMediaSource", "active"]) {
+            const errors = [];
+            const errorHandlers = [];
+            class FakeMediaSource {
+                constructor() {
+                    this.readyState = "closed";
+                }
+                addEventListener(type, fn) {
+                    if (type === "error") errorHandlers.push(fn);
+                }
+                static isTypeSupported() {
+                    return true;
+                }
+            }
+            const video = {
+                style: {},
+                addEventListener() {},
+                play() {
+                    return Promise.resolve();
+                },
+                removeAttribute() {},
+                load() {},
+                pause() {},
+                getAttribute: () => "blob:1",
+            };
+            let urlNum = 0;
+            const fakeUrl = { createObjectURL: () => `blob:${++urlNum}`, revokeObjectURL() {} };
+            const { LiveVideoOutputManager } = loadScript("live-media-manager.js", ["LiveVideoOutputManager"], {
+                window: { MediaSource: FakeMediaSource, URL: fakeUrl },
+                document: { getElementById: (id) => (id === "video_player" ? video : null) },
+                MediaSource: FakeMediaSource,
+                URL: fakeUrl,
+                console: { error: (...args) => errors.push(String(args[0])), warn() {}, log() {} },
+            });
+            const mgr = new LiveVideoOutputManager();
+            mgr.initMediaSource();
+            const firstErrorHandler = errorHandlers[0];
+            if (mode === "resetPlayer") mgr.resetPlayer();
+            else if (mode === "reinit") mgr.initMediaSource();
+            else if (mode === "failPlayback") mgr.failPlayback("failed", "msg");
+            else if (mode === "swapMediaSource") mgr.mediaSource = null;
+
+            errors.length = 0;
+            firstErrorHandler(new Error("mse boom"));
+            if (mode === "active") {
+                assert.deepEqual(errors, ["MediaSource error"], "active MediaSource error listener still logs");
+            } else {
+                assert.deepEqual(errors, [], `stale MediaSource error listener after ${mode} suppresses error log`);
+            }
+        }
+    }
+
+    // 4. LiveVideoOutputManager.playVideoChunk(): JPEG DOM catches and MSE recording catch.
+    {
+        const b64 = Buffer.from([1, 2, 3, 4]).toString("base64");
+        for (const site of ["parentElement", "appendChild", "videoStyle", "imgStyle", "imgSrc"]) {
+            for (const supersede of ["resetPlayer", "hideAvatarFrame", "none"]) {
+                const warns = [];
+                let mgr;
+                const trigger = () => {
+                    if (supersede === "resetPlayer") mgr.resetPlayer();
+                    else if (supersede === "hideAvatarFrame") mgr.hideAvatarFrame();
+                };
+                const parent = {};
+                if (site === "appendChild") {
+                    Object.defineProperty(parent, "appendChild", {
+                        configurable: true,
+                        get() {
+                            trigger();
+                            throw new Error("appendChild getter boom");
+                        },
+                    });
+                } else {
+                    parent.appendChild = () => {};
+                }
+                const video = {
+                    style: {},
+                    removeAttribute() {},
+                    getAttribute: () => null,
+                    pause() {},
+                    load() {},
+                };
+                if (site === "parentElement") {
+                    Object.defineProperty(video, "parentElement", {
+                        configurable: true,
+                        get() {
+                            trigger();
+                            throw new Error("parentElement boom");
+                        },
+                    });
+                } else {
+                    video.parentElement = parent;
+                }
+                if (site === "videoStyle") {
+                    let tripped = false;
+                    Object.defineProperty(video, "style", {
+                        configurable: true,
+                        get() {
+                            if (!tripped) {
+                                tripped = true;
+                                trigger();
+                                throw new Error("video style boom");
+                            }
+                            return {};
+                        },
+                    });
+                }
+                const img = { removeAttribute() {}, style: {} };
+                if (site === "imgStyle") {
+                    let tripped = false;
+                    Object.defineProperty(img, "style", {
+                        configurable: true,
+                        get() {
+                            if (!tripped) {
+                                tripped = true;
+                                trigger();
+                                throw new Error("img style boom");
+                            }
+                            return {};
+                        },
+                    });
+                }
+                if (site === "imgSrc") {
+                    Object.defineProperty(img, "src", {
+                        configurable: true,
+                        set() {
+                            trigger();
+                            throw new Error("img src boom");
+                        },
+                    });
+                }
+                const { LiveVideoOutputManager } = loadScript("live-media-manager.js", ["LiveVideoOutputManager"], {
+                    atob,
+                    document: {
+                        getElementById: (id) => {
+                            if (id === "video_player") return video;
+                            if (id === "avatar_frame_img") return site === "appendChild" ? null : img;
+                            return null;
+                        },
+                    },
+                    console: { warn: (...args) => warns.push(String(args[0])), error() {}, log() {} },
+                });
+                mgr = new LiveVideoOutputManager();
+                mgr.playVideoChunk(b64, "image/jpeg");
+                if (supersede === "none") {
+                    assert.equal(warns.length, 1, `playVideoChunk active JPEG ${site} throw logs warning`);
+                } else {
+                    assert.deepEqual(warns, [], `playVideoChunk superseded (${supersede}) JPEG ${site} suppresses warning`);
+                }
+            }
+        }
+
+        // 4b. MSE recording catch: resetPlayer / clearRecordedChunks suppresses stale warning; active warns.
+        for (const supersede of ["resetPlayer", "clearRecordedChunks", "none"]) {
+            const warns = [];
+            const { LiveVideoOutputManager } = loadScript("live-media-manager.js", ["LiveVideoOutputManager"], {
+                atob,
+                document: { getElementById: () => null },
+                console: { warn: (...args) => warns.push(String(args[0])), error() {}, log() {} },
+            });
+            const mgr = new LiveVideoOutputManager();
+            mgr.playbackFailed = true;
+            Object.defineProperty(mgr, "recordingEnabled", {
+                configurable: true,
+                get() {
+                    if (supersede === "resetPlayer") mgr.resetPlayer();
+                    else if (supersede === "clearRecordedChunks") mgr.clearRecordedChunks();
+                    throw new Error("recordingEnabled boom");
+                },
+            });
+            mgr.playVideoChunk(b64, "video/mp4");
+            if (supersede === "none") {
+                assert.deepEqual(warns, ["Error recording video chunk:"], "active recording catch logs warning");
+            } else {
+                assert.deepEqual(warns, [], `superseded (${supersede}) recording catch suppresses warning`);
+            }
+        }
+    }
+
+    // 5. LiveVideoOutputManager.hideAvatarFrame(): imgEl.style and imgEl.removeAttribute catches.
+    {
+        const b64 = Buffer.from([1, 2]).toString("base64");
+        for (const site of ["style", "removeAttribute"]) {
+            for (const supersede of ["newFrame", "reentrantHide", "resetPlayer", "none"]) {
+                const warns = [];
+                let mgr;
+                let tripped = false;
+                const trigger = () => {
+                    if (supersede === "newFrame") mgr.playVideoChunk(b64, "image/jpeg");
+                    else if (supersede === "reentrantHide") mgr.hideAvatarFrame();
+                    else if (supersede === "resetPlayer") mgr.resetPlayer();
+                };
+                const img = {
+                    style: {},
+                    removeAttribute() {},
+                };
+                if (site === "style") {
+                    Object.defineProperty(img, "style", {
+                        configurable: true,
+                        get() {
+                            if (!tripped) {
+                                tripped = true;
+                                trigger();
+                                throw new Error("img style boom");
+                            }
+                            return {};
+                        },
+                    });
+                }
+                if (site === "removeAttribute") {
+                    Object.defineProperty(img, "removeAttribute", {
+                        configurable: true,
+                        get() {
+                            if (!tripped) {
+                                tripped = true;
+                                trigger();
+                                throw new Error("img removeAttribute boom");
+                            }
+                            return () => {};
+                        },
+                    });
+                }
+                const { LiveVideoOutputManager } = loadScript("live-media-manager.js", ["LiveVideoOutputManager"], {
+                    document: { getElementById: (id) => (id === "avatar_frame_img" ? img : null) },
+                    console: { warn: (...args) => warns.push(String(args[0])), error() {}, log() {} },
+                });
+                mgr = new LiveVideoOutputManager();
+                mgr.hideAvatarFrame();
+                if (supersede === "none") {
+                    assert.equal(warns.length, 1, `hideAvatarFrame active ${site} throw logs warning`);
+                } else {
+                    assert.deepEqual(warns, [], `hideAvatarFrame superseded (${supersede}) ${site} suppresses warning`);
+                }
+            }
+        }
+    }
+});
