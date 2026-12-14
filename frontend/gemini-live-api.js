@@ -4424,8 +4424,16 @@ class GeminiLiveAPI {
         if (isSyncSuperseded()) return;
         const hasActivity = typeof lastActivityAt === "number" && Number.isFinite(lastActivityAt);
         if (!hasActivity) {
-            this.noteActivity();
+            const activityNoteBefore = getApiCounter(activityNoteCounts, this);
+            const noteActivity = this.noteActivity;
             if (isSyncSuperseded()) return;
+            if (getApiCounter(activityNoteCounts, this) === activityNoteBefore) {
+                if (typeof noteActivity !== "function") {
+                    throw new TypeError("noteActivity is not a function");
+                }
+                noteActivity.call(this);
+                if (isSyncSuperseded()) return;
+            }
         }
         const idleTimeoutMs = this.idleTimeoutMs;
         if (isSyncSuperseded()) return;
@@ -5275,9 +5283,21 @@ class GeminiLiveAPI {
                 let resumable = false;
                 if (code === 1001 && wasSetUp) {
                     try {
-                        if (this.canResume()) {
+                        const autoResumeBefore = getApiCounter(autoResumeAttemptCounts, this);
+                        const canResume = this.canResume;
+                        if (isCloseSuperseded()) return;
+                        if (typeof canResume === "function" && canResume.call(this)) {
                             if (isCloseSuperseded()) return;
-                            resumable = Boolean(this.takeAutoResume());
+                            if (getApiCounter(autoResumeAttemptCounts, this) === autoResumeBefore) {
+                                const takeAutoResume = this.takeAutoResume;
+                                if (isCloseSuperseded()) return;
+                                if (
+                                    typeof takeAutoResume === "function" &&
+                                    getApiCounter(autoResumeAttemptCounts, this) === autoResumeBefore
+                                ) {
+                                    resumable = Boolean(takeAutoResume.call(this));
+                                }
+                            }
                         }
                     } catch {
                         resumable = false;
@@ -6057,12 +6077,46 @@ class GeminiLiveAPI {
      * @param {boolean} [enableS2ST]
      */
     _buildGenerationConfig(responseModalities, enableS2ST) {
-        const modalities =
-            responseModalities === undefined
-                ? this._responseModalities()
-                : isSafeArray(responseModalities)
-                    ? safeArrayItems(responseModalities)
-                    : [];
+        const teardownBefore = getApiCounter(sessionTeardownCounts, this);
+        const disconnectBefore = getApiCounter(disconnectCounts, this);
+        const startBefore = getApiCounter(sessionStartCounts, this);
+        const setupWsBefore = getApiCounter(setupWsAttemptCounts, this);
+        const wsCloseBefore = getApiCounter(wsCloseCounts, this);
+        const isSuperseded = () =>
+            getApiCounter(sessionTeardownCounts, this) !== teardownBefore ||
+            getApiCounter(disconnectCounts, this) !== disconnectBefore ||
+            getApiCounter(sessionStartCounts, this) !== startBefore ||
+            getApiCounter(setupWsAttemptCounts, this) !== setupWsBefore ||
+            getApiCounter(wsCloseCounts, this) !== wsCloseBefore;
+        let modalities;
+        if (responseModalities === undefined) {
+            const readModalities = this._responseModalities;
+            if (isSuperseded()) {
+                return {
+                    response_modalities: [],
+                    speech_config: {
+                        voice_config: { prebuilt_voice_config: { voice_name: "" } },
+                        language_code: "",
+                    },
+                };
+            }
+            if (typeof readModalities !== "function") {
+                throw new TypeError("_responseModalities is not a function");
+            }
+            const resolved = readModalities.call(this);
+            if (isSuperseded()) {
+                return {
+                    response_modalities: [],
+                    speech_config: {
+                        voice_config: { prebuilt_voice_config: { voice_name: "" } },
+                        language_code: "",
+                    },
+                };
+            }
+            modalities = isSafeArray(resolved) ? safeArrayItems(resolved) : [];
+        } else {
+            modalities = isSafeArray(responseModalities) ? safeArrayItems(responseModalities) : [];
+        }
         const s2stEnabled = enableS2ST === undefined ? Boolean(this.enableS2ST) : Boolean(enableS2ST);
         const customVoiceSample = normalizeTrimmedString(this.customVoiceSample);
         const voiceConfig = customVoiceSample
@@ -6095,12 +6149,34 @@ class GeminiLiveAPI {
      * @param {string[]} [responseModalities]
      */
     _buildAvatarConfig(responseModalities) {
-        const modalities =
-            responseModalities === undefined
-                ? this._responseModalities()
-                : isSafeArray(responseModalities)
-                    ? safeArrayItems(responseModalities)
-                    : [];
+        const teardownBefore = getApiCounter(sessionTeardownCounts, this);
+        const disconnectBefore = getApiCounter(disconnectCounts, this);
+        const startBefore = getApiCounter(sessionStartCounts, this);
+        const setupWsBefore = getApiCounter(setupWsAttemptCounts, this);
+        const wsCloseBefore = getApiCounter(wsCloseCounts, this);
+        const isSuperseded = () =>
+            getApiCounter(sessionTeardownCounts, this) !== teardownBefore ||
+            getApiCounter(disconnectCounts, this) !== disconnectBefore ||
+            getApiCounter(sessionStartCounts, this) !== startBefore ||
+            getApiCounter(setupWsAttemptCounts, this) !== setupWsBefore ||
+            getApiCounter(wsCloseCounts, this) !== wsCloseBefore;
+        let modalities;
+        if (responseModalities === undefined) {
+            const readModalities = this._responseModalities;
+            if (isSuperseded()) {
+                return null;
+            }
+            if (typeof readModalities !== "function") {
+                throw new TypeError("_responseModalities is not a function");
+            }
+            const resolved = readModalities.call(this);
+            if (isSuperseded()) {
+                return null;
+            }
+            modalities = isSafeArray(resolved) ? safeArrayItems(resolved) : [];
+        } else {
+            modalities = isSafeArray(responseModalities) ? safeArrayItems(responseModalities) : [];
+        }
         if (!modalities.includes("VIDEO")) {
             return null;
         }
@@ -6147,19 +6223,41 @@ class GeminiLiveAPI {
     }
 
     _buildToolsConfig() {
+        const teardownBefore = getApiCounter(sessionTeardownCounts, this);
+        const disconnectBefore = getApiCounter(disconnectCounts, this);
+        const startBefore = getApiCounter(sessionStartCounts, this);
+        const setupWsBefore = getApiCounter(setupWsAttemptCounts, this);
+        const wsCloseBefore = getApiCounter(wsCloseCounts, this);
+        const isSuperseded = () =>
+            getApiCounter(sessionTeardownCounts, this) !== teardownBefore ||
+            getApiCounter(disconnectCounts, this) !== disconnectBefore ||
+            getApiCounter(sessionStartCounts, this) !== startBefore ||
+            getApiCounter(setupWsAttemptCounts, this) !== setupWsBefore ||
+            getApiCounter(wsCloseCounts, this) !== wsCloseBefore;
         /** @type {Object[] | null} */
         let fcDef = null;
 
         if (this.googleSearchEnabled) {
+            if (isSuperseded()) return null;
             fcDef = [{ googleSearch: {} }];
+        } else if (isSuperseded()) {
+            return null;
         }
 
-        const declarations = this._functionDeclarations();
+        const readDeclarations = this._functionDeclarations;
+        if (isSuperseded()) return null;
+        if (typeof readDeclarations !== "function") {
+            throw new TypeError("_functionDeclarations is not a function");
+        }
+        const rawDeclarations = readDeclarations.call(this);
+        if (isSuperseded()) return null;
+        const declarations = isSafeArray(rawDeclarations) ? safeArrayItems(rawDeclarations) : [];
         if (declarations.length) {
             // `behavior` belongs to each FunctionDeclaration, not the Tool.
             // BLOCKING is the default, so it is only sent for NON_BLOCKING.
             let functionDeclarations = declarations;
             if (this.toolBehavior === "NON_BLOCKING") {
+                if (isSuperseded()) return null;
                 functionDeclarations = [];
                 for (const d of declarations) {
                     try {
@@ -6168,6 +6266,8 @@ class GeminiLiveAPI {
                         // Skip declarations with throwing enumerable property getters.
                     }
                 }
+            } else if (isSuperseded()) {
+                return null;
             }
             if (functionDeclarations.length) {
                 if (!fcDef) {
@@ -6437,7 +6537,20 @@ class GeminiLiveAPI {
      * @returns {boolean} Whether it was sent; see sendRealtimeInputMessage().
      */
     sendAudioMessage(base64PCM) {
-        return this.sendRealtimeInputMessage(base64PCM, "audio/pcm;rate=16000");
+        const teardownBefore = getApiCounter(sessionTeardownCounts, this);
+        const disconnectBefore = getApiCounter(disconnectCounts, this);
+        const startBefore = getApiCounter(sessionStartCounts, this);
+        const setupWsBefore = getApiCounter(setupWsAttemptCounts, this);
+        const wsCloseBefore = getApiCounter(wsCloseCounts, this);
+        const isSuperseded = () =>
+            getApiCounter(sessionTeardownCounts, this) !== teardownBefore ||
+            getApiCounter(disconnectCounts, this) !== disconnectBefore ||
+            getApiCounter(sessionStartCounts, this) !== startBefore ||
+            getApiCounter(setupWsAttemptCounts, this) !== setupWsBefore ||
+            getApiCounter(wsCloseCounts, this) !== wsCloseBefore;
+        const sendRealtimeInput = this.sendRealtimeInputMessage;
+        if (typeof sendRealtimeInput !== "function" || isSuperseded()) return false;
+        return Boolean(sendRealtimeInput.call(this, base64PCM, "audio/pcm;rate=16000"));
     }
 
     /**
@@ -6447,7 +6560,20 @@ class GeminiLiveAPI {
      * @returns {boolean} Whether it was sent; see sendRealtimeInputMessage().
      */
     sendImageMessage(base64Image, mimeType = "image/jpeg") {
-        return this.sendRealtimeInputMessage(base64Image, mimeType, true);
+        const teardownBefore = getApiCounter(sessionTeardownCounts, this);
+        const disconnectBefore = getApiCounter(disconnectCounts, this);
+        const startBefore = getApiCounter(sessionStartCounts, this);
+        const setupWsBefore = getApiCounter(setupWsAttemptCounts, this);
+        const wsCloseBefore = getApiCounter(wsCloseCounts, this);
+        const isSuperseded = () =>
+            getApiCounter(sessionTeardownCounts, this) !== teardownBefore ||
+            getApiCounter(disconnectCounts, this) !== disconnectBefore ||
+            getApiCounter(sessionStartCounts, this) !== startBefore ||
+            getApiCounter(setupWsAttemptCounts, this) !== setupWsBefore ||
+            getApiCounter(wsCloseCounts, this) !== wsCloseBefore;
+        const sendRealtimeInput = this.sendRealtimeInputMessage;
+        if (typeof sendRealtimeInput !== "function" || isSuperseded()) return false;
+        return Boolean(sendRealtimeInput.call(this, base64Image, mimeType, true));
     }
 
     /**
@@ -6595,6 +6721,7 @@ class GeminiLiveAPI {
      * @returns {Promise<Object>}
      */
     async fetchJson(url, data, signal) {
+        const abortedBeforeSerialize = isSignalAborted(signal);
         let body;
         try {
             body = JSON.stringify(data);
@@ -6625,6 +6752,9 @@ class GeminiLiveAPI {
                 serializationError: true,
             });
         }
+        if (!abortedBeforeSerialize && isSignalAborted(signal)) {
+            throw signalAbortError(signal);
+        }
         const response = await fetch(url, {
             method: "POST",
             headers: {
@@ -6647,6 +6777,9 @@ class GeminiLiveAPI {
             // Not JSON; fall through to the status check.
         }
         if (!response.ok) {
+            if (isSignalAborted(signal)) {
+                throw signalAbortError(signal);
+            }
             const status = response.status;
             const detail = httpErrorDetail(receivedData, response.statusText);
             throw Object.assign(
@@ -6654,16 +6787,36 @@ class GeminiLiveAPI {
                 { status }
             );
         }
+        if (isSignalAborted(signal)) {
+            throw signalAbortError(signal);
+        }
         // The backend answers every POST with a JSON object. Anything else
         // (e.g. a captive portal's HTML page) means the request never reached
         // it, so a "connect" must not be taken as a session the server created.
         if (!isNonArrayObject(receivedData)) {
             let contentType = "";
             try {
-                const rawType = response.headers?.get?.("Content-Type");
-                contentType = typeof rawType === "string" ? rawType.trim() : "";
-            } catch {
+                const headers = response.headers;
+                if (isSignalAborted(signal)) {
+                    throw signalAbortError(signal);
+                }
+                const getHeader = headers?.get;
+                if (isSignalAborted(signal)) {
+                    throw signalAbortError(signal);
+                }
+                if (typeof getHeader === "function") {
+                    const rawType = getHeader.call(headers, "Content-Type");
+                    if (isSignalAborted(signal)) {
+                        throw signalAbortError(signal);
+                    }
+                    contentType = typeof rawType === "string" ? rawType.trim() : "";
+                }
+            } catch (error) {
+                if (isSignalAborted(signal)) throw error;
                 // Custom fetch mocks may omit headers or throw on get().
+            }
+            if (isSignalAborted(signal)) {
+                throw signalAbortError(signal);
             }
             const type = contentType || "no content type";
             throw new Error(

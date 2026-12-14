@@ -28393,3 +28393,478 @@ test("postWithRetry(), sendPostRequest(), and fetchJson() re-check abort and cur
         );
     }
 });
+
+test("startIdleTimer(), webSocket.onclose, and _build*Config() re-check WeakMap ownership after method getters", () => {
+    // 1. startIdleTimer(): noteActivity getter triggering disconnect(), clearIdleTimer(),
+    //    nested startIdleTimer(), or nested noteActivity() must not invoke the stale function.
+    for (const action of ["disconnect", "clearIdleTimer", "startIdleTimer", "noteActivity"]) {
+        const armedTimers = [];
+        const { GeminiLiveAPI: API } = loadScript("gemini-live-api.js", ["GeminiLiveAPI"], {
+            WebSocket: FakeWebSocket,
+            performance: { now: () => 1000 },
+            setTimeout: (fn, ms) => {
+                const id = armedTimers.length + 1;
+                armedTimers.push({ id, fn, ms, cleared: false });
+                return id;
+            },
+            clearTimeout: (id) => {
+                const entry = armedTimers.find((t) => t.id === id);
+                if (entry) entry.cleared = true;
+            },
+            console: { log() {}, warn() {}, error() {} },
+        });
+        const api = new API("ws://x/ws", "/api/control", "/api/post_endpoint");
+        api.idleTimeoutMs = 5000;
+        let reentered = false;
+        let staleCalls = 0;
+        Object.defineProperty(api, "noteActivity", {
+            configurable: true,
+            get() {
+                if (!reentered) {
+                    reentered = true;
+                    api[action]();
+                    return () => {
+                        staleCalls++;
+                    };
+                }
+                return API.prototype.noteActivity;
+            },
+        });
+        api.startIdleTimer();
+        assert.equal(reentered, true, `startIdleTimer/${action}: reentered`);
+        assert.equal(staleCalls, 0, `startIdleTimer/${action}: stale noteActivity skipped`);
+        if (action === "disconnect" || action === "clearIdleTimer") {
+            assert.equal(armedTimers.length, 0, `startIdleTimer/${action}: no idle timer armed`);
+        } else {
+            assert.equal(armedTimers.length, 1, `startIdleTimer/${action}: exactly one timer armed`);
+            assert.equal(armedTimers[0].cleared, false, `startIdleTimer/${action}: active timer kept`);
+        }
+    }
+
+    // 1b. startIdleTimer() control: non-function noteActivity without supersession throws TypeError.
+    {
+        const { GeminiLiveAPI: API } = loadScript("gemini-live-api.js", ["GeminiLiveAPI"], {
+            WebSocket: FakeWebSocket,
+            setTimeout: () => 1,
+            clearTimeout: () => {},
+            console: { log() {}, warn() {}, error() {} },
+        });
+        const api = new API("ws://x/ws", "/api/control", "/api/post_endpoint");
+        api.idleTimeoutMs = 5000;
+        api.noteActivity = null;
+        assert.throws(() => api.startIdleTimer(), {
+            name: "TypeError",
+            message: /noteActivity is not a function/,
+        });
+    }
+
+    // 2. webSocket.onclose (code 1001): canResume and takeAutoResume getters triggering
+    //    disconnect() (or nested takeAutoResume() inside takeAutoResume getter) must skip
+    //    stale calls and not fire onReconnectNeeded or double-consume auto-resume budget.
+    for (const [prop, action] of [
+        ["canResume", "disconnect"],
+        ["takeAutoResume", "disconnect"],
+        ["takeAutoResume", "nestedTakeAutoResume"],
+    ]) {
+        let createdWs = null;
+        class CaptureWS extends FakeWebSocket {
+            constructor(url) {
+                super(url);
+                createdWs = this;
+            }
+        }
+        const { GeminiLiveAPI: API } = loadScript("gemini-live-api.js", ["GeminiLiveAPI"], {
+            WebSocket: CaptureWS,
+            performance: { now: () => 2000 },
+            setTimeout: () => 1,
+            clearTimeout: () => {},
+            setInterval: () => 2,
+            clearInterval: () => {},
+            console: { log() {}, warn() {}, error() {} },
+        });
+        const api = new API("ws://x/ws", "/api/control", "/api/post_endpoint");
+        api.sessionId = "s-1001";
+        api.setResumption(true, "h-1001");
+        api.latestResumptionHandle = "h-1001";
+        let reconnectCalls = 0;
+        const errors = [];
+        api.onReconnectNeeded = () => {
+            reconnectCalls++;
+        };
+        api.onErrorMessage = (msg) => {
+            errors.push(msg);
+        };
+        api.setupWebSocketToService();
+        api.isSetupComplete = true;
+
+        let reentered = false;
+        let staleCalls = 0;
+        Object.defineProperty(api, prop, {
+            configurable: true,
+            get() {
+                if (!reentered) {
+                    reentered = true;
+                    if (action === "disconnect") {
+                        api.disconnect();
+                    } else {
+                        api.takeAutoResume();
+                    }
+                    return () => {
+                        staleCalls++;
+                        return true;
+                    };
+                }
+                return API.prototype[prop];
+            },
+        });
+        createdWs.onclose({ code: 1001, reason: "restart" });
+        assert.equal(reentered, true, `onclose/${prop}/${action}: reentered`);
+        assert.equal(staleCalls, 0, `onclose/${prop}/${action}: stale ${prop} skipped`);
+        assert.equal(reconnectCalls, 0, `onclose/${prop}/${action}: no stale reconnect`);
+        if (action === "disconnect") {
+            assert.deepEqual(errors, [], `onclose/${prop}/${action}: no stale error after disconnect`);
+        } else {
+            assert.equal(api.autoResumeTimes.length, 1, `onclose/${prop}/${action}: budget consumed once`);
+            assert.equal(errors.length, 1, `onclose/${prop}/${action}: fell through to non-resumable error`);
+        }
+    }
+
+    // 2b. webSocket.onclose (code 1001) control: non-function canResume/takeAutoResume falls through
+    //     cleanly to non-resumable error reporting without throwing.
+    for (const prop of ["canResume", "takeAutoResume"]) {
+        let createdWs = null;
+        class CaptureWS extends FakeWebSocket {
+            constructor(url) {
+                super(url);
+                createdWs = this;
+            }
+        }
+        const { GeminiLiveAPI: API } = loadScript("gemini-live-api.js", ["GeminiLiveAPI"], {
+            WebSocket: CaptureWS,
+            performance: { now: () => 2000 },
+            setTimeout: () => 1,
+            clearTimeout: () => {},
+            setInterval: () => 2,
+            clearInterval: () => {},
+            console: { log() {}, warn() {}, error() {} },
+        });
+        const api = new API("ws://x/ws", "/api/control", "/api/post_endpoint");
+        api.sessionId = "s-1001-nf";
+        api.setResumption(true, "h-1001-nf");
+        api.latestResumptionHandle = "h-1001-nf";
+        const errors = [];
+        api.onErrorMessage = (msg) => errors.push(msg);
+        api.setupWebSocketToService();
+        api.isSetupComplete = true;
+        api[prop] = null;
+        assert.doesNotThrow(() => createdWs.onclose({ code: 1001, reason: "restart" }));
+        assert.equal(errors.length, 1, `onclose-ctrl/${prop}: reported close error`);
+    }
+
+    // 3. _buildGenerationConfig(), _buildAvatarConfig(), and _buildToolsConfig():
+    //    helper getters (or googleSearchEnabled) triggering disconnect() skip calling
+    //    the stale helper and skip trailing config property reads.
+    for (const [builder, dep, trailingProp] of [
+        ["_buildGenerationConfig", "_responseModalities", "enableS2ST"],
+        ["_buildAvatarConfig", "_responseModalities", "customizedAvatarData"],
+        ["_buildToolsConfig", "_functionDeclarations", "toolBehavior"],
+    ]) {
+        const { GeminiLiveAPI: API } = loadScript("gemini-live-api.js", ["GeminiLiveAPI"], {
+            WebSocket: FakeWebSocket,
+            setTimeout: () => 1,
+            clearTimeout: () => {},
+            setInterval: () => 2,
+            clearInterval: () => {},
+            console: { log() {}, warn() {}, error() {} },
+        });
+        const api = new API("ws://x/ws", "/api/control", "/api/post_endpoint");
+        let reentered = false;
+        let staleCalls = 0;
+        let trailingReads = 0;
+        Object.defineProperty(api, trailingProp, {
+            configurable: true,
+            get() {
+                trailingReads++;
+                return trailingProp === "toolBehavior" ? "NON_BLOCKING" : true;
+            },
+        });
+        Object.defineProperty(api, dep, {
+            configurable: true,
+            get() {
+                if (!reentered) {
+                    reentered = true;
+                    api.disconnect();
+                    return () => {
+                        staleCalls++;
+                        return dep === "_responseModalities" ? ["VIDEO"] : [{ name: "fn" }];
+                    };
+                }
+                return API.prototype[dep];
+            },
+        });
+        const built = api[builder]();
+        assert.equal(reentered, true, `${builder}: reentered`);
+        assert.equal(staleCalls, 0, `${builder}: stale ${dep} skipped`);
+        assert.equal(trailingReads, 0, `${builder}: trailing ${trailingProp} skipped`);
+        if (builder === "_buildGenerationConfig") {
+            assert.deepEqual(plain(built.response_modalities), []);
+        } else {
+            assert.equal(built, null, `${builder}: returns null when superseded`);
+        }
+    }
+
+    // 3b. _buildToolsConfig() also stops before reading _functionDeclarations when
+    //     googleSearchEnabled getter triggers disconnect().
+    {
+        const { GeminiLiveAPI: API } = loadScript("gemini-live-api.js", ["GeminiLiveAPI"], {
+            WebSocket: FakeWebSocket,
+            console: { log() {}, warn() {}, error() {} },
+        });
+        const api = new API("ws://x/ws", "/api/control", "/api/post_endpoint");
+        let declGetterReads = 0;
+        Object.defineProperty(api, "googleSearchEnabled", {
+            configurable: true,
+            get() {
+                api.disconnect();
+                return true;
+            },
+        });
+        Object.defineProperty(api, "_functionDeclarations", {
+            configurable: true,
+            get() {
+                declGetterReads++;
+                return () => [{ name: "fn" }];
+            },
+        });
+        assert.equal(api._buildToolsConfig(), null);
+        assert.equal(declGetterReads, 0);
+    }
+
+    // 3c. _build*Config() control: non-function helper throws TypeError when not superseded.
+    for (const [builder, dep] of [
+        ["_buildGenerationConfig", "_responseModalities"],
+        ["_buildAvatarConfig", "_responseModalities"],
+        ["_buildToolsConfig", "_functionDeclarations"],
+    ]) {
+        const { GeminiLiveAPI: API } = loadScript("gemini-live-api.js", ["GeminiLiveAPI"], {
+            WebSocket: FakeWebSocket,
+            console: { log() {}, warn() {}, error() {} },
+        });
+        const api = new API("ws://x/ws", "/api/control", "/api/post_endpoint");
+        api[dep] = null;
+        assert.throws(() => api[builder](), {
+            name: "TypeError",
+            message: new RegExp(`${dep} is not a function`),
+        });
+    }
+});
+
+test("sendAudioMessage(), sendImageMessage(), and fetchJson() re-check WeakMap ownership and signal abort guards after getters and serialization", async () => {
+    // 1. sendAudioMessage() and sendImageMessage(): sendRealtimeInputMessage getter
+    //    triggering disconnect() (or returning non-function) skips invocation and returns false.
+    for (const method of ["sendAudioMessage", "sendImageMessage"]) {
+        for (const mode of ["disconnect", "nonFunction"]) {
+            const { GeminiLiveAPI: API } = loadScript("gemini-live-api.js", ["GeminiLiveAPI"], {
+                WebSocket: FakeWebSocket,
+                setTimeout: () => 1,
+                clearTimeout: () => {},
+                setInterval: () => 2,
+                clearInterval: () => {},
+                console: { log() {}, warn() {}, error() {} },
+            });
+            const api = new API("ws://x/ws", "/api/control", "/api/post_endpoint");
+            api.webSocket = { readyState: 1, send() {}, close() {} };
+            api.isSetupComplete = true;
+            let reentered = false;
+            let staleCalls = 0;
+            Object.defineProperty(api, "sendRealtimeInputMessage", {
+                configurable: true,
+                get() {
+                    if (mode === "nonFunction") return null;
+                    if (!reentered) {
+                        reentered = true;
+                        api.disconnect();
+                        return () => {
+                            staleCalls++;
+                            return true;
+                        };
+                    }
+                    return API.prototype.sendRealtimeInputMessage;
+                },
+            });
+            const sent = api[method]("AAAA");
+            assert.equal(sent, false, `${method}/${mode}: returns false`);
+            assert.equal(staleCalls, 0, `${method}/${mode}: stale method skipped`);
+            if (mode === "disconnect") {
+                assert.equal(reentered, true, `${method}/${mode}: reentered`);
+            }
+        }
+    }
+
+    // 1b. sendAudioMessage() and sendImageMessage() control: normal override receives expected args.
+    {
+        const { GeminiLiveAPI: API } = loadScript("gemini-live-api.js", ["GeminiLiveAPI"], {
+            WebSocket: FakeWebSocket,
+            console: { log() {}, warn() {}, error() {} },
+        });
+        const api = new API("ws://x/ws", "/api/control", "/api/post_endpoint");
+        const calls = [];
+        api.sendRealtimeInputMessage = (...args) => {
+            calls.push(args);
+            return true;
+        };
+        assert.equal(api.sendAudioMessage("PCM="), true);
+        assert.equal(api.sendImageMessage("IMG=", "image/png"), true);
+        assert.deepEqual(plain(calls), [
+            ["PCM=", "audio/pcm;rate=16000"],
+            ["IMG=", "image/png", true],
+        ]);
+    }
+
+    // 2. fetchJson(): signal aborted inside data.toJSON() (with explicit reason or plain signal
+    //    without reason) rejects with the abort error before calling fetch().
+    for (const mode of ["withReason", "plainNoReason"]) {
+        let fetchCalls = 0;
+        const controller = new AbortController();
+        const plainSignal = { aborted: false };
+        const abortReason = new Error("aborted in toJSON");
+        const { GeminiLiveAPI: API } = loadScript("gemini-live-api.js", ["GeminiLiveAPI"], {
+            AbortController,
+            fetch: async () => {
+                fetchCalls++;
+                return { ok: true, status: 200, json: async () => ({ ok: true }) };
+            },
+            console: { log() {}, warn() {}, error() {} },
+        });
+        const api = new API("ws://x/ws", "/api/control", "/api/post_endpoint");
+        await assert.rejects(
+            () =>
+                api.fetchJson(
+                    "/api/control",
+                    {
+                        toJSON() {
+                            if (mode === "withReason") {
+                                controller.abort(abortReason);
+                            } else {
+                                plainSignal.aborted = true;
+                            }
+                            return { a: 1 };
+                        },
+                    },
+                    mode === "withReason" ? controller.signal : plainSignal
+                ),
+            (err) => (mode === "withReason" ? err === abortReason : err?.name === "Error" && err?.message === "aborted"),
+            `fetchJson-toJSON/${mode}`
+        );
+        assert.equal(fetchCalls, 0, `fetchJson-toJSON/${mode}: fetch() never called`);
+    }
+
+    // 3. fetchJson(): signal aborted inside response.headers, headers.get getter, or response.ok
+    //    skips calling headers.get() and rejects with the abort reason rather than non-JSON error.
+    for (const hook of ["response.ok", "response.headers", "headers.get", "headers.get.plain"]) {
+        const controller = new AbortController();
+        const plainSignal = { aborted: false };
+        const abortReason = new Error(`aborted in ${hook}`);
+        let headerGetCalls = 0;
+        const { GeminiLiveAPI: API } = loadScript("gemini-live-api.js", ["GeminiLiveAPI"], {
+            AbortController,
+            fetch: async () => {
+                const headers = {};
+                Object.defineProperty(headers, "get", {
+                    configurable: true,
+                    get() {
+                        if (hook === "headers.get") {
+                            controller.abort(abortReason);
+                        } else if (hook === "headers.get.plain") {
+                            plainSignal.aborted = true;
+                        }
+                        return () => {
+                            headerGetCalls++;
+                            return "text/html";
+                        };
+                    },
+                });
+                const resp = {
+                    status: 200,
+                    statusText: "OK",
+                    json: async () => "not-an-object",
+                };
+                Object.defineProperty(resp, "ok", {
+                    configurable: true,
+                    get() {
+                        if (hook === "response.ok") {
+                            controller.abort(abortReason);
+                        }
+                        return true;
+                    },
+                });
+                Object.defineProperty(resp, "headers", {
+                    configurable: true,
+                    get() {
+                        if (hook === "response.headers") {
+                            controller.abort(abortReason);
+                        }
+                        return headers;
+                    },
+                });
+                return resp;
+            },
+            console: { log() {}, warn() {}, error() {} },
+        });
+        const api = new API("ws://x/ws", "/api/control", "/api/post_endpoint");
+        await assert.rejects(
+            () =>
+                api.fetchJson(
+                    "/api/control",
+                    { a: 1 },
+                    hook === "headers.get.plain" ? plainSignal : controller.signal
+                ),
+            (err) =>
+                hook === "headers.get.plain"
+                    ? err?.name === "Error" && err?.message === "aborted"
+                    : err === abortReason,
+            `fetchJson-${hook}`
+        );
+        assert.equal(headerGetCalls, 0, `fetchJson-${hook}: stale headers.get() skipped`);
+    }
+
+    // 3b. fetchJson() control: throwing response.headers or headers.get getter without abort
+    //     still falls through to the non-JSON reply error with "no content type".
+    for (const hook of ["response.headers", "headers.get"]) {
+        const { GeminiLiveAPI: API } = loadScript("gemini-live-api.js", ["GeminiLiveAPI"], {
+            fetch: async () => {
+                const resp = {
+                    ok: true,
+                    status: 200,
+                    statusText: "OK",
+                    json: async () => "not-an-object",
+                };
+                if (hook === "response.headers") {
+                    Object.defineProperty(resp, "headers", {
+                        configurable: true,
+                        get() {
+                            throw new Error("headers getter boom");
+                        },
+                    });
+                } else {
+                    const headers = {};
+                    Object.defineProperty(headers, "get", {
+                        configurable: true,
+                        get() {
+                            throw new Error("headers.get getter boom");
+                        },
+                    });
+                    resp.headers = headers;
+                }
+                return resp;
+            },
+            console: { log() {}, warn() {}, error() {} },
+        });
+        const api = new API("ws://x/ws", "/api/control", "/api/post_endpoint");
+        await assert.rejects(
+            () => api.fetchJson("/api/control", { a: 1 }),
+            /the server's reply wasn't JSON \(HTTP 200, no content type\)/,
+            `fetchJson-ctrl/${hook}`
+        );
+    }
+});
