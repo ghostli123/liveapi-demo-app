@@ -4565,6 +4565,8 @@ let userMessageGeneration = 0;
 
 function newUserMessage() {
     const msgGen = ++userMessageGeneration;
+    const modalOpenAtStart = modalOpenAttemptCount;
+    const dialogGenAtStart = showModalGeneration;
     const textMessage = AppUI.getControl("text-message");
     if (!textMessage || userMessageGeneration !== msgGen) return;
 
@@ -4598,13 +4600,11 @@ function newUserMessage() {
         } catch (error) {
             console.error("Failed to send text message:", error);
             if (isSameSession()) {
-                const modalOpenBeforeError = modalOpenAttemptCount;
-                const dialogGenBeforeError = showModalGeneration;
                 const reason = errorReason(error);
                 if (
                     isSameSession() &&
-                    modalOpenAttemptCount === modalOpenBeforeError &&
-                    showModalGeneration === dialogGenBeforeError
+                    modalOpenAttemptCount === modalOpenAtStart &&
+                    showModalGeneration === dialogGenAtStart
                 ) {
                     AppUI.showModal(`Could not send message: ${reason}`);
                 }
@@ -4615,7 +4615,13 @@ function newUserMessage() {
     if (!isSameSession()) return;
     if (!sent) {
         const message = notReadyMessage("sending a message");
-        if (!isSameSession()) return;
+        if (
+            !isSameSession() ||
+            modalOpenAttemptCount !== modalOpenAtStart ||
+            showModalGeneration !== dialogGenAtStart
+        ) {
+            return;
+        }
         AppUI.showModal(message);
         return; // The text stays in the box to send later.
     }
@@ -6829,6 +6835,8 @@ function connectBtnClick() {
     const reportConnectFailure = (/** @type {unknown} */ error) => {
         if (!isCurrentConnect()) return;
         const resumeAtStart = resumeAttempt;
+        const modalOpenAtStart = modalOpenAttemptCount;
+        const dialogGenAtStart = showModalGeneration;
         const isCurrentFailure = () => isCurrentConnect() && resumeAttempt === resumeAtStart;
         console.error("Failed to start session:", error);
         const message = `Could not start the session: ${errorReason(error)}`;
@@ -6840,7 +6848,13 @@ function connectBtnClick() {
             resumeAttempt === resumeAtStart;
         if (!isPostEndOwned()) return;
         runCleanupStep("report connect error in chat", () => newErrorMessage(message));
-        if (!isPostEndOwned()) return;
+        if (
+            !isPostEndOwned() ||
+            modalOpenAttemptCount !== modalOpenAtStart ||
+            showModalGeneration !== dialogGenAtStart
+        ) {
+            return;
+        }
         AppUI.showModal(message);
     };
 
@@ -6938,8 +6952,21 @@ function connectBtnClick() {
                 if (!isCurrentConnect()) return;
             }
         }
-        api.setTransportMode(transportMode);
-        if (!isCurrentConnect()) return;
+        /**
+         * @param {string} methodName
+         * @param {...unknown} args
+         * @returns {boolean}
+         */
+        const callApiSetter = (methodName, ...args) => {
+            const setter = /** @type {Record<string, unknown>} */ (/** @type {unknown} */ (api))[methodName];
+            if (!isCurrentConnect()) return false;
+            if (typeof setter !== "function") {
+                throw new TypeError(`api.${methodName} is not a function`);
+            }
+            setter.call(api, ...args);
+            return isCurrentConnect();
+        };
+        if (!callApiSetter("setTransportMode", transportMode)) return;
         setOwnedText(
             AppUI,
             "active-transport",
@@ -6982,54 +7009,50 @@ function connectBtnClick() {
 
         const liveApiModel = AppUI.getValue("liveApiModel");
         if (!isCurrentConnect()) return;
-        api.setModel(liveApiModel);
-        if (!isCurrentConnect()) return;
+        if (!callApiSetter("setModel", liveApiModel)) return;
         const inputTranscript = AppUI.getChecked("inputTranscript");
         const outputTranscript = AppUI.getChecked("outputTranscript");
         if (!isCurrentConnect()) return;
-        api.setTranscript(inputTranscript, outputTranscript);
-        if (!isCurrentConnect()) return;
+        if (!callApiSetter("setTranscript", inputTranscript, outputTranscript)) return;
         const resumptionChecked = AppUI.getChecked("resumption");
         const handleValue = AppUI.getValue("handle");
         if (!isCurrentConnect()) return;
-        api.setResumption(resumptionChecked, handleValue);
-        if (!isCurrentConnect()) return;
+        if (!callApiSetter("setResumption", resumptionChecked, handleValue)) return;
         const audioBitrate = AppUI.getValue("audioBitrate");
         const videoBitrate = AppUI.getValue("videoBitrate");
         if (!isCurrentConnect()) return;
-        api.setBitrates(audioBitrate, videoBitrate);
-        if (!isCurrentConnect()) return;
+        if (!callApiSetter("setBitrates", audioBitrate, videoBitrate)) return;
         const voiceName = AppUI.getValue("voiceName");
         const voiceLocale = AppUI.getValue("voiceLocale");
         if (!isCurrentConnect()) return;
-        api.setVoice(voiceName, voiceLocale);
-        if (!isCurrentConnect()) return;
+        if (!callApiSetter("setVoice", voiceName, voiceLocale)) return;
         const disableInterruption = AppUI.getChecked("disableInterruption");
         const disableDetection = AppUI.getChecked("disableDetection");
         const startSensitivity = AppUI.getValue("startSensitivity");
         const endSensitivity = AppUI.getValue("endSensitivity");
         if (!isCurrentConnect()) return;
-        api.setVad(disableInterruption, disableDetection, startSensitivity, endSensitivity);
-        if (!isCurrentConnect()) return;
+        if (!callApiSetter("setVad", disableInterruption, disableDetection, startSensitivity, endSensitivity)) return;
         const customVoiceBase64 = readAppStateWithFallback("customVoiceBase64", "");
         if (!isCurrentConnect()) return;
-        api.setCustomVoice(customVoiceBase64);
-        if (!isCurrentConnect()) return;
+        if (!callApiSetter("setCustomVoice", customVoiceBase64)) return;
         const rawCustomAvatar = readAppStateWithFallback("customAvatar", { image: "", mimeType: "image/png" });
         if (!isCurrentConnect()) return;
         const customAvatar = isNonArrayObject(rawCustomAvatar) ? rawCustomAvatar : null;
         const avatarImage = customAvatar ? readProp(customAvatar, "image", "") : "";
         const avatarMimeType = customAvatar ? readProp(customAvatar, "mimeType", "image/png") : "image/png";
         if (!isCurrentConnect()) return;
-        api.setCustomizedAvatar(
-            typeof avatarImage === "string" ? avatarImage : "",
-            typeof avatarMimeType === "string" ? avatarMimeType : "image/png"
-        );
-        if (!isCurrentConnect()) return;
+        if (
+            !callApiSetter(
+                "setCustomizedAvatar",
+                typeof avatarImage === "string" ? avatarImage : "",
+                typeof avatarMimeType === "string" ? avatarMimeType : "image/png"
+            )
+        ) {
+            return;
+        }
         const functionCallDefinition = readAppStateWithFallback("functionCallDefinition", null);
         if (!isCurrentConnect()) return;
-        api.setFunctionCall(functionCallDefinition);
-        if (!isCurrentConnect()) return;
+        if (!callApiSetter("setFunctionCall", functionCallDefinition)) return;
         const toolBehavior = AppUI.getValue("toolBehavior", "BLOCKING");
         if (!isCurrentConnect()) return;
         api.toolBehavior = toolBehavior;
@@ -7040,13 +7063,11 @@ function connectBtnClick() {
         if (!isCurrentConnect()) return;
         const proactiveVideo = AppUI.getChecked("proactiveVideo");
         if (!isCurrentConnect()) return;
-        api.setProactiveVideo(proactiveVideo);
-        if (!isCurrentConnect()) return;
+        if (!callApiSetter("setProactiveVideo", proactiveVideo)) return;
         const enableS2ST = AppUI.getChecked("enableS2ST");
         const s2stTargetLanguage = AppUI.getValue("s2stTargetLanguage");
         if (!isCurrentConnect()) return;
-        api.setS2ST(enableS2ST, s2stTargetLanguage);
-        if (!isCurrentConnect()) return;
+        if (!callApiSetter("setS2ST", enableS2ST, s2stTargetLanguage)) return;
         // The backend normalizes the location for the host; use the same value in
         // the model URI.
         const rawLocation = AppUI.getValue("location");
@@ -7064,12 +7085,10 @@ function connectBtnClick() {
             }
             if (!isCurrentConnect()) return;
         }
-        api.setLocation(normalizedLocation);
-        if (!isCurrentConnect()) return;
+        if (!callApiSetter("setLocation", normalizedLocation)) return;
         const apiHost = AppUI.getValue("envApiHost");
         if (!isCurrentConnect()) return;
-        api.setApiHost(apiHost);
-        if (!isCurrentConnect()) return;
+        if (!callApiSetter("setApiHost", apiHost)) return;
         const googleSearchEnabled = AppUI.getChecked("enableGoogleSearch");
         if (!isCurrentConnect()) return;
         api.googleSearchEnabled = googleSearchEnabled;
@@ -7090,13 +7109,33 @@ function connectBtnClick() {
         if (!isCurrentConnect()) return;
         const connectResult = /** @type {unknown} */ (connect.call(api));
         if (connectResult && (typeof connectResult === "object" || typeof connectResult === "function")) {
-            const then = /** @type {{then?: unknown}} */ (connectResult).then;
-            if (typeof then === "function") {
-                then.call(connectResult, undefined, (/** @type {unknown} */ error) => {
-                    if (isCurrentConnect()) {
-                        reportConnectFailure(error);
-                    }
-                });
+            const suppressNativePromiseRejection = () => {
+                try {
+                    Promise.prototype.then.call(connectResult, undefined, () => {});
+                } catch {
+                    // Non-Promise thenable or hostile constructor: skip stale invocation.
+                }
+            };
+            if (!isCurrentConnect()) {
+                suppressNativePromiseRejection();
+                return;
+            }
+            try {
+                const then = /** @type {{then?: unknown}} */ (connectResult).then;
+                if (!isCurrentConnect()) {
+                    suppressNativePromiseRejection();
+                    return;
+                }
+                if (typeof then === "function") {
+                    then.call(connectResult, undefined, (/** @type {unknown} */ error) => {
+                        if (isCurrentConnect()) {
+                            reportConnectFailure(error);
+                        }
+                    });
+                }
+            } catch (error) {
+                suppressNativePromiseRejection();
+                throw error;
             }
         }
     } catch (error) {
@@ -7550,25 +7589,56 @@ function closeModal() {
 }
 
 async function handleRecordClick() {
+    const modalOpenAtStart = modalOpenAttemptCount;
+    const dialogGenAtStart = showModalGeneration;
+    const modalStateAtStart = modalStateChangeCount;
+    const takeTokenAtStart = recordingTakeToken;
+    const abandonCountBeforeClick = recordingAbandonCount;
+    const recordingRecord = snapshotAttempt("recordingAttempt");
+    const isSameRecordingState = () =>
+        recordingTakeToken === takeTokenAtStart &&
+        recordingAbandonCount === abandonCountBeforeClick &&
+        !isAttemptRecordSuperseded("recordingAttempt", recordingRecord);
+    const isModalUnchanged = () =>
+        modalOpenAttemptCount === modalOpenAtStart &&
+        showModalGeneration === dialogGenAtStart &&
+        modalStateChangeCount === modalStateAtStart;
     if (readAppStateWithFallback("isRecording", false)) {
+        if (!isSameRecordingState()) return;
         // The take is saved under the name it started with, so Stop works
         // even if the name box has since been cleared.
         const startTime = readProp(AppState, "recordingStartTime");
+        if (!isSameRecordingState()) return;
         const duration = typeof startTime === "number" ? (readPerformanceNow() - startTime) / 1000 : NaN;
+        if (!isSameRecordingState()) return;
         if (!Number.isFinite(duration) || duration < 10) {
-            AppUI.showModal(
-                "A recording of at least 10 seconds is required to ensure reference voice quality."
-            );
+            if (isModalUnchanged()) {
+                AppUI.showModal(
+                    "A recording of at least 10 seconds is required to ensure reference voice quality."
+                );
+            }
             return;
         }
 
         stopRecording();
     } else {
+        if (!isSameRecordingState()) return;
         const nameInput = AppUI.getControl("newVoiceName");
+        if (!isSameRecordingState()) return;
         const voiceName = AppUI.getValue("newVoiceName").trim();
+        if (!isSameRecordingState()) return;
         if (voiceName === "") {
-            AppUI.showModal("Please enter a name for the reference voice.");
-            focusElement(nameInput);
+            if (isModalUnchanged()) {
+                AppUI.showModal("Please enter a name for the reference voice.");
+                if (
+                    isSameRecordingState() &&
+                    modalOpenAttemptCount === modalOpenAtStart &&
+                    modalStateChangeCount === modalStateAtStart &&
+                    showModalGeneration === dialogGenAtStart + 1
+                ) {
+                    focusElement(nameInput);
+                }
+            }
             return;
         }
 

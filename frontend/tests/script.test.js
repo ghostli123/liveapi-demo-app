@@ -41929,3 +41929,453 @@ test("microphoneEnded() and liveVideoManager.onEnded guard modal supersession an
         }
     }
 });
+
+test("connectBtnClick() guards reportConnectFailure() modal supersession, api.set*() getters, and connectResult.then getter", async () => {
+    const makeConnectApp = (extra = {}) =>
+        loadApp({
+            GeminiLiveAPI: class {
+                constructor() {
+                    this.connect = () => {};
+                    this.disconnect = () => {};
+                    this.setTransportMode = () => {};
+                    this.setModel = () => {};
+                    this.setTranscript = () => {};
+                    this.setResumption = () => {};
+                    this.setBitrates = () => {};
+                    this.setVoice = () => {};
+                    this.setVad = () => {};
+                    this.setCustomVoice = () => {};
+                    this.setCustomizedAvatar = () => {};
+                    this.setFunctionCall = () => {};
+                    this.setProactiveVideo = () => {};
+                    this.setS2ST = () => {};
+                    this.setLocation = () => {};
+                    this.setApiHost = () => {};
+                }
+            },
+            LiveAudioOutputManager: class {
+                clear() {}
+                resume() {}
+                close() {}
+            },
+            LiveVideoOutputManager: class {
+                resetPlayer() {}
+                initMediaSource() {}
+                getRecordings() {
+                    return [];
+                }
+                clearRecordedChunks() {}
+            },
+            LiveAudioInputManager: class {
+                disconnectMicrophone() {}
+            },
+            LiveVideoManager: class {
+                stopWebcam() {}
+            },
+            LiveScreenManager: class {
+                stopCapture() {}
+            },
+            MicLevelMeter: class {
+                stop() {}
+            },
+            getAvatarVideoElement: () => null,
+            location: { protocol: "https:", hostname: "localhost", host: "localhost:8080", origin: "https://localhost:8080" },
+            ...extra,
+        });
+
+    // 1. reportConnectFailure(): preserves newer modal opened during errorReason(), endSession(),
+    //    or newErrorMessage() across both sync throws and async rejections.
+    for (const [failurePath, triggerSite, mode] of [
+        ["sync", "errorReason", "showModal"],
+        ["sync", "errorReason", "openModal"],
+        ["sync", "endSession", "showModal"],
+        ["sync", "newErrorMessage", "showModal"],
+        ["async", "errorReason", "showModal"],
+        ["async", "newErrorMessage", "openModal"],
+        ["sync", "none", "normal"],
+    ]) {
+        const { context, element } = makeConnectApp();
+        const dialogs = recordDialogs(context);
+        const chatLines = [];
+        let fired = false;
+        const trigger = () => {
+            if (fired) return;
+            fired = true;
+            if (mode === "showModal") {
+                context.AppUI.showModal(`Newer modal during connect ${triggerSite}`);
+            } else if (mode === "openModal") {
+                context.openModal();
+            }
+        };
+        element("text-chat").appendChild = (node) => {
+            chatLines.push(node.textContent);
+            if (triggerSite === "newErrorMessage") trigger();
+        };
+        const api = context.AppState.geminiLiveApi;
+        api.disconnect = () => {
+            if (triggerSite === "endSession") trigger();
+        };
+        const err = {};
+        Object.defineProperty(err, "message", {
+            get() {
+                if (triggerSite === "errorReason") trigger();
+                return "connect failed";
+            },
+        });
+        api.connect = () => {
+            if (failurePath === "sync") throw err;
+            return Promise.reject(err);
+        };
+
+        context.connectBtnClick();
+        if (failurePath === "async") {
+            await new Promise((r) => setTimeout(r, 0));
+        }
+
+        if (triggerSite !== "none") {
+            assert.equal(fired, true, `${failurePath}/${triggerSite}/${mode}: trigger fired`);
+        }
+        assert.equal(element("disconnected").hidden, false, `${failurePath}/${triggerSite}/${mode}: disconnected`);
+        assert.ok(
+            chatLines.some((line) => line.includes("Could not start the session: connect failed")),
+            `${failurePath}/${triggerSite}/${mode}: error still recorded in chat`
+        );
+        if (mode === "showModal") {
+            assert.deepEqual(
+                dialogs,
+                [`Newer modal during connect ${triggerSite}`],
+                `${failurePath}/${triggerSite}/showModal`
+            );
+            assert.equal(element("dialogMessage").textContent, `Newer modal during connect ${triggerSite}`);
+        } else if (mode === "openModal") {
+            assert.deepEqual(dialogs, [], `${failurePath}/${triggerSite}/openModal`);
+        } else {
+            assert.deepEqual(dialogs, ["Could not start the session: connect failed"], "normal");
+        }
+    }
+
+    // 2. All 14 api.set*() getters re-check isCurrentConnect() before invoking the returned setter.
+    const setterNames = [
+        "setTransportMode",
+        "setModel",
+        "setTranscript",
+        "setResumption",
+        "setBitrates",
+        "setVoice",
+        "setVad",
+        "setCustomVoice",
+        "setCustomizedAvatar",
+        "setFunctionCall",
+        "setProactiveVideo",
+        "setS2ST",
+        "setLocation",
+        "setApiHost",
+    ];
+    for (const setterName of setterNames) {
+        for (const action of ["endSession", "reconnect"]) {
+            const { context } = makeConnectApp();
+            const api = context.AppState.geminiLiveApi;
+            let reentered = false;
+            let staleSetterCalls = 0;
+            let replacementSetterCalls = 0;
+            let connectCalls = 0;
+            api.connect = () => {
+                connectCalls++;
+            };
+            Object.defineProperty(api, setterName, {
+                configurable: true,
+                get() {
+                    if (!reentered) {
+                        reentered = true;
+                        if (action === "endSession") {
+                            context.endSession();
+                        } else {
+                            context.connectBtnClick();
+                        }
+                        return () => {
+                            staleSetterCalls++;
+                        };
+                    }
+                    return () => {
+                        replacementSetterCalls++;
+                    };
+                },
+            });
+
+            context.connectBtnClick();
+            assert.equal(reentered, true, `${setterName}/${action}: getter ran`);
+            assert.equal(staleSetterCalls, 0, `${setterName}/${action}: stale setter skipped`);
+            if (action === "endSession") {
+                assert.equal(connectCalls, 0, `${setterName}/endSession: connect() not called`);
+            } else {
+                assert.equal(replacementSetterCalls, 1, `${setterName}/reconnect: replacement setter ran once`);
+                assert.equal(connectCalls, 1, `${setterName}/reconnect: only replacement called connect()`);
+            }
+        }
+    }
+
+    // Non-function api.set*() when still current still reports connect failure cleanly.
+    {
+        const { context, element } = makeConnectApp();
+        const dialogs = recordDialogs(context);
+        context.AppState.geminiLiveApi.setModel = "not-a-function";
+        context.connectBtnClick();
+        assert.equal(element("disconnected").hidden, false);
+        assert.equal(dialogs.length, 1);
+        assert.match(dialogs[0], /^Could not start the session: api\.setModel is not a function$/);
+    }
+
+    // 3. connectResult.then getter re-checks isCurrentConnect() without invoking stale then()
+    //    or leaking unhandled rejections on native Promises.
+    const unhandled = [];
+    const onUnhandled = (reason) => unhandled.push(reason);
+    process.on("unhandledRejection", onUnhandled);
+    try {
+        // 3a. Custom thenable whose .then getter triggers endSession(): stale then() must not run.
+        {
+            const { context } = makeConnectApp();
+            const dialogs = recordDialogs(context);
+            let reentered = false;
+            let staleThenCalls = 0;
+            const thenable = {};
+            Object.defineProperty(thenable, "then", {
+                get() {
+                    if (!reentered) {
+                        reentered = true;
+                        context.endSession();
+                    }
+                    return () => {
+                        staleThenCalls++;
+                    };
+                },
+            });
+            context.AppState.geminiLiveApi.connect = () => thenable;
+            context.connectBtnClick();
+            assert.equal(reentered, true);
+            assert.equal(staleThenCalls, 0);
+            assert.deepEqual(dialogs, []);
+        }
+
+        // 3b. Native rejected Promise whose own .then getter triggers endSession():
+        //     stale custom then() does not run, and native rejection is suppressed cleanly.
+        {
+            const { context } = makeConnectApp();
+            const dialogs = recordDialogs(context);
+            let reentered = false;
+            let staleThenCalls = 0;
+            const rejected = Promise.reject(new Error("superseded native rejection"));
+            Object.defineProperty(rejected, "then", {
+                configurable: true,
+                get() {
+                    if (!reentered) {
+                        reentered = true;
+                        context.endSession();
+                    }
+                    return () => {
+                        staleThenCalls++;
+                    };
+                },
+            });
+            context.AppState.geminiLiveApi.connect = () => rejected;
+            context.connectBtnClick();
+            await new Promise((r) => setTimeout(r, 0));
+            assert.equal(reentered, true);
+            assert.equal(staleThenCalls, 0);
+            assert.deepEqual(dialogs, []);
+        }
+
+        // 3c. Native rejected Promise whose own .then getter throws while current:
+        //     reports the getter throw cleanly without an unhandled rejection.
+        {
+            const { context, element } = makeConnectApp();
+            const dialogs = recordDialogs(context);
+            const rejected = Promise.reject(new Error("masked native rejection"));
+            Object.defineProperty(rejected, "then", {
+                configurable: true,
+                get() {
+                    throw new Error("then getter boom");
+                },
+            });
+            context.AppState.geminiLiveApi.connect = () => rejected;
+            context.connectBtnClick();
+            await new Promise((r) => setTimeout(r, 0));
+            assert.equal(element("disconnected").hidden, false);
+            assert.deepEqual(dialogs, ["Could not start the session: then getter boom"]);
+        }
+
+        assert.deepEqual(unhandled, [], "no unhandled promise rejections");
+    } finally {
+        process.off("unhandledRejection", onUnhandled);
+    }
+});
+
+test("newUserMessage() and handleRecordClick() guard modal supersession and re-entrant state changes across notReadyMessage(), short-take, and empty-name paths", async () => {
+    // 1. newUserMessage() notReadyMessage(): preserves newer modal opened while reading #disconnected.hidden.
+    for (const mode of ["showModal", "openModal", "normal"]) {
+        const { context, element } = loadApp({});
+        const dialogs = recordDialogs(context);
+        element("text-message").value = "hello";
+        context.AppState.geminiLiveApi = { sendTextMessage: () => false };
+        let fired = false;
+        const disconnectedEl = element("disconnected");
+        Object.defineProperty(disconnectedEl, "hidden", {
+            configurable: true,
+            get() {
+                if (!fired) {
+                    fired = true;
+                    if (mode === "showModal") {
+                        context.AppUI.showModal("Newer modal during notReadyMessage");
+                    } else if (mode === "openModal") {
+                        context.openModal();
+                    }
+                }
+                return true;
+            },
+        });
+
+        context.newUserMessage();
+        assert.equal(fired, true, `${mode}: getter ran`);
+        if (mode === "showModal") {
+            assert.deepEqual(dialogs, ["Newer modal during notReadyMessage"]);
+            assert.equal(element("dialogMessage").textContent, "Newer modal during notReadyMessage");
+        } else if (mode === "openModal") {
+            assert.deepEqual(dialogs, []);
+        } else {
+            assert.deepEqual(dialogs, [
+                "The session is still connecting. Try sending a message again once it's connected.",
+            ]);
+        }
+    }
+
+    // 2. handleRecordClick() short-take (< 10 s) branch: preserves newer modal opened during
+    //    AppState.recordingStartTime or performance.now(), and skips modal/stopRecording when
+    //    closeModal()/abandonActiveRecording() runs re-entrantly.
+    for (const [triggerSite, mode] of [
+        ["recordingStartTime", "showModal"],
+        ["recordingStartTime", "openModal"],
+        ["recordingStartTime", "abandon"],
+        ["performanceNow", "showModal"],
+        ["performanceNow", "openModal"],
+        ["performanceNow", "abandonLong"],
+        ["none", "normal"],
+    ]) {
+        let nowCallback = () => 2000;
+        const { context, element } = loadApp({
+            performance: { now: () => nowCallback() },
+        });
+        const dialogs = recordDialogs(context);
+        let stopCalls = 0;
+        context.AppState.isRecording = true;
+        context.AppState.mediaRecorder = {
+            state: "recording",
+            stop() {
+                stopCalls++;
+            },
+        };
+        let fired = false;
+        const trigger = () => {
+            if (fired) return;
+            fired = true;
+            if (mode === "showModal") {
+                context.AppUI.showModal(`Newer modal during short-take ${triggerSite}`);
+            } else if (mode === "openModal") {
+                context.openModal();
+            } else if (mode === "abandon" || mode === "abandonLong") {
+                context.abandonActiveRecording();
+            }
+        };
+        if (triggerSite === "recordingStartTime") {
+            Object.defineProperty(context.AppState, "recordingStartTime", {
+                configurable: true,
+                get() {
+                    trigger();
+                    return 1000;
+                },
+            });
+        } else {
+            context.AppState.recordingStartTime = 1000;
+        }
+        nowCallback = () => {
+            if (triggerSite === "performanceNow") trigger();
+            return mode === "abandonLong" ? 20000 : 2000;
+        };
+
+        await context.handleRecordClick();
+        if (triggerSite !== "none") {
+            assert.equal(fired, true, `${triggerSite}/${mode}: trigger fired`);
+        }
+        if (mode === "showModal") {
+            assert.deepEqual(dialogs, [`Newer modal during short-take ${triggerSite}`]);
+            assert.equal(element("dialogMessage").textContent, `Newer modal during short-take ${triggerSite}`);
+            assert.equal(stopCalls, 0, `${triggerSite}/showModal: stopRecording not called`);
+        } else if (mode === "openModal" || mode === "abandon" || mode === "abandonLong") {
+            assert.deepEqual(dialogs, []);
+            assert.equal(stopCalls, 1, `${triggerSite}/${mode}: stopped once by abandon, not again by stopRecording`);
+        } else {
+            assert.deepEqual(dialogs, [
+                "A recording of at least 10 seconds is required to ensure reference voice quality.",
+            ]);
+            assert.equal(stopCalls, 0, "normal: short take does not call stopRecording");
+        }
+    }
+
+    // 3. handleRecordClick() empty-name branch: preserves newer modal opened during #newVoiceName
+    //    read, skips focusElement() if superseded or re-entrant modal opened in showModal,
+    //    and focuses #newVoiceName in the normal path.
+    for (const mode of ["showModal", "openModal", "closeModal", "reentrantShowModal", "normal"]) {
+        const { context, element } = loadApp({});
+        const dialogs = recordDialogs(context);
+        context.AppState.isRecording = false;
+        const nameEl = element("newVoiceName");
+        let focusCalls = 0;
+        nameEl.focus = () => {
+            focusCalls++;
+        };
+        let fired = false;
+        Object.defineProperty(nameEl, "value", {
+            configurable: true,
+            get() {
+                if (!fired) {
+                    fired = true;
+                    if (mode === "showModal") {
+                        context.AppUI.showModal("Newer modal during name read");
+                    } else if (mode === "openModal") {
+                        context.openModal();
+                    } else if (mode === "closeModal") {
+                        context.closeModal();
+                    }
+                }
+                return "   ";
+            },
+        });
+        if (mode === "reentrantShowModal") {
+            const origShow = element("dialog").show;
+            let nested = false;
+            element("dialog").show = function () {
+                if (!nested) {
+                    nested = true;
+                    context.AppUI.showModal("Nested modal during empty-name show");
+                }
+                return origShow.call(this);
+            };
+        }
+
+        await context.handleRecordClick();
+        assert.equal(fired, true, `${mode}: getter ran`);
+        if (mode === "showModal") {
+            assert.deepEqual(dialogs, ["Newer modal during name read"]);
+            assert.equal(focusCalls, 0, "showModal: must not steal focus");
+        } else if (mode === "openModal") {
+            assert.deepEqual(dialogs, []);
+            assert.equal(focusCalls, 1, "openModal: focused once by openModal(), not again by handleRecordClick()");
+        } else if (mode === "closeModal") {
+            assert.deepEqual(dialogs, []);
+            assert.equal(focusCalls, 0, "closeModal: must not focus stale input");
+        } else if (mode === "reentrantShowModal") {
+            assert.equal(focusCalls, 0, "reentrantShowModal: must not focus after nested modal");
+        } else {
+            assert.deepEqual(dialogs, ["Please enter a name for the reference voice."]);
+            assert.equal(focusCalls, 1, "normal: focuses #newVoiceName");
+        }
+    }
+});
