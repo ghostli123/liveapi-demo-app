@@ -3600,36 +3600,57 @@ const LatencyStateFallback = {
     speechOverModel: { active: false, value: false },
 };
 
+// Monotonic per-key write generations so a superseded outer setLatencyState()
+// or writeLatencyState() cannot clear or overwrite a newer re-entrant write's
+// LatencyStateFallback entry.
+const LatencyStateWriteGenerations = {
+    turnEndedAt: 0,
+    source: 0,
+    responding: 0,
+    speechOverModel: 0,
+};
+
 /**
  * Writes a `LatencyState` field in strict mode so frozen or non-writable
  * properties throw instead of silently dropping the update, and clears any
- * active private fallback entry on success.
+ * active private fallback entry on success unless a newer write superseded it.
  * @template {keyof typeof LatencyState} K
  * @param {K} key
  * @param {(typeof LatencyState)[K]} value
  */
 function setLatencyState(key, value) {
     "use strict";
+    const writeGen = ++LatencyStateWriteGenerations[key];
     LatencyState[key] = value;
-    LatencyStateFallback[key].active = false;
+    if (LatencyStateWriteGenerations[key] === writeGen) {
+        LatencyStateFallback[key].active = false;
+    }
 }
 
 /**
  * Writes a `LatencyState` field in strict mode, storing the value in
  * `LatencyStateFallback` if `LatencyState` is frozen, non-writable, or throws
- * on write.
+ * on write. On failure, suppresses stale fallback/error logs when a newer write
+ * to `key` ran re-entrantly or `isStillOwned` reports supersession.
  * @template {keyof typeof LatencyState} K
  * @param {K} key
  * @param {(typeof LatencyState)[K]} value
  * @param {string} label - Short step name for error logs.
+ * @param {(() => boolean) | undefined} [isStillOwned]
  * @returns {boolean} True when the write succeeded on `LatencyState`.
  */
-function writeLatencyState(key, value, label) {
+function writeLatencyState(key, value, label, isStillOwned) {
+    const expectedGen = LatencyStateWriteGenerations[key] + 1;
+    const isWriteOwned = () =>
+        LatencyStateWriteGenerations[key] === expectedGen &&
+        (!isStillOwned || (Boolean(isStillOwned()) && LatencyStateWriteGenerations[key] === expectedGen));
     try {
         setLatencyState(key, value);
         return true;
     } catch (error) {
+        if (!isWriteOwned()) return false;
         console.error(`Cleanup step failed (${label}):`, error);
+        if (!isWriteOwned()) return false;
         const entry = /** @type {{ active: boolean, value: unknown }} */ (LatencyStateFallback[key]);
         entry.active = true;
         entry.value = value;
@@ -3718,7 +3739,7 @@ function markUserTurnEnd(source, options) {
     if (responding) {
         if (force) {
             ownedGen = ++latencyStateGeneration;
-            writeLatencyState("speechOverModel", true, "set LatencyState.speechOverModel");
+            writeLatencyState("speechOverModel", true, "set LatencyState.speechOverModel", isStillOwned);
             if (!isStillOwned()) return;
         } else {
             const speechOverModel = Boolean(readLatencyState("speechOverModel", false));
@@ -3748,12 +3769,12 @@ function markUserTurnEnd(source, options) {
     const now = readPerformanceNow();
     if (!isStillOwned()) return;
     if (!Number.isFinite(now)) {
-        writeLatencyState("turnEndedAt", null, "clear LatencyState.turnEndedAt");
+        writeLatencyState("turnEndedAt", null, "clear LatencyState.turnEndedAt", isStillOwned);
         return;
     }
-    writeLatencyState("turnEndedAt", now, "set LatencyState.turnEndedAt");
+    writeLatencyState("turnEndedAt", now, "set LatencyState.turnEndedAt", isStillOwned);
     if (!isStillOwned()) return;
-    writeLatencyState("source", source, "set LatencyState.source");
+    writeLatencyState("source", source, "set LatencyState.source", isStillOwned);
 }
 
 /** The user (re)started speaking, so their turn hasn't ended yet. */
@@ -3767,12 +3788,12 @@ function markUserSpeechStart() {
         endSessionCount === sessionAtStart &&
         connectAttempt === connectAtStart &&
         resumeAttempt === resumeAtStart;
-    writeLatencyState("turnEndedAt", null, "clear LatencyState.turnEndedAt");
+    writeLatencyState("turnEndedAt", null, "clear LatencyState.turnEndedAt", isStillOwned);
     if (!isStillOwned()) return;
     const responding = Boolean(readLatencyState("responding", false));
     if (!isStillOwned()) return;
     if (responding) {
-        writeLatencyState("speechOverModel", true, "set LatencyState.speechOverModel");
+        writeLatencyState("speechOverModel", true, "set LatencyState.speechOverModel", isStillOwned);
     }
 }
 
@@ -3791,13 +3812,13 @@ function markModelResponse(what = "") {
     if (readLatencyState("responding", false)) return; // A later part of the same response.
     if (!isStillOwned()) return;
     ownedGen = ++latencyStateGeneration;
-    writeLatencyState("responding", true, "set LatencyState.responding");
+    writeLatencyState("responding", true, "set LatencyState.responding", isStillOwned);
     if (!isStillOwned()) return;
-    writeLatencyState("speechOverModel", false, "clear LatencyState.speechOverModel");
+    writeLatencyState("speechOverModel", false, "clear LatencyState.speechOverModel", isStillOwned);
     if (!isStillOwned()) return;
     const turnEndedAt = readLatencyState("turnEndedAt", null);
     if (!isStillOwned() || turnEndedAt === null) return;
-    writeLatencyState("turnEndedAt", null, "clear LatencyState.turnEndedAt");
+    writeLatencyState("turnEndedAt", null, "clear LatencyState.turnEndedAt", isStillOwned);
     if (!isStillOwned()) return;
     const now = readPerformanceNow();
     if (!isStillOwned()) return;
@@ -3822,11 +3843,11 @@ function resetLatencyTurn() {
         endSessionCount === sessionAtStart &&
         connectAttempt === connectAtStart &&
         resumeAttempt === resumeAtStart;
-    writeLatencyState("turnEndedAt", null, "clear LatencyState.turnEndedAt");
+    writeLatencyState("turnEndedAt", null, "clear LatencyState.turnEndedAt", isStillOwned);
     if (!isStillOwned()) return;
-    writeLatencyState("responding", false, "clear LatencyState.responding");
+    writeLatencyState("responding", false, "clear LatencyState.responding", isStillOwned);
     if (!isStillOwned()) return;
-    writeLatencyState("speechOverModel", false, "clear LatencyState.speechOverModel");
+    writeLatencyState("speechOverModel", false, "clear LatencyState.speechOverModel", isStillOwned);
 }
 
 /**
@@ -3847,12 +3868,12 @@ function endModelResponse() {
     const speechOverModel = Boolean(readLatencyState("speechOverModel", false));
     if (!isStillOwned()) return;
     if (!speechOverModel) {
-        writeLatencyState("turnEndedAt", null, "clear LatencyState.turnEndedAt");
+        writeLatencyState("turnEndedAt", null, "clear LatencyState.turnEndedAt", isStillOwned);
         if (!isStillOwned()) return;
     }
-    writeLatencyState("responding", false, "clear LatencyState.responding");
+    writeLatencyState("responding", false, "clear LatencyState.responding", isStillOwned);
     if (!isStillOwned()) return;
-    writeLatencyState("speechOverModel", false, "clear LatencyState.speechOverModel");
+    writeLatencyState("speechOverModel", false, "clear LatencyState.speechOverModel", isStillOwned);
 }
 
 // --- Connection age ---
@@ -5714,8 +5735,11 @@ function isAttemptSuperseded(key, attempt, attemptCount) {
         }
         return current !== attempt;
     } catch (error) {
-        console.error(`Failed to read AppState.${key}:`, error);
-        return attemptCount !== undefined && AppStateAttemptCounts[key] !== attemptCount;
+        const superseded = attemptCount !== undefined && AppStateAttemptCounts[key] !== attemptCount;
+        if (!superseded) {
+            console.error(`Failed to read AppState.${key}:`, error);
+        }
+        return superseded || (attemptCount !== undefined && AppStateAttemptCounts[key] !== attemptCount);
     }
 }
 
@@ -7091,7 +7115,9 @@ async function refreshDeviceLists() {
         ({ attempt, count: attemptCount } = nextAttempt("deviceListAttempt"));
         hasAttempt = true;
     } catch (error) {
-        console.error("Failed to track device list refresh attempt:", error);
+        if (AppStateAttemptCounts.deviceListAttempt === attemptCount) {
+            console.error("Failed to track device list refresh attempt:", error);
+        }
     }
     const isSuperseded = () =>
         AppStateAttemptCounts.deviceListAttempt !== attemptCount ||
@@ -8355,12 +8381,16 @@ function cleanupActiveRecording(recorder, cleanupHook, options) {
             cleanup();
             cleaned = true;
         } catch (error) {
-            console.error("Failed to clean up voice recording:", error);
+            if (isSameTake()) {
+                console.error("Failed to clean up voice recording:", error);
+            }
         }
     }
     if (!cleaned) {
-        runCleanupStep("stop voice recording stream", () =>
-            stopStreamTracks(recorderStream(recorder), "voice recording")
+        runCleanupStep(
+            "stop voice recording stream",
+            () => stopStreamTracks(recorderStream(recorder), "voice recording"),
+            isSameTake
         );
     }
     let recorderReplaced = false;
@@ -9000,8 +9030,10 @@ async function handleRecordClick() {
             cleanupTake = () => {
                 if (cleanedUp) return;
                 cleanedUp = true;
-                runCleanupStep("stop voice recording stream", () =>
-                    stopStreamTracks(recorderStream(activeRecorder) || stream, "voice recording")
+                runCleanupStep(
+                    "stop voice recording stream",
+                    () => stopStreamTracks(recorderStream(activeRecorder) || stream, "voice recording"),
+                    isCurrentTake
                 );
                 clearLimitTimer();
                 clearOwnedRecordingFields();
@@ -9027,8 +9059,10 @@ async function handleRecordClick() {
                     }
                     stop.call(activeRecorder);
                 } catch (error) {
-                    console.error("Could not stop voice recording during cancel:", error);
-                    if (cleanupTake) cleanupTake();
+                    if (!cleanedUp && isCurrentTake()) {
+                        console.error("Could not stop voice recording during cancel:", error);
+                    }
+                    if (!cleanedUp && cleanupTake) cleanupTake();
                     chunks.length = 0;
                 }
             };

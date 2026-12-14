@@ -185,6 +185,15 @@ function loadApp(globals = {}, { radios = [] } = {}) {
         "AppUI",
         "ChatState",
         "LatencyState",
+        "LatencyStateFallback",
+        "setLatencyState",
+        "writeLatencyState",
+        "readLatencyState",
+        "markUserTurnEnd",
+        "markModelResponse",
+        "resetLatencyTurn",
+        "nextAttempt",
+        "isAttemptSuperseded",
         "toggleSchedulingDisable",
         "endSession",
         "refreshDeviceLists",
@@ -52070,5 +52079,262 @@ test("startScreenCapture() pre-picker ownership checks videoAttempt supersession
             assert.equal(camFramesStarted, 0, "superseded prior camera does not send frames");
             assert.deepEqual(dialogs, []);
         }
+    }
+});
+
+test("setLatencyState() and writeLatencyState() preserve newer re-entrant fallback writes and suppress superseded logs", () => {
+    // 1. Re-entrant newer write before outer setter throws must neither log the outer error nor overwrite fallback.
+    {
+        const errors = [];
+        const { context } = loadApp({
+            console: { log() {}, warn() {}, error: (...a) => errors.push(a.join(" ")) },
+        });
+        let nested = false;
+        let stored = false;
+        Object.defineProperty(context.LatencyState, "responding", {
+            configurable: true,
+            get: () => stored,
+            set(v) {
+                if (!nested) {
+                    nested = true;
+                    assert.equal(context.writeLatencyState("responding", false, "inner"), true);
+                    throw new Error("superseded outer latency write");
+                }
+                stored = v;
+            },
+        });
+        assert.equal(context.writeLatencyState("responding", true, "outer"), false);
+        assert.equal(context.readLatencyState("responding", false), false, "outer stale value must not overwrite");
+        assert.equal(context.LatencyStateFallback.responding.active, false, "inner write cleared fallback");
+        assert.deepEqual(errors, [], "superseded outer latency write must not log");
+    }
+
+    // 2. Re-entrant inner fallback write must not be cleared when outer setter returns cleanly.
+    {
+        const errors = [];
+        const { context } = loadApp({
+            console: { log() {}, warn() {}, error: (...a) => errors.push(a.join(" ")) },
+        });
+        let nested = false;
+        Object.defineProperty(context.LatencyState, "responding", {
+            configurable: true,
+            get: () => false,
+            set() {
+                if (!nested) {
+                    nested = true;
+                    assert.equal(context.writeLatencyState("responding", true, "inner"), false);
+                    return;
+                }
+                throw new Error("inner latency fallback");
+            },
+        });
+        assert.equal(context.writeLatencyState("responding", false, "outer"), true);
+        assert.equal(context.LatencyStateFallback.responding.active, true, "outer return must not wipe inner fallback");
+        assert.equal(context.readLatencyState("responding", false), true, "inner fallback value preserved");
+        assert.equal(errors.length, 1, "only owned inner write logs");
+        assert.match(errors[0], /Cleanup step failed \(inner\):/);
+    }
+
+    // 3. Callers thread isStillOwned into writeLatencyState() so a cross-field resetLatencyTurn()
+    //    or endSession() inside a throwing setter suppresses both the stale log and fallback corruption.
+    {
+        const errors = [];
+        const { context } = loadApp({
+            console: { log() {}, warn() {}, error: (...a) => errors.push(a.join(" ")) },
+            performance: { now: () => 2500 },
+        });
+        let tripped = false;
+        let sourceVal = "";
+        Object.defineProperty(context.LatencyState, "source", {
+            configurable: true,
+            get: () => sourceVal,
+            set(v) {
+                if (!tripped) {
+                    tripped = true;
+                    context.resetLatencyTurn();
+                    throw new Error("superseded source write");
+                }
+                sourceVal = v;
+            },
+        });
+        context.markUserTurnEnd("text", { force: true });
+        assert.equal(context.LatencyStateFallback.source.active, false, "superseded source write skips fallback");
+        assert.equal(context.readLatencyState("turnEndedAt", null), null, "resetLatencyTurn() state preserved");
+        assert.deepEqual(errors, [], "superseded markUserTurnEnd() source write must not log");
+
+        // Owned write failure (frozen LatencyState) still logs and records fallback.
+        Object.freeze(context.LatencyState);
+        context.markModelResponse("audio");
+        assert.equal(context.LatencyStateFallback.responding.active, true);
+        assert.equal(context.readLatencyState("responding", false), true);
+        assert.equal(errors.some((line) => /Cleanup step failed \(set LatencyState\.responding\):/.test(line)), true);
+    }
+});
+
+test("isAttemptSuperseded(), refreshDeviceLists(), cleanupActiveRecording(), and handleRecordClick() cancel gate stale catch logs", async () => {
+    // 1. isAttemptSuperseded(): suppresses stale log when throwing getter already bumped AppStateAttemptCounts,
+    //    and still logs when not superseded.
+    {
+        const errors = [];
+        const { context } = loadApp({
+            console: { log() {}, warn() {}, error: (...a) => errors.push(a.join(" ")) },
+        });
+        const rec1 = context.nextAttempt("micAttempt");
+        let mode = "superseded";
+        Object.defineProperty(context.AppState, "micAttempt", {
+            configurable: true,
+            get() {
+                if (mode === "superseded") {
+                    mode = "normal";
+                    context.nextAttempt("micAttempt");
+                    throw new Error("superseded attempt getter");
+                }
+                if (mode === "owned") {
+                    throw new Error("owned attempt getter");
+                }
+                return 2;
+            },
+            set() {},
+        });
+        assert.equal(context.isAttemptSuperseded("micAttempt", rec1.attempt, rec1.count), true);
+        assert.deepEqual(errors, [], "superseded isAttemptSuperseded() catch must not log");
+
+        mode = "normal";
+        const rec2 = context.nextAttempt("micAttempt");
+        mode = "owned";
+        assert.equal(context.isAttemptSuperseded("micAttempt", rec2.attempt, rec2.count), false);
+        assert.equal(errors.length, 1);
+        assert.match(errors[0], /Failed to read AppState\.micAttempt:/);
+    }
+
+    // 2. refreshDeviceLists(): suppresses nextAttempt() catch log when re-entrant refresh superseded it,
+    //    and still logs when AppState is frozen / owned setter throws.
+    {
+        const errors = [];
+        let reentered = false;
+        let val = 0;
+        let nestedPromise = null;
+        const { context } = loadApp({
+            console: { log() {}, warn() {}, error: (...a) => errors.push(a.join(" ")) },
+            navigator: { mediaDevices: { enumerateDevices: async () => [] } },
+        });
+        Object.defineProperty(context.AppState, "deviceListAttempt", {
+            configurable: true,
+            get: () => val,
+            set(v) {
+                val = v;
+                if (!reentered) {
+                    reentered = true;
+                    nestedPromise = context.refreshDeviceLists();
+                    throw new Error("superseded deviceListAttempt setter");
+                }
+            },
+        });
+        await context.refreshDeviceLists();
+        if (nestedPromise) await nestedPromise;
+        assert.deepEqual(errors, [], "superseded refreshDeviceLists() nextAttempt catch must not log");
+
+        Object.defineProperty(context.AppState, "deviceListAttempt", {
+            configurable: true,
+            get: () => val,
+            set() {
+                throw new Error("owned deviceListAttempt setter");
+            },
+        });
+        await context.refreshDeviceLists();
+        assert.equal(errors.length, 1);
+        assert.match(errors[0], /Failed to track device list refresh attempt:/);
+    }
+
+    // 3. cleanupActiveRecording(): suppresses stale cleanup() and stopStreamTracks logs when superseded,
+    //    still stops tracks on superseded take, and still logs on owned failure.
+    {
+        const errors = [];
+        let stopStreamCalls = 0;
+        let stopStreamThrows = true;
+        const { context } = loadApp({
+            console: { log() {}, warn() {}, error: (...a) => errors.push(a.join(" ")) },
+            stopStreamTracks: () => {
+                stopStreamCalls++;
+                if (stopStreamThrows) {
+                    throw new Error("stopStreamTracks boom");
+                }
+            },
+        });
+        let owned = true;
+        context.cleanupActiveRecording(
+            { stream: { id: "rec-stream" } },
+            () => {
+                owned = false;
+                throw new Error("superseded cleanup hook");
+            },
+            { isSameTake: () => owned }
+        );
+        assert.equal(stopStreamCalls, 1, "superseded cleanupActiveRecording() still runs stream track fallback");
+        assert.deepEqual(errors, [], "superseded cleanupActiveRecording() suppresses both cleanup and stream logs");
+
+        stopStreamCalls = 0;
+        context.cleanupActiveRecording(
+            { stream: { id: "rec-stream-owned" } },
+            () => {
+                throw new Error("owned cleanup hook");
+            },
+            { isSameTake: () => true }
+        );
+        assert.equal(stopStreamCalls, 1);
+        assert.equal(errors.length, 2, "owned cleanupActiveRecording() logs both cleanup and stream failures");
+        assert.match(errors[0], /Failed to clean up voice recording:/);
+        assert.match(errors[1], /Cleanup step failed \(stop voice recording stream\):/);
+    }
+
+    // 4. handleRecordClick() cancel closure: suppresses stale error log when activeRecorder.stop() already
+    //    ran onstop/cleanupTake before throwing, or when a newer take superseded it; still logs on owned failure.
+    {
+        const errors = [];
+        let trackStops = 0;
+        let stopMode = "onstopThenThrow";
+        class FakeRecorder {
+            constructor(stream) {
+                this.stream = stream;
+            }
+            start() {}
+            stop() {
+                if (stopMode === "onstopThenThrow") {
+                    if (this.onstop) this.onstop();
+                    throw new Error("post-onstop cancel boom");
+                }
+                if (stopMode === "ownedThrow") {
+                    throw new Error("owned cancel boom");
+                }
+            }
+        }
+        const { context, element } = loadApp({
+            console: { log() {}, warn() {}, error: (...a) => errors.push(a.join(" ")) },
+            MediaRecorder: FakeRecorder,
+            navigator: {
+                mediaDevices: {
+                    getUserMedia: async () => ({
+                        getTracks: () => [{ stop: () => { trackStops++; } }],
+                    }),
+                },
+            },
+            setTimeout: () => 1,
+            clearTimeout() {},
+        });
+        element("newVoiceName").value = "VoiceCancelTest";
+        element("brandedVoiceModal").style.display = "flex";
+
+        await context.handleRecordClick();
+        context.abandonActiveRecording();
+        assert.equal(trackStops, 1, "onstop -> cleanupTake stopped stream tracks");
+        assert.deepEqual(errors, [], "cancel() must not log when stop() already ran cleanupTake before throwing");
+
+        // Owned cancel throw (cleanedUp still false) logs and runs cleanupTake().
+        stopMode = "ownedThrow";
+        await context.handleRecordClick();
+        context.abandonActiveRecording();
+        assert.equal(trackStops, 2, "owned cancel throw still runs cleanupTake()");
+        assert.equal(errors.length, 1);
+        assert.match(errors[0], /Could not stop voice recording during cancel:/);
     }
 });
