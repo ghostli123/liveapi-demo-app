@@ -1204,7 +1204,15 @@ window.addEventListener("load", () => {
     console.log("Hello Gemini Realtime Demo!");
 
     if (isInsecureContext()) {
+        const modalOpenAtStart = modalOpenAttemptCount;
+        const dialogGenAtStart = showModalGeneration;
+        const modalStateAtStart = modalStateChangeCount;
+        const isInsecureNoticeOwned = () =>
+            modalOpenAttemptCount === modalOpenAtStart &&
+            showModalGeneration === dialogGenAtStart &&
+            modalStateChangeCount === modalStateAtStart;
         const showInsecureNotice = () => {
+            if (!isInsecureNoticeOwned()) return;
             try {
                 AppUI.showModal(INSECURE_PAGE_MESSAGE);
             } catch (error) {
@@ -1214,9 +1222,9 @@ window.addEventListener("load", () => {
         let waitingForDialog = false;
         try {
             const registry = globalThis.customElements;
-            if (registry) {
+            if (registry && isInsecureNoticeOwned()) {
                 const whenDefined = registry.whenDefined;
-                if (typeof whenDefined === "function") {
+                if (typeof whenDefined === "function" && isInsecureNoticeOwned()) {
                     const defined = Promise.resolve(whenDefined.call(registry, "md-dialog"));
                     waitingForDialog = true;
                     defined
@@ -5355,14 +5363,28 @@ async function turnBtnClick() {
     }
     if (readAppStateWithFallback("turnStarting", false)) return; // Already waiting for the microphone.
     const sessionAtStart = endSessionCount;
+    const modalOpenAtStart = modalOpenAttemptCount;
+    const dialogGenAtStart = showModalGeneration;
+    const turnAttemptCountAtStart = AppStateAttemptCounts.turnAttempt;
     const initialApi = /** @type {GeminiLiveAPI | null | undefined} */ (readProp(AppState, "geminiLiveApi"));
     if (!initialApi || !readProp(initialApi, "isSetupComplete")) {
-        if (endSessionCount === sessionAtStart) {
-            AppUI.showModal(notReadyMessage("speaking"));
+        const isEarlyReadyOwned = () =>
+            endSessionCount === sessionAtStart &&
+            AppStateAttemptCounts.turnAttempt === turnAttemptCountAtStart &&
+            modalOpenAttemptCount === modalOpenAtStart &&
+            showModalGeneration === dialogGenAtStart;
+        if (isEarlyReadyOwned()) {
+            const turnRecordBeforeNotReady = snapshotAttempt("turnAttempt");
+            if (isEarlyReadyOwned() && !isAttemptRecordSuperseded("turnAttempt", turnRecordBeforeNotReady)) {
+                const message = notReadyMessage("speaking");
+                if (isEarlyReadyOwned() && !isAttemptRecordSuperseded("turnAttempt", turnRecordBeforeNotReady)) {
+                    AppUI.showModal(message);
+                }
+            }
         }
         return;
     }
-    if (endSessionCount !== sessionAtStart) return;
+    if (endSessionCount !== sessionAtStart || AppStateAttemptCounts.turnAttempt !== turnAttemptCountAtStart) return;
     const expectedAttemptCount = AppStateAttemptCounts.turnAttempt + 1;
     let attempt = 0;
     let attemptCount = 0;
@@ -5413,6 +5435,8 @@ async function turnBtnClick() {
         });
         if (!isTurnCountOwned()) return;
         let sent = false;
+        const modalOpenBeforeSend = modalOpenAttemptCount;
+        const dialogGenBeforeSend = showModalGeneration;
         const sendFn = activeApi ? activeApi.sendVoiceActivityMessage : null;
         if (endSessionCount !== sessionAtStart || isAttemptStale("turnAttempt", attempt, attemptCount)) return;
         if (activeApi && typeof sendFn === "function") {
@@ -5436,7 +5460,15 @@ async function turnBtnClick() {
             return;
         }
         if (!sent) {
-            AppUI.showModal(notReadyMessage("speaking"));
+            const isSentFalseModalOwned = () =>
+                endSessionCount === sessionAtStart &&
+                !isAttemptSuperseded("turnAttempt", attempt, attemptCount) &&
+                modalOpenAttemptCount === modalOpenBeforeSend &&
+                showModalGeneration === dialogGenBeforeSend;
+            if (!isSentFalseModalOwned()) return;
+            const message = notReadyMessage("speaking");
+            if (!isSentFalseModalOwned()) return;
+            AppUI.showModal(message);
             return;
         }
         const turnStateGen = ++userTurnStateGeneration;
@@ -7721,7 +7753,17 @@ async function handleRecordClick() {
             ({ attempt, count: attemptCount } = nextAttempt("recordingAttempt"));
             hasAttempt = true;
             abandonCountAtStart = recordingAbandonCount;
-            stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+            if (isTakeSuperseded()) return;
+            const nav = globalThis.navigator;
+            if (isTakeSuperseded()) return;
+            const mediaDevices = nav ? nav.mediaDevices : null;
+            if (isTakeSuperseded()) return;
+            const getUserMedia = mediaDevices ? mediaDevices.getUserMedia : null;
+            if (isTakeSuperseded()) return;
+            if (typeof getUserMedia !== "function") {
+                throw new TypeError("navigator.mediaDevices.getUserMedia is not a function");
+            }
+            stream = await getUserMedia.call(mediaDevices, { audio: true });
             if (isAttemptStale("recordingAttempt", attempt, attemptCount)) {
                 // The dialog was closed, or Record clicked again, meanwhile.
                 stopStreamTracks(stream, "voice recording");
@@ -7916,7 +7958,22 @@ async function handleRecordClick() {
                         return;
                     }
                     // Close first, so the message dialog returns focus to the page.
-                    if (!closeModal() || !isVoiceSelectionOwned()) return;
+                    if (
+                        !closeModal() ||
+                        modalOpenAttemptCount !== modalOpenBeforeAdd ||
+                        showModalGeneration !== dialogGenBeforeAdd
+                    ) {
+                        return;
+                    }
+                    const modalGenAfterClose = modalStateChangeCount;
+                    if (
+                        !isVoiceSelectionOwned() ||
+                        modalStateChangeCount !== modalGenAfterClose ||
+                        modalOpenAttemptCount !== modalOpenBeforeAdd ||
+                        showModalGeneration !== dialogGenBeforeAdd
+                    ) {
+                        return;
+                    }
                     AppUI.showModal(
                         (reachedLimit ? `Recording stopped at the ${formatMinutes(MAX_VOICE_SAMPLE_S)} limit. ` : "") +
                         micStopped +
@@ -7953,7 +8010,16 @@ async function handleRecordClick() {
                 const stateRead = tryReadProp(AppState, "isRecording");
                 return !stateRead.ok || Boolean(stateRead.value);
             };
-            recorder.start();
+            const startRecorder = recorder.start;
+            if (recordingStopCount !== stopCountAtStart && cleanedUp) return;
+            if (isTakeSuperseded() || cleanedUp || recordingStopCount !== stopCountAtStart) {
+                abortSupersededTake();
+                return;
+            }
+            if (typeof startRecorder !== "function") {
+                throw new TypeError("recorder.start is not a function");
+            }
+            startRecorder.call(recorder);
             recorderStarted = true;
             if (recordingStopCount !== stopCountAtStart) return;
             if (isTakeSuperseded() || cleanedUp) {

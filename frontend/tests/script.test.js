@@ -42379,3 +42379,436 @@ test("newUserMessage() and handleRecordClick() guard modal supersession and re-e
         }
     }
 });
+
+test("turnBtnClick() and window load showInsecureNotice() guard modal supersession and re-entrant state changes", async () => {
+    // 1. turnBtnClick() early (!isSetupComplete) branch: preserves newer modal or suppresses stale modal
+    //    when showModal(), openModal(), endSession(), cancelTurnStart(), or AppState.turnAttempt++ runs
+    //    inside #disconnected.hidden during notReadyMessage("speaking") or inside isSetupComplete.
+    for (const mode of ["showModal", "openModal", "endSession", "cancelTurnStart", "turnAttemptBump", "setupGetterShowModal", "normal"]) {
+        const { context, element } = loadApp({});
+        const dialogs = recordDialogs(context);
+        let fired = false;
+        const trigger = () => {
+            if (fired) return;
+            fired = true;
+            if (mode === "showModal" || mode === "setupGetterShowModal") {
+                context.AppUI.showModal(`Newer modal during early turnBtn (${mode})`);
+            } else if (mode === "openModal") {
+                context.openModal();
+            } else if (mode === "endSession") {
+                context.endSession();
+            } else if (mode === "cancelTurnStart") {
+                context.cancelTurnStart();
+            } else if (mode === "turnAttemptBump") {
+                context.AppState.turnAttempt += 1;
+            }
+        };
+        if (mode === "setupGetterShowModal") {
+            Object.defineProperty(context.AppState.geminiLiveApi, "isSetupComplete", {
+                configurable: true,
+                get() {
+                    trigger();
+                    return false;
+                },
+            });
+        } else {
+            context.AppState.geminiLiveApi.isSetupComplete = false;
+            const disconnectedEl = element("disconnected");
+            Object.defineProperty(disconnectedEl, "hidden", {
+                configurable: true,
+                get() {
+                    if (mode !== "normal") trigger();
+                    return false;
+                },
+            });
+        }
+
+        await context.turnBtnClick();
+        if (mode !== "normal") assert.equal(fired, true, `early/${mode}: trigger ran`);
+        if (mode === "showModal" || mode === "setupGetterShowModal") {
+            assert.deepEqual(dialogs, [`Newer modal during early turnBtn (${mode})`]);
+            assert.equal(element("dialogMessage").textContent, `Newer modal during early turnBtn (${mode})`);
+        } else if (mode === "openModal" || mode === "endSession" || mode === "cancelTurnStart" || mode === "turnAttemptBump") {
+            assert.deepEqual(dialogs, [], `early/${mode}: suppresses stale modal`);
+        } else {
+            assert.deepEqual(dialogs, ["Connect before speaking."]);
+        }
+    }
+
+    // 2. turnBtnClick() !sent branch: preserves newer modal or suppresses stale modal across
+    //    sendVoiceActivityMessage() and notReadyMessage("speaking").
+    for (const mode of ["showModal", "openModal", "endSession", "cancelTurnStart", "turnAttemptBump", "sendShowModal", "normal"]) {
+        const { context, element } = loadApp({});
+        const dialogs = recordDialogs(context);
+        context.showMicState(true);
+        context.AppState.geminiLiveApi.isSetupComplete = true;
+        let fired = false;
+        const trigger = () => {
+            if (fired) return;
+            fired = true;
+            if (mode === "showModal" || mode === "sendShowModal") {
+                context.AppUI.showModal(`Newer modal during !sent turnBtn (${mode})`);
+            } else if (mode === "openModal") {
+                context.openModal();
+            } else if (mode === "endSession") {
+                context.endSession();
+            } else if (mode === "cancelTurnStart") {
+                context.cancelTurnStart();
+            } else if (mode === "turnAttemptBump") {
+                context.AppState.turnAttempt += 1;
+            }
+        };
+        context.AppState.geminiLiveApi.sendVoiceActivityMessage = () => {
+            if (mode === "sendShowModal") trigger();
+            return false;
+        };
+        if (mode !== "sendShowModal" && mode !== "normal") {
+            const disconnectedEl = element("disconnected");
+            Object.defineProperty(disconnectedEl, "hidden", {
+                configurable: true,
+                get() {
+                    trigger();
+                    return false;
+                },
+            });
+        }
+
+        await context.turnBtnClick();
+        if (mode !== "normal") assert.equal(fired, true, `sentFalse/${mode}: trigger ran`);
+        if (mode === "showModal" || mode === "sendShowModal") {
+            assert.deepEqual(dialogs, [`Newer modal during !sent turnBtn (${mode})`]);
+            assert.equal(element("dialogMessage").textContent, `Newer modal during !sent turnBtn (${mode})`);
+        } else if (mode === "openModal" || mode === "endSession" || mode === "cancelTurnStart" || mode === "turnAttemptBump") {
+            assert.deepEqual(dialogs, [], `sentFalse/${mode}: suppresses stale modal`);
+        } else {
+            assert.deepEqual(dialogs, ["Connect before speaking."]);
+        }
+    }
+
+    // 3. window load showInsecureNotice(): preserves modals opened before customElements.whenDefined("md-dialog")
+    //    resolves or inside the whenDefined getter, and still shows the insecure-page notice normally.
+    for (const mode of ["showModalBeforeResolve", "openModalBeforeResolve", "setModalOpenBeforeResolve", "whenDefinedGetterShowModal", "normal"]) {
+        let loadCb = null;
+        let resolveDefined = null;
+        const definedPromise = new Promise((r) => {
+            resolveDefined = r;
+        });
+        let whenDefinedTags = [];
+        let appRef = null;
+        const customElements = {};
+        if (mode === "whenDefinedGetterShowModal") {
+            let getterFired = false;
+            Object.defineProperty(customElements, "whenDefined", {
+                configurable: true,
+                get() {
+                    if (!getterFired) {
+                        getterFired = true;
+                        appRef.context.AppUI.showModal("Modal opened in whenDefined getter");
+                    }
+                    return (tag) => {
+                        whenDefinedTags.push(tag);
+                        return definedPromise;
+                    };
+                },
+            });
+        } else {
+            customElements.whenDefined = (tag) => {
+                whenDefinedTags.push(tag);
+                return definedPromise;
+            };
+        }
+        appRef = loadApp({
+            window: {
+                isSecureContext: false,
+                location: { protocol: "http:", host: "192.168.1.5:8080" },
+                addEventListener(type, cb) {
+                    if (type === "load") loadCb = cb;
+                },
+            },
+            customElements,
+        });
+        const { context, element } = appRef;
+        const dialogs = recordDialogs(context);
+        assert.equal(typeof loadCb, "function", `${mode}: registered load listener`);
+        loadCb();
+
+        if (mode === "showModalBeforeResolve") {
+            context.AppUI.showModal("User opened modal before md-dialog defined");
+        } else if (mode === "openModalBeforeResolve") {
+            context.openModal();
+        } else if (mode === "setModalOpenBeforeResolve") {
+            context.setModalOpen(true);
+        }
+
+        resolveDefined();
+        await new Promise((r) => setTimeout(r, 0));
+
+        if (mode === "showModalBeforeResolve") {
+            assert.deepEqual(dialogs, ["User opened modal before md-dialog defined"]);
+            assert.equal(element("dialogMessage").textContent, "User opened modal before md-dialog defined");
+        } else if (mode === "openModalBeforeResolve" || mode === "setModalOpenBeforeResolve") {
+            assert.deepEqual(dialogs, [], `${mode}: does not overwrite opened modal`);
+        } else if (mode === "whenDefinedGetterShowModal") {
+            assert.equal(
+                whenDefinedTags.includes("md-dialog"),
+                false,
+                "whenDefinedGetterShowModal: skips invoking whenDefined('md-dialog')"
+            );
+            assert.deepEqual(dialogs, ["Modal opened in whenDefined getter"]);
+        } else {
+            assert.equal(whenDefinedTags.includes("md-dialog"), true, "normal: waited for md-dialog");
+            assert.equal(dialogs.length, 1);
+            assert.match(dialogs[0], /plain http from another machine/);
+        }
+    }
+});
+
+test("handleRecordClick() guards navigator/mediaDevices/getUserMedia getters, recorder.start getter, and post-closeModal modal supersession", async () => {
+    // 1. navigator / mediaDevices / getUserMedia getters: re-entrant abandonActiveRecording() or
+    //    closeModal() skips invoking getUserMedia and shows no modal; missing getUserMedia reports error.
+    for (const [site, action] of [
+        ["navigator", "abandon"],
+        ["mediaDevices", "abandon"],
+        ["mediaDevices", "closeModal"],
+        ["getUserMedia", "abandon"],
+        ["getUserMedia", "closeModal"],
+        ["missingGetUserMedia", "normal"],
+    ]) {
+        let gumCalls = 0;
+        let gumReceiver = null;
+        let appRef = null;
+        const trigger = () => {
+            if (action === "abandon") appRef.context.abandonActiveRecording();
+            else if (action === "closeModal") appRef.context.closeModal();
+        };
+        const mediaDevices = {};
+        if (site === "getUserMedia") {
+            Object.defineProperty(mediaDevices, "getUserMedia", {
+                configurable: true,
+                get() {
+                    trigger();
+                    return async function () {
+                        gumCalls++;
+                        gumReceiver = this;
+                        return { getTracks: () => [{ stop() {} }] };
+                    };
+                },
+            });
+        } else if (site !== "missingGetUserMedia") {
+            mediaDevices.getUserMedia = async function () {
+                gumCalls++;
+                gumReceiver = this;
+                return { getTracks: () => [{ stop() {} }] };
+            };
+        }
+        const nav = {};
+        if (site === "mediaDevices") {
+            Object.defineProperty(nav, "mediaDevices", {
+                configurable: true,
+                get() {
+                    trigger();
+                    return mediaDevices;
+                },
+            });
+        } else {
+            nav.mediaDevices = mediaDevices;
+        }
+        const globals = site === "navigator" ? {} : { navigator: nav };
+        appRef = loadApp(globals);
+        if (site === "navigator") {
+            Object.defineProperty(appRef.context.globalThis, "navigator", {
+                configurable: true,
+                get() {
+                    trigger();
+                    return nav;
+                },
+            });
+        }
+        const { context, element } = appRef;
+        const dialogs = recordDialogs(context);
+        context.openModal();
+        element("newVoiceName").value = "Alice";
+        await context.handleRecordClick();
+        assert.equal(gumCalls, 0, `${site}/${action}: getUserMedia not invoked`);
+        assert.equal(gumReceiver, null);
+        if (site === "missingGetUserMedia") {
+            assert.equal(dialogs.length, 1);
+            assert.match(dialogs[0], /^Could not start recording:/);
+        } else {
+            assert.deepEqual(dialogs, [], `${site}/${action}: no error dialog`);
+        }
+    }
+
+    // 2. recorder.start getter: re-entrant abandonActiveRecording(), closeModal(), or stopRecording()
+    //    aborts without calling start(), stops the stream, and clears limitTimer; non-function start
+    //    reports error; normal path binds `this === recorder`.
+    for (const mode of ["abandon", "closeModal", "stopRecording", "notFunction", "normal"]) {
+        let startCalls = 0;
+        let startReceiver = null;
+        let trackStopped = false;
+        let appRef = null;
+        const timers = new Set();
+        let nextTimerId = 1;
+        const setTimeoutFn = () => {
+            const id = nextTimerId++;
+            timers.add(id);
+            return id;
+        };
+        const clearTimeoutFn = (id) => {
+            timers.delete(id);
+        };
+        class FakeMediaRecorder {
+            constructor(stream) {
+                this.stream = stream;
+                this.state = "inactive";
+            }
+            get start() {
+                if (mode === "abandon") appRef.context.abandonActiveRecording();
+                else if (mode === "closeModal") appRef.context.closeModal();
+                else if (mode === "stopRecording") appRef.context.stopRecording();
+                else if (mode === "notFunction") return null;
+                return function () {
+                    startCalls++;
+                    startReceiver = this;
+                    this.state = "recording";
+                };
+            }
+            stop() {
+                this.state = "inactive";
+            }
+        }
+        appRef = loadApp({
+            setTimeout: setTimeoutFn,
+            clearTimeout: clearTimeoutFn,
+            navigator: {
+                mediaDevices: {
+                    getUserMedia: async () => ({
+                        getTracks: () => [
+                            {
+                                stop() {
+                                    trackStopped = true;
+                                },
+                            },
+                        ],
+                    }),
+                },
+            },
+            MediaRecorder: FakeMediaRecorder,
+        });
+        const { context, element } = appRef;
+        const dialogs = recordDialogs(context);
+        context.openModal();
+        element("newVoiceName").value = "Bob";
+        await context.handleRecordClick();
+        if (mode === "normal") {
+            assert.equal(startCalls, 1, "normal: recorder.start called once");
+            assert.equal(startReceiver, context.AppState.mediaRecorder, "normal: receiver is recorder");
+            assert.equal(trackStopped, false, "normal: track kept alive");
+            assert.equal(timers.size, 1, "normal: limitTimer armed");
+            assert.deepEqual(dialogs, []);
+        } else if (mode === "notFunction") {
+            assert.equal(startCalls, 0);
+            assert.equal(trackStopped, true, "notFunction: stream stopped");
+            assert.equal(timers.size, 0, "notFunction: limitTimer cleared");
+            assert.equal(dialogs.length, 1);
+            assert.match(dialogs[0], /^Could not start recording:/);
+        } else {
+            assert.equal(startCalls, 0, `${mode}: recorder.start not invoked`);
+            assert.equal(trackStopped, true, `${mode}: stream stopped`);
+            assert.equal(timers.size, 0, `${mode}: limitTimer cleared`);
+            assert.deepEqual(dialogs, [], `${mode}: no error dialog`);
+        }
+    }
+
+    // 3. recorder.onstop post-closeModal modal supersession: preserves newer modal opened during
+    //    opener.focus() in closeModal() OR during AppState.voiceAttempt read in post-closeModal
+    //    isVoiceSelectionOwned(), and shows success modal normally.
+    for (const mode of ["openerFocusShowModal", "voiceAttemptShowModal", "voiceAttemptOpenModal", "voiceAttemptSetModalOpen", "normal"]) {
+        let onstopPromise = null;
+        const app = loadApp({
+            setTimeout: () => 1,
+            clearTimeout() {},
+            OfflineAudioContext: fakeOfflineAudioContext(12),
+            FileReader: FakeFileReader,
+            Blob,
+            navigator: {
+                mediaDevices: {
+                    getUserMedia: async () => ({ getTracks: () => [{ stop() {} }] }),
+                },
+            },
+            MediaRecorder: class {
+                constructor(stream) {
+                    this.stream = stream;
+                    this.state = "inactive";
+                }
+                start() {
+                    this.state = "recording";
+                }
+                stop() {
+                    this.state = "inactive";
+                    if (this.ondataavailable) {
+                        this.ondataavailable({ data: new Blob([new Uint8Array(16)]) });
+                    }
+                    if (this.onstop) onstopPromise = this.onstop();
+                }
+            },
+        });
+        const { context, element, document } = app;
+        const dialogs = recordDialogs(context);
+        let focusRan = false;
+        if (mode === "openerFocusShowModal") {
+            document.activeElement = {
+                focus() {
+                    focusRan = true;
+                    context.AppUI.showModal("Newer modal during closeModal opener focus");
+                },
+            };
+        }
+        context.openModal();
+        element("newVoiceName").value = "Carol";
+        await context.handleRecordClick();
+
+        let voiceAttemptVal = context.AppState.voiceAttempt;
+        let voiceTriggerRan = false;
+        if (mode.startsWith("voiceAttempt")) {
+            Object.defineProperty(context.AppState, "voiceAttempt", {
+                configurable: true,
+                get() {
+                    if (!voiceTriggerRan && element("brandedVoiceModal").style.display === "none") {
+                        voiceTriggerRan = true;
+                        if (mode === "voiceAttemptShowModal") {
+                            context.AppUI.showModal("Newer modal during post-closeModal voiceAttempt");
+                        } else if (mode === "voiceAttemptOpenModal") {
+                            context.openModal();
+                        } else if (mode === "voiceAttemptSetModalOpen") {
+                            context.setModalOpen(true);
+                        }
+                    }
+                    return voiceAttemptVal;
+                },
+                set(v) {
+                    voiceAttemptVal = v;
+                },
+            });
+        }
+
+        context.stopRecording();
+        await onstopPromise;
+
+        if (mode === "openerFocusShowModal") {
+            assert.equal(focusRan, true);
+            assert.deepEqual(dialogs, ["Newer modal during closeModal opener focus"]);
+            assert.equal(element("dialogMessage").textContent, "Newer modal during closeModal opener focus");
+        } else if (mode === "voiceAttemptShowModal") {
+            assert.equal(voiceTriggerRan, true);
+            assert.deepEqual(dialogs, ["Newer modal during post-closeModal voiceAttempt"]);
+            assert.equal(element("dialogMessage").textContent, "Newer modal during post-closeModal voiceAttempt");
+        } else if (mode === "voiceAttemptOpenModal" || mode === "voiceAttemptSetModalOpen") {
+            assert.equal(voiceTriggerRan, true);
+            assert.deepEqual(dialogs, [], `${mode}: does not show success modal over reopened modal`);
+        } else {
+            assert.equal(dialogs.length, 1);
+            assert.match(dialogs[0], /New branded voice "Carol" has been created and selected/);
+        }
+    }
+});
