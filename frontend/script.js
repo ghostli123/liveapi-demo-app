@@ -522,6 +522,8 @@ function initApplicationManagers() {
             const sessionAtStart = endSessionCount;
             const connectAtStart = connectAttempt;
             const resumeAtStart = resumeAttempt;
+            const modalOpenAtStart = modalOpenAttemptCount;
+            const dialogGenAtStart = showModalGeneration;
             const isSameEnd = () =>
                 endSessionCount === sessionAtStart + 1 &&
                 connectAttempt === connectAtStart &&
@@ -529,7 +531,13 @@ function initApplicationManagers() {
             endSession();
             if (!isSameEnd()) return;
             runCleanupStep("report error in chat", () => newErrorMessage(message));
-            if (!isSameEnd()) return;
+            if (
+                !isSameEnd() ||
+                modalOpenAttemptCount !== modalOpenAtStart ||
+                showModalGeneration !== dialogGenAtStart
+            ) {
+                return;
+            }
             AppUI.showModal(message);
         };
 
@@ -537,6 +545,8 @@ function initApplicationManagers() {
             const sessionAtStart = endSessionCount;
             const connectAtStart = connectAttempt;
             const resumeAtStart = resumeAttempt;
+            const modalOpenAtStart = modalOpenAttemptCount;
+            const dialogGenAtStart = showModalGeneration;
             const isSameEnd = () =>
                 endSessionCount === sessionAtStart + 1 &&
                 connectAttempt === connectAtStart &&
@@ -544,7 +554,13 @@ function initApplicationManagers() {
             endSession();
             if (!isSameEnd()) return;
             runCleanupStep("report idle timeout in chat", () => newSystemMessage(message));
-            if (!isSameEnd()) return;
+            if (
+                !isSameEnd() ||
+                modalOpenAttemptCount !== modalOpenAtStart ||
+                showModalGeneration !== dialogGenAtStart
+            ) {
+                return;
+            }
             AppUI.showModal(message);
         };
         api.onReceiveResponse = handleReceiveResponse;
@@ -746,11 +762,17 @@ function initApplicationManagers() {
         };
         liveVideoManager.onEnded = (track) => {
             const sessionAtStart = endSessionCount;
+            const connectAtStart = connectAttempt;
+            const resumeAtStart = resumeAttempt;
+            const modalOpenAtStart = modalOpenAttemptCount;
+            const dialogGenAtStart = showModalGeneration;
             const expectedStopToken = stopVideoTrackCallCount + 1;
             runCleanupStep("stopSendingVideoTrack", () => stopSendingVideoTrack(track, "camera"));
             const stopOwnership = lastStopVideoTrackOwnership;
             if (
                 endSessionCount !== sessionAtStart ||
+                connectAttempt !== connectAtStart ||
+                resumeAttempt !== resumeAtStart ||
                 stopVideoTrackCallCount !== expectedStopToken ||
                 !stopOwnership ||
                 stopOwnership.token !== expectedStopToken ||
@@ -762,8 +784,12 @@ function initApplicationManagers() {
             runCleanupStep("showCameraState", () => showCameraState(false));
             if (
                 endSessionCount !== sessionAtStart ||
+                connectAttempt !== connectAtStart ||
+                resumeAttempt !== resumeAtStart ||
                 stopVideoTrackCallCount !== expectedStopToken ||
-                isAttemptRecordSuperseded("videoAttempt", videoRecord)
+                isAttemptRecordSuperseded("videoAttempt", videoRecord) ||
+                modalOpenAttemptCount !== modalOpenAtStart ||
+                showModalGeneration !== dialogGenAtStart
             ) {
                 return;
             }
@@ -3540,9 +3566,12 @@ async function handleSessionResumptionReconnect() {
     if (!api) return;
 
     const sessionAtStart = endSessionCount;
+    const connectAtStart = connectAttempt;
     const attempt = ++resumeAttempt;
     const isSessionUnended = () => {
-        if (endSessionCount !== sessionAtStart || attempt !== resumeAttempt) return false;
+        if (endSessionCount !== sessionAtStart || connectAttempt !== connectAtStart || attempt !== resumeAttempt) {
+            return false;
+        }
         try {
             return AppState.geminiLiveApi === api;
         } catch {
@@ -3550,12 +3579,30 @@ async function handleSessionResumptionReconnect() {
             return true;
         }
     };
-    const reportResumeFailure = (/** @type {string} */ message) => {
+    const reportResumeFailure = (
+        /** @type {string} */ message,
+        modalOpenBefore = modalOpenAttemptCount,
+        dialogGenBefore = showModalGeneration
+    ) => {
         if (!isSessionUnended()) return;
         endSession();
-        if (endSessionCount !== sessionAtStart + 1 || attempt !== resumeAttempt) return;
+        if (
+            endSessionCount !== sessionAtStart + 1 ||
+            connectAttempt !== connectAtStart ||
+            attempt !== resumeAttempt
+        ) {
+            return;
+        }
         runCleanupStep("report resume error in chat", () => newErrorMessage(message));
-        if (endSessionCount !== sessionAtStart + 1 || attempt !== resumeAttempt) return;
+        if (
+            endSessionCount !== sessionAtStart + 1 ||
+            connectAttempt !== connectAtStart ||
+            attempt !== resumeAttempt ||
+            modalOpenAttemptCount !== modalOpenBefore ||
+            showModalGeneration !== dialogGenBefore
+        ) {
+            return;
+        }
         AppUI.showModal(message);
     };
     let resumeFn;
@@ -3609,6 +3656,9 @@ async function handleSessionResumptionReconnect() {
         if (!isSessionUnended()) return;
     } catch (error) {
         console.error("Session resumption setup failed:", error);
+        if (!isSessionUnended()) return;
+        const modalOpenBeforeError = modalOpenAttemptCount;
+        const dialogGenBeforeError = showModalGeneration;
         const message = `Could not resume the session: ${errorReason(error)}`;
         if (isSessionUnended()) {
             try {
@@ -3627,7 +3677,7 @@ async function handleSessionResumptionReconnect() {
             } catch (callbackError) {
                 console.error("Session resumption error callback failed:", callbackError);
             }
-            reportResumeFailure(message);
+            reportResumeFailure(message, modalOpenBeforeError, dialogGenBeforeError);
         }
         return;
     }
@@ -3641,8 +3691,10 @@ async function handleSessionResumptionReconnect() {
         // sticks in "connecting".
         console.error("Session resumption failed: ", error);
         if (isSessionUnended()) {
+            const modalOpenBeforeError = modalOpenAttemptCount;
+            const dialogGenBeforeError = showModalGeneration;
             const message = `Could not resume the session: ${errorReason(error)}`;
-            reportResumeFailure(message);
+            reportResumeFailure(message, modalOpenBeforeError, dialogGenBeforeError);
         }
     }
 }
@@ -5218,9 +5270,18 @@ const CAMERA_ENDED_MESSAGE =
 // stopping it: turn the mic off and say why.
 function microphoneEnded(message = MIC_ENDED_MESSAGE) {
     const sessionAtStart = endSessionCount;
+    const connectAtStart = connectAttempt;
+    const resumeAtStart = resumeAttempt;
+    const modalOpenAtStart = modalOpenAttemptCount;
+    const dialogGenAtStart = showModalGeneration;
     const micRecord = snapshotAttempt("micAttempt");
     if (!isMicOn()) return;
-    if (endSessionCount !== sessionAtStart || isAttemptRecordSuperseded("micAttempt", micRecord)) {
+    if (
+        endSessionCount !== sessionAtStart ||
+        connectAttempt !== connectAtStart ||
+        resumeAttempt !== resumeAtStart ||
+        isAttemptRecordSuperseded("micAttempt", micRecord)
+    ) {
         return;
     }
     const expectedMicCount = AppStateAttemptCounts.micAttempt + 1;
@@ -5228,9 +5289,13 @@ function microphoneEnded(message = MIC_ENDED_MESSAGE) {
     const micBump = AppStateAttemptLastBumped.micAttempt;
     if (
         endSessionCount !== sessionAtStart ||
+        connectAttempt !== connectAtStart ||
+        resumeAttempt !== resumeAtStart ||
         !micBump ||
         micBump.count !== expectedMicCount ||
-        isAttemptRecordSuperseded("micAttempt", micBump)
+        isAttemptRecordSuperseded("micAttempt", micBump) ||
+        modalOpenAttemptCount !== modalOpenAtStart ||
+        showModalGeneration !== dialogGenAtStart
     ) {
         return;
     }

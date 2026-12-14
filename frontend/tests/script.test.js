@@ -41514,3 +41514,418 @@ test("startAudioInput(), turnBtnClick(), and newUserMessage() guard modal supers
         }
     }
 });
+
+test("onErrorMessage(), onIdleTimeout(), and handleSessionResumptionReconnect() guard modal supersession and reconnect ownership", async () => {
+    // 1. onErrorMessage() and onIdleTimeout(): preserve newer modals opened during endSession() or chat writes;
+    //    normal paths still show their modal.
+    for (const [handlerName, triggerSite, modalMode] of [
+        ["onErrorMessage", "endSession", "showModal"],
+        ["onErrorMessage", "endSession", "openModal"],
+        ["onErrorMessage", "chatWrite", "showModal"],
+        ["onErrorMessage", "chatWrite", "openModal"],
+        ["onErrorMessage", "none", "normal"],
+        ["onIdleTimeout", "endSession", "showModal"],
+        ["onIdleTimeout", "endSession", "openModal"],
+        ["onIdleTimeout", "chatWrite", "showModal"],
+        ["onIdleTimeout", "chatWrite", "openModal"],
+        ["onIdleTimeout", "none", "normal"],
+    ]) {
+        const { context, element, api } = loadSession();
+        const dialogs = [];
+        const origShowModal = context.AppUI.showModal;
+        context.AppUI.showModal = (msg) => {
+            dialogs.push(msg);
+            return origShowModal.call(context.AppUI, msg);
+        };
+        const fireModal = () => {
+            if (modalMode === "showModal") {
+                context.AppUI.showModal(`Newer modal during ${handlerName} ${triggerSite}`);
+            } else if (modalMode === "openModal") {
+                context.openModal();
+            }
+        };
+        if (triggerSite === "endSession") {
+            const origDisconnect = api.disconnect;
+            api.disconnect = (...args) => {
+                const res = origDisconnect ? origDisconnect.apply(api, args) : undefined;
+                fireModal();
+                return res;
+            };
+        } else if (triggerSite === "chatWrite") {
+            const textChat = element("text-chat");
+            const origAppend = textChat.appendChild;
+            textChat.appendChild = (child) => {
+                const res = origAppend.call(textChat, child);
+                fireModal();
+                return res;
+            };
+        }
+        api[handlerName](`Old ${handlerName} message`);
+        if (modalMode === "showModal") {
+            assert.deepEqual(
+                dialogs,
+                [`Newer modal during ${handlerName} ${triggerSite}`],
+                `${handlerName}/${triggerSite}/showModal`
+            );
+            assert.equal(
+                element("dialogMessage").textContent,
+                `Newer modal during ${handlerName} ${triggerSite}`
+            );
+        } else if (modalMode === "openModal") {
+            assert.deepEqual(dialogs, [], `${handlerName}/${triggerSite}/openModal`);
+        } else {
+            assert.deepEqual(dialogs, [`Old ${handlerName} message`], `${handlerName}/normal`);
+            assert.equal(element("dialogMessage").textContent, `Old ${handlerName} message`);
+        }
+    }
+
+    // 2. handleSessionResumptionReconnect() reportResumeFailure(): preserves newer modals opened during
+    //    errorReason(), endSession(), or chat write in both pre-resume and resume() catch paths, and still
+    //    shows its modal normally (including when an unrelated modal opened/closed while awaiting resume()).
+    for (const [phase, triggerSite, modalMode] of [
+        ["setup", "errorReason", "showModal"],
+        ["setup", "errorReason", "openModal"],
+        ["setup", "endSession", "showModal"],
+        ["setup", "chatWrite", "showModal"],
+        ["setup", "chatWrite", "openModal"],
+        ["setup", "none", "normal"],
+        ["resume", "errorReason", "showModal"],
+        ["resume", "errorReason", "openModal"],
+        ["resume", "endSession", "showModal"],
+        ["resume", "chatWrite", "showModal"],
+        ["resume", "chatWrite", "openModal"],
+        ["resume", "duringAwaitResume", "normal"],
+        ["resume", "none", "normal"],
+    ]) {
+        const { context, element, api } = loadSession();
+        const dialogs = [];
+        const origShowModal = context.AppUI.showModal;
+        context.AppUI.showModal = (msg) => {
+            dialogs.push(msg);
+            return origShowModal.call(context.AppUI, msg);
+        };
+        const fireModal = () => {
+            if (modalMode === "showModal") {
+                context.AppUI.showModal(`Newer modal during resume ${phase}/${triggerSite}`);
+            } else if (modalMode === "openModal") {
+                context.openModal();
+            }
+        };
+        const makeErr = (text) => {
+            const err = {};
+            Object.defineProperty(err, "message", {
+                configurable: true,
+                get() {
+                    if (triggerSite === "errorReason") fireModal();
+                    return text;
+                },
+            });
+            return err;
+        };
+        api.onErrorMessage = null;
+        if (phase === "setup") {
+            Object.defineProperty(api, "resume", {
+                configurable: true,
+                get() {
+                    throw makeErr("setup boom");
+                },
+            });
+        } else {
+            api.resume = async () => {
+                if (triggerSite === "duringAwaitResume") {
+                    context.openModal();
+                    context.closeModal();
+                }
+                throw makeErr("resume boom");
+            };
+        }
+        if (triggerSite === "endSession") {
+            const origDisconnect = api.disconnect;
+            api.disconnect = (...args) => {
+                const res = origDisconnect ? origDisconnect.apply(api, args) : undefined;
+                fireModal();
+                return res;
+            };
+        } else if (triggerSite === "chatWrite") {
+            const textChat = element("text-chat");
+            const origAppend = textChat.appendChild;
+            textChat.appendChild = (child) => {
+                const res = origAppend.call(textChat, child);
+                fireModal();
+                return res;
+            };
+        }
+
+        await context.handleSessionResumptionReconnect();
+
+        if (modalMode === "showModal") {
+            assert.deepEqual(
+                dialogs,
+                [`Newer modal during resume ${phase}/${triggerSite}`],
+                `${phase}/${triggerSite}/showModal`
+            );
+            assert.equal(
+                element("dialogMessage").textContent,
+                `Newer modal during resume ${phase}/${triggerSite}`
+            );
+        } else if (modalMode === "openModal") {
+            assert.deepEqual(dialogs, [], `${phase}/${triggerSite}/openModal`);
+        } else {
+            const expected =
+                phase === "setup"
+                    ? "Could not resume the session: setup boom"
+                    : "Could not resume the session: resume boom";
+            assert.deepEqual(dialogs, [expected], `${phase}/${triggerSite}/normal`);
+            assert.equal(element("dialogMessage").textContent, expected);
+        }
+    }
+
+    const makeReconnectSession = () => {
+        const app = loadSession({
+            getAvatarVideoElement: () => null,
+            GeminiLiveAPI: class extends FakeGeminiLiveAPI {
+                constructor(...args) {
+                    super(...args);
+                    return new Proxy(this, {
+                        get(target, prop) {
+                            if (prop in target) return target[prop];
+                            return () => {};
+                        },
+                    });
+                }
+            },
+        });
+        app.element("location").value = "us-central1";
+        app.element("environment").value = "prod-us-rep";
+        app.element("model").value = "gemini-3.8-live";
+        app.element("transportMode").value = "websocket";
+        return app;
+    };
+
+    // 3. handleSessionResumptionReconnect() reportResumeFailure(): skips stale chat write / modal when
+    //    connectBtnClick() runs re-entrantly during endSession() or newErrorMessage().
+    for (const triggerSite of ["endSession", "chatWrite"]) {
+        const { context, element, api } = makeReconnectSession();
+        const dialogs = [];
+        const origShowModal = context.AppUI.showModal;
+        context.AppUI.showModal = (msg) => {
+            dialogs.push(msg);
+            return origShowModal.call(context.AppUI, msg);
+        };
+        let reconnected = false;
+        const triggerConnect = () => {
+            if (reconnected) return;
+            reconnected = true;
+            context.connectBtnClick();
+        };
+        api.onErrorMessage = null;
+        api.connect = () => new Promise(() => {});
+        api.resume = async () => {
+            throw new Error("resume failed");
+        };
+        let errorChatWrites = 0;
+        const textChat = element("text-chat");
+        const origAppend = textChat.appendChild;
+        textChat.appendChild = (child) => {
+            if (String(child?.textContent || "").includes("Could not resume the session")) {
+                errorChatWrites++;
+                if (triggerSite === "chatWrite") triggerConnect();
+            }
+            return origAppend.call(textChat, child);
+        };
+        if (triggerSite === "endSession") {
+            const origDisconnect = api.disconnect;
+            api.disconnect = (...args) => {
+                const res = origDisconnect ? origDisconnect.apply(api, args) : undefined;
+                triggerConnect();
+                return res;
+            };
+        }
+
+        await context.handleSessionResumptionReconnect();
+        assert.equal(reconnected, true, triggerSite);
+        assert.deepEqual(dialogs, [], `${triggerSite}: stale resume modal suppressed`);
+        if (triggerSite === "endSession") {
+            assert.equal(errorChatWrites, 0, "endSession reconnect skips stale chat error write");
+        } else {
+            assert.equal(errorChatWrites, 1, "chatWrite reconnect happened during error write");
+        }
+    }
+});
+
+test("microphoneEnded() and liveVideoManager.onEnded guard modal supersession and reconnect ownership", () => {
+    const makeMediaSession = () => {
+        const app = loadSession({
+            getAvatarVideoElement: () => null,
+            GeminiLiveAPI: class extends FakeGeminiLiveAPI {
+                constructor(...args) {
+                    super(...args);
+                    return new Proxy(this, {
+                        get(target, prop) {
+                            if (prop in target) return target[prop];
+                            return () => {};
+                        },
+                    });
+                }
+            },
+        });
+        app.element("location").value = "us-central1";
+        app.element("environment").value = "prod-us-rep";
+        app.element("model").value = "gemini-3.8-live";
+        app.element("transportMode").value = "websocket";
+        return app;
+    };
+
+    // 1. microphoneEnded(): preserves newer modal opened during isMicOn() or micBtnClick(), and skips modal
+    //    if connectBtnClick() or handleSessionResumptionReconnect() runs during isMicOn() or micBtnClick().
+    for (const [triggerSite, mode] of [
+        ["isMicOn", "showModal"],
+        ["isMicOn", "openModal"],
+        ["isMicOn", "connect"],
+        ["isMicOn", "resume"],
+        ["micBtnClick", "showModal"],
+        ["micBtnClick", "openModal"],
+        ["micBtnClick", "connect"],
+        ["micBtnClick", "resume"],
+        ["none", "normal"],
+    ]) {
+        const { context, element, api } = makeMediaSession();
+        const dialogs = [];
+        const origShowModal = context.AppUI.showModal;
+        context.AppUI.showModal = (msg) => {
+            dialogs.push(msg);
+            return origShowModal.call(context.AppUI, msg);
+        };
+        api.transportMode = "websocket";
+        api.connect = () => new Promise(() => {});
+        api.resume = () => new Promise(() => {});
+        let fired = false;
+        const trigger = () => {
+            if (fired) return;
+            fired = true;
+            if (mode === "showModal") {
+                context.AppUI.showModal(`Newer modal during mic ${triggerSite}`);
+            } else if (mode === "openModal") {
+                context.openModal();
+            } else if (mode === "connect") {
+                context.connectBtnClick();
+            } else if (mode === "resume") {
+                context.handleSessionResumptionReconnect();
+            }
+        };
+        const micBtn = element("micBtn");
+        micBtn.hidden = false;
+        element("micOffBtn").hidden = true;
+        if (triggerSite === "isMicOn") {
+            let hiddenVal = false;
+            Object.defineProperty(micBtn, "hidden", {
+                configurable: true,
+                get() {
+                    trigger();
+                    return hiddenVal;
+                },
+                set(v) {
+                    hiddenVal = v;
+                },
+            });
+        }
+        context.AppState.liveAudioInputManager = {
+            disconnectMicrophone() {
+                if (triggerSite === "micBtnClick") trigger();
+            },
+        };
+
+        context.microphoneEnded("Mic ended old modal");
+        if (triggerSite !== "none") {
+            assert.equal(fired, true, `${triggerSite}/${mode}: trigger fired`);
+        }
+
+        if (mode === "showModal") {
+            assert.deepEqual(dialogs, [`Newer modal during mic ${triggerSite}`], `${triggerSite}/showModal`);
+            assert.equal(element("dialogMessage").textContent, `Newer modal during mic ${triggerSite}`);
+        } else if (mode === "openModal" || mode === "connect" || mode === "resume") {
+            assert.deepEqual(dialogs, [], `${triggerSite}/${mode}`);
+        } else {
+            assert.deepEqual(dialogs, ["Mic ended old modal"], "normal");
+            assert.equal(element("dialogMessage").textContent, "Mic ended old modal");
+        }
+    }
+
+    // 2. liveVideoManager.onEnded: preserves newer modal opened during stopSendingVideoTrack() or
+    //    showCameraState(false), and skips stale UI/modal when connectBtnClick() or
+    //    handleSessionResumptionReconnect() runs re-entrantly.
+    for (const [triggerSite, mode] of [
+        ["stopSendingVideoTrack", "showModal"],
+        ["stopSendingVideoTrack", "openModal"],
+        ["stopSendingVideoTrack", "connect"],
+        ["stopSendingVideoTrack", "resume"],
+        ["showCameraState", "showModal"],
+        ["showCameraState", "openModal"],
+        ["showCameraState", "connect"],
+        ["showCameraState", "resume"],
+        ["none", "normal"],
+    ]) {
+        const { context, element, api } = makeMediaSession();
+        const dialogs = [];
+        const origShowModal = context.AppUI.showModal;
+        context.AppUI.showModal = (msg) => {
+            dialogs.push(msg);
+            return origShowModal.call(context.AppUI, msg);
+        };
+        const track = { id: "cam-track-1", readyState: "ended" };
+        api.transportMode = "webrtc";
+        api.connect = () => new Promise(() => {});
+        api.resume = () => new Promise(() => {});
+        let fired = false;
+        const trigger = () => {
+            if (fired) return;
+            fired = true;
+            if (mode === "showModal") {
+                context.AppUI.showModal(`Newer modal during camera ${triggerSite}`);
+            } else if (mode === "openModal") {
+                context.openModal();
+            } else if (mode === "connect") {
+                context.connectBtnClick();
+            } else if (mode === "resume") {
+                context.handleSessionResumptionReconnect();
+            }
+        };
+        api.webRtcManager = {
+            videoTrack: track,
+            detachVideoStream() {
+                if (triggerSite === "stopSendingVideoTrack") trigger();
+            },
+        };
+        element("cameraBtn").hidden = false;
+        element("cameraOffBtn").hidden = true;
+        if (triggerSite === "showCameraState") {
+            let camBtnHidden = false;
+            Object.defineProperty(element("cameraBtn"), "hidden", {
+                configurable: true,
+                get() {
+                    return camBtnHidden;
+                },
+                set(v) {
+                    camBtnHidden = v;
+                    trigger();
+                },
+            });
+        }
+
+        context.AppState.liveVideoManager.onEnded(track);
+        if (triggerSite !== "none") {
+            assert.equal(fired, true, `${triggerSite}/${mode}: trigger fired`);
+        }
+
+        if (mode === "showModal") {
+            assert.deepEqual(dialogs, [`Newer modal during camera ${triggerSite}`], `${triggerSite}/showModal`);
+            assert.equal(element("dialogMessage").textContent, `Newer modal during camera ${triggerSite}`);
+        } else if (mode === "openModal" || mode === "connect" || mode === "resume") {
+            assert.deepEqual(dialogs, [], `${triggerSite}/${mode}`);
+        } else {
+            assert.equal(dialogs.length, 1, "normal");
+            assert.match(dialogs[0], /^The camera stopped:/);
+            assert.equal(element("dialogMessage").textContent, dialogs[0]);
+        }
+    }
+});
