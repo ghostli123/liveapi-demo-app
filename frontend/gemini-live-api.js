@@ -584,6 +584,38 @@ function signalAbortError(signal) {
 }
 
 /**
+ * Tracks object errors thrown by `fetchJson()` after `fetch()` resolved, so
+ * `postWithRetry()` classifies post-response aborts as `abortedInFlight: true`
+ * even when a `TypeError` (such as an aborted body stream or dynamic
+ * `signal.reason`) differs from `signal.reason` by `Object.is`.
+ * @type {WeakSet<object>}
+ */
+const postFetchErrors = new WeakSet();
+
+/**
+ * Records an error object thrown after `fetch()` resolved.
+ * @param {unknown} error
+ * @returns {unknown}
+ */
+function markPostFetchError(error) {
+    if (error && (typeof error === "object" || typeof error === "function")) {
+        postFetchErrors.add(/** @type {object} */ (error));
+    }
+    return error;
+}
+
+/**
+ * @param {unknown} error
+ * @returns {boolean}
+ */
+function isPostFetchError(error) {
+    return (
+        Boolean(error && (typeof error === "object" || typeof error === "function")) &&
+        postFetchErrors.has(/** @type {object} */ (error))
+    );
+}
+
+/**
  * Attaches a one-shot `"abort"` listener to an optional AbortSignal-like
  * object and returns an idempotent detach function. Ignores non-AbortSignal
  * values (missing or throwing `addEventListener`/`removeEventListener`).
@@ -3961,7 +3993,9 @@ class GeminiLiveAPI {
         if (!ready) return; // Cancelled by disconnect().
         if (isResumeCancelled()) {
             // Cancelled while the old connection was still closing.
-            runGeminiTeardownMethod(this, "abandonSession", sessionId);
+            if (getApiCounter(abandonSessionCounts, this) === abandonBeforePrepare) {
+                runGeminiTeardownMethod(this, "abandonSession", sessionId);
+            }
             return;
         }
         const teardownBeforeOpen = getApiCounter(sessionTeardownCounts, this);
@@ -5481,10 +5515,30 @@ class GeminiLiveAPI {
                 if (isCloseSuperseded()) return;
                 if (resumable) {
                     const resumeHandledBefore = getResumeHandledCount(this);
+                    const isReconnectErrorCounterSuperseded = () =>
+                        isCloseSuperseded() ||
+                        getResumeHandledCount(this) !== resumeHandledBefore;
+                    const isReconnectErrorSuperseded = () => {
+                        if (isReconnectErrorCounterSuperseded()) {
+                            return true;
+                        }
+                        const currentAttempt = readErrorProp(this, "connectAttempt");
+                        if (isReconnectErrorCounterSuperseded()) {
+                            return true;
+                        }
+                        const currentWs = readErrorProp(this, "webSocket");
+                        if (isReconnectErrorCounterSuperseded()) {
+                            return true;
+                        }
+                        return (
+                            (currentAttempt !== undefined && currentAttempt !== connectAttempt) ||
+                            (currentWs != null && currentWs !== webSocket)
+                        );
+                    };
                     runWithErrorHandler(
                         () => {
                             const onReconnectNeeded = this.onReconnectNeeded;
-                            if (isCloseSuperseded()) return undefined;
+                            if (isReconnectErrorSuperseded()) return undefined;
                             if (typeof onReconnectNeeded === "function") {
                                 return onReconnectNeeded.call(this);
                             }
@@ -5492,26 +5546,6 @@ class GeminiLiveAPI {
                         },
                         (error) => {
                             console.error("Error resuming the session:", error);
-                            const isReconnectErrorCounterSuperseded = () =>
-                                isCloseSuperseded() ||
-                                getResumeHandledCount(this) !== resumeHandledBefore;
-                            const isReconnectErrorSuperseded = () => {
-                                if (isReconnectErrorCounterSuperseded()) {
-                                    return true;
-                                }
-                                const currentAttempt = readErrorProp(this, "connectAttempt");
-                                if (isReconnectErrorCounterSuperseded()) {
-                                    return true;
-                                }
-                                const currentWs = readErrorProp(this, "webSocket");
-                                if (isReconnectErrorCounterSuperseded()) {
-                                    return true;
-                                }
-                                return (
-                                    (currentAttempt !== undefined && currentAttempt !== connectAttempt) ||
-                                    (currentWs != null && currentWs !== webSocket)
-                                );
-                            };
                             if (isReconnectErrorSuperseded()) {
                                 return;
                             }
@@ -5555,7 +5589,7 @@ class GeminiLiveAPI {
                                 resumeErrorMessage
                             );
                         },
-                        () => !isCloseSuperseded() && getResumeHandledCount(this) === resumeHandledBefore
+                        () => !isReconnectErrorSuperseded()
                     );
                     return;
                 }
@@ -6920,82 +6954,94 @@ class GeminiLiveAPI {
             signal,
         });
 
-        /** @type {any} */
-        let receivedData = null;
+        const abortSentinel = Symbol("fetchJsonAbort");
         try {
-            const readJson = response.json;
-            if (isSignalAborted(signal)) {
-                throw signalAbortError(signal);
-            }
-            receivedData = await readJson.call(response);
-        } catch (error) {
-            if (isSignalAborted(signal)) throw error;
-            // Not JSON; fall through to the status check.
-        }
-        if (!response.ok) {
-            if (isSignalAborted(signal)) {
-                throw signalAbortError(signal);
-            }
-            const status = response.status;
-            if (isSignalAborted(signal)) {
-                throw signalAbortError(signal);
-            }
-            const statusText = response.statusText;
-            if (isSignalAborted(signal)) {
-                throw signalAbortError(signal);
-            }
-            const detail = httpErrorDetail(receivedData, statusText);
-            if (isSignalAborted(signal)) {
-                throw signalAbortError(signal);
-            }
-            throw Object.assign(
-                new Error(`HTTP ${status}${detail ? `: ${detail}` : ""}`),
-                { status }
-            );
-        }
-        if (isSignalAborted(signal)) {
-            throw signalAbortError(signal);
-        }
-        // The backend answers every POST with a JSON object. Anything else
-        // (e.g. a captive portal's HTML page) means the request never reached
-        // it, so a "connect" must not be taken as a session the server created.
-        if (!isNonArrayObject(receivedData)) {
-            let contentType = "";
+            /** @type {any} */
+            let receivedData = null;
             try {
-                const headers = response.headers;
+                const readJson = response.json;
                 if (isSignalAborted(signal)) {
-                    throw signalAbortError(signal);
+                    throw abortSentinel;
                 }
-                const getHeader = headers?.get;
-                if (isSignalAborted(signal)) {
-                    throw signalAbortError(signal);
-                }
-                if (typeof getHeader === "function") {
-                    const rawType = getHeader.call(headers, "Content-Type");
-                    if (isSignalAborted(signal)) {
-                        throw signalAbortError(signal);
-                    }
-                    contentType = typeof rawType === "string" ? rawType.trim() : "";
-                }
+                receivedData = await readJson.call(response);
             } catch (error) {
-                if (isSignalAborted(signal)) throw error;
-                // Custom fetch mocks may omit headers or throw on get().
+                if (error === abortSentinel || isSignalAborted(signal)) {
+                    throw abortSentinel;
+                }
+                // Not JSON; fall through to the status check.
+            }
+            if (!response.ok) {
+                if (isSignalAborted(signal)) {
+                    throw abortSentinel;
+                }
+                const status = response.status;
+                if (isSignalAborted(signal)) {
+                    throw abortSentinel;
+                }
+                const statusText = response.statusText;
+                if (isSignalAborted(signal)) {
+                    throw abortSentinel;
+                }
+                const detail = httpErrorDetail(receivedData, statusText);
+                if (isSignalAborted(signal)) {
+                    throw abortSentinel;
+                }
+                throw Object.assign(
+                    new Error(`HTTP ${status}${detail ? `: ${detail}` : ""}`),
+                    { status }
+                );
             }
             if (isSignalAborted(signal)) {
-                throw signalAbortError(signal);
+                throw abortSentinel;
             }
-            const type = contentType || "no content type";
-            const status = response.status;
-            if (isSignalAborted(signal)) {
-                throw signalAbortError(signal);
+            // The backend answers every POST with a JSON object. Anything else
+            // (e.g. a captive portal's HTML page) means the request never reached
+            // it, so a "connect" must not be taken as a session the server created.
+            if (!isNonArrayObject(receivedData)) {
+                let contentType = "";
+                try {
+                    const headers = response.headers;
+                    if (isSignalAborted(signal)) {
+                        throw abortSentinel;
+                    }
+                    const getHeader = headers?.get;
+                    if (isSignalAborted(signal)) {
+                        throw abortSentinel;
+                    }
+                    if (typeof getHeader === "function") {
+                        const rawType = getHeader.call(headers, "Content-Type");
+                        if (isSignalAborted(signal)) {
+                            throw abortSentinel;
+                        }
+                        contentType = typeof rawType === "string" ? rawType.trim() : "";
+                    }
+                } catch (error) {
+                    if (error === abortSentinel || isSignalAborted(signal)) {
+                        throw abortSentinel;
+                    }
+                    // Custom fetch mocks may omit headers or throw on get().
+                }
+                if (isSignalAborted(signal)) {
+                    throw abortSentinel;
+                }
+                const type = contentType || "no content type";
+                const status = response.status;
+                if (isSignalAborted(signal)) {
+                    throw abortSentinel;
+                }
+                throw new Error(
+                    `the server's reply wasn't JSON (HTTP ${status}, ${type}); ` +
+                        "a proxy or captive portal may be in the way"
+                );
             }
-            throw new Error(
-                `the server's reply wasn't JSON (HTTP ${status}, ${type}); ` +
-                    "a proxy or captive portal may be in the way"
-            );
+            console.log("Received data:", receivedData);
+            return receivedData;
+        } catch (error) {
+            if (error === abortSentinel || isSignalAborted(signal)) {
+                throw markPostFetchError(signalAbortError(signal));
+            }
+            throw markPostFetchError(error);
         }
-        console.log("Received data:", receivedData);
-        return receivedData;
     }
 
     /**
@@ -7104,11 +7150,16 @@ class GeminiLiveAPI {
                     // An in-flight POST was aborted before we saw a network or
                     // HTTP failure: the server may still have created a record.
                     // A caller can also pass a TypeError to AbortController.abort(),
-                    // so only exclude TypeErrors that did not come from signal.reason.
+                    // or a post-response body read can reject with a TypeError, so
+                    // only exclude pre-response TypeErrors that did not come from
+                    // signal.reason.
                     const abortReason = readErrorProp(signal, "reason");
                     const isAbortReason = abortReason !== undefined && Object.is(error, abortReason);
                     const abortedInFlight =
-                        !isTimeout && !status && !isSerializationError && (isAbortReason || !isTypeError);
+                        !isTimeout &&
+                        !status &&
+                        !isSerializationError &&
+                        (isPostFetchError(error) || isAbortReason || !isTypeError);
                     throw Object.assign(new Error("cancelled"), {
                         cancelled: true,
                         abortedInFlight,

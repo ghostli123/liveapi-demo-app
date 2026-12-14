@@ -30604,3 +30604,406 @@ test("GeminiLiveAPI gates stale catch/error logs on lifecycle ownership across i
         );
     }
 });
+
+test("fetchJson()/postWithRetry() post-response abort TypeErrors, 1001 onReconnectNeeded shouldAttachThen parity, and resume() post-prepare abandon guard", async () => {
+    const flush = async () => {
+        for (let i = 0; i < 6; i++) {
+            await new Promise((r) => setImmediate(r));
+        }
+    };
+
+    // 1. 756-F3: post-response TypeErrors (response.json(), headers.get(), response.ok getter)
+    //    after signal abort normalize to signalAbortError(signal) with abortedInFlight: true,
+    //    so initBackendService() abandons the pending backend session.
+    for (const mode of [
+        "json-default-abort",
+        "json-custom-typeerror-abort",
+        "json-dynamic-typeerror-reason",
+        "headers-get-abort",
+        "ok-getter-abort",
+    ]) {
+        const posts = [];
+        let fetchImpl = null;
+        const ctx = loadScript("gemini-live-api.js", ["GeminiLiveAPI", "TypeError"], {
+            AbortController,
+            WebSocket: FakeWebSocket,
+            fetch: (url, init) => {
+                posts.push({ url, body: JSON.parse(init.body) });
+                return fetchImpl(url, init);
+            },
+            document: { getElementById: () => null },
+            console: { log() {}, warn() {}, error() {} },
+            setTimeout,
+            clearTimeout,
+        });
+        const api = new ctx.GeminiLiveAPI("ws://x/ws", "/api/control", "/api/post_endpoint");
+
+        const makeSignal = () => {
+            if (mode === "json-dynamic-typeerror-reason") {
+                const listeners = new Set();
+                let aborted = false;
+                let reasonReads = 0;
+                const signal = {
+                    get aborted() {
+                        return aborted;
+                    },
+                    get reason() {
+                        reasonReads++;
+                        return aborted ? new ctx.TypeError(`dynamic reason ${reasonReads}`) : undefined;
+                    },
+                    addEventListener(type, fn) {
+                        if (type === "abort") listeners.add(fn);
+                    },
+                    removeEventListener(type, fn) {
+                        if (type === "abort") listeners.delete(fn);
+                    },
+                };
+                return {
+                    signal,
+                    abort: () => {
+                        aborted = true;
+                        for (const fn of [...listeners]) fn();
+                    },
+                    getReasonReads: () => reasonReads,
+                };
+            }
+            const ac = new AbortController();
+            const customReason =
+                mode === "json-custom-typeerror-abort"
+                    ? new ctx.TypeError("caller abort TypeError")
+                    : undefined;
+            return {
+                signal: ac.signal,
+                abort: () => (customReason ? ac.abort(customReason) : ac.abort()),
+                getReasonReads: () => 0,
+            };
+        };
+
+        const makeResponse = (abortFn) => {
+            if (mode === "headers-get-abort") {
+                return {
+                    ok: true,
+                    status: 200,
+                    statusText: "OK",
+                    headers: {
+                        get() {
+                            abortFn();
+                            throw new ctx.TypeError("headers stream aborted");
+                        },
+                    },
+                    json: async () => "not-an-object",
+                };
+            }
+            if (mode === "ok-getter-abort") {
+                return {
+                    get ok() {
+                        abortFn();
+                        throw new ctx.TypeError("response.ok aborted");
+                    },
+                    status: 200,
+                    statusText: "OK",
+                    headers: { get: () => "application/json" },
+                    json: async () => ({ ok: true }),
+                };
+            }
+            return {
+                ok: true,
+                status: 200,
+                statusText: "OK",
+                headers: { get: () => "application/json" },
+                json: async () => {
+                    abortFn();
+                    throw new ctx.TypeError("Body stream aborted");
+                },
+            };
+        };
+
+        // 1a. postWithRetry() reports cancelled + abortedInFlight: true.
+        const s1 = makeSignal();
+        fetchImpl = async () => makeResponse(s1.abort);
+        await assert.rejects(
+            () => api.postWithRetry("/api/control", { command: "connect", session_id: "s-f3" }, { signal: s1.signal }),
+            (err) => err?.cancelled === true && err?.abortedInFlight === true && err?.timeouts === 0,
+            `756-F3 postWithRetry/${mode}`
+        );
+
+        // 1b. initBackendService() abandons the pending backend session.
+        posts.length = 0;
+        const s2 = makeSignal();
+        fetchImpl = async (_url, init) => {
+            const parsed = JSON.parse(init.body);
+            if (parsed.command === "disconnect") {
+                return {
+                    ok: true,
+                    status: 200,
+                    statusText: "OK",
+                    headers: { get: () => "application/json" },
+                    json: async () => ({ status: "ok" }),
+                };
+            }
+            return makeResponse(s2.abort);
+        };
+        await assert.rejects(
+            () => api.initBackendService("s-f3-leak", () => true, s2.signal),
+            /Could not start the session: cancelled/,
+            `756-F3 initBackendService/${mode}`
+        );
+        await flush();
+        assert.deepEqual(
+            posts.filter((p) => p.body.command === "disconnect").map((p) => p.body.session_id),
+            ["s-f3-leak"],
+            `756-F3 abandonSession/${mode}`
+        );
+    }
+
+    // 1c. Negative control: pre-response fetch() network TypeError with a different abort reason
+    //     remains abortedInFlight: false and does not abandon.
+    {
+        const posts = [];
+        const ac = new AbortController();
+        const ctx = loadScript("gemini-live-api.js", ["GeminiLiveAPI", "TypeError"], {
+            AbortController,
+            WebSocket: FakeWebSocket,
+            fetch: async (url, init) => {
+                posts.push({ url, body: JSON.parse(init.body) });
+                ac.abort(new Error("different abort reason"));
+                throw new ctx.TypeError("Failed to fetch");
+            },
+            document: { getElementById: () => null },
+            console: { log() {}, warn() {}, error() {} },
+            setTimeout,
+            clearTimeout,
+        });
+        const api = new ctx.GeminiLiveAPI("ws://x/ws", "/api/control", "/api/post_endpoint");
+        await assert.rejects(
+            () => api.postWithRetry("/api/control", { command: "connect" }, { signal: ac.signal }),
+            (err) => err?.cancelled === true && err?.abortedInFlight === false
+        );
+        assert.equal(posts.filter((p) => p.body.command === "disconnect").length, 0);
+    }
+
+    // 2. 756-F2: webSocket.onclose 1001 onReconnectNeeded enforces connectAttempt/webSocket parity
+    //    both after reading onReconnectNeeded and inside runWithErrorHandler's shouldAttachThen.
+    for (const mode of [
+        "then-getter-bumps-attempt",
+        "then-getter-replaces-ws",
+        "callback-bumps-attempt-before-thenable",
+        "getter-bumps-attempt",
+    ]) {
+        const errors = [];
+        const reported = [];
+        const ctx = loadScript("gemini-live-api.js", ["GeminiLiveAPI"], {
+            WebSocket: FakeWebSocket,
+            fetch: async () => ({ ok: true, status: 200, json: async () => ({}) }),
+            document: { getElementById: () => null },
+            console: {
+                log() {},
+                warn() {},
+                error: (...a) => errors.push(a.join(" ")),
+            },
+            setTimeout,
+            clearTimeout,
+        });
+        const api = new ctx.GeminiLiveAPI("ws://x/ws", "/api/control", "/api/post_endpoint");
+        api.transportMode = "websocket";
+        api.sessionId = "s-f2";
+        api.setResumption(true);
+        api.onErrorMessage = (m) => reported.push(m);
+        api.setupWebSocketToService();
+        const ws = api.webSocket;
+        ws.readyState = FakeWebSocket.OPEN;
+        ws.onopen();
+        ws.onmessage({
+            data: JSON.stringify({
+                setupComplete: {},
+                sessionResumptionUpdate: { newHandle: "h1" },
+            }),
+        });
+
+        let callbackCalls = 0;
+        let thenGetterCalls = 0;
+        let thenInvokeCalls = 0;
+        if (mode === "getter-bumps-attempt") {
+            Object.defineProperty(api, "onReconnectNeeded", {
+                configurable: true,
+                get() {
+                    api.connectAttempt++;
+                    return () => {
+                        callbackCalls++;
+                        throw new Error("stale callback");
+                    };
+                },
+            });
+        } else {
+            api.onReconnectNeeded = () => {
+                callbackCalls++;
+                if (mode === "callback-bumps-attempt-before-thenable") {
+                    api.connectAttempt++;
+                }
+                return {
+                    get then() {
+                        thenGetterCalls++;
+                        if (mode === "then-getter-bumps-attempt") {
+                            api.connectAttempt++;
+                        } else if (mode === "then-getter-replaces-ws") {
+                            api.webSocket = new FakeWebSocket("ws://x/ws?session_id=other");
+                        }
+                        return (_onFulfilled, onRejected) => {
+                            thenInvokeCalls++;
+                            onRejected(new Error("stale thenable rejection"));
+                        };
+                    },
+                };
+            };
+        }
+
+        ws.readyState = FakeWebSocket.CLOSED;
+        ws.onclose({ code: 1001, reason: "Server restarting" });
+        await flush();
+
+        assert.equal(thenInvokeCalls, 0, `756-F2/${mode}: stale thenable never invoked`);
+        assert.equal(
+            errors.filter((l) => l.includes("Error resuming the session:")).length,
+            0,
+            `756-F2/${mode}: no stale error log`
+        );
+        assert.deepEqual(reported, [], `756-F2/${mode}: no stale onErrorMessage`);
+        if (mode === "getter-bumps-attempt") {
+            assert.equal(callbackCalls, 0, "756-F2/getter-bumps-attempt: stale callback skipped");
+        } else if (mode === "callback-bumps-attempt-before-thenable") {
+            assert.equal(thenGetterCalls, 0, "756-F2/callback-bumps-attempt: .then getter never read");
+        } else {
+            assert.equal(thenGetterCalls, 1, `756-F2/${mode}: .then read once before supersession check`);
+        }
+    }
+
+    // 2b. Positive control: non-superseded async onReconnectNeeded rejection still logs and reports.
+    {
+        const errors = [];
+        const reported = [];
+        const ctx = loadScript("gemini-live-api.js", ["GeminiLiveAPI"], {
+            WebSocket: FakeWebSocket,
+            fetch: async () => ({ ok: true, status: 200, json: async () => ({}) }),
+            document: { getElementById: () => null },
+            console: {
+                log() {},
+                warn() {},
+                error: (...a) => errors.push(a.join(" ")),
+            },
+            setTimeout,
+            clearTimeout,
+        });
+        const api = new ctx.GeminiLiveAPI("ws://x/ws", "/api/control", "/api/post_endpoint");
+        api.transportMode = "websocket";
+        api.sessionId = "s-f2-live";
+        api.setResumption(true);
+        api.onErrorMessage = (m) => reported.push(m);
+        api.setupWebSocketToService();
+        const ws = api.webSocket;
+        ws.readyState = FakeWebSocket.OPEN;
+        ws.onopen();
+        ws.onmessage({
+            data: JSON.stringify({
+                setupComplete: {},
+                sessionResumptionUpdate: { newHandle: "h1" },
+            }),
+        });
+        api.onReconnectNeeded = async () => {
+            throw new Error("live reconnect failure");
+        };
+        ws.readyState = FakeWebSocket.CLOSED;
+        ws.onclose({ code: 1001, reason: "Server restarting" });
+        await flush();
+        assert.equal(errors.filter((l) => l.includes("Error resuming the session:")).length, 1);
+        assert.equal(reported.length, 1);
+        assert.match(reported[0], /live reconnect failure/);
+    }
+
+    // 3. 756-F4: resume() post-prepare isResumeCancelled() skips duplicate abandonSession POST
+    //    when a delegating prepare() override already abandoned the session.
+    {
+        const posts = [];
+        class AsyncCloseWS extends FakeWebSocket {
+            close() {
+                this.readyState = FakeWebSocket.CLOSING;
+            }
+        }
+        const ctx = loadScript("gemini-live-api.js", ["GeminiLiveAPI"], {
+            AbortController,
+            WebSocket: AsyncCloseWS,
+            fetch: async (url, init) => {
+                posts.push({ url, body: JSON.parse(init.body) });
+                return {
+                    ok: true,
+                    status: 200,
+                    statusText: "OK",
+                    headers: { get: () => "application/json" },
+                    json: async () => ({ status: "ok", project_id: "p1" }),
+                };
+            },
+            document: { getElementById: () => null },
+            console: { log() {}, warn() {}, error() {} },
+            setTimeout,
+            clearTimeout,
+        });
+        const api = new ctx.GeminiLiveAPI("ws://x/ws", "/api/control", "/api/post_endpoint");
+        api.transportMode = "websocket";
+        api.onConnectionStarted = () => {};
+        await api.connect();
+        const ws1 = api.webSocket;
+        ws1.readyState = FakeWebSocket.OPEN;
+        ws1.onopen();
+        ws1.onmessage({
+            data: JSON.stringify({
+                setupComplete: {},
+                sessionResumptionUpdate: { newHandle: "h1" },
+            }),
+        });
+
+        const origPrepare = ctx.GeminiLiveAPI.prototype.prepare;
+        api.prepare = async function (attempt) {
+            const ready = await origPrepare.call(this, attempt);
+            this.abandonSession(this.sessionId);
+            this.disconnect();
+            return ready;
+        };
+
+        const pResume = api.resume("h1");
+        await flush();
+        ws1.readyState = FakeWebSocket.CLOSED;
+        ws1.onclose({ code: 1000, reason: "" });
+        await pResume;
+        await flush();
+
+        const resumeSid = api.sessionId;
+        assert.equal(
+            posts.filter((p) => p.body.command === "disconnect" && p.body.session_id === resumeSid).length,
+            1,
+            "756-F4: delegating prepare() override that already abandoned sends exactly 1 disconnect POST"
+        );
+
+        // Positive control: prepare() override returning true without abandoning still abandons once
+        // when resume() is cancelled while oldWebSocket is closing.
+        posts.length = 0;
+        const api2 = new ctx.GeminiLiveAPI("ws://x/ws", "/api/control", "/api/post_endpoint");
+        api2.transportMode = "websocket";
+        api2.sessionId = "s-old-ctrl";
+        const oldWs = new AsyncCloseWS("ws://x/ws?session_id=s-old-ctrl");
+        oldWs.readyState = FakeWebSocket.OPEN;
+        api2.webSocket = oldWs;
+        api2.prepare = async () => true;
+        const pResume2 = api2.resume("h2");
+        const ctrlSid = api2.sessionId;
+        await flush();
+        api2.disconnect();
+        oldWs.readyState = FakeWebSocket.CLOSED;
+        oldWs.onclose({ code: 1000, reason: "" });
+        await pResume2;
+        await flush();
+        assert.equal(
+            posts.filter((p) => p.body.command === "disconnect" && p.body.session_id === ctrlSid).length,
+            1,
+            "756-F4 control: non-abandoning prepare() override still sends 1 disconnect POST on cancel"
+        );
+    }
+});
