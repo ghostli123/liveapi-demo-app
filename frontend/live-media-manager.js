@@ -2986,7 +2986,10 @@ class LiveAudioInputManager {
             audioContextAttempted = true;
             this.audioContext = audioContext;
         } catch (error) {
-            releasePreStreamResources(null);
+            const disconnectedSince = releasePreStreamResources(null);
+            if (disconnectedSince) return;
+            const gen = readGeneration();
+            if (isDisconnected() || (gen.ok && generation !== gen.value)) return;
             throw error;
         }
         if (isDisconnected()) {
@@ -3074,6 +3077,9 @@ class LiveAudioInputManager {
                 audioContextState: ctxState,
                 streamState,
             });
+            if (disconnectedSince || isDisconnected()) return;
+            const gen = readGeneration();
+            if (isDisconnected() || (gen.ok && generation !== gen.value)) return;
             throw error;
         }
         if (isDisconnected()) {
@@ -3110,9 +3116,16 @@ class LiveAudioInputManager {
                 (track) => readTrackReadyState(track) === "ended"
             );
         } catch (error) {
+            if (isDisconnected()) {
+                releaseIfStillOwned();
+                return;
+            }
             const gen = readGeneration();
-            if ((!gen.ok || generation === gen.value) && !isDisconnected()) cleanupOnFailure(gen.ok);
-            else releaseIfStillOwned();
+            if (isDisconnected() || (gen.ok && generation !== gen.value)) {
+                releaseIfStillOwned();
+                return;
+            }
+            cleanupOnFailure(gen.ok);
             throw error;
         }
         if (isDisconnected()) {
@@ -3194,9 +3207,16 @@ class LiveAudioInputManager {
             audioTracks = readStreamTracks(stream, "getAudioTracks");
             endedDuringLoad = audioTracks.some((track) => readTrackReadyState(track) === "ended");
         } catch (error) {
+            if (isDisconnected()) {
+                releaseIfStillOwned();
+                return;
+            }
             const gen = readGeneration();
-            if ((!gen.ok || generation === gen.value) && !isDisconnected()) cleanupOnFailure(gen.ok);
-            else releaseIfStillOwned();
+            if (isDisconnected() || (gen.ok && generation !== gen.value)) {
+                releaseIfStillOwned();
+                return;
+            }
+            cleanupOnFailure(gen.ok);
             throw error;
         }
         if (isDisconnected()) {
@@ -3476,12 +3496,16 @@ class LiveAudioInputManager {
                 return;
             }
         } catch (error) {
-            const gen = readGeneration();
-            if ((!gen.ok || generation === gen.value) && !isDisconnected()) {
-                cleanupOnFailure(gen.ok);
-            } else {
+            if (isDisconnected()) {
                 releaseIfStillOwned();
+                return;
             }
+            const gen = readGeneration();
+            if (isDisconnected() || (gen.ok && generation !== gen.value)) {
+                releaseIfStillOwned();
+                return;
+            }
+            cleanupOnFailure(gen.ok);
             throw error;
         }
     }
@@ -8830,6 +8854,15 @@ class G3RtcWebRtcManager {
                 return isNewerStart();
             }
         };
+        const isSupersededOrGenerationChanged = () => {
+            if (isStopped() || isSupersededByNewerStart()) return true;
+            try {
+                if (generation !== this.micGeneration) return true;
+            } catch {
+                // Treat unreadable generation as still current so the error surfaces.
+            }
+            return isStopped() || isSupersededByNewerStart();
+        };
         if (isStopped() || isSupersededByNewerStart()) {
             return;
         }
@@ -8908,7 +8941,9 @@ class G3RtcWebRtcManager {
                 audioTracks = readStreamTracks(stream, "getAudioTracks");
                 endedBeforeAttach = audioTracks.some((track) => readTrackReadyState(track) === "ended");
             } catch (error) {
+                const superseded = isSupersededOrGenerationChanged();
                 stopStreamOnce();
+                if (superseded) return;
                 throw error;
             }
             if (isStopped() || isSupersededByNewerStart()) {
@@ -8937,10 +8972,18 @@ class G3RtcWebRtcManager {
                 });
                 audioTrack = audioTracks[0] || null;
             } catch (error) {
+                const superseded = isSupersededOrGenerationChanged();
                 if (micStreamAttempted && !isSupersededByNewerStart()) {
-                    clearOwnedMediaField(this, "micStream", stream, null, () => !isSupersededByNewerStart());
+                    clearOwnedMediaField(
+                        this,
+                        "micStream",
+                        stream,
+                        () => !isStopped() && !isSupersededByNewerStart(),
+                        () => !isSupersededByNewerStart()
+                    );
                 }
                 stopStreamOnce();
+                if (superseded) return;
                 throw error;
             }
             /**
@@ -8970,7 +9013,13 @@ class G3RtcWebRtcManager {
             } catch (error) {
                 const superseded = isStopped() || isSupersededByNewerStart();
                 if (!isSupersededByNewerStart()) {
-                    clearOwnedMediaField(this, "micStream", stream, null, () => !isSupersededByNewerStart());
+                    clearOwnedMediaField(
+                        this,
+                        "micStream",
+                        stream,
+                        () => !isStopped() && !isSupersededByNewerStart(),
+                        () => !isSupersededByNewerStart()
+                    );
                 }
                 stopStreamOnce();
                 if (superseded) return;
@@ -8985,12 +9034,14 @@ class G3RtcWebRtcManager {
             try {
                 currentMicStream = this.micStream;
             } catch (error) {
-                if (!isSupersededByNewerStart()) {
+                const superseded = isSupersededOrGenerationChanged();
+                if (!isStopped() && !isSupersededByNewerStart()) {
                     writeTeardownField(() => {
                         this.micStream = null;
                     });
                 }
                 stopStreamOnce();
+                if (superseded) return;
                 throw error;
             }
             if (isStopped() || isSupersededByNewerStart()) {
@@ -9300,6 +9351,15 @@ class G3RtcWebRtcManager {
                 return isNewerAttach();
             }
         };
+        const isSupersededOrGenerationChanged = () => {
+            if (isDetached() || isSupersededByNewerAttach()) return true;
+            try {
+                if (generation !== this.videoGeneration) return true;
+            } catch {
+                // Treat unreadable generation as still current so the error surfaces.
+            }
+            return isDetached() || isSupersededByNewerAttach();
+        };
         if (isDetached() || isSupersededByNewerAttach()) {
             return;
         }
@@ -9307,9 +9367,17 @@ class G3RtcWebRtcManager {
         try {
             this.videoTrack = track;
         } catch (error) {
+            const superseded = isSupersededOrGenerationChanged();
             if (track && !isSupersededByNewerAttach()) {
-                clearOwnedMediaField(this, "videoTrack", track, null, () => !isSupersededByNewerAttach());
+                clearOwnedMediaField(
+                    this,
+                    "videoTrack",
+                    track,
+                    () => !isDetached() && !isSupersededByNewerAttach(),
+                    () => !isSupersededByNewerAttach()
+                );
             }
+            if (superseded) return;
             throw error;
         }
         /**
@@ -9347,11 +9415,13 @@ class G3RtcWebRtcManager {
         try {
             currentVideoTrack = this.videoTrack;
         } catch (error) {
-            if (track && !isSupersededByNewerAttach()) {
+            const superseded = isSupersededOrGenerationChanged();
+            if (track && !isDetached() && !isSupersededByNewerAttach()) {
                 writeTeardownField(() => {
                     this.videoTrack = null;
                 });
             }
+            if (superseded) return;
             throw error;
         }
         if (isDetached() || isSupersededByNewerAttach()) {

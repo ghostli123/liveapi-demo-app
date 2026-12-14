@@ -3280,13 +3280,16 @@ function handleReceiveResponse(messageResponse) {
             if (!isSameSession()) break;
             if (activity === "ACTIVITY_START") {
                 const activityGen = ++voiceActivityGeneration;
-                const micRecord = snapshotAttempt("micAttempt");
                 const turnGen = userTurnStateGeneration;
-                const isVoiceActivityOwned = () =>
+                const micRecord = snapshotAttempt("micAttempt");
+                const hasVoiceActivityScalarOwnership = () =>
                     isSameSession() &&
                     voiceActivityGeneration === activityGen &&
-                    userTurnStateGeneration === turnGen &&
-                    !isAttemptRecordSuperseded("micAttempt", micRecord);
+                    userTurnStateGeneration === turnGen;
+                const isVoiceActivityOwned = () =>
+                    hasVoiceActivityScalarOwnership() &&
+                    !isAttemptRecordSuperseded("micAttempt", micRecord) &&
+                    hasVoiceActivityScalarOwnership();
                 // A frame in flight when the mic stopped or a manual turn ended
                 // would clear the turn's end time and bring "hearing you" back
                 // with no ACTIVITY_END to clear it (e.g. over WebRTC).
@@ -5153,10 +5156,15 @@ function startMicLevelMeter(stream) {
     const sessionAtStart = endSessionCount;
     const micAttemptCount = AppStateAttemptCounts.micAttempt;
     const initialMicAttempt = readProp(AppState, "micAttempt");
-    const isStale = () =>
-        endSessionCount !== sessionAtStart ||
-        AppStateAttemptCounts.micAttempt !== micAttemptCount ||
-        (typeof initialMicAttempt === "number" && readProp(AppState, "micAttempt") !== initialMicAttempt);
+    const isCounterStale = () =>
+        endSessionCount !== sessionAtStart || AppStateAttemptCounts.micAttempt !== micAttemptCount;
+    const isStale = () => {
+        if (isCounterStale()) return true;
+        if (typeof initialMicAttempt === "number" && readProp(AppState, "micAttempt") !== initialMicAttempt) {
+            return true;
+        }
+        return isCounterStale();
+    };
     const isOwned = () => !isStale();
     try {
         if (isStale()) return;

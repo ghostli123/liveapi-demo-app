@@ -29821,3 +29821,153 @@ test("runGeminiTeardownMethodIf() and runGeminiErrorTeardownAndReport() distingu
         assert.equal(handledSessionErrorCounts.get(apiIdle) || 0, 0, "_startIdleTimerForSession: skips handledSessionErrorCounts");
     }
 });
+
+test("GeminiLiveAPI.onReceiveMessage() re-checks isLifecycleSuperseded() after reading webSocket and connectAttempt", () => {
+    const audioPayload = JSON.stringify({
+        serverContent: {
+            modelTurn: {
+                parts: [{ inlineData: { mimeType: "audio/pcm;rate=24000", data: "AAAA" } }],
+            },
+        },
+    });
+    const makeApi = () => {
+        const { GeminiLiveAPI } = loadScript("gemini-live-api.js", ["GeminiLiveAPI"], {
+            WebSocket: class {
+                static OPEN = 1;
+                static CONNECTING = 0;
+                static CLOSED = 3;
+                constructor() {
+                    this.readyState = 1;
+                    this.send = () => {};
+                    this.close = () => {};
+                }
+            },
+            setTimeout: () => 1,
+            clearTimeout() {},
+        });
+        const api = new GeminiLiveAPI("ws://localhost:18731/ws", "/api/control", "/api/post_endpoint");
+        api.sessionId = "s1";
+        api.setupWebSocketToService();
+        return api;
+    };
+
+    // 1. disconnect() inside this.connectAttempt getter returning stale value inside isCurrent()
+    //    stops onReceiveResponse from running.
+    {
+        const api = makeApi();
+        const delivered = [];
+        let reads = 0;
+        let backing = api.connectAttempt;
+        Object.defineProperty(api, "connectAttempt", {
+            configurable: true,
+            get() {
+                reads++;
+                if (reads === 3) {
+                    const stale = backing;
+                    api.disconnect();
+                    return stale;
+                }
+                return backing;
+            },
+            set(v) {
+                backing = v;
+            },
+        });
+        api.onReceiveResponse = (msg) => delivered.push(msg.type);
+        api.onReceiveMessage({ data: audioPayload });
+        assert.deepEqual(delivered, [], "connectAttempt getter disconnect() suppresses AUDIO dispatch");
+    }
+
+    // 2. disconnect() inside this.webSocket getter returning stale socket stops before reading connectAttempt.
+    {
+        const api = makeApi();
+        const delivered = [];
+        let wsReads = 0;
+        let attemptReadsOutsideDisconnect = 0;
+        let inDisconnect = false;
+        let backingWs = api.webSocket;
+        let backingAttempt = api.connectAttempt;
+        Object.defineProperty(api, "webSocket", {
+            configurable: true,
+            get() {
+                wsReads++;
+                if (wsReads === 2) {
+                    const stale = backingWs;
+                    inDisconnect = true;
+                    try {
+                        api.disconnect();
+                    } finally {
+                        inDisconnect = false;
+                    }
+                    return stale;
+                }
+                return backingWs;
+            },
+            set(v) {
+                backingWs = v;
+            },
+        });
+        Object.defineProperty(api, "connectAttempt", {
+            configurable: true,
+            get() {
+                if (!inDisconnect) attemptReadsOutsideDisconnect++;
+                return backingAttempt;
+            },
+            set(v) {
+                backingAttempt = v;
+            },
+        });
+        api.onReceiveResponse = (msg) => delivered.push(msg.type);
+        api.onReceiveMessage({ data: audioPayload });
+        assert.deepEqual(delivered, [], "webSocket getter disconnect() suppresses AUDIO dispatch");
+        assert.equal(
+            attemptReadsOutsideDisconnect,
+            1,
+            "does not read connectAttempt again after webSocket getter disconnects"
+        );
+    }
+
+    // 3. disconnect() inside initial webSocket snapshot getter stops before reading connectAttempt or looping.
+    {
+        const api = makeApi();
+        const delivered = [];
+        let attemptReadsOutsideDisconnect = 0;
+        let inDisconnect = false;
+        let backingWs = api.webSocket;
+        let backingAttempt = api.connectAttempt;
+        Object.defineProperty(api, "webSocket", {
+            configurable: true,
+            get() {
+                const stale = backingWs;
+                inDisconnect = true;
+                try {
+                    api.disconnect();
+                } finally {
+                    inDisconnect = false;
+                }
+                return stale;
+            },
+            set(v) {
+                backingWs = v;
+            },
+        });
+        Object.defineProperty(api, "connectAttempt", {
+            configurable: true,
+            get() {
+                if (!inDisconnect) attemptReadsOutsideDisconnect++;
+                return backingAttempt;
+            },
+            set(v) {
+                backingAttempt = v;
+            },
+        });
+        api.onReceiveResponse = (msg) => delivered.push(msg.type);
+        api.onReceiveMessage({ data: audioPayload });
+        assert.deepEqual(delivered, [], "initial webSocket getter disconnect() aborts message dispatch");
+        assert.equal(
+            attemptReadsOutsideDisconnect,
+            0,
+            "skips initial connectAttempt read when initial webSocket getter disconnects"
+        );
+    }
+});

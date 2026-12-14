@@ -16418,7 +16418,7 @@ test("connectMicrophone guards this.intervalMs inside cleanup try/catch and Live
                     throw new Error("stale intervalMs boom");
                 },
             });
-            await assert.rejects(() => mgr.connectMicrophone(), /stale intervalMs boom/);
+            await mgr.connectMicrophone();
             assert.equal(track.readyState, "ended");
             assert.equal(newerTrack.readyState, "live");
             assert.notEqual(mgr.stream, null);
@@ -24261,7 +24261,7 @@ test("initiateSession closes unowned pc/dataChannel on failure and connectMicrop
         assert.equal(env.getIntervalsScheduled(), 0);
     }
 
-    // 2b. intervalMs setter bumps generation and throws -> catch still releases audioContext and stream.
+    // 2b. intervalMs setter bumps generation and throws -> catch releases audioContext and stream and resolves quietly.
     {
         const env = makeAudioInputHarness();
         const mgr = new env.LiveAudioInputManager();
@@ -24275,7 +24275,7 @@ test("initiateSession closes unowned pc/dataChannel on failure and connectMicrop
                 throw new Error("intervalMs setter boom");
             },
         });
-        await assert.rejects(() => mgr.connectMicrophone(), /intervalMs setter boom/);
+        await mgr.connectMicrophone();
         assert.equal(env.contexts[0].closed, 1);
         assert.equal(env.tracks[0].stopped, 1);
         assert.equal(mgr.audioContext, null);
@@ -24338,7 +24338,7 @@ test("initiateSession closes unowned pc/dataChannel on failure and connectMicrop
         assert.equal(env.tracks[0].stopped, 1);
     }
 
-    // 2f. interval setter bumps generation and throws after processor was stored -> disconnects processor and releases all.
+    // 2f. interval setter bumps generation and throws after processor was stored -> disconnects processor, releases all, and resolves quietly.
     {
         const env = makeAudioInputHarness();
         const mgr = new env.LiveAudioInputManager();
@@ -24354,7 +24354,7 @@ test("initiateSession closes unowned pc/dataChannel on failure and connectMicrop
                 }
             },
         });
-        await assert.rejects(() => mgr.connectMicrophone(), /interval setter boom/);
+        await mgr.connectMicrophone();
         assert.equal(env.processors.length, 1);
         assert.equal(env.processors[0].disconnected, 1);
         assert.equal(env.processors[0].port.onmessage, null);
@@ -30271,7 +30271,7 @@ test("LiveAudioInputManager.connectMicrophone() and _releaseConnectResources() r
                 storedProc = v;
             },
         });
-        await assert.rejects(() => mgr.connectMicrophone(), /connect boom after gen bump/);
+        await mgr.connectMicrophone();
         assert.equal(processors.length, 1);
         assert.equal(processors[0].disconnected, 1);
         assert.equal(processors[0].port.onmessage, null);
@@ -42712,10 +42712,10 @@ test("G3RtcWebRtcManager startMicrophone, attachVideoStream, and completeSession
                 configurable: true,
                 get() {
                     genReadCount++;
-                    if (mode === "releaseIfStillOwned" && backing === stream1 && genReadCount === 3) {
+                    if (mode === "releaseIfStillOwned" && backing === stream1 && genReadCount === 4) {
                         return gen + 99;
                     }
-                    if (mode === "micGenCatch" && backing === stream1 && genReadCount === 3) {
+                    if (mode === "micGenCatch" && backing === stream1 && genReadCount === 4) {
                         throw new Error("micGen boom");
                     }
                     return gen;
@@ -43760,7 +43760,7 @@ test("MicLevelMeter rollbackFrame, LiveFrameSource rollbackInterval, and LiveAud
                 }
             },
         });
-        await assert.rejects(() => mgr.connectMicrophone(), /interval setter boom/);
+        await mgr.connectMicrophone();
         assert.equal(nullWritesAfterReenter, 0, `${mode}: no stale interval=null write after re-entry`);
         assert.ok(replacementPromise, `${mode}: replacement connectMicrophone started`);
         await replacementPromise;
@@ -54154,5 +54154,289 @@ test("teardown-delegation wrappers distinguish real prototype delegation from su
         assert.equal(createdContexts[0].state, "closed", "outer AudioContext closed instead of leaked");
         assert.equal(createdContexts[1].state, "running", "replacement AudioContext preserved");
         assert.equal(closedContexts.length, 1, "only outer AudioContext closed");
+    }
+});
+
+test("connectMicrophone(), startMicrophone(), and attachVideoStream() suppress superseded throws and gate field clears on ownership", async () => {
+    const makeTrack = (kind = "audio") => {
+        const track = {
+            kind,
+            readyState: "live",
+            stopped: 0,
+            stop() {
+                this.stopped++;
+                this.readyState = "ended";
+            },
+            addEventListener() {},
+        };
+        return track;
+    };
+
+    // 1. LiveAudioInputManager.connectMicrophone(): disconnectMicrophone() or generation++ inside
+    //    audioContext/stream/interval/processor setters or getAudioTracks throws resolves quietly,
+    //    while non-superseded throws still reject.
+    {
+        for (const site of ["audioContext", "stream", "endedBeforeAttach", "endedDuringLoad", "interval"]) {
+            const track = makeTrack("audio");
+            let getAudioTracksCalls = 0;
+            let cleared = [];
+            let closedContexts = 0;
+            const stream = {
+                getTracks: () => [track],
+                getAudioTracks() {
+                    getAudioTracksCalls++;
+                    if (site === "endedBeforeAttach" && getAudioTracksCalls === 1) {
+                        mgr.disconnectMicrophone();
+                        throw new Error("endedBeforeAttach boom");
+                    }
+                    if (site === "endedDuringLoad" && getAudioTracksCalls === 2) {
+                        mgr.disconnectMicrophone();
+                        throw new Error("endedDuringLoad boom");
+                    }
+                    return [track];
+                },
+            };
+            const { LiveAudioInputManager } = loadScript("live-media-manager.js", ["LiveAudioInputManager"], {
+                AudioContext: class {
+                    constructor() {
+                        this.state = "running";
+                        this.audioWorklet = { addModule: async () => {} };
+                    }
+                    createMediaStreamSource() {
+                        return { connect() {} };
+                    }
+                    close() {
+                        closedContexts++;
+                        this.state = "closed";
+                        return Promise.resolve();
+                    }
+                },
+                AudioWorkletNode: class {
+                    constructor() {
+                        this.port = {};
+                    }
+                    disconnect() {}
+                },
+                navigator: { mediaDevices: { getUserMedia: async () => stream } },
+                setInterval: () => 42,
+                clearInterval: (id) => cleared.push(id),
+                console: { log() {}, warn() {}, error() {} },
+            });
+            const mgr = new LiveAudioInputManager();
+            if (site === "audioContext" || site === "stream" || site === "interval") {
+                let backing = null;
+                let triggered = false;
+                Object.defineProperty(mgr, site, {
+                    configurable: true,
+                    get: () => backing,
+                    set(v) {
+                        if (!triggered && v !== null) {
+                            triggered = true;
+                            mgr.disconnectMicrophone();
+                            throw new Error(`superseded ${site} setter boom`);
+                        }
+                        backing = v;
+                    },
+                });
+            }
+            await assert.doesNotReject(
+                () => mgr.connectMicrophone(),
+                `connectMicrophone(${site}): superseded throw resolves quietly`
+            );
+            assert.equal(closedContexts, 1, `connectMicrophone(${site}): AudioContext closed`);
+            if (site !== "audioContext") {
+                assert.equal(track.stopped, 1, `connectMicrophone(${site}): mic track stopped`);
+            }
+            if (site === "interval") {
+                assert.deepEqual(cleared, [42], "connectMicrophone(interval): rolled-back interval cleared");
+            }
+        }
+    }
+
+    // 2. G3RtcWebRtcManager.startMicrophone(): stopMicrophone() inside readStreamTracks,
+    //    this.micStream setter, or pre-replace this.micStream getter resolves quietly, stops the
+    //    local stream, and does not write this.micStream = null a second time after stopMicrophone().
+    {
+        for (const site of ["getAudioTracks", "micStreamSetter", "micStreamGetter"]) {
+            const track = makeTrack("audio");
+            const stream = {
+                getTracks: () => [track],
+                getAudioTracks() {
+                    if (site === "getAudioTracks") {
+                        rtc.stopMicrophone();
+                        throw new Error("superseded getAudioTracks boom");
+                    }
+                    return [track];
+                },
+            };
+            const { G3RtcWebRtcManager } = loadScript("live-media-manager.js", ["G3RtcWebRtcManager"], {
+                navigator: { mediaDevices: { getUserMedia: async () => stream } },
+                console: { log() {}, warn() {}, error() {} },
+            });
+            const rtc = new G3RtcWebRtcManager(null);
+            let storedMic = null;
+            let armed = false;
+            let nullWritesAfterStop = 0;
+            let stoppedByHook = false;
+            let inStopHook = false;
+            if (site === "micStreamSetter" || site === "micStreamGetter") {
+                Object.defineProperty(rtc, "micStream", {
+                    configurable: true,
+                    get() {
+                        if (site === "micStreamGetter" && armed) {
+                            armed = false;
+                            inStopHook = true;
+                            try {
+                                rtc.stopMicrophone();
+                            } finally {
+                                inStopHook = false;
+                                stoppedByHook = true;
+                            }
+                            throw new Error("pre-replace micStream boom");
+                        }
+                        return storedMic;
+                    },
+                    set(v) {
+                        if (stoppedByHook && !inStopHook && v === null) {
+                            nullWritesAfterStop++;
+                        }
+                        if (site === "micStreamSetter" && v === stream && !stoppedByHook) {
+                            inStopHook = true;
+                            try {
+                                rtc.stopMicrophone();
+                            } finally {
+                                inStopHook = false;
+                                stoppedByHook = true;
+                            }
+                            throw new Error("superseded micStream setter boom");
+                        }
+                        storedMic = v;
+                        if (site === "micStreamGetter" && v === stream) armed = true;
+                    },
+                });
+            }
+            await assert.doesNotReject(
+                () => rtc.startMicrophone(),
+                `startMicrophone(${site}): superseded throw resolves quietly`
+            );
+            assert.equal(track.stopped, 1, `startMicrophone(${site}): stream track stopped once`);
+            assert.equal(nullWritesAfterStop, 0, `startMicrophone(${site}): skips redundant micStream = null after stop`);
+        }
+
+        // Non-superseded this.micStream getter throw still clears micStream, stops tracks, and rejects.
+        {
+            const track = makeTrack("audio");
+            const stream = { getTracks: () => [track], getAudioTracks: () => [track] };
+            const { G3RtcWebRtcManager } = loadScript("live-media-manager.js", ["G3RtcWebRtcManager"], {
+                navigator: { mediaDevices: { getUserMedia: async () => stream } },
+                console: { log() {}, warn() {}, error() {} },
+            });
+            const rtc = new G3RtcWebRtcManager(null);
+            let storedMic = null;
+            let armed = false;
+            Object.defineProperty(rtc, "micStream", {
+                configurable: true,
+                get() {
+                    if (armed) {
+                        armed = false;
+                        throw new Error("unreadable micStream boom");
+                    }
+                    return storedMic;
+                },
+                set(v) {
+                    storedMic = v;
+                    if (v === stream) armed = true;
+                },
+            });
+            await assert.rejects(() => rtc.startMicrophone(), /unreadable micStream boom/);
+            assert.equal(storedMic, null, "non-superseded micStream getter throw clears micStream");
+            assert.equal(track.stopped, 1, "non-superseded micStream getter throw stops track");
+        }
+    }
+
+    // 3. G3RtcWebRtcManager.attachVideoStream(): detachVideoStream() inside this.videoTrack setter
+    //    or pre-replace this.videoTrack getter resolves quietly without a redundant videoTrack = null write,
+    //    while non-superseded throws still clear videoTrack and reject.
+    {
+        for (const site of ["videoTrackSetter", "videoTrackGetter"]) {
+            const vTrack = makeTrack("video");
+            const vStream = { getTracks: () => [vTrack], getVideoTracks: () => [vTrack] };
+            const { G3RtcWebRtcManager } = loadScript("live-media-manager.js", ["G3RtcWebRtcManager"], {
+                console: { log() {}, warn() {}, error() {} },
+            });
+            const rtc = new G3RtcWebRtcManager(null);
+            let storedVideo = null;
+            let reads = 0;
+            let detachedByHook = false;
+            let inDetachHook = false;
+            let nullWritesAfterDetach = 0;
+            Object.defineProperty(rtc, "videoTrack", {
+                configurable: true,
+                get() {
+                    reads++;
+                    if (site === "videoTrackGetter" && reads === 1) {
+                        inDetachHook = true;
+                        try {
+                            rtc.detachVideoStream();
+                        } finally {
+                            inDetachHook = false;
+                            detachedByHook = true;
+                        }
+                        throw new Error("pre-replace videoTrack boom");
+                    }
+                    return storedVideo;
+                },
+                set(v) {
+                    if (detachedByHook && !inDetachHook && v === null) {
+                        nullWritesAfterDetach++;
+                    }
+                    if (site === "videoTrackSetter" && v === vTrack && !detachedByHook) {
+                        inDetachHook = true;
+                        try {
+                            rtc.detachVideoStream();
+                        } finally {
+                            inDetachHook = false;
+                            detachedByHook = true;
+                        }
+                        throw new Error("superseded videoTrack setter boom");
+                    }
+                    storedVideo = v;
+                },
+            });
+            await assert.doesNotReject(
+                () => rtc.attachVideoStream(vStream),
+                `attachVideoStream(${site}): superseded throw resolves quietly`
+            );
+            assert.equal(
+                nullWritesAfterDetach,
+                0,
+                `attachVideoStream(${site}): skips redundant videoTrack = null after detach`
+            );
+        }
+
+        // Non-superseded this.videoTrack getter throw still clears videoTrack and rejects.
+        {
+            const vTrack = makeTrack("video");
+            const vStream = { getTracks: () => [vTrack], getVideoTracks: () => [vTrack] };
+            const { G3RtcWebRtcManager } = loadScript("live-media-manager.js", ["G3RtcWebRtcManager"], {
+                console: { log() {}, warn() {}, error() {} },
+            });
+            const rtc = new G3RtcWebRtcManager(null);
+            let storedVideo = null;
+            let reads = 0;
+            Object.defineProperty(rtc, "videoTrack", {
+                configurable: true,
+                get() {
+                    reads++;
+                    if (reads === 1) throw new Error("unreadable videoTrack boom");
+                    return storedVideo;
+                },
+                set(v) {
+                    storedVideo = v;
+                },
+            });
+            await assert.rejects(() => rtc.attachVideoStream(vStream), /unreadable videoTrack boom/);
+            assert.equal(storedVideo, null, "non-superseded videoTrack getter throw clears videoTrack");
+        }
     }
 });

@@ -48953,3 +48953,115 @@ test("downloadBlob(), handleEnvironmentChange(), handleModelChange(), setMateria
         assert.equal(enumErrors.length, 0, "getAvailableDevices(catch): suppresses console.error when superseded");
     }
 });
+
+test("startMicLevelMeter() and VOICE_ACTIVITY re-check scalar counters after reading AppState.micAttempt", () => {
+    // 1. startMicLevelMeter(): stopAudioInput() or endSession() inside AppState.micAttempt getter
+    //    returning the stale attempt value still marks the call stale and skips meter.start().
+    for (const action of ["stopAudioInput", "endSession"]) {
+        const app = loadApp();
+        let meterStartCalls = 0;
+        let micAttemptReads = 0;
+        let backingAttempt = 1;
+        app.context.AppState.micAttempt = backingAttempt;
+        app.context.AppState.micLevelMeter = {
+            start() {
+                meterStartCalls++;
+            },
+            stop() {},
+        };
+        Object.defineProperty(app.context.AppState, "micAttempt", {
+            configurable: true,
+            get() {
+                micAttemptReads++;
+                // Read #1: initialMicAttempt; #2: entry isStale; #3: post-meter isStale; #4: post-start-getter isStale.
+                if (micAttemptReads === 4) {
+                    const stale = backingAttempt;
+                    app.context[action]();
+                    return stale;
+                }
+                return backingAttempt;
+            },
+            set(v) {
+                backingAttempt = v;
+            },
+        });
+        app.context.startMicLevelMeter({ fake: true });
+        assert.equal(meterStartCalls, 0, `startMicLevelMeter(${action}): skips meter.start() when getter supersedes`);
+        assert.equal(app.element("micLevel").hidden, true, `startMicLevelMeter(${action}): keeps #micLevel hidden`);
+    }
+
+    // 2. handleReceiveResponse("VOICE_ACTIVITY"): ACTIVITY_END, endUserTurn(), or endSession()
+    //    inside AppState.micAttempt getter returning the stale value stops ACTIVITY_START from showing #hearing.
+    for (const action of ["activityEnd", "endUserTurn", "endSession"]) {
+        const app = loadApp();
+        app.context.AppUI.setHidden("micBtn", false);
+        app.context.AppUI.setHidden("micOffBtn", true);
+        app.context.AppUI.setHidden("hearing", true);
+        if (action === "endUserTurn") {
+            app.context.AppState.userTurnActive = true;
+        }
+        let micReads = 0;
+        let val = 0;
+        Object.defineProperty(app.context.AppState, "micAttempt", {
+            configurable: true,
+            get() {
+                micReads++;
+                // Read #7 is the isVoiceActivityOwned() check right before showHearingUser(true).
+                if (micReads === 7) {
+                    const stale = val;
+                    if (action === "activityEnd") {
+                        app.context.handleReceiveResponse({ type: "VOICE_ACTIVITY", data: "ACTIVITY_END" });
+                    } else if (action === "endUserTurn") {
+                        app.context.endUserTurn();
+                    } else {
+                        app.context.endSession();
+                    }
+                    return stale;
+                }
+                return val;
+            },
+            set(v) {
+                val = v;
+            },
+        });
+        app.context.handleReceiveResponse({ type: "VOICE_ACTIVITY", data: "ACTIVITY_START" });
+        assert.equal(
+            app.element("hearing").hidden,
+            true,
+            `VOICE_ACTIVITY(${action}): keeps #hearing hidden after getter supersession`
+        );
+    }
+
+    // 3. VOICE_ACTIVITY snapshots userTurnStateGeneration before snapshotAttempt("micAttempt"),
+    //    so endUserTurn() inside the initial micAttempt getter supersedes ACTIVITY_START.
+    {
+        const app = loadApp();
+        app.context.AppUI.setHidden("micBtn", false);
+        app.context.AppUI.setHidden("micOffBtn", true);
+        app.context.AppUI.setHidden("hearing", true);
+        app.context.AppState.userTurnActive = true;
+        let micReads = 0;
+        let val = 0;
+        Object.defineProperty(app.context.AppState, "micAttempt", {
+            configurable: true,
+            get() {
+                micReads++;
+                if (micReads === 1) {
+                    const stale = val;
+                    app.context.endUserTurn();
+                    return stale;
+                }
+                return val;
+            },
+            set(v) {
+                val = v;
+            },
+        });
+        app.context.handleReceiveResponse({ type: "VOICE_ACTIVITY", data: "ACTIVITY_START" });
+        assert.equal(
+            app.element("hearing").hidden,
+            true,
+            "VOICE_ACTIVITY(initial snapshot): endUserTurn() in snapshotAttempt getter supersedes ACTIVITY_START"
+        );
+    }
+});

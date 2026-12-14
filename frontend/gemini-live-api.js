@@ -4842,17 +4842,21 @@ class GeminiLiveAPI {
                 return { ok: false, value: undefined };
             }
         };
+        if (isLifecycleSuperseded()) return;
         const initialWebSocket = readCurrentProp("webSocket");
+        if (isLifecycleSuperseded() || !initialWebSocket.ok) return;
         const initialConnectAttempt = readCurrentProp("connectAttempt");
-        if (!initialWebSocket.ok || !initialConnectAttempt.ok) return;
+        if (isLifecycleSuperseded() || !initialConnectAttempt.ok) return;
         const webSocket = initialWebSocket.value;
         const connectAttempt = initialConnectAttempt.value;
         const isCurrent = () => {
             if (isLifecycleSuperseded()) return false;
             const currentWebSocket = readCurrentProp("webSocket");
-            if (!currentWebSocket.ok || currentWebSocket.value !== webSocket) return false;
+            if (isLifecycleSuperseded() || !currentWebSocket.ok || currentWebSocket.value !== webSocket) {
+                return false;
+            }
             const currentAttempt = readCurrentProp("connectAttempt");
-            return currentAttempt.ok && currentAttempt.value === connectAttempt;
+            return !isLifecycleSuperseded() && currentAttempt.ok && currentAttempt.value === connectAttempt;
         };
         for (const message of events) {
             if (!isCurrent()) return;
