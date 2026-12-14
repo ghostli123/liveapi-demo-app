@@ -1225,7 +1225,9 @@ class LiveAudioOutputManager {
                 try {
                     workletNode.onprocessorerror = null;
                 } catch (error) {
-                    console.error("Error clearing audio output error handler:", error);
+                    if (!isSuperseded()) {
+                        console.error("Error clearing audio output error handler:", error);
+                    }
                 }
                 if (audioContext && readAudioContextState(audioContext) !== "closed") {
                     try {
@@ -1244,7 +1246,9 @@ class LiveAudioOutputManager {
                         disconnect.call(workletNode);
                     }
                 } catch (error) {
-                    console.error("Error disconnecting audio output node:", error);
+                    if (!isSuperseded()) {
+                        console.error("Error disconnecting audio output node:", error);
+                    }
                 }
             }
             const shouldCloseContext = audioContext
@@ -3648,7 +3652,9 @@ class LiveAudioInputManager {
                     pcmData.length = 0;
                 });
             }
-            console.error("Error allocating microphone audio buffer:", error);
+            if (!isSuperseded()) {
+                console.error("Error allocating microphone audio buffer:", error);
+            }
             return;
         }
         if (isSuperseded()) return;
@@ -3851,7 +3857,9 @@ class LiveAudioInputManager {
                 const port = processor.port;
                 if (port) port.onmessage = null;
             } catch (error) {
-                console.error("Error clearing microphone processor message handler", error);
+                if (!isSuperseded()) {
+                    console.error("Error clearing microphone processor message handler", error);
+                }
             }
             try {
                 const disconnect = /** @type {unknown} */ (processor.disconnect);
@@ -3859,7 +3867,9 @@ class LiveAudioInputManager {
                     disconnect.call(processor);
                 }
             } catch (error) {
-                console.error("Error disconnecting microphone processor", error);
+                if (!isSuperseded()) {
+                    console.error("Error disconnecting microphone processor", error);
+                }
             }
         }
         const shouldCloseContext = audioContext
@@ -4439,7 +4449,9 @@ class MicLevelMeter {
                 }
             }
         } catch (error) {
-            console.error("Error in MicLevelMeter stop:", error);
+            if (!isRestarted()) {
+                console.error("Error in MicLevelMeter stop:", error);
+            }
             if (
                 !isRestarted() &&
                 (micLevelMeterEmitCounts.get(this) || 0) === beforeEmitCount &&
@@ -4449,7 +4461,9 @@ class MicLevelMeter {
                 try {
                     fallbackEmitLevel.call(this, 0, shouldEmitStop);
                 } catch (fallbackError) {
-                    console.error("Error in MicLevelMeter stop:", fallbackError);
+                    if (!isRestarted()) {
+                        console.error("Error in MicLevelMeter stop:", fallbackError);
+                    }
                 }
             }
         } finally {
@@ -9052,7 +9066,9 @@ class G3RtcWebRtcManager {
                                 !isTimerSuperseded() &&
                                 (hasCurrentPc ? cachedCurrentPc : this.pc) === pc;
                         } catch (err) {
-                            console.warn("[WebRTC] connect timeout check error:", err);
+                            if (!isTimerSuperseded()) {
+                                console.warn("[WebRTC] connect timeout check error:", err);
+                            }
                             return;
                         }
                         if (!shouldFail || isTimerSuperseded()) {
@@ -9510,7 +9526,9 @@ class G3RtcWebRtcManager {
                 registeredSendersDropped = onSendersDropped;
             }
         } catch (error) {
-            console.warn("[WebRTC] Error registering sender-dropped listener:", error);
+            if (!isAborted()) {
+                console.warn("[WebRTC] Error registering sender-dropped listener:", error);
+            }
         }
         try {
             if (isAborted()) {
@@ -9534,7 +9552,9 @@ class G3RtcWebRtcManager {
                         remove.call(registeredSendersDropped, markDropped);
                     }
                 } catch (error) {
-                    console.warn("[WebRTC] Error removing sender-dropped listener:", error);
+                    if (!isAborted()) {
+                        console.warn("[WebRTC] Error removing sender-dropped listener:", error);
+                    }
                 }
             }
         }
@@ -9950,9 +9970,20 @@ class G3RtcWebRtcManager {
             let statsInterval;
             try {
                 statsInterval = setInterval(async () => {
+                    /** @type {RTCPeerConnection | null} */
+                    let pc = null;
+                    const isTickStillOwned = () => {
+                        if (disarmed || !isPollOwned()) return false;
+                        if (!pc) return true;
+                        try {
+                            return this.pc === pc && !disarmed && isPollOwned();
+                        } catch {
+                            return !disarmed && isPollOwned();
+                        }
+                    };
                     try {
                         if (disarmed || !isPollOwned()) return;
-                        const pc = this.pc;
+                        pc = this.pc;
                         if (disarmed || !isPollOwned() || !pc) return;
                         // Chrome still delivers stats after close(); a newer session
                         // reset the counters, and a closed one shows nothing.
@@ -9973,6 +10004,7 @@ class G3RtcWebRtcManager {
                         if (!isTickCurrent()) return;
                         if (typeof forEach === "function") {
                             forEach.call(stats, (report) => {
+                                if (disarmed || !isPollOwned()) return;
                                 try {
                                     if (!report || typeof report !== "object") return;
                                     const type = report.type;
@@ -10012,7 +10044,9 @@ class G3RtcWebRtcManager {
                                         }
                                     }
                                 } catch (reportErr) {
-                                    console.warn("[WebRTC] stats report error:", reportErr);
+                                    if (isTickStillOwned()) {
+                                        console.warn("[WebRTC] stats report error:", reportErr);
+                                    }
                                 }
                             });
                         }
@@ -10092,11 +10126,15 @@ class G3RtcWebRtcManager {
                             isTickCurrent
                         );
                     } catch (err) {
-                        console.warn("[WebRTC] stats polling error:", err);
+                        if (isTickStillOwned()) {
+                            console.warn("[WebRTC] stats polling error:", err);
+                        }
                     }
                 }, 2000);
             } catch (error) {
-                console.warn("[WebRTC] Could not start stats polling:", error);
+                if (isOwned()) {
+                    console.warn("[WebRTC] Could not start stats polling:", error);
+                }
                 return;
             }
             if (!isOwned()) {
@@ -10340,7 +10378,9 @@ class G3RtcWebRtcManager {
         try {
             onSendersDropped = this.onSendersDropped;
         } catch (error) {
-            console.warn("[WebRTC] Error reading onSendersDropped:", error);
+            if (!isSuperseded()) {
+                console.warn("[WebRTC] Error reading onSendersDropped:", error);
+            }
         }
         if (isSuperseded()) return;
         /** @type {unknown[]} */
@@ -10375,7 +10415,9 @@ class G3RtcWebRtcManager {
                     }
                 }
             } catch (error) {
-                console.warn("[WebRTC] Error reading sender-dropped callbacks:", error);
+                if (!isSuperseded()) {
+                    console.warn("[WebRTC] Error reading sender-dropped callbacks:", error);
+                }
             }
             if (!isSuperseded()) {
                 try {
@@ -10384,7 +10426,9 @@ class G3RtcWebRtcManager {
                         clear.call(onSendersDropped);
                     }
                 } catch (error) {
-                    console.warn("[WebRTC] Error clearing onSendersDropped:", error);
+                    if (!isSuperseded()) {
+                        console.warn("[WebRTC] Error clearing onSendersDropped:", error);
+                    }
                 }
             }
         }
@@ -10397,7 +10441,9 @@ class G3RtcWebRtcManager {
             try {
                 if (typeof markDropped === "function") markDropped();
             } catch (error) {
-                console.warn("[WebRTC] Error in sender-dropped callback:", error);
+                if (!isSuperseded()) {
+                    console.warn("[WebRTC] Error in sender-dropped callback:", error);
+                }
             }
         }
         if (isSuperseded()) return;
@@ -10413,7 +10459,9 @@ class G3RtcWebRtcManager {
                 videoEl.srcObject = null;
             }
         } catch (error) {
-            console.warn("[WebRTC] Error clearing video srcObject:", error);
+            if (!isSuperseded()) {
+                console.warn("[WebRTC] Error clearing video srcObject:", error);
+            }
         }
         if (isSuperseded()) return;
         // The speed readouts are reset by GeminiLiveAPI, which owns them for
@@ -10446,16 +10494,32 @@ class G3RtcWebRtcManager {
      * @param {(() => boolean) | undefined} [shouldWrite]
      */
     static _setElementText(id, text, shouldWrite) {
+        let checkingShouldWrite = false;
         try {
             const el = G3RtcWebRtcManager._getElementById(id);
-            if (typeof shouldWrite === "function" && !shouldWrite()) {
-                return;
+            if (typeof shouldWrite === "function") {
+                checkingShouldWrite = true;
+                const allowed = shouldWrite();
+                checkingShouldWrite = false;
+                if (!allowed) {
+                    return;
+                }
             }
             if (el) {
                 el.textContent = text;
             }
         } catch (error) {
-            console.warn(`[WebRTC] Error updating #${id}:`, error);
+            let logError = true;
+            if (!checkingShouldWrite && typeof shouldWrite === "function") {
+                try {
+                    logError = Boolean(shouldWrite());
+                } catch {
+                    logError = true;
+                }
+            }
+            if (logError) {
+                console.warn(`[WebRTC] Error updating #${id}:`, error);
+            }
         }
     }
 

@@ -56697,3 +56697,480 @@ test("LiveVideoOutputManager resetPlayer/initMediaSource/_finishRecording and G3
         }
     }
 });
+
+test("G3RtcWebRtcManager startStatsPolling/close/_replaceTrack/connectTimer and audio/meter teardown gate stale catch logs", async () => {
+    // 1. G3RtcWebRtcManager.startStatsPolling(): async tick, per-report, setInterval, and _setElementText catches.
+    {
+        for (const site of ["getStatsReject", "pcGetter", "reportGetter", "setInterval", "elementText"]) {
+            for (const supersede of ["close", "stopStats", "replacePc", "none"]) {
+                if (site === "pcGetter" && supersede === "replacePc") continue;
+                if (site === "elementText" && supersede === "replacePc") continue;
+                const warns = [];
+                let intervalCb = null;
+                let rejectStats = null;
+                let secondReportRead = 0;
+                const otherPc = { close() {}, getStats: async () => [] };
+                /** @type {any} */
+                let mgr;
+                const trigger = () => {
+                    if (supersede === "close") mgr.close();
+                    else if (supersede === "stopStats") mgr.stopStatsPolling();
+                    else if (supersede === "replacePc") mgr.pc = otherPc;
+                };
+                const { G3RtcWebRtcManager } = loadScript("live-media-manager.js", ["G3RtcWebRtcManager"], {
+                    console: { log() {}, warn: (...a) => warns.push(String(a[0])), error() {} },
+                    performance: { now: () => 1000 },
+                    document: {
+                        getElementById(id) {
+                            if (site !== "elementText" || id !== "download-speed") return null;
+                            return {
+                                set textContent(_) {
+                                    trigger();
+                                    throw new Error("textContent boom");
+                                },
+                            };
+                        },
+                    },
+                    setInterval(cb) {
+                        if (site === "setInterval") {
+                            trigger();
+                            throw new Error("setInterval boom");
+                        }
+                        intervalCb = cb;
+                        return 1;
+                    },
+                    clearInterval() {},
+                });
+                mgr = new G3RtcWebRtcManager(null);
+                const pc = {
+                    close() {},
+                    getStats() {
+                        if (site === "getStatsReject") {
+                            return new Promise((_, rej) => {
+                                rejectStats = rej;
+                            });
+                        }
+                        if (site === "reportGetter") {
+                            return Promise.resolve({
+                                forEach(fn) {
+                                    fn({
+                                        get type() {
+                                            trigger();
+                                            throw new Error("report boom");
+                                        },
+                                    });
+                                    fn({
+                                        get type() {
+                                            secondReportRead++;
+                                            return "inbound-rtp";
+                                        },
+                                    });
+                                },
+                            });
+                        }
+                        return Promise.resolve({ forEach() {} });
+                    },
+                };
+                mgr.pc = pc;
+                mgr.startStatsPolling();
+                if (site === "pcGetter") {
+                    let pcTripped = false;
+                    Object.defineProperty(mgr, "pc", {
+                        configurable: true,
+                        get() {
+                            if (pcTripped) return null;
+                            pcTripped = true;
+                            trigger();
+                            throw new Error("pc getter boom");
+                        },
+                    });
+                }
+                if (site !== "setInterval") {
+                    assert.equal(typeof intervalCb, "function", `${site}/${supersede}: interval armed`);
+                    const tickPromise = intervalCb();
+                    if (site === "getStatsReject") {
+                        trigger();
+                        rejectStats(new Error("late stats reject"));
+                    }
+                    await tickPromise;
+                }
+                if (supersede === "none") {
+                    const expected =
+                        site === "reportGetter"
+                            ? "[WebRTC] stats report error:"
+                            : site === "setInterval"
+                              ? "[WebRTC] Could not start stats polling:"
+                              : site === "elementText"
+                                ? "[WebRTC] Error updating #download-speed:"
+                                : "[WebRTC] stats polling error:";
+                    assert.deepEqual(warns, [expected], `active startStatsPolling ${site} warns`);
+                    if (site === "reportGetter") {
+                        assert.equal(secondReportRead, 1, "active reportGetter still visits sibling report");
+                    }
+                } else {
+                    assert.deepEqual(warns, [], `superseded (${supersede}) startStatsPolling ${site} suppresses warning`);
+                    if (site === "reportGetter" && supersede !== "replacePc") {
+                        assert.equal(secondReportRead, 0, "superseded reportGetter stops visiting later reports");
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. G3RtcWebRtcManager.close(): onSendersDropped (getter, iterator, clear, callback) and videoEl.srcObject catches.
+    {
+        for (const site of ["getter", "iterator", "clear", "callback", "srcObject"]) {
+            for (const supersede of ["close", "none"]) {
+                const warns = [];
+                let siblingCalled = 0;
+                const { G3RtcWebRtcManager } = loadScript("live-media-manager.js", ["G3RtcWebRtcManager"], {
+                    console: { log() {}, warn: (...a) => warns.push(String(a[0])), error() {} },
+                    document: { getElementById: () => null },
+                });
+                const mgr = new G3RtcWebRtcManager(null);
+                let tripped = false;
+                const trip = () => {
+                    if (tripped) return false;
+                    tripped = true;
+                    if (supersede === "close") mgr.close();
+                    return true;
+                };
+                if (site === "getter") {
+                    Object.defineProperty(mgr, "onSendersDropped", {
+                        configurable: true,
+                        get() {
+                            if (trip()) throw new Error("onSendersDropped getter boom");
+                            return new Set();
+                        },
+                    });
+                } else if (site === "iterator") {
+                    mgr.onSendersDropped = {
+                        [Symbol.iterator]() {
+                            return {
+                                next() {
+                                    if (trip()) throw new Error("iterator boom");
+                                    return { done: true, value: undefined };
+                                },
+                            };
+                        },
+                        clear() {},
+                    };
+                } else if (site === "clear") {
+                    mgr.onSendersDropped = {
+                        [Symbol.iterator]() {
+                            return { next: () => ({ done: true, value: undefined }) };
+                        },
+                        clear() {
+                            if (trip()) throw new Error("clear boom");
+                        },
+                    };
+                } else if (site === "callback") {
+                    mgr.onSendersDropped.add(() => {
+                        if (trip()) throw new Error("callback boom");
+                    });
+                    mgr.onSendersDropped.add(() => {
+                        siblingCalled++;
+                    });
+                } else {
+                    mgr.videoPlayerElement = {
+                        get srcObject() {
+                            if (trip()) throw new Error("srcObject getter boom");
+                            return null;
+                        },
+                    };
+                }
+                mgr.close();
+                if (site === "callback") {
+                    assert.equal(siblingCalled, 1, `${supersede}: sibling sender-dropped waiter still woken`);
+                }
+                if (supersede === "none") {
+                    const expected =
+                        site === "getter"
+                            ? "[WebRTC] Error reading onSendersDropped:"
+                            : site === "iterator"
+                              ? "[WebRTC] Error reading sender-dropped callbacks:"
+                              : site === "clear"
+                                ? "[WebRTC] Error clearing onSendersDropped:"
+                                : site === "callback"
+                                  ? "[WebRTC] Error in sender-dropped callback:"
+                                  : "[WebRTC] Error clearing video srcObject:";
+                    assert.deepEqual(warns, [expected], `active close ${site} warns`);
+                } else {
+                    assert.deepEqual(warns, [], `superseded close ${site} suppresses warning`);
+                }
+            }
+        }
+    }
+
+    // 3. G3RtcWebRtcManager._replaceTrack() and completeSession() connect timeout check catches.
+    {
+        for (const site of ["add", "delete"]) {
+            for (const supersede of ["close", "abort", "none"]) {
+                const warns = [];
+                const { G3RtcWebRtcManager } = loadScript("live-media-manager.js", ["G3RtcWebRtcManager"], {
+                    console: { log() {}, warn: (...a) => warns.push(String(a[0])), error() {} },
+                    document: { getElementById: () => null },
+                });
+                const mgr = new G3RtcWebRtcManager(null);
+                let aborted = false;
+                const trigger = () => {
+                    if (supersede === "close") mgr.close();
+                    else if (supersede === "abort") aborted = true;
+                };
+                mgr.onSendersDropped = {
+                    add() {
+                        if (site === "add") {
+                            trigger();
+                            throw new Error("add boom");
+                        }
+                    },
+                    delete() {
+                        if (site === "delete") {
+                            trigger();
+                            throw new Error("delete boom");
+                        }
+                    },
+                };
+                await mgr._replaceTrack({ replaceTrack: async () => {} }, null, () => aborted);
+                if (supersede === "none") {
+                    const expected =
+                        site === "add"
+                            ? "[WebRTC] Error registering sender-dropped listener:"
+                            : "[WebRTC] Error removing sender-dropped listener:";
+                    assert.deepEqual(warns, [expected], `active _replaceTrack ${site} warns`);
+                } else {
+                    assert.deepEqual(warns, [], `superseded (${supersede}) _replaceTrack ${site} suppresses warning`);
+                }
+            }
+        }
+
+        for (const supersede of ["close", "clearTimer", "none"]) {
+            const warns = [];
+            let timeoutCb = null;
+            const { G3RtcWebRtcManager } = loadScript("live-media-manager.js", ["G3RtcWebRtcManager"], {
+                console: { log() {}, warn: (...a) => warns.push(String(a[0])), error() {} },
+                document: { getElementById: () => null },
+                setTimeout(cb) {
+                    timeoutCb = cb;
+                    return 1;
+                },
+                clearTimeout() {},
+            });
+            const mgr = new G3RtcWebRtcManager(null);
+            mgr.pc = {
+                connectionState: "connecting",
+                setRemoteDescription: async () => {},
+                close() {},
+            };
+            mgr.startStatsPolling = () => {};
+            await mgr.completeSession("v=0\r\n");
+            assert.equal(typeof timeoutCb, "function", `${supersede}: connect timeout armed`);
+            Object.defineProperty(mgr, "hasConnected", {
+                configurable: true,
+                get() {
+                    if (supersede === "close") mgr.close();
+                    else if (supersede === "clearTimer") mgr.clearConnectTimer();
+                    throw new Error("hasConnected getter boom");
+                },
+            });
+            timeoutCb();
+            if (supersede === "none") {
+                assert.deepEqual(warns, ["[WebRTC] connect timeout check error:"], "active connect timeout warns");
+            } else {
+                assert.deepEqual(warns, [], `superseded (${supersede}) connect timeout suppresses warning`);
+            }
+        }
+    }
+
+    // 4. MicLevelMeter.stop(): primary _emitLevel and fallback _emitLevel catches.
+    {
+        for (const site of ["primary", "fallback"]) {
+            for (const supersede of ["restart", "none"]) {
+                const errors = [];
+                const { MicLevelMeter } = loadScript("live-media-manager.js", ["MicLevelMeter"], {
+                    console: { log() {}, warn() {}, error: (...a) => errors.push(String(a[0])) },
+                    requestAnimationFrame: () => 1,
+                    cancelAnimationFrame() {},
+                    AudioContext: class {
+                        constructor() {
+                            this.state = "running";
+                        }
+                        createMediaStreamSource() {
+                            return { connect() {}, disconnect() {} };
+                        }
+                        createAnalyser() {
+                            return {
+                                fftSize: 256,
+                                getFloatTimeDomainData(b) {
+                                    b.fill(0);
+                                },
+                                disconnect() {},
+                            };
+                        }
+                        close() {
+                            return Promise.resolve();
+                        }
+                    },
+                });
+                let tripped = false;
+                const meter = new MicLevelMeter(() => {});
+                if (site === "primary") {
+                    Object.defineProperty(meter, "_emitLevel", {
+                        configurable: true,
+                        get() {
+                            if (!tripped) {
+                                tripped = true;
+                                if (supersede === "restart") meter.start({ getTracks: () => [] });
+                                throw new Error("emitLevel getter boom");
+                            }
+                            return MicLevelMeter.prototype._emitLevel;
+                        },
+                    });
+                } else {
+                    meter._emitLevel = () => {
+                        throw new Error("override boom");
+                    };
+                    Object.defineProperty(meter, "onLevel", {
+                        configurable: true,
+                        get() {
+                            if (!tripped) {
+                                tripped = true;
+                                if (supersede === "restart") meter.start({ getTracks: () => [] });
+                                throw new Error("fallback onLevel getter boom");
+                            }
+                            return () => {};
+                        },
+                    });
+                }
+                meter.stop();
+                if (supersede === "none") {
+                    const expectedCount = site === "primary" ? 1 : 2;
+                    assert.equal(errors.length, expectedCount, `active MicLevelMeter.stop ${site} logs`);
+                    assert.ok(errors.every((e) => e === "Error in MicLevelMeter stop:"));
+                } else if (site === "primary") {
+                    assert.deepEqual(errors, [], "restarted MicLevelMeter.stop primary suppresses error log");
+                } else {
+                    assert.deepEqual(
+                        errors,
+                        ["Error in MicLevelMeter stop:"],
+                        "restarted MicLevelMeter.stop fallback suppresses second stale error log"
+                    );
+                }
+            }
+        }
+    }
+
+    // 5. LiveAudioOutputManager.close(), LiveAudioInputManager.disconnectMicrophone(), and recordChunk().
+    {
+        for (const site of ["onprocessorerror", "disconnect"]) {
+            for (const supersede of ["close", "resume", "none"]) {
+                const errors = [];
+                const { LiveAudioOutputManager } = loadScript("live-media-manager.js", ["LiveAudioOutputManager"], {
+                    console: { log() {}, warn() {}, error: (...a) => errors.push(String(a[0])) },
+                    AudioContext: class {
+                        constructor() {
+                            this.state = "running";
+                            this.audioWorklet = { addModule: () => new Promise(() => {}) };
+                        }
+                        close() {
+                            return Promise.resolve();
+                        }
+                    },
+                });
+                const out = new LiveAudioOutputManager();
+                const trigger = () => {
+                    if (supersede === "close") out.close();
+                    else if (supersede === "resume") out.resume();
+                };
+                out.workletNode = {
+                    set onprocessorerror(_) {
+                        if (site === "onprocessorerror") {
+                            trigger();
+                            throw new Error("onprocessorerror boom");
+                        }
+                    },
+                    disconnect() {
+                        if (site === "disconnect") {
+                            trigger();
+                            throw new Error("disconnect boom");
+                        }
+                    },
+                };
+                out.close();
+                if (supersede === "none") {
+                    const expected =
+                        site === "onprocessorerror"
+                            ? "Error clearing audio output error handler:"
+                            : "Error disconnecting audio output node:";
+                    assert.deepEqual(errors, [expected], `active audio output close ${site} logs`);
+                } else {
+                    assert.deepEqual(errors, [], `superseded (${supersede}) audio output close ${site} suppresses log`);
+                }
+            }
+        }
+
+        for (const site of ["port", "disconnect"]) {
+            for (const supersede of ["disconnect", "none"]) {
+                const errors = [];
+                const { LiveAudioInputManager } = loadScript("live-media-manager.js", ["LiveAudioInputManager"], {
+                    console: { log() {}, warn() {}, error: (...a) => errors.push(String(a[0])) },
+                });
+                const inp = new LiveAudioInputManager();
+                inp.processor = {
+                    get port() {
+                        if (site === "port") {
+                            if (supersede === "disconnect") inp.disconnectMicrophone();
+                            throw new Error("port getter boom");
+                        }
+                        return { onmessage: null };
+                    },
+                    disconnect() {
+                        if (site === "disconnect") {
+                            if (supersede === "disconnect") inp.disconnectMicrophone();
+                            throw new Error("processor disconnect boom");
+                        }
+                    },
+                };
+                inp.disconnectMicrophone();
+                if (supersede === "none") {
+                    const expected =
+                        site === "port"
+                            ? "Error clearing microphone processor message handler"
+                            : "Error disconnecting microphone processor";
+                    assert.deepEqual(errors, [expected], `active disconnectMicrophone ${site} logs`);
+                } else {
+                    assert.deepEqual(errors, [], `superseded disconnectMicrophone ${site} suppresses log`);
+                }
+            }
+        }
+
+        for (const supersede of ["disconnect", "reenter", "none"]) {
+            const errors = [];
+            /** @type {any} */
+            let inp;
+            let tripped = false;
+            const { LiveAudioInputManager } = loadScript("live-media-manager.js", ["LiveAudioInputManager"], {
+                console: { log() {}, warn() {}, error: (...a) => errors.push(String(a[0])) },
+                ArrayBuffer: class {
+                    constructor(size) {
+                        if (!tripped) {
+                            tripped = true;
+                            if (supersede === "disconnect") inp.disconnectMicrophone();
+                            else if (supersede === "reenter") inp.recordChunk();
+                            throw new RangeError(`alloc boom ${size}`);
+                        }
+                        return new ArrayBuffer(size);
+                    }
+                },
+            });
+            inp = new LiveAudioInputManager();
+            inp.pcmData = [1, 2, 3];
+            inp.recordChunk();
+            if (supersede === "none") {
+                assert.deepEqual(errors, ["Error allocating microphone audio buffer:"], "active recordChunk logs");
+            } else {
+                assert.deepEqual(errors, [], `superseded (${supersede}) recordChunk suppresses log`);
+            }
+        }
+    }
+});
