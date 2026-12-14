@@ -76,12 +76,16 @@ let showModalGeneration = 0;
  * @param {(() => boolean) | undefined} [isCallerOwned]
  */
 function setOwnedHidden(ui, id, hidden, isCallerOwned) {
+    if (isCallerOwned && !isCallerOwned()) return;
     const gen = ++hiddenUpdateCounter;
     activeHiddenUpdateById.set(id, gen);
     try {
-        if (isCallerOwned && !isCallerOwned()) return;
         const el = ui.getElement(id);
-        if (!el || activeHiddenUpdateById.get(id) !== gen || (isCallerOwned && !isCallerOwned())) {
+        if (
+            !el ||
+            activeHiddenUpdateById.get(id) !== gen ||
+            (isCallerOwned && (!isCallerOwned() || activeHiddenUpdateById.get(id) !== gen))
+        ) {
             return;
         }
         const trackEl = typeof el === "object" || typeof el === "function";
@@ -89,7 +93,10 @@ function setOwnedHidden(ui, id, hidden, isCallerOwned) {
         const isStillOwned = () =>
             activeHiddenUpdateById.get(id) === gen &&
             (!trackEl || hiddenGenerationByElement.get(el) === gen) &&
-            (!isCallerOwned || isCallerOwned());
+            (!isCallerOwned ||
+                (isCallerOwned() &&
+                    activeHiddenUpdateById.get(id) === gen &&
+                    (!trackEl || hiddenGenerationByElement.get(el) === gen)));
         try {
             el.hidden = hidden;
         } catch (error) {
@@ -112,12 +119,16 @@ function setOwnedHidden(ui, id, hidden, isCallerOwned) {
  * @param {(() => boolean) | undefined} [isCallerOwned]
  */
 function setOwnedDisabled(ui, id, disabled, isCallerOwned) {
+    if (isCallerOwned && !isCallerOwned()) return;
     const gen = ++disabledUpdateCounter;
     activeDisabledUpdateById.set(id, gen);
     try {
-        if (isCallerOwned && !isCallerOwned()) return;
         const el = ui.getControl(id);
-        if (!el || activeDisabledUpdateById.get(id) !== gen || (isCallerOwned && !isCallerOwned())) {
+        if (
+            !el ||
+            activeDisabledUpdateById.get(id) !== gen ||
+            (isCallerOwned && (!isCallerOwned() || activeDisabledUpdateById.get(id) !== gen))
+        ) {
             return;
         }
         const trackEl = typeof el === "object" || typeof el === "function";
@@ -125,7 +136,10 @@ function setOwnedDisabled(ui, id, disabled, isCallerOwned) {
         const isStillOwned = () =>
             activeDisabledUpdateById.get(id) === gen &&
             (!trackEl || disabledGenerationByElement.get(el) === gen) &&
-            (!isCallerOwned || isCallerOwned());
+            (!isCallerOwned ||
+                (isCallerOwned() &&
+                    activeDisabledUpdateById.get(id) === gen &&
+                    (!trackEl || disabledGenerationByElement.get(el) === gen)));
         try {
             el.disabled = disabled;
         } catch (error) {
@@ -149,12 +163,16 @@ function setOwnedDisabled(ui, id, disabled, isCallerOwned) {
  * @param {(() => boolean) | undefined} [isCallerOwned]
  */
 function setOwnedSelectDisabled(ui, id, disabled, isCallerOwned) {
+    if (isCallerOwned && !isCallerOwned()) return;
     const gen = ++selectDisabledCounter;
     activeSelectDisabledById.set(id, gen);
     try {
-        if (isCallerOwned && !isCallerOwned()) return;
         const el = ui.getControl(id);
-        if (!el || activeSelectDisabledById.get(id) !== gen || (isCallerOwned && !isCallerOwned())) {
+        if (
+            !el ||
+            activeSelectDisabledById.get(id) !== gen ||
+            (isCallerOwned && (!isCallerOwned() || activeSelectDisabledById.get(id) !== gen))
+        ) {
             return;
         }
         const trackEl = typeof el === "object" || typeof el === "function";
@@ -162,7 +180,10 @@ function setOwnedSelectDisabled(ui, id, disabled, isCallerOwned) {
         const isStillOwned = () =>
             activeSelectDisabledById.get(id) === gen &&
             (!trackEl || selectDisabledGenerationByElement.get(el) === gen) &&
-            (!isCallerOwned || isCallerOwned());
+            (!isCallerOwned ||
+                (isCallerOwned() &&
+                    activeSelectDisabledById.get(id) === gen &&
+                    (!trackEl || selectDisabledGenerationByElement.get(el) === gen)));
         const isDisabled = Boolean(disabled);
         try {
             el.disabled = isDisabled;
@@ -197,12 +218,16 @@ function setOwnedSelectDisabled(ui, id, disabled, isCallerOwned) {
  * @param {(() => boolean) | undefined} [isCallerOwned]
  */
 function setOwnedText(ui, id, text, isCallerOwned) {
+    if (isCallerOwned && !isCallerOwned()) return;
     const gen = ++textUpdateCounter;
     activeTextUpdateById.set(id, gen);
     try {
-        if (isCallerOwned && !isCallerOwned()) return;
         const el = ui.getElement(id);
-        if (!el || activeTextUpdateById.get(id) !== gen || (isCallerOwned && !isCallerOwned())) {
+        if (
+            !el ||
+            activeTextUpdateById.get(id) !== gen ||
+            (isCallerOwned && (!isCallerOwned() || activeTextUpdateById.get(id) !== gen))
+        ) {
             return;
         }
         const trackEl = typeof el === "object" || typeof el === "function";
@@ -210,7 +235,10 @@ function setOwnedText(ui, id, text, isCallerOwned) {
         const isStillOwned = () =>
             activeTextUpdateById.get(id) === gen &&
             (!trackEl || textGenerationByElement.get(el) === gen) &&
-            (!isCallerOwned || isCallerOwned());
+            (!isCallerOwned ||
+                (isCallerOwned() &&
+                    activeTextUpdateById.get(id) === gen &&
+                    (!trackEl || textGenerationByElement.get(el) === gen)));
         try {
             el.textContent = text; // Secure against XSS
         } catch (error) {
@@ -234,12 +262,16 @@ function setOwnedText(ui, id, text, isCallerOwned) {
  * @param {(() => boolean) | undefined} [isCallerOwned]
  */
 function setOwnedButtonWithIcon(ui, id, iconName, text, isCallerOwned) {
+    if (isCallerOwned && !isCallerOwned()) return;
     const gen = ++buttonWithIconCounter;
     activeButtonWithIconById.set(id, gen);
     try {
-        if (isCallerOwned && !isCallerOwned()) return;
         const button = ui.getElement(id);
-        if (!button || activeButtonWithIconById.get(id) !== gen || (isCallerOwned && !isCallerOwned())) {
+        if (
+            !button ||
+            activeButtonWithIconById.get(id) !== gen ||
+            (isCallerOwned && (!isCallerOwned() || activeButtonWithIconById.get(id) !== gen))
+        ) {
             return;
         }
         const trackButton = typeof button === "object" || typeof button === "function";
@@ -247,7 +279,10 @@ function setOwnedButtonWithIcon(ui, id, iconName, text, isCallerOwned) {
         const isStillOwned = () =>
             activeButtonWithIconById.get(id) === gen &&
             (!trackButton || buttonWithIconGenerationByElement.get(button) === gen) &&
-            (!isCallerOwned || isCallerOwned());
+            (!isCallerOwned ||
+                (isCallerOwned() &&
+                    activeButtonWithIconById.get(id) === gen &&
+                    (!trackButton || buttonWithIconGenerationByElement.get(button) === gen)));
         try {
             const label = text == null ? "" : String(text);
             if (!isStillOwned()) return;
@@ -337,11 +372,21 @@ const AppUI = {
             return true;
         }
     },
-    setHidden(id, hidden) {
-        setOwnedHidden(this, id, hidden);
+    /**
+     * @param {string} id
+     * @param {boolean} hidden
+     * @param {(() => boolean) | undefined} [isCallerOwned]
+     */
+    setHidden(id, hidden, isCallerOwned) {
+        setOwnedHidden(this, id, hidden, isCallerOwned);
     },
-    setDisabled(id, disabled) {
-        setOwnedDisabled(this, id, disabled);
+    /**
+     * @param {string} id
+     * @param {boolean} disabled
+     * @param {(() => boolean) | undefined} [isCallerOwned]
+     */
+    setDisabled(id, disabled, isCallerOwned) {
+        setOwnedDisabled(this, id, disabled, isCallerOwned);
     },
     /**
      * Disables a Material select and says so in aria-disabled, which axe
@@ -354,8 +399,13 @@ const AppUI = {
     setSelectDisabled(id, disabled, isCallerOwned) {
         setOwnedSelectDisabled(this, id, disabled, isCallerOwned);
     },
-    setText(id, text) {
-        setOwnedText(this, id, text);
+    /**
+     * @param {string} id
+     * @param {string} text
+     * @param {(() => boolean) | undefined} [isCallerOwned]
+     */
+    setText(id, text, isCallerOwned) {
+        setOwnedText(this, id, text, isCallerOwned);
     },
     getValue(id, fallback = "") {
         const el = this.getControl(id);
@@ -861,33 +911,51 @@ const PERSISTED_CHECKBOXES = [
 ];
 const SETTINGS_KEY = "liveapi-demo-settings";
 
-function loadSavedSettings() {
+/**
+ * @param {() => boolean} [isStillOwned]
+ * @returns {Record<string, unknown>}
+ */
+function loadSavedSettings(isStillOwned) {
+    /** @type {Record<string, unknown>} */
     let saved = {};
+    if (isStillOwned && !isStillOwned()) return saved;
     try {
         const storage = globalThis.localStorage;
+        if (isStillOwned && !isStillOwned()) return saved;
         const getItem = storage ? storage.getItem : null;
+        if (isStillOwned && !isStillOwned()) return saved;
         if (storage && typeof getItem === "function") {
-            const parsed = JSON.parse(getItem.call(storage, SETTINGS_KEY) ?? "null");
+            const raw = getItem.call(storage, SETTINGS_KEY);
+            if (isStillOwned && !isStillOwned()) return saved;
+            const parsed = JSON.parse(raw ?? "null");
+            if (isStillOwned && !isStillOwned()) return saved;
             if (isNonArrayObject(parsed)) {
                 saved = parsed;
             }
         }
     } catch {
         // Missing or corrupt; start from the page defaults.
+        if (isStillOwned && !isStillOwned()) return saved;
     }
+    if (isStillOwned && !isStillOwned()) return saved;
     // One-time migration from the cookies earlier versions used.
     /** @type {Document | null | undefined} */
     let doc = null;
     let cookies = "";
     try {
         doc = globalThis.document;
+        if (isStillOwned && !isStillOwned()) return saved;
         const raw = doc ? doc.cookie : "";
+        if (isStillOwned && !isStillOwned()) return saved;
         if (typeof raw === "string") cookies = raw;
     } catch {
         // Cookies disabled or sandboxed document; keep localStorage/default values.
+        if (isStillOwned && !isStillOwned()) return saved;
     }
+    if (isStillOwned && !isStillOwned()) return saved;
     if (cookies) {
         for (const id of ["systemInstructions", "location"]) {
+            if (isStillOwned && !isStillOwned()) return saved;
             const match = cookies.match(new RegExp(`(?:^|;\\s*)CookieJar_${id}=([^;]*)`));
             if (match) {
                 try {
@@ -895,12 +963,14 @@ function loadSavedSettings() {
                 } catch {
                     // Not percent-encoded by us (any app on this host can set it); drop it.
                 }
+                if (isStillOwned && !isStillOwned()) return saved;
                 if (doc) {
                     try {
                         doc.cookie = `CookieJar_${id}=; expires=Thu, 01 Jan 1970 00:00:00 GMT; path=/`;
                     } catch {
                         // Cookie writes blocked; continue migrating any remaining cookies.
                     }
+                    if (isStillOwned && !isStillOwned()) return saved;
                 }
             }
         }
@@ -988,7 +1058,7 @@ function saveSettings() {
 async function restoreSettings() {
     const restoreGen = ++restoreSettingsGeneration;
     const isStillOwned = () => restoreSettingsGeneration === restoreGen;
-    const saved = loadSavedSettings();
+    const saved = loadSavedSettings(isStillOwned);
     if (!isStillOwned()) return;
     /** @type {CustomElementRegistry | null} */
     let registry = null;
@@ -1006,6 +1076,7 @@ async function restoreSettings() {
             }
         }
     } catch (error) {
+        if (!isStillOwned()) return;
         console.warn("Could not inspect customElements:", error);
     }
     if (!isStillOwned()) return;
@@ -1035,6 +1106,7 @@ async function restoreSettings() {
             if (!isStillOwned()) return;
             if (typeof value === "boolean") element.checked = value;
         } catch (error) {
+            if (!isStillOwned()) return;
             console.warn(`Could not restore setting "${id}":`, error);
         }
         if (!isStillOwned()) return;
@@ -1045,11 +1117,12 @@ async function restoreSettings() {
                 addListener.call(element, "change", saveSettings);
             }
         } catch (error) {
+            if (!isStillOwned()) return;
             console.warn(`Could not listen for changes on "${id}":`, error);
         }
         if (!isStillOwned()) return;
     }
-    const radios = [...getResponseModalityRadios()];
+    const radios = [...getResponseModalityRadios(isStillOwned)];
     if (!isStillOwned()) return;
     // An unknown saved value would leave every radio unchecked.
     /** @type {string | null} */
@@ -1061,6 +1134,7 @@ async function restoreSettings() {
             savedModality = rawModality;
         }
     } catch (error) {
+        if (!isStillOwned()) return;
         console.warn('Could not restore setting "responseModality":', error);
     }
     if (!isStillOwned()) return;
@@ -1073,6 +1147,7 @@ async function restoreSettings() {
             try {
                 radioValues.push(radio.value);
             } catch (error) {
+                if (!isStillOwned()) return;
                 console.warn("Could not read responseModality radio value:", error);
                 radioValues.push(unreadableRadio);
             }
@@ -1087,6 +1162,7 @@ async function restoreSettings() {
             try {
                 radio.checked = radioValues[i] === savedModality;
             } catch (error) {
+                if (!isStillOwned()) return;
                 console.warn('Could not restore setting "responseModality":', error);
             }
             if (!isStillOwned()) return;
@@ -1098,6 +1174,7 @@ async function restoreSettings() {
                 addListener.call(radio, "change", saveSettings);
             }
         } catch (error) {
+            if (!isStillOwned()) return;
             console.warn('Could not listen for changes on "responseModality":', error);
         }
         if (!isStillOwned()) return;
@@ -1135,6 +1212,7 @@ async function restoreSettings() {
                 addListener.call(element, "change", saveSettings);
             }
         } catch (error) {
+            if (!isStillOwned()) return;
             console.warn(`Could not listen for changes on "${id}":`, error);
         }
         if (!isStillOwned()) return;
@@ -1156,6 +1234,7 @@ async function restoreSettings() {
             const nextPreferred = hasPreferred ? preferred : currentTransport;
             writeAppStateWithFallback("preferredTransport", nextPreferred, 'restore setting "preferredTransport"');
         } catch (error) {
+            if (!isStillOwned()) return;
             console.warn('Could not restore setting "preferredTransport":', error);
         }
         if (!isStillOwned()) return;
@@ -2790,16 +2869,23 @@ function removeFunctionDeclarations() {
     setOwnedHidden(AppUI, "fcRemove", true, isOwned);
 }
 
-/** @returns {FormControl[]} */
-function getResponseModalityRadios() {
+/**
+ * @param {() => boolean} [isStillOwned]
+ * @returns {FormControl[]}
+ */
+function getResponseModalityRadios(isStillOwned) {
+    if (isStillOwned && !isStillOwned()) return [];
     try {
         const doc = globalThis.document;
+        if (isStillOwned && !isStillOwned()) return [];
         if (!doc) return [];
         const querySelectorAll = doc.querySelectorAll;
+        if (isStillOwned && !isStillOwned()) return [];
         if (typeof querySelectorAll !== "function") return [];
         const nodes = /** @type {unknown} */ (
             querySelectorAll.call(doc, 'md-radio[name="responseModality"]')
         );
+        if (isStillOwned && !isStillOwned()) return [];
         if (!nodes || typeof nodes !== "object") return [];
         /** @type {unknown[]} */
         const list = [];
@@ -2810,40 +2896,57 @@ function getResponseModalityRadios() {
         } catch {
             iterator = null;
         }
+        if (isStillOwned && !isStillOwned()) return [];
         if (typeof iterator === "function") {
             try {
                 const iter = iterator.call(nodes);
+                if (isStillOwned && !isStillOwned()) return [];
                 if (iter && typeof iter === "object") {
                     const next = iter.next;
+                    if (isStillOwned && !isStillOwned()) return [];
                     if (typeof next === "function") {
                         while (true) {
+                            if (isStillOwned && !isStillOwned()) return [];
                             const step = next.call(iter);
+                            if (isStillOwned && !isStillOwned()) return [];
                             if (!step || typeof step !== "object") break;
-                            if (step.done) {
+                            const done = step.done;
+                            if (isStillOwned && !isStillOwned()) return [];
+                            if (done) {
                                 iteratedCleanly = true;
                                 break;
                             }
-                            list.push(step.value);
+                            const value = step.value;
+                            if (isStillOwned && !isStillOwned()) return [];
+                            list.push(value);
                         }
                     }
                 }
             } catch {
                 // Fall back to indexed reads below if iteration fails.
+                if (isStillOwned && !isStillOwned()) return [];
             }
         }
+        if (isStillOwned && !isStillOwned()) return [];
         if (!iteratedCleanly) {
             const count = arrayLength(nodes);
+            if (isStillOwned && !isStillOwned()) return [];
             if (count > 0) {
                 list.length = 0;
                 for (let i = 0; i < count; i++) {
+                    if (isStillOwned && !isStillOwned()) return [];
                     try {
-                        list.push(/** @type {Record<number, unknown>} */ (nodes)[i]);
+                        const item = /** @type {Record<number, unknown>} */ (nodes)[i];
+                        if (isStillOwned && !isStillOwned()) return [];
+                        list.push(item);
                     } catch {
                         // Skip unreadable radio slot.
+                        if (isStillOwned && !isStillOwned()) return [];
                     }
                 }
             }
         }
+        if (isStillOwned && !isStillOwned()) return [];
         return /** @type {FormControl[]} */ (/** @type {unknown} */ (list.filter((node) => isNonArrayObject(node))));
     } catch {
         return [];
@@ -2857,7 +2960,7 @@ function getResponseModalityRadios() {
 function getSelectedResponseModality(isStillOwned) {
     let selectedValue = "VIDEO";
     if (isStillOwned && !isStillOwned()) return selectedValue;
-    const radios = getResponseModalityRadios();
+    const radios = getResponseModalityRadios(isStillOwned);
     if (isStillOwned && !isStillOwned()) return selectedValue;
     for (const radioButton of radios) {
         if (isStillOwned && !isStillOwned()) return selectedValue;

@@ -49065,3 +49065,363 @@ test("startMicLevelMeter() and VOICE_ACTIVITY re-check scalar counters after rea
         );
     }
 });
+
+test("setOwned* helpers check isCallerOwned() before claiming active*ById and re-check active ownership after isCallerOwned()", () => {
+    // 1. setOwnedSelectDisabled: superseded inner call does not clobber outer active call's aria-disabled write.
+    {
+        let ariaDisabledWrites = 0;
+        let app;
+        const selectEl = {
+            _disabled: false,
+            get disabled() {
+                return this._disabled;
+            },
+            set disabled(v) {
+                this._disabled = v;
+                app.context.AppUI.setSelectDisabled("fcScheduling", false, () => false);
+            },
+            setAttribute(name, val) {
+                if (name === "aria-disabled" && val === "true") ariaDisabledWrites++;
+            },
+        };
+        app = loadApp({
+            document: {
+                getElementById: (id) => (id === "fcScheduling" ? selectEl : null),
+                querySelectorAll: () => [],
+            },
+        });
+        app.context.AppUI.setSelectDisabled("fcScheduling", true);
+        assert.equal(ariaDisabledWrites, 1, "setOwnedSelectDisabled: active call completes aria-disabled write");
+    }
+
+    // 2. setOwnedButtonWithIcon: superseded inner call does not clobber outer active call's icon/label appends.
+    {
+        let appendCalls = 0;
+        let app;
+        const btn = {
+            replaceChildren() {
+                app.context.AppUI.setButtonWithIcon("recordButton", "mic", "Stale", () => false);
+            },
+            appendChild() {
+                appendCalls++;
+            },
+        };
+        app = loadApp({
+            document: {
+                getElementById: (id) => (id === "recordButton" ? btn : null),
+                querySelectorAll: () => [],
+                createElement: () => ({ setAttribute() {} }),
+                createTextNode: (t) => ({ textContent: t }),
+            },
+        });
+        app.context.AppUI.setButtonWithIcon("recordButton", "mic", "Active");
+        assert.equal(appendCalls, 2, "setOwnedButtonWithIcon: active call appends icon and label");
+    }
+
+    // 3. setOwnedHidden / setOwnedDisabled / setOwnedText: superseded inner call during getElement()
+    //    does not clobber outer active call's DOM write or catch-log ownership.
+    for (const [method, prop, id, val] of [
+        ["setHidden", "hidden", "micLevel", true],
+        ["setDisabled", "disabled", "connectBtn", true],
+        ["setText", "textContent", "usage-tokens", "42"],
+    ]) {
+        const writes = [];
+        let fired = false;
+        let app;
+        const el = {
+            set [prop](v) {
+                writes.push(v);
+            },
+        };
+        app = loadApp({
+            document: {
+                getElementById(lookupId) {
+                    if (lookupId !== id) return null;
+                    if (!fired) {
+                        fired = true;
+                        app.context.AppUI[method](id, !val, () => false);
+                    }
+                    return el;
+                },
+                querySelectorAll: () => [],
+            },
+        });
+        app.context.AppUI[method](id, val);
+        assert.deepEqual(writes, [val], `${method}: superseded inner call does not abort outer write`);
+    }
+
+    // 4. Re-entrant owned call triggered inside isCallerOwned() returning true supersedes the outer call.
+    {
+        const ariaWrites = [];
+        let app;
+        const selectEl = {
+            disabled: false,
+            setAttribute(name, val) {
+                if (name === "aria-disabled") ariaWrites.push(val);
+            },
+        };
+        app = loadApp({
+            document: {
+                getElementById: (id) => (id === "fcScheduling" ? selectEl : null),
+                querySelectorAll: () => [],
+            },
+        });
+        let checks = 0;
+        app.context.AppUI.setSelectDisabled("fcScheduling", true, () => {
+            checks++;
+            if (checks === 2) {
+                app.context.AppUI.setSelectDisabled("fcScheduling", false);
+            }
+            return true;
+        });
+        assert.deepEqual(ariaWrites, ["false"], "setOwnedSelectDisabled: post-isCallerOwned re-check blocks stale write");
+    }
+});
+
+test("loadSavedSettings(), getResponseModalityRadios(), and restoreSettings() enforce ownership and suppress stale catch warnings", async () => {
+    // 1. loadSavedSettings(): nested restoreSettings() inside localStorage.getItem skips document.cookie
+    //    reads and CookieJar_* expiration writes, and entry isStillOwned() === false skips localStorage.
+    {
+        let storageReads = 0;
+        let cookieReads = 0;
+        let cookieWrites = 0;
+        let nested = false;
+        let nestedP = null;
+        let app;
+        const doc = {
+            getElementById: () => null,
+            querySelectorAll: () => [],
+            get cookie() {
+                cookieReads++;
+                return "CookieJar_systemInstructions=hello; CookieJar_location=us-central1";
+            },
+            set cookie(_v) {
+                cookieWrites++;
+            },
+        };
+        app = loadApp({
+            document: doc,
+            localStorage: {
+                getItem() {
+                    storageReads++;
+                    if (!nested) {
+                        nested = true;
+                        nestedP = app.context.restoreSettings();
+                    }
+                    return "{}";
+                },
+                setItem() {},
+            },
+        });
+        assert.deepEqual(plainJson(app.context.loadSavedSettings(() => false)), {});
+        assert.equal(storageReads, 0, "loadSavedSettings: entry false skips localStorage");
+        assert.equal(cookieReads, 0, "loadSavedSettings: entry false skips document.cookie");
+
+        await app.context.restoreSettings();
+        await nestedP;
+        assert.equal(cookieReads, 1, "loadSavedSettings: superseded outer restore skips document.cookie read");
+        assert.equal(cookieWrites, 2, "loadSavedSettings: only the active restore expires the two cookies");
+    }
+
+    // 2. loadSavedSettings(): supersession during the first CookieJar expiration stops the second cookie write.
+    {
+        const expired = [];
+        let owned = true;
+        const app = loadApp({
+            document: {
+                getElementById: () => null,
+                querySelectorAll: () => [],
+                get cookie() {
+                    return "CookieJar_systemInstructions=hi; CookieJar_location=us-east1";
+                },
+                set cookie(v) {
+                    expired.push(v);
+                    owned = false;
+                },
+            },
+            localStorage: { getItem: () => "{}", setItem() {} },
+        });
+        app.context.loadSavedSettings(() => owned);
+        assert.equal(expired.length, 1, "loadSavedSettings: stops expiring remaining cookies once superseded");
+    }
+
+    // 3. getResponseModalityRadios(): stops iterator and indexed fallback loops once superseded,
+    //    both via restoreSettings() and via getSelectedResponseModality(isStillOwned).
+    {
+        let nextCalls = 0;
+        let nested = false;
+        let nestedP = null;
+        let app;
+        const doc = {
+            getElementById: () => null,
+            querySelectorAll: () => ({
+                [Symbol.iterator]() {
+                    let i = 0;
+                    return {
+                        next() {
+                            nextCalls++;
+                            if (i === 0 && !nested) {
+                                nested = true;
+                                nestedP = app.context.restoreSettings();
+                            }
+                            if (i < 3) {
+                                return { done: false, value: { value: `m${i++}`, checked: false } };
+                            }
+                            return { done: true, value: undefined };
+                        },
+                    };
+                },
+            }),
+            cookie: "",
+        };
+        app = loadApp({
+            document: doc,
+            localStorage: { getItem: () => "{}", setItem() {} },
+        });
+        assert.deepEqual(Array.from(app.context.getResponseModalityRadios(() => false)), []);
+        assert.equal(nextCalls, 0, "getResponseModalityRadios: entry false skips querySelectorAll");
+
+        await app.context.restoreSettings();
+        await nestedP;
+        // 1 outer next() + 4 nested restore next() + 4 nested saveSettings() next() = 9 (buggy: 12).
+        assert.equal(nextCalls, 9, "getResponseModalityRadios: outer restore stops iterating after supersession");
+    }
+    {
+        let slotReads = 0;
+        let owned = true;
+        const nodes = { length: 3 };
+        for (let i = 0; i < 3; i++) {
+            Object.defineProperty(nodes, i, {
+                get() {
+                    slotReads++;
+                    owned = false;
+                    return { checked: true, value: `M${i}` };
+                },
+            });
+        }
+        const app = loadApp({
+            document: {
+                getElementById: () => null,
+                querySelectorAll: () => nodes,
+            },
+        });
+        const modality = app.context.getSelectedResponseModality(() => owned);
+        assert.equal(modality, "VIDEO");
+        assert.equal(slotReads, 1, "getSelectedResponseModality: indexed fallback stops once superseded");
+    }
+
+    // 4. restoreSettings() suppresses stale console.warn across all catch blocks when superseded,
+    //    while still warning on non-superseded throws.
+    for (const scenario of [
+        "customElements",
+        "checkboxSetter",
+        "checkboxListener",
+        "savedModality",
+        "radioValue",
+        "radioChecked",
+        "radioListener",
+        "fieldListener",
+        "preferredTransport",
+    ]) {
+        const warns = [];
+        let nested = false;
+        let nestedP = null;
+        let app;
+        const triggerNested = () => {
+            if (!nested) {
+                nested = true;
+                nestedP = app.context.restoreSettings();
+                throw new Error(`superseded ${scenario} boom`);
+            }
+        };
+        const cb = {
+            set checked(_v) {
+                if (scenario === "checkboxSetter") triggerNested();
+            },
+            get addEventListener() {
+                if (scenario === "checkboxListener") triggerNested();
+                return () => {};
+            },
+        };
+        const radio = {
+            get value() {
+                if (scenario === "radioValue") triggerNested();
+                return "AUDIO";
+            },
+            set checked(_v) {
+                if (scenario === "radioChecked") triggerNested();
+            },
+            get addEventListener() {
+                if (scenario === "radioListener") triggerNested();
+                return () => {};
+            },
+        };
+        const field = {
+            value: "",
+            get addEventListener() {
+                if (scenario === "fieldListener") triggerNested();
+                return () => {};
+            },
+        };
+        const transport = {
+            get value() {
+                if (scenario === "preferredTransport") triggerNested();
+                return "webrtc";
+            },
+            set value(_v) {},
+            addEventListener() {},
+        };
+        const globals = {
+            document: {
+                getElementById(id) {
+                    if (id === "enableGoogleSearch") return cb;
+                    if (id === "systemInstructions") return field;
+                    if (id === "transportMode") return transport;
+                    return null;
+                },
+                querySelectorAll: () => [radio],
+                cookie: "",
+            },
+            localStorage: {
+                getItem: () =>
+                    JSON.stringify({
+                        enableGoogleSearch: true,
+                        responseModality: "AUDIO",
+                        preferredTransport: "webrtc",
+                    }),
+                setItem() {},
+            },
+            console: { log() {}, warn: (...a) => warns.push(a.join(" ")), error() {} },
+        };
+        app = loadApp(globals);
+        if (scenario === "customElements") {
+            Object.defineProperty(app.context.globalThis, "customElements", {
+                configurable: true,
+                get() {
+                    triggerNested();
+                    return undefined;
+                },
+            });
+        }
+        if (scenario === "savedModality") {
+            const origLoad = app.context.loadSavedSettings;
+            app.context.loadSavedSettings = (isOwned) => {
+                if (!nested) {
+                    const obj = {};
+                    Object.defineProperty(obj, "responseModality", {
+                        get() {
+                            triggerNested();
+                            return "AUDIO";
+                        },
+                    });
+                    return obj;
+                }
+                return origLoad(isOwned);
+            };
+        }
+        await app.context.restoreSettings();
+        await nestedP;
+        assert.equal(nested, true, `restoreSettings(${scenario}): hook fired`);
+        assert.equal(warns.length, 0, `restoreSettings(${scenario}): suppresses stale console.warn`);
+    }
+});
