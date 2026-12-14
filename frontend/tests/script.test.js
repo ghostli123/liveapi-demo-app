@@ -46102,3 +46102,562 @@ test("sendFramesIfWebSocket(), stopSendingVideoTrack(), and handleRecordClick() 
         assert.equal(pushedChunks.length, 0, "chunk.size supersession skips chunks.push()");
     }
 });
+
+test("connectBtnClick() config readers and releaseSavedVideoLinks() re-check ownership across consecutive getters", () => {
+    const connectGlobals = (extra = {}) => ({
+        getAvatarVideoElement: () => null,
+        ...extra,
+    });
+    const makeProxyApi = (calls) =>
+        new Proxy(
+            {
+                disconnect() {},
+                connect() {
+                    calls.push(["connect"]);
+                    return Promise.resolve();
+                },
+            },
+            {
+                get(target, prop) {
+                    if (prop in target) return target[prop];
+                    return (...args) => {
+                        calls.push([String(prop), ...args]);
+                    };
+                },
+            }
+        );
+
+    // 1. connectBtnClick(): superseding on the first reader of each consecutive pair/chain skips later readers & setter.
+    const pairCases = [
+        ["inputTranscript", "checked", true, "outputTranscript", "checked", "setTranscript"],
+        ["resumption", "checked", true, "handle", "value", "setResumption"],
+        ["audioBitrate", "value", "32", "videoBitrate", "value", "setBitrates"],
+        ["voiceName", "value", "Puck", "voiceLocale", "value", "setVoice"],
+        ["disableInterruption", "checked", true, "disableDetection", "checked", "setVad"],
+        ["disableDetection", "checked", true, "startSensitivity", "value", "setVad"],
+        ["startSensitivity", "value", "HIGH", "endSensitivity", "value", "setVad"],
+        ["enableS2ST", "checked", true, "s2stTargetLanguage", "value", "setS2ST"],
+    ];
+    for (const [firstId, firstProp, firstVal, secondId, secondProp, setterName] of pairCases) {
+        const { context, element } = loadApp(connectGlobals());
+        const calls = [];
+        context.AppState.geminiLiveApi = makeProxyApi(calls);
+        let superseded = false;
+        let inSideEffect = false;
+        let staleSecondReads = 0;
+        Object.defineProperty(element(firstId), firstProp, {
+            configurable: true,
+            get() {
+                if (!superseded) {
+                    superseded = true;
+                    inSideEffect = true;
+                    try {
+                        context.endSession();
+                    } finally {
+                        inSideEffect = false;
+                    }
+                }
+                return firstVal;
+            },
+        });
+        Object.defineProperty(element(secondId), secondProp, {
+            configurable: true,
+            get() {
+                if (superseded && !inSideEffect) staleSecondReads++;
+                return secondProp === "checked" ? true : "x";
+            },
+        });
+        context.connectBtnClick();
+        assert.equal(superseded, true, `${firstId} -> ${secondId}: reached ${firstId} getter`);
+        assert.equal(staleSecondReads, 0, `${firstId} -> ${secondId}: skips stale ${secondId}.${secondProp} read`);
+        assert.equal(
+            calls.some(([name]) => name === setterName || name === "connect"),
+            false,
+            `${firstId} -> ${secondId}: skips ${setterName} and connect()`
+        );
+    }
+
+    // 1b. connectBtnClick(): customAvatar.image supersession skips customAvatar.mimeType read & setCustomizedAvatar.
+    {
+        const { context } = loadApp(connectGlobals());
+        const calls = [];
+        context.AppState.geminiLiveApi = makeProxyApi(calls);
+        let superseded = false;
+        let staleMimeReads = 0;
+        context.AppState.customAvatar = {
+            get image() {
+                if (!superseded) {
+                    superseded = true;
+                    context.endSession();
+                }
+                return "abc";
+            },
+            get mimeType() {
+                staleMimeReads++;
+                return "image/png";
+            },
+        };
+        context.connectBtnClick();
+        assert.equal(superseded, true, "reached customAvatar.image getter");
+        assert.equal(staleMimeReads, 0, "customAvatar.image supersession skips mimeType read");
+        assert.equal(
+            calls.some(([name]) => name === "setCustomizedAvatar" || name === "connect"),
+            false
+        );
+    }
+
+    // 1c. connectBtnClick(): locationInput.value getter supersession skips write and setLocation;
+    //     a throwing getter that supersedes does not log a stale error.
+    for (const shouldThrow of [false, true]) {
+        const errors = [];
+        const { context, element } = loadApp(
+            connectGlobals({
+                console: { log() {}, warn() {}, error: (...args) => errors.push(args.join(" ")) },
+            })
+        );
+        const calls = [];
+        context.AppState.geminiLiveApi = makeProxyApi(calls);
+        let reads = 0;
+        let staleWrites = 0;
+        Object.defineProperty(element("location"), "value", {
+            configurable: true,
+            get() {
+                reads++;
+                if (reads === 2) {
+                    context.endSession();
+                    if (shouldThrow) throw new Error("stale location boom");
+                }
+                return "US-CENTRAL1";
+            },
+            set() {
+                staleWrites++;
+            },
+        });
+        context.connectBtnClick();
+        assert.equal(reads, 2, `locationInput.value (throw=${shouldThrow}): reached locationInput.value read`);
+        assert.equal(staleWrites, 0, `locationInput.value (throw=${shouldThrow}): skips stale write`);
+        assert.equal(
+            calls.some(([name]) => name === "setLocation" || name === "connect"),
+            false
+        );
+        if (shouldThrow) {
+            assert.deepEqual(errors, [], "superseded locationInput throw logs no stale error");
+        }
+    }
+
+    // 1d. Control: normal connectBtnClick() reads all config, normalizes locationInput.value, and connects.
+    {
+        const { context, element } = loadApp(connectGlobals());
+        const calls = [];
+        context.AppState.geminiLiveApi = makeProxyApi(calls);
+        element("location").value = "  US-EAST4  ";
+        element("inputTranscript").checked = true;
+        element("outputTranscript").checked = true;
+        element("enableS2ST").checked = true;
+        element("s2stTargetLanguage").value = "es";
+        context.AppState.customAvatar = { image: "imgB64", mimeType: "image/jpeg" };
+        context.connectBtnClick();
+        assert.equal(element("location").value, "us-east4");
+        assert.ok(calls.some(([name]) => name === "connect"));
+        assert.deepEqual(
+            calls.find(([name]) => name === "setCustomizedAvatar"),
+            ["setCustomizedAvatar", "imgB64", "image/jpeg"]
+        );
+    }
+
+    // 2. releaseSavedVideoLinks(): supersession on link.href, URL, URL.revokeObjectURL, link.removeAttribute,
+    //    link.textContent, linkList[i], or fallbackLinks stops remaining revocations/writes/reads, and a link
+    //    aborted before side effects can still be expired on a later releaseSavedVideoLinks().
+    {
+        const revoked = [];
+        let staleTextWrites = 0;
+        let staleSecondLinkHrefReads = 0;
+        const { context } = loadApp({
+            URL: {
+                revokeObjectURL: (u) => revoked.push(u),
+            },
+        });
+        let firstHrefSupersedes = true;
+        const link1 = {
+            get href() {
+                if (firstHrefSupersedes) {
+                    firstHrefSupersedes = false;
+                    context.setAppStatus("connecting");
+                }
+                return "blob:first";
+            },
+            removeAttribute() {},
+            get textContent() {
+                return "part 1";
+            },
+            set textContent(v) {
+                if (firstHrefSupersedes === false && revoked.length === 0) staleTextWrites++;
+                this._text = v;
+            },
+        };
+        const link2 = {
+            get href() {
+                staleSecondLinkHrefReads++;
+                return "blob:second";
+            },
+            removeAttribute() {},
+            textContent: "part 2",
+        };
+        context.ChatState.savedVideoLinks = Object.freeze([link1, link2]);
+        Object.freeze(context.ChatState);
+
+        context.releaseSavedVideoLinks();
+        assert.deepEqual(revoked, [], "href supersession skips revokeObjectURL");
+        assert.equal(staleTextWrites, 0, "href supersession skips textContent write");
+        assert.equal(staleSecondLinkHrefReads, 0, "href supersession skips remaining links");
+
+        // Later call on frozen ChatState still revokes and expires both links cleanly.
+        context.releaseSavedVideoLinks();
+        assert.deepEqual(revoked, ["blob:first", "blob:second"]);
+        assert.equal(link1._text, "part 1 (expired)");
+        assert.equal(link2.textContent, "part 2 (expired)");
+    }
+
+    // 2b. releaseSavedVideoLinks(): supersession in globalThis.URL, URL.revokeObjectURL, removeAttribute, and textContent.
+    for (const point of ["urlGetter", "revokeGetter", "removeAttrGetter", "removeHrefCall", "textGetter"]) {
+        const revoked = [];
+        let removeCalls = 0;
+        let textWrites = 0;
+        let link2Reads = 0;
+        const { context } = loadApp();
+        const urlApi = {
+            get revokeObjectURL() {
+                if (point === "revokeGetter") context.setAppStatus("connecting");
+                return (u) => revoked.push(u);
+            },
+        };
+        Object.defineProperty(context.globalThis, "URL", {
+            configurable: true,
+            get() {
+                if (point === "urlGetter") context.setAppStatus("connecting");
+                return urlApi;
+            },
+        });
+        const link1 = {
+            href: "blob:one",
+            get removeAttribute() {
+                if (point === "removeAttrGetter") context.setAppStatus("connecting");
+                return (attr) => {
+                    removeCalls++;
+                    if (point === "removeHrefCall" && attr === "href") context.setAppStatus("connecting");
+                };
+            },
+            get textContent() {
+                if (point === "textGetter") context.setAppStatus("connecting");
+                return "part 1";
+            },
+            set textContent(_) {
+                textWrites++;
+            },
+        };
+        const link2 = {
+            get href() {
+                link2Reads++;
+                return "blob:two";
+            },
+            removeAttribute() {},
+            textContent: "part 2",
+        };
+        context.ChatState.savedVideoLinks = [link1, link2];
+        context.releaseSavedVideoLinks();
+        assert.equal(link2Reads, 0, `${point}: stops before link2`);
+        assert.equal(textWrites, 0, `${point}: skips stale textContent write`);
+        if (point === "urlGetter" || point === "revokeGetter") {
+            assert.deepEqual(revoked, [], `${point}: skips revokeObjectURL`);
+            assert.equal(removeCalls, 0, `${point}: skips removeAttribute`);
+        } else if (point === "removeAttrGetter") {
+            assert.equal(removeCalls, 0, `${point}: skips removeAttribute call`);
+        } else if (point === "removeHrefCall") {
+            assert.equal(removeCalls, 1, `${point}: skips removeAttribute("download")`);
+        }
+    }
+
+    // 2c. releaseSavedVideoLinks(): throwing slot getter that supersedes stops loop before later slots.
+    {
+        let slot1Reads = 0;
+        const { context } = loadApp();
+        const links = [null, { href: "blob:2", removeAttribute() {}, textContent: "p2" }];
+        Object.defineProperty(links, 0, {
+            configurable: true,
+            get() {
+                context.endSession();
+                throw new Error("slot 0 boom");
+            },
+        });
+        Object.defineProperty(links, 1, {
+            configurable: true,
+            get() {
+                slot1Reads++;
+                return { href: "blob:2", removeAttribute() {}, textContent: "p2" };
+            },
+        });
+        context.ChatState.savedVideoLinks = links;
+        assert.doesNotThrow(() => context.releaseSavedVideoLinks());
+        assert.equal(slot1Reads, 0, "superseding slot 0 getter stops loop before slot 1");
+    }
+});
+
+test("initMetricsDisclosure(), #brandedVoiceModal listeners, and #text-message keydown re-check ownership across getters", () => {
+    // 1. initMetricsDisclosure() isPanelOpen(): superseding in panel.classList or classList.contains
+    //    stops before calling contains(), preventDefault(), or overwriting setMetricsOpen().
+    for (const point of ["classList", "containsGetter"]) {
+        const { context, element } = loadApp();
+        const container = fakeElement("metrics-container");
+        const icon = element("metrics-icon");
+        const panel = element("metrics-panel");
+        icon.parentElement = container;
+        let staleContainsReads = 0;
+        let staleContainsCalls = 0;
+        let superseded = false;
+        const classListObj = {
+            open: false,
+            add(cls) {
+                if (cls === "open") this.open = true;
+            },
+            remove(cls) {
+                if (cls === "open") this.open = false;
+            },
+            get contains() {
+                if (point === "classList" && superseded) staleContainsReads++;
+                if (point === "containsGetter" && !superseded) {
+                    superseded = true;
+                    context.setMetricsOpen(true);
+                }
+                return () => {
+                    if (superseded) staleContainsCalls++;
+                    return false;
+                };
+            },
+        };
+        Object.defineProperty(panel, "classList", {
+            configurable: true,
+            get() {
+                if (point === "classList" && !superseded) {
+                    superseded = true;
+                    context.setMetricsOpen(true);
+                }
+                return classListObj;
+            },
+        });
+        context.initMetricsDisclosure();
+        icon.listeners.click[0]();
+        assert.equal(staleContainsReads, 0, `${point}: skips stale contains getter read`);
+        assert.equal(staleContainsCalls, 0, `${point}: skips stale contains() call`);
+        assert.equal(classListObj.open, true, `${point}: preserves newer setMetricsOpen(true)`);
+    }
+
+    // 1b. initMetricsDisclosure() Escape keydown: panel.classList supersession skips contains() & preventDefault().
+    {
+        const { context, element } = loadApp();
+        const container = fakeElement("metrics-container");
+        const icon = element("metrics-icon");
+        const panel = element("metrics-panel");
+        icon.parentElement = container;
+        let superseded = false;
+        let staleContainsReads = 0;
+        let preventDefaultReads = 0;
+        const classListObj = {
+            add() {},
+            remove() {},
+            get contains() {
+                if (superseded) staleContainsReads++;
+                return () => true;
+            },
+        };
+        Object.defineProperty(panel, "classList", {
+            configurable: true,
+            get() {
+                if (!superseded) {
+                    superseded = true;
+                    context.setMetricsOpen(false);
+                }
+                return classListObj;
+            },
+        });
+        context.initMetricsDisclosure();
+        container.listeners.keydown[0]({
+            key: "Escape",
+            get preventDefault() {
+                preventDefaultReads++;
+                return () => {};
+            },
+        });
+        assert.equal(staleContainsReads, 0, "Escape: skips stale classList.contains read");
+        assert.equal(preventDefaultReads, 0, "Escape: skips stale event.preventDefault read");
+    }
+
+    // 2. #brandedVoiceModal click and keydown: superseding inside snapshotAttempt("recordingAttempt")
+    //    stops before reading event.target or event.key.
+    for (const superseder of ["closeModal", "abandonActiveRecording", "mutateAttempt"]) {
+        const { context, element } = loadApp();
+        context.initDOMEventListeners();
+        const modal = element("brandedVoiceModal");
+        context.openModal();
+        let mode = "idle";
+        let fired = false;
+        let attemptVal = context.AppState.recordingAttempt;
+        let staleTargetReads = 0;
+        let staleKeyReads = 0;
+        Object.defineProperty(context.AppState, "recordingAttempt", {
+            configurable: true,
+            get() {
+                if (mode !== "idle" && !fired) {
+                    fired = true;
+                    if (superseder === "closeModal") {
+                        context.closeModal();
+                    } else if (superseder === "abandonActiveRecording") {
+                        context.abandonActiveRecording();
+                    } else {
+                        const prev = attemptVal;
+                        attemptVal++;
+                        return prev;
+                    }
+                }
+                return attemptVal;
+            },
+            set(v) {
+                attemptVal = v;
+            },
+        });
+        // Prime a backdrop press+release first so click would close if not superseded.
+        modal.listeners.pointerdown[0]({ target: modal });
+        modal.listeners.pointerup[0]({ target: modal });
+        mode = "click";
+        fired = false;
+        modal.listeners.click[0]({
+            get target() {
+                staleTargetReads++;
+                return modal;
+            },
+        });
+        assert.equal(staleTargetReads, 0, `modal click (${superseder}): skips event.target read`);
+
+        mode = "idle";
+        context.openModal();
+        mode = "key";
+        fired = false;
+        modal.listeners.keydown[0]({
+            get key() {
+                staleKeyReads++;
+                return "Escape";
+            },
+        });
+        assert.equal(staleKeyReads, 0, `modal keydown (${superseder}): skips event.key read`);
+    }
+
+    // 2b. Control: normal backdrop click and Escape keydown close #brandedVoiceModal.
+    {
+        const { context, element } = loadApp();
+        context.initDOMEventListeners();
+        const modal = element("brandedVoiceModal");
+        context.openModal();
+        assert.equal(modal.style.display, "flex");
+        modal.listeners.pointerdown[0]({ target: modal });
+        modal.listeners.pointerup[0]({ target: modal });
+        modal.listeners.click[0]({ target: modal });
+        assert.equal(modal.style.display, "none");
+
+        context.openModal();
+        let prevented = 0;
+        modal.listeners.keydown[0]({
+            key: "Escape",
+            preventDefault() {
+                prevented++;
+            },
+        });
+        assert.equal(prevented, 1);
+        assert.equal(modal.style.display, "none");
+    }
+
+    // 3. #text-message keydown: superseding (via endSession() or input value change) in event.key,
+    //    event.shiftKey, or event.isComposing stops before reading later properties or sending.
+    for (const reason of ["endSession", "valueChange"]) {
+        for (const point of ["key", "shiftKey", "isComposing"]) {
+            const { context, element } = loadApp();
+            context.initDOMEventListeners();
+            const input = element("text-message");
+            input.value = "hello";
+            let sent = 0;
+            context.AppState.geminiLiveApi = {
+                isSetupComplete: true,
+                sendTextMessage() {
+                    sent++;
+                },
+                disconnect() {},
+            };
+            let shiftReads = 0;
+            let composingReads = 0;
+            let preventReads = 0;
+            const trigger = () => {
+                if (reason === "endSession") {
+                    context.endSession();
+                } else {
+                    input.value = "different";
+                }
+            };
+            input.listeners.keydown[0]({
+                get key() {
+                    if (point === "key") trigger();
+                    return "Enter";
+                },
+                get shiftKey() {
+                    shiftReads++;
+                    if (point === "shiftKey") trigger();
+                    return false;
+                },
+                get isComposing() {
+                    composingReads++;
+                    if (point === "isComposing") trigger();
+                    return false;
+                },
+                get preventDefault() {
+                    preventReads++;
+                    return () => {};
+                },
+            });
+            assert.equal(sent, 0, `${reason}/${point}: does not send stale message`);
+            assert.equal(preventReads, 0, `${reason}/${point}: skips preventDefault read`);
+            if (point === "key") {
+                assert.equal(shiftReads, 0, `${reason}/key: skips shiftKey read`);
+                assert.equal(composingReads, 0, `${reason}/key: skips isComposing read`);
+            } else if (point === "shiftKey") {
+                assert.equal(composingReads, 0, `${reason}/shiftKey: skips isComposing read`);
+            }
+        }
+    }
+
+    // 3b. Control: normal Enter sends, Shift+Enter and composing Enter do not send.
+    {
+        const { context, element } = loadApp();
+        context.initDOMEventListeners();
+        const input = element("text-message");
+        const sent = [];
+        context.AppState.geminiLiveApi = {
+            isSetupComplete: true,
+            sendTextMessage(text) {
+                sent.push(text);
+            },
+            disconnect() {},
+        };
+        input.value = "stay";
+        input.listeners.keydown[0]({ key: "Enter", shiftKey: true, isComposing: false });
+        input.listeners.keydown[0]({ key: "Enter", shiftKey: false, isComposing: true });
+        assert.deepEqual(sent, []);
+        let prevented = 0;
+        input.listeners.keydown[0]({
+            key: "Enter",
+            shiftKey: false,
+            isComposing: false,
+            preventDefault() {
+                prevented++;
+            },
+        });
+        assert.equal(prevented, 1);
+        assert.deepEqual(sent, ["stay"]);
+    }
+});

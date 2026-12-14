@@ -1507,13 +1507,22 @@ function initDOMEventListeners() {
             const takeTokenAtStart = recordingTakeToken;
             const abandonCountAtStart = recordingAbandonCount;
             const recordingRecord = snapshotAttempt("recordingAttempt");
-            const isStillSameModal = () =>
+            const isSameModalCounters = () =>
                 backdropPointerGen === eventGen &&
                 modalStateChangeCount === modalGenAtStart &&
                 modalOpenAttemptCount === modalOpenAtStart &&
                 recordingTakeToken === takeTokenAtStart &&
-                recordingAbandonCount === abandonCountAtStart &&
-                !isAttemptRecordSuperseded("recordingAttempt", recordingRecord);
+                recordingAbandonCount === abandonCountAtStart;
+            const isStillSameModal = () =>
+                isSameModalCounters() &&
+                !isAttemptRecordSuperseded("recordingAttempt", recordingRecord) &&
+                isSameModalCounters();
+            if (!isStillSameModal()) {
+                if (backdropPointerGen === eventGen) {
+                    pressOnBackdrop = releaseOnBackdrop = false;
+                }
+                return;
+            }
             const sameGesture =
                 pressOnBackdrop &&
                 releaseOnBackdrop &&
@@ -1539,12 +1548,16 @@ function initDOMEventListeners() {
             const takeTokenAtStart = recordingTakeToken;
             const abandonCountAtStart = recordingAbandonCount;
             const recordingRecord = snapshotAttempt("recordingAttempt");
-            const isStillSameModal = () =>
+            const isSameModalCounters = () =>
                 modalStateChangeCount === modalGenAtStart &&
                 modalOpenAttemptCount === modalOpenAtStart &&
                 recordingTakeToken === takeTokenAtStart &&
-                recordingAbandonCount === abandonCountAtStart &&
-                !isAttemptRecordSuperseded("recordingAttempt", recordingRecord);
+                recordingAbandonCount === abandonCountAtStart;
+            const isStillSameModal = () =>
+                isSameModalCounters() &&
+                !isAttemptRecordSuperseded("recordingAttempt", recordingRecord) &&
+                isSameModalCounters();
+            if (!isStillSameModal()) return;
             let isEscape;
             try {
                 isEscape = Boolean(event && event.key === "Escape");
@@ -1629,15 +1642,17 @@ function initDOMEventListeners() {
                 }
                 return true;
             };
-            let shouldSend;
             try {
-                shouldSend = Boolean(
-                    event && event.key === "Enter" && !event.shiftKey && !event.isComposing
-                );
+                if (!event) return;
+                const key = event.key;
+                if (key !== "Enter" || !isStillOwned()) return;
+                const shiftKey = event.shiftKey;
+                if (shiftKey || !isStillOwned()) return;
+                const isComposing = event.isComposing;
+                if (isComposing || !isStillOwned()) return;
             } catch {
                 return;
             }
-            if (!shouldSend || !isStillOwned()) return;
             try {
                 const preventDefault = event.preventDefault;
                 if (!isStillOwned()) return;
@@ -1703,10 +1718,13 @@ function initMetricsDisclosure() {
         return;
     }
     if (!icon || !panel || !container) return;
-    const isPanelOpen = () => {
+    /** @param {number} genAtStart */
+    const isPanelOpen = (genAtStart) => {
         try {
             const classList = panel.classList;
+            if (metricsOpenGeneration !== genAtStart) return false;
             const contains = classList?.contains;
+            if (metricsOpenGeneration !== genAtStart) return false;
             return Boolean(typeof contains === "function" && contains.call(classList, "open"));
         } catch {
             return false;
@@ -1714,7 +1732,7 @@ function initMetricsDisclosure() {
     };
     const toggle = () => {
         const genAtStart = metricsOpenGeneration;
-        const open = isPanelOpen();
+        const open = isPanelOpen(genAtStart);
         if (metricsOpenGeneration !== genAtStart) return;
         setMetricsOpen(!open);
     };
@@ -1742,7 +1760,7 @@ function initMetricsDisclosure() {
         try {
             if (event && event.key === "Escape") {
                 if (metricsOpenGeneration !== genAtStart) return;
-                if (!isPanelOpen() || metricsOpenGeneration !== genAtStart) return;
+                if (!isPanelOpen(genAtStart) || metricsOpenGeneration !== genAtStart) return;
                 const preventDefault = event.preventDefault;
                 if (metricsOpenGeneration !== genAtStart) return;
                 if (typeof preventDefault === "function") preventDefault.call(event);
@@ -4320,6 +4338,10 @@ let savedVideoLinksFallback = [];
 let savedVideoLinksGeneration = 0;
 /** @type {WeakSet<object>} */
 const expiredSavedVideoLinks = new WeakSet();
+/** @type {WeakSet<object>} */
+const revokedSavedVideoLinks = new WeakSet();
+/** @type {WeakSet<object>} */
+const expiringSavedVideoLinks = new WeakSet();
 
 /**
  * Assigns `ChatState.savedVideoLinks` in strict mode so a frozen `ChatState`
@@ -6792,70 +6814,113 @@ function releaseSavedVideoLinks() {
     let revokeObjectURL = null;
     let urlResolved = false;
 
-    /** @param {unknown} rawLink */
+    /**
+     * @param {unknown} rawLink
+     * @returns {boolean}
+     */
     const expireLink = (rawLink) => {
-        if (!rawLink || (typeof rawLink !== "object" && typeof rawLink !== "function")) return;
-        if (expiredSavedVideoLinks.has(rawLink)) return;
-        expiredSavedVideoLinks.add(rawLink);
+        if (!isStillOwned()) return false;
+        if (!rawLink || (typeof rawLink !== "object" && typeof rawLink !== "function")) return true;
+        if (expiredSavedVideoLinks.has(rawLink) || expiringSavedVideoLinks.has(rawLink)) return true;
         const link = /** @type {HTMLAnchorElement} */ (rawLink);
-        /** @type {unknown} */
-        let href;
-        try {
-            href = link.href;
-        } catch {
-            href = null;
-        }
-        if (typeof href === "string" && href.trim()) {
-            if (!urlResolved) {
-                urlResolved = true;
+        if (!revokedSavedVideoLinks.has(rawLink)) {
+            expiringSavedVideoLinks.add(rawLink);
+            /** @type {unknown} */
+            let href = null;
+            let shouldRevoke = false;
+            try {
                 try {
-                    const candidateUrl = globalThis.URL;
-                    if (candidateUrl) {
-                        urlApi = candidateUrl;
-                        const revokeFn = urlApi.revokeObjectURL;
-                        if (typeof revokeFn === "function") {
-                            revokeObjectURL = revokeFn;
-                        }
-                    }
+                    href = link.href;
                 } catch {
-                    // Continue expiring links even when URL / URL.revokeObjectURL lookup throws.
+                    // Keep href null when link.href getter throws.
                 }
+                if (!isStillOwned()) return false;
+                if (typeof href === "string" && href.trim()) {
+                    if (!urlResolved) {
+                        urlResolved = true;
+                        try {
+                            const candidateUrl = globalThis.URL;
+                            if (!isStillOwned()) return false;
+                            if (candidateUrl) {
+                                urlApi = candidateUrl;
+                                const revokeFn = urlApi.revokeObjectURL;
+                                if (!isStillOwned()) return false;
+                                if (typeof revokeFn === "function") {
+                                    revokeObjectURL = revokeFn;
+                                }
+                            }
+                        } catch {
+                            // Continue expiring links even when URL / URL.revokeObjectURL lookup throws.
+                        }
+                        if (!isStillOwned()) return false;
+                    }
+                    shouldRevoke = Boolean(urlApi && revokeObjectURL);
+                }
+            } finally {
+                expiringSavedVideoLinks.delete(rawLink);
             }
-            if (urlApi && revokeObjectURL) {
+            if (shouldRevoke && urlApi && revokeObjectURL) {
+                revokedSavedVideoLinks.add(rawLink);
                 try {
-                    revokeObjectURL.call(urlApi, href);
+                    revokeObjectURL.call(urlApi, /** @type {string} */ (href));
                 } catch {
                     // Continue expiring links and releasing remaining blob URLs.
                 }
+                if (!isStillOwned()) return false;
             }
         }
+        expiringSavedVideoLinks.add(rawLink);
+        let domMutated = false;
         try {
-            const removeAttribute = link.removeAttribute;
-            if (typeof removeAttribute === "function") {
-                removeAttribute.call(link, "href");
-                removeAttribute.call(link, "download");
+            try {
+                const removeAttribute = link.removeAttribute;
+                if (!isStillOwned()) return false;
+                if (typeof removeAttribute === "function") {
+                    domMutated = true;
+                    removeAttribute.call(link, "href");
+                    if (!isStillOwned()) return false;
+                    removeAttribute.call(link, "download");
+                    if (!isStillOwned()) return false;
+                }
+                const currentText = link.textContent;
+                if (!isStillOwned()) return false;
+                domMutated = true;
+                link.textContent = `${currentText ?? ""} (expired)`;
+            } catch {
+                // Ignore DOM errors on detached or stubbed link elements.
             }
-            link.textContent = `${link.textContent ?? ""} (expired)`;
-        } catch {
-            // Ignore DOM errors on detached or stubbed link elements.
+            const owned = isStillOwned();
+            if (owned || domMutated) {
+                expiredSavedVideoLinks.add(rawLink);
+            }
+            return owned;
+        } finally {
+            if (domMutated) {
+                expiredSavedVideoLinks.add(rawLink);
+            }
+            expiringSavedVideoLinks.delete(rawLink);
         }
     };
 
     if (publicLength) {
         const linkList = /** @type {unknown[]} */ (links);
         for (let i = 0; i < publicLength; i++) {
+            if (!isStillOwned()) return;
             /** @type {unknown} */
             let link;
             try {
                 link = linkList[i];
             } catch {
+                if (!isStillOwned()) return;
                 continue;
             }
-            expireLink(link);
+            if (!isStillOwned()) return;
+            if (!expireLink(link)) return;
         }
     }
     for (let i = 0; i < fallbackLinks.length; i++) {
-        expireLink(fallbackLinks[i]);
+        if (!isStillOwned()) return;
+        if (!expireLink(fallbackLinks[i])) return;
     }
 }
 
@@ -7264,24 +7329,31 @@ function connectBtnClick() {
         if (!isCurrentConnect()) return;
         if (!callApiSetter("setModel", liveApiModel)) return;
         const inputTranscript = AppUI.getChecked("inputTranscript");
+        if (!isCurrentConnect()) return;
         const outputTranscript = AppUI.getChecked("outputTranscript");
         if (!isCurrentConnect()) return;
         if (!callApiSetter("setTranscript", inputTranscript, outputTranscript)) return;
         const resumptionChecked = AppUI.getChecked("resumption");
+        if (!isCurrentConnect()) return;
         const handleValue = AppUI.getValue("handle");
         if (!isCurrentConnect()) return;
         if (!callApiSetter("setResumption", resumptionChecked, handleValue)) return;
         const audioBitrate = AppUI.getValue("audioBitrate");
+        if (!isCurrentConnect()) return;
         const videoBitrate = AppUI.getValue("videoBitrate");
         if (!isCurrentConnect()) return;
         if (!callApiSetter("setBitrates", audioBitrate, videoBitrate)) return;
         const voiceName = AppUI.getValue("voiceName");
+        if (!isCurrentConnect()) return;
         const voiceLocale = AppUI.getValue("voiceLocale");
         if (!isCurrentConnect()) return;
         if (!callApiSetter("setVoice", voiceName, voiceLocale)) return;
         const disableInterruption = AppUI.getChecked("disableInterruption");
+        if (!isCurrentConnect()) return;
         const disableDetection = AppUI.getChecked("disableDetection");
+        if (!isCurrentConnect()) return;
         const startSensitivity = AppUI.getValue("startSensitivity");
+        if (!isCurrentConnect()) return;
         const endSensitivity = AppUI.getValue("endSensitivity");
         if (!isCurrentConnect()) return;
         if (!callApiSetter("setVad", disableInterruption, disableDetection, startSensitivity, endSensitivity)) return;
@@ -7292,6 +7364,7 @@ function connectBtnClick() {
         if (!isCurrentConnect()) return;
         const customAvatar = isNonArrayObject(rawCustomAvatar) ? rawCustomAvatar : null;
         const avatarImage = customAvatar ? readProp(customAvatar, "image", "") : "";
+        if (!isCurrentConnect()) return;
         const avatarMimeType = customAvatar ? readProp(customAvatar, "mimeType", "image/png") : "image/png";
         if (!isCurrentConnect()) return;
         if (
@@ -7318,6 +7391,7 @@ function connectBtnClick() {
         if (!isCurrentConnect()) return;
         if (!callApiSetter("setProactiveVideo", proactiveVideo)) return;
         const enableS2ST = AppUI.getChecked("enableS2ST");
+        if (!isCurrentConnect()) return;
         const s2stTargetLanguage = AppUI.getValue("s2stTargetLanguage");
         if (!isCurrentConnect()) return;
         if (!callApiSetter("setS2ST", enableS2ST, s2stTargetLanguage)) return;
@@ -7330,11 +7404,15 @@ function connectBtnClick() {
         if (!isCurrentConnect()) return;
         if (locationInput) {
             try {
-                if (typeof locationInput.value === "string") {
+                const currentLocationValue = locationInput.value;
+                if (!isCurrentConnect()) return;
+                if (typeof currentLocationValue === "string") {
                     locationInput.value = normalizedLocation;
                 }
             } catch (error) {
-                console.error("Failed to normalize location input:", error);
+                if (isCurrentConnect()) {
+                    console.error("Failed to normalize location input:", error);
+                }
             }
             if (!isCurrentConnect()) return;
         }
