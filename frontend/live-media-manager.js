@@ -919,6 +919,7 @@ class LiveAudioOutputManager {
         /** @type {unknown} */
         let thenFn = null;
         let readyAttached = false;
+        let initCalled = false;
         let audioContext;
         let generation;
         try {
@@ -926,6 +927,7 @@ class LiveAudioOutputManager {
             if (isFailureSuperseded() || (audioOutputInitCounts.get(this) || 0) !== initBeforeEntry) {
                 return;
             }
+            initCalled = true;
             const init = initializeAudioContext.call(this);
             if (isFailureSuperseded()) {
                 try {
@@ -1000,16 +1002,43 @@ class LiveAudioOutputManager {
             if (chained && (typeof chained === "object" || typeof chained === "function")) {
                 const catchFn = /** @type {{ catch?: unknown }} */ (/** @type {unknown} */ (chained)).catch;
                 if (typeof catchFn === "function") {
-                    catchFn.call(chained, (error) => console.error("Error playing audio chunk:", error));
+                    catchFn.call(chained, (error) => {
+                        if (isPlaybackSuperseded() || (ready && supersededAudioOutputPromises.has(ready))) {
+                            return;
+                        }
+                        let currentGeneration = generation;
+                        try {
+                            currentGeneration = this.generation;
+                        } catch {
+                            // Unreadable generation; fall back to WeakMap ownership checks below.
+                        }
+                        if (
+                            isPlaybackSuperseded() ||
+                            currentGeneration !== generation ||
+                            readAudioContextState(audioContext) === "closed" ||
+                            isPlaybackSuperseded()
+                        ) {
+                            return;
+                        }
+                        console.error("Error playing audio chunk:", error);
+                    });
                 }
             }
         } catch (error) {
             if (!readyAttached) {
                 suppressReadyRejection(ready, thenFn);
             }
-            console.error("Error playing audio chunk:", error);
-            if (!isFailureSuperseded()) {
-                runAudioOutputMethod(this, "reportFailure");
+            const isCatchSuperseded = () =>
+                isFailureSuperseded() || (!initCalled && (audioOutputInitCounts.get(this) || 0) !== initBeforeEntry);
+            if (!isCatchSuperseded()) {
+                try {
+                    console.error("Error playing audio chunk:", error);
+                } catch {
+                    // Best effort; still report failure below if owned.
+                }
+                if (!isCatchSuperseded()) {
+                    runAudioOutputMethod(this, "reportFailure");
+                }
             }
             return;
         }
@@ -1344,11 +1373,15 @@ class LiveAudioOutputManager {
                 const resume = audioContext.resume;
                 if (!isClosed() && typeof resume === "function") {
                     Promise.resolve(resume.call(audioContext)).catch((error) => {
-                        console.warn("Could not resume audio playback:", error);
+                        if (!isClosed()) {
+                            console.warn("Could not resume audio playback:", error);
+                        }
                     });
                 }
             } catch (error) {
-                console.warn("Could not resume audio playback:", error);
+                if (!isClosed()) {
+                    console.warn("Could not resume audio playback:", error);
+                }
             }
         }
     }
@@ -1376,9 +1409,11 @@ class LiveAudioOutputManager {
             (audioOutputResumeContextCounts.get(this) || 0) !== resumeContextCount;
         // Failures are logged where they happen; Connect goes on without sound.
         let init;
+        let initCalled = false;
         try {
             const initializeAudioContext = this._initializeAudioContext;
             if (isEntrySuperseded()) return;
+            initCalled = true;
             init =
                 arguments.length >= 3
                     ? initializeAudioContext.call(this, cachedAudioContext, cachedReady, cachedWorkletNode)
@@ -1388,7 +1423,15 @@ class LiveAudioOutputManager {
                         ? initializeAudioContext.call(this, cachedAudioContext)
                         : initializeAudioContext.call(this);
         } catch (error) {
-            console.error("Could not start the audio player:", error);
+            const superseded = initCalled
+                ? readExternalCloseCount() !== externalCloseBefore ||
+                  (audioOutputResumeCounts.get(this) || 0) !== resumeBeforeEntry ||
+                  (audioOutputCrashCounts.get(this) || 0) !== crashBeforeEntry ||
+                  (audioOutputResumeContextCounts.get(this) || 0) !== resumeContextCount
+                : isEntrySuperseded();
+            if (!superseded) {
+                console.error("Could not start the audio player:", error);
+            }
             return;
         }
         const closeCountAfterInit = audioOutputCloseCounts.get(this) || 0;
@@ -1530,11 +1573,11 @@ class LiveAudioOutputManager {
         const resumeBefore = audioOutputResumeCounts.get(this) || 0;
         let aborted = false;
         const isReplaced = () => (audioOutputInitCounts.get(this) || 0) !== initGen;
-        const isSuperseded = () =>
-            aborted ||
+        const isLifecycleSuperseded = () =>
             (audioOutputCloseCounts.get(this) || 0) !== closeBefore ||
             (audioOutputResumeCounts.get(this) || 0) !== resumeBefore ||
             isReplaced();
+        const isSuperseded = () => aborted || isLifecycleSuperseded();
 
         const existingWorkletNode = hasCachedWorkletNode
             ? staleWorkletNode || null
@@ -1641,10 +1684,21 @@ class LiveAudioOutputManager {
             // E.g. no audio device, an unsupported sample rate, or a browser
             // without Web Audio. Callers get a rejection rather than a throw,
             // so Connect still opens the session.
-            console.error("Could not create the audio player:", error);
+            let wasSuperseded = isSuperseded();
+            if (!wasSuperseded) {
+                try {
+                    console.error("Could not create the audio player:", error);
+                } catch {
+                    // Best effort; still back off below if owned.
+                }
+                wasSuperseded = isSuperseded();
+            }
+            aborted = true;
             const failed = Promise.reject(error);
             failed.catch(() => {});
-            if (!isSuperseded()) {
+            if (wasSuperseded) {
+                supersededAudioOutputPromises.add(failed);
+            } else {
                 runAudioOutputMethod(this, "backOff", failed);
             }
             return { ready: failed, audioContext: null };
@@ -1703,14 +1757,23 @@ class LiveAudioOutputManager {
                 loaded = Promise.reject(new Error("AudioWorklet is unavailable: the page needs HTTPS or localhost"));
             }
         } catch (error) {
-            console.error("Could not load the audio player:", error);
-            const wasSuperseded = isSuperseded();
+            const wasSupersededBeforeLog = isSuperseded();
+            if (!wasSupersededBeforeLog) {
+                try {
+                    console.error("Could not load the audio player:", error);
+                } catch {
+                    // Best effort; still clean up and back off below.
+                }
+            }
+            const wasSuperseded = wasSupersededBeforeLog || isSuperseded();
             aborted = true;
             closeOnce();
             unregisterAudioOutputInit(this, initRecord);
             const failed = Promise.reject(error);
             failed.catch(() => {});
-            if (!wasSuperseded) {
+            if (wasSuperseded || isLifecycleSuperseded()) {
+                supersededAudioOutputPromises.add(failed);
+            } else {
                 runAudioOutputMethod(this, "backOff", failed);
             }
             return { ready: failed, audioContext: null };
@@ -4209,9 +4272,16 @@ class MicLevelMeter {
                 try {
                     currentContext = this.context;
                 } catch (error) {
-                    console.error("Error in MicLevelMeter tick:", error);
+                    if (!isStartCurrent()) return;
+                    try {
+                        console.error("Error in MicLevelMeter tick:", error);
+                    } catch {
+                        // Best effort; still stop meter below if owned.
+                    }
+                    if (!isStartCurrent()) return;
                     runMicLevelMeterStop(this, isStartCurrent);
                     if (!closedMicLevelContexts.has(context)) {
+                        if (isWeakKey(context)) closedMicLevelContexts.add(context);
                         closeAudioContext(context);
                     }
                     return;
@@ -4223,7 +4293,6 @@ class MicLevelMeter {
                 try {
                     runTick();
                 } catch (error) {
-                    console.error("Error in MicLevelMeter tick:", error);
                     let stillCurrent;
                     try {
                         stillCurrent = isStartCurrent() && this.context === context && isStartCurrent();
@@ -4231,9 +4300,17 @@ class MicLevelMeter {
                         stillCurrent = isStartCurrent();
                     }
                     if (stillCurrent) {
-                        runMicLevelMeterStop(this, isStartCurrent);
-                        if (!closedMicLevelContexts.has(context)) {
-                            closeAudioContext(context);
+                        try {
+                            console.error("Error in MicLevelMeter tick:", error);
+                        } catch {
+                            // Best effort; still stop meter below if owned.
+                        }
+                        if (isStartCurrent()) {
+                            runMicLevelMeterStop(this, isStartCurrent);
+                            if (!closedMicLevelContexts.has(context)) {
+                                if (isWeakKey(context)) closedMicLevelContexts.add(context);
+                                closeAudioContext(context);
+                            }
                         }
                     }
                 }

@@ -55263,3 +55263,553 @@ test("audio/meter teardown wrappers ignore own synthetic bumps and preview/video
         G3RtcWebRtcManager.prototype.stopStatsPolling = origStop;
     }
 });
+
+test("LiveAudioOutputManager and MicLevelMeter.start() onFrame() gate stale catch logs and teardown on lifecycle ownership", async () => {
+    const pcmChunk = Buffer.from(new Int16Array([100, -100]).buffer).toString("base64");
+
+    // 1. LiveAudioOutputManager.playAudioChunk(): sync catch (ready.then, _initializeAudioContext getter, throwing console.error)
+    //    and async chained.catch gate logs on lifecycle ownership.
+    {
+        const errors = [];
+        const ctx = loadScript("live-media-manager.js", ["LiveAudioOutputManager"], {
+            console: { log() {}, warn() {}, error: (...args) => errors.push(args) },
+            performance: { now: () => 1000 },
+            window: { atob: (s) => Buffer.from(s, "base64").toString("binary") },
+            AudioContext: class {
+                constructor() {
+                    this.state = "running";
+                    this.audioWorklet = { addModule: () => Promise.resolve() };
+                }
+                close() {
+                    this.state = "closed";
+                    return Promise.resolve();
+                }
+            },
+            AudioWorkletNode: class {
+                constructor() {
+                    this.port = { postMessage() {} };
+                }
+                connect() {}
+                disconnect() {}
+            },
+        });
+
+        // 1a. Superseded ready.then getter throw -> 0 errors, 0 reportFailure.
+        const mgr1 = new ctx.LiveAudioOutputManager();
+        let reportCalls1 = 0;
+        mgr1.reportFailure = () => {
+            reportCalls1++;
+        };
+        mgr1._initializeAudioContext = () => ({
+            ready: {
+                get then() {
+                    mgr1.close();
+                    throw new Error("superseded ready.then");
+                },
+            },
+            audioContext: null,
+        });
+        mgr1.playAudioChunk(pcmChunk);
+        assert.equal(errors.length, 0, "playAudioChunk superseded ready.then emits 0 errors");
+        assert.equal(reportCalls1, 0, "playAudioChunk superseded ready.then skips reportFailure");
+
+        // 1b. Owned ready.then getter throw -> logs error and calls reportFailure.
+        const mgr2 = new ctx.LiveAudioOutputManager();
+        let reportCalls2 = 0;
+        mgr2.reportFailure = () => {
+            reportCalls2++;
+        };
+        mgr2._initializeAudioContext = () => ({
+            ready: {
+                get then() {
+                    throw new Error("owned ready.then");
+                },
+            },
+            audioContext: null,
+        });
+        mgr2.playAudioChunk(pcmChunk);
+        assert.equal(errors.length, 1, "playAudioChunk owned ready.then logs error");
+        assert.equal(errors[0][0], "Error playing audio chunk:");
+        assert.equal(reportCalls2, 1, "playAudioChunk owned ready.then calls reportFailure");
+
+        // 1c. Throwing _initializeAudioContext getter that triggers nested init -> 0 errors, 0 reportFailure.
+        errors.length = 0;
+        const mgr3 = new ctx.LiveAudioOutputManager();
+        let reportCalls3 = 0;
+        let getterRan3 = false;
+        mgr3.reportFailure = () => {
+            reportCalls3++;
+        };
+        Object.defineProperty(mgr3, "_initializeAudioContext", {
+            configurable: true,
+            get() {
+                if (!getterRan3) {
+                    getterRan3 = true;
+                    ctx.LiveAudioOutputManager.prototype._initializeAudioContext.call(mgr3);
+                    throw new Error("superseded init getter");
+                }
+                return ctx.LiveAudioOutputManager.prototype._initializeAudioContext;
+            },
+        });
+        mgr3.playAudioChunk(pcmChunk);
+        assert.equal(errors.length, 0, "playAudioChunk nested-init getter throw emits 0 errors");
+        assert.equal(reportCalls3, 0, "playAudioChunk nested-init getter throw skips reportFailure");
+
+        // 1d. Async chained.catch suppresses stale postMessage throw after close(), logs when owned.
+        errors.length = 0;
+        const mgr4 = new ctx.LiveAudioOutputManager();
+        mgr4._initializeAudioContext = () => ({
+            ready: Promise.resolve({
+                port: {
+                    postMessage() {
+                        mgr4.close();
+                        throw new Error("superseded postMessage boom");
+                    },
+                },
+            }),
+            audioContext: { state: "running" },
+        });
+        mgr4.playAudioChunk(pcmChunk);
+        await settle();
+        assert.equal(errors.length, 0, "playAudioChunk superseded chained.catch emits 0 errors");
+
+        const mgr5 = new ctx.LiveAudioOutputManager();
+        mgr5._initializeAudioContext = () => ({
+            ready: Promise.resolve({
+                port: {
+                    postMessage() {
+                        throw new Error("owned postMessage boom");
+                    },
+                },
+            }),
+            audioContext: { state: "running" },
+        });
+        mgr5.playAudioChunk(pcmChunk);
+        await settle();
+        assert.equal(errors.length, 1, "playAudioChunk owned chained.catch logs error");
+        assert.equal(errors[0][0], "Error playing audio chunk:");
+    }
+
+    // 2. LiveAudioOutputManager._resumeAudioContext(): sync throw & async rejection gate warnings on !isClosed().
+    {
+        const warnings = [];
+        const ctx = loadScript("live-media-manager.js", ["LiveAudioOutputManager"], {
+            console: { log() {}, warn: (...args) => warnings.push(args), error() {} },
+        });
+        const mgr = new ctx.LiveAudioOutputManager();
+
+        // 2a. Sync getter calls close() then throws -> 0 warnings.
+        mgr._resumeAudioContext({
+            state: "suspended",
+            get resume() {
+                mgr.close();
+                throw new Error("superseded resume getter");
+            },
+        });
+        assert.equal(warnings.length, 0, "_resumeAudioContext superseded sync throw emits 0 warnings");
+
+        // 2b. Owned sync throw -> logs warning.
+        mgr._resumeAudioContext({
+            state: "suspended",
+            get resume() {
+                throw new Error("owned resume getter");
+            },
+        });
+        assert.equal(warnings.length, 1, "_resumeAudioContext owned sync throw logs warning");
+        assert.equal(warnings[0][0], "Could not resume audio playback:");
+
+        // 2c. Async rejection after close() -> 0 additional warnings; owned async rejection -> logs warning.
+        warnings.length = 0;
+        let rejectStale;
+        mgr._resumeAudioContext({
+            state: "suspended",
+            resume() {
+                return new Promise((_, rej) => {
+                    rejectStale = rej;
+                });
+            },
+        });
+        mgr.close();
+        rejectStale(new Error("late resume rejection"));
+        await settle();
+        assert.equal(warnings.length, 0, "_resumeAudioContext stale async rejection emits 0 warnings");
+
+        let rejectOwned;
+        mgr._resumeAudioContext({
+            state: "suspended",
+            resume() {
+                return new Promise((_, rej) => {
+                    rejectOwned = rej;
+                });
+            },
+        });
+        rejectOwned(new Error("owned resume rejection"));
+        await settle();
+        assert.equal(warnings.length, 1, "_resumeAudioContext owned async rejection logs warning");
+        assert.equal(warnings[0][0], "Could not resume audio playback:");
+    }
+
+    // 3. LiveAudioOutputManager.resumeContext(): getter throw and call throw gate logs on ownership.
+    {
+        const errors = [];
+        const ctx = loadScript("live-media-manager.js", ["LiveAudioOutputManager"], {
+            console: { log() {}, warn() {}, error: (...args) => errors.push(args) },
+        });
+
+        // 3a. Throwing _initializeAudioContext getter calling close() -> 0 errors.
+        const mgr1 = new ctx.LiveAudioOutputManager();
+        Object.defineProperty(mgr1, "_initializeAudioContext", {
+            configurable: true,
+            get() {
+                mgr1.close();
+                throw new Error("superseded init getter");
+            },
+        });
+        mgr1.resumeContext();
+        assert.equal(errors.length, 0, "resumeContext superseded getter throw emits 0 errors");
+
+        // 3b. _initializeAudioContext call triggering external close() then throwing -> 0 errors.
+        const mgr2 = new ctx.LiveAudioOutputManager();
+        mgr2._initializeAudioContext = () => {
+            mgr2.close();
+            throw new Error("superseded init call");
+        };
+        mgr2.resumeContext();
+        assert.equal(errors.length, 0, "resumeContext superseded call throw emits 0 errors");
+
+        // 3c. Owned throw inside _initializeAudioContext (after bumping own init count) -> still logs error.
+        const mgr3 = new ctx.LiveAudioOutputManager();
+        Object.defineProperty(mgr3, "generation", {
+            configurable: true,
+            get() {
+                throw new Error("owned generation boom");
+            },
+        });
+        mgr3.resumeContext();
+        assert.equal(errors.length, 1, "resumeContext owned post-initCount throw still logs error");
+        assert.equal(errors[0][0], "Could not start the audio player:");
+    }
+
+    // 4. LiveAudioOutputManager._initializeAudioContext(): AudioContext ctor and addModule catches gate logs & mark superseded.
+    {
+        // 4a. AudioContext ctor calling close() then throwing -> 0 errors, 0 backOff, returned promise marked superseded.
+        const errors1 = [];
+        let mgrRef1;
+        const ctx1 = loadScript("live-media-manager.js", ["LiveAudioOutputManager"], {
+            console: { log() {}, warn() {}, error: (...args) => errors1.push(args) },
+            performance: { now: () => 1000 },
+            window: { atob: (s) => Buffer.from(s, "base64").toString("binary") },
+            AudioContext: class {
+                constructor() {
+                    mgrRef1.close();
+                    throw new Error("superseded ctor boom");
+                }
+            },
+        });
+        mgrRef1 = new ctx1.LiveAudioOutputManager();
+        let backOffCalls1 = 0;
+        mgrRef1.backOff = () => {
+            backOffCalls1++;
+        };
+        const res1 = mgrRef1._initializeAudioContext();
+        await res1.ready.catch(() => {});
+        assert.equal(errors1.length, 0, "_initializeAudioContext superseded ctor emits 0 errors");
+        assert.equal(backOffCalls1, 0, "_initializeAudioContext superseded ctor skips backOff");
+
+        // 4b. Owned AudioContext ctor throw -> logs error and calls backOff.
+        const errors2 = [];
+        const ctx2 = loadScript("live-media-manager.js", ["LiveAudioOutputManager"], {
+            console: { log() {}, warn() {}, error: (...args) => errors2.push(args) },
+            performance: { now: () => 1000 },
+            AudioContext: class {
+                constructor() {
+                    throw new Error("owned ctor boom");
+                }
+            },
+        });
+        const mgr2 = new ctx2.LiveAudioOutputManager();
+        let backOffCalls2 = 0;
+        mgr2.backOff = () => {
+            backOffCalls2++;
+        };
+        const res2 = mgr2._initializeAudioContext();
+        await res2.ready.catch(() => {});
+        assert.equal(errors2.length, 1, "_initializeAudioContext owned ctor logs error");
+        assert.equal(errors2[0][0], "Could not create the audio player:");
+        assert.equal(backOffCalls2, 1, "_initializeAudioContext owned ctor calls backOff");
+
+        // 4c. addModule calling close() then throwing -> 0 errors, closes local context, skips backOff.
+        const errors3 = [];
+        let mgrRef3;
+        let closeCalls3 = 0;
+        const ctx3 = loadScript("live-media-manager.js", ["LiveAudioOutputManager"], {
+            console: { log() {}, warn() {}, error: (...args) => errors3.push(args) },
+            performance: { now: () => 1000 },
+            AudioContext: class {
+                constructor() {
+                    this.state = "running";
+                    this.audioWorklet = {
+                        addModule() {
+                            mgrRef3.close();
+                            throw new Error("superseded addModule boom");
+                        },
+                    };
+                }
+                close() {
+                    closeCalls3++;
+                    this.state = "closed";
+                    return Promise.resolve();
+                }
+            },
+        });
+        mgrRef3 = new ctx3.LiveAudioOutputManager();
+        let backOffCalls3 = 0;
+        mgrRef3.backOff = () => {
+            backOffCalls3++;
+        };
+        const res3 = mgrRef3._initializeAudioContext();
+        await res3.ready.catch(() => {});
+        assert.equal(errors3.length, 0, "_initializeAudioContext superseded addModule emits 0 errors");
+        assert.equal(closeCalls3, 1, "_initializeAudioContext superseded addModule closes local context once");
+        assert.equal(backOffCalls3, 0, "_initializeAudioContext superseded addModule skips backOff");
+
+        // 4d. Owned addModule sync throw -> logs error, closes local context, calls backOff.
+        const errors4 = [];
+        let closeCalls4 = 0;
+        const ctx4 = loadScript("live-media-manager.js", ["LiveAudioOutputManager"], {
+            console: { log() {}, warn() {}, error: (...args) => errors4.push(args) },
+            performance: { now: () => 1000 },
+            AudioContext: class {
+                constructor() {
+                    this.state = "running";
+                    this.audioWorklet = {
+                        addModule() {
+                            throw new Error("owned addModule boom");
+                        },
+                    };
+                }
+                close() {
+                    closeCalls4++;
+                    this.state = "closed";
+                    return Promise.resolve();
+                }
+            },
+        });
+        const mgr4 = new ctx4.LiveAudioOutputManager();
+        let backOffCalls4 = 0;
+        mgr4.backOff = () => {
+            backOffCalls4++;
+        };
+        const res4 = mgr4._initializeAudioContext();
+        await res4.ready.catch(() => {});
+        assert.equal(errors4.length, 1, "_initializeAudioContext owned addModule logs error");
+        assert.equal(errors4[0][0], "Could not load the audio player:");
+        assert.equal(closeCalls4, 1, "_initializeAudioContext owned addModule closes local context once");
+        assert.equal(backOffCalls4, 1, "_initializeAudioContext owned addModule calls backOff");
+    }
+
+    // 5. MicLevelMeter.start() onFrame(): throwing this.context getter and runTick() catch gate logs & teardown.
+    {
+        // 5a. Throwing this.context getter calling stop() -> 0 errors and no duplicate closeAudioContext().
+        const errors1 = [];
+        let rafCb1 = null;
+        let closeCalls1 = 0;
+        const ctx1 = loadScript("live-media-manager.js", ["MicLevelMeter"], {
+            console: { log() {}, warn() {}, error: (...args) => errors1.push(args) },
+            requestAnimationFrame: (cb) => {
+                rafCb1 = cb;
+                return 1;
+            },
+            cancelAnimationFrame() {},
+            AudioContext: class {
+                constructor() {
+                    this.state = "running";
+                }
+                createMediaStreamSource() {
+                    return { connect() {}, disconnect() {} };
+                }
+                createAnalyser() {
+                    return {
+                        fftSize: 256,
+                        getFloatTimeDomainData(buf) {
+                            buf.fill(0);
+                        },
+                        disconnect() {},
+                    };
+                }
+                close() {
+                    closeCalls1++;
+                    this.state = "closed";
+                    return Promise.resolve();
+                }
+            },
+        });
+        const meter1 = new ctx1.MicLevelMeter(() => {});
+        meter1.start({ getTracks: () => [] });
+        let stopCalls1 = 0;
+        const origStop1 = ctx1.MicLevelMeter.prototype.stop;
+        meter1.stop = function () {
+            stopCalls1++;
+            // Simulate a custom stop() that already closed context without going through prototype's WeakSet.
+            return origStop1.call(this);
+        };
+        let threwOnce1 = false;
+        const savedCtx1 = meter1.context;
+        Object.defineProperty(meter1, "context", {
+            configurable: true,
+            get() {
+                if (!threwOnce1) {
+                    threwOnce1 = true;
+                    meter1.stop();
+                    throw new Error("superseded context getter");
+                }
+                return savedCtx1;
+            },
+            set() {},
+        });
+        rafCb1();
+        assert.equal(errors1.length, 0, "onFrame superseded this.context getter emits 0 errors");
+        assert.equal(stopCalls1, 1, "onFrame superseded this.context getter does not re-call stop()");
+        assert.equal(closeCalls1, 1, "onFrame superseded this.context getter does not double-close context");
+
+        // 5b. Owned throwing this.context getter -> logs error, stops, and closes context once.
+        const errors2 = [];
+        let rafCb2 = null;
+        let closeCalls2 = 0;
+        const ctx2 = loadScript("live-media-manager.js", ["MicLevelMeter"], {
+            console: { log() {}, warn() {}, error: (...args) => errors2.push(args) },
+            requestAnimationFrame: (cb) => {
+                rafCb2 = cb;
+                return 1;
+            },
+            cancelAnimationFrame() {},
+            AudioContext: class {
+                constructor() {
+                    this.state = "running";
+                }
+                createMediaStreamSource() {
+                    return { connect() {}, disconnect() {} };
+                }
+                createAnalyser() {
+                    return {
+                        fftSize: 256,
+                        getFloatTimeDomainData(buf) {
+                            buf.fill(0);
+                        },
+                        disconnect() {},
+                    };
+                }
+                close() {
+                    closeCalls2++;
+                    this.state = "closed";
+                    return Promise.resolve();
+                }
+            },
+        });
+        const meter2 = new ctx2.MicLevelMeter(() => {});
+        meter2.start({ getTracks: () => [] });
+        Object.defineProperty(meter2, "context", {
+            configurable: true,
+            get() {
+                throw new Error("owned context getter");
+            },
+            set() {},
+        });
+        rafCb2();
+        assert.equal(errors2.length, 1, "onFrame owned this.context getter logs error");
+        assert.equal(errors2[0][0], "Error in MicLevelMeter tick:");
+        assert.equal(closeCalls2, 1, "onFrame owned this.context getter closes context once");
+
+        // 5c. runTick() throwing after stop() -> 0 errors; owned runTick() throw -> logs error & closes context.
+        const errors3 = [];
+        let rafCb3 = null;
+        let closeCalls3 = 0;
+        let meter3;
+        const ctx3 = loadScript("live-media-manager.js", ["MicLevelMeter"], {
+            console: { log() {}, warn() {}, error: (...args) => errors3.push(args) },
+            requestAnimationFrame: (cb) => {
+                rafCb3 = cb;
+                return 1;
+            },
+            cancelAnimationFrame() {},
+            AudioContext: class {
+                constructor() {
+                    this.state = "running";
+                }
+                createMediaStreamSource() {
+                    return { connect() {}, disconnect() {} };
+                }
+                createAnalyser() {
+                    let calls = 0;
+                    return {
+                        fftSize: 256,
+                        getFloatTimeDomainData(buf) {
+                            calls++;
+                            if (calls === 2) {
+                                meter3.stop();
+                                throw new Error("superseded tick boom");
+                            }
+                            buf.fill(0);
+                        },
+                        disconnect() {},
+                    };
+                }
+                close() {
+                    closeCalls3++;
+                    this.state = "closed";
+                    return Promise.resolve();
+                }
+            },
+        });
+        meter3 = new ctx3.MicLevelMeter(() => {});
+        meter3.start({ getTracks: () => [] });
+        rafCb3();
+        assert.equal(errors3.length, 0, "onFrame superseded runTick() throw emits 0 errors");
+        assert.equal(closeCalls3, 1, "onFrame superseded runTick() throw does not double-close context");
+
+        const errors4 = [];
+        let rafCb4 = null;
+        let closeCalls4 = 0;
+        const ctx4 = loadScript("live-media-manager.js", ["MicLevelMeter"], {
+            console: { log() {}, warn() {}, error: (...args) => errors4.push(args) },
+            requestAnimationFrame: (cb) => {
+                rafCb4 = cb;
+                return 1;
+            },
+            cancelAnimationFrame() {},
+            AudioContext: class {
+                constructor() {
+                    this.state = "running";
+                }
+                createMediaStreamSource() {
+                    return { connect() {}, disconnect() {} };
+                }
+                createAnalyser() {
+                    let calls = 0;
+                    return {
+                        fftSize: 256,
+                        getFloatTimeDomainData(buf) {
+                            calls++;
+                            if (calls === 2) {
+                                throw new Error("owned tick boom");
+                            }
+                            buf.fill(0);
+                        },
+                        disconnect() {},
+                    };
+                }
+                close() {
+                    closeCalls4++;
+                    this.state = "closed";
+                    return Promise.resolve();
+                }
+            },
+        });
+        const meter4 = new ctx4.MicLevelMeter(() => {});
+        meter4.start({ getTracks: () => [] });
+        rafCb4();
+        assert.equal(errors4.length, 1, "onFrame owned runTick() throw logs error");
+        assert.equal(errors4[0][0], "Error in MicLevelMeter tick:");
+        assert.equal(closeCalls4, 1, "onFrame owned runTick() throw closes context once");
+    }
+});
