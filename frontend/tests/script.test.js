@@ -136,6 +136,7 @@ function loadApp(globals = {}, { radios = [] } = {}) {
     };
     const exportNames = [
         "AppState",
+        "AppStateAttemptCounts",
         "handleReceiveResponse",
         "appendTranscript",
         "setMaterialSelect",
@@ -47747,5 +47748,262 @@ test("onNewAudioRecordingChunk, newMicSelected, refreshDeviceLists, handleSessio
         assert.equal(abandoned, true, "resetRecordButton: abandon ran in recordingAttempt getter");
         assert.equal(staleDisabledWrites, 0, "resetRecordButton: skips stale recordButton.disabled = false");
         assert.equal(storedDisabled, true, "resetRecordButton: preserves replacement recordButton.disabled");
+    }
+});
+
+test("isAttemptStale(), stopAudioInput(), micBtnClick(), microphoneEnded(), stopRecording(), and endUserTurn() enforce post-getter ownership guards", () => {
+    // 1. isAttemptStale(): re-checks AppStateAttemptCounts[key] after reading AppState[key],
+    //    returns false when unchanged, and still propagates throwing getters.
+    {
+        const { context } = loadApp();
+        const count = context.AppStateAttemptCounts.avatarAttempt;
+        assert.equal(context.isAttemptStale("avatarAttempt", 0, count), false, "isAttemptStale: unchanged is false");
+
+        let bumped = false;
+        Object.defineProperty(context.AppState, "avatarAttempt", {
+            configurable: true,
+            get() {
+                if (!bumped) {
+                    bumped = true;
+                    context.bumpAttempt("avatarAttempt");
+                }
+                return 0;
+            },
+            set() {},
+        });
+        assert.equal(
+            context.isAttemptStale("avatarAttempt", 0, count),
+            true,
+            "isAttemptStale: detects post-getter AppStateAttemptCounts supersession"
+        );
+        assert.equal(bumped, true, "isAttemptStale: getter ran bumpAttempt()");
+
+        const count2 = context.AppStateAttemptCounts.avatarAttempt;
+        Object.defineProperty(context.AppState, "avatarAttempt", {
+            configurable: true,
+            get() {
+                throw new Error("avatarAttempt getter boom");
+            },
+        });
+        assert.throws(
+            () => context.isAttemptStale("avatarAttempt", 0, count2),
+            /avatarAttempt getter boom/,
+            "isAttemptStale: still propagates throwing getter"
+        );
+    }
+
+    // 2. stopAudioInput(): supersession inside AppState.micAttempt getter during
+    //    snapshotAttempt("micAttempt") aborts before reading AppState.geminiLiveApi.
+    for (const mode of ["endSession", "bumpAttempt"]) {
+        const app = loadSession();
+        let inTrigger = false;
+        let triggered = false;
+        let staleApiReads = 0;
+        const api = app.context.AppState.geminiLiveApi;
+        Object.defineProperty(app.context.AppState, "geminiLiveApi", {
+            configurable: true,
+            get() {
+                if (triggered && !inTrigger) staleApiReads++;
+                return api;
+            },
+            set() {},
+        });
+        Object.defineProperty(app.context.AppState, "micAttempt", {
+            configurable: true,
+            get() {
+                if (!triggered) {
+                    triggered = true;
+                    inTrigger = true;
+                    if (mode === "endSession") app.context.endSession();
+                    else app.context.bumpAttempt("micAttempt");
+                    inTrigger = false;
+                }
+                return 0;
+            },
+            set() {},
+        });
+        const countBefore = app.context.AppStateAttemptCounts.micAttempt;
+        app.context.stopAudioInput();
+        assert.equal(triggered, true, `stopAudioInput(${mode}): trigger ran in micAttempt getter`);
+        assert.equal(staleApiReads, 0, `stopAudioInput(${mode}): skips AppState.geminiLiveApi after supersession`);
+        assert.equal(
+            app.context.AppStateAttemptCounts.micAttempt,
+            countBefore + 1,
+            `stopAudioInput(${mode}): does not bump micAttempt again after supersession`
+        );
+    }
+
+    // 3. micBtnClick(): supersession inside AppState.micAttempt getter during
+    //    snapshotAttempt("micAttempt") aborts before calling endUserTurn().
+    {
+        const app = loadSession();
+        let inEnd = false;
+        let ended = false;
+        let staleTurnReads = 0;
+        Object.defineProperty(app.context.AppState, "userTurnActive", {
+            configurable: true,
+            get() {
+                if (ended && !inEnd) staleTurnReads++;
+                return true;
+            },
+            set() {},
+        });
+        Object.defineProperty(app.context.AppState, "micAttempt", {
+            configurable: true,
+            get() {
+                if (!ended) {
+                    ended = true;
+                    inEnd = true;
+                    app.context.endSession();
+                    inEnd = false;
+                }
+                return 0;
+            },
+            set() {},
+        });
+        app.context.micBtnClick();
+        assert.equal(ended, true, "micBtnClick: endSession ran in micAttempt getter");
+        assert.equal(staleTurnReads, 0, "micBtnClick: skips endUserTurn() after supersession");
+    }
+
+    // 4. microphoneEnded(): supersession inside AppState.micAttempt getter during
+    //    snapshotAttempt("micAttempt") aborts before calling isMicOn() (#micBtn.hidden).
+    {
+        const app = loadSession();
+        const micBtn = app.element("micBtn");
+        micBtn.hidden = false;
+        let inEnd = false;
+        let ended = false;
+        let staleMicBtnReads = 0;
+        Object.defineProperty(micBtn, "hidden", {
+            configurable: true,
+            get() {
+                if (ended && !inEnd) staleMicBtnReads++;
+                return false;
+            },
+            set() {},
+        });
+        Object.defineProperty(app.context.AppState, "micAttempt", {
+            configurable: true,
+            get() {
+                if (!ended) {
+                    ended = true;
+                    inEnd = true;
+                    app.context.endSession();
+                    inEnd = false;
+                }
+                return 0;
+            },
+            set() {},
+        });
+        app.context.microphoneEnded();
+        assert.equal(ended, true, "microphoneEnded: endSession ran in micAttempt getter");
+        assert.equal(staleMicBtnReads, 0, "microphoneEnded: skips isMicOn() after supersession");
+    }
+
+    // 5. stopRecording(): checks isSameTake() after entry tryReadProp(AppState, "recordingAttempt")
+    //    before reading AppState.mediaRecorder, and re-checks take counters after reading
+    //    recordingAttempt inside isSameTake() and isSameTakeAfterBump().
+    {
+        const app = loadApp();
+        let inClose = false;
+        let closed = false;
+        let staleRecorderReads = 0;
+        Object.defineProperty(app.context.AppState, "mediaRecorder", {
+            configurable: true,
+            get() {
+                if (closed && !inClose) staleRecorderReads++;
+                return null;
+            },
+            set() {},
+        });
+        Object.defineProperty(app.context.AppState, "recordingAttempt", {
+            configurable: true,
+            get() {
+                if (!closed) {
+                    closed = true;
+                    inClose = true;
+                    app.context.closeModal();
+                    inClose = false;
+                }
+                return 0;
+            },
+            set() {},
+        });
+        app.context.stopRecording();
+        assert.equal(closed, true, "stopRecording(entry): closeModal ran in recordingAttempt getter");
+        assert.equal(staleRecorderReads, 0, "stopRecording(entry): skips AppState.mediaRecorder after supersession");
+    }
+    {
+        const app = loadApp();
+        let attemptReads = 0;
+        let closed = false;
+        let inClose = false;
+        let stopCalls = 0;
+        const recorder = {
+            stop() {
+                stopCalls++;
+            },
+        };
+        app.context.AppState.mediaRecorder = recorder;
+        Object.defineProperty(app.context.AppState, "recordingAttempt", {
+            configurable: true,
+            get() {
+                attemptReads++;
+                // Read 1: entry snapshot; Read 2: entry isSameTake; Read 3: post-mediaRecorder isSameTake.
+                if (attemptReads === 3 && !closed) {
+                    closed = true;
+                    inClose = true;
+                    app.context.closeModal();
+                    inClose = false;
+                }
+                return 0;
+            },
+            set() {},
+        });
+        app.context.stopRecording();
+        assert.equal(closed, true, "stopRecording(isSameTake): closeModal ran on post-mediaRecorder check");
+        assert.equal(inClose, false);
+        assert.equal(stopCalls, 0, "stopRecording(isSameTake): skips recorder.stop() after post-getter supersede");
+    }
+
+    // 6. endUserTurn(): snapshots userTurnStateGeneration before reading AppState.userTurnActive
+    //    so re-entrant setUserTurnActive(false) inside the getter skips reading api and sending activity_end.
+    {
+        const app = loadSession();
+        let voiceActCalls = 0;
+        let staleApiReads = 0;
+        let hooked = false;
+        let inHook = false;
+        const api = {
+            sendVoiceActivityMessage() {
+                voiceActCalls++;
+            },
+        };
+        Object.defineProperty(app.context.AppState, "geminiLiveApi", {
+            configurable: true,
+            get() {
+                if (hooked && !inHook) staleApiReads++;
+                return api;
+            },
+            set() {},
+        });
+        Object.defineProperty(app.context.AppState, "userTurnActive", {
+            configurable: true,
+            get() {
+                if (!hooked) {
+                    hooked = true;
+                    inHook = true;
+                    app.context.setUserTurnActive(false);
+                    inHook = false;
+                }
+                return true;
+            },
+            set() {},
+        });
+        app.context.endUserTurn();
+        assert.equal(hooked, true, "endUserTurn: setUserTurnActive(false) ran in userTurnActive getter");
+        assert.equal(staleApiReads, 0, "endUserTurn: skips AppState.geminiLiveApi after supersession");
+        assert.equal(voiceActCalls, 0, "endUserTurn: skips sendVoiceActivityMessage(false) after supersession");
     }
 });

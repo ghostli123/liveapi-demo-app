@@ -5284,7 +5284,11 @@ function isAttemptStale(key, attempt, attemptCount) {
     if (attemptCount !== undefined && AppStateAttemptCounts[key] !== attemptCount) {
         return true;
     }
-    return AppState[key] !== attempt;
+    const current = AppState[key];
+    if (attemptCount !== undefined && AppStateAttemptCounts[key] !== attemptCount) {
+        return true;
+    }
+    return current !== attempt;
 }
 
 /**
@@ -5385,15 +5389,14 @@ function endAudioStream(api) {
 function stopAudioInput(api) {
     const sessionAtStart = endSessionCount;
     const initialMicRecord = arguments.length > 0 ? null : snapshotAttempt("micAttempt");
+    const isInitialOwned = () =>
+        endSessionCount === sessionAtStart &&
+        (!initialMicRecord || !isAttemptRecordSuperseded("micAttempt", initialMicRecord));
+    if (!isInitialOwned()) return;
     const currentApi = /** @type {GeminiLiveAPI | null | undefined} */ (
         arguments.length > 0 ? api : readProp(AppState, "geminiLiveApi")
     );
-    if (
-        endSessionCount !== sessionAtStart ||
-        (initialMicRecord && isAttemptRecordSuperseded("micAttempt", initialMicRecord))
-    ) {
-        return;
-    }
+    if (!isInitialOwned()) return;
     const micBump = bumpAttempt("micAttempt", "increment micAttempt");
     const isStillOwned = () =>
         endSessionCount === sessionAtStart && !isAttemptRecordSuperseded("micAttempt", micBump);
@@ -5441,10 +5444,11 @@ function stopAudioInput(api) {
 function micBtnClick() {
     const sessionAtStart = endSessionCount;
     const micRecord = snapshotAttempt("micAttempt");
+    const isInitialOwned = () =>
+        endSessionCount === sessionAtStart && !isAttemptRecordSuperseded("micAttempt", micRecord);
+    if (!isInitialOwned()) return;
     runCleanupStep("endUserTurn", () => endUserTurn()); // Turning the mic off mid-turn ends the turn.
-    if (endSessionCount !== sessionAtStart || isAttemptRecordSuperseded("micAttempt", micRecord)) {
-        return;
-    }
+    if (!isInitialOwned()) return;
     const expectedMicCount = AppStateAttemptCounts.micAttempt + 1;
     runCleanupStep("stopAudioInput", () => stopAudioInput());
     const micBump = AppStateAttemptLastBumped.micAttempt;
@@ -5504,15 +5508,13 @@ function microphoneEnded(message = MIC_ENDED_MESSAGE) {
     const modalOpenAtStart = modalOpenAttemptCount;
     const dialogGenAtStart = showModalGeneration;
     const micRecord = snapshotAttempt("micAttempt");
-    if (!isMicOn()) return;
-    if (
-        endSessionCount !== sessionAtStart ||
-        connectAttempt !== connectAtStart ||
-        resumeAttempt !== resumeAtStart ||
-        isAttemptRecordSuperseded("micAttempt", micRecord)
-    ) {
-        return;
-    }
+    const isInitialOwned = () =>
+        endSessionCount === sessionAtStart &&
+        connectAttempt === connectAtStart &&
+        resumeAttempt === resumeAtStart &&
+        !isAttemptRecordSuperseded("micAttempt", micRecord);
+    if (!isInitialOwned()) return;
+    if (!isMicOn() || !isInitialOwned()) return;
     const expectedMicCount = AppStateAttemptCounts.micAttempt + 1;
     micBtnClick();
     const micBump = AppStateAttemptLastBumped.micAttempt;
@@ -5743,8 +5745,9 @@ async function turnBtnClick() {
 
 function endUserTurn() {
     const sessionAtStart = endSessionCount;
+    const turnGenAtStart = userTurnStateGeneration;
     if (!readAppStateWithFallback("userTurnActive", false)) return;
-    if (endSessionCount !== sessionAtStart) return;
+    if (endSessionCount !== sessionAtStart || userTurnStateGeneration !== turnGenAtStart) return;
     const turnGen = ++userTurnStateGeneration;
     const isStillOwned = () => endSessionCount === sessionAtStart && userTurnStateGeneration === turnGen;
     const api = /** @type {GeminiLiveAPI | null | undefined} */ (readProp(AppState, "geminiLiveApi"));
@@ -8605,14 +8608,21 @@ function stopRecording() {
     let expectedStopCount = recordingStopCount;
     const attemptCountAtStart = AppStateAttemptCounts.recordingAttempt;
     const attemptReadAtStart = tryReadProp(AppState, "recordingAttempt");
-    const isSameTake = () =>
+    const isSameTakeCounters = () =>
         recordingTakeToken === takeTokenAtStart &&
         recordingAbandonCount === abandonCountAtStart &&
         modalStateChangeCount === modalGenAtStart &&
         recordingStopCount === expectedStopCount &&
-        AppStateAttemptCounts.recordingAttempt === attemptCountAtStart &&
-        (!attemptReadAtStart.ok ||
-            readProp(AppState, "recordingAttempt", attemptReadAtStart.value) === attemptReadAtStart.value);
+        AppStateAttemptCounts.recordingAttempt === attemptCountAtStart;
+    const isSameTake = () => {
+        if (!isSameTakeCounters()) return false;
+        if (attemptReadAtStart.ok) {
+            const currentAttempt = readProp(AppState, "recordingAttempt", attemptReadAtStart.value);
+            if (!isSameTakeCounters() || currentAttempt !== attemptReadAtStart.value) return false;
+        }
+        return true;
+    };
+    if (!isSameTake()) return;
 
     /** @type {MediaRecorder | null | undefined} */
     let recorder = null;
@@ -8716,15 +8726,24 @@ function stopRecording() {
     const bumpedAfterFail = bumpAttempt("recordingAttempt", "bump recordingAttempt");
     const attemptReadAfterBump =
         bumpedAfterFail.attempt === undefined ? tryReadProp(AppState, "recordingAttempt") : null;
-    const isSameTakeAfterBump = () =>
+    const isSameTakeCountersAfterBump = () =>
         recordingTakeToken === takeTokenAtStart &&
         recordingAbandonCount === abandonCountAtStart &&
         modalStateChangeCount === modalGenAtStart &&
         recordingStopCount === expectedStopCount &&
-        !isAttemptRecordSuperseded("recordingAttempt", bumpedAfterFail) &&
-        (!attemptReadAfterBump ||
-            !attemptReadAfterBump.ok ||
-            readProp(AppState, "recordingAttempt", attemptReadAfterBump.value) === attemptReadAfterBump.value);
+        AppStateAttemptCounts.recordingAttempt === bumpedAfterFail.count;
+    const isSameTakeAfterBump = () => {
+        if (!isSameTakeCountersAfterBump() || isAttemptRecordSuperseded("recordingAttempt", bumpedAfterFail)) {
+            return false;
+        }
+        if (attemptReadAfterBump && attemptReadAfterBump.ok) {
+            const currentAttempt = readProp(AppState, "recordingAttempt", attemptReadAfterBump.value);
+            if (!isSameTakeCountersAfterBump() || currentAttempt !== attemptReadAfterBump.value) {
+                return false;
+            }
+        }
+        return isSameTakeCountersAfterBump();
+    };
     if (isRecorderReplacedOrSuperseded(isSameTakeAfterBump)) {
         if (recorder && hasStopError) {
             cleanupActiveRecording(recorder, cleanup, {
