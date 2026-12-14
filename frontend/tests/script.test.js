@@ -44974,3 +44974,299 @@ test("startAudioInput() and handleRecordClick() limitTimer/cancel re-check owner
         }
     }
 });
+
+test("startScreenCapture() and cleanupActiveRecording() re-check ownership after stream and mediaRecorder getters", async () => {
+    // 1. startScreenCapture(): re-entrant endSession() or videoAttempt bump inside screen.stream getter
+    //    skips reading or calling webRtcManager.attachVideoStream; normal flow still attaches.
+    for (const mode of ["endSession", "supersedeVideo", "normal"]) {
+        const app = loadApp();
+        let staleAttachReads = 0;
+        let attachCalls = 0;
+        let attachedStream = null;
+        const fakeStream = { id: `screen-${mode}` };
+        const rtc = {
+            get attachVideoStream() {
+                staleAttachReads++;
+                return async (s) => {
+                    attachCalls++;
+                    attachedStream = s;
+                };
+            },
+        };
+        app.context.AppState.geminiLiveApi.transportMode = "webrtc";
+        app.context.AppState.geminiLiveApi.webRtcManager = rtc;
+        app.context.AppState.liveScreenManager = {
+            startCapture: async () => true,
+            stopCapture() {},
+            get stream() {
+                if (mode === "endSession") {
+                    app.context.endSession();
+                } else if (mode === "supersedeVideo") {
+                    app.context.AppState.videoAttempt += 1;
+                }
+                return fakeStream;
+            },
+        };
+
+        await app.context.startScreenCapture();
+        if (mode === "normal") {
+            assert.equal(staleAttachReads, 1, "startScreenCapture/normal: reads attachVideoStream once");
+            assert.equal(attachCalls, 1, "startScreenCapture/normal: calls attachVideoStream");
+            assert.equal(attachedStream, fakeStream, "startScreenCapture/normal: passes captured stream");
+        } else {
+            assert.equal(staleAttachReads, 0, `startScreenCapture/${mode}: skips reading attachVideoStream`);
+            assert.equal(attachCalls, 0, `startScreenCapture/${mode}: skips calling attachVideoStream`);
+        }
+    }
+
+    // 2. cleanupActiveRecording(): re-checks isSameTake() before and after reading AppState.mediaRecorder
+    //    so a superseded take never overwrites mediaRecorder or clears a replacement cancelRecording.
+    for (const mode of ["supersedeInGetter", "alreadyStale", "emptySupersedeInGetter", "normal"]) {
+        const app = loadApp();
+        let trackStopped = 0;
+        const oldRec = {
+            id: "old",
+            stream: { getTracks: () => [{ stop() { trackStopped++; } }] },
+        };
+        const newRec = { id: "new", stream: null };
+        const replacementCancel = () => {};
+        let storedRec = mode === "emptySupersedeInGetter" ? null : oldRec;
+        let sameTake = mode !== "alreadyStale";
+        let mediaRecorderReads = 0;
+        let clearedMediaRecorder = false;
+
+        app.context.AppState.cancelRecording = replacementCancel;
+        Object.defineProperty(app.context.AppState, "mediaRecorder", {
+            configurable: true,
+            get() {
+                mediaRecorderReads++;
+                if ((mode === "supersedeInGetter" || mode === "emptySupersedeInGetter") && sameTake) {
+                    sameTake = false;
+                    if (mode === "supersedeInGetter") {
+                        storedRec = newRec;
+                        return oldRec;
+                    }
+                    return null;
+                }
+                return storedRec;
+            },
+            set(v) {
+                if (v === null) clearedMediaRecorder = true;
+                storedRec = v;
+            },
+        });
+
+        if (mode === "emptySupersedeInGetter") {
+            app.context.cleanupActiveRecording(null, () => {}, {
+                isSameTake: () => sameTake,
+                recorderWasEmpty: true,
+            });
+            assert.equal(mediaRecorderReads, 1, "emptySupersedeInGetter: reads mediaRecorder once");
+            assert.equal(clearedMediaRecorder, false, "emptySupersedeInGetter: does not clear mediaRecorder");
+            assert.equal(app.context.AppState.cancelRecording, replacementCancel, "emptySupersedeInGetter: keeps replacement cancelRecording");
+        } else {
+            app.context.cleanupActiveRecording(oldRec, null, {
+                isSameTake: () => sameTake,
+            });
+            assert.equal(trackStopped, 1, `${mode}: still stops old recorder stream`);
+            if (mode === "normal") {
+                assert.equal(clearedMediaRecorder, true, "normal: clears mediaRecorder");
+                assert.equal(storedRec, null, "normal: mediaRecorder set to null");
+                assert.equal(app.context.AppState.cancelRecording, null, "normal: clears cancelRecording");
+            } else {
+                assert.equal(clearedMediaRecorder, false, `${mode}: does not overwrite mediaRecorder with null`);
+                assert.equal(app.context.AppState.cancelRecording, replacementCancel, `${mode}: keeps replacement cancelRecording`);
+                if (mode === "alreadyStale") {
+                    assert.equal(mediaRecorderReads, 0, "alreadyStale: skips reading AppState.mediaRecorder");
+                } else {
+                    assert.equal(storedRec, newRec, "supersedeInGetter: preserves replacement mediaRecorder");
+                }
+            }
+        }
+    }
+});
+
+test("handleRecordClick() recorder.onstop and stopRecording() re-check ownership after isRecording, Blob, and mediaRecorder getters", async () => {
+    // 1. handleRecordClick() recorder.onstop: re-entrant abandonActiveRecording() inside AppState.isRecording
+    //    getter skips showRecordingProcessing() and clears chunks without touching UI.
+    {
+        const app = loadApp({
+            navigator: { mediaDevices: { getUserMedia: async () => ({ getTracks: () => [{ stop() {} }] }) } },
+            MediaRecorder: class {
+                constructor(stream) {
+                    this.stream = stream;
+                    this.state = "recording";
+                }
+                start() {
+                    this.state = "recording";
+                }
+                stop() {
+                    this.state = "inactive";
+                }
+            },
+            setTimeout: () => 1,
+            clearTimeout() {},
+        });
+        app.context.openModal();
+        app.element("newVoiceName").value = "OnstopIsRecordingGetter";
+        await app.context.handleRecordClick();
+        const rec = app.context.AppState.mediaRecorder;
+        const statusBefore = app.element("recordStatus").textContent;
+        let fired = false;
+        Object.defineProperty(app.context.AppState, "isRecording", {
+            configurable: true,
+            get() {
+                if (!fired) {
+                    fired = true;
+                    app.context.abandonActiveRecording();
+                    return true;
+                }
+                return false;
+            },
+            set() {},
+        });
+        await rec.onstop();
+        assert.equal(fired, true, "onstop/isRecording: getter ran");
+        assert.equal(app.element("recordStatus").textContent, statusBefore, "onstop/isRecording: skipped showRecordingProcessing");
+        assert.equal(app.element("processingSpinner").hidden, true, "onstop/isRecording: spinner stays hidden");
+    }
+
+    // 2. handleRecordClick() recorder.onstop: re-entrant abandonActiveRecording() inside activeRecorder.mimeType,
+    //    Blob constructor, or audioBlob.arrayBuffer getter stops before the next step; non-function arrayBuffer
+    //    while owned still reports the error cleanly.
+    for (const site of ["mimeType", "blobCtor", "arrayBufferGetter", "arrayBufferNotFunction"]) {
+        let blobCtorCalls = 0;
+        let arrayBufferReads = 0;
+        let arrayBufferCalls = 0;
+        let appRef = null;
+        class SpyBlob {
+            constructor() {
+                blobCtorCalls++;
+                if (site === "blobCtor") {
+                    appRef.context.abandonActiveRecording();
+                }
+            }
+            get arrayBuffer() {
+                arrayBufferReads++;
+                if (site === "arrayBufferGetter") {
+                    appRef.context.abandonActiveRecording();
+                }
+                if (site === "arrayBufferNotFunction") {
+                    return null;
+                }
+                return () => {
+                    arrayBufferCalls++;
+                    return Promise.resolve(new ArrayBuffer(8));
+                };
+            }
+        }
+        class SpyRecorder {
+            constructor(stream) {
+                this.stream = stream;
+                this.state = "recording";
+            }
+            start() {
+                this.state = "recording";
+            }
+            stop() {
+                this.state = "inactive";
+            }
+            get mimeType() {
+                if (site === "mimeType") {
+                    appRef.context.abandonActiveRecording();
+                }
+                return "audio/webm";
+            }
+        }
+        appRef = loadApp({
+            Blob: SpyBlob,
+            navigator: { mediaDevices: { getUserMedia: async () => ({ getTracks: () => [{ stop() {} }] }) } },
+            MediaRecorder: SpyRecorder,
+            setTimeout: () => 1,
+            clearTimeout() {},
+        });
+        const dialogs = recordDialogs(appRef.context);
+        appRef.context.openModal();
+        appRef.element("newVoiceName").value = `Onstop-${site}`;
+        await appRef.context.handleRecordClick();
+        const rec = appRef.context.AppState.mediaRecorder;
+        appRef.context.AppState.isRecording = false;
+        await rec.onstop();
+
+        if (site === "mimeType") {
+            assert.equal(blobCtorCalls, 0, "onstop/mimeType: skips Blob constructor");
+            assert.equal(arrayBufferReads, 0, "onstop/mimeType: skips arrayBuffer getter");
+            assert.equal(dialogs.length, 0, "onstop/mimeType: no error modal");
+        } else if (site === "blobCtor") {
+            assert.equal(blobCtorCalls, 1, "onstop/blobCtor: constructor ran once");
+            assert.equal(arrayBufferReads, 0, "onstop/blobCtor: skips arrayBuffer getter");
+            assert.equal(dialogs.length, 0, "onstop/blobCtor: no error modal");
+        } else if (site === "arrayBufferGetter") {
+            assert.equal(blobCtorCalls, 1, "onstop/arrayBufferGetter: constructor ran once");
+            assert.equal(arrayBufferReads, 1, "onstop/arrayBufferGetter: getter ran once");
+            assert.equal(arrayBufferCalls, 0, "onstop/arrayBufferGetter: skips arrayBuffer()");
+            assert.equal(dialogs.length, 0, "onstop/arrayBufferGetter: no error modal");
+        } else {
+            assert.equal(dialogs.length, 1, "onstop/arrayBufferNotFunction: reports error modal");
+            assert.match(dialogs[0], /audioBlob\.arrayBuffer is not a function/);
+        }
+    }
+
+    // 3. stopRecording(): re-entrant abandonActiveRecording() inside AppState.mediaRecorder getter during
+    //    isRecorderReplacedOrSuperseded() skips showRecordingProcessing(true), resetRecordButton(), and showModal().
+    for (const mode of ["stoppedSuccess", "stopErrorPreBump", "stopErrorPostBump", "stopErrorBeforeModal"]) {
+        const app = loadApp();
+        const dialogs = recordDialogs(app.context);
+        let trackStopped = 0;
+        const rec = {
+            stream: { getTracks: () => [{ stop() { trackStopped++; } }] },
+            stop() {
+                if (mode !== "stoppedSuccess") {
+                    throw new Error(`stop boom ${mode}`);
+                }
+            },
+        };
+        let reads = 0;
+        let abandoned = false;
+        // Read counts on AppState.mediaRecorder in stopRecording():
+        //   read 1: initial `recorder = AppState.mediaRecorder`
+        //   stoppedSuccess: read 2 in `if (stopped)`
+        //   stopErrorPreBump: read 2 in `if (isRecorderReplacedOrSuperseded(isSameTake))`
+        //   stopErrorPostBump: read 3 in `if (isRecorderReplacedOrSuperseded(isSameTakeAfterBump))` after bumpAttempt
+        //   stopErrorBeforeModal: read 7 in `isErrorModalSuperseded()` right before `AppUI.showModal(...)`
+        //                         (read 2 pre-bump, 3 post-bump, 4 post-isRecording, 5 cleanupActiveRecording,
+        //                          6 post-cleanup, 7 post-resetRecordButton, 8 post-errorReason)
+        const targetRead =
+            mode === "stoppedSuccess" || mode === "stopErrorPreBump"
+                ? 2
+                : mode === "stopErrorPostBump"
+                  ? 3
+                  : 8;
+        app.element("recordStatus").textContent = "Original status";
+        Object.defineProperty(app.context.AppState, "mediaRecorder", {
+            configurable: true,
+            get() {
+                reads++;
+                if (reads === targetRead && !abandoned) {
+                    abandoned = true;
+                    app.context.abandonActiveRecording();
+                    app.element("recordStatus").textContent = "Replacement status";
+                }
+                return rec;
+            },
+            set() {},
+        });
+
+        assert.doesNotThrow(() => app.context.stopRecording(), `stopRecording/${mode}`);
+        assert.equal(abandoned, true, `stopRecording/${mode}: getter abandoned at read ${targetRead} (total reads=${reads})`);
+        assert.equal(dialogs.length, 0, `stopRecording/${mode}: suppressed stale modal`);
+        assert.equal(
+            app.element("recordStatus").textContent,
+            "Replacement status",
+            `stopRecording/${mode}: preserved replacement UI status`
+        );
+        if (mode !== "stoppedSuccess") {
+            assert.ok(trackStopped >= 1, `stopRecording/${mode}: still stopped stale recorder stream`);
+        }
+    }
+});

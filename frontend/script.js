@@ -5959,6 +5959,7 @@ async function startScreenCapture() {
         if (isStale()) return;
         if (webRtcManager) {
             const stream = screen.stream;
+            if (isStale()) return;
             const attachVideoStream = webRtcManager.attachVideoStream;
             if (isStale()) return;
             if (typeof attachVideoStream !== "function") {
@@ -7479,7 +7480,7 @@ function cleanupActiveRecording(recorder, cleanupHook, options) {
             recorderReplaced = true;
         } else if (options?.recorderWasEmpty) {
             const currentRecorderRead = tryReadProp(AppState, "mediaRecorder");
-            if (currentRecorderRead.ok && currentRecorderRead.value != null) {
+            if (!isSameTake() || (currentRecorderRead.ok && currentRecorderRead.value != null)) {
                 recorderReplaced = true;
             }
         } else {
@@ -7487,14 +7488,15 @@ function cleanupActiveRecording(recorder, cleanupHook, options) {
                 AppState.mediaRecorder = null;
             });
         }
+    } else if (!isSameTake()) {
+        recorderReplaced = true;
     } else {
         const currentRecorderRead = tryReadProp(AppState, "mediaRecorder");
         if (currentRecorderRead.ok && currentRecorderRead.value != null && currentRecorderRead.value !== recorder) {
             recorderReplaced = true;
-        } else if (
-            (currentRecorderRead.ok && currentRecorderRead.value === recorder) ||
-            (!currentRecorderRead.ok && isSameTake())
-        ) {
+        } else if (!isSameTake()) {
+            recorderReplaced = true;
+        } else if ((currentRecorderRead.ok && currentRecorderRead.value === recorder) || !currentRecorderRead.ok) {
             runCleanupStep("clear mediaRecorder", () => {
                 AppState.mediaRecorder = null;
             });
@@ -8056,6 +8058,10 @@ async function handleRecordClick() {
                 // otherwise the microphone's track ended (unplugged, or access
                 // turned off) and the recorder stopped by itself.
                 const micEnded = Boolean(readAppStateWithFallback("isRecording", false));
+                if (abandoned()) {
+                    chunks.length = 0;
+                    return;
+                }
                 if (micEnded) showRecordingProcessing();
                 if (abandoned()) {
                     chunks.length = 0;
@@ -8063,8 +8069,18 @@ async function handleRecordClick() {
                 }
                 const takenChunks = chunks.splice(0);
                 try {
-                    const audioBlob = new Blob(takenChunks, { type: recorderMimeType(activeRecorder) });
-                    const rawAudio = await audioBlob.arrayBuffer();
+                    const mimeType = recorderMimeType(activeRecorder);
+                    if (abandoned()) return;
+                    const BlobCtor = Blob;
+                    if (abandoned()) return;
+                    const audioBlob = new BlobCtor(takenChunks, { type: mimeType });
+                    if (abandoned()) return;
+                    const readArrayBuffer = audioBlob.arrayBuffer;
+                    if (abandoned()) return;
+                    if (typeof readArrayBuffer !== "function") {
+                        throw new TypeError("audioBlob.arrayBuffer is not a function");
+                    }
+                    const rawAudio = await readArrayBuffer.call(audioBlob);
                     if (abandoned()) return;
                     // The encoder can add a few milliseconds past the limit.
                     const { base64, durationS } = await toVoiceSample(rawAudio, { clip: true });
@@ -8368,18 +8384,26 @@ function stopRecording() {
             hasStopError = true;
         }
     }
-    const isRecorderReplaced = () => {
+    /**
+     * @param {() => boolean} checkSameTake
+     * @returns {boolean}
+     */
+    const isRecorderReplacedOrSuperseded = (checkSameTake) => {
+        if (!checkSameTake()) return true;
         if (!recorder) return false;
         const current = tryReadProp(AppState, "mediaRecorder");
-        return current.ok && current.value != null && current.value !== recorder;
+        if (current.ok && current.value != null && current.value !== recorder) {
+            return true;
+        }
+        return !checkSameTake();
     };
     if (stopped) {
-        if (!isSameTake() || isRecorderReplaced() || recordButtonUiGeneration !== uiGenBeforeStop) return;
+        if (isRecorderReplacedOrSuperseded(isSameTake) || recordButtonUiGeneration !== uiGenBeforeStop) return;
         showRecordingProcessing(true);
         return;
     }
 
-    if (!isSameTake() || (hasStopError && isRecorderReplaced())) {
+    if (isRecorderReplacedOrSuperseded(isSameTake)) {
         if (recorder && hasStopError) {
             const staleCleanup =
                 cleanupReadBeforeStop && cleanupReadBeforeStop.ok
@@ -8424,7 +8448,7 @@ function stopRecording() {
         (!attemptReadAfterBump ||
             !attemptReadAfterBump.ok ||
             readProp(AppState, "recordingAttempt", attemptReadAfterBump.value) === attemptReadAfterBump.value);
-    if (!isSameTakeAfterBump() || isRecorderReplaced()) {
+    if (isRecorderReplacedOrSuperseded(isSameTakeAfterBump)) {
         if (recorder && hasStopError) {
             cleanupActiveRecording(recorder, cleanup, {
                 isSameTake: () => false,
@@ -8434,7 +8458,7 @@ function stopRecording() {
         return;
     }
     if (!clearedIsRecording || readAppStateWithFallback("isRecording", false)) {
-        if (!isSameTakeAfterBump() || isRecorderReplaced()) {
+        if (isRecorderReplacedOrSuperseded(isSameTakeAfterBump)) {
             if (recorder && hasStopError) {
                 cleanupActiveRecording(recorder, cleanup, {
                     isSameTake: () => false,
@@ -8445,7 +8469,7 @@ function stopRecording() {
         }
         writeAppStateWithFallback("isRecording", false, "clear isRecording");
     }
-    if (!isSameTakeAfterBump() || isRecorderReplaced()) {
+    if (isRecorderReplacedOrSuperseded(isSameTakeAfterBump)) {
         if (recorder && hasStopError) {
             cleanupActiveRecording(recorder, cleanup, {
                 isSameTake: () => false,
@@ -8464,10 +8488,9 @@ function stopRecording() {
                 : undefined,
         });
     }
-    if (!isSameTakeAfterBump() || isRecorderReplaced()) return;
+    if (isRecorderReplacedOrSuperseded(isSameTakeAfterBump)) return;
     const isErrorModalSuperseded = () =>
-        !isSameTakeAfterBump() ||
-        isRecorderReplaced() ||
+        isRecorderReplacedOrSuperseded(isSameTakeAfterBump) ||
         modalOpenAttemptCount !== modalOpenAtStart ||
         showModalGeneration !== dialogGenAtStart;
     resetRecordButton();
