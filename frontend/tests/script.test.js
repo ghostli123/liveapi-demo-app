@@ -49425,3 +49425,404 @@ test("loadSavedSettings(), getResponseModalityRadios(), and restoreSettings() en
         assert.equal(warns.length, 0, `restoreSettings(${scenario}): suppresses stale console.warn`);
     }
 });
+
+test("selectBrandedVoice(), newCameraSelected(), newMicSelected(), addBrandedVoice(), and onNewAudioRecordingChunk re-check scalar counters after reading AppState attempts", () => {
+    // 1. selectBrandedVoice(): AppState.voiceAttempt getter calling selectBrandedVoice("v2")
+    //    without bumping voiceAttempt prevents stale outer "v1" from overwriting customVoiceBase64.
+    {
+        const { context } = loadApp();
+        context.BrandedVoices.set("v1", "BASE64_OLD");
+        context.BrandedVoices.set("v2", "BASE64_NEW");
+        let reads = 0;
+        let reentered = false;
+        let voiceAttemptVal = context.AppState.voiceAttempt;
+        Object.defineProperty(context.AppState, "voiceAttempt", {
+            configurable: true,
+            get() {
+                reads++;
+                if (reads === 4 && !reentered) {
+                    reentered = true;
+                    context.selectBrandedVoice("v2");
+                }
+                return voiceAttemptVal;
+            },
+            set(v) {
+                voiceAttemptVal = v;
+            },
+        });
+        context.selectBrandedVoice("v1");
+        assert.equal(reentered, true, "selectBrandedVoice: getter re-entered");
+        assert.equal(context.AppState.customVoiceBase64, "BASE64_NEW", "selectBrandedVoice: kept newer selection");
+    }
+
+    // 2. newCameraSelected(): AppState.videoAttempt getter calling newCameraSelected() with cam2
+    //    prevents stale outer call from overwriting liveVideoManager.deviceId with cam1.
+    {
+        const { context, element } = loadSession();
+        element("cameraBtn").hidden = true;
+        element("cameraSource").value = "cam1";
+        let reads = 0;
+        let reentered = false;
+        let videoAttemptVal = context.AppState.videoAttempt;
+        Object.defineProperty(context.AppState, "videoAttempt", {
+            configurable: true,
+            get() {
+                reads++;
+                if (reads === 4 && !reentered) {
+                    reentered = true;
+                    element("cameraSource").value = "cam2";
+                    context.newCameraSelected();
+                }
+                return videoAttemptVal;
+            },
+            set(v) {
+                videoAttemptVal = v;
+            },
+        });
+        context.newCameraSelected();
+        assert.equal(reentered, true, "newCameraSelected: getter re-entered");
+        assert.equal(context.AppState.liveVideoManager.deviceId, "cam2", "newCameraSelected: kept newer deviceId");
+    }
+
+    // 3. newMicSelected(): AppState.micAttempt getter calling newMicSelected() with mic2
+    //    prevents stale outer call from overwriting liveAudioInputManager.deviceId with mic1.
+    {
+        const { context, element } = loadSession();
+        element("micBtn").hidden = true;
+        element("audioSource").value = "mic1";
+        let reads = 0;
+        let reentered = false;
+        let micAttemptVal = context.AppState.micAttempt;
+        Object.defineProperty(context.AppState, "micAttempt", {
+            configurable: true,
+            get() {
+                reads++;
+                if (reads === 4 && !reentered) {
+                    reentered = true;
+                    element("audioSource").value = "mic2";
+                    context.newMicSelected();
+                }
+                return micAttemptVal;
+            },
+            set(v) {
+                micAttemptVal = v;
+            },
+        });
+        context.newMicSelected();
+        assert.equal(reentered, true, "newMicSelected: getter re-entered");
+        assert.equal(context.AppState.liveAudioInputManager.deviceId, "mic2", "newMicSelected: kept newer deviceId");
+    }
+
+    // 4. addBrandedVoice(): AppState.voiceAttempt getter calling selectBrandedVoice("existing")
+    //    inside isOwnedBeforeBump or isStillOwnedAfterBump keeps the newer selection.
+    for (const stage of ["beforeBump", "afterBump"]) {
+        const { context, element } = loadApp();
+        context.BrandedVoices.set("existing", "EXISTING_VOICE");
+        const dropdown = element("voice-dropdown");
+        let armed = false;
+        dropdown.appendChild = () => {
+            if (stage === "beforeBump") armed = true;
+        };
+        if (stage === "afterBump") {
+            let val = "";
+            Object.defineProperty(dropdown, "value", {
+                configurable: true,
+                get: () => val,
+                set(v) {
+                    val = v;
+                    armed = true;
+                },
+            });
+        }
+        let reentered = false;
+        let voiceAttemptVal = context.AppState.voiceAttempt;
+        Object.defineProperty(context.AppState, "voiceAttempt", {
+            configurable: true,
+            get() {
+                if (armed && !reentered) {
+                    reentered = true;
+                    context.selectBrandedVoice("existing");
+                }
+                return voiceAttemptVal;
+            },
+            set(v) {
+                voiceAttemptVal = v;
+            },
+        });
+        const added = context.addBrandedVoice("Stale Voice", "STALE_VOICE");
+        assert.equal(reentered, true, `addBrandedVoice(${stage}): getter re-entered`);
+        assert.equal(added, true, `addBrandedVoice(${stage}): registered option payload`);
+        assert.equal(
+            context.AppState.customVoiceBase64,
+            "EXISTING_VOICE",
+            `addBrandedVoice(${stage}): kept newer voice selection`
+        );
+    }
+
+    // 5. liveAudioInputManager.onNewAudioRecordingChunk: AppState.micAttempt getter calling
+    //    endAudioStream() without bumping micAttempt suppresses stale wsAudioStreamActive = true.
+    {
+        const { context, element } = loadSession();
+        context.AppState.geminiLiveApi.transportMode = "websocket";
+        context.AppState.geminiLiveApi.isSetupComplete = true;
+        context.AppState.geminiLiveApi.disableDetection = false;
+        element("micBtn").hidden = false;
+        let streamEnds = 0;
+        let audioSent = 0;
+        context.AppState.geminiLiveApi.sendAudioStreamEnd = () => {
+            streamEnds++;
+        };
+        context.AppState.geminiLiveApi.sendAudioMessage = () => {
+            audioSent++;
+            return true;
+        };
+        context.AppState.liveAudioInputManager.processor = {};
+        context.AppState.liveAudioInputManager.recordChunk = () => {};
+        context.initApplicationManagers();
+        let reads = 0;
+        let reentered = false;
+        let micAttemptVal = context.AppState.micAttempt;
+        Object.defineProperty(context.AppState, "micAttempt", {
+            configurable: true,
+            get() {
+                reads++;
+                if (reads === 5 && !reentered) {
+                    reentered = true;
+                    context.endAudioStream();
+                }
+                return micAttemptVal;
+            },
+            set(v) {
+                micAttemptVal = v;
+            },
+        });
+        context.AppState.liveAudioInputManager.onNewAudioRecordingChunk("PCM");
+        assert.equal(reentered, true, "onNewAudioRecordingChunk: getter re-entered");
+        assert.equal(audioSent, 1, "onNewAudioRecordingChunk: sent chunk before endAudioStream");
+        assert.equal(streamEnds, 1, "onNewAudioRecordingChunk: endAudioStream sent audio_stream_end");
+        assert.equal(
+            context.AppState.wsAudioStreamActive,
+            false,
+            "onNewAudioRecordingChunk: did not re-arm wsAudioStreamActive after audio_stream_end"
+        );
+    }
+});
+
+test("sibling media, turn, and recording predicates re-check scalar generation counters after reading AppState attempts", async () => {
+    // 1. sendVideoFrame(): AppState.videoAttempt getter starting a GoAway resume (bumping resumeAttempt
+    //    without bumping videoAttempt) suppresses stale sendImageMessage.
+    {
+        const { context } = loadSession();
+        let imagesSent = 0;
+        context.AppState.geminiLiveApi.latestResumptionHandle = "h-vid";
+        context.AppState.geminiLiveApi.resume = () => Promise.resolve();
+        context.AppState.geminiLiveApi.sendImageMessage = () => {
+            imagesSent++;
+        };
+        context.initApplicationManagers();
+        let reads = 0;
+        let reentered = false;
+        let videoAttemptVal = context.AppState.videoAttempt;
+        Object.defineProperty(context.AppState, "videoAttempt", {
+            configurable: true,
+            get() {
+                reads++;
+                if (reads === 4 && !reentered) {
+                    reentered = true;
+                    context.handleSessionResumptionReconnect();
+                }
+                return videoAttemptVal;
+            },
+            set(v) {
+                videoAttemptVal = v;
+            },
+        });
+        context.AppState.liveVideoManager.onNewFrame("IMG");
+        assert.equal(reentered, true, "sendVideoFrame: getter re-entered");
+        assert.equal(imagesSent, 0, "sendVideoFrame: suppressed stale image send");
+    }
+
+    // 2. voice-dropdown change listener: AppState.voiceAttempt getter running selectBrandedVoice("v2")
+    //    prevents listener from overwriting selection via selectBrandedVoice().
+    {
+        const { context, element } = loadApp();
+        context.BrandedVoices.set("v1", "VOICE_1");
+        context.BrandedVoices.set("v2", "VOICE_2");
+        const dropdown = element("voice-dropdown");
+        dropdown.value = "v1";
+        context.initDOMEventListeners();
+        let reads = 0;
+        let reentered = false;
+        let voiceAttemptVal = context.AppState.voiceAttempt;
+        Object.defineProperty(context.AppState, "voiceAttempt", {
+            configurable: true,
+            get() {
+                reads++;
+                if (reads === 2 && !reentered) {
+                    reentered = true;
+                    context.selectBrandedVoice("v2");
+                }
+                return voiceAttemptVal;
+            },
+            set(v) {
+                voiceAttemptVal = v;
+            },
+        });
+        dropdown.listeners.change[0]();
+        assert.equal(reentered, true, "voice-dropdown change: getter re-entered");
+        assert.equal(context.AppState.customVoiceBase64, "VOICE_2", "voice-dropdown change: kept newer selection");
+    }
+
+    // 3. cancelTurnStart(): AppState.turnAttempt getter invoking nested cancelTurnStart()
+    //    prevents outer call from issuing a second turnAttempt bump.
+    {
+        const { context } = loadSession();
+        context.AppState.turnStarting = true;
+        let reads = 0;
+        let reentered = false;
+        let turnAttemptVal = context.AppState.turnAttempt;
+        let setCount = 0;
+        Object.defineProperty(context.AppState, "turnAttempt", {
+            configurable: true,
+            get() {
+                reads++;
+                if (reads === 3 && !reentered) {
+                    reentered = true;
+                    const saved = turnAttemptVal;
+                    context.cancelTurnStart();
+                    turnAttemptVal = saved;
+                }
+                return turnAttemptVal;
+            },
+            set(v) {
+                setCount++;
+                turnAttemptVal = v;
+            },
+        });
+        context.cancelTurnStart();
+        assert.equal(reentered, true, "cancelTurnStart: getter re-entered");
+        assert.equal(setCount, 1, "cancelTurnStart: only nested call bumped turnAttempt");
+    }
+
+    // 4. micOffBtnClick() and cameraOffBtnClick(): AppState.<attempt> getter changing mic/camera state
+    //    generation without bumping attempt suppresses stale startAudioInput()/startCameraCapture().
+    for (const kind of ["mic", "camera"]) {
+        const { context, element } = loadSession();
+        let startCalls = 0;
+        if (kind === "mic") {
+            context.AppState.liveAudioInputManager.connectMicrophone = async () => {
+                startCalls++;
+            };
+            element("micBtn").hidden = true;
+            element("micOffBtn").hidden = false;
+        } else {
+            context.AppState.liveVideoManager.startWebcam = async () => {
+                startCalls++;
+                return true;
+            };
+            element("cameraBtn").hidden = true;
+            element("cameraOffBtn").hidden = false;
+        }
+        const key = kind === "mic" ? "micAttempt" : "videoAttempt";
+        let reads = 0;
+        let reentered = false;
+        let attemptVal = context.AppState[key];
+        Object.defineProperty(context.AppState, key, {
+            configurable: true,
+            get() {
+                reads++;
+                if (reads === 3 && !reentered) {
+                    reentered = true;
+                    if (kind === "mic") {
+                        context.showMicState(false);
+                    } else {
+                        context.showCameraState(false);
+                    }
+                }
+                return attemptVal;
+            },
+            set(v) {
+                attemptVal = v;
+            },
+        });
+        if (kind === "mic") {
+            context.micOffBtnClick();
+        } else {
+            context.cameraOffBtnClick();
+        }
+        await Promise.resolve();
+        assert.equal(reentered, true, `${kind}OffBtnClick: getter re-entered`);
+        assert.equal(startCalls, 0, `${kind}OffBtnClick: suppressed stale start after state change`);
+    }
+
+    // 5. resetRecordButton() and showRecordingProcessing(): AppState.recordingAttempt getter running
+    //    the sibling UI helper without bumping recordingAttempt suppresses stale DOM overwrites.
+    for (const helper of ["resetRecordButton", "showRecordingProcessing"]) {
+        const { context, element } = loadApp();
+        let reads = 0;
+        let reentered = false;
+        let recVal = context.AppState.recordingAttempt;
+        Object.defineProperty(context.AppState, "recordingAttempt", {
+            configurable: true,
+            get() {
+                reads++;
+                if (reads === 4 && !reentered) {
+                    reentered = true;
+                    if (helper === "resetRecordButton") {
+                        context.showRecordingProcessing(true);
+                    } else {
+                        context.resetRecordButton();
+                    }
+                }
+                return recVal;
+            },
+            set(v) {
+                recVal = v;
+            },
+        });
+        if (helper === "resetRecordButton") {
+            context.resetRecordButton();
+            assert.equal(reentered, true, "resetRecordButton: getter re-entered");
+            assert.equal(element("recordButton").disabled, true, "resetRecordButton: preserved processing state");
+            assert.equal(
+                element("recordStatus").textContent,
+                "Processing recorded sample...",
+                "resetRecordButton: preserved processing status"
+            );
+        } else {
+            context.showRecordingProcessing(true);
+            assert.equal(reentered, true, "showRecordingProcessing: getter re-entered");
+            assert.equal(element("recordButton").disabled, false, "showRecordingProcessing: preserved reset state");
+            assert.equal(element("recordStatus").textContent, "", "showRecordingProcessing: preserved empty status");
+        }
+    }
+
+    // 6. closeModal(): final return re-checks scalar counters after isAttemptRecordSuperseded.
+    {
+        const { context, element } = loadApp();
+        context.openModal();
+        assert.equal(element("brandedVoiceModal").style.display, "flex");
+        let recVal = context.AppState.recordingAttempt;
+        let reentered = false;
+        let sawAbandonBump = false;
+        Object.defineProperty(context.AppState, "recordingAttempt", {
+            configurable: true,
+            get() {
+                if (sawAbandonBump && !reentered) {
+                    reentered = true;
+                    const saved = recVal;
+                    context.AppUI.showModal("later dialog");
+                    recVal = saved;
+                }
+                return recVal;
+            },
+            set(v) {
+                sawAbandonBump = true;
+                recVal = v;
+            },
+        });
+        const closed = context.closeModal();
+        assert.equal(reentered, true, "closeModal: final check getter re-entered");
+        assert.equal(closed, false, "closeModal: returned false when getter opened another dialog");
+    }
+});

@@ -783,10 +783,12 @@ function initApplicationManagers() {
             const sessionAtStart = endSessionCount;
             const streamEndAtStart = audioStreamEndCount;
             const micRecord = snapshotAttempt("micAttempt");
+            const hasScalarOwnership = () =>
+                endSessionCount === sessionAtStart && audioStreamEndCount === streamEndAtStart;
             const isStillOwned = () =>
-                endSessionCount === sessionAtStart &&
-                audioStreamEndCount === streamEndAtStart &&
-                !isAttemptRecordSuperseded("micAttempt", micRecord);
+                hasScalarOwnership() &&
+                !isAttemptRecordSuperseded("micAttempt", micRecord) &&
+                hasScalarOwnership();
             if (!isStillOwned()) return;
             const currentApi = /** @type {GeminiLiveAPI | null | undefined} */ (readProp(AppState, "geminiLiveApi"));
             if (!isStillOwned() || !currentApi) return;
@@ -825,11 +827,14 @@ function initApplicationManagers() {
         const connectAtStart = connectAttempt;
         const resumeAtStart = resumeAttempt;
         const videoRecord = snapshotAttempt("videoAttempt");
-        const isStillOwned = () =>
+        const hasScalarOwnership = () =>
             endSessionCount === sessionAtStart &&
             connectAttempt === connectAtStart &&
-            resumeAttempt === resumeAtStart &&
-            !isAttemptRecordSuperseded("videoAttempt", videoRecord);
+            resumeAttempt === resumeAtStart;
+        const isStillOwned = () =>
+            hasScalarOwnership() &&
+            !isAttemptRecordSuperseded("videoAttempt", videoRecord) &&
+            hasScalarOwnership();
         if (!isStillOwned()) return;
         const currentApi = /** @type {GeminiLiveAPI | null | undefined} */ (readProp(AppState, "geminiLiveApi"));
         if (!isStillOwned() || !currentApi) return;
@@ -849,27 +854,28 @@ function initApplicationManagers() {
             const modalOpenAtStart = modalOpenAttemptCount;
             const dialogGenAtStart = showModalGeneration;
             const expectedStopToken = stopVideoTrackCallCount + 1;
+            const hasStopScalarOwnership = () =>
+                endSessionCount === sessionAtStart &&
+                connectAttempt === connectAtStart &&
+                resumeAttempt === resumeAtStart &&
+                stopVideoTrackCallCount === expectedStopToken;
             runCleanupStep("stopSendingVideoTrack", () => stopSendingVideoTrack(track, "camera"));
             const stopOwnership = lastStopVideoTrackOwnership;
             if (
-                endSessionCount !== sessionAtStart ||
-                connectAttempt !== connectAtStart ||
-                resumeAttempt !== resumeAtStart ||
-                stopVideoTrackCallCount !== expectedStopToken ||
+                !hasStopScalarOwnership() ||
                 !stopOwnership ||
                 stopOwnership.token !== expectedStopToken ||
-                isAttemptRecordSuperseded("videoAttempt", stopOwnership.videoRecord)
+                isAttemptRecordSuperseded("videoAttempt", stopOwnership.videoRecord) ||
+                !hasStopScalarOwnership()
             ) {
                 return;
             }
             const videoRecord = stopOwnership.videoRecord;
             runCleanupStep("showCameraState", () => showCameraState(false));
             if (
-                endSessionCount !== sessionAtStart ||
-                connectAttempt !== connectAtStart ||
-                resumeAttempt !== resumeAtStart ||
-                stopVideoTrackCallCount !== expectedStopToken ||
+                !hasStopScalarOwnership() ||
                 isAttemptRecordSuperseded("videoAttempt", videoRecord) ||
+                !hasStopScalarOwnership() ||
                 modalOpenAttemptCount !== modalOpenAtStart ||
                 showModalGeneration !== dialogGenAtStart
             ) {
@@ -1687,7 +1693,8 @@ function initDOMEventListeners() {
             const voiceBump = bumpAttempt("voiceAttempt", "bump voiceAttempt"); // A voice file still being read doesn't replace this choice.
             if (
                 brandedVoiceSelectionGeneration !== selectionGenBefore ||
-                isAttemptRecordSuperseded("voiceAttempt", voiceBump)
+                isAttemptRecordSuperseded("voiceAttempt", voiceBump) ||
+                brandedVoiceSelectionGeneration !== selectionGenBefore
             ) {
                 return;
             }
@@ -2347,10 +2354,13 @@ function addBrandedVoice(name, base64) {
     const addGen = ++addBrandedVoiceGeneration;
     const selectionGenAtStart = brandedVoiceSelectionGeneration;
     const voiceRecordAtStart = snapshotAttempt("voiceAttempt");
-    const isOwnedBeforeBump = () =>
+    const hasScalarOwnership = () =>
         addBrandedVoiceGeneration === addGen &&
-        brandedVoiceSelectionGeneration === selectionGenAtStart &&
-        !isAttemptRecordSuperseded("voiceAttempt", voiceRecordAtStart);
+        brandedVoiceSelectionGeneration === selectionGenAtStart;
+    const isOwnedBeforeBump = () =>
+        hasScalarOwnership() &&
+        !isAttemptRecordSuperseded("voiceAttempt", voiceRecordAtStart) &&
+        hasScalarOwnership();
     if (!isOwnedBeforeBump()) return false;
     const dropdown = AppUI.getControl("voice-dropdown");
     if (!dropdown || !isOwnedBeforeBump()) {
@@ -2416,9 +2426,9 @@ function addBrandedVoice(name, base64) {
         }
         const bumped = bumpAttempt("voiceAttempt", "bump voiceAttempt"); // Supersedes voice files still being read.
         const isStillOwnedAfterBump = () =>
-            addBrandedVoiceGeneration === addGen &&
-            brandedVoiceSelectionGeneration === selectionGenAtStart &&
-            !isAttemptRecordSuperseded("voiceAttempt", bumped);
+            hasScalarOwnership() &&
+            !isAttemptRecordSuperseded("voiceAttempt", bumped) &&
+            hasScalarOwnership();
         BrandedVoices.set(id, voiceData);
         if (!isStillOwnedAfterBump()) return true;
         let selectedId = id;
@@ -2432,10 +2442,13 @@ function addBrandedVoice(name, base64) {
         }
         if (!isStillOwnedAfterBump()) return true;
         selectBrandedVoice(selectedId);
-        if (
+        const hasPostSelectScalarOwnership = () =>
             addBrandedVoiceGeneration === addGen &&
-            brandedVoiceSelectionGeneration === selectionGenAtStart + 1 &&
-            !isAttemptRecordSuperseded("voiceAttempt", bumped)
+            brandedVoiceSelectionGeneration === selectionGenAtStart + 1;
+        if (
+            hasPostSelectScalarOwnership() &&
+            !isAttemptRecordSuperseded("voiceAttempt", bumped) &&
+            hasPostSelectScalarOwnership()
         ) {
             lastSelectedBrandedVoiceGen = addGen;
         }
@@ -2455,7 +2468,8 @@ function selectBrandedVoice(selectedValue) {
     const voiceRecord = snapshotAttempt("voiceAttempt");
     const isStillOwned = () =>
         brandedVoiceSelectionGeneration === selectionGen &&
-        !isAttemptRecordSuperseded("voiceAttempt", voiceRecord);
+        !isAttemptRecordSuperseded("voiceAttempt", voiceRecord) &&
+        brandedVoiceSelectionGeneration === selectionGen;
     if (!isStillOwned()) return;
     const selected = typeof selectedValue === "string" ? selectedValue : AppUI.getValue("voice-dropdown");
     if (!isStillOwned()) return;
@@ -5107,12 +5121,15 @@ async function startAudioInput() {
     let attemptCount = 0;
     let hasAttempt = false;
     const isStale = () =>
-        endSessionCount !== sessionAtStart || isAttemptStale("micAttempt", attempt, attemptCount);
+        endSessionCount !== sessionAtStart ||
+        isAttemptStale("micAttempt", attempt, attemptCount) ||
+        endSessionCount !== sessionAtStart;
     const isSuperseded = () =>
         endSessionCount !== sessionAtStart ||
         (hasAttempt
             ? isAttemptSuperseded("micAttempt", attempt, attemptCount)
-            : AppStateAttemptCounts.micAttempt !== initialMicCount + 1);
+            : AppStateAttemptCounts.micAttempt !== initialMicCount + 1) ||
+        endSessionCount !== sessionAtStart;
     const stopOwnedMic = () => {
         const expectedMicCount = AppStateAttemptCounts.micAttempt + 1;
         stopAudioInput();
@@ -5127,7 +5144,10 @@ async function startAudioInput() {
             }
             if (postAttempt !== undefined) {
                 if (hasAttempt && postAttempt !== attempt + 1) return false;
-                return !isAttemptSuperseded("micAttempt", postAttempt, expectedMicCount);
+                return (
+                    !isAttemptSuperseded("micAttempt", postAttempt, expectedMicCount) &&
+                    endSessionCount === sessionAtStart
+                );
             }
             return true;
         };
@@ -5529,7 +5549,9 @@ function endAudioStream(api) {
     const sessionAtStart = endSessionCount;
     const micRecord = snapshotAttempt("micAttempt");
     const isStillOwned = () =>
-        endSessionCount === sessionAtStart && !isAttemptRecordSuperseded("micAttempt", micRecord);
+        endSessionCount === sessionAtStart &&
+        !isAttemptRecordSuperseded("micAttempt", micRecord) &&
+        endSessionCount === sessionAtStart;
     if (!isStillOwned()) return;
     const currentApi = /** @type {GeminiLiveAPI | null | undefined} */ (
         arguments.length > 0 ? api : readProp(AppState, "geminiLiveApi")
@@ -5573,7 +5595,8 @@ function stopAudioInput(api) {
     const initialMicRecord = arguments.length > 0 ? null : snapshotAttempt("micAttempt");
     const isInitialOwned = () =>
         endSessionCount === sessionAtStart &&
-        (!initialMicRecord || !isAttemptRecordSuperseded("micAttempt", initialMicRecord));
+        (!initialMicRecord || !isAttemptRecordSuperseded("micAttempt", initialMicRecord)) &&
+        endSessionCount === sessionAtStart;
     if (!isInitialOwned()) return;
     const currentApi = /** @type {GeminiLiveAPI | null | undefined} */ (
         arguments.length > 0 ? api : readProp(AppState, "geminiLiveApi")
@@ -5581,7 +5604,9 @@ function stopAudioInput(api) {
     if (!isInitialOwned()) return;
     const micBump = bumpAttempt("micAttempt", "increment micAttempt");
     const isStillOwned = () =>
-        endSessionCount === sessionAtStart && !isAttemptRecordSuperseded("micAttempt", micBump);
+        endSessionCount === sessionAtStart &&
+        !isAttemptRecordSuperseded("micAttempt", micBump) &&
+        endSessionCount === sessionAtStart;
     if (!isStillOwned()) return;
     // A "Start speaking" waiting on this mic no longer owns a turn.
     runCleanupStep("cancelTurnStart", () => cancelTurnStart());
@@ -5627,7 +5652,9 @@ function micBtnClick() {
     const sessionAtStart = endSessionCount;
     const micRecord = snapshotAttempt("micAttempt");
     const isInitialOwned = () =>
-        endSessionCount === sessionAtStart && !isAttemptRecordSuperseded("micAttempt", micRecord);
+        endSessionCount === sessionAtStart &&
+        !isAttemptRecordSuperseded("micAttempt", micRecord) &&
+        endSessionCount === sessionAtStart;
     if (!isInitialOwned()) return;
     runCleanupStep("endUserTurn", () => endUserTurn()); // Turning the mic off mid-turn ends the turn.
     if (!isInitialOwned()) return;
@@ -5638,7 +5665,8 @@ function micBtnClick() {
         endSessionCount !== sessionAtStart ||
         !micBump ||
         micBump.count !== expectedMicCount ||
-        isAttemptRecordSuperseded("micAttempt", micBump)
+        isAttemptRecordSuperseded("micAttempt", micBump) ||
+        endSessionCount !== sessionAtStart
     ) {
         return;
     }
@@ -5651,21 +5679,24 @@ function micOffBtnClick() {
     const resumeAtStart = resumeAttempt;
     const micRecord = snapshotAttempt("micAttempt");
     const micStateGenBefore = micStateGeneration;
+    const hasSessionOwnership = () =>
+        endSessionCount === sessionAtStart &&
+        connectAttempt === connectAtStart &&
+        resumeAttempt === resumeAtStart;
     if (
-        endSessionCount !== sessionAtStart ||
-        connectAttempt !== connectAtStart ||
-        resumeAttempt !== resumeAtStart ||
-        isAttemptRecordSuperseded("micAttempt", micRecord)
+        !hasSessionOwnership() ||
+        isAttemptRecordSuperseded("micAttempt", micRecord) ||
+        !hasSessionOwnership()
     ) {
         return;
     }
     showMicState(true);
     if (
-        endSessionCount !== sessionAtStart ||
-        connectAttempt !== connectAtStart ||
-        resumeAttempt !== resumeAtStart ||
+        !hasSessionOwnership() ||
         micStateGeneration !== micStateGenBefore + 1 ||
-        isAttemptRecordSuperseded("micAttempt", micRecord)
+        isAttemptRecordSuperseded("micAttempt", micRecord) ||
+        !hasSessionOwnership() ||
+        micStateGeneration !== micStateGenBefore + 1
     ) {
         return;
     }
@@ -5690,23 +5721,25 @@ function microphoneEnded(message = MIC_ENDED_MESSAGE) {
     const modalOpenAtStart = modalOpenAttemptCount;
     const dialogGenAtStart = showModalGeneration;
     const micRecord = snapshotAttempt("micAttempt");
-    const isInitialOwned = () =>
+    const hasSessionOwnership = () =>
         endSessionCount === sessionAtStart &&
         connectAttempt === connectAtStart &&
-        resumeAttempt === resumeAtStart &&
-        !isAttemptRecordSuperseded("micAttempt", micRecord);
+        resumeAttempt === resumeAtStart;
+    const isInitialOwned = () =>
+        hasSessionOwnership() &&
+        !isAttemptRecordSuperseded("micAttempt", micRecord) &&
+        hasSessionOwnership();
     if (!isInitialOwned()) return;
     if (!isMicOn() || !isInitialOwned()) return;
     const expectedMicCount = AppStateAttemptCounts.micAttempt + 1;
     micBtnClick();
     const micBump = AppStateAttemptLastBumped.micAttempt;
     if (
-        endSessionCount !== sessionAtStart ||
-        connectAttempt !== connectAtStart ||
-        resumeAttempt !== resumeAtStart ||
+        !hasSessionOwnership() ||
         !micBump ||
         micBump.count !== expectedMicCount ||
         isAttemptRecordSuperseded("micAttempt", micBump) ||
+        !hasSessionOwnership() ||
         modalOpenAttemptCount !== modalOpenAtStart ||
         showModalGeneration !== dialogGenAtStart
     ) {
@@ -5743,12 +5776,15 @@ function cancelTurnStart() {
     const resumeAtStart = resumeAttempt;
     const cancelGen = ++turnStartCancelGeneration;
     const turnRecord = snapshotAttempt("turnAttempt");
-    const isStillOwned = () =>
+    const hasScalarOwnership = () =>
         endSessionCount === sessionAtStart &&
         connectAttempt === connectAtStart &&
         resumeAttempt === resumeAtStart &&
-        turnStartCancelGeneration === cancelGen &&
-        !isAttemptRecordSuperseded("turnAttempt", turnRecord);
+        turnStartCancelGeneration === cancelGen;
+    const isStillOwned = () =>
+        hasScalarOwnership() &&
+        !isAttemptRecordSuperseded("turnAttempt", turnRecord) &&
+        hasScalarOwnership();
     if (!isStillOwned()) return;
     writeAppStateWithFallback("turnStarting", false, "clear turnStarting");
     if (!isStillOwned()) return;
@@ -5778,9 +5814,13 @@ async function turnBtnClick() {
             showModalGeneration === dialogGenAtStart;
         if (isEarlyReadyOwned()) {
             const turnRecordBeforeNotReady = snapshotAttempt("turnAttempt");
-            if (isEarlyReadyOwned() && !isAttemptRecordSuperseded("turnAttempt", turnRecordBeforeNotReady)) {
+            const isEarlyReadyStillOwned = () =>
+                isEarlyReadyOwned() &&
+                !isAttemptRecordSuperseded("turnAttempt", turnRecordBeforeNotReady) &&
+                isEarlyReadyOwned();
+            if (isEarlyReadyStillOwned()) {
                 const message = notReadyMessage("speaking");
-                if (isEarlyReadyOwned() && !isAttemptRecordSuperseded("turnAttempt", turnRecordBeforeNotReady)) {
+                if (isEarlyReadyStillOwned()) {
                     AppUI.showModal(message);
                 }
             }
@@ -5795,7 +5835,12 @@ async function turnBtnClick() {
         endSessionCount !== sessionAtStart ||
         (hasAttempt
             ? isAttemptSuperseded("turnAttempt", attempt, attemptCount)
-            : AppStateAttemptCounts.turnAttempt !== expectedAttemptCount);
+            : AppStateAttemptCounts.turnAttempt !== expectedAttemptCount) ||
+        endSessionCount !== sessionAtStart;
+    const isTurnStale = () =>
+        endSessionCount !== sessionAtStart ||
+        isAttemptStale("turnAttempt", attempt, attemptCount) ||
+        endSessionCount !== sessionAtStart;
     /** @type {GeminiLiveAPI | null | undefined} */
     let activeApi = initialApi;
     /** @type {((active: boolean) => unknown) | null} */
@@ -5813,11 +5858,7 @@ async function turnBtnClick() {
             const started = await startAudioInput();
             // The session ended, resumed, or the mic was stopped/switched during
             // the permission prompt; this click no longer owns the turn.
-            if (
-                !started ||
-                endSessionCount !== sessionAtStart ||
-                isAttemptStale("turnAttempt", attempt, attemptCount)
-            ) {
+            if (!started || isTurnStale()) {
                 return;
             }
             // The session may have started resuming during the permission prompt.
@@ -5841,13 +5882,13 @@ async function turnBtnClick() {
         const modalOpenBeforeSend = modalOpenAttemptCount;
         const dialogGenBeforeSend = showModalGeneration;
         const sendFn = activeApi ? activeApi.sendVoiceActivityMessage : null;
-        if (endSessionCount !== sessionAtStart || isAttemptStale("turnAttempt", attempt, attemptCount)) return;
+        if (isTurnStale()) return;
         if (activeApi && typeof sendFn === "function") {
             sendVoiceActivityMessage = sendFn;
             sent = !!sendVoiceActivityMessage.call(activeApi, true);
         }
         if (sent) activityStarted = true;
-        if (endSessionCount !== sessionAtStart || isAttemptStale("turnAttempt", attempt, attemptCount)) {
+        if (isTurnStale()) {
             if (
                 activityStarted &&
                 endSessionCount === sessionAtStart &&
@@ -5866,6 +5907,7 @@ async function turnBtnClick() {
             const isSentFalseModalOwned = () =>
                 endSessionCount === sessionAtStart &&
                 !isAttemptSuperseded("turnAttempt", attempt, attemptCount) &&
+                endSessionCount === sessionAtStart &&
                 modalOpenAttemptCount === modalOpenBeforeSend &&
                 showModalGeneration === dialogGenBeforeSend;
             if (!isSentFalseModalOwned()) return;
@@ -5918,7 +5960,8 @@ async function turnBtnClick() {
         if (
             hasAttempt &&
             endSessionCount === sessionAtStart &&
-            !isAttemptSuperseded("turnAttempt", attempt, attemptCount)
+            !isAttemptSuperseded("turnAttempt", attempt, attemptCount) &&
+            endSessionCount === sessionAtStart
         ) {
             writeAppStateWithFallback("turnStarting", false, "clear turnStarting");
         }
@@ -6005,12 +6048,15 @@ async function startCameraCapture() {
     let camera;
     let cameraRead = false;
     const isStale = () =>
-        endSessionCount !== sessionAtStart || isAttemptStale("videoAttempt", attempt, attemptCount);
+        endSessionCount !== sessionAtStart ||
+        isAttemptStale("videoAttempt", attempt, attemptCount) ||
+        endSessionCount !== sessionAtStart;
     const isSuperseded = () =>
         endSessionCount !== sessionAtStart ||
         (hasAttempt
             ? isAttemptSuperseded("videoAttempt", attempt, attemptCount)
-            : AppStateAttemptCounts.videoAttempt !== expectedAttemptCount);
+            : AppStateAttemptCounts.videoAttempt !== expectedAttemptCount) ||
+        endSessionCount !== sessionAtStart;
     try {
         ({ attempt, count: attemptCount } = nextAttempt("videoAttempt"));
         hasAttempt = true;
@@ -6204,12 +6250,15 @@ async function startScreenCapture() {
     let attemptCount = 0;
     let hasAttempt = false;
     const isStale = () =>
-        endSessionCount !== sessionAtStart || isAttemptStale("videoAttempt", attempt, attemptCount);
+        endSessionCount !== sessionAtStart ||
+        isAttemptStale("videoAttempt", attempt, attemptCount) ||
+        endSessionCount !== sessionAtStart;
     const isSuperseded = () =>
         endSessionCount !== sessionAtStart ||
         (hasAttempt
             ? isAttemptSuperseded("videoAttempt", attempt, attemptCount)
-            : AppStateAttemptCounts.videoAttempt !== expectedAttemptCount);
+            : AppStateAttemptCounts.videoAttempt !== expectedAttemptCount) ||
+        endSessionCount !== sessionAtStart;
     try {
         // Claim video ownership only after the user picks a screen, so cancelling
         // the picker doesn't invalidate a camera start already in flight.
@@ -6376,7 +6425,9 @@ function cameraBtnClick() {
     const sessionAtStart = endSessionCount;
     const videoBump = bumpAttempt("videoAttempt", "increment videoAttempt");
     const isStillOwned = () =>
-        endSessionCount === sessionAtStart && !isAttemptRecordSuperseded("videoAttempt", videoBump);
+        endSessionCount === sessionAtStart &&
+        !isAttemptRecordSuperseded("videoAttempt", videoBump) &&
+        endSessionCount === sessionAtStart;
     if (!isStillOwned()) return;
     writeAppStateWithFallback("videoOwner", null, "clear videoOwner");
     if (!isStillOwned()) return;
@@ -6407,21 +6458,24 @@ function cameraOffBtnClick() {
     const resumeAtStart = resumeAttempt;
     const videoRecord = snapshotAttempt("videoAttempt");
     const cameraStateGenBefore = cameraStateGeneration;
+    const hasSessionOwnership = () =>
+        endSessionCount === sessionAtStart &&
+        connectAttempt === connectAtStart &&
+        resumeAttempt === resumeAtStart;
     if (
-        endSessionCount !== sessionAtStart ||
-        connectAttempt !== connectAtStart ||
-        resumeAttempt !== resumeAtStart ||
-        isAttemptRecordSuperseded("videoAttempt", videoRecord)
+        !hasSessionOwnership() ||
+        isAttemptRecordSuperseded("videoAttempt", videoRecord) ||
+        !hasSessionOwnership()
     ) {
         return;
     }
     showCameraState(true);
     if (
-        endSessionCount !== sessionAtStart ||
-        connectAttempt !== connectAtStart ||
-        resumeAttempt !== resumeAtStart ||
+        !hasSessionOwnership() ||
         cameraStateGeneration !== cameraStateGenBefore + 1 ||
-        isAttemptRecordSuperseded("videoAttempt", videoRecord)
+        isAttemptRecordSuperseded("videoAttempt", videoRecord) ||
+        !hasSessionOwnership() ||
+        cameraStateGeneration !== cameraStateGenBefore + 1
     ) {
         return;
     }
@@ -6438,10 +6492,12 @@ function newCameraSelected() {
     const sessionAtStart = endSessionCount;
     const selectionGen = ++cameraSelectionGeneration;
     const videoRecord = snapshotAttempt("videoAttempt");
+    const hasScalarOwnership = () =>
+        endSessionCount === sessionAtStart && cameraSelectionGeneration === selectionGen;
     const isStillOwned = () =>
-        endSessionCount === sessionAtStart &&
-        cameraSelectionGeneration === selectionGen &&
-        !isAttemptRecordSuperseded("videoAttempt", videoRecord);
+        hasScalarOwnership() &&
+        !isAttemptRecordSuperseded("videoAttempt", videoRecord) &&
+        hasScalarOwnership();
     if (!isStillOwned()) return;
     const videoManager = /** @type {LiveVideoManager | null | undefined} */ (readProp(AppState, "liveVideoManager"));
     if (!isStillOwned()) return;
@@ -6464,10 +6520,12 @@ function newMicSelected() {
     const sessionAtStart = endSessionCount;
     const selectionGen = ++micSelectionGeneration;
     const micRecord = snapshotAttempt("micAttempt");
+    const hasScalarOwnership = () =>
+        endSessionCount === sessionAtStart && micSelectionGeneration === selectionGen;
     const isStillOwned = () =>
-        endSessionCount === sessionAtStart &&
-        micSelectionGeneration === selectionGen &&
-        !isAttemptRecordSuperseded("micAttempt", micRecord);
+        hasScalarOwnership() &&
+        !isAttemptRecordSuperseded("micAttempt", micRecord) &&
+        hasScalarOwnership();
     if (!isStillOwned()) return;
     const audioInput = /** @type {LiveAudioInputManager | null | undefined} */ (
         readProp(AppState, "liveAudioInputManager")
@@ -7956,14 +8014,17 @@ function abandonActiveRecording() {
     const stopCountAtStart = recordingStopCount;
     const bumped = bumpAttempt("recordingAttempt", "bump recordingAttempt");
     const attemptReadAtStart = bumped.attempt === undefined ? tryReadProp(AppState, "recordingAttempt") : null;
-    const isSameTake = () =>
+    const hasScalarOwnership = () =>
         recordingTakeToken === takeTokenAtStart &&
         recordingAbandonCount === abandonCountAtStart &&
-        recordingStopCount === stopCountAtStart &&
+        recordingStopCount === stopCountAtStart;
+    const isSameTake = () =>
+        hasScalarOwnership() &&
         !isAttemptRecordSuperseded("recordingAttempt", bumped) &&
         (!attemptReadAtStart ||
             !attemptReadAtStart.ok ||
-            readProp(AppState, "recordingAttempt", attemptReadAtStart.value) === attemptReadAtStart.value);
+            readProp(AppState, "recordingAttempt", attemptReadAtStart.value) === attemptReadAtStart.value) &&
+        hasScalarOwnership();
     if (!isSameTake()) return;
     writeAppStateWithFallback("isRecording", false, "clear isRecording");
     if (!isSameTake()) return;
@@ -8190,12 +8251,15 @@ function resetRecordButton() {
     const takeTokenAtStart = recordingTakeToken;
     const abandonCountAtStart = recordingAbandonCount;
     const recordingRecord = snapshotAttempt("recordingAttempt");
-    const isStillOwned = () =>
+    const hasScalarOwnership = () =>
         recordButtonUiGeneration === uiGen &&
         modalStateChangeCount === modalGenAtStart &&
         recordingTakeToken === takeTokenAtStart &&
-        recordingAbandonCount === abandonCountAtStart &&
-        !isAttemptRecordSuperseded("recordingAttempt", recordingRecord);
+        recordingAbandonCount === abandonCountAtStart;
+    const isStillOwned = () =>
+        hasScalarOwnership() &&
+        !isAttemptRecordSuperseded("recordingAttempt", recordingRecord) &&
+        hasScalarOwnership();
     if (!isStillOwned()) return;
     runCleanupStep("enable recordButton", () => setOwnedDisabled(AppUI, "recordButton", false, isStillOwned));
     if (!isStillOwned()) return;
@@ -8252,13 +8316,16 @@ function closeModal() {
         AppStateAttemptLastBumped.recordingAttempt.count === expectedAttemptCount
             ? AppStateAttemptLastBumped.recordingAttempt
             : { count: expectedAttemptCount, attempt: undefined };
-    return (
+    const hasPostAbandonScalars = () =>
         modalStateChangeCount === expectedModalGen &&
         modalOpenAttemptCount === modalOpenAtStart &&
         showModalGeneration === dialogGenAtStart &&
         recordingTakeToken === takeTokenAtStart &&
-        recordingAbandonCount === abandonCountAtStart + 1 &&
-        !isAttemptRecordSuperseded("recordingAttempt", expectedRecord)
+        recordingAbandonCount === abandonCountAtStart + 1;
+    return (
+        hasPostAbandonScalars() &&
+        !isAttemptRecordSuperseded("recordingAttempt", expectedRecord) &&
+        hasPostAbandonScalars()
     );
 }
 
@@ -8361,14 +8428,18 @@ async function handleRecordClick() {
         let attemptCount = 0;
         let hasAttempt = false;
         let abandonCountAtStart = recordingAbandonCount;
-        const isTakeSuperseded = () =>
+        const isTakeScalarSuperseded = () =>
             cancelled ||
             recordingAbandonCount !== abandonCountAtStart ||
-            (takeToken !== 0 && !isCurrentTake()) ||
+            (takeToken !== 0 && !isCurrentTake());
+        const isTakeSuperseded = () =>
+            isTakeScalarSuperseded() ||
             (modalWasOpen && !isModalOpen()) ||
+            isTakeScalarSuperseded() ||
             (hasAttempt
                 ? isAttemptSuperseded("recordingAttempt", attempt, attemptCount)
-                : AppStateAttemptCounts.recordingAttempt !== expectedAttemptCount);
+                : AppStateAttemptCounts.recordingAttempt !== expectedAttemptCount) ||
+            isTakeScalarSuperseded();
         const clearOwnedRecordingFields = () => {
             if (cancelRecordingAttempted) {
                 clearOwnedAppStateField("cancelRecording", cancel, isCurrentTake);
@@ -8536,10 +8607,12 @@ async function handleRecordClick() {
                 // Closing the dialog while the take is stopping or processing
                 // abandons it, and the dialog may since hold a newer recording,
                 // which the closeModal()/resetRecordButton() below would stop or overwrite.
+                const hasAbandonedScalar = () =>
+                    cancelled || recordingAbandonCount !== abandonCountAtStart;
                 const abandoned = () =>
-                    cancelled ||
-                    recordingAbandonCount !== abandonCountAtStart ||
-                    isAttemptSuperseded("recordingAttempt", attempt, attemptCount);
+                    hasAbandonedScalar() ||
+                    isAttemptSuperseded("recordingAttempt", attempt, attemptCount) ||
+                    hasAbandonedScalar();
                 if (abandoned()) {
                     chunks.length = 0;
                     return;
@@ -8626,17 +8699,24 @@ async function handleRecordClick() {
                         voiceBump && voiceBump.count === expectedVoiceCount
                             ? voiceBump
                             : { count: expectedVoiceCount, attempt: undefined };
-                    const isVoiceSelectionOwned = () =>
+                    const hasVoiceSelectionScalars = () =>
                         addBrandedVoiceGeneration === expectedAddGen &&
                         lastSelectedBrandedVoiceGen === expectedAddGen &&
-                        brandedVoiceSelectionGeneration === selectionGenBeforeAdd + 1 &&
-                        !isAttemptRecordSuperseded("voiceAttempt", postVoiceRecord);
+                        brandedVoiceSelectionGeneration === selectionGenBeforeAdd + 1;
+                    const isVoiceSelectionOwned = () =>
+                        hasVoiceSelectionScalars() &&
+                        !isAttemptRecordSuperseded("voiceAttempt", postVoiceRecord) &&
+                        hasVoiceSelectionScalars();
+                    const isPostAddModalOwned = () =>
+                        modalStateChangeCount === modalGenBeforeAdd &&
+                        modalOpenAttemptCount === modalOpenBeforeAdd &&
+                        showModalGeneration === dialogGenBeforeAdd;
                     if (
                         abandoned() ||
-                        modalStateChangeCount !== modalGenBeforeAdd ||
-                        modalOpenAttemptCount !== modalOpenBeforeAdd ||
-                        showModalGeneration !== dialogGenBeforeAdd ||
-                        !isVoiceSelectionOwned()
+                        !isPostAddModalOwned() ||
+                        !isVoiceSelectionOwned() ||
+                        !isPostAddModalOwned() ||
+                        hasAbandonedScalar()
                     ) {
                         return;
                     }
@@ -8776,14 +8856,18 @@ async function handleRecordClick() {
                 clearLimitTimer();
                 clearOwnedRecordingFields();
             }
-            const isCatchFallbackSuperseded = () =>
+            const isCatchFallbackScalarSuperseded = () =>
                 recordingAbandonCount !== abandonCountAtStart ||
                 (takeToken !== 0 && !isCurrentTake()) ||
-                (modalWasOpen && !isModalOpen()) ||
                 AppStateAttemptCounts.recordingAttempt !== (hasAttempt ? attemptCount : expectedAttemptCount);
+            const isCatchFallbackSuperseded = () =>
+                isCatchFallbackScalarSuperseded() ||
+                (modalWasOpen && !isModalOpen()) ||
+                isCatchFallbackScalarSuperseded();
             const superseded =
                 isCatchFallbackSuperseded() ||
-                (hasAttempt && isAttemptSuperseded("recordingAttempt", attempt, attemptCount));
+                (hasAttempt && isAttemptSuperseded("recordingAttempt", attempt, attemptCount)) ||
+                isCatchFallbackScalarSuperseded();
             const modalGenBeforeReset = modalStateChangeCount;
             const modalOpenBeforeReset = modalOpenAttemptCount;
             const dialogGenBeforeReset = showModalGeneration;
@@ -8793,6 +8877,7 @@ async function handleRecordClick() {
                     (recorderStarted
                         ? isAttemptSuperseded("recordingAttempt", attempt, attemptCount)
                         : isAttemptDataValueSuperseded("recordingAttempt", attempt))) ||
+                isCatchFallbackScalarSuperseded() ||
                 modalStateChangeCount !== modalGenBeforeReset ||
                 modalOpenAttemptCount !== modalOpenBeforeReset ||
                 showModalGeneration !== dialogGenBeforeReset;
@@ -9026,12 +9111,15 @@ function showRecordingProcessing(skipClearIsRecording = false) {
     const takeTokenAtStart = recordingTakeToken;
     const abandonCountAtStart = recordingAbandonCount;
     const recordingRecord = snapshotAttempt("recordingAttempt");
-    const isStillOwned = () =>
+    const hasScalarOwnership = () =>
         recordButtonUiGeneration === uiGen &&
         modalStateChangeCount === modalGenAtStart &&
         recordingTakeToken === takeTokenAtStart &&
-        recordingAbandonCount === abandonCountAtStart &&
-        !isAttemptRecordSuperseded("recordingAttempt", recordingRecord);
+        recordingAbandonCount === abandonCountAtStart;
+    const isStillOwned = () =>
+        hasScalarOwnership() &&
+        !isAttemptRecordSuperseded("recordingAttempt", recordingRecord) &&
+        hasScalarOwnership();
     if (!isStillOwned()) return;
     if (!skipClearIsRecording) {
         writeAppStateWithFallback("isRecording", false, "clear isRecording");
