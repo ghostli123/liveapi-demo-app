@@ -207,6 +207,17 @@ function loadApp(globals = {}, { radios = [] } = {}) {
         "isWebRtcTransport",
         "webRtcManagerIfActive",
         "clearOwnedAppStateField",
+        "AppStateFallback",
+        "setAppState",
+        "writeAppStateWithFallback",
+        "readAppStateWithFallback",
+        "runCleanupStep",
+        "syncTransportForEnvironment",
+        "setMediaButtonsEnabled",
+        "resetSessionResources",
+        "stopAudioInput",
+        "resetRecordButton",
+        "showRecordingProcessing",
         "sendFramesIfWebSocket",
         "endAudioStream",
         "globalThis",
@@ -50237,5 +50248,341 @@ test("handleRecordClick() suppresses stale catch logs and re-checks recordingSto
             "",
             "handleRecordClick stop branch: suppressed stale <10 s modal"
         );
+    }
+});
+
+test("setAppState() and writeAppStateWithFallback() preserve re-entrant fallback writes and suppress stale catch logs", () => {
+    // 1. selectBrandedVoice(): throwing customVoiceBase64 setter that re-entrantly selects
+    //    a newer voice must neither overwrite AppStateFallback with the stale voice nor log a stale error.
+    {
+        const errors = [];
+        const { context } = loadApp({
+            console: { log() {}, warn() {}, error: (...a) => errors.push(a.join(" ")) },
+        });
+        context.BrandedVoices.set("v1", "OLD_VOICE");
+        context.BrandedVoices.set("v2", "NEW_VOICE");
+        let backing = "";
+        let nested = false;
+        Object.defineProperty(context.AppState, "customVoiceBase64", {
+            configurable: true,
+            get: () => backing,
+            set(v) {
+                if (!nested && v === "OLD_VOICE") {
+                    nested = true;
+                    context.selectBrandedVoice("v2");
+                    throw new Error("superseded voice write boom");
+                }
+                backing = v;
+            },
+        });
+        context.selectBrandedVoice("v1");
+        assert.equal(nested, true);
+        assert.equal(context.readAppStateWithFallback("customVoiceBase64", ""), "NEW_VOICE");
+        assert.equal(context.AppStateFallback.customVoiceBase64.active, false);
+        assert.deepEqual(errors, [], "superseded voice write must suppress stale error log");
+    }
+
+    // 2. selectBrandedVoice(): throwing setter that supersedes voiceAttempt without writing
+    //    customVoiceBase64 still suppresses stale error log and stale fallback write via isStillOwned.
+    {
+        const errors = [];
+        const { context } = loadApp({
+            console: { log() {}, warn() {}, error: (...a) => errors.push(a.join(" ")) },
+        });
+        context.BrandedVoices.set("v1", "OLD_VOICE");
+        let backing = "EXISTING";
+        Object.defineProperty(context.AppState, "customVoiceBase64", {
+            configurable: true,
+            get: () => backing,
+            set() {
+                context.AppState.voiceAttempt += 1;
+                throw new Error("superseded by voiceAttempt bump");
+            },
+        });
+        context.selectBrandedVoice("v1");
+        assert.equal(context.readAppStateWithFallback("customVoiceBase64", ""), "EXISTING");
+        assert.equal(context.AppStateFallback.customVoiceBase64.active, false);
+        assert.deepEqual(errors, [], "voiceAttempt supersession must suppress stale error and fallback");
+    }
+
+    // 3. Direct writeAppStateWithFallback() without isStillOwned: a throwing outer setter that
+    //    re-entrantly triggers an inner fallback write preserves the inner fallback value and suppresses outer log.
+    {
+        const errors = [];
+        const { context } = loadApp({
+            console: { log() {}, warn() {}, error: (...a) => errors.push(a.join(" ")) },
+        });
+        let nested = false;
+        Object.defineProperty(context.AppState, "preferredTransport", {
+            configurable: true,
+            get: () => "old",
+            set(v) {
+                if (!nested && v === "outer-val") {
+                    nested = true;
+                    context.writeAppStateWithFallback("preferredTransport", "inner-val", "inner write");
+                    throw new Error("outer write boom");
+                }
+                throw new Error("inner write boom");
+            },
+        });
+        const ok = context.writeAppStateWithFallback("preferredTransport", "outer-val", "outer write");
+        assert.equal(ok, false);
+        assert.equal(context.AppStateFallback.preferredTransport.active, true);
+        assert.equal(context.readAppStateWithFallback("preferredTransport", ""), "inner-val");
+        assert.equal(errors.length, 1, "only inner write error should be logged");
+        assert.match(errors[0], /Cleanup step failed \(inner write\):/);
+    }
+
+    // 4. setAppState(): when the setter re-entrantly writes a newer value into AppStateFallback
+    //    and then returns, the outer setAppState() must not clear AppStateFallback[key].active.
+    //    A later non-re-entrant setAppState() still clears the fallback cleanly.
+    {
+        const errors = [];
+        const { context } = loadApp({
+            console: { log() {}, warn() {}, error: (...a) => errors.push(a.join(" ")) },
+        });
+        let backing = "old";
+        let nested = false;
+        let allowWrites = false;
+        Object.defineProperty(context.AppState, "preferredTransport", {
+            configurable: true,
+            get: () => backing,
+            set(v) {
+                if (allowWrites) {
+                    backing = v;
+                    return;
+                }
+                if (!nested && v === "old") {
+                    nested = true;
+                    context.writeAppStateWithFallback("preferredTransport", "websocket", "inner fallback");
+                    return;
+                }
+                throw new Error("inner frozen write");
+            },
+        });
+        context.setAppState("preferredTransport", "old");
+        assert.equal(nested, true);
+        assert.equal(context.AppStateFallback.preferredTransport.active, true);
+        assert.equal(context.readAppStateWithFallback("preferredTransport", ""), "websocket");
+        assert.equal(errors.length, 1);
+
+        allowWrites = true;
+        context.setAppState("preferredTransport", "webrtc");
+        assert.equal(context.AppStateFallback.preferredTransport.active, false);
+        assert.equal(context.readAppStateWithFallback("preferredTransport", ""), "webrtc");
+    }
+
+    // 5. Owned callers (useStockAvatar, removeFunctionDeclarations, syncTransportForEnvironment)
+    //    suppress stale fallback writes and error logs when throwing AppState setters supersede them,
+    //    while non-superseded throws still populate fallback and log once.
+    {
+        const errors = [];
+        const { context } = loadApp({
+            console: { log() {}, warn() {}, error: (...a) => errors.push(a.join(" ")) },
+        });
+        let avatarNested = false;
+        let avatarVal = { image: "CURRENT", mimeType: "image/png" };
+        Object.defineProperty(context.AppState, "customAvatar", {
+            configurable: true,
+            get: () => avatarVal,
+            set() {
+                if (!avatarNested) {
+                    avatarNested = true;
+                    context.AppState.avatarAttempt += 1;
+                    throw new Error("superseded stock avatar boom");
+                }
+                throw new Error("owned stock avatar boom");
+            },
+        });
+        context.useStockAvatar();
+        assert.equal(context.AppStateFallback.customAvatar.active, false);
+        assert.equal(context.readAppStateWithFallback("customAvatar", { image: "", mimeType: "image/png" }).image, "CURRENT");
+        assert.equal(errors.length, 0);
+
+        context.useStockAvatar();
+        assert.equal(context.AppStateFallback.customAvatar.active, true);
+        assert.equal(context.readAppStateWithFallback("customAvatar", { image: "x", mimeType: "image/png" }).image, "");
+        assert.equal(errors.length, 1);
+        assert.match(errors[0], /Cleanup step failed \(clear customAvatar\):/);
+    }
+});
+
+test("syncTransportForEnvironment(), setMediaButtonsEnabled(), and runCleanupStep() suppress stale catch logs on supersession", () => {
+    // 1. syncTransportForEnvironment(): suppresses stale catch log when throwing setter supersedes it,
+    //    and still logs when a throwing setter does not supersede it.
+    {
+        const errors = [];
+        let mode = "supersede";
+        let nested = false;
+        const { context, element } = loadApp({
+            console: { log() {}, warn() {}, error: (...a) => errors.push(a.join(" ")) },
+        });
+        const transportEl = element("transportMode");
+        Object.defineProperty(transportEl, "value", {
+            configurable: true,
+            get: () => "webrtc",
+            set() {
+                if (mode === "supersede" && !nested) {
+                    nested = true;
+                    context.syncTransportForEnvironment("prod-us-rep");
+                    throw new Error("superseded sync boom");
+                }
+                if (mode === "owned") {
+                    throw new Error("owned sync boom");
+                }
+            },
+        });
+        context.syncTransportForEnvironment("prod");
+        assert.equal(nested, true);
+        assert.deepEqual(errors, [], "superseded syncTransportForEnvironment must not log stale error");
+
+        mode = "owned";
+        context.syncTransportForEnvironment("prod");
+        assert.equal(errors.length, 1);
+        assert.match(errors[0], /Failed to sync transport mode:/);
+    }
+
+    // 2. setMediaButtonsEnabled(): suppresses stale catch log when throwing disabled setter supersedes it,
+    //    and still logs when a throwing setter does not supersede it.
+    {
+        const errors = [];
+        let mode = "supersede";
+        let nested = false;
+        const { context, element } = loadApp({
+            console: { log() {}, warn() {}, error: (...a) => errors.push(a.join(" ")) },
+        });
+        const iconBtn = {};
+        Object.defineProperty(iconBtn, "disabled", {
+            configurable: true,
+            set() {
+                if (mode === "supersede" && !nested) {
+                    nested = true;
+                    context.setMediaButtonsEnabled(false);
+                    throw new Error("superseded media button boom");
+                }
+                if (mode === "owned") {
+                    throw new Error("owned media button boom");
+                }
+            },
+        });
+        element("micOffBtn").querySelector = () => iconBtn;
+        context.setMediaButtonsEnabled(true);
+        assert.equal(nested, true);
+        assert.deepEqual(errors, [], "superseded setMediaButtonsEnabled must not log stale error");
+
+        mode = "owned";
+        context.setMediaButtonsEnabled(true);
+        assert.equal(errors.length, 1);
+        assert.match(errors[0], /Failed to update media button micOffBtn:/);
+    }
+
+    // 3. runCleanupStep() in resetSessionResources(), endSession(), stopAudioInput(),
+    //    resetRecordButton(), showRecordingProcessing(), and clearOwnedAppStateField():
+    //    suppresses stale Cleanup step failed logs when the throwing step supersedes ownership,
+    //    while preserving logs for non-superseded throws.
+    {
+        // 3a. resetSessionResources() + stopAudioInput(): throwing disconnectMicrophone calls endSession().
+        const errors = [];
+        let nested = false;
+        const { context } = loadApp({
+            console: { log() {}, warn() {}, error: (...a) => errors.push(a.join(" ")) },
+        });
+        context.AppState.liveAudioInputManager = {
+            disconnectMicrophone() {
+                if (!nested) {
+                    nested = true;
+                    context.endSession();
+                    throw new Error("superseded stopAudioInput boom");
+                }
+            },
+        };
+        context.resetSessionResources();
+        assert.equal(nested, true);
+        assert.deepEqual(errors, [], "superseded resetSessionResources/stopAudioInput must suppress stale error");
+
+        // Non-superseded throw still logs once.
+        context.AppState.liveAudioInputManager = {
+            disconnectMicrophone() {
+                throw new Error("owned stopAudioInput boom");
+            },
+        };
+        context.stopAudioInput();
+        assert.equal(errors.length, 1);
+        assert.match(errors[0], /Cleanup step failed \(liveAudioInputManager\.disconnectMicrophone\):/);
+    }
+
+    {
+        // 3b. endSession(): throwing api.disconnect re-entrantly invokes endSession().
+        const errors = [];
+        let nested = false;
+        const { context } = loadApp({
+            console: { log() {}, warn() {}, error: (...a) => errors.push(a.join(" ")) },
+        });
+        context.AppState.geminiLiveApi = {
+            disconnect() {
+                if (!nested) {
+                    nested = true;
+                    context.endSession();
+                    throw new Error("superseded disconnect boom");
+                }
+            },
+        };
+        context.endSession();
+        assert.equal(nested, true);
+        assert.deepEqual(errors, [], "superseded endSession step must suppress stale error");
+    }
+
+    {
+        // 3c. resetRecordButton() and showRecordingProcessing(): throwing UI step supersedes take UI.
+        const errors = [];
+        let nestedReset = false;
+        let nestedProc = false;
+        const { context, element } = loadApp({
+            console: { log() {}, warn() {}, error: (...a) => errors.push(a.join(" ")) },
+        });
+        const origSetButton = context.AppUI.setButtonWithIcon;
+        context.AppUI.setButtonWithIcon = function (id, icon, text, isOwned) {
+            if (text === "Record reference voice" && !nestedReset) {
+                nestedReset = true;
+                context.showRecordingProcessing();
+                throw new Error("superseded resetRecordButton boom");
+            }
+            if (text === "Processing..." && !nestedProc) {
+                nestedProc = true;
+                context.resetRecordButton();
+                throw new Error("superseded showRecordingProcessing boom");
+            }
+            return origSetButton.call(this, id, icon, text, isOwned);
+        };
+        element("recordButton").disabled = false;
+        context.resetRecordButton();
+        assert.equal(nestedReset, true);
+        assert.equal(nestedProc, true);
+        assert.deepEqual(
+            errors,
+            [],
+            "superseded resetRecordButton/showRecordingProcessing steps must suppress stale error"
+        );
+    }
+
+    {
+        // 3d. clearOwnedAppStateField(): throwing setter that supersedes predicate suppresses stale error.
+        const errors = [];
+        const { context } = loadApp({
+            console: { log() {}, warn() {}, error: (...a) => errors.push(a.join(" ")) },
+        });
+        const rec = { id: "rec-1" };
+        let owned = true;
+        Object.defineProperty(context.AppState, "mediaRecorder", {
+            configurable: true,
+            get: () => rec,
+            set() {
+                owned = false;
+                throw new Error("superseded clear mediaRecorder boom");
+            },
+        });
+        const cleared = context.clearOwnedAppStateField("mediaRecorder", rec, () => owned);
+        assert.equal(cleared, true);
+        assert.deepEqual(errors, [], "superseded clearOwnedAppStateField setter must suppress stale error");
     }
 });

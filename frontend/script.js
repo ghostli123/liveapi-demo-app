@@ -536,6 +536,21 @@ const AppStateFallback = {
     preferredTransport: { active: false, value: null },
 };
 
+// Monotonic per-key write generations so a superseded outer setAppState() or
+// writeAppStateWithFallback() cannot clear or overwrite a newer re-entrant
+// write's AppStateFallback entry.
+const AppStateWriteGenerations = {
+    turnStarting: 0,
+    isRecording: 0,
+    customVoiceBase64: 0,
+    userTurnActive: 0,
+    wsAudioStreamActive: 0,
+    customAvatar: 0,
+    functionCallDefinition: 0,
+    videoOwner: 0,
+    preferredTransport: 0,
+};
+
 /** @typedef {"micAttempt" | "videoAttempt" | "turnAttempt" | "avatarAttempt" | "voiceAttempt" | "fcAttempt" | "deviceListAttempt" | "recordingAttempt"} AttemptKey */
 
 // Private monotonic counters advanced alongside AppState[key] in nextAttempt()
@@ -580,7 +595,7 @@ function initApplicationManagers() {
                 resumeAttempt === resumeAtStart;
             endSession();
             if (!isSameEnd()) return;
-            runCleanupStep("report error in chat", () => newErrorMessage(message));
+            runCleanupStep("report error in chat", () => newErrorMessage(message), isSameEnd);
             if (
                 !isSameEnd() ||
                 modalOpenAttemptCount !== modalOpenAtStart ||
@@ -603,7 +618,7 @@ function initApplicationManagers() {
                 resumeAttempt === resumeAtStart;
             endSession();
             if (!isSameEnd()) return;
-            runCleanupStep("report idle timeout in chat", () => newSystemMessage(message));
+            runCleanupStep("report idle timeout in chat", () => newSystemMessage(message), isSameEnd);
             if (
                 !isSameEnd() ||
                 modalOpenAttemptCount !== modalOpenAtStart ||
@@ -625,17 +640,23 @@ function initApplicationManagers() {
             const initMediaSource = readProp(videoOutput, "initMediaSource");
             if (!isSameSession()) return;
             if (videoOutput && typeof initMediaSource === "function") {
-                runCleanupStep("initMediaSource on transport fallback", () => {
-                    initMediaSource.call(videoOutput);
-                });
+                runCleanupStep(
+                    "initMediaSource on transport fallback",
+                    () => {
+                        initMediaSource.call(videoOutput);
+                    },
+                    isSameSession
+                );
             }
             if (!isSameSession()) return;
             setOwnedText(AppUI, "active-transport", "WebSocket", isSameSession);
             if (!isSameSession()) return;
             setOwnedText(AppUI, "webrtc-state", "n/a", isSameSession);
             if (!isSameSession()) return;
-            runCleanupStep("report transport fallback in chat", () =>
-                newSystemMessage("This endpoint didn't accept WebRTC, so media uses the WebSocket.")
+            runCleanupStep(
+                "report transport fallback in chat",
+                () => newSystemMessage("This endpoint didn't accept WebRTC, so media uses the WebSocket."),
+                isSameSession
             );
             if (!isSameSession()) return;
             // On a resume, input that was on went over the peer connection, which
@@ -653,9 +674,13 @@ function initApplicationManagers() {
             const startVideoFrames = readProp(videoManager, "startSendingFrames");
             if (!isSameSession()) return;
             if (videoManager && typeof startVideoFrames === "function") {
-                runCleanupStep("startSendingFrames(camera) on transport fallback", () => {
-                    startVideoFrames.call(videoManager);
-                });
+                runCleanupStep(
+                    "startSendingFrames(camera) on transport fallback",
+                    () => {
+                        startVideoFrames.call(videoManager);
+                    },
+                    isSameSession
+                );
             }
             if (!isSameSession()) return;
             const screenManager = /** @type {LiveScreenManager | null | undefined} */ (
@@ -665,18 +690,25 @@ function initApplicationManagers() {
             const startScreenFrames = readProp(screenManager, "startSendingFrames");
             if (!isSameSession()) return;
             if (screenManager && typeof startScreenFrames === "function") {
-                runCleanupStep("startSendingFrames(screen) on transport fallback", () => {
-                    startScreenFrames.call(screenManager);
-                });
+                runCleanupStep(
+                    "startSendingFrames(screen) on transport fallback",
+                    () => {
+                        startScreenFrames.call(screenManager);
+                    },
+                    isSameSession
+                );
             }
         };
         api.onReconnectNeeded = () => {
             const sessionAtStart = endSessionCount;
             const resumeAtStart = resumeAttempt;
-            runCleanupStep("report reconnect in chat", () =>
-                newSystemMessage("The server restarted. Resuming the session...")
+            const isSameSession = () => endSessionCount === sessionAtStart && resumeAttempt === resumeAtStart;
+            runCleanupStep(
+                "report reconnect in chat",
+                () => newSystemMessage("The server restarted. Resuming the session..."),
+                isSameSession
             );
-            if (endSessionCount !== sessionAtStart || resumeAttempt !== resumeAtStart) return;
+            if (!isSameSession()) return;
             handleSessionResumptionReconnect();
         };
     }
@@ -702,9 +734,13 @@ function initApplicationManagers() {
             if (!isSameSession() || !currentApi) return;
             const noteActivity = readProp(currentApi, "noteActivity");
             if (isSameSession() && typeof noteActivity === "function") {
-                runCleanupStep("note page activity", () => {
-                    noteActivity.call(currentApi);
-                });
+                runCleanupStep(
+                    "note page activity",
+                    () => {
+                        noteActivity.call(currentApi);
+                    },
+                    isSameSession
+                );
             }
         };
         for (const type of ["pointerdown", "keydown", "wheel"]) {
@@ -739,7 +775,7 @@ function initApplicationManagers() {
                 connectAttempt === connectAtStart &&
                 resumeAttempt === resumeAtStart;
             if (AppUI.isHidden("disconnected") && isSameSession()) {
-                runCleanupStep("report audio player error in chat", () => newErrorMessage(message));
+                runCleanupStep("report audio player error in chat", () => newErrorMessage(message), isSameSession);
             }
         };
     }
@@ -795,13 +831,17 @@ function initApplicationManagers() {
             const sendAudioMessage = readProp(currentApi, "sendAudioMessage");
             if (!isStillOwned() || typeof sendAudioMessage !== "function") return;
             let sent = false;
-            runCleanupStep("send audio chunk", () => {
-                sent = Boolean(sendAudioMessage.call(currentApi, audioData));
-            });
+            runCleanupStep(
+                "send audio chunk",
+                () => {
+                    sent = Boolean(sendAudioMessage.call(currentApi, audioData));
+                },
+                isStillOwned
+            );
             if (!sent || !isStillOwned()) return;
             if (!readProp(currentApi, "isSetupComplete") || !isStillOwned()) return;
             if (isWebRtcTransport(currentApi) || !isStillOwned()) return;
-            writeAppStateWithFallback("wsAudioStreamActive", true, "set wsAudioStreamActive");
+            writeAppStateWithFallback("wsAudioStreamActive", true, "set wsAudioStreamActive", isStillOwned);
         };
         liveAudioInputManager.onMicrophoneEnded = () => microphoneEnded();
         liveAudioInputManager.onMicrophoneFailed = () => microphoneEnded(MIC_FAILED_MESSAGE);
@@ -840,9 +880,13 @@ function initApplicationManagers() {
         if (!isStillOwned() || !currentApi) return;
         const sendImageMessage = readProp(currentApi, "sendImageMessage");
         if (!isStillOwned() || typeof sendImageMessage !== "function") return;
-        runCleanupStep(label, () => {
-            sendImageMessage.call(currentApi, b64Image);
-        });
+        runCleanupStep(
+            label,
+            () => {
+                sendImageMessage.call(currentApi, b64Image);
+            },
+            isStillOwned
+        );
     };
 
     if (liveVideoManager) {
@@ -859,7 +903,15 @@ function initApplicationManagers() {
                 connectAttempt === connectAtStart &&
                 resumeAttempt === resumeAtStart &&
                 stopVideoTrackCallCount === expectedStopToken;
-            runCleanupStep("stopSendingVideoTrack", () => stopSendingVideoTrack(track, "camera"));
+            runCleanupStep(
+                "stopSendingVideoTrack",
+                () => stopSendingVideoTrack(track, "camera"),
+                () =>
+                    endSessionCount === sessionAtStart &&
+                    connectAttempt === connectAtStart &&
+                    resumeAttempt === resumeAtStart &&
+                    stopVideoTrackCallCount <= expectedStopToken
+            );
             const stopOwnership = lastStopVideoTrackOwnership;
             if (
                 !hasStopScalarOwnership() ||
@@ -871,7 +923,11 @@ function initApplicationManagers() {
                 return;
             }
             const videoRecord = stopOwnership.videoRecord;
-            runCleanupStep("showCameraState", () => showCameraState(false));
+            const isStopOwned = () =>
+                hasStopScalarOwnership() &&
+                !isAttemptRecordSuperseded("videoAttempt", videoRecord) &&
+                hasStopScalarOwnership();
+            runCleanupStep("showCameraState", () => showCameraState(false), isStopOwned);
             if (
                 !hasStopScalarOwnership() ||
                 isAttemptRecordSuperseded("videoAttempt", videoRecord) ||
@@ -1238,7 +1294,12 @@ async function restoreSettings() {
                 typeof preferred === "string" && offersValue(transportSelect, preferred, isStillOwned);
             if (!isStillOwned()) return;
             const nextPreferred = hasPreferred ? preferred : currentTransport;
-            writeAppStateWithFallback("preferredTransport", nextPreferred, 'restore setting "preferredTransport"');
+            writeAppStateWithFallback(
+                "preferredTransport",
+                nextPreferred,
+                'restore setting "preferredTransport"',
+                isStillOwned
+            );
         } catch (error) {
             if (!isStillOwned()) return;
             console.warn('Could not restore setting "preferredTransport":', error);
@@ -1711,15 +1772,15 @@ function initDOMEventListeners() {
             const changeGen = ++transportChangeGeneration;
             const restoreAtStart = restoreSettingsGeneration;
             const syncAtStart = transportSyncGeneration;
+            const isStillOwned = () =>
+                transportChangeGeneration === changeGen &&
+                restoreSettingsGeneration === restoreAtStart &&
+                transportSyncGeneration === syncAtStart;
             const transport = AppUI.getValue("transportMode", "");
-            if (
-                transportChangeGeneration !== changeGen ||
-                restoreSettingsGeneration !== restoreAtStart ||
-                transportSyncGeneration !== syncAtStart
-            ) {
+            if (!isStillOwned()) {
                 return;
             }
-            writeAppStateWithFallback("preferredTransport", transport, "set preferredTransport");
+            writeAppStateWithFallback("preferredTransport", transport, "set preferredTransport", isStillOwned);
         });
     }
 
@@ -1972,7 +2033,12 @@ function syncTransportForEnvironment(envVal) {
             const preferredTransport = readAppStateWithFallback("preferredTransport", null);
             if (!isStillOwned()) return;
             if (!preferredTransport && typeof currentTransport === "string") {
-                writeAppStateWithFallback("preferredTransport", currentTransport, "set preferredTransport");
+                writeAppStateWithFallback(
+                    "preferredTransport",
+                    currentTransport,
+                    "set preferredTransport",
+                    isStillOwned
+                );
                 if (!isStillOwned()) return;
             }
             if (normalizeTransportMode(currentTransport) === "webrtc") {
@@ -1987,6 +2053,7 @@ function syncTransportForEnvironment(envVal) {
             }
         }
     } catch (error) {
+        if (!isStillOwned()) return;
         console.error("Failed to sync transport mode:", error);
     }
 }
@@ -2475,7 +2542,12 @@ function selectBrandedVoice(selectedValue) {
     if (!isStillOwned()) return;
     const voice = selected ? BrandedVoices.get(selected) : "";
     if (!isStillOwned()) return;
-    writeAppStateWithFallback("customVoiceBase64", typeof voice === "string" ? voice : "", "set customVoiceBase64");
+    writeAppStateWithFallback(
+        "customVoiceBase64",
+        typeof voice === "string" ? voice : "",
+        "set customVoiceBase64",
+        isStillOwned
+    );
 }
 
 // --- Custom avatar image ---
@@ -2635,7 +2707,7 @@ function useStockAvatar() {
     const isSuperseded = () => isAttemptRecordSuperseded("avatarAttempt", bumped);
     const isOwned = () => !isSuperseded();
     if (isSuperseded()) return;
-    writeAppStateWithFallback("customAvatar", { image: "", mimeType: "image/png" }, "clear customAvatar");
+    writeAppStateWithFallback("customAvatar", { image: "", mimeType: "image/png" }, "clear customAvatar", isOwned);
     if (isSuperseded()) return;
     setOwnedText(AppUI, "avatarName", "Avatar: Piper (stock)", isOwned);
     if (isSuperseded()) return;
@@ -2886,7 +2958,7 @@ function removeFunctionDeclarations() {
     const isSuperseded = () => isAttemptRecordSuperseded("fcAttempt", bumped);
     const isOwned = () => !isSuperseded();
     if (isSuperseded()) return;
-    writeAppStateWithFallback("functionCallDefinition", null, "clear functionCallDefinition");
+    writeAppStateWithFallback("functionCallDefinition", null, "clear functionCallDefinition", isOwned);
     if (isSuperseded()) return;
     setOwnedText(AppUI, "fcFileName", "", isOwned);
     if (isSuperseded()) return;
@@ -3173,8 +3245,10 @@ function handleReceiveResponse(messageResponse) {
             }
             const endPoint = readTrimmedString(api, "endPoint") || "unknown endpoint";
             if (!isSameSession()) break;
-            runCleanupStep("report setup complete in chat", () =>
-                newSystemMessage(`Setup complete: ${model} on ${endPoint} over ${transport}${session}.`)
+            runCleanupStep(
+                "report setup complete in chat",
+                () => newSystemMessage(`Setup complete: ${model} on ${endPoint} over ${transport}${session}.`),
+                isSameSession
             );
             if (!isSameSession()) break;
             setOwnedText(AppUI, "server-session-id", sessionId || "--", isSameSession);
@@ -3265,8 +3339,10 @@ function handleReceiveResponse(messageResponse) {
                 setModelSpeaking(true);
                 if (!isSameSession()) break;
                 // Model text is exact, unlike transcripts; leave its spacing alone.
-                runCleanupStep("append model text to chat", () =>
-                    appendTranscript("output", textData, { fixSpacing: false })
+                runCleanupStep(
+                    "append model text to chat",
+                    () => appendTranscript("output", textData, { fixSpacing: false }),
+                    isSameSession
                 );
             }
             break;
@@ -3314,26 +3390,34 @@ function handleReceiveResponse(messageResponse) {
             if (!isSameSession()) break;
             switch (action) {
                 case "resume":
-                    runCleanupStep("report go-away resume in chat", () =>
-                        newSystemMessage("Connection expiring. Reconnecting for session resumption...")
+                    runCleanupStep(
+                        "report go-away resume in chat",
+                        () => newSystemMessage("Connection expiring. Reconnecting for session resumption..."),
+                        isSameSession
                     );
                     if (!isSameSession()) break;
                     handleSessionResumptionReconnect();
                     break;
                 case "limited":
-                    runCleanupStep("report go-away limit in chat", () =>
-                        newErrorMessage(
-                            "The server keeps closing connections, so the session won't be resumed " +
-                            "again; it ends when the server closes this connection."
-                        )
+                    runCleanupStep(
+                        "report go-away limit in chat",
+                        () =>
+                            newErrorMessage(
+                                "The server keeps closing connections, so the session won't be resumed " +
+                                "again; it ends when the server closes this connection."
+                            ),
+                        isSameSession
                     );
                     break;
                 default:
-                    runCleanupStep("report go-away notice in chat", () =>
-                        newSystemMessage(
-                            "The server will close this connection soon. Enable session resumption " +
-                            "to continue the conversation on a new connection."
-                        )
+                    runCleanupStep(
+                        "report go-away notice in chat",
+                        () =>
+                            newSystemMessage(
+                                "The server will close this connection soon. Enable session resumption " +
+                                "to continue the conversation on a new connection."
+                            ),
+                        isSameSession
                     );
             }
             break;
@@ -3344,8 +3428,10 @@ function handleReceiveResponse(messageResponse) {
             if (typeof inputText === "string" && inputText) {
                 markUserTurnEnd("speech");
                 if (!isSameSession()) break;
-                runCleanupStep("append input transcript to chat", () =>
-                    appendTranscript("input", inputText)
+                runCleanupStep(
+                    "append input transcript to chat",
+                    () => appendTranscript("input", inputText),
+                    isSameSession
                 );
                 if (!isSameSession()) break;
             }
@@ -3364,8 +3450,10 @@ function handleReceiveResponse(messageResponse) {
                 if (!isSameSession()) break;
                 setModelSpeaking(true);
                 if (!isSameSession()) break;
-                runCleanupStep("append output transcript to chat", () =>
-                    appendTranscript("output", outputText)
+                runCleanupStep(
+                    "append output transcript to chat",
+                    () => appendTranscript("output", outputText),
+                    isSameSession
                 );
                 if (!isSameSession()) break;
             }
@@ -3382,14 +3470,18 @@ function handleReceiveResponse(messageResponse) {
             endModelResponse();
             break;
         case "INTERRUPT":
-            runCleanupStep("liveAudioOutputManager.clear", () => {
-                const audioOutput = AppState.liveAudioOutputManager;
-                if (!isSameSession()) return;
-                const clear = audioOutput ? audioOutput.clear : null;
-                if (isSameSession() && typeof clear === "function") {
-                    clear.call(audioOutput);
-                }
-            });
+            runCleanupStep(
+                "liveAudioOutputManager.clear",
+                () => {
+                    const audioOutput = AppState.liveAudioOutputManager;
+                    if (!isSameSession()) return;
+                    const clear = audioOutput ? audioOutput.clear : null;
+                    if (isSameSession() && typeof clear === "function") {
+                        clear.call(audioOutput);
+                    }
+                },
+                isSameSession
+            );
             if (!isSameSession()) break;
             endModelResponse();
             if (!isSameSession()) break;
@@ -3397,7 +3489,7 @@ function handleReceiveResponse(messageResponse) {
             if (!isSameSession()) break;
             setModelSpeaking(false);
             if (!isSameSession()) break;
-            runCleanupStep("report interruption in chat", () => newSystemMessage("Interrupted."));
+            runCleanupStep("report interruption in chat", () => newSystemMessage("Interrupted."), isSameSession);
             break;
         case "VAD_SIGNAL":
             console.log("VAD signal");
@@ -3903,18 +3995,16 @@ async function handleSessionResumptionReconnect() {
     ) => {
         if (!isSessionUnended()) return;
         endSession();
-        if (
-            endSessionCount !== sessionAtStart + 1 ||
-            connectAttempt !== connectAtStart ||
-            attempt !== resumeAttempt
-        ) {
+        const isPostEndOwned = () =>
+            endSessionCount === sessionAtStart + 1 &&
+            connectAttempt === connectAtStart &&
+            attempt === resumeAttempt;
+        if (!isPostEndOwned()) {
             return;
         }
-        runCleanupStep("report resume error in chat", () => newErrorMessage(message));
+        runCleanupStep("report resume error in chat", () => newErrorMessage(message), isPostEndOwned);
         if (
-            endSessionCount !== sessionAtStart + 1 ||
-            connectAttempt !== connectAtStart ||
-            attempt !== resumeAttempt ||
+            !isPostEndOwned() ||
             modalOpenAttemptCount !== modalOpenBefore ||
             showModalGeneration !== dialogGenBefore
         ) {
@@ -3944,7 +4034,7 @@ async function handleSessionResumptionReconnect() {
         cancelTurnStart(); // A "Start speaking" waiting on the mic belongs to the old connection.
         if (!isSessionUnended()) return;
         // The new connection has no audio stream yet.
-        writeAppStateWithFallback("wsAudioStreamActive", false, "clear wsAudioStreamActive");
+        writeAppStateWithFallback("wsAudioStreamActive", false, "clear wsAudioStreamActive", isSessionUnended);
         if (!isSessionUnended()) return;
         showHearingUser(false); // Nor the speech: its ACTIVITY_END won't come.
         if (!isSessionUnended()) return;
@@ -4103,8 +4193,10 @@ function cancelFunctionCalls(ids) {
         }
     }
     if (!isSameSession()) return;
-    runCleanupStep("report cancelled function calls in chat", () =>
-        newSystemMessage("Function calls cancelled: " + validIds.join(", "))
+    runCleanupStep(
+        "report cancelled function calls in chat",
+        () => newSystemMessage("Function calls cancelled: " + validIds.join(", ")),
+        isSameSession
     );
 }
 
@@ -4247,8 +4339,10 @@ async function simulateFunctionResponse(funcCall, sessionId, webSocket, call) {
             return null;
         }
         if (sameSession) {
-            runCleanupStep("report function error in chat", () =>
-                newErrorMessage(`Function ${funcName} failed: ${message}`)
+            runCleanupStep(
+                "report function error in chat",
+                () => newErrorMessage(`Function ${funcName} failed: ${message}`),
+                () => !readCancelState(activeSignal).cancelled
             );
             if (readCancelState(activeSignal).cancelled) {
                 return null;
@@ -4340,8 +4434,10 @@ async function handleFunctionCallRequest(functionCalls) {
                 argsText = "{}";
             }
             if (!isBatchActive()) break;
-            runCleanupStep("report function call in chat", () =>
-                newSystemMessage(`Function call: ${funcCall.name}(${argsText})`)
+            runCleanupStep(
+                "report function call in chat",
+                () => newSystemMessage(`Function call: ${funcCall.name}(${argsText})`),
+                isBatchActive
             );
             if (!isBatchActive()) break;
             /** @type {AbortController | null} */
@@ -4405,8 +4501,10 @@ async function handleFunctionCallRequest(functionCalls) {
                 console.error(`Simulating ${funcCall.name} failed:`, calls[i].controllerError);
                 if (!isBatchActive()) break;
                 if (calls[i].cancelled) continue;
-                runCleanupStep("report function error in chat", () =>
-                    newErrorMessage(`Function ${funcCall.name} failed: ${message}`)
+                runCleanupStep(
+                    "report function error in chat",
+                    () => newErrorMessage(`Function ${funcCall.name} failed: ${message}`),
+                    () => isBatchActive() && !calls[i].cancelled
                 );
                 if (!isBatchActive()) break;
                 if (calls[i].cancelled) continue;
@@ -4458,11 +4556,14 @@ async function handleFunctionCallRequest(functionCalls) {
         if (!disconnected && !allCancelled) {
             console.warn("Dropping responses to calls from a previous connection.");
             if (AppUI.isHidden("disconnected") && endSessionCount === endCount) {
-                runCleanupStep("report dropped function calls in chat", () =>
-                    newSystemMessage(
-                        "The connection was replaced while function calls were running, so their " +
-                        "results weren't sent. Ask again if the model is waiting for them."
-                    )
+                runCleanupStep(
+                    "report dropped function calls in chat",
+                    () =>
+                        newSystemMessage(
+                            "The connection was replaced while function calls were running, so their " +
+                            "results weren't sent. Ask again if the model is waiting for them."
+                        ),
+                    () => endSessionCount === endCount
                 );
             }
         }
@@ -5015,7 +5116,7 @@ function newUserMessage() {
     if (!isSameSession()) return;
     closeTranscriptLine("output");
     if (!isSameSession()) return;
-    runCleanupStep("add user message to chat", () => addMessageToChat("You: " + val, "user"));
+    runCleanupStep("add user message to chat", () => addMessageToChat("You: " + val, "user"), isSameSession);
     if (!isSameSession()) return;
     markUserTurnEnd("text", { force: true });
     if (!isSameSession()) return;
@@ -5140,6 +5241,7 @@ async function startAudioInput() {
             ? isAttemptSuperseded("micAttempt", attempt, attemptCount)
             : AppStateAttemptCounts.micAttempt !== initialMicCount + 1) ||
         endSessionCount !== sessionAtStart;
+    const isOwned = () => !isSuperseded();
     const stopOwnedMic = () => {
         const expectedMicCount = AppStateAttemptCounts.micAttempt + 1;
         stopAudioInput();
@@ -5170,7 +5272,7 @@ async function startAudioInput() {
             if (!isStale()) {
                 const isPostStopOwned = stopOwnedMic();
                 if (isPostStopOwned()) {
-                    runCleanupStep("showMicState", () => showMicState(false));
+                    runCleanupStep("showMicState", () => showMicState(false), isPostStopOwned);
                 }
             }
             return false;
@@ -5206,15 +5308,19 @@ async function startAudioInput() {
             if (isStale()) return false;
             if (preProcessor && readProp(initialApi, "isSetupComplete")) {
                 if (isStale()) return false;
-                writeAppStateWithFallback("wsAudioStreamActive", true, "set wsAudioStreamActive");
+                writeAppStateWithFallback("wsAudioStreamActive", true, "set wsAudioStreamActive", isOwned);
             }
             if (isStale()) return false;
-            runCleanupStep("startAudioInput recordChunk", () => {
-                const recordChunk = currentAudioInput.recordChunk;
-                if (!isStale() && typeof recordChunk === "function") {
-                    recordChunk.call(currentAudioInput);
-                }
-            });
+            runCleanupStep(
+                "startAudioInput recordChunk",
+                () => {
+                    const recordChunk = currentAudioInput.recordChunk;
+                    if (!isStale() && typeof recordChunk === "function") {
+                        recordChunk.call(currentAudioInput);
+                    }
+                },
+                isOwned
+            );
             if (isStale()) return false;
             currentAudioInput.deviceId = deviceId;
             if (isStale()) return false;
@@ -5227,7 +5333,7 @@ async function startAudioInput() {
             if (!isStale()) {
                 const isPostStopOwned = stopOwnedMic();
                 if (isPostStopOwned()) {
-                    runCleanupStep("showMicState", () => showMicState(false));
+                    runCleanupStep("showMicState", () => showMicState(false), isPostStopOwned);
                 }
             }
             return false;
@@ -5243,7 +5349,7 @@ async function startAudioInput() {
                 if (isStale()) return false;
                 if (readProp(currentApi, "isSetupComplete")) {
                     if (isStale()) return false;
-                    writeAppStateWithFallback("wsAudioStreamActive", true, "set wsAudioStreamActive");
+                    writeAppStateWithFallback("wsAudioStreamActive", true, "set wsAudioStreamActive", isOwned);
                 }
             }
             if (isStale()) return false;
@@ -5262,11 +5368,11 @@ async function startAudioInput() {
         console.error("Failed to start microphone:", err);
         // E.g. switching to another mic mid-turn: like turning the mic off,
         // this ends the turn, or it stays open with nothing being sent.
-        runCleanupStep("endUserTurn", () => endUserTurn());
+        runCleanupStep("endUserTurn", () => endUserTurn(), isOwned);
         if (isSuperseded()) return false;
         const isPostStopOwned = stopOwnedMic();
         if (!isPostStopOwned()) return false;
-        runCleanupStep("showMicState", () => showMicState(false));
+        runCleanupStep("showMicState", () => showMicState(false), isPostStopOwned);
         if (!isPostStopOwned()) return false;
         const reason = deviceErrorReason(err);
         if (
@@ -5321,14 +5427,18 @@ function startMicLevelMeter(stream) {
 
 /**
  * Runs a teardown step in isolation so one failing step cannot prevent later
- * media, timer, or UI cleanup steps from completing.
+ * media, timer, or UI cleanup steps from completing. When `isStillOwned` is
+ * provided and returns false after `step` throws, suppresses the stale error
+ * log without re-reading ownership on the non-throwing path.
  * @param {string} label - Short step name for error logs.
  * @param {() => void} step
+ * @param {(() => boolean) | undefined} [isStillOwned]
  */
-function runCleanupStep(label, step) {
+function runCleanupStep(label, step, isStillOwned) {
     try {
         step();
     } catch (error) {
+        if (isStillOwned && !isStillOwned()) return;
         console.error(`Cleanup step failed (${label}):`, error);
     }
 }
@@ -5342,27 +5452,39 @@ function runCleanupStep(label, step) {
  */
 function setAppState(key, value) {
     "use strict";
+    const hasFallback = Object.prototype.hasOwnProperty.call(AppStateFallback, key);
+    const fallbackKey = /** @type {keyof typeof AppStateFallback} */ (key);
+    const writeGen = hasFallback ? ++AppStateWriteGenerations[fallbackKey] : 0;
     AppState[key] = value;
-    if (Object.prototype.hasOwnProperty.call(AppStateFallback, key)) {
-        AppStateFallback[/** @type {keyof typeof AppStateFallback} */ (key)].active = false;
+    if (hasFallback && AppStateWriteGenerations[fallbackKey] === writeGen) {
+        AppStateFallback[fallbackKey].active = false;
     }
 }
 
 /**
  * Writes a tracked `AppState` field in strict mode, storing the value in
  * `AppStateFallback` if `AppState` is frozen, non-writable, or throws on write.
+ * On failure, suppresses stale fallback/error logs when a newer write to `key`
+ * ran re-entrantly or `isStillOwned` reports supersession.
  * @template {keyof typeof AppStateFallback} K
  * @param {K} key
  * @param {(typeof AppState)[K]} value
  * @param {string} label - Short step name for error logs.
+ * @param {(() => boolean) | undefined} [isStillOwned]
  * @returns {boolean} True when the write succeeded on `AppState`.
  */
-function writeAppStateWithFallback(key, value, label) {
+function writeAppStateWithFallback(key, value, label, isStillOwned) {
+    const expectedGen = AppStateWriteGenerations[key] + 1;
+    const isWriteOwned = () =>
+        AppStateWriteGenerations[key] === expectedGen &&
+        (!isStillOwned || (Boolean(isStillOwned()) && AppStateWriteGenerations[key] === expectedGen));
     try {
         setAppState(key, value);
         return true;
     } catch (error) {
+        if (!isWriteOwned()) return false;
         console.error(`Cleanup step failed (${label}):`, error);
+        if (!isWriteOwned()) return false;
         const entry = /** @type {{ active: boolean, value: unknown }} */ (AppStateFallback[key]);
         entry.active = true;
         entry.value = value;
@@ -5408,9 +5530,13 @@ function clearOwnedAppStateField(key, expectedValue, canClearOnReadError) {
         shouldClear = Boolean(canClearOnReadError());
     }
     if (shouldClear) {
-        runCleanupStep(`clear ${key}`, () => {
-            AppState[key] = null;
-        });
+        runCleanupStep(
+            `clear ${key}`,
+            () => {
+                AppState[key] = null;
+            },
+            typeof canClearOnReadError === "function" ? canClearOnReadError : undefined
+        );
     }
     return shouldClear;
 }
@@ -5444,12 +5570,17 @@ function bumpAttempt(key, label = `bump ${key}`) {
     const count = ++AppStateAttemptCounts[key];
     /** @type {number | undefined} */
     let attempt;
-    runCleanupStep(label, () => {
-        "use strict";
-        const next = AppState[key] + 1;
-        AppState[key] = next;
-        attempt = next;
-    });
+    runCleanupStep(
+        label,
+        () => {
+            "use strict";
+            const next = AppState[key] + 1;
+            if (AppStateAttemptCounts[key] !== count) return;
+            AppState[key] = next;
+            attempt = next;
+        },
+        () => AppStateAttemptCounts[key] === count
+    );
     const record = { count, attempt };
     if (AppStateAttemptCounts[key] === count) {
         AppStateAttemptLastBumped[key] = record;
@@ -5581,22 +5712,30 @@ function endAudioStream(api) {
         const processor = readProp(audioInput, "processor");
         if (!isStillOwned() || !processor) return;
     }
-    runCleanupStep("endAudioStream recordChunk", () => {
-        const recordChunk = audioInput?.recordChunk;
-        if (isStillOwned() && typeof recordChunk === "function") {
-            recordChunk.call(audioInput);
-        }
-    });
+    runCleanupStep(
+        "endAudioStream recordChunk",
+        () => {
+            const recordChunk = audioInput?.recordChunk;
+            if (isStillOwned() && typeof recordChunk === "function") {
+                recordChunk.call(audioInput);
+            }
+        },
+        isStillOwned
+    );
     if (!isStillOwned()) return;
-    runCleanupStep("endAudioStream sendAudioStreamEnd", () => {
-        const sendAudioStreamEnd = currentApi.sendAudioStreamEnd;
-        if (isStillOwned() && typeof sendAudioStreamEnd === "function") {
-            sendAudioStreamEnd.call(currentApi);
-        }
-    });
+    runCleanupStep(
+        "endAudioStream sendAudioStreamEnd",
+        () => {
+            const sendAudioStreamEnd = currentApi.sendAudioStreamEnd;
+            if (isStillOwned() && typeof sendAudioStreamEnd === "function") {
+                sendAudioStreamEnd.call(currentApi);
+            }
+        },
+        isStillOwned
+    );
     if (!isStillOwned()) return;
     audioStreamEndCount++;
-    writeAppStateWithFallback("wsAudioStreamActive", false, "endAudioStream clear wsAudioStreamActive");
+    writeAppStateWithFallback("wsAudioStreamActive", false, "endAudioStream clear wsAudioStreamActive", isStillOwned);
 }
 
 /** @param {GeminiLiveAPI | null | undefined} [api] */
@@ -5619,43 +5758,55 @@ function stopAudioInput(api) {
         endSessionCount === sessionAtStart;
     if (!isStillOwned()) return;
     // A "Start speaking" waiting on this mic no longer owns a turn.
-    runCleanupStep("cancelTurnStart", () => cancelTurnStart());
+    runCleanupStep("cancelTurnStart", () => cancelTurnStart(), isStillOwned);
     if (!isStillOwned()) return;
-    runCleanupStep("endAudioStream", () => endAudioStream(currentApi));
+    runCleanupStep("endAudioStream", () => endAudioStream(currentApi), isStillOwned);
     if (!isStillOwned()) return;
-    writeAppStateWithFallback("wsAudioStreamActive", false, "clear wsAudioStreamActive");
+    writeAppStateWithFallback("wsAudioStreamActive", false, "clear wsAudioStreamActive", isStillOwned);
     if (!isStillOwned()) return;
-    runCleanupStep("micLevelMeter.stop", () => {
-        const meter = AppState.micLevelMeter;
-        if (!isStillOwned() || !meter) return;
-        const stop = meter.stop;
-        if (isStillOwned() && typeof stop === "function") {
-            stop.call(meter);
-        }
-    });
+    runCleanupStep(
+        "micLevelMeter.stop",
+        () => {
+            const meter = AppState.micLevelMeter;
+            if (!isStillOwned() || !meter) return;
+            const stop = meter.stop;
+            if (isStillOwned() && typeof stop === "function") {
+                stop.call(meter);
+            }
+        },
+        isStillOwned
+    );
     if (!isStillOwned()) return;
-    runCleanupStep("hide micLevel", () => setOwnedHidden(AppUI, "micLevel", true, isStillOwned));
+    runCleanupStep("hide micLevel", () => setOwnedHidden(AppUI, "micLevel", true, isStillOwned), isStillOwned);
     if (!isStillOwned()) return;
     // Over WebRTC a stopped track sends nothing, so ACTIVITY_END may never come.
-    runCleanupStep("hide hearing", () => showHearingUser(false));
+    runCleanupStep("hide hearing", () => showHearingUser(false), isStillOwned);
     if (!isStillOwned()) return;
-    runCleanupStep("webRtcManager.stopMicrophone", () => {
-        const webRtcManager = currentApi?.webRtcManager;
-        if (!isStillOwned() || !webRtcManager) return;
-        const stopMicrophone = webRtcManager.stopMicrophone;
-        if (isStillOwned() && typeof stopMicrophone === "function") {
-            stopMicrophone.call(webRtcManager);
-        }
-    });
+    runCleanupStep(
+        "webRtcManager.stopMicrophone",
+        () => {
+            const webRtcManager = currentApi?.webRtcManager;
+            if (!isStillOwned() || !webRtcManager) return;
+            const stopMicrophone = webRtcManager.stopMicrophone;
+            if (isStillOwned() && typeof stopMicrophone === "function") {
+                stopMicrophone.call(webRtcManager);
+            }
+        },
+        isStillOwned
+    );
     if (!isStillOwned()) return;
-    runCleanupStep("liveAudioInputManager.disconnectMicrophone", () => {
-        const audioInput = AppState.liveAudioInputManager;
-        if (!isStillOwned() || !audioInput) return;
-        const disconnectMicrophone = audioInput.disconnectMicrophone;
-        if (isStillOwned() && typeof disconnectMicrophone === "function") {
-            disconnectMicrophone.call(audioInput);
-        }
-    });
+    runCleanupStep(
+        "liveAudioInputManager.disconnectMicrophone",
+        () => {
+            const audioInput = AppState.liveAudioInputManager;
+            if (!isStillOwned() || !audioInput) return;
+            const disconnectMicrophone = audioInput.disconnectMicrophone;
+            if (isStillOwned() && typeof disconnectMicrophone === "function") {
+                disconnectMicrophone.call(audioInput);
+            }
+        },
+        isStillOwned
+    );
 }
 
 function micBtnClick() {
@@ -5666,21 +5817,27 @@ function micBtnClick() {
         !isAttemptRecordSuperseded("micAttempt", micRecord) &&
         endSessionCount === sessionAtStart;
     if (!isInitialOwned()) return;
-    runCleanupStep("endUserTurn", () => endUserTurn()); // Turning the mic off mid-turn ends the turn.
+    runCleanupStep("endUserTurn", () => endUserTurn(), isInitialOwned); // Turning the mic off mid-turn ends the turn.
     if (!isInitialOwned()) return;
     const expectedMicCount = AppStateAttemptCounts.micAttempt + 1;
-    runCleanupStep("stopAudioInput", () => stopAudioInput());
+    runCleanupStep(
+        "stopAudioInput",
+        () => stopAudioInput(),
+        () => endSessionCount === sessionAtStart && AppStateAttemptCounts.micAttempt <= expectedMicCount
+    );
     const micBump = AppStateAttemptLastBumped.micAttempt;
-    if (
-        endSessionCount !== sessionAtStart ||
-        !micBump ||
-        micBump.count !== expectedMicCount ||
-        isAttemptRecordSuperseded("micAttempt", micBump) ||
-        endSessionCount !== sessionAtStart
-    ) {
+    if (!micBump) {
         return;
     }
-    runCleanupStep("showMicState", () => showMicState(false));
+    const isPostStopOwned = () =>
+        endSessionCount === sessionAtStart &&
+        micBump.count === expectedMicCount &&
+        !isAttemptRecordSuperseded("micAttempt", micBump) &&
+        endSessionCount === sessionAtStart;
+    if (!isPostStopOwned()) {
+        return;
+    }
+    runCleanupStep("showMicState", () => showMicState(false), isPostStopOwned);
 }
 
 function micOffBtnClick() {
@@ -5773,7 +5930,7 @@ function setUserTurnActive(active) {
         connectAttempt === connectAtStart &&
         resumeAttempt === resumeAtStart &&
         userTurnStateGeneration === turnGen;
-    writeAppStateWithFallback("userTurnActive", isActive, "set userTurnActive");
+    writeAppStateWithFallback("userTurnActive", isActive, "set userTurnActive", isStillOwned);
     if (!isStillOwned()) return;
     setOwnedText(AppUI, "turnBtn", isActive ? "Done speaking" : "Start speaking", isStillOwned);
 }
@@ -5796,7 +5953,7 @@ function cancelTurnStart() {
         !isAttemptRecordSuperseded("turnAttempt", turnRecord) &&
         hasScalarOwnership();
     if (!isStillOwned()) return;
-    writeAppStateWithFallback("turnStarting", false, "clear turnStarting");
+    writeAppStateWithFallback("turnStarting", false, "clear turnStarting", isStillOwned);
     if (!isStillOwned()) return;
     bumpAttempt("turnAttempt", "increment turnAttempt");
 }
@@ -5878,15 +6035,19 @@ async function turnBtnClick() {
             endSessionCount === sessionAtStart && AppStateAttemptCounts.turnAttempt === attemptCount;
         // Over WebSocket, audio is sent every audioInterval ms; send what the mic
         // captured before the click first, or it arrives inside the turn.
-        runCleanupStep("turnBtnClick recordChunk", () => {
-            if (!isTurnCountOwned() || isWebRtcTransport(activeApi) || !isTurnCountOwned()) return;
-            const audioInput = AppState.liveAudioInputManager;
-            if (!isTurnCountOwned()) return;
-            const recordChunk = audioInput?.recordChunk;
-            if (audioInput && isTurnCountOwned() && typeof recordChunk === "function") {
-                recordChunk.call(audioInput);
-            }
-        });
+        runCleanupStep(
+            "turnBtnClick recordChunk",
+            () => {
+                if (!isTurnCountOwned() || isWebRtcTransport(activeApi) || !isTurnCountOwned()) return;
+                const audioInput = AppState.liveAudioInputManager;
+                if (!isTurnCountOwned()) return;
+                const recordChunk = audioInput?.recordChunk;
+                if (audioInput && isTurnCountOwned() && typeof recordChunk === "function") {
+                    recordChunk.call(audioInput);
+                }
+            },
+            isTurnCountOwned
+        );
         if (!isTurnCountOwned()) return;
         let sent = false;
         const modalOpenBeforeSend = modalOpenAttemptCount;
@@ -5904,11 +6065,19 @@ async function turnBtnClick() {
                 endSessionCount === sessionAtStart &&
                 !readAppStateWithFallback("userTurnActive", false)
             ) {
-                runCleanupStep("rollback activity_start on superseded turn start", () => {
-                    if (endSessionCount === sessionAtStart && activeApi && typeof sendVoiceActivityMessage === "function") {
-                        sendVoiceActivityMessage.call(activeApi, false);
-                    }
-                });
+                runCleanupStep(
+                    "rollback activity_start on superseded turn start",
+                    () => {
+                        if (
+                            endSessionCount === sessionAtStart &&
+                            activeApi &&
+                            typeof sendVoiceActivityMessage === "function"
+                        ) {
+                            sendVoiceActivityMessage.call(activeApi, false);
+                        }
+                    },
+                    () => endSessionCount === sessionAtStart
+                );
                 activityStarted = false;
             }
             return;
@@ -5948,11 +6117,15 @@ async function turnBtnClick() {
         const modalOpenBeforeCatch = modalOpenAttemptCount;
         const dialogGenBeforeCatch = showModalGeneration;
         if (activityStarted) {
-            runCleanupStep("rollback activity_start on turn start failure", () => {
-                if (activeApi && typeof sendVoiceActivityMessage === "function") {
-                    sendVoiceActivityMessage.call(activeApi, false);
-                }
-            });
+            runCleanupStep(
+                "rollback activity_start on turn start failure",
+                () => {
+                    if (activeApi && typeof sendVoiceActivityMessage === "function") {
+                        sendVoiceActivityMessage.call(activeApi, false);
+                    }
+                },
+                () => !isCatchSuperseded()
+            );
             setUserTurnActive(false);
         }
         if (isCatchSuperseded()) return;
@@ -5967,13 +6140,13 @@ async function turnBtnClick() {
         }
         AppUI.showModal(`Could not start speaking: ${reason}`);
     } finally {
-        if (
+        const isFinallyOwned = () =>
             hasAttempt &&
             endSessionCount === sessionAtStart &&
             !isAttemptSuperseded("turnAttempt", attempt, attemptCount) &&
-            endSessionCount === sessionAtStart
-        ) {
-            writeAppStateWithFallback("turnStarting", false, "clear turnStarting");
+            endSessionCount === sessionAtStart;
+        if (isFinallyOwned()) {
+            writeAppStateWithFallback("turnStarting", false, "clear turnStarting", isFinallyOwned);
         }
     }
 }
@@ -5989,28 +6162,42 @@ function endUserTurn() {
     if (!isStillOwned()) return;
     // Over WebSocket, audio is sent every audioInterval ms; send what is
     // buffered first, or the end of the utterance arrives after activity_end.
-    runCleanupStep("endUserTurn recordChunk", () => {
-        if (!isStillOwned() || isWebRtcTransport(api) || !isStillOwned()) return;
-        const audioInput = AppState.liveAudioInputManager;
-        if (!isStillOwned() || !audioInput) return;
-        const recordChunk = audioInput.recordChunk;
-        if (isStillOwned() && typeof recordChunk === "function") {
-            recordChunk.call(audioInput);
-        }
-    });
+    runCleanupStep(
+        "endUserTurn recordChunk",
+        () => {
+            if (!isStillOwned() || isWebRtcTransport(api) || !isStillOwned()) return;
+            const audioInput = AppState.liveAudioInputManager;
+            if (!isStillOwned() || !audioInput) return;
+            const recordChunk = audioInput.recordChunk;
+            if (isStillOwned() && typeof recordChunk === "function") {
+                recordChunk.call(audioInput);
+            }
+        },
+        isStillOwned
+    );
     if (!isStillOwned()) return;
-    runCleanupStep("endUserTurn sendVoiceActivityMessage", () => {
-        const sendVoiceActivityMessage = api?.sendVoiceActivityMessage;
-        if (isStillOwned() && api && typeof sendVoiceActivityMessage === "function") {
-            sendVoiceActivityMessage.call(api, false);
-        }
-    });
+    runCleanupStep(
+        "endUserTurn sendVoiceActivityMessage",
+        () => {
+            const sendVoiceActivityMessage = api?.sendVoiceActivityMessage;
+            if (isStillOwned() && api && typeof sendVoiceActivityMessage === "function") {
+                sendVoiceActivityMessage.call(api, false);
+            }
+        },
+        isStillOwned
+    );
     if (!isStillOwned()) return;
-    runCleanupStep("endUserTurn markUserTurnEnd", () => markUserTurnEnd("end of turn"));
+    runCleanupStep("endUserTurn markUserTurnEnd", () => markUserTurnEnd("end of turn"), isStillOwned);
     if (!isStillOwned()) return;
-    writeAppStateWithFallback("userTurnActive", false, "endUserTurn clear userTurnActive");
+    writeAppStateWithFallback("userTurnActive", false, "endUserTurn clear userTurnActive", isStillOwned);
     if (!isStillOwned()) return;
-    runCleanupStep("endUserTurn setUserTurnActive", () => setUserTurnActive(false));
+    runCleanupStep(
+        "endUserTurn setUserTurnActive",
+        () => setUserTurnActive(false),
+        () =>
+            endSessionCount === sessionAtStart &&
+            (userTurnStateGeneration === turnGen || userTurnStateGeneration === turnGen + 1)
+    );
 }
 
 // --- Video & Screen Capturing ---
@@ -6067,32 +6254,41 @@ async function startCameraCapture() {
             ? isAttemptSuperseded("videoAttempt", attempt, attemptCount)
             : AppStateAttemptCounts.videoAttempt !== expectedAttemptCount) ||
         endSessionCount !== sessionAtStart;
+    const isOwned = () => !isSuperseded();
     try {
         ({ attempt, count: attemptCount } = nextAttempt("videoAttempt"));
         hasAttempt = true;
         if (isStale()) return;
         setAppState("videoOwner", "camera");
         if (isStale()) return;
-        runCleanupStep("liveScreenManager.stopCapture", () => {
-            const screenManager = AppState.liveScreenManager;
-            if (isStale()) return;
-            const stopCapture = screenManager?.stopCapture;
-            if (isStale()) return;
-            if (screenManager && typeof stopCapture === "function") {
-                stopCapture.call(screenManager);
-            }
-        });
+        runCleanupStep(
+            "liveScreenManager.stopCapture",
+            () => {
+                const screenManager = AppState.liveScreenManager;
+                if (isStale()) return;
+                const stopCapture = screenManager?.stopCapture;
+                if (isStale()) return;
+                if (screenManager && typeof stopCapture === "function") {
+                    stopCapture.call(screenManager);
+                }
+            },
+            isOwned
+        );
         if (isStale()) return;
         cameraRead = true;
         camera = AppState.liveVideoManager;
         if (isStale()) return;
-        runCleanupStep("camera.stopWebcam", () => {
-            const stopWebcam = camera?.stopWebcam;
-            if (isStale()) return;
-            if (camera && typeof stopWebcam === "function") {
-                stopWebcam.call(camera);
-            }
-        });
+        runCleanupStep(
+            "camera.stopWebcam",
+            () => {
+                const stopWebcam = camera?.stopWebcam;
+                if (isStale()) return;
+                if (camera && typeof stopWebcam === "function") {
+                    stopWebcam.call(camera);
+                }
+            },
+            isOwned
+        );
         if (isStale()) return;
         const startWebcam = camera?.startWebcam;
         if (isStale()) return;
@@ -6113,19 +6309,23 @@ async function startCameraCapture() {
         const started = await startWebcam.call(camera, { sendFrames });
         if (isStale()) return;
         if (started === false) {
-            writeAppStateWithFallback("videoOwner", null, "clear videoOwner");
+            writeAppStateWithFallback("videoOwner", null, "clear videoOwner", isOwned);
             if (isSuperseded()) return;
-            runCleanupStep("showCameraState", () => showCameraState(false));
+            runCleanupStep("showCameraState", () => showCameraState(false), isOwned);
             if (isSuperseded()) return;
-            runCleanupStep("webRtcManager.detachVideoStream", () => {
-                const webRtcManager = webRtcManagerIfActive();
-                if (isSuperseded()) return;
-                const detachVideoStream = webRtcManager?.detachVideoStream;
-                if (isSuperseded()) return;
-                if (webRtcManager && typeof detachVideoStream === "function") {
-                    detachVideoStream.call(webRtcManager);
-                }
-            });
+            runCleanupStep(
+                "webRtcManager.detachVideoStream",
+                () => {
+                    const webRtcManager = webRtcManagerIfActive();
+                    if (isSuperseded()) return;
+                    const detachVideoStream = webRtcManager?.detachVideoStream;
+                    if (isSuperseded()) return;
+                    if (webRtcManager && typeof detachVideoStream === "function") {
+                        detachVideoStream.call(webRtcManager);
+                    }
+                },
+                isOwned
+            );
             return;
         }
         // Re-check after the prompt: media may have fallen back to WebSocket
@@ -6152,34 +6352,42 @@ async function startCameraCapture() {
         if (isSuperseded()) return;
         const modalOpenBeforeCatch = modalOpenAttemptCount;
         const dialogGenBeforeCatch = showModalGeneration;
-        writeAppStateWithFallback("videoOwner", null, "clear videoOwner");
+        writeAppStateWithFallback("videoOwner", null, "clear videoOwner", isOwned);
         if (isSuperseded()) return;
         console.error("Failed to start camera:", err);
-        runCleanupStep("camera.stopWebcam", () => {
-            const activeCamera = cameraRead
-                ? camera
-                : /** @type {LiveVideoManager | null | undefined} */ (readProp(AppState, "liveVideoManager"));
-            if (isSuperseded()) return;
-            const stopWebcam = activeCamera?.stopWebcam;
-            if (isSuperseded()) return;
-            if (activeCamera && typeof stopWebcam === "function") {
-                stopWebcam.call(activeCamera);
-            }
-        });
+        runCleanupStep(
+            "camera.stopWebcam",
+            () => {
+                const activeCamera = cameraRead
+                    ? camera
+                    : /** @type {LiveVideoManager | null | undefined} */ (readProp(AppState, "liveVideoManager"));
+                if (isSuperseded()) return;
+                const stopWebcam = activeCamera?.stopWebcam;
+                if (isSuperseded()) return;
+                if (activeCamera && typeof stopWebcam === "function") {
+                    stopWebcam.call(activeCamera);
+                }
+            },
+            isOwned
+        );
         if (isSuperseded()) return;
-        runCleanupStep("showCameraState", () => showCameraState(false));
+        runCleanupStep("showCameraState", () => showCameraState(false), isOwned);
         if (isSuperseded()) return;
         // The screen share or previous camera was stopped above; the WebRTC
         // sender still holds its ended track, and no "ended" event will come.
-        runCleanupStep("webRtcManager.detachVideoStream", () => {
-            const webRtcManager = webRtcManagerIfActive();
-            if (isSuperseded()) return;
-            const detachVideoStream = webRtcManager?.detachVideoStream;
-            if (isSuperseded()) return;
-            if (webRtcManager && typeof detachVideoStream === "function") {
-                detachVideoStream.call(webRtcManager);
-            }
-        });
+        runCleanupStep(
+            "webRtcManager.detachVideoStream",
+            () => {
+                const webRtcManager = webRtcManagerIfActive();
+                if (isSuperseded()) return;
+                const detachVideoStream = webRtcManager?.detachVideoStream;
+                if (isSuperseded()) return;
+                if (webRtcManager && typeof detachVideoStream === "function") {
+                    detachVideoStream.call(webRtcManager);
+                }
+            },
+            isOwned
+        );
         if (isSuperseded()) return;
         const reason = deviceErrorReason(err);
         if (
@@ -6269,6 +6477,7 @@ async function startScreenCapture() {
             ? isAttemptSuperseded("videoAttempt", attempt, attemptCount)
             : AppStateAttemptCounts.videoAttempt !== expectedAttemptCount) ||
         endSessionCount !== sessionAtStart;
+    const isOwned = () => !isSuperseded();
     try {
         // Claim video ownership only after the user picks a screen, so cancelling
         // the picker doesn't invalidate a camera start already in flight.
@@ -6278,17 +6487,21 @@ async function startScreenCapture() {
         setAppState("videoOwner", "screen");
         if (isStale()) return;
         // The camera and the screen share the preview, so only one runs at a time.
-        runCleanupStep("liveVideoManager.stopWebcam", () => {
-            const videoManager = AppState.liveVideoManager;
-            if (isStale()) return;
-            const stopWebcam = videoManager?.stopWebcam;
-            if (isStale()) return;
-            if (videoManager && typeof stopWebcam === "function") {
-                stopWebcam.call(videoManager);
-            }
-        });
+        runCleanupStep(
+            "liveVideoManager.stopWebcam",
+            () => {
+                const videoManager = AppState.liveVideoManager;
+                if (isStale()) return;
+                const stopWebcam = videoManager?.stopWebcam;
+                if (isStale()) return;
+                if (videoManager && typeof stopWebcam === "function") {
+                    stopWebcam.call(videoManager);
+                }
+            },
+            isOwned
+        );
         if (isStale()) return;
-        runCleanupStep("showCameraState", () => showCameraState(false));
+        runCleanupStep("showCameraState", () => showCameraState(false), isOwned);
         if (isStale()) return;
         // Re-check after the picker: media may have fallen back to WebSocket while
         // it was open, so don't attach to a closed manager.
@@ -6312,27 +6525,35 @@ async function startScreenCapture() {
         if (isSuperseded()) return;
         const modalOpenBeforeCatch = modalOpenAttemptCount;
         const dialogGenBeforeCatch = showModalGeneration;
-        writeAppStateWithFallback("videoOwner", null, "clear videoOwner");
+        writeAppStateWithFallback("videoOwner", null, "clear videoOwner", isOwned);
         if (isSuperseded()) return;
         console.error("Failed to attach screen share:", err);
-        runCleanupStep("screen.stopCapture", () => {
-            const stopCapture = screen?.stopCapture;
-            if (isSuperseded()) return;
-            if (screen && typeof stopCapture === "function") {
-                stopCapture.call(screen);
-            }
-        });
+        runCleanupStep(
+            "screen.stopCapture",
+            () => {
+                const stopCapture = screen?.stopCapture;
+                if (isSuperseded()) return;
+                if (screen && typeof stopCapture === "function") {
+                    stopCapture.call(screen);
+                }
+            },
+            isOwned
+        );
         if (isSuperseded()) return;
         // The camera stopped above may still sit on the WebRTC sender.
-        runCleanupStep("webRtcManager.detachVideoStream", () => {
-            const activeWebRtc = webRtcManagerIfActive();
-            if (isSuperseded()) return;
-            const detachVideoStream = activeWebRtc?.detachVideoStream;
-            if (isSuperseded()) return;
-            if (activeWebRtc && typeof detachVideoStream === "function") {
-                detachVideoStream.call(activeWebRtc);
-            }
-        });
+        runCleanupStep(
+            "webRtcManager.detachVideoStream",
+            () => {
+                const activeWebRtc = webRtcManagerIfActive();
+                if (isSuperseded()) return;
+                const detachVideoStream = activeWebRtc?.detachVideoStream;
+                if (isSuperseded()) return;
+                if (activeWebRtc && typeof detachVideoStream === "function") {
+                    detachVideoStream.call(activeWebRtc);
+                }
+            },
+            isOwned
+        );
         if (isSuperseded()) return;
         const reason = deviceErrorReason(err);
         if (
@@ -6409,23 +6630,27 @@ function stopSendingVideoTrack(track, source) {
         if (!isStillOwned()) return;
         videoRecord = bumpAttempt("videoAttempt", "increment videoAttempt");
         if (!isStillOwned()) return;
-        writeAppStateWithFallback("videoOwner", null, "clear videoOwner");
+        writeAppStateWithFallback("videoOwner", null, "clear videoOwner", isStillOwned);
     }
     if (!isStillOwned()) return;
-    runCleanupStep("webRtcManager.detachVideoStream", () => {
-        const api = AppState.geminiLiveApi;
-        if (!isStillOwned()) return;
-        const webRtcManager = api?.webRtcManager;
-        if (!isStillOwned() || !webRtcManager) return;
-        const videoTrack = webRtcManager.videoTrack;
-        if (!isStillOwned() || !videoTrack) return;
-        if (videoTrack !== track && videoTrack.readyState !== "ended") return;
-        if (!isStillOwned()) return;
-        const detachVideoStream = webRtcManager.detachVideoStream;
-        if (isStillOwned() && typeof detachVideoStream === "function") {
-            detachVideoStream.call(webRtcManager);
-        }
-    });
+    runCleanupStep(
+        "webRtcManager.detachVideoStream",
+        () => {
+            const api = AppState.geminiLiveApi;
+            if (!isStillOwned()) return;
+            const webRtcManager = api?.webRtcManager;
+            if (!isStillOwned() || !webRtcManager) return;
+            const videoTrack = webRtcManager.videoTrack;
+            if (!isStillOwned() || !videoTrack) return;
+            if (videoTrack !== track && videoTrack.readyState !== "ended") return;
+            if (!isStillOwned()) return;
+            const detachVideoStream = webRtcManager.detachVideoStream;
+            if (isStillOwned() && typeof detachVideoStream === "function") {
+                detachVideoStream.call(webRtcManager);
+            }
+        },
+        isStillOwned
+    );
     if (isStillOwned()) {
         lastStopVideoTrackOwnership = { token: callToken, videoRecord };
     }
@@ -6439,27 +6664,35 @@ function cameraBtnClick() {
         !isAttemptRecordSuperseded("videoAttempt", videoBump) &&
         endSessionCount === sessionAtStart;
     if (!isStillOwned()) return;
-    writeAppStateWithFallback("videoOwner", null, "clear videoOwner");
+    writeAppStateWithFallback("videoOwner", null, "clear videoOwner", isStillOwned);
     if (!isStillOwned()) return;
-    runCleanupStep("webRtcManager.detachVideoStream", () => {
-        const webRtcManager = webRtcManagerIfActive();
-        if (!isStillOwned() || !webRtcManager) return;
-        const detachVideoStream = webRtcManager.detachVideoStream;
-        if (isStillOwned() && typeof detachVideoStream === "function") {
-            detachVideoStream.call(webRtcManager);
-        }
-    });
+    runCleanupStep(
+        "webRtcManager.detachVideoStream",
+        () => {
+            const webRtcManager = webRtcManagerIfActive();
+            if (!isStillOwned() || !webRtcManager) return;
+            const detachVideoStream = webRtcManager.detachVideoStream;
+            if (isStillOwned() && typeof detachVideoStream === "function") {
+                detachVideoStream.call(webRtcManager);
+            }
+        },
+        isStillOwned
+    );
     if (!isStillOwned()) return;
-    runCleanupStep("liveVideoManager.stopWebcam", () => {
-        const videoManager = AppState.liveVideoManager;
-        if (!isStillOwned() || !videoManager) return;
-        const stopWebcam = videoManager.stopWebcam;
-        if (isStillOwned() && typeof stopWebcam === "function") {
-            stopWebcam.call(videoManager);
-        }
-    });
+    runCleanupStep(
+        "liveVideoManager.stopWebcam",
+        () => {
+            const videoManager = AppState.liveVideoManager;
+            if (!isStillOwned() || !videoManager) return;
+            const stopWebcam = videoManager.stopWebcam;
+            if (isStillOwned() && typeof stopWebcam === "function") {
+                stopWebcam.call(videoManager);
+            }
+        },
+        isStillOwned
+    );
     if (!isStillOwned()) return;
-    runCleanupStep("showCameraState", () => showCameraState(false));
+    runCleanupStep("showCameraState", () => showCameraState(false), isStillOwned);
 }
 
 function cameraOffBtnClick() {
@@ -6512,11 +6745,15 @@ function newCameraSelected() {
     const videoManager = /** @type {LiveVideoManager | null | undefined} */ (readProp(AppState, "liveVideoManager"));
     if (!isStillOwned()) return;
     if (videoManager) {
-        runCleanupStep("set camera deviceId", () => {
-            const deviceId = AppUI.getValue("cameraSource") || null;
-            if (!isStillOwned()) return;
-            videoManager.deviceId = deviceId;
-        });
+        runCleanupStep(
+            "set camera deviceId",
+            () => {
+                const deviceId = AppUI.getValue("cameraSource") || null;
+                if (!isStillOwned()) return;
+                videoManager.deviceId = deviceId;
+            },
+            isStillOwned
+        );
     }
     if (!isStillOwned()) return;
     if (isCameraOn() && isStillOwned()) {
@@ -6542,11 +6779,15 @@ function newMicSelected() {
     );
     if (!isStillOwned()) return;
     if (audioInput) {
-        runCleanupStep("set microphone deviceId", () => {
-            const deviceId = AppUI.getValue("audioSource") || null;
-            if (!isStillOwned()) return;
-            audioInput.deviceId = deviceId;
-        });
+        runCleanupStep(
+            "set microphone deviceId",
+            () => {
+                const deviceId = AppUI.getValue("audioSource") || null;
+                if (!isStillOwned()) return;
+                audioInput.deviceId = deviceId;
+            },
+            isStillOwned
+        );
     }
     if (!isStillOwned()) return;
     if (!isMicOn() || !isStillOwned()) return;
@@ -6795,9 +7036,13 @@ async function refreshDeviceLists() {
     if (isSuperseded()) {
         return;
     }
-    runCleanupStep("setMaterialSelect(cameraSource)", () => {
-        setMaterialSelect(cameras, cameraSource, isOwned);
-    });
+    runCleanupStep(
+        "setMaterialSelect(cameraSource)",
+        () => {
+            setMaterialSelect(cameras, cameraSource, isOwned);
+        },
+        isOwned
+    );
     if (isSuperseded()) {
         return;
     }
@@ -6805,9 +7050,13 @@ async function refreshDeviceLists() {
     if (isSuperseded()) {
         return;
     }
-    runCleanupStep("setMaterialSelect(audioSource)", () => {
-        setMaterialSelect(mics, audioSource, isOwned);
-    });
+    runCleanupStep(
+        "setMaterialSelect(audioSource)",
+        () => {
+            setMaterialSelect(mics, audioSource, isOwned);
+        },
+        isOwned
+    );
 }
 
 function refreshDeviceListsSafely() {
@@ -7383,6 +7632,7 @@ function setMediaButtonsEnabled(enabled) {
             if (!isStillOwned()) return;
             if (iconBtn) iconBtn.disabled = !isEnabled;
         } catch (error) {
+            if (!isStillOwned()) return;
             console.error(`Failed to update media button ${id}:`, error);
         }
         if (!isStillOwned()) return;
@@ -7397,57 +7647,69 @@ function resetSessionResources(api) {
     const sessionAtReset = endSessionCount;
     const isCurrentSession = () => endSessionCount === sessionAtReset;
     const hasApi = arguments.length > 0;
-    runCleanupStep("abortPendingFunctionCalls", () => abortPendingFunctionCalls("disconnected"));
+    runCleanupStep("abortPendingFunctionCalls", () => abortPendingFunctionCalls("disconnected"), isCurrentSession);
     if (!isCurrentSession()) return;
-    runCleanupStep("stopAudioInput", () => (hasApi ? stopAudioInput(api) : stopAudioInput()));
+    runCleanupStep("stopAudioInput", () => (hasApi ? stopAudioInput(api) : stopAudioInput()), isCurrentSession);
     if (!isCurrentSession()) return;
     bumpAttempt("videoAttempt", "increment videoAttempt");
     if (!isCurrentSession()) return;
-    writeAppStateWithFallback("videoOwner", null, "clear videoOwner");
+    writeAppStateWithFallback("videoOwner", null, "clear videoOwner", isCurrentSession);
     if (!isCurrentSession()) return;
-    runCleanupStep("liveVideoManager.stopWebcam", () => {
-        const videoManager = AppState.liveVideoManager;
-        if (!isCurrentSession() || !videoManager) return;
-        const stopWebcam = videoManager.stopWebcam;
-        if (isCurrentSession() && typeof stopWebcam === "function") {
-            stopWebcam.call(videoManager);
-        }
-    });
-    if (!isCurrentSession()) return;
-    runCleanupStep("liveScreenManager.stopCapture", () => {
-        const screenManager = AppState.liveScreenManager;
-        if (!isCurrentSession() || !screenManager) return;
-        const stopCapture = screenManager.stopCapture;
-        if (isCurrentSession() && typeof stopCapture === "function") {
-            stopCapture.call(screenManager);
-        }
-    });
-    if (!isCurrentSession()) return;
-    runCleanupStep("showMicState", () => showMicState(false));
-    if (!isCurrentSession()) return;
-    runCleanupStep("showCameraState", () => showCameraState(false));
-    if (!isCurrentSession()) return;
-    runCleanupStep("setMediaButtonsEnabled", () => setMediaButtonsEnabled(false));
-    if (!isCurrentSession()) return;
-    runCleanupStep("stopConnectionTimer", () => stopConnectionTimer());
-    if (!isCurrentSession()) return;
-    runCleanupStep("reset connection-age", () =>
-        setOwnedText(AppUI, "connection-age", "--", isCurrentSession)
+    runCleanupStep(
+        "liveVideoManager.stopWebcam",
+        () => {
+            const videoManager = AppState.liveVideoManager;
+            if (!isCurrentSession() || !videoManager) return;
+            const stopWebcam = videoManager.stopWebcam;
+            if (isCurrentSession() && typeof stopWebcam === "function") {
+                stopWebcam.call(videoManager);
+            }
+        },
+        isCurrentSession
     );
     if (!isCurrentSession()) return;
-    runCleanupStep("hide turnBtnWrap", () =>
-        setOwnedHidden(AppUI, "turnBtnWrap", true, isCurrentSession)
+    runCleanupStep(
+        "liveScreenManager.stopCapture",
+        () => {
+            const screenManager = AppState.liveScreenManager;
+            if (!isCurrentSession() || !screenManager) return;
+            const stopCapture = screenManager.stopCapture;
+            if (isCurrentSession() && typeof stopCapture === "function") {
+                stopCapture.call(screenManager);
+            }
+        },
+        isCurrentSession
+    );
+    if (!isCurrentSession()) return;
+    runCleanupStep("showMicState", () => showMicState(false), isCurrentSession);
+    if (!isCurrentSession()) return;
+    runCleanupStep("showCameraState", () => showCameraState(false), isCurrentSession);
+    if (!isCurrentSession()) return;
+    runCleanupStep("setMediaButtonsEnabled", () => setMediaButtonsEnabled(false), isCurrentSession);
+    if (!isCurrentSession()) return;
+    runCleanupStep("stopConnectionTimer", () => stopConnectionTimer(), isCurrentSession);
+    if (!isCurrentSession()) return;
+    runCleanupStep(
+        "reset connection-age",
+        () => setOwnedText(AppUI, "connection-age", "--", isCurrentSession),
+        isCurrentSession
+    );
+    if (!isCurrentSession()) return;
+    runCleanupStep(
+        "hide turnBtnWrap",
+        () => setOwnedHidden(AppUI, "turnBtnWrap", true, isCurrentSession),
+        isCurrentSession
     );
     if (!isCurrentSession()) return;
     // stopAudioInput() already cancelled any pending turn start.
     userTurnStateGeneration++;
-    writeAppStateWithFallback("userTurnActive", false, "clear userTurnActive");
+    writeAppStateWithFallback("userTurnActive", false, "clear userTurnActive", isCurrentSession);
     if (!isCurrentSession()) return;
-    runCleanupStep("setUserTurnActive", () => setUserTurnActive(false));
+    runCleanupStep("setUserTurnActive", () => setUserTurnActive(false), isCurrentSession);
     if (!isCurrentSession()) return;
-    runCleanupStep("closeTranscriptLine(input)", () => closeTranscriptLine("input"));
+    runCleanupStep("closeTranscriptLine(input)", () => closeTranscriptLine("input"), isCurrentSession);
     if (!isCurrentSession()) return;
-    runCleanupStep("closeTranscriptLine(output)", () => closeTranscriptLine("output"));
+    runCleanupStep("closeTranscriptLine(output)", () => closeTranscriptLine("output"), isCurrentSession);
 }
 
 /** Tears down media and UI state when a session ends, for whatever reason. */
@@ -7457,64 +7719,87 @@ function endSession() {
     const isCurrentEnd = () => endSessionCount === sessionAtEnd;
     const api = /** @type {GeminiLiveAPI | null | undefined} */ (readProp(AppState, "geminiLiveApi"));
     if (!isCurrentEnd()) return;
-    runCleanupStep("geminiLiveApi.disconnect", () => {
-        const disconnect = api?.disconnect;
-        if (isCurrentEnd() && typeof disconnect === "function") {
-            disconnect.call(api);
-        }
-    });
+    runCleanupStep(
+        "geminiLiveApi.disconnect",
+        () => {
+            const disconnect = api?.disconnect;
+            if (isCurrentEnd() && typeof disconnect === "function") {
+                disconnect.call(api);
+            }
+        },
+        isCurrentEnd
+    );
     if (!isCurrentEnd()) return;
-    runCleanupStep("resetSessionResources", () => resetSessionResources(api));
+    runCleanupStep("resetSessionResources", () => resetSessionResources(api), isCurrentEnd);
     if (!isCurrentEnd()) return;
-    runCleanupStep("liveAudioOutputManager.close", () => {
-        const audioOutput = AppState.liveAudioOutputManager;
-        if (!isCurrentEnd() || !audioOutput) return;
-        const close = audioOutput.close;
-        if (isCurrentEnd() && typeof close === "function") {
-            close.call(audioOutput);
-        }
-    });
+    runCleanupStep(
+        "liveAudioOutputManager.close",
+        () => {
+            const audioOutput = AppState.liveAudioOutputManager;
+            if (!isCurrentEnd() || !audioOutput) return;
+            const close = audioOutput.close;
+            if (isCurrentEnd() && typeof close === "function") {
+                close.call(audioOutput);
+            }
+        },
+        isCurrentEnd
+    );
     if (!isCurrentEnd()) return;
     // The next Connect starts a new conversation unless the user pastes a
     // handle back in, so keep the last one where they can find it. Only a
     // handle the server sent this session counts: after a Connect that failed
     // or was cancelled, the field still holds what the user pasted.
-    runCleanupStep("post resumption handle", () => {
-        if (!api) return;
-        const rawHandle = api.latestResumptionHandle;
-        if (!isCurrentEnd()) return;
-        const handle = typeof rawHandle === "string" ? rawHandle : "";
-        if (handle) {
-            try {
-                runCleanupStep("announce resumption handle", () =>
-                    newSystemMessage(
-                        `To resume this conversation later, enter this handle in Advanced Settings: ${handle}`
-                    )
-                );
-                if (!isCurrentEnd()) return;
-                runCleanupStep("clear resumption handle input", () => {
-                    const handleInput = AppUI.getControl("handle");
-                    if (isCurrentEnd() && handleInput) handleInput.value = "";
-                });
-            } finally {
-                if (isCurrentEnd()) {
-                    api.latestResumptionHandle = ""; // Posted once.
+    runCleanupStep(
+        "post resumption handle",
+        () => {
+            if (!api) return;
+            const rawHandle = api.latestResumptionHandle;
+            if (!isCurrentEnd()) return;
+            const handle = typeof rawHandle === "string" ? rawHandle : "";
+            if (handle) {
+                try {
+                    runCleanupStep(
+                        "announce resumption handle",
+                        () =>
+                            newSystemMessage(
+                                `To resume this conversation later, enter this handle in Advanced Settings: ${handle}`
+                            ),
+                        isCurrentEnd
+                    );
+                    if (!isCurrentEnd()) return;
+                    runCleanupStep(
+                        "clear resumption handle input",
+                        () => {
+                            const handleInput = AppUI.getControl("handle");
+                            if (isCurrentEnd() && handleInput) handleInput.value = "";
+                        },
+                        isCurrentEnd
+                    );
+                } finally {
+                    if (isCurrentEnd()) {
+                        api.latestResumptionHandle = ""; // Posted once.
+                    }
                 }
             }
-        }
-    });
+        },
+        isCurrentEnd
+    );
     if (!isCurrentEnd()) return;
     // Before resetPlayer(), which discards the recorded video this saves.
-    runCleanupStep("setAppStatus(disconnected)", () => setAppStatus("disconnected"));
+    runCleanupStep("setAppStatus(disconnected)", () => setAppStatus("disconnected"), isCurrentEnd);
     if (!isCurrentEnd()) return;
-    runCleanupStep("liveVideoOutputManager.resetPlayer", () => {
-        const videoOutput = AppState.liveVideoOutputManager;
-        if (!isCurrentEnd() || !videoOutput) return;
-        const resetPlayer = videoOutput.resetPlayer;
-        if (isCurrentEnd() && typeof resetPlayer === "function") {
-            resetPlayer.call(videoOutput);
-        }
-    });
+    runCleanupStep(
+        "liveVideoOutputManager.resetPlayer",
+        () => {
+            const videoOutput = AppState.liveVideoOutputManager;
+            if (!isCurrentEnd() || !videoOutput) return;
+            const resetPlayer = videoOutput.resetPlayer;
+            if (isCurrentEnd() && typeof resetPlayer === "function") {
+                resetPlayer.call(videoOutput);
+            }
+        },
+        isCurrentEnd
+    );
 }
 
 function connectBtnClick() {
@@ -7539,7 +7824,7 @@ function connectBtnClick() {
             attempt === connectAttempt &&
             resumeAttempt === resumeAtStart;
         if (!isPostEndOwned()) return;
-        runCleanupStep("report connect error in chat", () => newErrorMessage(message));
+        runCleanupStep("report connect error in chat", () => newErrorMessage(message), isPostEndOwned);
         if (
             !isPostEndOwned() ||
             modalOpenAttemptCount !== modalOpenAtStart ||
@@ -7553,23 +7838,31 @@ function connectBtnClick() {
     try {
         resetSessionResources();
         if (!isCurrentConnect()) return;
-        runCleanupStep("liveAudioOutputManager.clear", () => {
-            const audioOutput = AppState.liveAudioOutputManager;
-            if (!isCurrentConnect()) return;
-            const clear = audioOutput?.clear;
-            if (isCurrentConnect() && typeof clear === "function") {
-                clear.call(audioOutput);
-            }
-        });
+        runCleanupStep(
+            "liveAudioOutputManager.clear",
+            () => {
+                const audioOutput = AppState.liveAudioOutputManager;
+                if (!isCurrentConnect()) return;
+                const clear = audioOutput?.clear;
+                if (isCurrentConnect() && typeof clear === "function") {
+                    clear.call(audioOutput);
+                }
+            },
+            isCurrentConnect
+        );
         if (!isCurrentConnect()) return;
-        runCleanupStep("liveVideoOutputManager.resetPlayer", () => {
-            const videoOutput = AppState.liveVideoOutputManager;
-            if (!isCurrentConnect()) return;
-            const resetPlayer = videoOutput?.resetPlayer;
-            if (isCurrentConnect() && typeof resetPlayer === "function") {
-                resetPlayer.call(videoOutput);
-            }
-        });
+        runCleanupStep(
+            "liveVideoOutputManager.resetPlayer",
+            () => {
+                const videoOutput = AppState.liveVideoOutputManager;
+                if (!isCurrentConnect()) return;
+                const resetPlayer = videoOutput?.resetPlayer;
+                if (isCurrentConnect() && typeof resetPlayer === "function") {
+                    resetPlayer.call(videoOutput);
+                }
+            },
+            isCurrentConnect
+        );
         if (!isCurrentConnect()) return;
         setAppStatus("connecting");
         if (!isCurrentConnect()) return;
@@ -7586,14 +7879,18 @@ function connectBtnClick() {
         // Runs inside the click, so the browser's autoplay policy allows audio.
         // Safari also needs play() on the video element during the click, or it
         // refuses to start the avatar's sound when the stream arrives later.
-        runCleanupStep("liveAudioOutputManager.resume", () => {
-            const audioOutput = AppState.liveAudioOutputManager;
-            if (!isCurrentConnect()) return;
-            const resume = audioOutput?.resume;
-            if (isCurrentConnect() && typeof resume === "function") {
-                resume.call(audioOutput);
-            }
-        });
+        runCleanupStep(
+            "liveAudioOutputManager.resume",
+            () => {
+                const audioOutput = AppState.liveAudioOutputManager;
+                if (!isCurrentConnect()) return;
+                const resume = audioOutput?.resume;
+                if (isCurrentConnect() && typeof resume === "function") {
+                    resume.call(audioOutput);
+                }
+            },
+            isCurrentConnect
+        );
         if (!isCurrentConnect()) return;
         const avatarVideo = getAvatarVideoElement();
         if (!isCurrentConnect()) return;
@@ -7956,9 +8253,13 @@ function cleanupActiveRecording(recorder, cleanupHook, options) {
         if (typeof cleanup === "function") {
             clearOwnedAppStateField("cleanupRecording", cleanup, isSameTake);
         } else if ((!cleanupRead.ok || options?.cleanupUnreadable) && isSameTake()) {
-            runCleanupStep("clear cleanupRecording", () => {
-                AppState.cleanupRecording = null;
-            });
+            runCleanupStep(
+                "clear cleanupRecording",
+                () => {
+                    AppState.cleanupRecording = null;
+                },
+                isSameTake
+            );
         } else if (cleanup !== null && cleanup !== undefined) {
             clearOwnedAppStateField("cleanupRecording", /** @type {(() => void) | null} */ (cleanup), isSameTake);
         }
@@ -7987,9 +8288,13 @@ function cleanupActiveRecording(recorder, cleanupHook, options) {
                 recorderReplaced = true;
             }
         } else {
-            runCleanupStep("clear mediaRecorder", () => {
-                AppState.mediaRecorder = null;
-            });
+            runCleanupStep(
+                "clear mediaRecorder",
+                () => {
+                    AppState.mediaRecorder = null;
+                },
+                isSameTake
+            );
         }
     } else if (!isSameTake()) {
         recorderReplaced = true;
@@ -8000,18 +8305,26 @@ function cleanupActiveRecording(recorder, cleanupHook, options) {
         } else if (!isSameTake()) {
             recorderReplaced = true;
         } else if ((currentRecorderRead.ok && currentRecorderRead.value === recorder) || !currentRecorderRead.ok) {
-            runCleanupStep("clear mediaRecorder", () => {
-                AppState.mediaRecorder = null;
-            });
+            runCleanupStep(
+                "clear mediaRecorder",
+                () => {
+                    AppState.mediaRecorder = null;
+                },
+                isSameTake
+            );
         }
     }
     if (!options?.cancelAlreadyCleared && isSameTake() && !recorderReplaced) {
         if (options?.hasExpectedCancel) {
             clearOwnedAppStateField("cancelRecording", options.expectedCancel ?? null, isSameTake);
         } else {
-            runCleanupStep("clear cancelRecording", () => {
-                AppState.cancelRecording = null;
-            });
+            runCleanupStep(
+                "clear cancelRecording",
+                () => {
+                    AppState.cancelRecording = null;
+                },
+                isSameTake
+            );
         }
     }
 }
@@ -8036,13 +8349,17 @@ function abandonActiveRecording() {
             readProp(AppState, "recordingAttempt", attemptReadAtStart.value) === attemptReadAtStart.value) &&
         hasScalarOwnership();
     if (!isSameTake()) return;
-    writeAppStateWithFallback("isRecording", false, "clear isRecording");
+    writeAppStateWithFallback("isRecording", false, "clear isRecording", isSameTake);
     if (!isSameTake()) return;
     const cancel = /** @type {(() => void) | null | undefined} */ (readProp(AppState, "cancelRecording"));
     if (!isSameTake()) return;
-    runCleanupStep("clear cancelRecording", () => {
-        AppState.cancelRecording = null;
-    });
+    runCleanupStep(
+        "clear cancelRecording",
+        () => {
+            AppState.cancelRecording = null;
+        },
+        isSameTake
+    );
     if (!isSameTake()) return;
     if (typeof cancel === "function") {
         const recorderReadBeforeCancel = tryReadProp(AppState, "mediaRecorder");
@@ -8071,9 +8388,13 @@ function abandonActiveRecording() {
         const cleanup = /** @type {(() => void) | null | undefined} */ (cleanupRead.value);
         const cleanupAlreadyCleared = !cleanupRead.ok || cleanup != null;
         if (cleanupAlreadyCleared) {
-            runCleanupStep("clear cleanupRecording", () => {
-                AppState.cleanupRecording = null;
-            });
+            runCleanupStep(
+                "clear cleanupRecording",
+                () => {
+                    AppState.cleanupRecording = null;
+                },
+                isSameTake
+            );
             if (!isSameTake()) return;
         }
         if (recorder) {
@@ -8154,9 +8475,13 @@ function setModalOpen(open) {
             opener = null;
         }
         if (!isCurrentModalState()) return false;
-        runCleanupStep("save modalOpener", () => {
-            AppState.modalOpener = opener;
-        });
+        runCleanupStep(
+            "save modalOpener",
+            () => {
+                AppState.modalOpener = opener;
+            },
+            isCurrentModalState
+        );
         if (!isCurrentModalState()) return false;
     } else {
         try {
@@ -8182,9 +8507,13 @@ function setModalOpen(open) {
         const opener = /** @type {{ focus?: unknown } | null | undefined} */ (readProp(AppState, "modalOpener"));
         if (!isCurrentModalState()) return false;
         if (opener) {
-            runCleanupStep("clear modalOpener", () => {
-                AppState.modalOpener = null;
-            });
+            runCleanupStep(
+                "clear modalOpener",
+                () => {
+                    AppState.modalOpener = null;
+                },
+                isCurrentModalState
+            );
             if (!isCurrentModalState()) return false;
             focusElement(opener);
             if (!isCurrentModalState()) return false;
@@ -8271,16 +8600,24 @@ function resetRecordButton() {
         !isAttemptRecordSuperseded("recordingAttempt", recordingRecord) &&
         hasScalarOwnership();
     if (!isStillOwned()) return;
-    runCleanupStep("enable recordButton", () => setOwnedDisabled(AppUI, "recordButton", false, isStillOwned));
-    if (!isStillOwned()) return;
-    runCleanupStep("reset recordButton label", () =>
-        AppUI.setButtonWithIcon("recordButton", "mic", "Record reference voice", isStillOwned)
+    runCleanupStep(
+        "enable recordButton",
+        () => setOwnedDisabled(AppUI, "recordButton", false, isStillOwned),
+        isStillOwned
     );
     if (!isStillOwned()) return;
-    runCleanupStep("clear recordStatus", () => setOwnedText(AppUI, "recordStatus", "", isStillOwned));
+    runCleanupStep(
+        "reset recordButton label",
+        () => AppUI.setButtonWithIcon("recordButton", "mic", "Record reference voice", isStillOwned),
+        isStillOwned
+    );
     if (!isStillOwned()) return;
-    runCleanupStep("hide processingSpinner", () =>
-        setOwnedHidden(AppUI, "processingSpinner", true, isStillOwned)
+    runCleanupStep("clear recordStatus", () => setOwnedText(AppUI, "recordStatus", "", isStillOwned), isStillOwned);
+    if (!isStillOwned()) return;
+    runCleanupStep(
+        "hide processingSpinner",
+        () => setOwnedHidden(AppUI, "processingSpinner", true, isStillOwned),
+        isStillOwned
     );
 }
 
@@ -8822,7 +9159,12 @@ async function handleRecordClick() {
             if (recordingStopCount !== stopCountAtStart) return;
             if (isTakeSuperseded() || cleanedUp) {
                 if (isCurrentTake()) {
-                    writeAppStateWithFallback("isRecording", false, "clear isRecording");
+                    writeAppStateWithFallback(
+                        "isRecording",
+                        false,
+                        "clear isRecording",
+                        () => isCurrentTake() && recordingStopCount === stopCountAtStart
+                    );
                 }
                 abortSupersededTake();
                 return;
@@ -8850,7 +9192,12 @@ async function handleRecordClick() {
             if (recordingStopCount !== stopCountAtStart) return;
             if (isTakeSuperseded() || cleanedUp) {
                 if (isCurrentTake()) {
-                    writeAppStateWithFallback("isRecording", false, "clear isRecording");
+                    writeAppStateWithFallback(
+                        "isRecording",
+                        false,
+                        "clear isRecording",
+                        () => isCurrentTake() && recordingStopCount === stopCountAtStart
+                    );
                 }
                 abortSupersededTake();
                 return;
@@ -8917,7 +9264,15 @@ async function handleRecordClick() {
                 isCatchFallbackScalarSuperseded() ||
                 !hasCatchUiModalScalars();
             if (hasAttempt && !superseded) {
-                writeAppStateWithFallback("isRecording", false, "clear isRecording");
+                writeAppStateWithFallback(
+                    "isRecording",
+                    false,
+                    "clear isRecording",
+                    () =>
+                        !isCatchFallbackSuperseded() &&
+                        !isAttemptSuperseded("recordingAttempt", attempt, attemptCount) &&
+                        !isCatchFallbackScalarSuperseded()
+                );
             }
             if (superseded || isCatchUiSuperseded()) return;
             console.error("Could not start the reference voice recording:", error);
@@ -8996,7 +9351,7 @@ function stopRecording() {
                 // MediaRecorder firing onstop synchronously does not misclassify
                 // this intentional stop as an unplugged microphone.
                 expectedStopCount = ++recordingStopCount;
-                writeAppStateWithFallback("isRecording", false, "clear isRecording");
+                writeAppStateWithFallback("isRecording", false, "clear isRecording", isSameTake);
                 clearedIsRecording = true;
                 if (!isSameTake()) return;
                 uiGenBeforeStop = recordButtonUiGeneration;
@@ -9103,7 +9458,12 @@ function stopRecording() {
             }
             return;
         }
-        writeAppStateWithFallback("isRecording", false, "clear isRecording");
+        writeAppStateWithFallback(
+            "isRecording",
+            false,
+            "clear isRecording",
+            () => !isRecorderReplacedOrSuperseded(isSameTakeAfterBump)
+        );
     }
     if (isRecorderReplacedOrSuperseded(isSameTakeAfterBump)) {
         if (recorder && hasStopError) {
@@ -9159,21 +9519,31 @@ function showRecordingProcessing(skipClearIsRecording = false) {
         hasScalarOwnership();
     if (!isStillOwned()) return;
     if (!skipClearIsRecording) {
-        writeAppStateWithFallback("isRecording", false, "clear isRecording");
+        writeAppStateWithFallback("isRecording", false, "clear isRecording", isStillOwned);
         if (!isStillOwned()) return;
     }
-    runCleanupStep("disable recordButton", () => setOwnedDisabled(AppUI, "recordButton", true, isStillOwned));
-    if (!isStillOwned()) return;
-    runCleanupStep("set processing recordStatus", () =>
-        setOwnedText(AppUI, "recordStatus", "Processing recorded sample...", isStillOwned)
+    runCleanupStep(
+        "disable recordButton",
+        () => setOwnedDisabled(AppUI, "recordButton", true, isStillOwned),
+        isStillOwned
     );
     if (!isStillOwned()) return;
-    runCleanupStep("show processingSpinner", () =>
-        setOwnedHidden(AppUI, "processingSpinner", false, isStillOwned)
+    runCleanupStep(
+        "set processing recordStatus",
+        () => setOwnedText(AppUI, "recordStatus", "Processing recorded sample...", isStillOwned),
+        isStillOwned
     );
     if (!isStillOwned()) return;
-    runCleanupStep("set processing recordButton label", () =>
-        AppUI.setButtonWithIcon("recordButton", "hourglass_empty", "Processing...", isStillOwned)
+    runCleanupStep(
+        "show processingSpinner",
+        () => setOwnedHidden(AppUI, "processingSpinner", false, isStillOwned),
+        isStillOwned
+    );
+    if (!isStillOwned()) return;
+    runCleanupStep(
+        "set processing recordButton label",
+        () => AppUI.setButtonWithIcon("recordButton", "hourglass_empty", "Processing...", isStillOwned),
+        isStillOwned
     );
 }
 
