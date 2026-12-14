@@ -3821,9 +3821,6 @@ class GeminiLiveAPI {
                 }
                 return;
             }
-            if (invokingPrepare && !createdByProto) {
-                throw error;
-            }
             if (createdByProto) {
                 runGeminiTeardownMethod(this, "abandonSession", sessionId);
                 if (isResumePrepareSuperseded(invokingPrepare)) {
@@ -3844,7 +3841,7 @@ class GeminiLiveAPI {
             clearOwnedCancelResumeClose();
         }
         if (!ready) return; // Cancelled by disconnect().
-        if (isResumeCancelled() || attempt !== readErrorProp(this, "connectAttempt")) {
+        if (isResumeCancelled()) {
             // Cancelled while the old connection was still closing.
             runGeminiTeardownMethod(this, "abandonSession", sessionId);
             return;
@@ -5532,7 +5529,14 @@ class GeminiLiveAPI {
                         updateBandwidthUsage.call(this);
                     }
                 } catch (error) {
-                    console.warn("Could not start bandwidth usage updates:", error);
+                    if (!isSetupSuperseded()) {
+                        console.warn("Could not start bandwidth usage updates:", error);
+                    }
+                }
+                if (isSetupSuperseded()) {
+                    rollbackSetupTimer();
+                    rollbackWebSocket();
+                    return;
                 }
             }
         } catch (error) {
@@ -6781,7 +6785,17 @@ class GeminiLiveAPI {
                 throw signalAbortError(signal);
             }
             const status = response.status;
-            const detail = httpErrorDetail(receivedData, response.statusText);
+            if (isSignalAborted(signal)) {
+                throw signalAbortError(signal);
+            }
+            const statusText = response.statusText;
+            if (isSignalAborted(signal)) {
+                throw signalAbortError(signal);
+            }
+            const detail = httpErrorDetail(receivedData, statusText);
+            if (isSignalAborted(signal)) {
+                throw signalAbortError(signal);
+            }
             throw Object.assign(
                 new Error(`HTTP ${status}${detail ? `: ${detail}` : ""}`),
                 { status }
@@ -6819,8 +6833,12 @@ class GeminiLiveAPI {
                 throw signalAbortError(signal);
             }
             const type = contentType || "no content type";
+            const status = response.status;
+            if (isSignalAborted(signal)) {
+                throw signalAbortError(signal);
+            }
             throw new Error(
-                `the server's reply wasn't JSON (HTTP ${response.status}, ${type}); ` +
+                `the server's reply wasn't JSON (HTTP ${status}, ${type}); ` +
                     "a proxy or captive portal may be in the way"
             );
         }

@@ -8575,19 +8575,23 @@ test("clearSetupTimer(), clearIdleTimer(), stopUpdateBandwidthUsage(), sendPostR
         assert.equal(api.idleTimer, 10);
         assert.deepEqual(clearedTimeouts, [101, 102, 103]);
 
-        // resume() completes cleanup (closing old WebRTC manager) even when clearTimeout/clearInterval throw.
+        // resume() completes cleanup (closing old WebRTC manager, and on custom prepare() failure
+        // tearing down idleTimer and releasing local WebRTC media) even when clearTimeout/clearInterval throw.
         api.setupTimer = 104;
         api.intervalId = 202;
-        let resumeRtcClosed = 0;
-        api.webRtcManager = { close: () => resumeRtcClosed++ };
+        const resumeRtcCloseCalls = [];
+        api.webRtcManager = { close: (opts) => resumeRtcCloseCalls.push(opts) };
         api.prepare = async () => {
             throw new Error("stop after teardown");
         };
         await assert.rejects(() => api.resume("handle-1"), /stop after teardown/);
         assert.equal(api.setupTimer, null);
         assert.equal(api.intervalId, null);
-        assert.equal(resumeRtcClosed, 1);
-        assert.deepEqual(clearedTimeouts, [101, 102, 103, 104]);
+        assert.equal(api.idleTimer, null);
+        assert.equal(resumeRtcCloseCalls.length, 2);
+        assert.equal(resumeRtcCloseCalls[0]?.keepLocalMedia, true);
+        assert.notEqual(resumeRtcCloseCalls[1]?.keepLocalMedia, true);
+        assert.deepEqual(clearedTimeouts, [101, 102, 103, 104, 10]);
         assert.deepEqual(clearedIntervals, [201, 202]);
 
         // Missing clearTimeout / clearInterval globals are also guarded.
@@ -11885,15 +11889,17 @@ test("resume() cleans up oldWebSocket and guards cancelResumeClose and connectAt
         assert.deepEqual(oldWs.closedWith, [1000]);
     }
 
-    // 3. Throwing connectAttempt getter after prepare() succeeds abandons the newly prepared session
-    //    instead of leaking the backend record.
+    // 3. Permanently throwing connectAttempt getter after prepare() succeeds abandons the newly prepared session,
+    //    tears down, reports the error, and rejects without opening a new WebSocket.
     {
         const { GeminiLiveAPI: Api, FakeWebSocket, sockets } = makeHarness({ syncClose: true });
         const api = new Api("ws://x/ws", "/api/control", "/api/post_endpoint");
         const oldWs = new FakeWebSocket("ws://x/ws?session_id=old-ca");
         api.webSocket = oldWs;
         const abandoned = [];
+        const errors = [];
         api.abandonSession = (id) => abandoned.push(id);
+        api.onErrorMessage = (msg) => errors.push(msg);
         let attemptVal = 0;
         let failAttemptGet = false;
         Object.defineProperty(api, "connectAttempt", {
@@ -11910,10 +11916,12 @@ test("resume() cleans up oldWebSocket and guards cancelResumeClose and connectAt
             failAttemptGet = true;
             return true;
         };
-        await api.resume("h-ca");
+        await assert.rejects(() => api.resume("h-ca"), /connectAttempt get boom/);
         assert.equal(abandoned.length, 1);
         assert.equal(abandoned[0], api.sessionId);
         assert.equal(sockets.length, 1); // No new WebSocket opened.
+        assert.equal(errors.length, 1);
+        assert.match(errors[0], /connectAttempt get boom/);
     }
 });
 
@@ -28865,6 +28873,504 @@ test("sendAudioMessage(), sendImageMessage(), and fetchJson() re-check WeakMap o
             () => api.fetchJson("/api/control", { a: 1 }),
             /the server's reply wasn't JSON \(HTTP 200, no content type\)/,
             `fetchJson-ctrl/${hook}`
+        );
+    }
+});
+
+test("resume() tears down and reports custom prepare() throws and avoids redundant connectAttempt reads", async () => {
+    const makeHarness = () => {
+        const timers = [];
+        const sockets = [];
+        const posts = [];
+        let nextTimerId = 1;
+        class FakeWebSocket {
+            static CONNECTING = 0;
+            static OPEN = 1;
+            static CLOSING = 2;
+            static CLOSED = 3;
+            constructor(url) {
+                this.url = String(url);
+                this.readyState = FakeWebSocket.OPEN;
+                this.onopen = null;
+                this.onclose = null;
+                this.onerror = null;
+                this.onmessage = null;
+                this.closedWith = [];
+                sockets.push(this);
+            }
+            send() {}
+            close(code) {
+                this.closedWith.push(code);
+                this.readyState = FakeWebSocket.CLOSED;
+                this.onclose?.({ code });
+            }
+        }
+        let nextControlReply = () => ({ ok: true, status: 200, json: async () => ({ idle_timeout_s: 30 }) });
+        const ctx = loadScript("gemini-live-api.js", ["GeminiLiveAPI"], {
+            AbortController,
+            WebSocket: FakeWebSocket,
+            fetch: async (url, init) => {
+                const body = init?.body ? JSON.parse(init.body) : null;
+                posts.push({ url, body });
+                return nextControlReply(url, body);
+            },
+            setTimeout: (fn, ms) => {
+                const entry = { id: nextTimerId++, fn, ms, cleared: false };
+                timers.push(entry);
+                return entry.id;
+            },
+            clearTimeout: (id) => {
+                const entry = timers.find((t) => t.id === id);
+                if (entry) entry.cleared = true;
+            },
+            setInterval: () => 999,
+            clearInterval: () => {},
+            performance: { now: () => 1000 },
+            console: { log() {}, warn() {}, error() {} },
+        });
+        return {
+            GeminiLiveAPI: ctx.GeminiLiveAPI,
+            FakeWebSocket,
+            timers,
+            sockets,
+            posts,
+            setControlReply: (fn) => {
+                nextControlReply = fn;
+            },
+        };
+    };
+
+    // 1a. 726-F1: custom this.prepare override throwing/rejecting without calling prototype prepare()
+    //     clears prior idleTimer, releases WebRTC local media (second close without keepLocalMedia: true),
+    //     and reports via _reportError() before rethrowing.
+    {
+        const { GeminiLiveAPI: API } = makeHarness();
+        const api = new API("ws://x/ws", "/api/control", "/api/post_endpoint");
+        api.transportMode = "webrtc";
+        const rtcCloseCalls = [];
+        const errors = [];
+        api.webRtcManager = {
+            completeSession() {},
+            close(opts) {
+                rtcCloseCalls.push(opts);
+            },
+        };
+        api.onErrorMessage = (msg) => errors.push(msg);
+        await api.connect();
+        assert.notEqual(api.idleTimer, null, "initial connect armed idleTimer");
+        rtcCloseCalls.length = 0;
+
+        api.prepare = async () => {
+            throw new Error("custom resume prepare boom");
+        };
+        await assert.rejects(() => api.resume("h-1"), /custom resume prepare boom/);
+        assert.equal(api.idleTimer, null, "idleTimer cleared after custom prepare failure");
+        assert.equal(rtcCloseCalls.length, 2, "pre-prepare keepLocalMedia + error teardown full release");
+        assert.equal(rtcCloseCalls[0]?.keepLocalMedia, true);
+        assert.notEqual(rtcCloseCalls[1]?.keepLocalMedia, true);
+        assert.equal(errors.length, 1);
+        assert.match(errors[0], /Could not resume the session: custom resume prepare boom/);
+    }
+
+    // 1b. 726-F1 controls: prototype prepare() failure still reports exactly once (no double report),
+    //     and a superseded custom prepare() throw resolves quietly without tearing down or reporting.
+    {
+        const { GeminiLiveAPI: API, setControlReply } = makeHarness();
+        const api = new API("ws://x/ws", "/api/control", "/api/post_endpoint");
+        const errors = [];
+        api.onErrorMessage = (msg) => errors.push(msg);
+        await api.connect();
+        setControlReply(() => ({
+            ok: false,
+            status: 400,
+            statusText: "Bad Request",
+            json: async () => ({ error: "backend rejected request" }),
+        }));
+        await assert.rejects(() => api.resume("h-proto"), /backend rejected request/);
+        assert.equal(errors.length, 1, "prototype prepare throw reported once");
+        assert.equal(api.idleTimer, null);
+    }
+    {
+        const { GeminiLiveAPI: API } = makeHarness();
+        const api = new API("ws://x/ws", "/api/control", "/api/post_endpoint");
+        const errors = [];
+        api.onErrorMessage = (msg) => errors.push(msg);
+        await api.connect();
+        api.prepare = async () => {
+            api.disconnect();
+            throw new Error("superseded custom prepare boom");
+        };
+        await assert.doesNotReject(() => api.resume("h-sup"));
+        assert.equal(errors.length, 0, "superseded custom prepare throw not reported");
+    }
+
+    // 2a. 726-F2: resume() checks connectAttempt only through isResumeCancelled() after prepare(),
+    //     so a transient/one-shot connectAttempt getter throw after prepare() does not falsely
+    //     abandon the newly prepared session or skip opening the replacement WebSocket.
+    for (const failOnRead of [1, 2]) {
+        const { GeminiLiveAPI: API, sockets, posts } = makeHarness();
+        const api = new API("ws://x/ws", "/api/control", "/api/post_endpoint");
+        api.transportMode = "websocket";
+        const errors = [];
+        api.onErrorMessage = (msg) => errors.push(msg);
+        await api.connect();
+        assert.equal(sockets.length, 1);
+
+        let attemptVal = api.connectAttempt;
+        let readsAfterPrepare = 0;
+        let postPreparePhase = false;
+        Object.defineProperty(api, "connectAttempt", {
+            configurable: true,
+            get() {
+                if (postPreparePhase) {
+                    readsAfterPrepare++;
+                    if (readsAfterPrepare === failOnRead) {
+                        throw new Error(`transient post-prepare read ${failOnRead} boom`);
+                    }
+                }
+                return attemptVal;
+            },
+            set(v) {
+                attemptVal = v;
+            },
+        });
+
+        const origPrepare = API.prototype.prepare;
+        api.prepare = async function (attempt) {
+            const ready = await origPrepare.call(this, attempt);
+            postPreparePhase = true;
+            return ready;
+        };
+
+        await assert.doesNotReject(() => api.resume(`h-transient-${failOnRead}`));
+        assert.equal(sockets.length, 2, `failOnRead=${failOnRead}: replacement WebSocket opened`);
+        assert.equal(
+            posts.filter((p) => p.body?.command === "disconnect").length,
+            0,
+            `failOnRead=${failOnRead}: prepared session not abandoned`
+        );
+        assert.equal(errors.length, 0, `failOnRead=${failOnRead}: no spurious error`);
+    }
+
+    // 2b. 726-F2 control: a real connectAttempt mismatch after prepare() still abandons the session
+    //     and skips opening the replacement WebSocket.
+    {
+        const { GeminiLiveAPI: API, sockets, posts } = makeHarness();
+        const api = new API("ws://x/ws", "/api/control", "/api/post_endpoint");
+        api.transportMode = "websocket";
+        await api.connect();
+        const origPrepare = API.prototype.prepare;
+        api.prepare = async function (attempt) {
+            const ready = await origPrepare.call(this, attempt);
+            this.connectAttempt = attempt + 1;
+            return ready;
+        };
+        await assert.doesNotReject(() => api.resume("h-mismatch"));
+        assert.equal(sockets.length, 1, "no replacement WebSocket opened after attempt bump");
+        assert.equal(
+            posts.filter((p) => p.body?.command === "disconnect").length,
+            1,
+            "newly prepared session abandoned on attempt mismatch"
+        );
+    }
+});
+
+test("setupWebSocketToService() rolls back superseded sockets across updateBandwidthUsage() and fetchJson() re-checks signal aborts after status reads", async () => {
+    // 1a. 726-F3: setupWebSocketToService() rolls back superseded socket and setupTimer when
+    //     updateBandwidthUsage (method or getter) supersedes setup and either throws or returns.
+    for (const mode of ["method-throw", "method-return", "getter-throw"]) {
+        const timers = [];
+        const sockets = [];
+        const warns = [];
+        let nextTimerId = 1;
+        class FakeWebSocket {
+            static CONNECTING = 0;
+            static OPEN = 1;
+            static CLOSING = 2;
+            static CLOSED = 3;
+            constructor(url) {
+                this.url = String(url);
+                this.readyState = FakeWebSocket.CONNECTING;
+                this.onopen = null;
+                this.onclose = null;
+                this.onerror = null;
+                this.onmessage = null;
+                this.closedWith = [];
+                sockets.push(this);
+            }
+            send() {}
+            close(code) {
+                this.closedWith.push(code);
+                this.readyState = FakeWebSocket.CLOSED;
+            }
+        }
+        const { GeminiLiveAPI: API } = loadScript("gemini-live-api.js", ["GeminiLiveAPI"], {
+            WebSocket: FakeWebSocket,
+            setTimeout: (fn, ms) => {
+                const entry = { id: nextTimerId++, fn, ms, cleared: false };
+                timers.push(entry);
+                return entry.id;
+            },
+            clearTimeout: (id) => {
+                const entry = timers.find((t) => t.id === id);
+                if (entry) entry.cleared = true;
+            },
+            setInterval: () => 999,
+            clearInterval: () => {},
+            console: { log() {}, warn: (...args) => warns.push(args), error() {} },
+        });
+        const api = new API("ws://x/ws", "/api/control", "/api/post_endpoint");
+        api.transportMode = "websocket";
+        api.sessionId = "s-1";
+        let reentered = false;
+        const triggerSupersede = () => {
+            if (reentered) return false;
+            reentered = true;
+            api.sessionId = "s-2";
+            api.setupWebSocketToService();
+            return true;
+        };
+        if (mode === "getter-throw") {
+            Object.defineProperty(api, "updateBandwidthUsage", {
+                configurable: true,
+                get() {
+                    if (triggerSupersede()) {
+                        throw new Error("updateBandwidthUsage getter supersede boom");
+                    }
+                    return () => {};
+                },
+            });
+        } else {
+            api.updateBandwidthUsage = () => {
+                if (triggerSupersede() && mode === "method-throw") {
+                    throw new Error("updateBandwidthUsage method supersede boom");
+                }
+            };
+        }
+
+        assert.doesNotThrow(() => api.setupWebSocketToService(), mode);
+        assert.equal(sockets.length, 2, `${mode}: both sockets created`);
+        assert.deepEqual(sockets[0].closedWith, [1000], `${mode}: superseded ws1 closed with 1000`);
+        assert.equal(sockets[0].readyState, FakeWebSocket.CLOSED, `${mode}: ws1 CLOSED`);
+        assert.equal(sockets[1].readyState, FakeWebSocket.CONNECTING, `${mode}: replacement ws2 kept`);
+        assert.equal(api.webSocket, sockets[1], `${mode}: api.webSocket points to ws2`);
+        assert.equal(timers.filter((t) => !t.cleared).length, 1, `${mode}: only ws2 setupTimer active`);
+        assert.equal(warns.length, 0, `${mode}: superseded throw skips stale warning`);
+    }
+
+    // 1b. 726-F3 control: non-superseding updateBandwidthUsage throw warns and leaves healthy socket open.
+    {
+        const sockets = [];
+        const warns = [];
+        class FakeWebSocket {
+            static CONNECTING = 0;
+            static OPEN = 1;
+            static CLOSING = 2;
+            static CLOSED = 3;
+            constructor(url) {
+                this.url = String(url);
+                this.readyState = FakeWebSocket.CONNECTING;
+                this.closedWith = [];
+                sockets.push(this);
+            }
+            send() {}
+            close(code) {
+                this.closedWith.push(code);
+                this.readyState = FakeWebSocket.CLOSED;
+            }
+        }
+        const { GeminiLiveAPI: API } = loadScript("gemini-live-api.js", ["GeminiLiveAPI"], {
+            WebSocket: FakeWebSocket,
+            setTimeout: () => 1,
+            clearTimeout: () => {},
+            console: { log() {}, warn: (...args) => warns.push(args), error() {} },
+        });
+        const api = new API("ws://x/ws", "/api/control", "/api/post_endpoint");
+        api.transportMode = "websocket";
+        api.sessionId = "s-ok";
+        api.updateBandwidthUsage = () => {
+            throw new Error("non-fatal bandwidth boom");
+        };
+        assert.doesNotThrow(() => api.setupWebSocketToService());
+        assert.equal(sockets.length, 1);
+        assert.deepEqual(sockets[0].closedWith, []);
+        assert.equal(api.webSocket, sockets[0]);
+        assert.equal(warns.length, 1);
+    }
+
+    // 2a. 726-F4: fetchJson() re-checks isSignalAborted(signal) after response.status,
+    //     response.statusText, receivedData.error (httpErrorDetail), and non-JSON response.status,
+    //     so fetchJson() rejects with signalAbortError(signal) and postWithRetry() reports
+    //     abortedInFlight: true instead of false.
+    for (const hook of [
+        "error-status",
+        "error-statusText",
+        "error-detail",
+        "nonjson-status",
+        "error-status-plain",
+    ]) {
+        const isNonJson = hook === "nonjson-status";
+        const isPlain = hook === "error-status-plain";
+        const controller = new AbortController();
+        const plainSignal = { aborted: false };
+        const abortReason = new Error(`aborted in ${hook}`);
+        const triggerAbort = () => {
+            if (isPlain) {
+                plainSignal.aborted = true;
+            } else {
+                controller.abort(abortReason);
+            }
+        };
+        const { GeminiLiveAPI: API } = loadScript("gemini-live-api.js", ["GeminiLiveAPI"], {
+            AbortController,
+            fetch: async () => {
+                const body = isNonJson
+                    ? "not-an-object"
+                    : hook === "error-detail"
+                      ? {
+                            get error() {
+                                triggerAbort();
+                                return "busy";
+                            },
+                        }
+                      : { error: "busy" };
+                const resp = {
+                    ok: isNonJson,
+                    headers: { get: () => "text/html" },
+                    json: async () => body,
+                };
+                Object.defineProperty(resp, "status", {
+                    configurable: true,
+                    get() {
+                        if (
+                            hook === "error-status" ||
+                            hook === "nonjson-status" ||
+                            hook === "error-status-plain"
+                        ) {
+                            triggerAbort();
+                        }
+                        return isNonJson ? 200 : 503;
+                    },
+                });
+                Object.defineProperty(resp, "statusText", {
+                    configurable: true,
+                    get() {
+                        if (hook === "error-statusText") {
+                            triggerAbort();
+                        }
+                        return "Service Unavailable";
+                    },
+                });
+                return resp;
+            },
+            console: { log() {}, warn() {}, error() {} },
+        });
+        const api = new API("ws://x/ws", "/api/control", "/api/post_endpoint");
+        const signal = isPlain ? plainSignal : controller.signal;
+        await assert.rejects(
+            () => api.fetchJson("/api/control", { a: 1 }, signal),
+            (err) =>
+                isPlain
+                    ? err?.name === "Error" && err?.message === "aborted" && err?.status === undefined
+                    : err === abortReason,
+            `fetchJson-${hook}`
+        );
+
+        // Verify postWithRetry() classifies it as cancelled + abortedInFlight: true.
+        const controller2 = new AbortController();
+        const plainListeners = new Set();
+        const plainSignal2 = {
+            aborted: false,
+            addEventListener(type, fn) {
+                if (type === "abort") plainListeners.add(fn);
+            },
+            removeEventListener(type, fn) {
+                if (type === "abort") plainListeners.delete(fn);
+            },
+        };
+        const abortReason2 = new Error(`retry aborted in ${hook}`);
+        const triggerAbort2 = () => {
+            if (isPlain) {
+                plainSignal2.aborted = true;
+                for (const fn of [...plainListeners]) fn();
+            } else {
+                controller2.abort(abortReason2);
+            }
+        };
+        const { GeminiLiveAPI: API2 } = loadScript("gemini-live-api.js", ["GeminiLiveAPI"], {
+            AbortController,
+            setTimeout: () => 1,
+            clearTimeout: () => {},
+            fetch: async () => {
+                const body = isNonJson
+                    ? "not-an-object"
+                    : hook === "error-detail"
+                      ? {
+                            get error() {
+                                triggerAbort2();
+                                return "busy";
+                            },
+                        }
+                      : { error: "busy" };
+                const resp = {
+                    ok: isNonJson,
+                    headers: { get: () => "text/html" },
+                    json: async () => body,
+                };
+                Object.defineProperty(resp, "status", {
+                    configurable: true,
+                    get() {
+                        if (
+                            hook === "error-status" ||
+                            hook === "nonjson-status" ||
+                            hook === "error-status-plain"
+                        ) {
+                            triggerAbort2();
+                        }
+                        return isNonJson ? 200 : 503;
+                    },
+                });
+                Object.defineProperty(resp, "statusText", {
+                    configurable: true,
+                    get() {
+                        if (hook === "error-statusText") {
+                            triggerAbort2();
+                        }
+                        return "Service Unavailable";
+                    },
+                });
+                return resp;
+            },
+            console: { log() {}, warn() {}, error() {} },
+        });
+        const api2 = new API2("ws://x/ws", "/api/control", "/api/post_endpoint");
+        await assert.rejects(
+            () =>
+                api2.postWithRetry(
+                    "/api/control",
+                    { a: 1 },
+                    { signal: isPlain ? plainSignal2 : controller2.signal, attempts: 2 }
+                ),
+            (err) => err?.cancelled === true && err?.abortedInFlight === true,
+            `postWithRetry-${hook}`
+        );
+    }
+
+    // 2b. 726-F4 control: non-aborted HTTP error and non-JSON reply keep their status and messages.
+    {
+        const { GeminiLiveAPI: API } = loadScript("gemini-live-api.js", ["GeminiLiveAPI"], {
+            fetch: async () => ({
+                ok: false,
+                status: 503,
+                statusText: "Service Unavailable",
+                json: async () => ({ error: "busy" }),
+            }),
+            console: { log() {}, warn() {}, error() {} },
+        });
+        const api = new API("ws://x/ws", "/api/control", "/api/post_endpoint");
+        await assert.rejects(
+            () => api.fetchJson("/api/control", { a: 1 }),
+            (err) => err?.message === "HTTP 503: busy" && err?.status === 503
         );
     }
 });
