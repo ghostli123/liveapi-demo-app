@@ -47109,3 +47109,402 @@ test("upload and sample avatar handlers guard post-nextAttempt and file.size own
         assert.deepEqual(dialogs, [], `${reason}: shows no stale modal`);
     }
 });
+
+test("setAppStatus('disconnected') expires and revokes superseded links across savedVideoLinks push and setter mutations", () => {
+    // 1. savedLinks.push() superseding status (or releasing saved links) without throwing
+    //    must expire and revoke the appended part link and stop the loop.
+    for (const mode of ["pushStatusAndRelease", "pushReleaseOnly", "pushAfterPushRelease"]) {
+        let nextUrlId = 0;
+        const activeBlobUrls = new Set();
+        const revokeCalls = [];
+        const createdLinks = [];
+        let clearRecordedChunksCalls = 0;
+        const app = loadApp({
+            URL: {
+                createObjectURL() {
+                    const url = `blob:${mode}:${++nextUrlId}`;
+                    activeBlobUrls.add(url);
+                    return url;
+                },
+                revokeObjectURL(url) {
+                    revokeCalls.push(url);
+                    activeBlobUrls.delete(url);
+                },
+            },
+        });
+        const origCreateElement = app.context.document.createElement;
+        app.context.document.createElement = function (tag) {
+            const el = origCreateElement.call(this, tag);
+            el.append = () => {};
+            if (tag === "a") {
+                el.removeHrefCalls = 0;
+                el.removeAttribute = function (attr) {
+                    if (attr === "href") {
+                        el.removeHrefCalls++;
+                        el.href = "";
+                    }
+                    if (attr === "download") {
+                        el.download = "";
+                    }
+                };
+                createdLinks.push(el);
+            }
+            return el;
+        };
+
+        const trackedLinks = [];
+        let triggered = false;
+        trackedLinks.push = function (item) {
+            if (mode === "pushAfterPushRelease") {
+                const res = Array.prototype.push.call(this, item);
+                if (this.length === 2 && !triggered) {
+                    triggered = true;
+                    app.context.setAppStatus("connecting");
+                    app.context.releaseSavedVideoLinks();
+                }
+                return res;
+            }
+            if (this.length === 1 && !triggered) {
+                triggered = true;
+                if (mode === "pushStatusAndRelease") {
+                    app.context.setAppStatus("connecting");
+                }
+                app.context.releaseSavedVideoLinks();
+            }
+            return Array.prototype.push.call(this, item);
+        };
+        app.context.ChatState.savedVideoLinks = trackedLinks;
+        app.context.AppState.liveVideoOutputManager = {
+            getRecordings: () => [new Blob(["p1"]), new Blob(["p2"]), new Blob(["p3"])],
+            clearRecordedChunks() {
+                clearRecordedChunksCalls++;
+            },
+        };
+
+        app.context.setAppStatus("disconnected");
+
+        assert.equal(triggered, true, `${mode}: supersession fired on part 2`);
+        assert.equal(createdLinks.length, 2, `${mode}: stopped before creating part 3`);
+        assert.equal(createdLinks[1].href, "", `${mode}: part 2 href cleared`);
+        assert.equal(activeBlobUrls.size, 0, `${mode}: all blob URLs revoked`);
+        if (mode === "pushAfterPushRelease") {
+            assert.equal(
+                revokeCalls.filter((u) => u === `blob:${mode}:2`).length,
+                1,
+                "pushAfterPushRelease: part 2 blob URL is revoked only once"
+            );
+            assert.equal(
+                createdLinks[1].removeHrefCalls,
+                1,
+                "pushAfterPushRelease: part 2 href is removed only once"
+            );
+        }
+        if (mode === "pushStatusAndRelease" || mode === "pushAfterPushRelease") {
+            assert.equal(clearRecordedChunksCalls, 0, `${mode}: clearRecordedChunks skipped after status supersession`);
+        } else {
+            assert.equal(clearRecordedChunksCalls, 1, "pushReleaseOnly: clearRecordedChunks still runs while disconnected");
+        }
+    }
+
+    // 2. ChatState.savedVideoLinks setter superseding status without throwing on both
+    //    non-array replacement (setSavedVideoLinks(nextLinks)) and frozen-array fallback
+    //    (setSavedVideoLinks(existing)).
+    for (const mode of ["nonArraySetter", "frozenArraySetter"]) {
+        let nextUrlId = 0;
+        const activeBlobUrls = new Set();
+        const createdLinks = [];
+        let clearRecordedChunksCalls = 0;
+        const app = loadApp({
+            URL: {
+                createObjectURL() {
+                    const url = `blob:${mode}:${++nextUrlId}`;
+                    activeBlobUrls.add(url);
+                    return url;
+                },
+                revokeObjectURL(url) {
+                    activeBlobUrls.delete(url);
+                },
+            },
+        });
+        const origCreateElement = app.context.document.createElement;
+        app.context.document.createElement = function (tag) {
+            const el = origCreateElement.call(this, tag);
+            el.append = () => {};
+            if (tag === "a") {
+                el.removeAttribute = function (attr) {
+                    if (attr === "href") el.href = "";
+                    if (attr === "download") el.download = "";
+                };
+                createdLinks.push(el);
+            }
+            return el;
+        };
+
+        let storedLinks = mode === "nonArraySetter" ? null : Object.freeze([]);
+        let triggered = false;
+        Object.defineProperty(app.context.ChatState, "savedVideoLinks", {
+            configurable: true,
+            get() {
+                return storedLinks;
+            },
+            set(value) {
+                if (!triggered) {
+                    triggered = true;
+                    app.context.setAppStatus("connecting");
+                    app.context.releaseSavedVideoLinks();
+                    return;
+                }
+                storedLinks = value;
+            },
+        });
+        app.context.AppState.liveVideoOutputManager = {
+            getRecordings: () => [new Blob(["p1"]), new Blob(["p2"])],
+            clearRecordedChunks() {
+                clearRecordedChunksCalls++;
+            },
+        };
+
+        app.context.setAppStatus("disconnected");
+
+        assert.equal(triggered, true, `${mode}: setter supersession fired`);
+        assert.equal(createdLinks.length, 1, `${mode}: stopped before creating part 2`);
+        assert.equal(createdLinks[0].href, "", `${mode}: part 1 href cleared`);
+        assert.equal(activeBlobUrls.size, 0, `${mode}: all blob URLs revoked`);
+        assert.equal(clearRecordedChunksCalls, 0, `${mode}: clearRecordedChunks skipped`);
+    }
+});
+
+test("handleFunctionCallRequest() and handleRecordClick() catch re-check cancellation and recordingAttempt ownership", async () => {
+    // 1. handleFunctionCallRequest() hasControllerError branch suppresses chat error and toolResponse
+    //    when cancelFunctionCalls() runs inside errorReason() or console.error(), while still running
+    //    remaining uncancelled calls in a multi-call batch.
+    for (const cancelSite of ["errorReason", "consoleError"]) {
+        const sentMessages = [];
+        let abortCtorCalls = 0;
+        let appRef = null;
+        const app = loadApp({
+            setTimeout: () => 1,
+            clearTimeout() {},
+            AbortController: function () {
+                abortCtorCalls++;
+                if (abortCtorCalls === 1) {
+                    const err = {};
+                    Object.defineProperty(err, "message", {
+                        configurable: true,
+                        get() {
+                            if (cancelSite === "errorReason") {
+                                appRef.context.cancelFunctionCalls(["c1"]);
+                            }
+                            return "abort controller failed";
+                        },
+                    });
+                    throw err;
+                }
+                this.signal = { aborted: false, reason: undefined };
+                this.abort = (reason) => {
+                    this.signal.aborted = true;
+                    this.signal.reason = reason;
+                };
+            },
+            console: {
+                log() {},
+                warn() {},
+                error(msg) {
+                    if (cancelSite === "consoleError" && String(msg).includes("Simulating fn1 failed:")) {
+                        appRef.context.cancelFunctionCalls(["c1"]);
+                    }
+                },
+            },
+        });
+        appRef = app;
+        const chatNodes = [];
+        app.element("text-chat").appendChild = (node) => chatNodes.push(node);
+        const api = {
+            webSocket: { readyState: 1 },
+            sessionId: `sess-${cancelSite}`,
+            frUrl: "/api/post_endpoint",
+            toolBehavior: "BLOCKING",
+            sendPostRequest: async (_url, body) => ({ ok: body.functionName }),
+            sendMessage: (msg) => sentMessages.push(msg),
+        };
+        app.context.AppState.geminiLiveApi = api;
+
+        await app.context.handleFunctionCallRequest([
+            { id: "c1", name: "fn1", args: {} },
+            { id: "c2", name: "fn2", args: {} },
+        ]);
+
+        const errorLines = chatNodes.filter((c) => String(c.className || "").includes("chat-error"));
+        assert.equal(errorLines.length, 0, `${cancelSite}: cancelled hasControllerError call logs no chat error`);
+        assert.equal(sentMessages.length, 1, `${cancelSite}: sibling uncancelled call still responds`);
+        const toolResponses = JSON.parse(JSON.stringify(sentMessages[0].toolResponse.functionResponses));
+        assert.deepEqual(
+            toolResponses.map((r) => r.id),
+            ["c2"],
+            `${cancelSite}: only uncancelled sibling c2 is answered`
+        );
+    }
+
+    // 2. handleFunctionCallRequest() skips call when controller.signal getter calls cancelFunctionCalls().
+    {
+        const sentMessages = [];
+        let postCalls = 0;
+        let appRef = null;
+        const app = loadApp({
+            setTimeout: () => 1,
+            clearTimeout() {},
+            AbortController: function () {
+                const sig = { aborted: false, reason: undefined };
+                this.abort = () => {
+                    sig.aborted = true;
+                };
+                Object.defineProperty(this, "signal", {
+                    configurable: true,
+                    get() {
+                        appRef.context.cancelFunctionCalls(["c-sig"]);
+                        return sig;
+                    },
+                });
+            },
+        });
+        appRef = app;
+        app.context.AppState.geminiLiveApi = {
+            webSocket: { readyState: 1 },
+            sessionId: "sess-sig",
+            frUrl: "/api/post_endpoint",
+            toolBehavior: "BLOCKING",
+            sendPostRequest: async () => {
+                postCalls++;
+                return { ok: true };
+            },
+            sendMessage: (msg) => sentMessages.push(msg),
+        };
+
+        await app.context.handleFunctionCallRequest([{ id: "c-sig", name: "sig_fn", args: {} }]);
+        assert.equal(postCalls, 0, "signal getter cancellation skips simulateFunctionResponse");
+        assert.equal(sentMessages.length, 0, "signal getter cancellation sends no toolResponse");
+    }
+
+    // 3. handleRecordClick() outer catch suppresses stale error modal when AppState.recordingAttempt
+    //    is directly mutated during writeAppStateWithFallback(isRecording), resetRecordButton(),
+    //    errorName(error), or deviceErrorReason(error) — both after and before recorder.start().
+    for (const site of ["clearIsRecording", "resetRecordButton", "errorName", "deviceErrorReason", "beforeStart"]) {
+        const devices = fakeRecordingDevices({ deferStop: true });
+        let messageReads = 0;
+        let nameReads = 0;
+        const customGlobals = {
+            ...devices.globals,
+            Blob,
+        };
+        if (site === "beforeStart") {
+            customGlobals.MediaRecorder = class {
+                constructor() {
+                    const err = {};
+                    Object.defineProperty(err, "name", {
+                        configurable: true,
+                        get() {
+                            nameReads++;
+                            appRef.context.AppState.recordingAttempt += 10;
+                            return "CustomCtorError";
+                        },
+                    });
+                    Object.defineProperty(err, "message", {
+                        configurable: true,
+                        get() {
+                            messageReads++;
+                            return "ctor message";
+                        },
+                    });
+                    throw err;
+                }
+            };
+        }
+        let appRef = null;
+        const app = loadApp(customGlobals);
+        appRef = app;
+        const dialogs = recordDialogs(app.context);
+        app.context.openModal();
+        app.element("newVoiceName").value = `Catch-${site}`;
+
+        if (site === "resetRecordButton") {
+            // Also verify getter/setter-backed recordingAttempt when recorderStarted === true.
+            let backingAttempt = app.context.AppState.recordingAttempt;
+            Object.defineProperty(app.context.AppState, "recordingAttempt", {
+                configurable: true,
+                get: () => backingAttempt,
+                set: (v) => {
+                    backingAttempt = v;
+                },
+            });
+            const recordBtn = app.element("recordButton");
+            let disabledVal = recordBtn.disabled;
+            let mutated = false;
+            Object.defineProperty(recordBtn, "disabled", {
+                configurable: true,
+                get: () => disabledVal,
+                set(v) {
+                    disabledVal = v;
+                    if (v === false && !mutated) {
+                        mutated = true;
+                        app.context.AppState.recordingAttempt += 10;
+                    }
+                },
+            });
+        }
+
+        if (site !== "beforeStart") {
+            let setCount = 0;
+            Object.defineProperty(app.context.AppState, "isRecording", {
+                configurable: true,
+                get: () => false,
+                set(val) {
+                    setCount++;
+                    if (val === false && site === "clearIsRecording") {
+                        app.context.AppState.recordingAttempt += 10;
+                        return;
+                    }
+                    if (val === true && setCount === 1) {
+                        const err = {};
+                        let bumped = false;
+                        Object.defineProperty(err, "name", {
+                            configurable: true,
+                            get() {
+                                nameReads++;
+                                if (site === "errorName" && !bumped) {
+                                    bumped = true;
+                                    app.context.AppState.recordingAttempt += 10;
+                                }
+                                return "CustomRecordingError";
+                            },
+                        });
+                        Object.defineProperty(err, "message", {
+                            configurable: true,
+                            get() {
+                                messageReads++;
+                                if (site === "deviceErrorReason" && !bumped) {
+                                    bumped = true;
+                                    app.context.AppState.recordingAttempt += 10;
+                                }
+                                return "isRecording write failed";
+                            },
+                        });
+                        throw err;
+                    }
+                },
+            });
+        }
+
+        const click = app.context.handleRecordClick();
+        devices.prompts[0].grant();
+        await click;
+
+        assert.deepEqual(dialogs, [], `${site}: superseded recordingAttempt suppresses catch error modal`);
+        if (site === "clearIsRecording" || site === "resetRecordButton") {
+            assert.equal(nameReads, 0, `${site}: skips errorName() once superseded`);
+            assert.equal(messageReads, 0, `${site}: skips deviceErrorReason() once superseded`);
+        }
+        if (site === "errorName" || site === "beforeStart") {
+            assert.equal(messageReads, 0, `${site}: skips deviceErrorReason() after errorName() supersedes`);
+        }
+    }
+});

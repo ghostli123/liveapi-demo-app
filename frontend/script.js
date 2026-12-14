@@ -4205,26 +4205,33 @@ async function handleFunctionCallRequest(functionCalls) {
             }
             const callSignal = readProp(calls[i].controller, "signal");
             if (!isBatchActive()) break;
-            if (readProp(callSignal, "aborted")) {
+            if (calls[i].cancelled || readProp(callSignal, "aborted")) {
                 continue; // Cancelled before it started.
             }
             if (!isBatchActive()) break;
+            if (calls[i].cancelled) {
+                continue; // Cancelled before it started.
+            }
             /** @type {{result?: unknown, error?: string, scheduling?: unknown} | null} */
             let response;
             if (calls[i].hasControllerError) {
                 const message = errorReason(calls[i].controllerError);
                 if (!isBatchActive()) break;
+                if (calls[i].cancelled) continue;
                 console.error(`Simulating ${funcCall.name} failed:`, calls[i].controllerError);
+                if (!isBatchActive()) break;
+                if (calls[i].cancelled) continue;
                 runCleanupStep("report function error in chat", () =>
                     newErrorMessage(`Function ${funcCall.name} failed: ${message}`)
                 );
                 if (!isBatchActive()) break;
+                if (calls[i].cancelled) continue;
                 response = { error: message };
             } else {
                 response = await simulateFunctionResponse(funcCall, sessionId, webSocket, calls[i]);
             }
             if (!isBatchActive()) break;
-            if (!response) continue;
+            if (!response || calls[i].cancelled) continue;
             if (schedulingVal) response.scheduling = schedulingVal;
             const id = typeof funcCall.id === "string" ? funcCall.id : undefined;
             responses.push({ call: calls[i], item: { id, name: funcCall.name, response } });
@@ -5292,6 +5299,23 @@ function isAttemptSuperseded(key, attempt, attemptCount) {
     } catch (error) {
         console.error(`Failed to read AppState.${key}:`, error);
         return attemptCount !== undefined && AppStateAttemptCounts[key] !== attemptCount;
+    }
+}
+
+/**
+ * Checks a plain data-property `AppState[key]` without invoking custom getters,
+ * detecting direct external mutations (`AppState[key] = ...`) while preserving
+ * single-read semantics for one-shot getter stubs.
+ * @param {AttemptKey} key
+ * @param {number} attempt
+ * @returns {boolean}
+ */
+function isAttemptDataValueSuperseded(key, attempt) {
+    try {
+        const desc = Object.getOwnPropertyDescriptor(AppState, key);
+        return Boolean(desc && "value" in desc && desc.value !== attempt);
+    } catch {
+        return false;
     }
 }
 
@@ -6603,21 +6627,34 @@ function setAppStatus(status) {
                                     /** @type {HTMLAnchorElement} */ staleLink,
                                     /** @type {string | null} */ blobUrl
                                 ) => {
-                                    revokeUrl(blobUrl);
-                                    try {
-                                        const removeAttribute = staleLink.removeAttribute;
-                                        if (typeof removeAttribute === "function") {
-                                            removeAttribute.call(staleLink, "href");
+                                    const isLinkObj = Boolean(
+                                        staleLink && (typeof staleLink === "object" || typeof staleLink === "function")
+                                    );
+                                    if (!isLinkObj || !revokedSavedVideoLinks.has(staleLink)) {
+                                        if (isLinkObj) {
+                                            revokedSavedVideoLinks.add(staleLink);
                                         }
-                                    } catch {
-                                        // Ignore link cleanup errors after supersession.
+                                        revokeUrl(blobUrl);
+                                    }
+                                    if (!isLinkObj || !expiredSavedVideoLinks.has(staleLink)) {
+                                        try {
+                                            const removeAttribute = staleLink.removeAttribute;
+                                            if (typeof removeAttribute === "function") {
+                                                removeAttribute.call(staleLink, "href");
+                                            }
+                                        } catch {
+                                            // Ignore link cleanup errors after supersession.
+                                        }
                                     }
                                 };
                                 /** @type {unknown} */
                                 let savedLinks = null;
                                 let savedLinksLoaded = false;
+                                let expectedSavedLinksGen = savedVideoLinksGeneration;
+                                const isSavingLinks = () =>
+                                    isCurrentStatus() && savedVideoLinksGeneration === expectedSavedLinksGen;
                                 for (let i = 0; i < recordingCount; i++) {
-                                    if (!isCurrentStatus()) break;
+                                    if (!isSavingLinks()) break;
                                     /** @type {string | null} */
                                     let url = null;
                                     let appended = false;
@@ -6625,33 +6662,33 @@ function setAppStatus(status) {
                                         const link = /** @type {HTMLAnchorElement | null} */ (
                                             createElement.call(doc, "a")
                                         );
-                                        if (!isCurrentStatus()) break;
+                                        if (!isSavingLinks()) break;
                                         if (!link) continue;
                                         const chunk = recordings[i];
-                                        if (!isCurrentStatus()) break;
+                                        if (!isSavingLinks()) break;
                                         url = createObjectURL.call(urlApi, chunk);
-                                        if (!isCurrentStatus()) {
+                                        if (!isSavingLinks()) {
                                             revokeUrl(url);
                                             break;
                                         }
                                         link.href = url;
-                                        if (!isCurrentStatus()) {
+                                        if (!isSavingLinks()) {
                                             revokeUrl(url);
                                             break;
                                         }
                                         link.download = `received_video_${stamp}_part${i + 1}.mp4`;
-                                        if (!isCurrentStatus()) {
+                                        if (!isSavingLinks()) {
                                             revokeUrl(url);
                                             break;
                                         }
                                         link.textContent = `part ${i + 1}`;
-                                        if (!isCurrentStatus()) {
+                                        if (!isSavingLinks()) {
                                             revokeUrl(url);
                                             break;
                                         }
                                         appendToLine.call(line, " ", link);
                                         appended = true;
-                                        if (!isCurrentStatus()) {
+                                        if (!isSavingLinks()) {
                                             expireSupersededLink(link, url);
                                             break;
                                         }
@@ -6660,7 +6697,7 @@ function setAppStatus(status) {
                                             if (!savedLinksLoaded) {
                                                 savedLinksLoaded = true;
                                                 savedLinks = readProp(ChatState, "savedVideoLinks");
-                                                if (!isCurrentStatus()) {
+                                                if (!isSavingLinks()) {
                                                     superseded = true;
                                                 }
                                             }
@@ -6670,22 +6707,29 @@ function setAppStatus(status) {
                                             }
                                             if (!isArrayValue(savedLinks)) {
                                                 const nextLinks = [link];
-                                                savedVideoLinksGeneration++;
+                                                expectedSavedLinksGen = ++savedVideoLinksGeneration;
                                                 setSavedVideoLinks(nextLinks);
+                                                if (!isSavingLinks()) {
+                                                    expireSupersededLink(link, url);
+                                                    break;
+                                                }
                                                 savedLinks = nextLinks;
                                             } else {
                                                 let pushed = false;
                                                 try {
                                                     const pushFn = readProp(savedLinks, "push");
-                                                    if (!isCurrentStatus()) {
+                                                    if (!isSavingLinks()) {
                                                         superseded = true;
                                                     } else if (typeof pushFn === "function") {
-                                                        savedVideoLinksGeneration++;
+                                                        expectedSavedLinksGen = ++savedVideoLinksGeneration;
                                                         pushFn.call(savedLinks, link);
                                                         pushed = true;
+                                                        if (!isSavingLinks()) {
+                                                            superseded = true;
+                                                        }
                                                     }
                                                 } catch {
-                                                    if (!isCurrentStatus()) {
+                                                    if (!isSavingLinks()) {
                                                         superseded = true;
                                                     }
                                                     // Fall back to replacing frozen/read-only array below.
@@ -6698,49 +6742,53 @@ function setAppStatus(status) {
                                                     /** @type {HTMLAnchorElement[]} */
                                                     const existing = [];
                                                     const existingCount = arrayLength(savedLinks);
-                                                    if (!isCurrentStatus()) {
+                                                    if (!isSavingLinks()) {
                                                         superseded = true;
                                                     }
                                                     for (let j = 0; !superseded && j < existingCount; j++) {
                                                         try {
                                                             const hasSlot = j in /** @type {object} */ (savedLinks);
-                                                            if (!isCurrentStatus()) {
+                                                            if (!isSavingLinks()) {
                                                                 superseded = true;
                                                                 break;
                                                             }
                                                             if (hasSlot) {
                                                                 const existingLink =
                                                                     /** @type {HTMLAnchorElement[]} */ (savedLinks)[j];
-                                                                if (!isCurrentStatus()) {
+                                                                if (!isSavingLinks()) {
                                                                     superseded = true;
                                                                     break;
                                                                 }
                                                                 existing.push(existingLink);
                                                             }
                                                         } catch {
-                                                            if (!isCurrentStatus()) {
+                                                            if (!isSavingLinks()) {
                                                                 superseded = true;
                                                                 break;
                                                             }
                                                             // Skip unreadable savedVideoLinks slot.
                                                         }
                                                     }
-                                                    if (superseded || !isCurrentStatus()) {
+                                                    if (superseded || !isSavingLinks()) {
                                                         expireSupersededLink(link, url);
                                                         break;
                                                     }
                                                     existing.push(link);
-                                                    savedVideoLinksGeneration++;
+                                                    expectedSavedLinksGen = ++savedVideoLinksGeneration;
                                                     setSavedVideoLinks(existing);
+                                                    if (!isSavingLinks()) {
+                                                        expireSupersededLink(link, url);
+                                                        break;
+                                                    }
                                                     savedLinks = existing;
                                                 }
                                             }
                                         } catch (trackError) {
-                                            if (!isCurrentStatus()) {
+                                            if (!isSavingLinks()) {
                                                 expireSupersededLink(link, url);
                                                 break;
                                             }
-                                            savedVideoLinksGeneration++;
+                                            expectedSavedLinksGen = ++savedVideoLinksGeneration;
                                             savedVideoLinksFallback.push(link);
                                             console.error("Failed to track saved avatar video link:", trackError);
                                         }
@@ -6749,6 +6797,7 @@ function setAppStatus(status) {
                                             revokeUrl(url);
                                         }
                                         console.error("Failed to save avatar video:", error);
+                                        if (!isSavingLinks()) break;
                                     }
                                 }
                             }
@@ -8497,22 +8546,30 @@ async function handleRecordClick() {
             const superseded =
                 isCatchFallbackSuperseded() ||
                 (hasAttempt && isAttemptSuperseded("recordingAttempt", attempt, attemptCount));
-            if (hasAttempt && !superseded) {
-                writeAppStateWithFallback("isRecording", false, "clear isRecording");
-            }
-            if (superseded) return;
             const modalGenBeforeReset = modalStateChangeCount;
             const modalOpenBeforeReset = modalOpenAttemptCount;
             const dialogGenBeforeReset = showModalGeneration;
             const isCatchUiSuperseded = () =>
                 isCatchFallbackSuperseded() ||
+                (hasAttempt &&
+                    (recorderStarted
+                        ? isAttemptSuperseded("recordingAttempt", attempt, attemptCount)
+                        : isAttemptDataValueSuperseded("recordingAttempt", attempt))) ||
                 modalStateChangeCount !== modalGenBeforeReset ||
                 modalOpenAttemptCount !== modalOpenBeforeReset ||
                 showModalGeneration !== dialogGenBeforeReset;
-            if (recorderStarted) resetRecordButton();
+            if (hasAttempt && !superseded) {
+                writeAppStateWithFallback("isRecording", false, "clear isRecording");
+            }
+            if (superseded || isCatchUiSuperseded()) return;
+            if (recorderStarted) {
+                resetRecordButton();
+                if (isCatchUiSuperseded()) return;
+            }
+            const errName = errorName(error);
             if (isCatchUiSuperseded()) return;
             const modalText =
-                errorName(error) === "NotAllowedError"
+                errName === "NotAllowedError"
                     ? "Could not access the microphone. Please check your browser permissions."
                     : `Could not start recording: ${deviceErrorReason(error)}`;
             if (isCatchUiSuperseded()) return;
