@@ -45270,3 +45270,361 @@ test("handleRecordClick() recorder.onstop and stopRecording() re-check ownership
         }
     }
 });
+
+test("setAvatarImage(), useSampleAvatar(), and handleFcFileInputChange() re-check attempt ownership across consecutive getters", async () => {
+    // 1. setAvatarImage(): re-entrant useStockAvatar() inside blob.type skips blob.size (even for invalid MIME),
+    //    and re-entrant useStockAvatar() inside blob.size skips validateUploadSize / FileReader; control still rejects.
+    for (const mode of ["typeValidSupersede", "typeInvalidSupersede", "sizeOversizeSupersede", "controlOversize"]) {
+        let sizeReads = 0;
+        let readerCalls = 0;
+        class SpyFileReader {
+            readAsDataURL() {
+                readerCalls++;
+                this.result = "data:image/png;base64,AA==";
+                queueMicrotask(() => this.onload && this.onload());
+            }
+        }
+        const app = loadApp({ FileReader: SpyFileReader });
+        const dialogs = recordDialogs(app.context);
+        const file = {
+            name: `${mode}.png`,
+            get type() {
+                if (mode === "typeValidSupersede" || mode === "typeInvalidSupersede") {
+                    app.context.useStockAvatar();
+                }
+                return mode === "typeInvalidSupersede" ? "text/plain" : "image/png";
+            },
+            get size() {
+                sizeReads++;
+                if (mode === "sizeOversizeSupersede") {
+                    app.context.useStockAvatar();
+                }
+                return mode === "sizeOversizeSupersede" || mode === "controlOversize" ? 50 * 1024 * 1024 : 64;
+            },
+        };
+        await app.context.handleAvatarFileInputChange({ target: { files: [file], value: file.name } });
+        if (mode === "typeValidSupersede" || mode === "typeInvalidSupersede") {
+            assert.equal(sizeReads, 0, `${mode}: skips blob.size after supersession in blob.type`);
+            assert.equal(readerCalls, 0, `${mode}: skips FileReader`);
+            assert.equal(dialogs.length, 0, `${mode}: suppresses error dialog`);
+        } else if (mode === "sizeOversizeSupersede") {
+            assert.equal(sizeReads, 1, `${mode}: reads blob.size once`);
+            assert.equal(readerCalls, 0, `${mode}: skips FileReader`);
+            assert.equal(dialogs.length, 0, `${mode}: suppresses oversize error dialog`);
+        } else {
+            assert.equal(sizeReads, 1, `${mode}: reads blob.size once`);
+            assert.equal(readerCalls, 0, `${mode}: skips FileReader for oversize image`);
+            assert.equal(dialogs.length, 1, `${mode}: shows oversize error dialog when still owned`);
+        }
+    }
+
+    // 2. useSampleAvatar(): re-entrant useStockAvatar() inside response.ok skips response.status and response.blob;
+    //    supersession inside response.status returns quietly without throwing; control still reports HTTP status.
+    for (const mode of ["okFalseSupersede", "okTrueSupersede", "statusSupersede", "controlHttp500"]) {
+        let statusReads = 0;
+        let blobReads = 0;
+        let appRef = null;
+        appRef = loadApp({
+            fetch: async () => ({
+                get ok() {
+                    if (mode === "okFalseSupersede" || mode === "okTrueSupersede") {
+                        appRef.context.useStockAvatar();
+                    }
+                    return mode === "okTrueSupersede";
+                },
+                get status() {
+                    statusReads++;
+                    if (mode === "statusSupersede") {
+                        appRef.context.useStockAvatar();
+                    }
+                    return 503;
+                },
+                get blob() {
+                    blobReads++;
+                    return async () => ({ type: "image/png", size: 4 });
+                },
+            }),
+        });
+        const dialogs = recordDialogs(appRef.context);
+        await appRef.context.useSampleAvatar();
+        if (mode === "okFalseSupersede" || mode === "okTrueSupersede") {
+            assert.equal(statusReads, 0, `${mode}: skips response.status`);
+            assert.equal(blobReads, 0, `${mode}: skips response.blob`);
+            assert.equal(dialogs.length, 0, `${mode}: suppresses dialog`);
+        } else if (mode === "statusSupersede") {
+            assert.equal(statusReads, 1, `${mode}: reads response.status once`);
+            assert.equal(blobReads, 0, `${mode}: skips response.blob`);
+            assert.equal(dialogs.length, 0, `${mode}: suppresses HTTP error dialog`);
+        } else {
+            assert.equal(statusReads, 1, `${mode}: reads response.status once`);
+            assert.equal(dialogs.length, 1, `${mode}: shows HTTP error dialog when owned`);
+            assert.match(dialogs[0], /HTTP 503/);
+        }
+    }
+
+    // 3. handleFcFileInputChange(): re-entrant removeFunctionDeclarations() inside toFunctionDeclarations(),
+    //    rawDeclarations.length, rawDeclarations[0] (normal or throwing), or d.name stops before trailing reads.
+    for (const mode of ["toDecls", "length", "slot0", "slot0Throw", "name0", "controlValid"]) {
+        let lengthReads = 0;
+        let slot0Reads = 0;
+        let slot1Reads = 0;
+        let name0Reads = 0;
+        let appRef = null;
+        appRef = loadApp({
+            GeminiLiveAPI: class {
+                static toFunctionDeclarations() {
+                    if (mode === "toDecls") {
+                        appRef.context.removeFunctionDeclarations();
+                    }
+                    const target = [{ name: "fn0" }, { name: "fn1" }];
+                    return new Proxy(target, {
+                        get(_t, prop) {
+                            if (prop === "length") {
+                                lengthReads++;
+                                if (mode === "length") {
+                                    appRef.context.removeFunctionDeclarations();
+                                }
+                                return 2;
+                            }
+                            if (prop === "0") {
+                                slot0Reads++;
+                                if (mode === "slot0") {
+                                    appRef.context.removeFunctionDeclarations();
+                                }
+                                if (mode === "slot0Throw") {
+                                    appRef.context.removeFunctionDeclarations();
+                                    throw new Error("slot0 boom");
+                                }
+                                return {
+                                    get name() {
+                                        name0Reads++;
+                                        if (mode === "name0") {
+                                            appRef.context.removeFunctionDeclarations();
+                                        }
+                                        return "fn0";
+                                    },
+                                };
+                            }
+                            if (prop === "1") {
+                                slot1Reads++;
+                                return { name: "fn1" };
+                            }
+                            return undefined;
+                        },
+                    });
+                }
+            },
+        });
+        const dialogs = recordDialogs(appRef.context);
+        const file = { name: `${mode}.json`, size: 12, text: async () => "[]" };
+        await appRef.context.handleFcFileInputChange({ target: { files: [file], value: file.name } });
+        if (mode === "toDecls") {
+            assert.equal(lengthReads, 0, `${mode}: skips rawDeclarations.length`);
+            assert.equal(slot0Reads, 0, `${mode}: skips rawDeclarations[0]`);
+            assert.equal(dialogs.length, 0, `${mode}: suppresses dialog`);
+        } else if (mode === "length") {
+            assert.equal(lengthReads, 1, `${mode}: reads length once`);
+            assert.equal(slot0Reads, 0, `${mode}: skips rawDeclarations[0]`);
+            assert.equal(dialogs.length, 0, `${mode}: suppresses dialog`);
+        } else if (mode === "slot0" || mode === "slot0Throw") {
+            assert.equal(slot0Reads, 1, `${mode}: reads slot 0 once`);
+            assert.equal(name0Reads, 0, `${mode}: skips d.name`);
+            assert.equal(slot1Reads, 0, `${mode}: skips slot 1`);
+            assert.equal(dialogs.length, 0, `${mode}: suppresses dialog`);
+        } else if (mode === "name0") {
+            assert.equal(name0Reads, 1, `${mode}: reads name 0 once`);
+            assert.equal(slot1Reads, 0, `${mode}: skips slot 1`);
+            assert.equal(dialogs.length, 0, `${mode}: suppresses dialog`);
+        } else {
+            assert.equal(slot0Reads, 1, `${mode}: reads slot 0`);
+            assert.equal(name0Reads, 1, `${mode}: reads name 0`);
+            assert.equal(slot1Reads, 1, `${mode}: reads slot 1`);
+            assert.equal(dialogs.length, 1, `${mode}: loads declarations when owned`);
+            assert.match(dialogs[0], /Loaded 2 function declaration/);
+        }
+    }
+});
+
+test('setAppStatus("disconnected") re-checks status ownership across link setters and frozen savedVideoLinks fallback', () => {
+    // 1. Re-entrant setAppStatus("connected") inside link.href, link.download, or link.textContent revokes
+    //    the blob URL and skips trailing setters and appends.
+    for (const site of ["href", "download", "textContent"]) {
+        let downloadWrites = 0;
+        let textWrites = 0;
+        let appendCalls = 0;
+        const revoked = [];
+        let appRef = null;
+        appRef = loadApp({
+            URL: {
+                createObjectURL: () => `blob:${site}`,
+                revokeObjectURL: (url) => {
+                    revoked.push(url);
+                },
+            },
+        });
+        const origCreate = appRef.context.document.createElement.bind(appRef.context.document);
+        appRef.context.document.createElement = (tag) => {
+            if (tag === "a") {
+                const a = {};
+                Object.defineProperty(a, "href", {
+                    configurable: true,
+                    set() {
+                        if (site === "href") {
+                            appRef.context.setAppStatus("connected");
+                        }
+                    },
+                });
+                Object.defineProperty(a, "download", {
+                    configurable: true,
+                    set() {
+                        downloadWrites++;
+                        if (site === "download") {
+                            appRef.context.setAppStatus("connected");
+                        }
+                    },
+                });
+                Object.defineProperty(a, "textContent", {
+                    configurable: true,
+                    set() {
+                        textWrites++;
+                        if (site === "textContent") {
+                            appRef.context.setAppStatus("connected");
+                        }
+                    },
+                });
+                return a;
+            }
+            const el = origCreate(tag);
+            el.append = (...args) => {
+                appendCalls += args.length;
+            };
+            return el;
+        };
+        appRef.context.AppState.liveVideoOutputManager = {
+            getRecordings: () => [new Blob(["a"]), new Blob(["b"])],
+            clearRecordedChunks() {},
+        };
+        appRef.context.setAppStatus("disconnected");
+
+        assert.deepEqual(revoked, [`blob:${site}`], `${site}: revokes blob URL once`);
+        assert.equal(appendCalls, 0, `${site}: skips appending superseded link`);
+        if (site === "href") {
+            assert.equal(downloadWrites, 0, "href: skips link.download");
+            assert.equal(textWrites, 0, "href: skips link.textContent");
+        } else if (site === "download") {
+            assert.equal(downloadWrites, 1, "download: writes link.download once");
+            assert.equal(textWrites, 0, "download: skips link.textContent");
+        } else {
+            assert.equal(downloadWrites, 1, "textContent: writes link.download once");
+            assert.equal(textWrites, 1, "textContent: writes link.textContent once");
+        }
+    }
+
+    // 2. Frozen/unwritable savedVideoLinks fallback: re-entrant setAppStatus("connected") inside length,
+    //    `in` trap, slot getter (normal or throwing) expires the appended link without calling
+    //    setSavedVideoLinks(existing) or pushing into fallback; control still replaces the frozen array.
+    for (const site of ["length", "has", "slot0", "slot0Throw", "controlFrozen"]) {
+        const revoked = [];
+        let lengthReads = 0;
+        let slot0Reads = 0;
+        let slot1Reads = 0;
+        let superseded = false;
+        let overwroteAfterSupersede = false;
+        let appRef = null;
+        appRef = loadApp({
+            URL: {
+                createObjectURL: () => `blob:${site}`,
+                revokeObjectURL: (url) => {
+                    revoked.push(url);
+                },
+            },
+        });
+        const origCreate = appRef.context.document.createElement.bind(appRef.context.document);
+        const createdLinks = [];
+        appRef.context.document.createElement = (tag) => {
+            const el = origCreate(tag);
+            el.append = () => {};
+            if (tag === "a") {
+                el.removeAttribute = (name) => {
+                    if (name === "href") el.href = "";
+                };
+                createdLinks.push(el);
+            }
+            return el;
+        };
+
+        const rawTarget = [{ href: "blob:old0" }, { href: "blob:old1" }];
+        let storedLinks = new Proxy(rawTarget, {
+            has(_t, prop) {
+                if (prop === "0" && site === "has" && !superseded) {
+                    superseded = true;
+                    appRef.context.setAppStatus("connected");
+                }
+                return prop === "0" || prop === "1";
+            },
+            get(_t, prop) {
+                if (prop === "push") return null;
+                if (prop === "length") {
+                    lengthReads++;
+                    if (site === "length" && !superseded) {
+                        superseded = true;
+                        appRef.context.setAppStatus("connected");
+                    }
+                    return 2;
+                }
+                if (prop === "0") {
+                    slot0Reads++;
+                    if ((site === "slot0" || site === "slot0Throw") && !superseded) {
+                        superseded = true;
+                        appRef.context.setAppStatus("connected");
+                        if (site === "slot0Throw") {
+                            throw new Error("saved slot0 boom");
+                        }
+                    }
+                    return rawTarget[0];
+                }
+                if (prop === "1") {
+                    slot1Reads++;
+                    return rawTarget[1];
+                }
+                return undefined;
+            },
+        });
+        Object.defineProperty(appRef.context.ChatState, "savedVideoLinks", {
+            configurable: true,
+            get() {
+                return storedLinks;
+            },
+            set(v) {
+                if (superseded) {
+                    overwroteAfterSupersede = true;
+                }
+                storedLinks = v;
+            },
+        });
+        appRef.context.AppState.liveVideoOutputManager = {
+            getRecordings: () => [new Blob(["a"]), new Blob(["b"])],
+            clearRecordedChunks() {},
+        };
+        appRef.context.setAppStatus("disconnected");
+
+        if (site === "controlFrozen") {
+            assert.equal(Array.isArray(storedLinks), true, "controlFrozen: replaced with plain array");
+            assert.equal(storedLinks.length, 4, "controlFrozen: kept 2 prior links and added 2 new links");
+            assert.equal(revoked.length, 0, "controlFrozen: keeps active blob URLs");
+        } else {
+            assert.equal(superseded, true, `${site}: supersession triggered`);
+            assert.equal(overwroteAfterSupersede, false, `${site}: did not overwrite ChatState.savedVideoLinks`);
+            assert.equal(slot1Reads, 0, `${site}: stopped before reading slot 1`);
+            assert.ok(revoked.includes(`blob:${site}`), `${site}: revoked superseded link blob URL`);
+            assert.equal(createdLinks.length, 1, `${site}: did not process second recording chunk`);
+            assert.equal(createdLinks[0].href, "", `${site}: expired appended link href`);
+            if (site === "length") {
+                assert.equal(lengthReads, 1, "length: read length once");
+                assert.equal(slot0Reads, 0, "length: skipped slot 0");
+            } else if (site === "has") {
+                assert.equal(slot0Reads, 0, "has: skipped slot 0 value read");
+            }
+        }
+    }
+});

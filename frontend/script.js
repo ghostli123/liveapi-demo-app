@@ -2343,16 +2343,18 @@ async function setAvatarImage(blob, name, attempt, attemptCount = AppStateAttemp
         throw new Error("use a PNG, JPEG or WebP image.");
     }
     const rawType = blob.type;
+    if (isAttemptStale("avatarAttempt", attempt, attemptCount)) return;
     const mimeType = typeof rawType === "string" ? rawType.split(";", 1)[0].trim().toLowerCase() : "";
     if (!AVATAR_IMAGE_TYPES.has(mimeType)) {
         throw new Error("use a PNG, JPEG or WebP image.");
     }
-    validateUploadSize(blob.size, {
+    const blobSize = blob.size;
+    if (isAttemptStale("avatarAttempt", attempt, attemptCount)) return;
+    validateUploadSize(blobSize, {
         maxBytes: MAX_AVATAR_IMAGE_BYTES,
         kind: "image",
         formatLimit: formatMegabytes,
     });
-    if (isAttemptStale("avatarAttempt", attempt, attemptCount)) return;
     const base64 = await blobToBase64(blob);
     if (isAttemptStale("avatarAttempt", attempt, attemptCount)) return;
     if (!base64) {
@@ -2452,8 +2454,13 @@ async function useSampleAvatar() {
         hasAttempt = true;
         const response = await fetch("/frontend/assets/avatar_image.png");
         if (isAttemptSuperseded("avatarAttempt", attempt, attemptCount)) return;
-        if (!response.ok) throw new Error(`HTTP ${response.status}`);
+        const ok = response.ok;
         if (isAttemptSuperseded("avatarAttempt", attempt, attemptCount)) return;
+        if (!ok) {
+            const status = response.status;
+            if (isAttemptSuperseded("avatarAttempt", attempt, attemptCount)) return;
+            throw new Error(`HTTP ${status}`);
+        }
         const readBlob = response.blob;
         if (isAttemptSuperseded("avatarAttempt", attempt, attemptCount)) return;
         if (typeof readBlob !== "function") {
@@ -2639,6 +2646,7 @@ async function handleFcFileInputChange(event) {
         });
         if (modalSuperseded || isAttemptStale("fcAttempt", attempt, attemptCount)) return;
         const rawDeclarations = GeminiLiveAPI.toFunctionDeclarations(JSON.parse(text));
+        if (isAttemptStale("fcAttempt", attempt, attemptCount)) return;
         /** @type {Record<string, unknown>[]} */
         const declarations = [];
         /** @type {string[]} */
@@ -2646,19 +2654,24 @@ async function handleFcFileInputChange(event) {
         let hasUnnamed = false;
         if (isArrayValue(rawDeclarations)) {
             const declarationCount = arrayLength(rawDeclarations);
+            if (isAttemptStale("fcAttempt", attempt, attemptCount)) return;
             for (let i = 0; i < declarationCount; i++) {
+                if (isAttemptStale("fcAttempt", attempt, attemptCount)) return;
                 let d;
                 try {
                     d = /** @type {unknown[]} */ (rawDeclarations)[i];
                 } catch {
+                    if (isAttemptStale("fcAttempt", attempt, attemptCount)) return;
                     hasUnnamed = true;
                     break;
                 }
+                if (isAttemptStale("fcAttempt", attempt, attemptCount)) return;
                 if (!isNonArrayObject(d)) {
                     hasUnnamed = true;
                     break;
                 }
                 const rawName = readProp(d, "name");
+                if (isAttemptStale("fcAttempt", attempt, attemptCount)) return;
                 const trimmedName = typeof rawName === "string" ? rawName.trim() : "";
                 if (!trimmedName) {
                     hasUnnamed = true;
@@ -2668,10 +2681,10 @@ async function handleFcFileInputChange(event) {
                 declarationNames.push(trimmedName);
             }
         }
+        if (isAttemptStale("fcAttempt", attempt, attemptCount)) return;
         if (declarations.length === 0 || hasUnnamed) {
             throw new Error("expected a list of function declarations, each with a non-empty name");
         }
-        if (isAttemptStale("fcAttempt", attempt, attemptCount)) return;
         setAppState("functionCallDefinition", declarations);
         const isFcOwned = () => !isAttemptSuperseded("fcAttempt", attempt, attemptCount);
         if (!isFcOwned()) return;
@@ -6570,7 +6583,15 @@ function setAppStatus(status) {
                                             break;
                                         }
                                         link.href = url;
+                                        if (!isCurrentStatus()) {
+                                            revokeUrl(url);
+                                            break;
+                                        }
                                         link.download = `received_video_${stamp}_part${i + 1}.mp4`;
+                                        if (!isCurrentStatus()) {
+                                            revokeUrl(url);
+                                            break;
+                                        }
                                         link.textContent = `part ${i + 1}`;
                                         if (!isCurrentStatus()) {
                                             revokeUrl(url);
@@ -6625,16 +6646,36 @@ function setAppStatus(status) {
                                                     /** @type {HTMLAnchorElement[]} */
                                                     const existing = [];
                                                     const existingCount = arrayLength(savedLinks);
-                                                    for (let j = 0; j < existingCount; j++) {
+                                                    if (!isCurrentStatus()) {
+                                                        superseded = true;
+                                                    }
+                                                    for (let j = 0; !superseded && j < existingCount; j++) {
                                                         try {
-                                                            if (j in /** @type {object} */ (savedLinks)) {
-                                                                existing.push(
-                                                                    /** @type {HTMLAnchorElement[]} */ (savedLinks)[j]
-                                                                );
+                                                            const hasSlot = j in /** @type {object} */ (savedLinks);
+                                                            if (!isCurrentStatus()) {
+                                                                superseded = true;
+                                                                break;
+                                                            }
+                                                            if (hasSlot) {
+                                                                const existingLink =
+                                                                    /** @type {HTMLAnchorElement[]} */ (savedLinks)[j];
+                                                                if (!isCurrentStatus()) {
+                                                                    superseded = true;
+                                                                    break;
+                                                                }
+                                                                existing.push(existingLink);
                                                             }
                                                         } catch {
+                                                            if (!isCurrentStatus()) {
+                                                                superseded = true;
+                                                                break;
+                                                            }
                                                             // Skip unreadable savedVideoLinks slot.
                                                         }
+                                                    }
+                                                    if (superseded || !isCurrentStatus()) {
+                                                        expireSupersededLink(link, url);
+                                                        break;
                                                     }
                                                     existing.push(link);
                                                     savedVideoLinksGeneration++;
