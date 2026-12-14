@@ -44549,3 +44549,428 @@ test('setAppStatus("disconnected"), cancelFunctionCalls(), and upload/sample-ava
         assert.match(badApp.element("dialogMessage").textContent, /Could not load the sample avatar image/);
     }
 });
+
+test("handleSessionResumptionReconnect() and connectBtnClick() avatarVideo.play() guard thenable ownership and suppress native rejections", async () => {
+    const unhandled = [];
+    const onUnhandled = (reason) => unhandled.push(reason);
+    process.on("unhandledRejection", onUnhandled);
+    try {
+        // 1a. handleSessionResumptionReconnect(): re-entrant endSession() inside onErrorMessage
+        //     result.then getter skips invoking the stale then() callback.
+        {
+            const app = loadFunctionCalls();
+            let staleThenCalls = 0;
+            const thenable = {};
+            Object.defineProperty(thenable, "then", {
+                configurable: true,
+                get() {
+                    app.context.endSession();
+                    return () => {
+                        staleThenCalls++;
+                    };
+                },
+            });
+            app.api.resume = null;
+            app.api.onErrorMessage = () => thenable;
+            await assert.doesNotReject(() => app.context.handleSessionResumptionReconnect());
+            assert.equal(staleThenCalls, 0, "handleSessionResumptionReconnect: skips stale result.then()");
+        }
+
+        // 1b. handleSessionResumptionReconnect(): native rejected Promise returned after sync
+        //     endSession(), with a superseding .then getter, or with a throwing .then getter
+        //     suppresses unhandled rejections without invoking custom stale .then().
+        for (const mode of ["syncEndSession", "supersedeInThenGetter", "throwInThenGetter"]) {
+            const app = loadFunctionCalls();
+            let thenGetterReads = 0;
+            let staleThenCalls = 0;
+            app.api.resume = null;
+            app.api.onErrorMessage = () => {
+                if (mode === "syncEndSession") {
+                    app.context.endSession();
+                }
+                const rejected = Promise.reject(new Error(`resume-${mode}`));
+                Object.defineProperty(rejected, "then", {
+                    configurable: true,
+                    get() {
+                        thenGetterReads++;
+                        if (mode === "supersedeInThenGetter") {
+                            app.context.endSession();
+                            return () => {
+                                staleThenCalls++;
+                            };
+                        }
+                        if (mode === "throwInThenGetter") {
+                            throw new Error("hostile then getter");
+                        }
+                        return () => {
+                            staleThenCalls++;
+                        };
+                    },
+                });
+                return rejected;
+            };
+            await assert.doesNotReject(() => app.context.handleSessionResumptionReconnect());
+            await settle();
+            assert.equal(staleThenCalls, 0, `handleSessionResumptionReconnect/${mode}: no stale then call`);
+            if (mode === "syncEndSession") {
+                assert.equal(thenGetterReads, 0, "syncEndSession: skips reading result.then after endSession");
+            }
+            if (mode === "throwInThenGetter") {
+                assert.ok(
+                    app.errors.some((line) => /Session resumption error callback failed/.test(line)),
+                    "throwInThenGetter: logs callback failure"
+                );
+            }
+        }
+
+        // 1c. handleSessionResumptionReconnect(): still-owned rejecting native Promise logs rejection.
+        {
+            const app = loadFunctionCalls();
+            app.api.resume = null;
+            app.api.onErrorMessage = async () => {
+                throw new Error("still-owned async reject");
+            };
+            await assert.doesNotReject(() => app.context.handleSessionResumptionReconnect());
+            await settle();
+            assert.ok(
+                app.errors.some((line) => /Session resumption error callback rejected/.test(line)),
+                "owned async rejection is logged"
+            );
+        }
+
+        // 2a. connectBtnClick() avatarVideo.play(): re-entrant endSession() or overlapping connect
+        //     inside result.then getter skips invoking stale then() and aborts connect.
+        for (const trigger of ["endSession", "reconnect"]) {
+            let avatarVideo = null;
+            const app = loadSession({ getAvatarVideoElement: () => avatarVideo });
+            let staleThenCalls = 0;
+            let connectCalls = 0;
+            let hooked = false;
+            const makeApi = () =>
+                new Proxy(
+                    {
+                        connect() {
+                            connectCalls++;
+                        },
+                        disconnect() {},
+                    },
+                    { get: (target, prop) => (prop in target ? target[prop] : () => {}) }
+                );
+            app.context.AppState.geminiLiveApi = makeApi();
+            const thenable = {};
+            Object.defineProperty(thenable, "then", {
+                configurable: true,
+                get() {
+                    if (!hooked) {
+                        hooked = true;
+                        if (trigger === "endSession") {
+                            app.context.endSession();
+                        } else {
+                            avatarVideo.play = () => Promise.resolve();
+                            app.context.connectBtnClick();
+                        }
+                    }
+                    return () => {
+                        staleThenCalls++;
+                    };
+                },
+            });
+            avatarVideo = { muted: true, play: () => thenable };
+            app.context.connectBtnClick();
+            assert.equal(hooked, true, `avatarVideo.play/${trigger}: getter ran`);
+            assert.equal(staleThenCalls, 0, `avatarVideo.play/${trigger}: skips stale then()`);
+            assert.equal(connectCalls, trigger === "reconnect" ? 1 : 0, `avatarVideo.play/${trigger}: stale connect aborted`);
+        }
+
+        // 2b. connectBtnClick() avatarVideo.play(): rejected native Promise after sync endSession(),
+        //     superseding .then getter, throwing .then getter, or normal rejection causes no unhandled rejection.
+        for (const mode of ["syncEndSession", "supersedeInThenGetter", "throwInThenGetter", "normalReject"]) {
+            let avatarVideo = null;
+            const app = loadSession({ getAvatarVideoElement: () => avatarVideo });
+            let thenGetterReads = 0;
+            let staleThenCalls = 0;
+            let connectCalls = 0;
+            app.context.AppState.geminiLiveApi = new Proxy(
+                {
+                    connect() {
+                        connectCalls++;
+                    },
+                    disconnect() {},
+                },
+                { get: (target, prop) => (prop in target ? target[prop] : () => {}) }
+            );
+            avatarVideo = {
+                muted: true,
+                play: () => {
+                    if (mode === "syncEndSession") {
+                        app.context.endSession();
+                    }
+                    const rejected = Promise.reject(new Error(`play-${mode}`));
+                    if (mode !== "normalReject") {
+                        Object.defineProperty(rejected, "then", {
+                            configurable: true,
+                            get() {
+                                thenGetterReads++;
+                                if (mode === "supersedeInThenGetter") {
+                                    app.context.endSession();
+                                    return () => {
+                                        staleThenCalls++;
+                                    };
+                                }
+                                if (mode === "throwInThenGetter") {
+                                    throw new Error("hostile play then getter");
+                                }
+                                return () => {
+                                    staleThenCalls++;
+                                };
+                            },
+                        });
+                    }
+                    return rejected;
+                },
+            };
+            app.context.connectBtnClick();
+            await settle();
+            assert.equal(staleThenCalls, 0, `avatarVideo.play/${mode}: no stale then call`);
+            if (mode === "syncEndSession") {
+                assert.equal(thenGetterReads, 0, "avatarVideo.play/syncEndSession: skips reading result.then");
+                assert.equal(connectCalls, 0, "avatarVideo.play/syncEndSession: aborts connect");
+            } else if (mode === "supersedeInThenGetter") {
+                assert.equal(connectCalls, 0, "avatarVideo.play/supersedeInThenGetter: aborts connect");
+            } else {
+                assert.equal(connectCalls, 1, `avatarVideo.play/${mode}: proceeds with connect`);
+            }
+        }
+
+        assert.deepEqual(unhandled, [], "zero unhandled Promise rejections across all modes");
+    } finally {
+        process.off("unhandledRejection", onUnhandled);
+    }
+});
+
+test("startAudioInput() and handleRecordClick() limitTimer/cancel re-check ownership across consecutive getters", async () => {
+    // 1. startAudioInput(): re-entrant endSession() or micAttempt bump inside AppState.geminiLiveApi,
+    //    pre-await processor, post-await processor, or post-await AppState.geminiLiveApi getters
+    //    stops immediately without reading downstream properties.
+    {
+        const app = loadSession();
+        let transportReads = 0;
+        let triggered = false;
+        let ended = false;
+        const api = {
+            disconnect() {},
+            get transportMode() {
+                if (ended) transportReads++;
+                return "websocket";
+            },
+        };
+        Object.defineProperty(app.context.AppState, "geminiLiveApi", {
+            configurable: true,
+            get() {
+                if (!triggered) {
+                    triggered = true;
+                    app.context.endSession();
+                    ended = true;
+                }
+                return api;
+            },
+            set() {},
+        });
+        const started = await app.context.startAudioInput();
+        assert.equal(started, false);
+        assert.equal(ended, true);
+        assert.equal(transportReads, 0, "startAudioInput: skips transportMode read when geminiLiveApi getter ends session");
+    }
+    for (const phase of ["preProcessor", "postProcessor", "postApi"]) {
+        const app = loadSession();
+        let staleSetupReads = 0;
+        let staleApiReads = 0;
+        let afterAwait = false;
+        let triggered = false;
+        let ended = false;
+        const api = {
+            transportMode: "websocket",
+            disconnect() {},
+            get isSetupComplete() {
+                if (ended) staleSetupReads++;
+                return true;
+            },
+        };
+        let currentApi = api;
+        Object.defineProperty(app.context.AppState, "geminiLiveApi", {
+            configurable: true,
+            get() {
+                if (phase === "postProcessor" && ended) {
+                    staleApiReads++;
+                }
+                if (phase === "postApi" && afterAwait && !triggered) {
+                    triggered = true;
+                    app.context.endSession();
+                    ended = true;
+                }
+                return currentApi;
+            },
+            set(v) {
+                currentApi = v;
+            },
+        });
+        app.context.AppState.liveAudioInputManager = {
+            get processor() {
+                if (phase === "preProcessor" && !triggered) {
+                    triggered = true;
+                    app.context.endSession();
+                    ended = true;
+                    return {};
+                }
+                if (phase === "postProcessor" && afterAwait && !triggered) {
+                    triggered = true;
+                    app.context.endSession();
+                    ended = true;
+                    return {};
+                }
+                return afterAwait ? {} : null;
+            },
+            recordChunk() {},
+            updateAudioInterval: async () => {
+                afterAwait = true;
+            },
+            disconnectMicrophone() {},
+        };
+        const started = await app.context.startAudioInput();
+        assert.equal(started, false, `startAudioInput/${phase}: returns false when superseded`);
+        assert.equal(ended, true, `startAudioInput/${phase}: hook ran`);
+        assert.equal(staleSetupReads, 0, `startAudioInput/${phase}: skips stale isSetupComplete read`);
+        if (phase === "postProcessor") {
+            assert.equal(staleApiReads, 0, "startAudioInput/postProcessor: skips stale AppState.geminiLiveApi read");
+        }
+        assert.equal(app.context.AppState.wsAudioStreamActive, false, `startAudioInput/${phase}: no stale wsAudioStreamActive write`);
+    }
+
+    // 2. handleRecordClick() limitTimer: re-entrant abandonActiveRecording(), cleanupRecording(),
+    //    or recordingAttempt bump inside AppState.isRecording getter skips calling stopRecording()
+    //    on a replacement take; already-cleaned-up take skips reading AppState.isRecording.
+    for (const mode of ["abandonAndReplace", "cleanupInGetter", "bumpAttemptInGetter", "alreadyCleanedUp"]) {
+        const devices = fakeRecordingDevices({ deferStop: true });
+        const { context, element } = loadApp({
+            ...devices.globals,
+            Blob,
+            FileReader: FakeFileReader,
+            OfflineAudioContext: fakeOfflineAudioContext(12),
+        });
+        context.openModal();
+        element("newVoiceName").value = "LimitOwnershipVoice";
+
+        const click = context.handleRecordClick();
+        devices.prompts[0].grant();
+        await click;
+
+        let stopCallsOnReplacement = 0;
+        let isRecordingReads = 0;
+        let fired = false;
+        if (mode === "alreadyCleanedUp") {
+            context.AppState.cleanupRecording();
+        }
+        Object.defineProperty(context.AppState, "isRecording", {
+            configurable: true,
+            get() {
+                isRecordingReads++;
+                if (!fired && mode !== "alreadyCleanedUp") {
+                    fired = true;
+                    if (mode === "abandonAndReplace") {
+                        context.abandonActiveRecording();
+                        context.AppState.mediaRecorder = {
+                            state: "recording",
+                            stop() {
+                                stopCallsOnReplacement++;
+                            },
+                        };
+                    } else if (mode === "cleanupInGetter") {
+                        context.AppState.cleanupRecording();
+                        context.AppState.mediaRecorder = {
+                            state: "recording",
+                            stop() {
+                                stopCallsOnReplacement++;
+                            },
+                        };
+                    } else if (mode === "bumpAttemptInGetter") {
+                        context.AppState.recordingAttempt += 1;
+                        context.AppState.mediaRecorder = {
+                            state: "recording",
+                            stop() {
+                                stopCallsOnReplacement++;
+                            },
+                        };
+                    }
+                    return true;
+                }
+                return false;
+            },
+            set() {},
+        });
+
+        assert.doesNotThrow(() => devices.timers[0].callback(), `limitTimer/${mode}`);
+        assert.equal(stopCallsOnReplacement, 0, `limitTimer/${mode}: must not stop replacement recorder`);
+        if (mode === "alreadyCleanedUp") {
+            assert.equal(isRecordingReads, 0, "limitTimer/alreadyCleanedUp: skips reading AppState.isRecording");
+        } else {
+            assert.equal(fired, true, `limitTimer/${mode}: getter ran`);
+        }
+    }
+
+    // 3. handleRecordClick() cancel(): re-entrant cleanupTake() inside activeRecorder.stop getter
+    //    skips invoking the returned stop() and skips spurious error logging; non-function stop
+    //    while not cleaned up logs and runs cleanupTake().
+    for (const mode of ["cleanupReturnsFn", "cleanupReturnsNull", "nonFunctionStop"]) {
+        const fakeStream = {
+            getTracks: () => [{ stop() {}, addEventListener() {}, removeEventListener() {} }],
+        };
+        let staleStopCalls = 0;
+        let appRef = null;
+        class GetterStopMediaRecorder {
+            constructor(stream) {
+                this.stream = stream;
+                this.state = "inactive";
+                Object.defineProperty(this, "stop", {
+                    configurable: true,
+                    get() {
+                        if (mode !== "nonFunctionStop" && appRef && typeof appRef.context.AppState.cleanupRecording === "function") {
+                            appRef.context.AppState.cleanupRecording();
+                        }
+                        if (mode === "cleanupReturnsFn") {
+                            return () => {
+                                staleStopCalls++;
+                            };
+                        }
+                        return null;
+                    },
+                });
+            }
+            start() {
+                this.state = "recording";
+            }
+        }
+        const errors = [];
+        appRef = loadApp({
+            MediaRecorder: GetterStopMediaRecorder,
+            navigator: { mediaDevices: { getUserMedia: async () => fakeStream } },
+            setTimeout: () => 42,
+            clearTimeout() {},
+            console: { log() {}, warn() {}, error: (...args) => errors.push(args.join(" ")) },
+        });
+        appRef.context.openModal();
+        appRef.element("newVoiceName").value = "CancelGetterVoice";
+        await appRef.context.handleRecordClick();
+
+        assert.doesNotThrow(() => appRef.context.AppState.cancelRecording(), `cancel/${mode}`);
+        assert.equal(staleStopCalls, 0, `cancel/${mode}: skips stale stop() invocation`);
+        assert.equal(appRef.context.AppState.mediaRecorder, null, `cancel/${mode}: recorder cleared`);
+        if (mode === "nonFunctionStop") {
+            assert.ok(
+                errors.some((line) => /Could not stop voice recording during cancel/.test(line)),
+                "cancel/nonFunctionStop: logs error and runs cleanupTake"
+            );
+        } else {
+            assert.deepEqual(errors, [], `cancel/${mode}: no spurious error after cleanupTake`);
+        }
+    }
+});

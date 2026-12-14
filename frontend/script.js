@@ -2834,6 +2834,44 @@ function tryReadProp(obj, key) {
 }
 
 /**
+ * Attaches a rejection handler to a thenable only while the caller still owns
+ * the operation, falling back to native `Promise.prototype.then` suppression
+ * when superseded or when reading/invoking `.then` throws.
+ * @param {unknown} result
+ * @param {() => boolean} isOwned
+ * @param {(error: unknown) => void} [onRejected]
+ */
+function attachOwnedRejectionHandler(result, isOwned, onRejected = () => {}) {
+    if (!result || (typeof result !== "object" && typeof result !== "function")) {
+        return;
+    }
+    const suppressNativePromiseRejection = () => {
+        try {
+            Promise.prototype.then.call(result, undefined, () => {});
+        } catch {
+            // Non-Promise thenable or hostile constructor: skip stale invocation.
+        }
+    };
+    if (!isOwned()) {
+        suppressNativePromiseRejection();
+        return;
+    }
+    try {
+        const then = /** @type {{then?: unknown}} */ (result).then;
+        if (!isOwned()) {
+            suppressNativePromiseRejection();
+            return;
+        }
+        if (typeof then === "function") {
+            then.call(result, undefined, onRejected);
+        }
+    } catch (error) {
+        suppressNativePromiseRejection();
+        throw error;
+    }
+}
+
+/**
  * Reads a string property and returns it trimmed, or "" if missing/non-string/throwing.
  * @param {unknown} obj
  * @param {string} key
@@ -3721,14 +3759,9 @@ async function handleSessionResumptionReconnect() {
                 const onErrorMessage = api.onErrorMessage;
                 if (isSessionUnended() && typeof onErrorMessage === "function") {
                     const result = /** @type {unknown} */ (onErrorMessage.call(api, message));
-                    if (result && (typeof result === "object" || typeof result === "function")) {
-                        const then = /** @type {{then?: unknown}} */ (result).then;
-                        if (typeof then === "function") {
-                            then.call(result, undefined, (callbackError) => {
-                                console.error("Session resumption error callback rejected:", callbackError);
-                            });
-                        }
-                    }
+                    attachOwnedRejectionHandler(result, isSessionUnended, (callbackError) => {
+                        console.error("Session resumption error callback rejected:", callbackError);
+                    });
                 }
             } catch (callbackError) {
                 console.error("Session resumption error callback failed:", callbackError);
@@ -4877,6 +4910,7 @@ async function startAudioInput() {
         const deviceId = AppUI.getValue("audioSource") || null;
         if (isStale()) return false;
         const initialApi = /** @type {GeminiLiveAPI | null | undefined} */ (readProp(AppState, "geminiLiveApi"));
+        if (isStale()) return false;
         const webRtcManager = webRtcManagerIfActive(initialApi);
         if (isStale()) return false;
         /** @type {LiveAudioInputManager | null} */
@@ -4899,7 +4933,9 @@ async function startAudioInput() {
             }
             // Switching mics: keep the open WebSocket stream marked active
             // across disconnectMicrophone() and send what the old mic captured.
-            if (readProp(currentAudioInput, "processor") && readProp(initialApi, "isSetupComplete")) {
+            const preProcessor = readProp(currentAudioInput, "processor");
+            if (isStale()) return false;
+            if (preProcessor && readProp(initialApi, "isSetupComplete")) {
                 if (isStale()) return false;
                 writeAppStateWithFallback("wsAudioStreamActive", true, "set wsAudioStreamActive");
             }
@@ -4928,15 +4964,21 @@ async function startAudioInput() {
             return false;
         }
         if (isStale()) return false;
-        if (
-            !webRtcManager &&
-            readProp(audioInput, "processor") &&
-            readProp(readProp(AppState, "geminiLiveApi"), "isSetupComplete")
-        ) {
+        if (!webRtcManager) {
+            const postProcessor = readProp(audioInput, "processor");
             if (isStale()) return false;
-            writeAppStateWithFallback("wsAudioStreamActive", true, "set wsAudioStreamActive");
+            if (postProcessor) {
+                const currentApi = /** @type {GeminiLiveAPI | null | undefined} */ (
+                    readProp(AppState, "geminiLiveApi")
+                );
+                if (isStale()) return false;
+                if (readProp(currentApi, "isSetupComplete")) {
+                    if (isStale()) return false;
+                    writeAppStateWithFallback("wsAudioStreamActive", true, "set wsAudioStreamActive");
+                }
+            }
+            if (isStale()) return false;
         }
-        if (isStale()) return false;
         const stream = webRtcManager ? readProp(webRtcManager, "micStream") : readProp(audioInput, "stream");
         if (isStale()) return false;
         startMicLevelMeter(stream);
@@ -7072,12 +7114,7 @@ function connectBtnClick() {
                 const play = avatarVideo.play;
                 if (isCurrentConnect() && typeof play === "function") {
                     const result = /** @type {unknown} */ (play.call(avatarVideo));
-                    if (result && (typeof result === "object" || typeof result === "function")) {
-                        const then = /** @type {{then?: unknown}} */ (result).then;
-                        if (typeof then === "function") {
-                            then.call(result, undefined, () => {});
-                        }
-                    }
+                    attachOwnedRejectionHandler(result, isCurrentConnect);
                 }
             } catch {
                 // Autoplay unlock is best effort; proceed with connecting.
@@ -7924,13 +7961,18 @@ async function handleRecordClick() {
             let reachedLimit = false;
             // Stop at the sample limit rather than refuse the whole recording
             // once the user stops it.
+            const isLimitOwned = () =>
+                !cancelled &&
+                !cleanedUp &&
+                recordingAbandonCount === abandonCountAtStart &&
+                isCurrentTake() &&
+                !isAttemptSuperseded("recordingAttempt", attempt, attemptCount);
             limitTimer = setTimeout(() => {
-                if (
-                    cancelled ||
-                    recordingAbandonCount !== abandonCountAtStart ||
-                    isAttemptSuperseded("recordingAttempt", attempt, attemptCount) ||
-                    !readAppStateWithFallback("isRecording", false)
-                ) {
+                if (!isLimitOwned()) {
+                    return;
+                }
+                const recording = readAppStateWithFallback("isRecording", false);
+                if (!recording || !isLimitOwned()) {
                     return;
                 }
                 reachedLimit = true;
@@ -7960,7 +8002,12 @@ async function handleRecordClick() {
                 cancelled = true;
                 if (cleanedUp) return;
                 try {
-                    activeRecorder.stop();
+                    const stop = activeRecorder.stop;
+                    if (cleanedUp) return;
+                    if (typeof stop !== "function") {
+                        throw new TypeError("MediaRecorder.stop is not a function");
+                    }
+                    stop.call(activeRecorder);
                 } catch (error) {
                     console.error("Could not stop voice recording during cancel:", error);
                     if (cleanupTake) cleanupTake();
