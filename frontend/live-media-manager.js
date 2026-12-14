@@ -309,8 +309,9 @@ function writeTeardownField(write) {
  * value equals `expectedValue` or cannot be read (throwing getter), while
  * preserving readable replacement values. Pass `canClearOnReadError` returning
  * `false` when a readable peer field proves a newer owner replaced the slot,
- * and `shouldClearAfterRead` returning `false` when reading `target[key]`
- * triggered a re-entrant replacement or teardown that took ownership.
+ * and `shouldClearAfterRead` returning `false` when ownership was already
+ * superseded on entry or reading `target[key]` triggered a re-entrant
+ * replacement or teardown that took ownership.
  * @param {object} target
  * @param {string} key
  * @param {*} expectedValue
@@ -319,10 +320,16 @@ function writeTeardownField(write) {
  * @returns {boolean} True when the field matched or was unreadable without replacement.
  */
 function clearOwnedMediaField(target, key, expectedValue, canClearOnReadError = null, shouldClearAfterRead = null) {
+    if (typeof shouldClearAfterRead === "function" && !shouldClearAfterRead()) {
+        return false;
+    }
     let shouldClear;
     try {
         shouldClear = /** @type {Record<string, unknown>} */ (target)[key] === expectedValue;
     } catch {
+        if (typeof shouldClearAfterRead === "function" && !shouldClearAfterRead()) {
+            return false;
+        }
         shouldClear = typeof canClearOnReadError === "function" ? Boolean(canClearOnReadError()) : true;
     }
     if (shouldClear && typeof shouldClearAfterRead === "function") {
@@ -4527,6 +4534,7 @@ function runFrameSourceAttach(source, stream, sendFrames, label, shouldRun = nul
             const startBeforeRead = frameSourceStartCounts.get(source) || 0;
             const shouldRunBeforeRead = shouldRun ? shouldRun() : true;
             const delegatedProtoBeforeRead =
+                shouldRunBeforeRead &&
                 called !== null &&
                 attachBeforeRead === beforeAttachCount + 1 &&
                 detachBeforeRead === beforeDetachCount &&
@@ -4568,6 +4576,7 @@ function runFrameSourceAttach(source, stream, sendFrames, label, shouldRun = nul
             if (shouldDetach) {
                 const detachAttachCount = frameSourceAttachCounts.get(source) || 0;
                 const sameStreamOwner = () =>
+                    (!shouldRun || shouldRun()) &&
                     (frameSourceAttachCounts.get(source) || 0) === detachAttachCount &&
                     (frameSourceStopCounts.get(source) || 0) === beforeStopCount &&
                     (frameSourceStartCounts.get(source) || 0) === beforeStartCount;
@@ -4610,6 +4619,9 @@ function runFrameSourceAttach(source, stream, sendFrames, label, shouldRun = nul
             }
             if (!stoppedByDetach) {
                 stopStreamTracks(stream, label);
+            }
+            if (shouldRun && !shouldRun()) {
+                return false;
             }
         }
         throw error;
@@ -5330,7 +5342,15 @@ class LiveVideoManager extends LiveFrameSource {
             stopStreamTracks(stream, "video");
             return false;
         }
-        return runFrameSourceAttach(this, stream, sendFrames, "video", () => !isSupersededByLifecycle());
+        return runFrameSourceAttach(
+            this,
+            stream,
+            sendFrames,
+            "video",
+            () =>
+                (frameSourceStopCounts.get(this) || 0) === stopCount &&
+                (frameSourceStartCounts.get(this) || 0) === startCount
+        );
     }
 
     stopWebcam() {
@@ -5483,7 +5503,15 @@ class LiveScreenManager extends LiveFrameSource {
             stopStreamTracks(stream, "screen");
             return false;
         }
-        return runFrameSourceAttach(this, stream, sendFrames, "screen", () => !isSupersededByLifecycle());
+        return runFrameSourceAttach(
+            this,
+            stream,
+            sendFrames,
+            "screen",
+            () =>
+                (frameSourceStopCounts.get(this) || 0) === stopCount &&
+                (frameSourceStartCounts.get(this) || 0) === startCount
+        );
     }
 
     stopCapture() {
@@ -5812,12 +5840,29 @@ const videoOutputInitCounts = new WeakMap();
 const videoOutputFailCounts = new WeakMap();
 
 /**
+ * Counts synthetic failPlayback counter bumps made by runVideoOutputMethod()
+ * for non-delegating overrides so prototype delegation checks only treat real
+ * LiveVideoOutputManager.prototype.failPlayback runs as delegated.
+ * @type {WeakMap<object, number>}
+ */
+const videoOutputSyntheticFailCounts = new WeakMap();
+
+/**
  * Counts clearRecordedChunks() runs per LiveVideoOutputManager so recordChunk()
  * and _finishRecording() stop stale recording mutations across synchronous
  * callbacks even on frozen instances.
  * @type {WeakMap<object, number>}
  */
 const videoOutputRecordClearCounts = new WeakMap();
+
+/**
+ * Counts synthetic clearRecordedChunks counter bumps made by
+ * runVideoOutputMethod() for non-delegating overrides so prototype delegation
+ * checks only treat real LiveVideoOutputManager.prototype.clearRecordedChunks
+ * runs as delegated.
+ * @type {WeakMap<object, number>}
+ */
+const videoOutputSyntheticRecordClearCounts = new WeakMap();
 
 /**
  * Counts recordChunk() entries per LiveVideoOutputManager so re-entrant
@@ -5946,34 +5991,41 @@ function runVideoOutputMethod(manager, methodName, options = {}) {
     const beforeResetCount = videoOutputResetCounts.get(manager) || 0;
     const beforeInitCount = videoOutputInitCounts.get(manager) || 0;
     const beforeFailCount = videoOutputFailCounts.get(manager) || 0;
+    const beforeSyntheticFailCount = videoOutputSyntheticFailCounts.get(manager) || 0;
     const beforeClearCount = videoOutputRecordClearCounts.get(manager) || 0;
+    const beforeSyntheticClearCount = videoOutputSyntheticRecordClearCounts.get(manager) || 0;
     const beforeFinishCount = videoOutputFinishRecordingCounts.get(manager) || 0;
     const beforeFrameCount = videoOutputFrameCounts.get(manager) || 0;
     const beforeHideFrameCount = videoOutputHideFrameCounts.get(manager) || 0;
     const beforeMarkUnplayableCount = videoOutputMarkUnplayableCounts.get(manager) || 0;
-    const hasLifecycleChanged = () => {
-        const resetOrInitChanged =
-            (videoOutputResetCounts.get(manager) || 0) !== beforeResetCount ||
-            (videoOutputInitCounts.get(manager) || 0) !== beforeInitCount;
-        return (
-            (methodName === "failPlayback" &&
-                (resetOrInitChanged || (videoOutputFailCounts.get(manager) || 0) !== beforeFailCount)) ||
-            (methodName === "markUnplayable" &&
-                (resetOrInitChanged ||
-                    (videoOutputFailCounts.get(manager) || 0) !== beforeFailCount ||
-                    (videoOutputMarkUnplayableCounts.get(manager) || 0) !== beforeMarkUnplayableCount)) ||
-            ((methodName === "finishRecording" || methodName === "_finishRecording") &&
-                (resetOrInitChanged ||
-                    (videoOutputRecordClearCounts.get(manager) || 0) !== beforeClearCount ||
-                    (videoOutputFinishRecordingCounts.get(manager) || 0) !== beforeFinishCount)) ||
-            (methodName === "clearRecordedChunks" &&
-                (resetOrInitChanged || (videoOutputRecordClearCounts.get(manager) || 0) !== beforeClearCount)) ||
-            (methodName === "hideAvatarFrame" &&
-                (resetOrInitChanged ||
-                    (videoOutputFrameCounts.get(manager) || 0) !== beforeFrameCount ||
-                    (videoOutputHideFrameCounts.get(manager) || 0) !== beforeHideFrameCount))
-        );
-    };
+    const resetOrInitChanged = () =>
+        (videoOutputResetCounts.get(manager) || 0) !== beforeResetCount ||
+        (videoOutputInitCounts.get(manager) || 0) !== beforeInitCount;
+    const otherLifecycleChanged = () =>
+        resetOrInitChanged() ||
+        (methodName === "markUnplayable" && (videoOutputFailCounts.get(manager) || 0) !== beforeFailCount) ||
+        ((methodName === "finishRecording" || methodName === "_finishRecording") &&
+            (videoOutputRecordClearCounts.get(manager) || 0) !== beforeClearCount) ||
+        (methodName === "hideAvatarFrame" && (videoOutputFrameCounts.get(manager) || 0) !== beforeFrameCount);
+    const delegatedToPrototype = () =>
+        (methodName === "failPlayback" &&
+            (videoOutputFailCounts.get(manager) || 0) - beforeFailCount >
+                (videoOutputSyntheticFailCounts.get(manager) || 0) - beforeSyntheticFailCount) ||
+        (methodName === "markUnplayable" &&
+            (videoOutputMarkUnplayableCounts.get(manager) || 0) !== beforeMarkUnplayableCount) ||
+        ((methodName === "finishRecording" || methodName === "_finishRecording") &&
+            (videoOutputFinishRecordingCounts.get(manager) || 0) !== beforeFinishCount) ||
+        (methodName === "clearRecordedChunks" &&
+            (videoOutputRecordClearCounts.get(manager) || 0) - beforeClearCount >
+                (videoOutputSyntheticRecordClearCounts.get(manager) || 0) - beforeSyntheticClearCount) ||
+        (methodName === "hideAvatarFrame" &&
+            (videoOutputHideFrameCounts.get(manager) || 0) !== beforeHideFrameCount);
+    const hasLifecycleChanged = () =>
+        otherLifecycleChanged() ||
+        delegatedToPrototype() ||
+        (methodName === "failPlayback" && (videoOutputFailCounts.get(manager) || 0) !== beforeFailCount) ||
+        (methodName === "clearRecordedChunks" &&
+            (videoOutputRecordClearCounts.get(manager) || 0) !== beforeClearCount);
     /** @type {unknown} */
     let called = null;
     try {
@@ -5984,35 +6036,48 @@ function runVideoOutputMethod(manager, methodName, options = {}) {
         }
         called = method;
         const result = /** @type {(...a: any[]) => any} */ (method).apply(manager, args);
+        if (otherLifecycleChanged() || (shouldRun && !shouldRun())) {
+            return undefined;
+        }
         if (
             methodName === "failPlayback" &&
-            !hasLifecycleChanged() &&
-            (!shouldRun || shouldRun()) &&
+            !delegatedToPrototype() &&
             (videoOutputFailCounts.get(manager) || 0) === beforeFailCount
         ) {
             videoOutputFailCounts.set(manager, beforeFailCount + 1);
+            videoOutputSyntheticFailCounts.set(
+                manager,
+                (videoOutputSyntheticFailCounts.get(manager) || 0) + 1
+            );
         }
         if (
             methodName === "clearRecordedChunks" &&
-            !hasLifecycleChanged() &&
-            (!shouldRun || shouldRun()) &&
+            !delegatedToPrototype() &&
             (videoOutputRecordClearCounts.get(manager) || 0) === beforeClearCount
         ) {
             videoOutputRecordClearCounts.set(manager, beforeClearCount + 1);
+            videoOutputSyntheticRecordClearCounts.set(
+                manager,
+                (videoOutputSyntheticRecordClearCounts.get(manager) || 0) + 1
+            );
         }
         return result;
     } catch (error) {
+        if (otherLifecycleChanged() || delegatedToPrototype() || (shouldRun && !shouldRun())) {
+            return undefined;
+        }
         if (errorLabel) {
             console.error(errorLabel, error);
         }
-        if (hasLifecycleChanged() || (shouldRun && !shouldRun())) {
-            return undefined;
-        }
         if (called !== fallback && typeof fallback === "function") {
             try {
-                return fallback.apply(manager, args);
+                const fallbackResult = fallback.apply(manager, args);
+                if (otherLifecycleChanged() || (shouldRun && !shouldRun())) {
+                    return undefined;
+                }
+                return fallbackResult;
             } catch (fallbackError) {
-                if (errorLabel) {
+                if (errorLabel && !otherLifecycleChanged() && (!shouldRun || shouldRun())) {
                     console.error(errorLabel, fallbackError);
                 }
             }

@@ -652,14 +652,19 @@ function runWithErrorHandler(fn, onError) {
  * Reads and calls a user-provided callback property on `receiver`, ignoring
  * non-function overrides and catching throwing getters, synchronous throws, or
  * rejected promises so callback failures cannot break cleanup or emit unhandled
- * rejections. When `canInvoke` is supplied, re-checks it after reading the
- * property so a re-entrant lifecycle change inside the getter aborts invocation.
+ * rejections. When `canInvoke` is supplied, checks it before reading the
+ * property and re-checks it after the read (and on getter throws) so a
+ * superseded lifecycle never reads or logs a stale callback error.
  * @param {object} receiver
  * @param {string} propertyName
  * @param {(() => boolean) | null} canInvoke
  * @param {...*} args
  */
 function invokeApiCallbackIf(receiver, propertyName, canInvoke, ...args) {
+    if (typeof canInvoke === "function" && !canInvoke()) {
+        return;
+    }
+    let invoked = false;
     runWithErrorHandler(
         () => {
             const callback = /** @type {Record<string, unknown>} */ (receiver)[propertyName];
@@ -667,11 +672,15 @@ function invokeApiCallbackIf(receiver, propertyName, canInvoke, ...args) {
                 return undefined;
             }
             if (typeof callback === "function") {
+                invoked = true;
                 return callback.apply(receiver, args);
             }
             return undefined;
         },
         (error) => {
+            if (!invoked && typeof canInvoke === "function" && !canInvoke()) {
+                return;
+            }
             console.error(`Error in ${propertyName} callback:`, error);
         }
     );
@@ -698,10 +707,10 @@ function abortControllerSafely(controller) {
 /**
  * Clears `target[key]` to `null` when its current value equals `expectedValue`
  * or cannot be read (throwing getter), while preserving readable replacement
- * values and skipping the write when `shouldClearAfterRead()` flipped false
- * during the read. Returns `true` when the slot no longer holds
- * `expectedValue` (either replaced, superseded, or cleared without throwing)
- * and `false` if clearing threw.
+ * values and skipping the read/write when `shouldClearAfterRead()` is already
+ * false on entry or flips false during the read. Returns `true` when the slot
+ * no longer holds `expectedValue` (either replaced, superseded, or cleared
+ * without throwing) and `false` if clearing threw.
  * @param {object} target
  * @param {string} key
  * @param {*} expectedValue
@@ -709,13 +718,14 @@ function abortControllerSafely(controller) {
  * @returns {boolean}
  */
 function clearOwnedApiField(target, key, expectedValue, shouldClearAfterRead = null) {
+    if (typeof shouldClearAfterRead === "function" && !shouldClearAfterRead()) return true;
     let shouldClear = true;
     try {
         shouldClear = /** @type {Record<string, unknown>} */ (target)[key] === expectedValue;
     } catch {
         // Getter threw after an assignment attempt; clear the backing field best-effort.
     }
-    if (!shouldClear || (shouldClearAfterRead && !shouldClearAfterRead())) return true;
+    if (!shouldClear || (typeof shouldClearAfterRead === "function" && !shouldClearAfterRead())) return true;
     try {
         /** @type {Record<string, unknown>} */ (target)[key] = null;
         return true;

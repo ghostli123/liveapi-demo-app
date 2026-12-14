@@ -29971,3 +29971,116 @@ test("GeminiLiveAPI.onReceiveMessage() re-checks isLifecycleSuperseded() after r
         );
     }
 });
+
+test("invokeApiCallbackIf() and clearOwnedApiField() check entry ownership and suppress superseded getter error logs", () => {
+    const errors = [];
+    const { invokeApiCallbackIf, clearOwnedApiField } = loadScript(
+        "gemini-live-api.js",
+        ["invokeApiCallbackIf", "clearOwnedApiField"],
+        {
+            console: {
+                log() {},
+                warn() {},
+                error: (...args) => errors.push(args),
+            },
+        }
+    );
+
+    // 1a. invokeApiCallbackIf(): already-false canInvoke() skips reading receiver[propertyName].
+    {
+        let reads = 0;
+        let calls = 0;
+        const receiver = {};
+        Object.defineProperty(receiver, "onErrorMessage", {
+            get() {
+                reads++;
+                return () => {
+                    calls++;
+                };
+            },
+        });
+        invokeApiCallbackIf(receiver, "onErrorMessage", () => false, "msg");
+        assert.equal(reads, 0, "does not read callback getter when canInvoke() is false on entry");
+        assert.equal(calls, 0, "does not invoke callback when canInvoke() is false on entry");
+        assert.equal(errors.length, 0);
+    }
+
+    // 1b. invokeApiCallbackIf(): throwing getter that supersedes canInvoke() suppresses console.error.
+    {
+        let owned = true;
+        const receiver = {};
+        Object.defineProperty(receiver, "onErrorMessage", {
+            get() {
+                owned = false;
+                throw new Error("superseded getter boom");
+            },
+        });
+        invokeApiCallbackIf(receiver, "onErrorMessage", () => owned, "msg");
+        assert.equal(errors.length, 0, "superseded throwing callback getter logs no stale error");
+    }
+
+    // 1c. invokeApiCallbackIf(): non-superseded throwing getter and throwing invoked callback still log.
+    {
+        const receiver = {};
+        Object.defineProperty(receiver, "onErrorMessage", {
+            get() {
+                throw new Error("owned getter boom");
+            },
+        });
+        invokeApiCallbackIf(receiver, "onErrorMessage", () => true, "msg");
+        assert.equal(errors.length, 1, "owned throwing callback getter still logs");
+
+        let owned = true;
+        const receiver2 = {
+            onIdleTimeout() {
+                owned = false;
+                throw new Error("post-invoke boom");
+            },
+        };
+        invokeApiCallbackIf(receiver2, "onIdleTimeout", () => owned, "idle");
+        assert.equal(errors.length, 2, "error thrown after callback starts running still logs");
+    }
+
+    // 2a. clearOwnedApiField(): already-false shouldClearAfterRead() skips reading and writing target[key].
+    {
+        let reads = 0;
+        let writes = 0;
+        const target = {};
+        Object.defineProperty(target, "webSocket", {
+            get() {
+                reads++;
+                return "ws1";
+            },
+            set() {
+                writes++;
+            },
+        });
+        const cleared = clearOwnedApiField(target, "webSocket", "ws1", () => false);
+        assert.equal(cleared, true, "returns true when already superseded on entry");
+        assert.equal(reads, 0, "does not read target[key] when shouldClearAfterRead() is false on entry");
+        assert.equal(writes, 0, "does not write target[key] when shouldClearAfterRead() is false on entry");
+    }
+
+    // 2b. clearOwnedApiField(): throwing getter that supersedes shouldClearAfterRead() skips write;
+    //     non-superseded matching read or throwing getter still clears.
+    {
+        let owned = true;
+        let writes = 0;
+        const target = {};
+        Object.defineProperty(target, "webSocket", {
+            get() {
+                owned = false;
+                throw new Error("superseded read boom");
+            },
+            set() {
+                writes++;
+            },
+        });
+        assert.equal(clearOwnedApiField(target, "webSocket", "ws1", () => owned), true);
+        assert.equal(writes, 0, "skips write when throwing getter supersedes ownership");
+
+        const target2 = { webSocket: "ws1" };
+        assert.equal(clearOwnedApiField(target2, "webSocket", "ws1", () => true), true);
+        assert.equal(target2.webSocket, null, "clears matching field when still owned");
+    }
+});

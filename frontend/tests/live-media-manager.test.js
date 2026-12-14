@@ -54440,3 +54440,246 @@ test("connectMicrophone(), startMicrophone(), and attachVideoStream() suppress s
         }
     }
 });
+
+test("clearOwnedMediaField(), runVideoOutputMethod(), and runFrameSourceAttach() enforce entry/post-getter ownership and track synthetic counters", () => {
+    // 1. clearOwnedMediaField(): checks shouldClearAfterRead() before reading target[key] and before canClearOnReadError().
+    {
+        const { clearOwnedMediaField } = loadScript("live-media-manager.js", ["clearOwnedMediaField"], {
+            console: { log() {}, warn() {}, error() {} },
+        });
+        let readsWhenFalse = 0;
+        let writesWhenFalse = 0;
+        let errCheckWhenFalse = 0;
+        const obj1 = {};
+        Object.defineProperty(obj1, "field", {
+            get() {
+                readsWhenFalse++;
+                return "v1";
+            },
+            set() {
+                writesWhenFalse++;
+            },
+        });
+        const res1 = clearOwnedMediaField(
+            obj1,
+            "field",
+            "v1",
+            () => {
+                errCheckWhenFalse++;
+                return true;
+            },
+            () => false
+        );
+        assert.equal(res1, false, "returns false when shouldClearAfterRead() is false on entry");
+        assert.equal(readsWhenFalse, 0, "does not read target[key] when superseded on entry");
+        assert.equal(writesWhenFalse, 0, "does not write target[key] when superseded on entry");
+        assert.equal(errCheckWhenFalse, 0, "does not call canClearOnReadError() when superseded on entry");
+
+        let owned = true;
+        let errCheckAfterSupersededThrow = 0;
+        let writesAfterThrow = 0;
+        const obj2 = {};
+        Object.defineProperty(obj2, "field", {
+            get() {
+                owned = false;
+                throw new Error("getter superseded boom");
+            },
+            set() {
+                writesAfterThrow++;
+            },
+        });
+        const res2 = clearOwnedMediaField(
+            obj2,
+            "field",
+            "v1",
+            () => {
+                errCheckAfterSupersededThrow++;
+                return true;
+            },
+            () => owned
+        );
+        assert.equal(res2, false, "returns false when throwing getter superseded ownership");
+        assert.equal(errCheckAfterSupersededThrow, 0, "skips canClearOnReadError() after superseded getter throw");
+        assert.equal(writesAfterThrow, 0, "skips null write after superseded getter throw");
+
+        let owned3 = true;
+        let writes3 = 0;
+        const obj3 = {};
+        Object.defineProperty(obj3, "field", {
+            get() {
+                throw new Error("owned getter boom");
+            },
+            set() {
+                writes3++;
+            },
+        });
+        const res3 = clearOwnedMediaField(
+            obj3,
+            "field",
+            "v1",
+            () => {
+                owned3 = false;
+                return true;
+            },
+            () => owned3
+        );
+        assert.equal(res3, false, "returns false when canClearOnReadError() itself supersedes ownership");
+        assert.equal(writes3, 0, "skips null write when canClearOnReadError() supersedes ownership");
+    }
+
+    // 2. runVideoOutputMethod(): gates catch logging on ownership, ignores superseded _finishRecording return,
+    //    and tracks synthetic failPlayback / clearRecordedChunks bumps so prototype fallback still runs.
+    {
+        const errors = [];
+        const { LiveVideoOutputManager, runVideoOutputMethod } = loadScript(
+            "live-media-manager.js",
+            ["LiveVideoOutputManager", "runVideoOutputMethod"],
+            {
+                console: {
+                    log() {},
+                    warn() {},
+                    error: (...args) => errors.push(args),
+                },
+            }
+        );
+
+        // 2a. Superseded throwing failPlayback getter suppresses stale errorLabel log and fallback.
+        const mgr1 = new LiveVideoOutputManager();
+        Object.defineProperty(mgr1, "failPlayback", {
+            configurable: true,
+            get() {
+                mgr1.resetPlayer();
+                throw new Error("superseded failPlayback getter");
+            },
+        });
+        runVideoOutputMethod(mgr1, "failPlayback", { args: ["detail", "msg"], errorLabel: "stale label" });
+        assert.deepEqual(errors, [], "superseded throwing getter logs no stale errorLabel");
+        assert.equal(mgr1.playbackFailed, false, "superseded throwing getter does not run prototype failPlayback");
+
+        // 2b. Non-delegating _finishRecording override that calls resetPlayer() returns undefined instead of true.
+        const mgr2 = new LiveVideoOutputManager();
+        mgr2._finishRecording = () => {
+            mgr2.resetPlayer();
+            return true;
+        };
+        assert.equal(
+            runVideoOutputMethod(mgr2, "_finishRecording"),
+            undefined,
+            "superseded _finishRecording override returns undefined"
+        );
+
+        // 2c. Nested synthetic failPlayback bump followed by outer throw still falls back to prototype.failPlayback.
+        const origFail = LiveVideoOutputManager.prototype.failPlayback;
+        let protoFailCalls = 0;
+        LiveVideoOutputManager.prototype.failPlayback = function (...args) {
+            protoFailCalls++;
+            return origFail.apply(this, args);
+        };
+        try {
+            const mgr3 = new LiveVideoOutputManager();
+            let nested = false;
+            mgr3.failPlayback = function () {
+                if (!nested) {
+                    nested = true;
+                    runVideoOutputMethod(this, "failPlayback", { args: ["inner", "inner"] });
+                    throw new Error("after synthetic failPlayback bump");
+                }
+            };
+            runVideoOutputMethod(mgr3, "failPlayback", { args: ["outer", "outer"] });
+            assert.equal(protoFailCalls, 1, "synthetic failPlayback bump does not suppress prototype fallback");
+            assert.equal(mgr3.playbackFailed, true, "prototype.failPlayback fallback marked playbackFailed");
+        } finally {
+            LiveVideoOutputManager.prototype.failPlayback = origFail;
+        }
+
+        // 2d. Nested synthetic clearRecordedChunks bump followed by outer throw still falls back to prototype.
+        const origClear = LiveVideoOutputManager.prototype.clearRecordedChunks;
+        let protoClearCalls = 0;
+        LiveVideoOutputManager.prototype.clearRecordedChunks = function (...args) {
+            protoClearCalls++;
+            return origClear.apply(this, args);
+        };
+        try {
+            const mgr4 = new LiveVideoOutputManager();
+            mgr4.recordedChunks.push(new Uint8Array([1, 2]));
+            mgr4.recordedBytes = 2;
+            let nested = false;
+            mgr4.clearRecordedChunks = function () {
+                if (!nested) {
+                    nested = true;
+                    runVideoOutputMethod(this, "clearRecordedChunks");
+                    throw new Error("after synthetic clearRecordedChunks bump");
+                }
+            };
+            runVideoOutputMethod(mgr4, "clearRecordedChunks");
+            assert.equal(protoClearCalls, 1, "synthetic clearRecordedChunks bump does not suppress prototype fallback");
+            assert.equal(mgr4.recordedChunks.length, 0, "prototype.clearRecordedChunks fallback cleared chunks");
+            assert.equal(mgr4.recordedBytes, 0, "prototype.clearRecordedChunks fallback cleared recordedBytes");
+        } finally {
+            LiveVideoOutputManager.prototype.clearRecordedChunks = origClear;
+        }
+    }
+
+    // 3. runFrameSourceAttach(): includes shouldRun in delegatedProtoBeforeRead and catch-path cleanup ownership.
+    {
+        const { LiveFrameSource, runFrameSourceAttach } = loadScript(
+            "live-media-manager.js",
+            ["LiveFrameSource", "runFrameSourceAttach"],
+            {
+                setInterval: () => 1,
+                clearInterval() {},
+                console: { log() {}, warn() {}, error() {} },
+            }
+        );
+
+        // 3a. shouldRun() flips false after delegating to prototype._attach and before throwing -> no detach, returns false.
+        {
+            const fs = new LiveFrameSource(null, null);
+            let detachCalls = 0;
+            fs._detach = () => {
+                detachCalls++;
+            };
+            let owned = true;
+            let trackStops = 0;
+            const track = {
+                kind: "video",
+                readyState: "live",
+                stop() {
+                    trackStops++;
+                },
+                addEventListener() {},
+            };
+            const stream = { getTracks: () => [track], getVideoTracks: () => [track] };
+            fs._attach = function (s, send) {
+                LiveFrameSource.prototype._attach.call(this, s, send);
+                owned = false;
+                throw new Error("post-attach supersede boom");
+            };
+            const res = runFrameSourceAttach(fs, stream, false, "video", () => owned);
+            assert.equal(res, false, "superseded delegating _attach throw returns false");
+            assert.equal(detachCalls, 0, "superseded delegating _attach throw skips _detach");
+            assert.equal(trackStops, 1, "stops superseded stream tracks");
+        }
+
+        // 3b. shouldRun() flips false during catch-path _detach throw -> skips fallback field clears and returns false.
+        {
+            const preview = { srcObject: null };
+            const fs = new LiveFrameSource(preview, null);
+            let owned = true;
+            const track = { kind: "video", readyState: "live", stop() {}, addEventListener() {} };
+            const stream = { getTracks: () => [track], getVideoTracks: () => [track] };
+            fs._attach = function (s, send) {
+                LiveFrameSource.prototype._attach.call(this, s, send);
+                throw new Error("attach boom before detach supersede");
+            };
+            fs._detach = () => {
+                owned = false;
+                throw new Error("detach supersede boom");
+            };
+            const res = runFrameSourceAttach(fs, stream, false, "video", () => owned);
+            assert.equal(res, false, "shouldRun() turning false during catch detach returns false without rethrowing");
+            assert.equal(fs.stream, stream, "does not overwrite source.stream after shouldRun() flipped false");
+            assert.equal(preview.srcObject, stream, "does not clear preview.srcObject after shouldRun() flipped false");
+        }
+    }
+});
