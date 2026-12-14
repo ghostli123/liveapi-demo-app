@@ -717,6 +717,7 @@ function runAudioOutputMethod(manager, methodName, ...args) {
             (audioOutputResumeContextCounts.get(manager) || 0) !== beforeResumeContextCount) ||
         (methodName === "_resumeAudioContext" &&
             (audioOutputResumeAudioContextCounts.get(manager) || 0) !== beforeResumeAudioContextCount);
+    const otherLifecycleChanged = () => (methodName === "close" ? otherCoreLifecycleChanged() : lifecycleChanged());
     const delegatedToPrototype = () => {
         if (methodName === "close") {
             return (
@@ -772,7 +773,12 @@ function runAudioOutputMethod(manager, methodName, ...args) {
         }
         return true;
     } catch {
-        if (!lifecycleChanged() && !delegatedToPrototype() && called !== fallback && typeof fallback === "function") {
+        if (
+            !otherLifecycleChanged() &&
+            !delegatedToPrototype() &&
+            called !== fallback &&
+            typeof fallback === "function"
+        ) {
             try {
                 fallback.apply(manager, args);
                 return true;
@@ -2607,8 +2613,12 @@ function runAudioInputMethod(manager, methodName, options = {}) {
     const beforeDisconnectCount = audioInputDisconnectCounts.get(manager) || 0;
     const beforeSyntheticDisconnectCount = audioInputSyntheticDisconnectCounts.get(manager) || 0;
     const beforeReleaseCount = audioInputReleaseConnectCounts.get(manager) || 0;
-    const lifecycleChanged = () =>
+    const otherLifecycleChanged = () =>
         (audioInputConnectCounts.get(manager) || 0) !== beforeConnectCount ||
+        (methodName !== "disconnectMicrophone" &&
+            (audioInputDisconnectCounts.get(manager) || 0) !== beforeDisconnectCount);
+    const lifecycleChanged = () =>
+        otherLifecycleChanged() ||
         (audioInputDisconnectCounts.get(manager) || 0) !== beforeDisconnectCount;
     const delegatedToPrototype = () =>
         methodName === "_releaseConnectResources"
@@ -2629,10 +2639,13 @@ function runAudioInputMethod(manager, methodName, options = {}) {
         if (delegatedToPrototype()) {
             return true;
         }
-        if (lifecycleChanged() || (shouldRun && !shouldRun())) {
+        if (otherLifecycleChanged() || (shouldRun && !shouldRun())) {
             return false;
         }
-        if (methodName === "disconnectMicrophone") {
+        if (
+            methodName === "disconnectMicrophone" &&
+            (audioInputDisconnectCounts.get(manager) || 0) === beforeDisconnectCount
+        ) {
             audioInputDisconnectCounts.set(manager, beforeDisconnectCount + 1);
             audioInputSyntheticDisconnectCounts.set(
                 manager,
@@ -2641,7 +2654,7 @@ function runAudioInputMethod(manager, methodName, options = {}) {
         }
         return true;
     } catch {
-        if (lifecycleChanged() || delegatedToPrototype() || (shouldRun && !shouldRun())) return false;
+        if (otherLifecycleChanged() || delegatedToPrototype() || (shouldRun && !shouldRun())) return false;
         if (called !== fallback && typeof fallback === "function") {
             try {
                 fallback.apply(manager, args);
@@ -3875,10 +3888,12 @@ function runMicLevelMeterStop(meter, shouldRun = null) {
     const beforeStopCount = micLevelMeterStopCounts.get(meter) || 0;
     const beforeSyntheticStopCount = micLevelMeterSyntheticStopCounts.get(meter) || 0;
     const beforeFrameArmCount = micLevelMeterFrameArmCounts.get(meter) || 0;
-    const lifecycleChanged = () =>
+    const otherLifecycleChanged = () =>
         (micLevelMeterStartCounts.get(meter) || 0) !== beforeStartCount ||
-        (micLevelMeterStopCounts.get(meter) || 0) !== beforeStopCount ||
         (micLevelMeterFrameArmCounts.get(meter) || 0) !== beforeFrameArmCount;
+    const lifecycleChanged = () =>
+        otherLifecycleChanged() ||
+        (micLevelMeterStopCounts.get(meter) || 0) !== beforeStopCount;
     const delegatedToPrototype = () =>
         (micLevelMeterStopCounts.get(meter) || 0) - beforeStopCount >
         (micLevelMeterSyntheticStopCounts.get(meter) || 0) - beforeSyntheticStopCount;
@@ -3895,7 +3910,7 @@ function runMicLevelMeterStop(meter, shouldRun = null) {
         if (delegatedToPrototype()) {
             return true;
         }
-        if (lifecycleChanged() || (shouldRun && !shouldRun())) {
+        if (otherLifecycleChanged() || (shouldRun && !shouldRun())) {
             return false;
         }
         if ((micLevelMeterStopCounts.get(meter) || 0) === beforeStopCount) {
@@ -3907,7 +3922,7 @@ function runMicLevelMeterStop(meter, shouldRun = null) {
         }
         return true;
     } catch {
-        if (lifecycleChanged() || delegatedToPrototype() || (shouldRun && !shouldRun())) return false;
+        if (otherLifecycleChanged() || delegatedToPrototype() || (shouldRun && !shouldRun())) return false;
         if (called !== fallback && typeof fallback === "function") {
             try {
                 fallback.call(meter);
@@ -4464,6 +4479,7 @@ function clearPreviewSrcObject(previewVideoElement, stream, clearOnReadError = f
     try {
         shouldClear = previewVideoElement.srcObject === stream;
     } catch (error) {
+        if (shouldClearAfterRead && !shouldClearAfterRead()) return;
         console.warn("Error clearing preview video srcObject:", error);
         shouldClear = Boolean(clearOnReadError);
     }
@@ -4474,6 +4490,7 @@ function clearPreviewSrcObject(previewVideoElement, stream, clearOnReadError = f
         try {
             previewVideoElement.srcObject = null;
         } catch (error) {
+            if (shouldClearAfterRead && !shouldClearAfterRead()) return;
             console.warn("Error clearing preview video srcObject:", error);
         }
     }
@@ -5804,6 +5821,7 @@ function clearMatchingVideoSrc(video, objectUrl, clearOnReadError, logPrefix, sh
                 ? getAttribute.call(video, "src") === objectUrl
                 : video.src === objectUrl;
     } catch (e) {
+        if (shouldClear && !shouldClear()) return;
         console.warn(`${logPrefix} video src check warning:`, e);
     }
     if (!hasMatchingSrc || (shouldClear && !shouldClear())) return;
@@ -5812,6 +5830,7 @@ function clearMatchingVideoSrc(video, objectUrl, clearOnReadError, logPrefix, sh
         if (shouldClear && !shouldClear()) return;
         if (typeof pause === "function") pause.call(video);
     } catch (e) {
+        if (shouldClear && !shouldClear()) return;
         console.warn(`${logPrefix} video pause warning:`, e);
     }
     if (shouldClear && !shouldClear()) return;
@@ -5821,6 +5840,7 @@ function clearMatchingVideoSrc(video, objectUrl, clearOnReadError, logPrefix, sh
         if (shouldClear && !shouldClear()) return;
         if (typeof removeAttribute === "function") removeAttribute.call(video, "src");
     } catch (e) {
+        if (shouldClear && !shouldClear()) return;
         console.warn(`${logPrefix} video removeAttribute warning:`, e);
     }
     if (shouldClear && !shouldClear()) return;
@@ -5829,6 +5849,7 @@ function clearMatchingVideoSrc(video, objectUrl, clearOnReadError, logPrefix, sh
         if (shouldClear && !shouldClear()) return;
         if (typeof load === "function") load.call(video);
     } catch (e) {
+        if (shouldClear && !shouldClear()) return;
         console.warn(`${logPrefix} video load warning:`, e);
     }
 }
@@ -7852,24 +7873,18 @@ function runWebRtcTeardownMethod(manager, methodName, options = {}) {
         }
         return true;
     } catch (error) {
-        if (shouldRun && !shouldRun()) {
-            if (called !== null && warnLabel) {
-                console.warn(warnLabel, error);
-            }
+        if (delegatedToPrototype() || (shouldRun && !shouldRun())) {
             return false;
         }
         if (warnLabel) {
             console.warn(warnLabel, error);
-        }
-        if (delegatedToPrototype()) {
-            return false;
         }
         if (called !== fallback && typeof fallback === "function") {
             try {
                 fallback.apply(manager, args);
                 return true;
             } catch (fallbackError) {
-                if (warnLabel) {
+                if (warnLabel && (!shouldRun || shouldRun())) {
                     console.warn(warnLabel, fallbackError);
                 }
             }

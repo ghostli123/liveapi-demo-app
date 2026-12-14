@@ -54863,3 +54863,403 @@ test("invokeMediaCallbackIf(), LiveFrameSource._attach(), and LiveScreenManager.
         process.off("unhandledRejection", onUnhandled);
     }
 });
+
+test("audio/meter teardown wrappers ignore own synthetic bumps and preview/video/WebRTC catch paths gate stale warnings", () => {
+    // 1. runAudioOutputMethod("close"): nested synthetic bump still falls back to prototype.close,
+    //    while real delegation or other lifecycle changes (and close bumps during backOff) skip fallback.
+    {
+        const { LiveAudioOutputManager, runAudioOutputMethod } = loadScript(
+            "live-media-manager.js",
+            ["LiveAudioOutputManager", "runAudioOutputMethod"],
+            { console: { log() {}, warn() {}, error() {} } }
+        );
+        const origClose = LiveAudioOutputManager.prototype.close;
+        const origBackOff = LiveAudioOutputManager.prototype.backOff;
+        let protoCloseCalls = 0;
+        let protoBackOffCalls = 0;
+        LiveAudioOutputManager.prototype.close = function (...a) {
+            protoCloseCalls++;
+            return origClose.apply(this, a);
+        };
+        LiveAudioOutputManager.prototype.backOff = function (...a) {
+            protoBackOffCalls++;
+            return origBackOff.apply(this, a);
+        };
+
+        // 1a. Synthetic-only nested close bump before throw falls back to prototype.close.
+        const mgr1 = new LiveAudioOutputManager();
+        let nested1 = false;
+        mgr1.close = function () {
+            if (!nested1) {
+                nested1 = true;
+                runAudioOutputMethod(this, "close");
+                throw new Error("after synthetic close");
+            }
+        };
+        assert.equal(runAudioOutputMethod(mgr1, "close"), true, "falls back after nested synthetic close bump");
+        assert.equal(protoCloseCalls, 1, "prototype.close ran once");
+
+        // 1b. Synthetic bump + other lifecycle change (resume) skips prototype.close fallback.
+        protoCloseCalls = 0;
+        const mgr2 = new LiveAudioOutputManager();
+        let nested2 = false;
+        mgr2.close = function () {
+            if (!nested2) {
+                nested2 = true;
+                runAudioOutputMethod(this, "close");
+                this.resume();
+                throw new Error("after synthetic close + resume");
+            }
+        };
+        assert.equal(runAudioOutputMethod(mgr2, "close"), false, "skips fallback when resume() also ran");
+        assert.equal(protoCloseCalls, 0, "prototype.close skipped after other lifecycle change");
+
+        // 1c. Real prototype delegation before throw does not double-run prototype.close.
+        protoCloseCalls = 0;
+        const mgr3 = new LiveAudioOutputManager();
+        mgr3.close = function () {
+            LiveAudioOutputManager.prototype.close.call(this);
+            throw new Error("after delegated close");
+        };
+        assert.equal(runAudioOutputMethod(mgr3, "close"), true, "returns true after real delegation");
+        assert.equal(protoCloseCalls, 1, "prototype.close ran only once");
+
+        // 1d. Non-close method (backOff) still treats a synthetic close bump as a lifecycle change.
+        protoBackOffCalls = 0;
+        const mgr4 = new LiveAudioOutputManager();
+        mgr4.close = () => {};
+        mgr4.backOff = function () {
+            runAudioOutputMethod(this, "close");
+            throw new Error("backOff after synthetic close");
+        };
+        assert.equal(runAudioOutputMethod(mgr4, "backOff"), false, "backOff skips fallback after synthetic close");
+        assert.equal(protoBackOffCalls, 0, "prototype.backOff skipped");
+    }
+
+    // 2. runAudioInputMethod("disconnectMicrophone"): nested synthetic bump still falls back to
+    //    prototype.disconnectMicrophone, while shouldRun/real delegation/other-method bumps skip fallback.
+    {
+        const { LiveAudioInputManager, runAudioInputMethod } = loadScript(
+            "live-media-manager.js",
+            ["LiveAudioInputManager", "runAudioInputMethod"],
+            { console: { log() {}, warn() {}, error() {} } }
+        );
+        const origDisconnect = LiveAudioInputManager.prototype.disconnectMicrophone;
+        const origRelease = LiveAudioInputManager.prototype._releaseConnectResources;
+        let protoDisconnectCalls = 0;
+        let protoReleaseCalls = 0;
+        LiveAudioInputManager.prototype.disconnectMicrophone = function (...a) {
+            protoDisconnectCalls++;
+            return origDisconnect.apply(this, a);
+        };
+        LiveAudioInputManager.prototype._releaseConnectResources = function (...a) {
+            protoReleaseCalls++;
+            return origRelease.apply(this, a);
+        };
+
+        // 2a. Synthetic-only nested disconnect bump before throw falls back to prototype.
+        const mgr1 = new LiveAudioInputManager();
+        let nested1 = false;
+        mgr1.disconnectMicrophone = function () {
+            if (!nested1) {
+                nested1 = true;
+                runAudioInputMethod(this, "disconnectMicrophone");
+                throw new Error("after synthetic disconnect");
+            }
+        };
+        assert.equal(
+            runAudioInputMethod(mgr1, "disconnectMicrophone"),
+            true,
+            "falls back after nested synthetic disconnect bump"
+        );
+        assert.equal(protoDisconnectCalls, 1, "prototype.disconnectMicrophone ran once");
+
+        // 2b. Synthetic bump + shouldRun() becoming false skips fallback.
+        protoDisconnectCalls = 0;
+        const mgr2 = new LiveAudioInputManager();
+        let owned2 = true;
+        let nested2 = false;
+        mgr2.disconnectMicrophone = function () {
+            if (!nested2) {
+                nested2 = true;
+                runAudioInputMethod(this, "disconnectMicrophone");
+                owned2 = false;
+                throw new Error("after synthetic disconnect + supersede");
+            }
+        };
+        assert.equal(
+            runAudioInputMethod(mgr2, "disconnectMicrophone", { shouldRun: () => owned2 }),
+            false,
+            "skips fallback when shouldRun() becomes false"
+        );
+        assert.equal(protoDisconnectCalls, 0, "prototype.disconnectMicrophone skipped when superseded");
+
+        // 2c. Real delegation before throw does not double-run prototype.
+        protoDisconnectCalls = 0;
+        const mgr3 = new LiveAudioInputManager();
+        mgr3.disconnectMicrophone = function () {
+            LiveAudioInputManager.prototype.disconnectMicrophone.call(this);
+            throw new Error("after delegated disconnect");
+        };
+        assert.equal(runAudioInputMethod(mgr3, "disconnectMicrophone"), false, "returns false on post-delegation throw");
+        assert.equal(protoDisconnectCalls, 1, "prototype.disconnectMicrophone ran only once");
+
+        // 2d. _releaseConnectResources treats a synthetic disconnect bump as another lifecycle change.
+        const mgr4 = new LiveAudioInputManager();
+        mgr4.disconnectMicrophone = () => {};
+        mgr4._releaseConnectResources = function () {
+            runAudioInputMethod(this, "disconnectMicrophone");
+            throw new Error("release after synthetic disconnect");
+        };
+        assert.equal(
+            runAudioInputMethod(mgr4, "_releaseConnectResources"),
+            false,
+            "_releaseConnectResources skips fallback after synthetic disconnect"
+        );
+        assert.equal(protoReleaseCalls, 0, "prototype._releaseConnectResources skipped");
+    }
+
+    // 3. runMicLevelMeterStop(): nested synthetic bump still falls back to prototype.stop,
+    //    while shouldRun()/real delegation skip fallback.
+    {
+        const { MicLevelMeter, runMicLevelMeterStop } = loadScript(
+            "live-media-manager.js",
+            ["MicLevelMeter", "runMicLevelMeterStop"],
+            { console: { log() {}, warn() {}, error() {} } }
+        );
+        const origStop = MicLevelMeter.prototype.stop;
+        let protoStopCalls = 0;
+        MicLevelMeter.prototype.stop = function (...a) {
+            protoStopCalls++;
+            return origStop.apply(this, a);
+        };
+
+        // 3a. Synthetic-only nested stop bump before throw falls back to prototype.stop.
+        const m1 = new MicLevelMeter();
+        let nested1 = false;
+        m1.stop = function () {
+            if (!nested1) {
+                nested1 = true;
+                runMicLevelMeterStop(this);
+                throw new Error("after synthetic stop");
+            }
+        };
+        assert.equal(runMicLevelMeterStop(m1), true, "falls back after nested synthetic stop bump");
+        assert.equal(protoStopCalls, 1, "prototype.stop ran once");
+
+        // 3b. Synthetic bump + shouldRun() becoming false skips fallback.
+        protoStopCalls = 0;
+        const m2 = new MicLevelMeter();
+        let owned2 = true;
+        let nested2 = false;
+        m2.stop = function () {
+            if (!nested2) {
+                nested2 = true;
+                runMicLevelMeterStop(this);
+                owned2 = false;
+                throw new Error("after synthetic stop + supersede");
+            }
+        };
+        assert.equal(
+            runMicLevelMeterStop(m2, () => owned2),
+            false,
+            "skips fallback when shouldRun() becomes false"
+        );
+        assert.equal(protoStopCalls, 0, "prototype.stop skipped when superseded");
+
+        // 3c. Real delegation before throw does not double-run prototype.stop.
+        protoStopCalls = 0;
+        const m3 = new MicLevelMeter();
+        m3.stop = function () {
+            MicLevelMeter.prototype.stop.call(this);
+            throw new Error("after delegated stop");
+        };
+        assert.equal(runMicLevelMeterStop(m3), false, "returns false on post-delegation throw");
+        assert.equal(protoStopCalls, 1, "prototype.stop ran only once");
+    }
+
+    // 4. clearPreviewSrcObject() & clearMatchingVideoSrc(): suppress stale warnings when a throwing
+    //    DOM getter/setter/method supersedes ownership, while still warning when owned.
+    {
+        const warnings = [];
+        const { clearPreviewSrcObject, clearMatchingVideoSrc } = loadScript(
+            "live-media-manager.js",
+            ["clearPreviewSrcObject", "clearMatchingVideoSrc"],
+            { console: { log() {}, warn: (...a) => warnings.push(a), error() {} } }
+        );
+
+        // 4a. clearPreviewSrcObject superseded getter & setter throws emit 0 warnings.
+        let ownedGet = true;
+        let previewSets = 0;
+        const previewGet = {};
+        Object.defineProperty(previewGet, "srcObject", {
+            get() {
+                ownedGet = false;
+                throw new Error("superseded preview get");
+            },
+            set() {
+                previewSets++;
+            },
+        });
+        clearPreviewSrcObject(previewGet, "s1", true, () => ownedGet);
+        assert.equal(warnings.length, 0, "superseded preview srcObject getter emits 0 warnings");
+        assert.equal(previewSets, 0, "superseded preview srcObject getter skips clear");
+
+        let ownedSet = true;
+        const previewSet = {};
+        Object.defineProperty(previewSet, "srcObject", {
+            get() {
+                return "s1";
+            },
+            set() {
+                ownedSet = false;
+                throw new Error("superseded preview set");
+            },
+        });
+        clearPreviewSrcObject(previewSet, "s1", false, () => ownedSet);
+        assert.equal(warnings.length, 0, "superseded preview srcObject setter emits 0 warnings");
+
+        // Owned preview throw still logs warning.
+        const ownedPreview = {};
+        Object.defineProperty(ownedPreview, "srcObject", {
+            get() {
+                throw new Error("owned preview get");
+            },
+        });
+        clearPreviewSrcObject(ownedPreview, "s1", false, () => true);
+        assert.equal(warnings.length, 1, "owned preview srcObject throw logs warning");
+
+        // 4b. clearMatchingVideoSrc superseded throws across getAttribute, pause, removeAttribute, load.
+        warnings.length = 0;
+        for (const step of ["getAttribute", "pause", "removeAttribute", "load"]) {
+            let owned = true;
+            const video = {
+                getAttribute: (name) => {
+                    if (step === "getAttribute") {
+                        owned = false;
+                        throw new Error("superseded getAttribute");
+                    }
+                    return name === "src" ? "blob:1" : null;
+                },
+                pause: () => {
+                    if (step === "pause") {
+                        owned = false;
+                        throw new Error("superseded pause");
+                    }
+                },
+                removeAttribute: () => {
+                    if (step === "removeAttribute") {
+                        owned = false;
+                        throw new Error("superseded removeAttribute");
+                    }
+                },
+                load: () => {
+                    if (step === "load") {
+                        owned = false;
+                        throw new Error("superseded load");
+                    }
+                },
+            };
+            clearMatchingVideoSrc(video, "blob:1", true, "resetPlayer", () => owned);
+            assert.equal(warnings.length, 0, `clearMatchingVideoSrc superseded ${step} emits 0 warnings`);
+        }
+
+        // Owned clearMatchingVideoSrc throw still logs warning.
+        const ownedVideo = {
+            getAttribute() {
+                throw new Error("owned getAttribute");
+            },
+        };
+        clearMatchingVideoSrc(ownedVideo, "blob:1", false, "resetPlayer", () => true);
+        assert.equal(warnings.length, 1, "owned clearMatchingVideoSrc throw logs warning");
+    }
+
+    // 5. runWebRtcTeardownMethod(): suppress stale warnings when getter/override already delegated
+    //    or superseded shouldRun(), and gate fallbackError warning on shouldRun().
+    {
+        const warnings = [];
+        const { G3RtcWebRtcManager, runWebRtcTeardownMethod } = loadScript(
+            "live-media-manager.js",
+            ["G3RtcWebRtcManager", "runWebRtcTeardownMethod"],
+            { console: { log() {}, warn: (...a) => warnings.push(a), error() {} } }
+        );
+
+        // 5a. Delegating getter throw emits 0 warnings and runs prototype once.
+        const origStop = G3RtcWebRtcManager.prototype.stopStatsPolling;
+        let protoStopCalls = 0;
+        G3RtcWebRtcManager.prototype.stopStatsPolling = function (...a) {
+            protoStopCalls++;
+            return origStop.apply(this, a);
+        };
+        const mgr1 = new G3RtcWebRtcManager(null);
+        Object.defineProperty(mgr1, "stopStatsPolling", {
+            configurable: true,
+            get() {
+                G3RtcWebRtcManager.prototype.stopStatsPolling.call(mgr1);
+                throw new Error("getter delegated then threw");
+            },
+        });
+        assert.equal(
+            runWebRtcTeardownMethod(mgr1, "stopStatsPolling", { warnLabel: "stale getter warn" }),
+            false
+        );
+        assert.equal(protoStopCalls, 1, "delegating getter ran prototype once");
+        assert.equal(warnings.length, 0, "delegating getter throw emits 0 warnings");
+
+        // 5b. Superseded override throw emits 0 warnings and skips fallback.
+        protoStopCalls = 0;
+        const mgr2 = new G3RtcWebRtcManager(null);
+        let owned2 = true;
+        mgr2.stopStatsPolling = () => {
+            owned2 = false;
+            throw new Error("superseded override boom");
+        };
+        assert.equal(
+            runWebRtcTeardownMethod(mgr2, "stopStatsPolling", {
+                warnLabel: "stale override warn",
+                shouldRun: () => owned2,
+            }),
+            false
+        );
+        assert.equal(protoStopCalls, 0, "superseded override skipped fallback");
+        assert.equal(warnings.length, 0, "superseded override throw emits 0 warnings");
+
+        // 5c. Fallback throwing after superseding shouldRun() suppresses stale fallbackError warning;
+        //     fallback throwing while still owned logs both override and fallback warnings.
+        const mgr3 = new G3RtcWebRtcManager(null);
+        let owned3 = true;
+        G3RtcWebRtcManager.prototype.stopStatsPolling = function () {
+            owned3 = false;
+            throw new Error("superseded fallback boom");
+        };
+        mgr3.stopStatsPolling = () => {
+            throw new Error("owned override boom");
+        };
+        assert.equal(
+            runWebRtcTeardownMethod(mgr3, "stopStatsPolling", {
+                warnLabel: "rtc fallback warn",
+                shouldRun: () => owned3,
+            }),
+            false
+        );
+        assert.equal(warnings.length, 1, "superseded fallbackError warning suppressed (only override warning logged)");
+
+        warnings.length = 0;
+        const mgr4 = new G3RtcWebRtcManager(null);
+        G3RtcWebRtcManager.prototype.stopStatsPolling = function () {
+            throw new Error("owned fallback boom");
+        };
+        mgr4.stopStatsPolling = () => {
+            throw new Error("owned override boom 2");
+        };
+        assert.equal(
+            runWebRtcTeardownMethod(mgr4, "stopStatsPolling", {
+                warnLabel: "rtc fallback warn",
+                shouldRun: () => true,
+            }),
+            false
+        );
+        assert.equal(warnings.length, 2, "owned fallbackError still logs warning");
+        G3RtcWebRtcManager.prototype.stopStatsPolling = origStop;
+    }
+});
