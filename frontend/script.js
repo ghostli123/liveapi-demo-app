@@ -7408,6 +7408,7 @@ function setAppStatus(status) {
                                         if (url && !appended) {
                                             revokeUrl(url);
                                         }
+                                        if (!isSavingLinks()) break;
                                         console.error("Failed to save avatar video:", error);
                                         if (!isSavingLinks()) break;
                                     }
@@ -7416,7 +7417,9 @@ function setAppStatus(status) {
                         }
                     }
                 } catch (error) {
-                    console.error("Failed to save avatar video:", error);
+                    if (isCurrentStatus()) {
+                        console.error("Failed to save avatar video:", error);
+                    }
                 } finally {
                     if (isCurrentStatus()) {
                         try {
@@ -7425,7 +7428,9 @@ function setAppStatus(status) {
                                 clearRecordedChunks.call(videoOutputManager);
                             }
                         } catch (error) {
-                            console.error("Failed to clear recorded video chunks:", error);
+                            if (isCurrentStatus()) {
+                                console.error("Failed to clear recorded video chunks:", error);
+                            }
                         }
                     }
                 }
@@ -7992,6 +7997,7 @@ function connectBtnClick() {
                 try {
                     transportSelect.value = "websocket";
                 } catch (error) {
+                    if (!isCurrentConnect()) return;
                     console.error("Failed to update transport mode control:", error);
                 }
                 if (!isCurrentConnect()) return;
@@ -8279,6 +8285,10 @@ let recordingAbandonCount = 0;
 // Monotonic counter advanced whenever stopRecording() transitions a take, so
 // handleRecordClick() detects a synchronous stopRecording() during setup.
 let recordingStopCount = 0;
+// Recorders currently inside abandonActiveRecording()'s stop() call, preventing
+// unbounded recursion if a custom recorder.stop() re-entrantly abandons.
+/** @type {WeakSet<object>} */
+const stoppingRecorders = new WeakSet();
 
 /**
  * Runs the active take's cleanup hook (stopping its stream, clearing its limit
@@ -8427,7 +8437,9 @@ function abandonActiveRecording() {
         try {
             cancel();
         } catch (error) {
-            console.error("Failed to cancel voice recording:", error);
+            if (isSameTake()) {
+                console.error("Failed to cancel voice recording:", error);
+            }
             const recorder = /** @type {MediaRecorder | null | undefined} */ (recorderReadBeforeCancel.value);
             const cleanup = /** @type {(() => void) | null | undefined} */ (cleanupReadBeforeCancel.value);
             cleanupActiveRecording(recorder, cleanup, {
@@ -8456,14 +8468,27 @@ function abandonActiveRecording() {
             if (!isSameTake()) return;
         }
         if (recorder) {
-            try {
-                const stop = recorder.stop;
-                if (!isSameTake()) return;
-                if (typeof stop === "function") {
-                    stop.call(recorder);
+            const recorderObj =
+                typeof recorder === "object" || typeof recorder === "function" ? /** @type {object} */ (recorder) : null;
+            if (!recorderObj || !stoppingRecorders.has(recorderObj)) {
+                if (recorderObj) {
+                    stoppingRecorders.add(recorderObj);
                 }
-            } catch (error) {
-                console.error("Could not stop voice recording during cancel:", error);
+                try {
+                    const stop = recorder.stop;
+                    if (!isSameTake()) return;
+                    if (typeof stop === "function") {
+                        stop.call(recorder);
+                    }
+                } catch (error) {
+                    if (isSameTake()) {
+                        console.error("Could not stop voice recording during cancel:", error);
+                    }
+                } finally {
+                    if (recorderObj) {
+                        stoppingRecorders.delete(recorderObj);
+                    }
+                }
             }
         }
         if (!recorderRead.ok || recorder != null || !cleanupRead.ok || cleanup != null) {
@@ -8495,7 +8520,9 @@ function setModalOpen(open) {
     try {
         style = modal.style;
     } catch (error) {
-        console.error("Failed to read modal style:", error);
+        if (modalStateChangeCount === modalGenAtStart) {
+            console.error("Failed to read modal style:", error);
+        }
         return false;
     }
     if (!style || modalStateChangeCount !== modalGenAtStart) return false;
@@ -8512,14 +8539,18 @@ function setModalOpen(open) {
         try {
             style.display = "flex";
         } catch (error) {
-            console.error("Failed to update modal display:", error);
+            if (isCurrentModalState()) {
+                console.error("Failed to update modal display:", error);
+            }
             return false;
         }
         if (!isCurrentModalState()) return false;
         try {
             if (style.display !== "flex") return false;
         } catch (error) {
-            console.error("Failed to verify modal display:", error);
+            if (isCurrentModalState()) {
+                console.error("Failed to verify modal display:", error);
+            }
             return false;
         }
         if (!isCurrentModalState()) return false;
@@ -8545,6 +8576,7 @@ function setModalOpen(open) {
         try {
             style.display = "none";
         } catch (error) {
+            if (!isCurrentModalState()) return false;
             console.error("Failed to update modal display:", error);
         }
         if (!isCurrentModalState()) return false;
@@ -8557,6 +8589,7 @@ function setModalOpen(open) {
         try {
             element.inert = open;
         } catch (error) {
+            if (!isCurrentModalState()) return false;
             console.error(`Failed to update inert state for "${id}":`, error);
         }
         if (!isCurrentModalState()) return false;
@@ -8625,6 +8658,7 @@ function openModal() {
         try {
             nameInput.value = "";
         } catch (error) {
+            if (!isStillCurrentOpen()) return;
             console.error("Failed to clear voice name input:", error);
         }
         if (!isStillCurrentOpen()) return;

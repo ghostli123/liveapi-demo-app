@@ -51523,3 +51523,414 @@ test("appendTranscript()/setTranscriptLine(), showMicState()/showCameraState()/w
         assert.match(errors[0], /Failed to start connection timer:/);
     }
 });
+
+test("setAppStatus('disconnected'), setModalOpen(), openModal(), abandonActiveRecording(), and connectBtnClick() gate stale catch error logs on ownership", () => {
+    // 1. setAppStatus("disconnected"): inner link save, outer getRecordings, and finally clearRecordedChunks catches.
+    {
+        // 1a. Superseded inner link save catch suppresses log, revokes unappended URL, and stops saving links.
+        const errors = [];
+        const revoked = [];
+        let ctxRef = null;
+        let createCalls = 0;
+        const { context, element } = loadApp({
+            console: { log() {}, warn() {}, error: (...a) => errors.push(a.join(" ")) },
+            URL: {
+                createObjectURL() {
+                    createCalls++;
+                    return `blob:part-${createCalls}`;
+                },
+                revokeObjectURL(url) {
+                    revoked.push(url);
+                },
+            },
+        });
+        ctxRef = context;
+        element("text-chat");
+        const origCreateElement = context.globalThis.document.createElement;
+        context.globalThis.document.createElement = (tag) => {
+            const el = origCreateElement(tag);
+            el.append = () => {};
+            if (tag === "a") {
+                Object.defineProperty(el, "href", {
+                    configurable: true,
+                    get: () => "",
+                    set() {
+                        ctxRef.setAppStatus("connecting");
+                        throw new Error("superseded link href boom");
+                    },
+                });
+            }
+            return el;
+        };
+        context.AppState.liveVideoOutputManager = {
+            getRecordings: () => [{ size: 10 }, { size: 20 }],
+            clearRecordedChunks() {},
+        };
+        context.setAppStatus("disconnected");
+        assert.deepEqual(errors, [], "superseded inner link catch must not log");
+        assert.deepEqual(revoked, ["blob:part-1"], "unappended blob URL still revoked when superseded");
+        assert.equal(createCalls, 1, "loop breaks after supersession");
+
+        // 1b. Owned inner link save catch still logs and revokes unappended URL.
+        const ownedErrors = [];
+        const ownedRevoked = [];
+        let ownedSeq = 0;
+        const ownedApp = loadApp({
+            console: { log() {}, warn() {}, error: (...a) => ownedErrors.push(a.join(" ")) },
+            URL: {
+                createObjectURL: () => `blob:owned-${++ownedSeq}`,
+                revokeObjectURL: (url) => ownedRevoked.push(url),
+            },
+        });
+        ownedApp.element("text-chat");
+        const origOwnedCreate = ownedApp.context.globalThis.document.createElement;
+        ownedApp.context.globalThis.document.createElement = (tag) => {
+            const el = origOwnedCreate(tag);
+            el.append = () => {};
+            if (tag === "a") {
+                Object.defineProperty(el, "href", {
+                    configurable: true,
+                    get: () => "",
+                    set() {
+                        throw new Error("owned link href boom");
+                    },
+                });
+            }
+            return el;
+        };
+        ownedApp.context.AppState.liveVideoOutputManager = {
+            getRecordings: () => [{ size: 10 }, { size: 20 }],
+            clearRecordedChunks() {},
+        };
+        ownedApp.context.setAppStatus("disconnected");
+        assert.equal(ownedErrors.length, 2);
+        assert.match(ownedErrors[0], /Failed to save avatar video:/);
+        assert.deepEqual(ownedRevoked, ["blob:owned-1", "blob:owned-2"]);
+
+        // 1c. Outer getRecordings catch and finally clearRecordedChunks catch: superseded vs owned.
+        const outerErrors = [];
+        let outerMode = "superseded";
+        let clearMode = "superseded";
+        const outerApp = loadApp({
+            console: { log() {}, warn() {}, error: (...a) => outerErrors.push(a.join(" ")) },
+            URL: { createObjectURL: () => "blob:x", revokeObjectURL() {} },
+        });
+        outerApp.context.AppState.liveVideoOutputManager = {
+            getRecordings() {
+                if (outerMode === "superseded") {
+                    outerApp.context.setAppStatus("connecting");
+                    throw new Error("superseded getRecordings boom");
+                }
+                if (outerMode === "owned") {
+                    throw new Error("owned getRecordings boom");
+                }
+                return [];
+            },
+            clearRecordedChunks() {
+                if (clearMode === "superseded") {
+                    outerApp.context.setAppStatus("connected");
+                    throw new Error("superseded clearChunks boom");
+                }
+                if (clearMode === "owned") {
+                    throw new Error("owned clearChunks boom");
+                }
+            },
+        };
+        outerApp.context.setAppStatus("disconnected");
+        assert.deepEqual(outerErrors, [], "superseded getRecordings catch must not log");
+
+        outerMode = "none";
+        clearMode = "superseded";
+        outerApp.context.setAppStatus("disconnected");
+        assert.deepEqual(outerErrors, [], "superseded clearRecordedChunks catch must not log");
+
+        outerMode = "owned";
+        clearMode = "owned";
+        outerApp.context.setAppStatus("disconnected");
+        assert.equal(outerErrors.length, 2);
+        assert.match(outerErrors[0], /Failed to save avatar video:/);
+        assert.match(outerErrors[1], /Failed to clear recorded video chunks:/);
+    }
+
+    // 2. setModalOpen(): all 5 style/display/inert catch blocks (superseded vs owned).
+    {
+        // 2a. modal.style getter catch.
+        const errors = [];
+        let styleMode = "superseded";
+        const { context, element } = loadApp({
+            console: { log() {}, warn() {}, error: (...a) => errors.push(a.join(" ")) },
+        });
+        const modal = element("brandedVoiceModal");
+        const realStyle = modal.style;
+        Object.defineProperty(modal, "style", {
+            configurable: true,
+            get() {
+                if (styleMode === "superseded") {
+                    styleMode = "normal";
+                    context.setModalOpen(true);
+                    throw new Error("superseded modal.style boom");
+                }
+                if (styleMode === "owned") {
+                    throw new Error("owned modal.style boom");
+                }
+                return realStyle;
+            },
+        });
+        assert.equal(context.setModalOpen(true), false);
+        assert.deepEqual(errors, [], "superseded modal.style getter catch must not log");
+
+        styleMode = "owned";
+        assert.equal(context.setModalOpen(false), false);
+        assert.equal(errors.length, 1);
+        assert.match(errors[0], /Failed to read modal style:/);
+        errors.length = 0;
+
+        // 2b. open style.display setter, open style.display verification getter, close style.display setter.
+        styleMode = "normal";
+        let displayVal = "none";
+        let displaySetMode = "superseded-open";
+        let displayGetMode = "normal";
+        let getCount = 0;
+        Object.defineProperty(realStyle, "display", {
+            configurable: true,
+            get() {
+                getCount++;
+                if (displayGetMode === "superseded-verify" && getCount === 2) {
+                    displayGetMode = "normal";
+                    context.setModalOpen(false);
+                    throw new Error("superseded verify display boom");
+                }
+                if (displayGetMode === "owned-verify" && getCount === 2) {
+                    throw new Error("owned verify display boom");
+                }
+                return displayVal;
+            },
+            set(v) {
+                if (displaySetMode === "superseded-open" && v === "flex") {
+                    displaySetMode = "normal";
+                    displayVal = "flex";
+                    context.setModalOpen(false);
+                    throw new Error("superseded open display boom");
+                }
+                if (displaySetMode === "owned-open" && v === "flex") {
+                    throw new Error("owned open display boom");
+                }
+                if (displaySetMode === "superseded-close" && v === "none") {
+                    displaySetMode = "normal";
+                    displayVal = "none";
+                    context.setModalOpen(true);
+                    throw new Error("superseded close display boom");
+                }
+                if (displaySetMode === "owned-close" && v === "none") {
+                    throw new Error("owned close display boom");
+                }
+                displayVal = v;
+            },
+        });
+        displayVal = "none";
+        assert.equal(context.setModalOpen(true), false);
+        assert.deepEqual(errors, [], "superseded open display setter catch must not log");
+
+        displaySetMode = "owned-open";
+        displayVal = "none";
+        assert.equal(context.setModalOpen(true), false);
+        assert.equal(errors.length, 1);
+        assert.match(errors[0], /Failed to update modal display:/);
+        errors.length = 0;
+
+        displaySetMode = "normal";
+        displayGetMode = "superseded-verify";
+        getCount = 0;
+        displayVal = "none";
+        assert.equal(context.setModalOpen(true), false);
+        assert.deepEqual(errors, [], "superseded verify display getter catch must not log");
+
+        displayGetMode = "owned-verify";
+        getCount = 0;
+        displayVal = "none";
+        assert.equal(context.setModalOpen(true), false);
+        assert.equal(errors.length, 1);
+        assert.match(errors[0], /Failed to verify modal display:/);
+        errors.length = 0;
+
+        displayGetMode = "normal";
+        displaySetMode = "superseded-close";
+        displayVal = "flex";
+        assert.equal(context.setModalOpen(false), false);
+        assert.deepEqual(errors, [], "superseded close display setter catch must not log");
+
+        displaySetMode = "owned-close";
+        displayVal = "flex";
+        assert.equal(context.setModalOpen(false), true);
+        assert.equal(errors.length, 1);
+        assert.match(errors[0], /Failed to update modal display:/);
+        errors.length = 0;
+
+        // 2c. element.inert setter catch.
+        displaySetMode = "normal";
+        displayVal = "none";
+        const bg = element("appHeader");
+        let inertMode = "superseded";
+        Object.defineProperty(bg, "inert", {
+            configurable: true,
+            get: () => false,
+            set() {
+                if (inertMode === "superseded") {
+                    inertMode = "normal";
+                    context.setModalOpen(false);
+                    throw new Error("superseded inert boom");
+                }
+                if (inertMode === "owned") {
+                    throw new Error("owned inert boom");
+                }
+            },
+        });
+        assert.equal(context.setModalOpen(true), false);
+        assert.deepEqual(errors, [], "superseded inert setter catch must not log");
+
+        inertMode = "owned";
+        displayVal = "none";
+        assert.equal(context.setModalOpen(true), true);
+        assert.equal(errors.length, 1);
+        assert.match(errors[0], /Failed to update inert state for "appHeader":/);
+    }
+
+    // 3. openModal(): nameInput.value catch (superseded vs owned).
+    {
+        const errors = [];
+        let nameMode = "superseded";
+        const { context, element } = loadApp({
+            console: { log() {}, warn() {}, error: (...a) => errors.push(a.join(" ")) },
+        });
+        const nameInput = element("newVoiceName");
+        Object.defineProperty(nameInput, "value", {
+            configurable: true,
+            get: () => "",
+            set() {
+                if (nameMode === "superseded") {
+                    nameMode = "normal";
+                    context.closeModal();
+                    throw new Error("superseded voiceName boom");
+                }
+                if (nameMode === "owned") {
+                    throw new Error("owned voiceName boom");
+                }
+            },
+        });
+        context.openModal();
+        assert.deepEqual(errors, [], "superseded openModal() nameInput.value catch must not log");
+
+        nameMode = "owned";
+        context.openModal();
+        assert.equal(errors.length, 1);
+        assert.match(errors[0], /Failed to clear voice name input:/);
+    }
+
+    // 4. abandonActiveRecording(): cancel() and recorder.stop() catches + re-entrant stop() recursion guard.
+    {
+        const errors = [];
+        const { context } = loadApp({
+            console: { log() {}, warn() {}, error: (...a) => errors.push(a.join(" ")) },
+        });
+
+        // 4a. Superseded cancel() catch suppresses log while cleaning up abandoned take's stream.
+        let abandonedTrackStopped = 0;
+        const replacementRec = { stop() {} };
+        context.AppState.mediaRecorder = {
+            stream: { getTracks: () => [{ stop() { abandonedTrackStopped++; } }] },
+            stop() {},
+        };
+        context.AppState.cancelRecording = () => {
+            context.abandonActiveRecording();
+            context.AppState.mediaRecorder = replacementRec;
+            throw new Error("superseded cancel boom");
+        };
+        context.abandonActiveRecording();
+        assert.deepEqual(errors, [], "superseded cancel() catch must not log");
+        assert.equal(abandonedTrackStopped >= 1, true, "abandoned take stream still stopped");
+        assert.equal(context.AppState.mediaRecorder, replacementRec, "replacement recorder preserved");
+
+        // 4b. Owned cancel() throw still logs.
+        context.AppState.mediaRecorder = null;
+        context.AppState.cancelRecording = () => {
+            throw new Error("owned cancel boom");
+        };
+        context.abandonActiveRecording();
+        assert.equal(errors.length, 1);
+        assert.match(errors[0], /Failed to cancel voice recording:/);
+        errors.length = 0;
+
+        // 4c. Re-entrant recorder.stop() calling abandonActiveRecording() without clearing mediaRecorder
+        //     must not recurse infinitely and must suppress the superseded stop error log.
+        let stopCalls = 0;
+        let stopTrackStopped = 0;
+        context.AppState.cancelRecording = null;
+        context.AppState.mediaRecorder = {
+            stream: { getTracks: () => [{ stop() { stopTrackStopped++; } }] },
+            stop() {
+                stopCalls++;
+                context.abandonActiveRecording();
+                throw new Error("superseded recursive stop boom");
+            },
+        };
+        assert.doesNotThrow(() => context.abandonActiveRecording());
+        assert.equal(stopCalls, 1, "re-entrant abandonActiveRecording() does not recurse into recorder.stop()");
+        assert.equal(stopTrackStopped >= 1, true, "stream tracks still stopped");
+        assert.equal(context.AppState.mediaRecorder, null, "mediaRecorder cleared");
+        assert.deepEqual(errors, [], "superseded recorder.stop() catch must not log");
+
+        // 4d. Owned recorder.stop() throw still logs.
+        context.AppState.cancelRecording = null;
+        context.AppState.mediaRecorder = {
+            stream: { getTracks: () => [] },
+            stop() {
+                throw new Error("owned stop boom");
+            },
+        };
+        context.abandonActiveRecording();
+        assert.equal(errors.length, 1);
+        assert.match(errors[0], /Could not stop voice recording during cancel:/);
+    }
+
+    // 5. connectBtnClick(): transportSelect.value catch (superseded vs owned).
+    {
+        const errors = [];
+        let transportModeSet = "superseded";
+        const { context, element } = loadApp({
+            console: { log() {}, warn() {}, error: (...a) => errors.push(a.join(" ")) },
+            location: { protocol: "http:", host: "localhost:18731", origin: "http://localhost:18731", hostname: "localhost" },
+            getAvatarVideoElement: () => null,
+            GeminiLiveAPI: class {
+                constructor() {
+                    return new Proxy(this, {
+                        get: (t, p) => (p in t ? t[p] : () => {}),
+                    });
+                }
+            },
+        });
+        element("envApiHost").value = "prod";
+        const transportSelect = element("transportMode");
+        Object.defineProperty(transportSelect, "value", {
+            configurable: true,
+            get: () => "webrtc",
+            set() {
+                if (transportModeSet === "superseded") {
+                    transportModeSet = "normal";
+                    context.endSession();
+                    throw new Error("superseded transportSelect boom");
+                }
+                if (transportModeSet === "owned") {
+                    throw new Error("owned transportSelect boom");
+                }
+            },
+        });
+        context.AppState.geminiLiveApi = new context.GeminiLiveAPI();
+        context.connectBtnClick();
+        assert.deepEqual(errors, [], "superseded transportSelect.value catch must not log");
+
+        transportModeSet = "owned";
+        context.connectBtnClick();
+        assert.equal(errors.length, 1);
+        assert.match(errors[0], /Failed to update transport mode control:/);
+    }
+});
