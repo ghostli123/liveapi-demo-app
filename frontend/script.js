@@ -7998,7 +7998,7 @@ function connectBtnClick() {
             isCurrentConnect
         );
         if (!isCurrentConnect()) return;
-        const avatarVideo = getAvatarVideoElement();
+        const avatarVideo = getAvatarVideoElement(isCurrentConnect);
         if (!isCurrentConnect()) return;
         if (avatarVideo) {
             // No source yet; this only unlocks autoplay.
@@ -8389,7 +8389,7 @@ function cleanupActiveRecording(recorder, cleanupHook, options) {
     if (!cleaned) {
         runCleanupStep(
             "stop voice recording stream",
-            () => stopStreamTracks(recorderStream(recorder), "voice recording"),
+            () => stopStreamTracks(recorderStream(recorder), "voice recording", isSameTake),
             isSameTake
         );
     }
@@ -8953,8 +8953,10 @@ async function handleRecordClick() {
                     clearOwnedRecordingFields();
                 }
             } else {
-                runCleanupStep("stop voice recording stream", () =>
-                    stopStreamTracks(recorderStream(recorder) || stream, "voice recording")
+                runCleanupStep(
+                    "stop voice recording stream",
+                    () => stopStreamTracks(recorderStream(recorder) || stream, "voice recording", () => false),
+                    () => false
                 );
                 clearOwnedRecordingFields();
             }
@@ -8977,11 +8979,11 @@ async function handleRecordClick() {
             stream = await getUserMedia.call(mediaDevices, { audio: true });
             if (isAttemptStale("recordingAttempt", attempt, attemptCount)) {
                 // The dialog was closed, or Record clicked again, meanwhile.
-                stopStreamTracks(stream, "voice recording");
+                stopStreamTracks(stream, "voice recording", () => false);
                 return;
             }
             if (recordingAbandonCount !== abandonCountAtStart || (modalWasOpen && !isModalOpen())) {
-                stopStreamTracks(stream, "voice recording");
+                stopStreamTracks(stream, "voice recording", () => false);
                 return;
             }
             // Let the browser choose the format (Safari records audio/mp4,
@@ -9032,7 +9034,7 @@ async function handleRecordClick() {
                 cleanedUp = true;
                 runCleanupStep(
                     "stop voice recording stream",
-                    () => stopStreamTracks(recorderStream(activeRecorder) || stream, "voice recording"),
+                    () => stopStreamTracks(recorderStream(activeRecorder) || stream, "voice recording", isCurrentTake),
                     isCurrentTake
                 );
                 clearLimitTimer();
@@ -9360,23 +9362,6 @@ async function handleRecordClick() {
         } catch (error) {
             const alreadyCancelled = cancelled;
             cancelled = true;
-            if (recorderStarted && cancel && !cleanedUp && !alreadyCancelled) {
-                runCleanupStep("cancel voice recording", cancel);
-            }
-            if (cleanupTake) {
-                const wasCleanedUp = cleanedUp;
-                cleanupTake();
-                if (wasCleanedUp) {
-                    clearOwnedRecordingFields();
-                }
-                clearLimitTimer();
-            } else {
-                runCleanupStep("stop voice recording stream", () =>
-                    stopStreamTracks(recorderStream(recorder) || stream, "voice recording")
-                );
-                clearLimitTimer();
-                clearOwnedRecordingFields();
-            }
             const isCatchFallbackScalarSuperseded = () =>
                 alreadyCancelled ||
                 recordingAbandonCount !== abandonCountAtStart ||
@@ -9386,6 +9371,26 @@ async function handleRecordClick() {
                 isCatchFallbackScalarSuperseded() ||
                 (modalWasOpen && !isModalOpen()) ||
                 isCatchFallbackScalarSuperseded();
+            if (recorderStarted && cancel && !cleanedUp && !alreadyCancelled) {
+                runCleanupStep("cancel voice recording", cancel, () => !isCatchFallbackSuperseded());
+            }
+            if (cleanupTake) {
+                const wasCleanedUp = cleanedUp;
+                cleanupTake();
+                if (wasCleanedUp) {
+                    clearOwnedRecordingFields();
+                }
+                clearLimitTimer();
+            } else {
+                const isCatchStreamOwned = () => !isCatchFallbackSuperseded();
+                runCleanupStep(
+                    "stop voice recording stream",
+                    () => stopStreamTracks(recorderStream(recorder) || stream, "voice recording", isCatchStreamOwned),
+                    isCatchStreamOwned
+                );
+                clearLimitTimer();
+                clearOwnedRecordingFields();
+            }
             const superseded =
                 isCatchFallbackSuperseded() ||
                 (hasAttempt && isAttemptSuperseded("recordingAttempt", attempt, attemptCount)) ||

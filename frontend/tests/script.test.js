@@ -52338,3 +52338,95 @@ test("isAttemptSuperseded(), refreshDeviceLists(), cleanupActiveRecording(), and
         assert.match(errors[0], /Could not stop voice recording during cancel:/);
     }
 });
+
+test("script.js threads ownership predicates into getAvatarVideoElement() and stopStreamTracks()", async () => {
+    // 1. connectBtnClick(): passes isCurrentConnect into getAvatarVideoElement() so a superseded lookup suppresses stale warnings.
+    for (const mode of ["superseded", "owned"]) {
+        const warns = [];
+        let appRef;
+        const { getAvatarVideoElement } = loadScript("live-media-manager.js", ["getAvatarVideoElement"], {
+            console: { log() {}, warn: (...a) => warns.push(a.join(" ")), error() {} },
+            document: {
+                getElementById(id) {
+                    if (id === "video_player") {
+                        if (mode === "superseded" && appRef) appRef.context.endSession();
+                        throw new Error("connect video lookup boom");
+                    }
+                    return null;
+                },
+            },
+        });
+        const app = loadSession({
+            getAvatarVideoElement,
+            location: { protocol: "http:", host: "localhost:8080" },
+            GeminiLiveAPI: class FakeApi {
+                constructor() {
+                    this.connectAttempt = 0;
+                    this.transportMode = "websocket";
+                    this.setProjectId = () => {};
+                    this.setSystemInstructions = () => {};
+                    this.setInputAudioTranscription = () => {};
+                    this.setOutputAudioTranscription = () => {};
+                    this.setGoogleGrounding = () => {};
+                    this.setEnableFunctionCalls = () => {};
+                    this.setResponseModalities = () => {};
+                    this.setVoiceName = () => {};
+                    this.setCustomVoiceSample = () => {};
+                    this.setCustomizedAvatar = () => {};
+                    this.setAvatarId = () => {};
+                    this.setModel = () => {};
+                    this.setEndpoint = () => {};
+                    this.setTransportMode = () => {};
+                    this.setBitrates = () => {};
+                    this.setS2ST = () => {};
+                    this.setProactivity = () => {};
+                    this.setManualVad = () => {};
+                    this.setFunctions = () => {};
+                    this.prepare = async () => false;
+                    this.connect = () => {};
+                    this.disconnect = () => {};
+                    this.cancelPrepare = () => {};
+                }
+            },
+        });
+        appRef = app;
+        await app.context.connectBtnClick();
+        assert.equal(
+            warns.filter((w) => w.includes("Error looking up #video_player:")).length,
+            mode === "owned" ? 1 : 0,
+            `connectBtnClick/${mode}: video_player lookup warn count`
+        );
+    }
+
+    // 2. handleRecordClick(): superseded getUserMedia grant stops tracks quietly even when stream.getTracks() throws.
+    {
+        const errors = [];
+        let resolveGum;
+        const { stopStreamTracks: realStopStreamTracks } = loadScript("live-media-manager.js", ["stopStreamTracks"], {
+            console: { log() {}, warn() {}, error: (...a) => errors.push(a.join(" ")) },
+        });
+        const { context, element } = loadApp({
+            console: { log() {}, warn() {}, error: (...a) => errors.push(a.join(" ")) },
+            stopStreamTracks: realStopStreamTracks,
+            navigator: {
+                mediaDevices: {
+                    getUserMedia: () =>
+                        new Promise((resolve) => {
+                            resolveGum = resolve;
+                        }),
+                },
+            },
+        });
+        element("newVoiceName").value = "VoiceSupersededStream";
+        element("brandedVoiceModal").style.display = "flex";
+        const pending = context.handleRecordClick();
+        context.abandonActiveRecording();
+        resolveGum({
+            getTracks() {
+                throw new Error("superseded voice getTracks boom");
+            },
+        });
+        await pending;
+        assert.deepEqual(errors, [], "superseded voice recording grant suppresses stopStreamTracks error log");
+    }
+});

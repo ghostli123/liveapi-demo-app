@@ -185,19 +185,36 @@ function readAudioContextState(audioContext) {
 }
 
 /**
+ * Evaluates an optional ownership predicate for error logging. Returns `true`
+ * when no predicate is provided or when it throws, so best-effort teardown
+ * helpers never let a predicate error escape.
+ * @param {(() => boolean) | null | undefined} isStillOwned
+ * @returns {boolean}
+ */
+function isOwnedForLog(isStillOwned) {
+    if (typeof isStillOwned !== "function") return true;
+    try {
+        return Boolean(isStillOwned());
+    } catch {
+        return true;
+    }
+}
+
+/**
  * Best-effort close of an AudioContext. Tolerates throwing `.state` getters,
  * missing/throwing `close()`, non-Promise return values, and rejections.
  * @param {AudioContext | null | undefined} audioContext
  * @param {string} [errorMessage]
+ * @param {(() => boolean) | null} [isStillOwned=null]
  */
-function closeAudioContext(audioContext, errorMessage) {
+function closeAudioContext(audioContext, errorMessage, isStillOwned = null) {
     if (!audioContext || readAudioContextState(audioContext) === "closed") return;
     try {
         const close = audioContext.close;
         if (typeof close !== "function") return;
         Promise.resolve(close.call(audioContext)).catch(() => {});
     } catch (error) {
-        if (errorMessage) console.error(errorMessage, error);
+        if (errorMessage && isOwnedForLog(isStillOwned)) console.error(errorMessage, error);
     }
 }
 
@@ -205,8 +222,9 @@ function closeAudioContext(audioContext, errorMessage) {
  * Best-effort disconnect of an AudioWorkletNode from the audio graph.
  * Tolerates missing/throwing `disconnect()` and one-shot `disconnect` getters.
  * @param {AudioWorkletNode | null | undefined} workletNode
+ * @param {(() => boolean) | null} [isStillOwned=null]
  */
-function disconnectAudioWorkletNode(workletNode) {
+function disconnectAudioWorkletNode(workletNode, isStillOwned = null) {
     if (!workletNode) return;
     try {
         const disconnect = /** @type {unknown} */ (workletNode.disconnect);
@@ -214,7 +232,9 @@ function disconnectAudioWorkletNode(workletNode) {
             disconnect.call(workletNode);
         }
     } catch (error) {
-        console.error("Error disconnecting audio output node:", error);
+        if (isOwnedForLog(isStillOwned)) {
+            console.error("Error disconnecting audio output node:", error);
+        }
     }
 }
 
@@ -223,15 +243,18 @@ function disconnectAudioWorkletNode(workletNode) {
  * connection. Tolerates throwing setters, missing/throwing `disconnect()`, and
  * one-shot `disconnect` getters.
  * @param {AudioWorkletNode | null | undefined} workletNode
+ * @param {(() => boolean) | null} [isStillOwned=null]
  */
-function releaseAudioWorkletNode(workletNode) {
+function releaseAudioWorkletNode(workletNode, isStillOwned = null) {
     if (!workletNode) return;
     try {
         workletNode.onprocessorerror = null;
     } catch (error) {
-        console.error("Error clearing audio output error handler:", error);
+        if (isOwnedForLog(isStillOwned)) {
+            console.error("Error clearing audio output error handler:", error);
+        }
     }
-    disconnectAudioWorkletNode(workletNode);
+    disconnectAudioWorkletNode(workletNode, isStillOwned);
 }
 
 /**
@@ -798,6 +821,14 @@ function runAudioOutputMethod(manager, methodName, ...args) {
 }
 
 /**
+ * Tracks the active ownership predicate while runAudioOutputCloseContext()
+ * invokes `_closeAudioContext()` so the prototype method can suppress stale
+ * close error logs without adding extra arguments to user overrides.
+ * @type {WeakMap<object, (() => boolean) | null>}
+ */
+const audioOutputActiveCloseOwnership = new WeakMap();
+
+/**
  * Runs LiveAudioOutputManager._closeAudioContext(audioContext) in isolation,
  * falling back to closeAudioContext() if the property getter throws, is not a
  * function, or an override throws without having delegated to
@@ -805,8 +836,9 @@ function runAudioOutputMethod(manager, methodName, ...args) {
  * @param {LiveAudioOutputManager} manager
  * @param {AudioContext | null} audioContext
  * @param {(() => boolean) | null} [shouldRun]
+ * @param {(() => boolean) | null} [isStillOwned]
  */
-function runAudioOutputCloseContext(manager, audioContext, shouldRun = null) {
+function runAudioOutputCloseContext(manager, audioContext, shouldRun = null, isStillOwned = null) {
     if (shouldRun && !shouldRun()) return;
     const fallback = LiveAudioOutputManager.prototype._closeAudioContext;
     const trackContext = isWeakKey(audioContext);
@@ -816,6 +848,12 @@ function runAudioOutputCloseContext(manager, audioContext, shouldRun = null) {
         trackContext
             ? (audioOutputContextCloseCounts.get(audioContext) || 0) !== beforeContextCount
             : (audioOutputCloseContextCalls.get(manager) || 0) !== beforeManagerCount;
+    const trackManager = isWeakKey(manager);
+    const hadPreviousOwnership = trackManager && audioOutputActiveCloseOwnership.has(manager);
+    const previousOwnership = hadPreviousOwnership ? audioOutputActiveCloseOwnership.get(manager) || null : null;
+    if (trackManager) {
+        audioOutputActiveCloseOwnership.set(manager, isStillOwned);
+    }
     /** @type {unknown} */
     let called = null;
     try {
@@ -828,7 +866,15 @@ function runAudioOutputCloseContext(manager, audioContext, shouldRun = null) {
         method.call(manager, audioContext);
     } catch {
         if (called !== fallback && !delegatedForContext() && (!shouldRun || shouldRun())) {
-            closeAudioContext(audioContext, "Error closing audio output context:");
+            closeAudioContext(audioContext, "Error closing audio output context:", isStillOwned);
+        }
+    } finally {
+        if (trackManager) {
+            if (hadPreviousOwnership) {
+                audioOutputActiveCloseOwnership.set(manager, previousOwnership);
+            } else {
+                audioOutputActiveCloseOwnership.delete(manager);
+            }
         }
     }
 }
@@ -1259,7 +1305,12 @@ class LiveAudioOutputManager {
                     closeRecord.closed = true;
                     markAudioOutputContextClosed(this, audioContext);
                 }
-                runAudioOutputCloseContext(this, audioContext, audioContext ? null : () => !isSuperseded());
+                runAudioOutputCloseContext(
+                    this,
+                    audioContext,
+                    audioContext ? null : () => !isSuperseded(),
+                    () => !isSuperseded()
+                );
             }
         } finally {
             unregisterAudioOutputInit(this, closeRecord);
@@ -1268,7 +1319,14 @@ class LiveAudioOutputManager {
 
     /** @param {AudioContext | null} audioContext */
     _closeAudioContext(audioContext) {
-        if (isWeakKey(this)) {
+        const trackSelf = isWeakKey(this);
+        const callerOwnership = trackSelf ? audioOutputActiveCloseOwnership.get(this) || null : null;
+        const closeCount = trackSelf ? audioOutputCloseCounts.get(this) || 0 : 0;
+        const resumeCount = trackSelf ? audioOutputResumeCounts.get(this) || 0 : 0;
+        const initCount = trackSelf ? audioOutputInitCounts.get(this) || 0 : 0;
+        const crashCount = trackSelf ? audioOutputCrashCounts.get(this) || 0 : 0;
+        const backOffCount = trackSelf ? audioOutputBackOffCounts.get(this) || 0 : 0;
+        if (trackSelf) {
             audioOutputCloseContextCalls.set(this, (audioOutputCloseContextCalls.get(this) || 0) + 1);
         }
         if (isWeakKey(audioContext)) {
@@ -1278,7 +1336,15 @@ class LiveAudioOutputManager {
             );
         }
         markAudioOutputContextClosed(this, audioContext);
-        closeAudioContext(audioContext, "Error closing audio output context:");
+        const isStillOwned = () =>
+            (callerOwnership ? isOwnedForLog(callerOwnership) : true) &&
+            (!trackSelf ||
+                ((audioOutputCloseCounts.get(this) || 0) === closeCount &&
+                    (audioOutputResumeCounts.get(this) || 0) === resumeCount &&
+                    (audioOutputInitCounts.get(this) || 0) === initCount &&
+                    (audioOutputCrashCounts.get(this) || 0) === crashCount &&
+                    (audioOutputBackOffCounts.get(this) || 0) === backOffCount));
+        closeAudioContext(audioContext, "Error closing audio output context:", isStillOwned);
     }
 
     /**
@@ -1576,12 +1642,14 @@ class LiveAudioOutputManager {
         const closeBefore = audioOutputCloseCounts.get(this) || 0;
         const resumeBefore = audioOutputResumeCounts.get(this) || 0;
         let aborted = false;
+        let supersededByGeneration = false;
         const isReplaced = () => (audioOutputInitCounts.get(this) || 0) !== initGen;
         const isLifecycleSuperseded = () =>
             (audioOutputCloseCounts.get(this) || 0) !== closeBefore ||
             (audioOutputResumeCounts.get(this) || 0) !== resumeBefore ||
             isReplaced();
         const isSuperseded = () => aborted || isLifecycleSuperseded();
+        const isInitOwnedForLog = () => !isLifecycleSuperseded() && !supersededByGeneration;
 
         const existingWorkletNode = hasCachedWorkletNode
             ? staleWorkletNode || null
@@ -1620,7 +1688,7 @@ class LiveAudioOutputManager {
                                 // Best effort; the stale worklet node is disconnected below.
                             }
                         }
-                        releaseAudioWorkletNode(existingWorkletNode);
+                        releaseAudioWorkletNode(existingWorkletNode, isInitOwnedForLog);
                     }
                 }
                 if (currentAudioContext) {
@@ -1630,7 +1698,7 @@ class LiveAudioOutputManager {
                         }
                         staleRecord.closed = true;
                         markAudioOutputContextClosed(this, currentAudioContext);
-                        runAudioOutputCloseContext(this, currentAudioContext);
+                        runAudioOutputCloseContext(this, currentAudioContext, null, isInitOwnedForLog);
                     };
                     if (isSuperseded()) {
                         if (!isReplaced()) {
@@ -1720,13 +1788,13 @@ class LiveAudioOutputManager {
             if (contextClosed || initRecord.closed) return;
             contextClosed = true;
             initRecord.closed = true;
-            runAudioOutputCloseContext(this, audioContext);
+            runAudioOutputCloseContext(this, audioContext, null, isInitOwnedForLog);
         };
         /** @param {AudioWorkletNode | null | undefined} node */
         const releaseNodeOnce = (node) => {
             if (!node || initRecord.nodeReleased) return;
             initRecord.nodeReleased = true;
-            releaseAudioWorkletNode(node);
+            releaseAudioWorkletNode(node, isInitOwnedForLog);
         };
         if (isSuperseded()) {
             aborted = true;
@@ -1791,7 +1859,12 @@ class LiveAudioOutputManager {
         }
         const ready = loaded.then(() => {
             const abortIfSuperseded = () => {
-                if (isSuperseded() || this.generation !== generation || isSuperseded()) {
+                const supersededBeforeGen = isSuperseded();
+                const generationMismatch = !supersededBeforeGen && this.generation !== generation;
+                if (generationMismatch) {
+                    supersededByGeneration = true;
+                }
+                if (supersededBeforeGen || generationMismatch || isSuperseded()) {
                     aborted = true;
                     supersededAudioOutputPromises.add(ready);
                     closeOnce();
@@ -1840,7 +1913,12 @@ class LiveAudioOutputManager {
             initRecord.workletNode = workletNode;
             let workletNodeAttempted = false;
             const checkCurrent = () => {
-                if (isSuperseded() || this.generation !== generation || isSuperseded()) {
+                const supersededBeforeGen = isSuperseded();
+                const generationMismatch = !supersededBeforeGen && this.generation !== generation;
+                if (generationMismatch) {
+                    supersededByGeneration = true;
+                }
+                if (supersededBeforeGen || generationMismatch || isSuperseded()) {
                     aborted = true;
                     supersededAudioOutputPromises.add(ready);
                     throw new Error("Audio player initialization superseded");
@@ -2112,13 +2190,13 @@ class LiveAudioOutputManager {
             if (!workletNode || teardownRecord.nodeReleased) return;
             teardownRecord.nodeReleased = true;
             markAudioOutputWorkletReleased(this, workletNode);
-            disconnectAudioWorkletNode(workletNode);
+            disconnectAudioWorkletNode(workletNode, () => !isSuperseded());
         };
         const closeContextOnce = () => {
             if (!audioContext || teardownRecord.closed) return;
             teardownRecord.closed = true;
             markAudioOutputContextClosed(this, audioContext);
-            runAudioOutputCloseContext(this, audioContext);
+            runAudioOutputCloseContext(this, audioContext, null, () => !isSuperseded());
         };
         try {
             writeTeardownField(() => {
@@ -2471,8 +2549,9 @@ function onTrackEnded(tracks, listener) {
  * malformed stream) abort cleanup of sibling tracks or caller state.
  * @param {MediaStream | null | undefined} stream
  * @param {string} label
+ * @param {(() => boolean) | null} [isStillOwned=null]
  */
-function stopStreamTracks(stream, label) {
+function stopStreamTracks(stream, label, isStillOwned = null) {
     if (!stream) return;
     let tracks;
     try {
@@ -2480,7 +2559,9 @@ function stopStreamTracks(stream, label) {
         if (typeof getTracks !== "function") return;
         tracks = getTracks.call(stream);
     } catch (error) {
-        console.error(`Error reading ${label} stream tracks:`, error);
+        if (isOwnedForLog(isStillOwned)) {
+            console.error(`Error reading ${label} stream tracks:`, error);
+        }
         return;
     }
     if (!tracks || typeof tracks !== "object") return;
@@ -2490,7 +2571,9 @@ function stopStreamTracks(stream, label) {
         if (typeof getIterator !== "function") return;
         iterator = getIterator.call(tracks);
     } catch (error) {
-        console.error(`Error iterating ${label} stream tracks:`, error);
+        if (isOwnedForLog(isStillOwned)) {
+            console.error(`Error iterating ${label} stream tracks:`, error);
+        }
         return;
     }
     if (!iterator) return;
@@ -2499,7 +2582,9 @@ function stopStreamTracks(stream, label) {
         next = iterator.next;
         if (typeof next !== "function") return;
     } catch (error) {
-        console.error(`Error iterating ${label} stream tracks:`, error);
+        if (isOwnedForLog(isStillOwned)) {
+            console.error(`Error iterating ${label} stream tracks:`, error);
+        }
         return;
     }
     while (true) {
@@ -2509,7 +2594,9 @@ function stopStreamTracks(stream, label) {
             if (!step || typeof step !== "object" || step.done) break;
             track = step.value;
         } catch (error) {
-            console.error(`Error iterating ${label} stream tracks:`, error);
+            if (isOwnedForLog(isStillOwned)) {
+                console.error(`Error iterating ${label} stream tracks:`, error);
+            }
             return;
         }
         if (!track || typeof track !== "object") continue;
@@ -2519,7 +2606,9 @@ function stopStreamTracks(stream, label) {
                 stop.call(track);
             }
         } catch (error) {
-            console.error(`Error stopping ${label} track:`, error);
+            if (isOwnedForLog(isStillOwned)) {
+                console.error(`Error stopping ${label} track:`, error);
+            }
         }
     }
 }
@@ -2735,6 +2824,22 @@ function runAudioInputMethod(manager, methodName, options = {}) {
 }
 
 /**
+ * Tracks the active ownership predicate while runAudioInputCloseContext()
+ * invokes `_closeAudioContext()` so the prototype method can suppress stale
+ * close error logs without adding extra arguments to user overrides.
+ * @type {WeakMap<object, (() => boolean) | null>}
+ */
+const audioInputActiveCloseOwnership = new WeakMap();
+
+/**
+ * Tracks the active ownership predicate while connectMicrophone() invokes
+ * `_releaseConnectResources()` so the prototype method can suppress stale
+ * teardown logs without altering override arguments.
+ * @type {WeakMap<object, (() => boolean) | null>}
+ */
+const audioInputActiveReleaseOwnership = new WeakMap();
+
+/**
  * Runs LiveAudioInputManager._closeAudioContext(audioContext) in isolation,
  * falling back to closeAudioContext() if the property getter throws, is not a
  * function, or an override throws without having delegated to
@@ -2742,8 +2847,9 @@ function runAudioInputMethod(manager, methodName, options = {}) {
  * @param {LiveAudioInputManager} manager
  * @param {AudioContext | null} audioContext
  * @param {(() => boolean) | null} [shouldRun]
+ * @param {(() => boolean) | null} [isStillOwned]
  */
-function runAudioInputCloseContext(manager, audioContext, shouldRun = null) {
+function runAudioInputCloseContext(manager, audioContext, shouldRun = null, isStillOwned = null) {
     if (shouldRun && !shouldRun()) return;
     const fallback = LiveAudioInputManager.prototype._closeAudioContext;
     const trackContext = isWeakKey(audioContext);
@@ -2753,6 +2859,12 @@ function runAudioInputCloseContext(manager, audioContext, shouldRun = null) {
         trackContext
             ? (audioInputContextCloseCounts.get(audioContext) || 0) !== beforeContextCount
             : (audioInputCloseContextCalls.get(manager) || 0) !== beforeManagerCount;
+    const trackManager = isWeakKey(manager);
+    const hadPreviousOwnership = trackManager && audioInputActiveCloseOwnership.has(manager);
+    const previousOwnership = hadPreviousOwnership ? audioInputActiveCloseOwnership.get(manager) || null : null;
+    if (trackManager) {
+        audioInputActiveCloseOwnership.set(manager, isStillOwned);
+    }
     /** @type {unknown} */
     let called = null;
     try {
@@ -2765,7 +2877,15 @@ function runAudioInputCloseContext(manager, audioContext, shouldRun = null) {
         method.call(manager, audioContext);
     } catch {
         if (called !== fallback && !delegatedForContext() && (!shouldRun || shouldRun())) {
-            closeAudioContext(audioContext, "Error closing microphone audio context");
+            closeAudioContext(audioContext, "Error closing microphone audio context", isStillOwned);
+        }
+    } finally {
+        if (trackManager) {
+            if (hadPreviousOwnership) {
+                audioInputActiveCloseOwnership.set(manager, previousOwnership);
+            } else {
+                audioInputActiveCloseOwnership.delete(manager);
+            }
         }
     }
 }
@@ -2863,10 +2983,30 @@ class LiveAudioInputManager {
             const releaseLifecycleChanged = () =>
                 (audioInputConnectCounts.get(this) || 0) !== connectBeforeRelease ||
                 (audioInputDisconnectCounts.get(this) || 0) !== disconnectBeforeRelease;
-            const called = runAudioInputMethod(this, "_releaseConnectResources", {
-                args: [targetContext, targetStream, options],
-                shouldRun: () => !releaseLifecycleChanged(),
-            });
+            const isReleaseOwned = () => !releaseLifecycleChanged();
+            const trackSelf = isWeakKey(this);
+            const hadPreviousReleaseOwnership = trackSelf && audioInputActiveReleaseOwnership.has(this);
+            const previousReleaseOwnership = hadPreviousReleaseOwnership
+                ? audioInputActiveReleaseOwnership.get(this) || null
+                : null;
+            if (trackSelf) {
+                audioInputActiveReleaseOwnership.set(this, isReleaseOwned);
+            }
+            let called;
+            try {
+                called = runAudioInputMethod(this, "_releaseConnectResources", {
+                    args: [targetContext, targetStream, options],
+                    shouldRun: () => !releaseLifecycleChanged(),
+                });
+            } finally {
+                if (trackSelf) {
+                    if (hadPreviousReleaseOwnership) {
+                        audioInputActiveReleaseOwnership.set(this, previousReleaseOwnership);
+                    } else {
+                        audioInputActiveReleaseOwnership.delete(this);
+                    }
+                }
+            }
             const needContext = Boolean(
                 targetContext && (!isWeakKey(targetContext) || !releasedAudioInputResources.has(targetContext))
             );
@@ -2876,7 +3016,7 @@ class LiveAudioInputManager {
             if (!called && (needContext || needStream)) {
                 if (needStream) {
                     if (isWeakKey(targetStream)) releasedAudioInputResources.add(targetStream);
-                    stopStreamTracks(targetStream, "microphone");
+                    stopStreamTracks(targetStream, "microphone", isReleaseOwned);
                     if (!releaseLifecycleChanged() && options && options.clearStreamField) {
                         writeTeardownField(() => {
                             this.stream = null;
@@ -2890,7 +3030,7 @@ class LiveAudioInputManager {
                         });
                     }
                     if (isWeakKey(targetContext)) releasedAudioInputResources.add(targetContext);
-                    closeAudioContext(targetContext, "Error closing microphone audio context");
+                    closeAudioContext(targetContext, "Error closing microphone audio context", isReleaseOwned);
                 }
             }
         };
@@ -3705,14 +3845,21 @@ class LiveAudioInputManager {
      * }} [options]
      */
     _releaseConnectResources(audioContext, stream = null, options = undefined) {
+        const trackSelf = isWeakKey(this);
+        const callerOwnership = trackSelf ? audioInputActiveReleaseOwnership.get(this) || null : null;
         audioInputReleaseConnectCounts.set(this, (audioInputReleaseConnectCounts.get(this) || 0) + 1);
         const connectBefore = audioInputConnectCounts.get(this) || 0;
+        const disconnectBefore = audioInputDisconnectCounts.get(this) || 0;
         const isReplaced = () => (audioInputConnectCounts.get(this) || 0) !== connectBefore;
+        const isStillOwned = () =>
+            (callerOwnership ? isOwnedForLog(callerOwnership) : true) &&
+            !isReplaced() &&
+            (audioInputDisconnectCounts.get(this) || 0) === disconnectBefore;
         if (stream) {
             const alreadyReleased = isWeakKey(stream) && releasedAudioInputResources.has(stream);
             if (!alreadyReleased) {
                 if (isWeakKey(stream)) releasedAudioInputResources.add(stream);
-                stopStreamTracks(stream, "microphone");
+                stopStreamTracks(stream, "microphone", isStillOwned);
             }
             const clearStream =
                 !isReplaced() &&
@@ -3751,14 +3898,18 @@ class LiveAudioInputManager {
             const alreadyClosed = isWeakKey(audioContext) && releasedAudioInputResources.has(audioContext);
             if (!alreadyClosed) {
                 if (isWeakKey(audioContext)) releasedAudioInputResources.add(audioContext);
-                runAudioInputCloseContext(this, audioContext);
+                runAudioInputCloseContext(this, audioContext, null, isStillOwned);
             }
         }
     }
 
     /** @param {AudioContext | null} audioContext */
     _closeAudioContext(audioContext) {
-        if (isWeakKey(this)) {
+        const trackSelf = isWeakKey(this);
+        const callerOwnership = trackSelf ? audioInputActiveCloseOwnership.get(this) || null : null;
+        const connectBefore = trackSelf ? audioInputConnectCounts.get(this) || 0 : 0;
+        const disconnectBefore = trackSelf ? audioInputDisconnectCounts.get(this) || 0 : 0;
+        if (trackSelf) {
             audioInputCloseContextCalls.set(this, (audioInputCloseContextCalls.get(this) || 0) + 1);
         }
         if (isWeakKey(audioContext)) {
@@ -3767,7 +3918,12 @@ class LiveAudioInputManager {
                 (audioInputContextCloseCounts.get(audioContext) || 0) + 1
             );
         }
-        closeAudioContext(audioContext, "Error closing microphone audio context");
+        const isStillOwned = () =>
+            (callerOwnership ? isOwnedForLog(callerOwnership) : true) &&
+            (!trackSelf ||
+                ((audioInputConnectCounts.get(this) || 0) === connectBefore &&
+                    (audioInputDisconnectCounts.get(this) || 0) === disconnectBefore));
+        closeAudioContext(audioContext, "Error closing microphone audio context", isStillOwned);
     }
 
     disconnectMicrophone() {
@@ -3847,7 +4003,7 @@ class LiveAudioInputManager {
 
         if (stream && (!isWeakKey(stream) || !releasedAudioInputResources.has(stream))) {
             if (isWeakKey(stream)) releasedAudioInputResources.add(stream);
-            stopStreamTracks(stream, "microphone");
+            stopStreamTracks(stream, "microphone", () => !isSuperseded());
         }
         if (processor && (!isWeakKey(processor) || !releasedAudioInputResources.has(processor))) {
             if (isWeakKey(processor)) releasedAudioInputResources.add(processor);
@@ -3877,7 +4033,12 @@ class LiveAudioInputManager {
             : !isSuperseded();
         if (shouldCloseContext) {
             if (isWeakKey(audioContext)) releasedAudioInputResources.add(audioContext);
-            runAudioInputCloseContext(this, audioContext, audioContext ? null : () => !isSuperseded());
+            runAudioInputCloseContext(
+                this,
+                audioContext,
+                audioContext ? null : () => !isSuperseded(),
+                () => !isSuperseded()
+            );
         }
     }
 }
@@ -4620,7 +4781,7 @@ function runFrameSourceAttach(source, stream, sendFrames, label, shouldRun = nul
         (frameSourceStopCounts.get(source) || 0) !== beforeStopCount ||
         (frameSourceStartCounts.get(source) || 0) !== beforeStartCount;
     if (isSuperseded()) {
-        stopStreamTracks(stream, label);
+        stopStreamTracks(stream, label, () => false);
         return false;
     }
     const fallback = LiveFrameSource.prototype._attach;
@@ -4629,7 +4790,7 @@ function runFrameSourceAttach(source, stream, sendFrames, label, shouldRun = nul
     try {
         const method = /** @type {any} */ (source)._attach;
         if (isSuperseded()) {
-            stopStreamTracks(stream, label);
+            stopStreamTracks(stream, label, () => false);
             return false;
         }
         if (typeof method !== "function") {
@@ -4640,7 +4801,7 @@ function runFrameSourceAttach(source, stream, sendFrames, label, shouldRun = nul
     } catch (error) {
         if (called !== fallback) {
             if (called === null && isSuperseded()) {
-                stopStreamTracks(stream, label);
+                stopStreamTracks(stream, label, () => false);
                 return false;
             }
             const attachBeforeRead = frameSourceAttachCounts.get(source) || 0;
@@ -4656,7 +4817,7 @@ function runFrameSourceAttach(source, stream, sendFrames, label, shouldRun = nul
                 stopBeforeRead === beforeStopCount &&
                 startBeforeRead === beforeStartCount;
             if (isSuperseded() && !delegatedProtoBeforeRead) {
-                stopStreamTracks(stream, label);
+                stopStreamTracks(stream, label, () => false);
                 return false;
             }
             let currentStream;
@@ -4673,14 +4834,14 @@ function runFrameSourceAttach(source, stream, sendFrames, label, shouldRun = nul
                 (frameSourceStopCounts.get(source) || 0) !== stopBeforeRead ||
                 (frameSourceStartCounts.get(source) || 0) !== startBeforeRead;
             if (changedDuringStreamRead) {
-                stopStreamTracks(stream, label);
+                stopStreamTracks(stream, label, () => false);
                 return false;
             }
             const ownsStream = streamReadable && currentStream === stream;
             const delegatedProtoOnly = delegatedProtoBeforeRead && ownsStream;
             if (isSuperseded() && !delegatedProtoOnly) {
                 if (!ownsStream) {
-                    stopStreamTracks(stream, label);
+                    stopStreamTracks(stream, label, () => false);
                 }
                 return false;
             }
@@ -4733,7 +4894,18 @@ function runFrameSourceAttach(source, stream, sendFrames, label, shouldRun = nul
                 }
             }
             if (!stoppedByDetach) {
-                stopStreamTracks(stream, label);
+                const attachBeforeStop = frameSourceAttachCounts.get(source) || 0;
+                const detachBeforeStop = frameSourceDetachCounts.get(source) || 0;
+                stopStreamTracks(
+                    stream,
+                    label,
+                    () =>
+                        (!shouldRun || shouldRun()) &&
+                        (frameSourceAttachCounts.get(source) || 0) === attachBeforeStop &&
+                        (frameSourceDetachCounts.get(source) || 0) === detachBeforeStop &&
+                        (frameSourceStopCounts.get(source) || 0) === beforeStopCount &&
+                        (frameSourceStartCounts.get(source) || 0) === beforeStartCount
+                );
             }
             if (shouldRun && !shouldRun()) {
                 return false;
@@ -4859,7 +5031,14 @@ class LiveFrameSource {
             videoTracks = readStreamTracks(stream, "getVideoTracks");
             endedTrack = videoTracks.find((track) => readTrackReadyState(track) === "ended");
         } catch (error) {
-            stopStreamTracks(stream, "video");
+            stopStreamTracks(
+                stream,
+                "video",
+                () =>
+                    (frameSourceAttachCounts.get(this) || 0) === initialAttachCount &&
+                    (frameSourceDetachCounts.get(this) || 0) === initialDetachCount &&
+                    (frameSourceStopCounts.get(this) || 0) === initialStopCount
+            );
             if (
                 (frameSourceAttachCounts.get(this) || 0) !== initialAttachCount ||
                 (frameSourceDetachCounts.get(this) || 0) !== initialDetachCount ||
@@ -4886,7 +5065,13 @@ class LiveFrameSource {
                 );
             }
             const detachCountAfterEnded = frameSourceDetachCounts.get(this) || 0;
-            stopStreamTracks(stream, "video");
+            stopStreamTracks(
+                stream,
+                "video",
+                () =>
+                    !isSupersededBeforeEnded() &&
+                    (frameSourceDetachCounts.get(this) || 0) === detachCountAfterEnded
+            );
             invokeMediaCallbackIf(
                 this,
                 "onEnded",
@@ -4947,7 +5132,7 @@ class LiveFrameSource {
                 );
             }
             if (!attachRecord.stoppedStreams.has(stream)) {
-                stopStreamTracks(stream, "video");
+                stopStreamTracks(stream, "video", () => false);
             }
         };
         try {
@@ -5096,7 +5281,16 @@ class LiveFrameSource {
                 );
             }
             if (!stoppedByDetach && !attachRecord.stoppedStreams.has(stream)) {
-                stopStreamTracks(stream, "video");
+                const detachBeforeStop = frameSourceDetachCounts.get(this) || 0;
+                stopStreamTracks(
+                    stream,
+                    "video",
+                    () =>
+                        !streamReplaced &&
+                        (frameSourceAttachCounts.get(this) || 0) === attachCount &&
+                        (frameSourceDetachCounts.get(this) || 0) === detachBeforeStop &&
+                        (frameSourceStopCounts.get(this) || 0) === stopCountInCatch
+                );
             }
             throw error;
         } finally {
@@ -5261,7 +5455,7 @@ class LiveFrameSource {
                 }
             }
         }
-        stopStreamTracks(stream, "video");
+        stopStreamTracks(stream, "video", () => !isSuperseded());
         for (const attach of activeFrameSourceAttaches) {
             if (attach.source === this) {
                 attach.stoppedStreams.add(stream);
@@ -5452,20 +5646,20 @@ class LiveVideoManager extends LiveFrameSource {
             throw error;
         }
         if (isSupersededByLifecycle()) {
-            stopStreamTracks(stream, "video");
+            stopStreamTracks(stream, "video", () => false);
             return false;
         }
         let currentGeneration;
         try {
             currentGeneration = this.generation;
         } catch (error) {
-            stopStreamTracks(stream, "video");
+            stopStreamTracks(stream, "video", () => !isSupersededByLifecycle());
             if (isSupersededByLifecycle()) return false;
             throw error;
         }
         if (isSupersededByLifecycle() || generation !== currentGeneration) {
             // stopWebcam() was called while waiting for the camera.
-            stopStreamTracks(stream, "video");
+            stopStreamTracks(stream, "video", () => false);
             return false;
         }
         return runFrameSourceAttach(
@@ -5552,20 +5746,20 @@ class LiveScreenManager extends LiveFrameSource {
             throw error;
         }
         if (isSupersededByLifecycle()) {
-            stopStreamTracks(stream, "screen");
+            stopStreamTracks(stream, "screen", () => false);
             return false;
         }
         let currentGeneration;
         try {
             currentGeneration = this.generation;
         } catch (error) {
-            stopStreamTracks(stream, "screen");
+            stopStreamTracks(stream, "screen", () => !isSupersededByLifecycle());
             if (isSupersededByLifecycle()) return false;
             throw error;
         }
         if (isSupersededByLifecycle() || generation !== currentGeneration) {
             // The session ended (or the camera took over) during the picker.
-            stopStreamTracks(stream, "screen");
+            stopStreamTracks(stream, "screen", () => false);
             return false;
         }
         // A share already running is replaced; fall back to prototype._detach
@@ -5581,7 +5775,7 @@ class LiveScreenManager extends LiveFrameSource {
         try {
             const detach = /** @type {any} */ (this)._detach;
             if (isSupersededByLifecycle()) {
-                stopStreamTracks(stream, "screen");
+                stopStreamTracks(stream, "screen", () => false);
                 return false;
             }
             if (typeof detach !== "function") {
@@ -5622,7 +5816,7 @@ class LiveScreenManager extends LiveFrameSource {
                     // Best effort; still stop the newly picked stream below.
                 }
             }
-            stopStreamTracks(stream, "screen");
+            stopStreamTracks(stream, "screen", () => !superseded && !isSupersededByLifecycle());
             if (superseded || isSupersededByLifecycle()) return false;
             if (ranFallbackDetach) {
                 try {
@@ -5634,19 +5828,19 @@ class LiveScreenManager extends LiveFrameSource {
             throw error;
         }
         if (isSupersededByLifecycle()) {
-            stopStreamTracks(stream, "screen");
+            stopStreamTracks(stream, "screen", () => false);
             return false;
         }
         let generationAfterDetach;
         try {
             generationAfterDetach = this.generation;
         } catch (error) {
-            stopStreamTracks(stream, "screen");
+            stopStreamTracks(stream, "screen", () => !isSupersededByLifecycle());
             if (isSupersededByLifecycle()) return false;
             throw error;
         }
         if (isSupersededByLifecycle() || generation !== generationAfterDetach) {
-            stopStreamTracks(stream, "screen");
+            stopStreamTracks(stream, "screen", () => false);
             return false;
         }
         return runFrameSourceAttach(
@@ -5852,9 +6046,10 @@ function playVideoElement(video, onError) {
 /**
  * Looks up a DOM element by id when running in a browser document.
  * @param {string} id
+ * @param {(() => boolean) | null} [isStillOwned=null]
  * @returns {HTMLElement | null}
  */
-function getDocumentElementById(id) {
+function getDocumentElementById(id, isStillOwned = null) {
     try {
         const doc = globalThis.document;
         if (!doc) return null;
@@ -5862,27 +6057,36 @@ function getDocumentElementById(id) {
         if (typeof getById !== "function") return null;
         return getById.call(doc, id) ?? null;
     } catch (e) {
-        console.warn(`Error looking up #${id}:`, e);
+        if (isOwnedForLog(isStillOwned)) {
+            console.warn(`Error looking up #${id}:`, e);
+        }
         return null;
     }
 }
 
-/** @returns {HTMLVideoElement | null} The avatar's <video>, shared by both transports. */
-function getAvatarVideoElement() {
-    return /** @type {HTMLVideoElement | null} */ (getDocumentElementById("video_player"));
+/**
+ * @param {(() => boolean) | null} [isStillOwned=null]
+ * @returns {HTMLVideoElement | null} The avatar's <video>, shared by both transports.
+ */
+function getAvatarVideoElement(isStillOwned = null) {
+    return /** @type {HTMLVideoElement | null} */ (getDocumentElementById("video_player", isStillOwned));
 }
 
-/** @returns {HTMLImageElement | null} Shows avatar JPEG frames (WebSocket mode). */
-function getAvatarFrameElement() {
-    return /** @type {HTMLImageElement | null} */ (getDocumentElementById("avatar_frame_img"));
+/**
+ * @param {(() => boolean) | null} [isStillOwned=null]
+ * @returns {HTMLImageElement | null} Shows avatar JPEG frames (WebSocket mode).
+ */
+function getAvatarFrameElement(isStillOwned = null) {
+    return /** @type {HTMLImageElement | null} */ (getDocumentElementById("avatar_frame_img", isStillOwned));
 }
 
 /**
  * Revokes an object URL when `URL.revokeObjectURL` is available, suppressing
  * errors so player reset and re-initialization always complete.
  * @param {string | null | undefined} url
+ * @param {(() => boolean) | null} [isStillOwned=null]
  */
-function revokeObjectUrl(url) {
+function revokeObjectUrl(url, isStillOwned = null) {
     if (!url) return;
     try {
         const urlApi = globalThis.URL;
@@ -5891,7 +6095,9 @@ function revokeObjectUrl(url) {
         if (typeof revoke !== "function") return;
         revoke.call(urlApi, url);
     } catch (e) {
-        console.warn("Error revoking object URL:", e);
+        if (isOwnedForLog(isStillOwned)) {
+            console.warn("Error revoking object URL:", e);
+        }
     }
 }
 
@@ -6319,7 +6525,7 @@ class LiveVideoOutputManager {
             (videoOutputHideFrameCounts.get(this) || 0) !== hideGen ||
             (videoOutputResetCounts.get(this) || 0) !== resetBefore ||
             (videoOutputInitCounts.get(this) || 0) !== initBefore;
-        const imgEl = getAvatarFrameElement();
+        const imgEl = getAvatarFrameElement(() => !isHideSuperseded());
         if (!imgEl || isHideSuperseded()) return;
         try {
             const style = imgEl.style;
@@ -6395,10 +6601,13 @@ class LiveVideoOutputManager {
             runVideoOutputMethod(this, "hideAvatarFrame");
         }
 
-        const video = !isSuperseded() || (!isReplaced() && previousObjectUrl) ? getAvatarVideoElement() : null;
+        const video =
+            !isSuperseded() || (!isReplaced() && previousObjectUrl)
+                ? getAvatarVideoElement(() => !isSuperseded())
+                : null;
         clearMatchingVideoSrc(video, previousObjectUrl, false, "initMediaSource", () => !isReplaced());
         markRevokedVideoObjectUrl(this, previousObjectUrl);
-        revokeObjectUrl(previousObjectUrl);
+        revokeObjectUrl(previousObjectUrl, () => !isSuperseded());
         if (isSuperseded()) return;
         if (!video) {
             runVideoOutputMethod(this, "failPlayback", {
@@ -6467,7 +6676,7 @@ class LiveVideoOutputManager {
             }
             if (!initRecord.revoked) {
                 initRecord.revoked = true;
-                revokeObjectUrl(objectUrl);
+                revokeObjectUrl(objectUrl, () => !isStreamSuperseded());
             }
         };
         try {
@@ -6733,7 +6942,7 @@ class LiveVideoOutputManager {
                 if (readTeardownField(() => this.playbackFailed) || isWaitingSuperseded()) return;
                 if (readTeardownField(() => video.srcObject) || isWaitingSuperseded()) return;
                 let rawDownloadKBps = 0;
-                const downloadSpeedElement = getDocumentElementById('download-speed');
+                const downloadSpeedElement = getDocumentElementById('download-speed', () => !isWaitingSuperseded());
                 if (isWaitingSuperseded()) return;
                 if (downloadSpeedElement) {
                     try {
@@ -6749,7 +6958,10 @@ class LiveVideoOutputManager {
                     Number.isFinite(rawDownloadKBps) && rawDownloadKBps > 0 ? rawDownloadKBps : 0;
                 const rawBitrate = downloadKBps * 1024 * 8 * 0.5;
                 const bitrate = Number.isFinite(rawBitrate) ? rawBitrate : 0;
-                const recommendedBitrateElement = getDocumentElementById('recommended-video-bitrate');
+                const recommendedBitrateElement = getDocumentElementById(
+                    'recommended-video-bitrate',
+                    () => !isWaitingSuperseded()
+                );
                 if (isWaitingSuperseded()) return;
                 if (recommendedBitrateElement) {
                     try {
@@ -6768,7 +6980,10 @@ class LiveVideoOutputManager {
                 // so #recommended-video-bitrate (WebSocket-only) is not overwritten.
                 if (readTeardownField(() => this.playbackFailed) || isPlayingSuperseded()) return;
                 if (readTeardownField(() => video.srcObject) || isPlayingSuperseded()) return;
-                const recommendedBitrateElement = getDocumentElementById('recommended-video-bitrate');
+                const recommendedBitrateElement = getDocumentElementById(
+                    'recommended-video-bitrate',
+                    () => !isPlayingSuperseded()
+                );
                 if (isPlayingSuperseded()) return;
                 if (recommendedBitrateElement) {
                     try {
@@ -6839,9 +7054,9 @@ class LiveVideoOutputManager {
                 (videoOutputInitCounts.get(this) || 0) !== initBefore ||
                 (videoOutputHideFrameCounts.get(this) || 0) !== hideBefore;
 
-            let imgEl = getAvatarFrameElement();
+            let imgEl = getAvatarFrameElement(() => !isFrameSuperseded());
             if (isFrameSuperseded()) return;
-            const video = getAvatarVideoElement();
+            const video = getAvatarVideoElement(() => !isFrameSuperseded());
             if (isFrameSuperseded()) return;
             /** @type {HTMLElement | null} */
             let parentElement = null;
@@ -7164,7 +7379,7 @@ class LiveVideoOutputManager {
      */
     trimBuffer(keepSeconds, bufferedRanges = null, sourceBuffer = null) {
         const isSuperseded = trackVideoOutputLifecycle(this);
-        const video = getAvatarVideoElement();
+        const video = getAvatarVideoElement(() => !isSuperseded());
         if (isSuperseded()) return false;
         const sb = sourceBuffer || this.sourceBuffer;
         if (!video || !sb || isSuperseded()) return false;
@@ -7357,7 +7572,7 @@ class LiveVideoOutputManager {
      */
     dropStaleBuffer(sourceBuffer = null) {
         const isSuperseded = trackVideoOutputLifecycle(this);
-        const video = getAvatarVideoElement();
+        const video = getAvatarVideoElement(() => !isSuperseded());
         if (isSuperseded()) return false;
         const sb = sourceBuffer || this.sourceBuffer;
         if (!video || !sb || isSuperseded()) return false;
@@ -7408,7 +7623,7 @@ class LiveVideoOutputManager {
      */
     trimBufferIfLarge(sourceBuffer = null) {
         const isSuperseded = trackVideoOutputLifecycle(this);
-        const video = getAvatarVideoElement();
+        const video = getAvatarVideoElement(() => !isSuperseded());
         if (isSuperseded()) return false;
         const sb = sourceBuffer || this.sourceBuffer;
         if (!video || !sb || isSuperseded()) return false;
@@ -7743,7 +7958,7 @@ class LiveVideoOutputManager {
             });
         }
         if (!isFrameOrPlayerReplaced() || (objectUrl && (videoOutputInitCounts.get(this) || 0) === initBefore)) {
-            const video = getAvatarVideoElement();
+            const video = getAvatarVideoElement(() => !isFrameOrPlayerReplaced());
             if (video) {
                 if (!isFrameOrPlayerReplaced()) {
                     try {
@@ -7768,10 +7983,13 @@ class LiveVideoOutputManager {
             }
         }
         markRevokedVideoObjectUrl(this, objectUrl);
-        revokeObjectUrl(objectUrl);
+        revokeObjectUrl(objectUrl, () => !isFrameOrPlayerReplaced());
         if (!isFrameOrPlayerReplaced()) {
             // Derived from the ended stream's stalls; the next one starts fresh.
-            const recommendedBitrateElement = getDocumentElementById("recommended-video-bitrate");
+            const recommendedBitrateElement = getDocumentElementById(
+                "recommended-video-bitrate",
+                () => !isFrameOrPlayerReplaced()
+            );
             if (recommendedBitrateElement && !isFrameOrPlayerReplaced()) {
                 try {
                     recommendedBitrateElement.textContent = "--";
@@ -8788,7 +9006,10 @@ class G3RtcWebRtcManager {
             videoEl =
                 this.videoPlayerElement ||
                 /** @type {HTMLVideoElement | null} */ (
-                    G3RtcWebRtcManager._getElementById("video_player")
+                    G3RtcWebRtcManager._getElementById(
+                        "video_player",
+                        () => isSessionOwned() && readTeardownField(() => this.pc) === pc && isSessionOwned()
+                    )
                 );
         } catch (error) {
             if (!isSessionOwned() || readTeardownField(() => this.pc) !== pc || !isSessionOwned()) return;
@@ -9213,14 +9434,15 @@ class G3RtcWebRtcManager {
         /** @type {{ manager: G3RtcWebRtcManager, stoppedStreams: Set<unknown> }} */
         const micStartRecord = { manager: this, stoppedStreams: new Set() };
         activeG3RtcMicStarts.push(micStartRecord);
-        const stopStreamOnce = () => {
+        /** @param {(() => boolean) | null} [isStillOwned] */
+        const stopStreamOnce = (isStillOwned = () => !isStopped() && !isSupersededByNewerStart()) => {
             if (micStartRecord.stoppedStreams.has(stream)) return;
             micStartRecord.stoppedStreams.add(stream);
-            stopStreamTracks(stream, "microphone");
+            stopStreamTracks(stream, "microphone", isStillOwned);
         };
         try {
             if (isStopped() || isSupersededByNewerStart()) {
-                stopStreamOnce();
+                stopStreamOnce(() => false);
                 return;
             }
             let generationAfterMic;
@@ -9235,7 +9457,7 @@ class G3RtcWebRtcManager {
             if (isStopped() || isSupersededByNewerStart() || generation !== generationAfterMic) {
                 // stopMicrophone() (mic off, Disconnect) or a newer start ran
                 // while the permission prompt was open; don't send this one.
-                stopStreamOnce();
+                stopStreamOnce(() => false);
                 return;
             }
             // A track that ended before we attach won't fire "ended"; stop all
@@ -9614,7 +9836,7 @@ class G3RtcWebRtcManager {
                     start.stoppedStreams.add(micStream);
                 }
             }
-            stopStreamTracks(micStream, "microphone");
+            stopStreamTracks(micStream, "microphone", () => !isSuperseded());
         }
         if (isSuperseded()) return;
         const closeCountAtClear = g3RtcCloseCounts.get(this) || 0;
@@ -10467,7 +10689,7 @@ class G3RtcWebRtcManager {
                 readTeardownField(() => this.videoPlayerElement) ||
                 (!isSuperseded()
                     ? /** @type {HTMLVideoElement | null} */ (
-                          G3RtcWebRtcManager._getElementById("video_player")
+                          G3RtcWebRtcManager._getElementById("video_player", () => !isSuperseded())
                       )
                     : null);
             if (!isSuperseded() && videoEl && videoEl.srcObject && !isSuperseded()) {
@@ -10496,10 +10718,11 @@ class G3RtcWebRtcManager {
     /**
      * Looks up a DOM element when running in a browser document.
      * @param {string} id
+     * @param {(() => boolean) | null} [isStillOwned=null]
      * @returns {HTMLElement | null}
      */
-    static _getElementById(id) {
-        return getDocumentElementById(id);
+    static _getElementById(id, isStillOwned = null) {
+        return getDocumentElementById(id, isStillOwned);
     }
 
     /**
@@ -10511,7 +10734,7 @@ class G3RtcWebRtcManager {
     static _setElementText(id, text, shouldWrite) {
         let checkingShouldWrite = false;
         try {
-            const el = G3RtcWebRtcManager._getElementById(id);
+            const el = G3RtcWebRtcManager._getElementById(id, shouldWrite || null);
             if (typeof shouldWrite === "function") {
                 checkingShouldWrite = true;
                 const allowed = shouldWrite();

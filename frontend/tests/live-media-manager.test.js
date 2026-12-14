@@ -57395,3 +57395,292 @@ test("MicLevelMeter.start() closes created AudioContext on generation throw and 
         }
     }
 });
+
+test("shared teardown/DOM helpers suppress stale logs when superseded and preserve owned logs", async () => {
+    // 1. Direct helper predicate behavior: false suppresses; true, omitted, or throwing predicate logs.
+    {
+        const errors = [];
+        const warns = [];
+        const ctx = loadScript(
+            "live-media-manager.js",
+            [
+                "closeAudioContext",
+                "disconnectAudioWorkletNode",
+                "releaseAudioWorkletNode",
+                "stopStreamTracks",
+                "getDocumentElementById",
+                "getAvatarVideoElement",
+                "getAvatarFrameElement",
+                "revokeObjectUrl",
+            ],
+            {
+                console: {
+                    log() {},
+                    warn: (...a) => warns.push(a.join(" ")),
+                    error: (...a) => errors.push(a.join(" ")),
+                },
+                document: {
+                    getElementById() {
+                        throw new Error("direct getElementById boom");
+                    },
+                },
+                URL: {
+                    revokeObjectURL() {
+                        throw new Error("direct revokeObjectURL boom");
+                    },
+                },
+            }
+        );
+        const badCtx = {
+            close() {
+                throw new Error("direct close boom");
+            },
+        };
+        const badNode = {
+            set onprocessorerror(_v) {
+                throw new Error("direct onprocessorerror boom");
+            },
+            disconnect() {
+                throw new Error("direct disconnect boom");
+            },
+        };
+        const badStream = {
+            getTracks() {
+                throw new Error("direct getTracks boom");
+            },
+        };
+        const throwingPred = () => {
+            throw new Error("pred boom");
+        };
+
+        ctx.closeAudioContext(badCtx, "Error closing ctx:", () => false);
+        ctx.disconnectAudioWorkletNode(badNode, () => false);
+        ctx.releaseAudioWorkletNode(badNode, () => false);
+        ctx.stopStreamTracks(badStream, "test", () => false);
+        assert.equal(ctx.getDocumentElementById("video_player", () => false), null);
+        assert.equal(ctx.getAvatarVideoElement(() => false), null);
+        assert.equal(ctx.getAvatarFrameElement(() => false), null);
+        ctx.revokeObjectUrl("blob:x", () => false);
+        assert.deepEqual(errors, [], "false predicate suppresses all helper error logs");
+        assert.deepEqual(warns, [], "false predicate suppresses all helper warn logs");
+
+        ctx.closeAudioContext(badCtx, "Error closing ctx:", () => true);
+        ctx.closeAudioContext(badCtx, "Error closing ctx:", throwingPred);
+        ctx.disconnectAudioWorkletNode(badNode, () => true);
+        ctx.releaseAudioWorkletNode(badNode);
+        ctx.stopStreamTracks(badStream, "test", () => true);
+        ctx.getDocumentElementById("video_player", () => true);
+        ctx.getAvatarVideoElement(throwingPred);
+        ctx.getAvatarFrameElement();
+        ctx.revokeObjectUrl("blob:x", () => true);
+        assert.equal(errors.length, 6, "owned/omitted/throwing predicates preserve error logs");
+        assert.equal(warns.length, 4, "owned/omitted/throwing predicates preserve warn logs");
+    }
+
+    // 2. LiveAudioOutputManager: close(), _initializeAudioContext(), and processorFailed() suppress stale
+    //    closeAudioContext() and releaseAudioWorkletNode()/disconnectAudioWorkletNode() logs when superseded.
+    for (const mode of ["superseded", "owned"]) {
+        const errors = [];
+        const ctx = loadScript("live-media-manager.js", ["LiveAudioOutputManager"], {
+            console: { log() {}, warn() {}, error: (...a) => errors.push(a.join(" ")) },
+        });
+        const mgr = new ctx.LiveAudioOutputManager();
+        let closeCalls = 0;
+        mgr.audioContext = {
+            close() {
+                closeCalls++;
+                if (mode === "superseded") mgr.close();
+                throw new Error("audioContext close boom");
+            },
+        };
+        mgr.close();
+        assert.equal(closeCalls, 1, `LiveAudioOutputManager.close/${mode}: close called once`);
+        assert.equal(
+            errors.filter((e) => e.includes("Error closing audio output context:")).length,
+            mode === "owned" ? 1 : 0,
+            `LiveAudioOutputManager.close/${mode}: error count`
+        );
+    }
+
+    for (const mode of ["superseded", "owned"]) {
+        const errors = [];
+        let mgr;
+        let onProcSets = 0;
+        let disconnectCalls = 0;
+        const ctx = loadScript("live-media-manager.js", ["LiveAudioOutputManager"], {
+            console: { log() {}, warn() {}, error: (...a) => errors.push(a.join(" ")) },
+            AudioContext: class FakeAC {
+                constructor() {
+                    this.state = "running";
+                    this.destination = {};
+                    this.audioWorklet = { addModule: async () => {} };
+                }
+                close() {}
+            },
+            AudioWorkletNode: class FakeAWN {
+                constructor() {
+                    this.port = { postMessage() {} };
+                    if (mode === "superseded") mgr.close();
+                }
+                connect() {
+                    if (mode === "owned") throw new Error("connect boom");
+                }
+                set onprocessorerror(v) {
+                    if (v === null) {
+                        onProcSets++;
+                        throw new Error("onprocessorerror boom");
+                    }
+                }
+                disconnect() {
+                    disconnectCalls++;
+                    throw new Error("disconnect boom");
+                }
+            },
+        });
+        mgr = new ctx.LiveAudioOutputManager();
+        const initRes = mgr._initializeAudioContext();
+        await initRes.ready.catch(() => {});
+        assert.equal(onProcSets, 1, `_initializeAudioContext/${mode}: onprocessorerror cleared`);
+        assert.equal(disconnectCalls, 1, `_initializeAudioContext/${mode}: disconnect called`);
+        assert.equal(
+            errors.filter((e) => e.includes("Error clearing audio output error handler:")).length,
+            mode === "owned" ? 1 : 0,
+            `_initializeAudioContext/${mode}: clear handler error count`
+        );
+        assert.equal(
+            errors.filter((e) => e.includes("Error disconnecting audio output node:")).length,
+            mode === "owned" ? 1 : 0,
+            `_initializeAudioContext/${mode}: disconnect error count`
+        );
+    }
+
+    // 3. LiveAudioInputManager: disconnectMicrophone() suppresses stale stopStreamTracks/closeAudioContext logs when superseded.
+    for (const mode of ["superseded", "owned"]) {
+        const errors = [];
+        const ctx = loadScript("live-media-manager.js", ["LiveAudioInputManager"], {
+            console: { log() {}, warn() {}, error: (...a) => errors.push(a.join(" ")) },
+        });
+        const inp = new ctx.LiveAudioInputManager();
+        inp.stream = {
+            getTracks() {
+                if (mode === "superseded") inp.disconnectMicrophone();
+                throw new Error("mic getTracks boom");
+            },
+        };
+        inp.audioContext = {
+            close() {
+                if (mode === "superseded") inp.disconnectMicrophone();
+                throw new Error("mic close boom");
+            },
+        };
+        inp.disconnectMicrophone();
+        assert.equal(
+            errors.filter((e) => e.includes("Error reading microphone stream tracks:")).length,
+            mode === "owned" ? 1 : 0,
+            `LiveAudioInputManager.disconnectMicrophone/${mode}: stream error count`
+        );
+        assert.equal(
+            errors.filter((e) => e.includes("Error closing microphone audio context")).length,
+            mode === "owned" ? 1 : 0,
+            `LiveAudioInputManager.disconnectMicrophone/${mode}: context error count`
+        );
+    }
+
+    // 4. LiveFrameSource._detach() and G3RtcWebRtcManager.stopMicrophone(): suppress stale stopStreamTracks logs when superseded.
+    for (const mode of ["superseded", "owned"]) {
+        const errors = [];
+        const ctx = loadScript("live-media-manager.js", ["LiveFrameSource", "G3RtcWebRtcManager"], {
+            console: { log() {}, warn() {}, error: (...a) => errors.push(a.join(" ")) },
+        });
+        const src = new ctx.LiveFrameSource(null, null);
+        const replacement = { getTracks: () => [], getVideoTracks: () => [] };
+        src.stream = {
+            getTracks() {
+                if (mode === "superseded") src._attach(replacement, false);
+                throw new Error("frame getTracks boom");
+            },
+        };
+        src._detach();
+        assert.equal(
+            errors.filter((e) => e.includes("Error reading video stream tracks:")).length,
+            mode === "owned" ? 1 : 0,
+            `LiveFrameSource._detach/${mode}: error count`
+        );
+
+        const rtc = new ctx.G3RtcWebRtcManager();
+        rtc.micStream = {
+            getTracks() {
+                if (mode === "superseded") rtc.stopMicrophone();
+                throw new Error("rtc mic getTracks boom");
+            },
+        };
+        rtc.stopMicrophone();
+        assert.equal(
+            errors.filter((e) => e.includes("Error reading microphone stream tracks:")).length,
+            mode === "owned" ? 1 : 0,
+            `G3RtcWebRtcManager.stopMicrophone/${mode}: error count`
+        );
+    }
+
+    // 5. LiveVideoOutputManager & G3RtcWebRtcManager: getDocumentElementById()/revokeObjectUrl() suppress stale warnings
+    //    when superseded in resetPlayer(), hideAvatarFrame(), and G3RtcWebRtcManager.close()/_setElementText().
+    for (const mode of ["superseded", "owned"]) {
+        const warns = [];
+        let mgr;
+        let rtc;
+        let didVideoLookup = false;
+        let didRevoke = false;
+        let didRtcLookup = false;
+        const ctx = loadScript("live-media-manager.js", ["LiveVideoOutputManager", "G3RtcWebRtcManager"], {
+            console: { log() {}, warn: (...a) => warns.push(a.join(" ")), error() {} },
+            document: {
+                getElementById(id) {
+                    if (mgr && id === "video_player" && !didVideoLookup) {
+                        didVideoLookup = true;
+                        if (mode === "superseded") mgr.resetPlayer();
+                        throw new Error("video_player lookup boom");
+                    }
+                    if (rtc && id === "webrtc-fps" && !didRtcLookup) {
+                        didRtcLookup = true;
+                        if (mode === "superseded") rtc.close();
+                        throw new Error("webrtc-fps lookup boom");
+                    }
+                    return null;
+                },
+            },
+            URL: {
+                revokeObjectURL() {
+                    if (mgr && !didRevoke) {
+                        didRevoke = true;
+                        if (mode === "superseded") mgr.resetPlayer();
+                        throw new Error("revokeObjectURL boom");
+                    }
+                },
+            },
+        });
+        mgr = new ctx.LiveVideoOutputManager();
+        mgr.objectUrl = "blob:vid-1";
+        mgr.resetPlayer();
+        mgr.objectUrl = "blob:vid-2";
+        mgr.resetPlayer();
+        assert.equal(
+            warns.filter((w) => w.includes("Error looking up #video_player:")).length,
+            mode === "owned" ? 1 : 0,
+            `LiveVideoOutputManager.resetPlayer/${mode}: video_player lookup warn count`
+        );
+        assert.equal(
+            warns.filter((w) => w.includes("Error revoking object URL:")).length,
+            mode === "owned" ? 1 : 0,
+            `LiveVideoOutputManager.resetPlayer/${mode}: revokeObjectURL warn count`
+        );
+
+        mgr = null;
+        rtc = new ctx.G3RtcWebRtcManager();
+        rtc.close();
+        assert.equal(
+            warns.filter((w) => w.includes("Error looking up #webrtc-fps:")).length,
+            mode === "owned" ? 1 : 0,
+            `G3RtcWebRtcManager.close/${mode}: webrtc-fps lookup warn count`
+        );
+    }
+});

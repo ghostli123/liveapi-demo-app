@@ -31356,3 +31356,141 @@ test("GeminiLiveAPI gates remaining stale catch/warning logs in connect(), initB
         api.disconnect();
     }
 });
+
+test("abortControllerSafely() suppresses stale warnings when superseded in cancelPrepare() and prepare(), while preserving owned warnings", async () => {
+    class FakeWebSocket {
+        static OPEN = 1;
+        static CONNECTING = 0;
+        static CLOSING = 2;
+        static CLOSED = 3;
+        constructor(url) {
+            this.url = url;
+            this.readyState = FakeWebSocket.OPEN;
+            this.sent = [];
+        }
+        send(data) {
+            this.sent.push(data);
+        }
+        close() {
+            this.readyState = FakeWebSocket.CLOSED;
+        }
+    }
+
+    // 1. Direct abortControllerSafely() respects optional isStillOwned predicate (false suppresses, true/omitted/throwing logs).
+    {
+        const warns = [];
+        const { abortControllerSafely } = loadScript("gemini-live-api.js", ["abortControllerSafely"], {
+            console: { log() {}, warn: (...a) => warns.push(a.join(" ")), error() {} },
+        });
+        const throwingController = () => ({
+            abort() {
+                throw new Error("direct abort boom");
+            },
+        });
+        abortControllerSafely(throwingController(), () => false);
+        assert.equal(warns.length, 0, "direct abortControllerSafely with false predicate suppresses warning");
+        abortControllerSafely(throwingController(), () => true);
+        abortControllerSafely(throwingController());
+        abortControllerSafely(throwingController(), () => {
+            throw new Error("predicate boom");
+        });
+        assert.equal(warns.length, 3, "direct abortControllerSafely logs when owned, omitted, or predicate throws");
+    }
+
+    // 2. cancelPrepare(): suppresses stale abort warning when abort() supersedes via setupWebSocketToService() or disconnect().
+    for (const mode of ["setupWs", "disconnect", "owned"]) {
+        const warns = [];
+        const ctx = loadScript("gemini-live-api.js", ["GeminiLiveAPI"], {
+            WebSocket: FakeWebSocket,
+            console: { log() {}, warn: (...a) => warns.push(a.join(" ")), error() {} },
+            setTimeout: () => 1,
+            clearTimeout() {},
+            setInterval: () => 1,
+            clearInterval() {},
+        });
+        const api = new ctx.GeminiLiveAPI("ws://x/ws", "/api/control", "/api/post_endpoint");
+        let abortCalls = 0;
+        api.prepareController = {
+            abort() {
+                abortCalls++;
+                if (mode === "setupWs") api.setupWebSocketToService();
+                else if (mode === "disconnect") api.disconnect();
+                throw new Error("cancelPrepare abort boom");
+            },
+        };
+        api.cancelPrepare();
+        assert.equal(abortCalls, 1, `cancelPrepare/${mode}: abort still called`);
+        assert.equal(
+            warns.filter((w) => w.includes("Error aborting prepare controller:")).length,
+            mode === "owned" ? 1 : 0,
+            `cancelPrepare/${mode}: warn count`
+        );
+        api.disconnect();
+    }
+
+    // 3. prepare(): abortPreviousIfNotAborted() and abortNextController() suppress stale warnings when superseded,
+    //    and preserve warnings when owned.
+    for (const mode of ["prevSuperseded", "prevOwned", "nextSuperseded", "nextOwned"]) {
+        const warns = [];
+        let nextAbortCalls = 0;
+        class FakeAbortController {
+            constructor() {
+                this.signal = { aborted: false };
+            }
+            abort() {
+                nextAbortCalls++;
+                if (mode === "nextSuperseded" || mode === "nextOwned") {
+                    throw new Error("next abort boom");
+                }
+            }
+        }
+        const ctx = loadScript("gemini-live-api.js", ["GeminiLiveAPI"], {
+            WebSocket: FakeWebSocket,
+            AbortController: FakeAbortController,
+            console: { log() {}, warn: (...a) => warns.push(a.join(" ")), error() {} },
+            setTimeout: () => 1,
+            clearTimeout() {},
+            setInterval: () => 1,
+            clearInterval() {},
+        });
+        const api = new ctx.GeminiLiveAPI("ws://x/ws", "/api/control", "/api/post_endpoint");
+        api.initBackendService = async () => ({ project_id: "p1", idle_timeout_s: 0 });
+        api.setupFuncDeclarationToService = async () => {};
+        if (mode === "prevSuperseded" || mode === "prevOwned") {
+            api.prepareController = {
+                abort() {
+                    if (mode === "prevSuperseded") api.cancelPrepare();
+                    throw new Error("prev abort boom");
+                },
+            };
+            const ok = await api.prepare(api.connectAttempt);
+            assert.equal(ok, mode === "prevOwned", `prepare/${mode}: return value`);
+        } else if (mode === "nextSuperseded") {
+            api.initBackendService = async () => {
+                api.connectAttempt++;
+                return { project_id: "p1", idle_timeout_s: 0 };
+            };
+            const ok = await api.prepare(api.connectAttempt);
+            assert.equal(ok, false, "prepare/nextSuperseded: returns false");
+            assert.equal(nextAbortCalls, 1, "prepare/nextSuperseded: nextController.abort still ran");
+        } else {
+            Object.defineProperty(api, "prepareController", {
+                configurable: true,
+                get() {
+                    return null;
+                },
+                set() {
+                    throw new Error("prepareController setter boom");
+                },
+            });
+            await assert.rejects(() => api.prepare(api.connectAttempt), /prepareController setter boom/);
+            assert.equal(nextAbortCalls, 1, "prepare/nextOwned: nextController.abort still ran");
+        }
+        assert.equal(
+            warns.filter((w) => w.includes("Error aborting prepare controller:")).length,
+            mode === "prevOwned" || mode === "nextOwned" ? 1 : 0,
+            `prepare/${mode}: warn count`
+        );
+        api.disconnect();
+    }
+});

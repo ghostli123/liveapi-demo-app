@@ -755,8 +755,9 @@ function invokeApiCallbackIf(receiver, propertyName, canInvoke, ...args) {
  * Aborts an AbortController-like object without letting a throwing getter or
  * `abort()` implementation escape preparation or teardown.
  * @param {unknown} controller
+ * @param {(() => boolean) | null} [isStillOwned=null]
  */
-function abortControllerSafely(controller) {
+function abortControllerSafely(controller, isStillOwned = null) {
     if (!controller || typeof controller !== "object") return;
     markAbortedPrepareController(controller);
     try {
@@ -765,7 +766,17 @@ function abortControllerSafely(controller) {
             abort.call(controller);
         }
     } catch (error) {
-        console.warn("Error aborting prepare controller:", error);
+        let logError = true;
+        if (typeof isStillOwned === "function") {
+            try {
+                logError = Boolean(isStillOwned());
+            } catch {
+                logError = true;
+            }
+        }
+        if (logError) {
+            console.warn("Error aborting prepare controller:", error);
+        }
     }
 }
 
@@ -2138,7 +2149,7 @@ class GeminiLiveAPI {
                 prepareRecord.abortedControllers.add(controller);
                 return;
             }
-            abortControllerSafely(controller);
+            abortControllerSafely(controller, () => !isSuperseded());
         };
         /**
          * @param {unknown} previousController
@@ -2152,7 +2163,7 @@ class GeminiLiveAPI {
             ) {
                 return false;
             }
-            abortControllerSafely(previousController);
+            abortControllerSafely(previousController, () => !isSuperseded());
             return true;
         };
         try {
@@ -2364,7 +2375,7 @@ class GeminiLiveAPI {
                 // Best effort; still abort any captured controller and cancel resume close.
             }
         }
-        abortControllerSafely(controller);
+        abortControllerSafely(controller, () => !isSuperseded());
         if (isSuperseded()) return;
         /** @type {unknown} */
         let cancelClose = null;
