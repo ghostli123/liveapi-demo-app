@@ -2454,7 +2454,12 @@ async function useSampleAvatar() {
         if (isAttemptSuperseded("avatarAttempt", attempt, attemptCount)) return;
         if (!response.ok) throw new Error(`HTTP ${response.status}`);
         if (isAttemptSuperseded("avatarAttempt", attempt, attemptCount)) return;
-        const blob = await response.blob();
+        const readBlob = response.blob;
+        if (isAttemptSuperseded("avatarAttempt", attempt, attemptCount)) return;
+        if (typeof readBlob !== "function") {
+            throw new TypeError("response.blob is not a function");
+        }
+        const blob = await readBlob.call(response);
         if (isAttemptStale("avatarAttempt", attempt, attemptCount)) return;
         await setAvatarImage(blob, "sample image", attempt, attemptCount);
     } catch (error) {
@@ -2507,7 +2512,12 @@ async function handleAudioFileInputChange(event) {
             formatLimit: formatMegabytes,
         });
         if (isAttemptStale("voiceAttempt", attempt, attemptCount)) return;
-        const buffer = await file.arrayBuffer();
+        const readArrayBuffer = file.arrayBuffer;
+        if (isAttemptStale("voiceAttempt", attempt, attemptCount)) return;
+        if (typeof readArrayBuffer !== "function") {
+            throw new TypeError("file.arrayBuffer is not a function");
+        }
+        const buffer = await readArrayBuffer.call(file);
         if (isAttemptStale("voiceAttempt", attempt, attemptCount)) return;
         const { base64, durationS } = await toVoiceSample(buffer);
         if (isAttemptStale("voiceAttempt", attempt, attemptCount)) return;
@@ -2605,9 +2615,14 @@ async function handleFcFileInputChange(event) {
             allowEmpty: true,
         });
         if (isAttemptStale("fcAttempt", attempt, attemptCount)) return;
+        const readText = file.text;
+        if (isAttemptStale("fcAttempt", attempt, attemptCount)) return;
+        if (typeof readText !== "function") {
+            throw new TypeError("file.text is not a function");
+        }
         // Rejects if the file was moved or changed since it was picked. The
         // browsers' messages ("The operation was aborted.") don't say that.
-        const text = await file.text().catch((error) => {
+        const text = await readText.call(file).catch((error) => {
             if (isAttemptSuperseded("fcAttempt", attempt, attemptCount)) return "";
             const modalOpenBeforeReadError = modalOpenAttemptCount;
             const dialogGenBeforeReadError = showModalGeneration;
@@ -2895,12 +2910,20 @@ function handleReceiveResponse(messageResponse) {
     switch (messageType) {
         case "SETUP COMPLETE": {
             const api = /** @type {GeminiLiveAPI | null | undefined} */ (readProp(AppState, "geminiLiveApi"));
+            if (!isSameSession()) break;
             const transport = isWebRtcTransport(api) ? "WebRTC" : "WebSocket";
+            if (!isSameSession()) break;
             // The server's session ID finds this session in server-side logs.
             const sessionId = readTrimmedString(messageResponse, "sessionId");
+            if (!isSameSession()) break;
             const session = sessionId ? `, session ${sessionId}` : "";
             const resolvedModel = readTrimmedString(api, "resolvedModel");
-            const model = resolvedModel || readTrimmedString(api, "model") || "unknown model";
+            if (!isSameSession()) break;
+            let model = resolvedModel;
+            if (!model) {
+                model = readTrimmedString(api, "model") || "unknown model";
+                if (!isSameSession()) break;
+            }
             const endPoint = readTrimmedString(api, "endPoint") || "unknown endpoint";
             if (!isSameSession()) break;
             runCleanupStep("report setup complete in chat", () =>
@@ -2917,7 +2940,9 @@ function handleReceiveResponse(messageResponse) {
             // of the response the client sees (audio arrives over RTP).
             const api = /** @type {GeminiLiveAPI | null | undefined} */ (readProp(AppState, "geminiLiveApi"));
             if (!isSameSession()) break;
-            const shouldMarkResponse = isWebRtcTransport(api) && !readProp(api, "enableOutputTranscript");
+            const isWebRtc = isWebRtcTransport(api);
+            if (!isSameSession()) break;
+            const shouldMarkResponse = isWebRtc && !readProp(api, "enableOutputTranscript");
             if (!isSameSession()) break;
             if (shouldMarkResponse) {
                 markModelResponse("generation start");
@@ -3810,7 +3835,11 @@ function cancelFunctionCalls(ids) {
             if (!isSameSession()) return;
             if (!controller) continue;
             try {
-                controller.abort("cancelled");
+                const abort = controller.abort;
+                if (!isSameSession()) return;
+                if (typeof abort === "function") {
+                    abort.call(controller, "cancelled");
+                }
             } catch (error) {
                 console.error(`Failed to cancel function call "${id}":`, error);
             }
@@ -6424,8 +6453,11 @@ function setAppStatus(status) {
                         downloadBlob(firstRecording, `received_video_${stamp}.mp4`);
                     } else if (recordingCount > 1) {
                         const doc = globalThis.document ?? null;
+                        if (!isCurrentStatus()) return;
                         const createElement = doc ? doc.createElement : null;
+                        if (!isCurrentStatus()) return;
                         const urlApi = globalThis.URL ?? null;
+                        if (!isCurrentStatus()) return;
                         const createObjectURL = urlApi ? urlApi.createObjectURL : null;
                         if (!isCurrentStatus()) return;
                         if (
@@ -6459,6 +6491,20 @@ function setAppStatus(status) {
                                         // Ignore revocation errors during cleanup.
                                     }
                                 };
+                                const expireSupersededLink = (
+                                    /** @type {HTMLAnchorElement} */ staleLink,
+                                    /** @type {string | null} */ blobUrl
+                                ) => {
+                                    revokeUrl(blobUrl);
+                                    try {
+                                        const removeAttribute = staleLink.removeAttribute;
+                                        if (typeof removeAttribute === "function") {
+                                            removeAttribute.call(staleLink, "href");
+                                        }
+                                    } catch {
+                                        // Ignore link cleanup errors after supersession.
+                                    }
+                                };
                                 /** @type {unknown} */
                                 let savedLinks = null;
                                 let savedLinksLoaded = false;
@@ -6490,21 +6536,21 @@ function setAppStatus(status) {
                                         appendToLine.call(line, " ", link);
                                         appended = true;
                                         if (!isCurrentStatus()) {
-                                            revokeUrl(url);
-                                            try {
-                                                const removeAttribute = link.removeAttribute;
-                                                if (typeof removeAttribute === "function") {
-                                                    removeAttribute.call(link, "href");
-                                                }
-                                            } catch {
-                                                // Ignore link cleanup errors after supersession.
-                                            }
+                                            expireSupersededLink(link, url);
                                             break;
                                         }
+                                        let superseded = false;
                                         try {
                                             if (!savedLinksLoaded) {
                                                 savedLinksLoaded = true;
                                                 savedLinks = readProp(ChatState, "savedVideoLinks");
+                                                if (!isCurrentStatus()) {
+                                                    superseded = true;
+                                                }
+                                            }
+                                            if (superseded) {
+                                                expireSupersededLink(link, url);
+                                                break;
                                             }
                                             if (!isArrayValue(savedLinks)) {
                                                 const nextLinks = [link];
@@ -6515,13 +6561,22 @@ function setAppStatus(status) {
                                                 let pushed = false;
                                                 try {
                                                     const pushFn = readProp(savedLinks, "push");
-                                                    if (typeof pushFn === "function") {
+                                                    if (!isCurrentStatus()) {
+                                                        superseded = true;
+                                                    } else if (typeof pushFn === "function") {
                                                         savedVideoLinksGeneration++;
                                                         pushFn.call(savedLinks, link);
                                                         pushed = true;
                                                     }
                                                 } catch {
+                                                    if (!isCurrentStatus()) {
+                                                        superseded = true;
+                                                    }
                                                     // Fall back to replacing frozen/read-only array below.
+                                                }
+                                                if (superseded) {
+                                                    expireSupersededLink(link, url);
+                                                    break;
                                                 }
                                                 if (!pushed) {
                                                     /** @type {HTMLAnchorElement[]} */
@@ -6545,6 +6600,10 @@ function setAppStatus(status) {
                                                 }
                                             }
                                         } catch (trackError) {
+                                            if (!isCurrentStatus()) {
+                                                expireSupersededLink(link, url);
+                                                break;
+                                            }
                                             savedVideoLinksGeneration++;
                                             savedVideoLinksFallback.push(link);
                                             console.error("Failed to track saved avatar video link:", trackError);
@@ -6963,6 +7022,7 @@ function connectBtnClick() {
         if (!isCurrentConnect()) return;
         runCleanupStep("liveAudioOutputManager.clear", () => {
             const audioOutput = AppState.liveAudioOutputManager;
+            if (!isCurrentConnect()) return;
             const clear = audioOutput?.clear;
             if (isCurrentConnect() && typeof clear === "function") {
                 clear.call(audioOutput);
@@ -6971,6 +7031,7 @@ function connectBtnClick() {
         if (!isCurrentConnect()) return;
         runCleanupStep("liveVideoOutputManager.resetPlayer", () => {
             const videoOutput = AppState.liveVideoOutputManager;
+            if (!isCurrentConnect()) return;
             const resetPlayer = videoOutput?.resetPlayer;
             if (isCurrentConnect() && typeof resetPlayer === "function") {
                 resetPlayer.call(videoOutput);
@@ -6994,6 +7055,7 @@ function connectBtnClick() {
         // refuses to start the avatar's sound when the stream arrives later.
         runCleanupStep("liveAudioOutputManager.resume", () => {
             const audioOutput = AppState.liveAudioOutputManager;
+            if (!isCurrentConnect()) return;
             const resume = audioOutput?.resume;
             if (isCurrentConnect() && typeof resume === "function") {
                 resume.call(audioOutput);

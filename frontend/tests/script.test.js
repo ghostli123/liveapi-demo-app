@@ -43922,3 +43922,630 @@ test("simulateFunctionResponse(), handleFunctionCallRequest(), endAudioStream(),
         }
     }
 });
+
+test("handleReceiveResponse() SETUP COMPLETE/GENERATION_STARTED and connectBtnClick() manager getters re-check ownership after getters", () => {
+    // 1. handleReceiveResponse() SETUP COMPLETE: re-entrant endSession() inside AppState.geminiLiveApi,
+    //    api.transportMode, messageResponse.sessionId, api.resolvedModel, api.model, or api.endPoint
+    //    stops subsequent reads and UI/timer updates; normal path completes all steps.
+    for (const trigger of [
+        "geminiLiveApi",
+        "transportMode",
+        "sessionId",
+        "resolvedModel",
+        "model",
+        "endPoint",
+        "normal",
+    ]) {
+        const { context, element } = loadSession();
+        const chat = [];
+        let transportReads = 0;
+        let sessionIdReads = 0;
+        let resolvedModelReads = 0;
+        let modelReads = 0;
+        let endPointReads = 0;
+        let intervalStarts = 0;
+        let hooked = false;
+        let inTrigger = false;
+        context.setInterval = () => {
+            if (!inTrigger) intervalStarts++;
+            return 1;
+        };
+        const chatEl = element("text-chat");
+        const origAppend = chatEl.appendChild.bind(chatEl);
+        chatEl.appendChild = (node) => {
+            if (!inTrigger) chat.push(node.textContent);
+            return origAppend(node);
+        };
+        const fireEnd = () => {
+            hooked = true;
+            inTrigger = true;
+            try {
+                context.endSession();
+            } finally {
+                inTrigger = false;
+            }
+        };
+        const api = {
+            disconnect() {},
+            setResumption() {},
+        };
+        Object.defineProperty(api, "transportMode", {
+            configurable: true,
+            get() {
+                if (!inTrigger) transportReads++;
+                if (trigger === "transportMode" && !hooked) fireEnd();
+                return "websocket";
+            },
+        });
+        Object.defineProperty(api, "resolvedModel", {
+            configurable: true,
+            get() {
+                if (!inTrigger) resolvedModelReads++;
+                if (trigger === "resolvedModel" && !hooked) fireEnd();
+                return "";
+            },
+        });
+        Object.defineProperty(api, "model", {
+            configurable: true,
+            get() {
+                if (!inTrigger) modelReads++;
+                if (trigger === "model" && !hooked) fireEnd();
+                return "gemini-3.8-live";
+            },
+        });
+        Object.defineProperty(api, "endPoint", {
+            configurable: true,
+            get() {
+                if (!inTrigger) endPointReads++;
+                if (trigger === "endPoint" && !hooked) fireEnd();
+                return "prod-us-rep";
+            },
+        });
+        if (trigger === "geminiLiveApi") {
+            Object.defineProperty(context.AppState, "geminiLiveApi", {
+                configurable: true,
+                get() {
+                    if (!hooked) fireEnd();
+                    return api;
+                },
+                set() {},
+            });
+        } else {
+            context.AppState.geminiLiveApi = api;
+        }
+        const msg = { type: "SETUP COMPLETE" };
+        Object.defineProperty(msg, "sessionId", {
+            configurable: true,
+            get() {
+                if (!inTrigger) sessionIdReads++;
+                if (trigger === "sessionId" && !hooked) fireEnd();
+                return "sid-42";
+            },
+        });
+        element("server-session-id").textContent = "--";
+        context.handleReceiveResponse(msg);
+        if (trigger === "normal") {
+            assert.equal(transportReads, 1);
+            assert.equal(sessionIdReads, 1);
+            assert.equal(resolvedModelReads, 1);
+            assert.equal(modelReads, 1);
+            assert.equal(endPointReads, 1);
+            assert.equal(element("server-session-id").textContent, "sid-42");
+            assert.equal(intervalStarts, 1);
+            assert.equal(
+                chat.some((line) => line.includes("Setup complete: gemini-3.8-live on prod-us-rep over WebSocket, session sid-42.")),
+                true
+            );
+        } else {
+            assert.equal(hooked, true);
+            assert.equal(element("server-session-id").textContent, "--", `SETUP COMPLETE/${trigger}: no session id write`);
+            assert.equal(intervalStarts, 0, `SETUP COMPLETE/${trigger}: no connection timer start`);
+            assert.equal(
+                chat.some((line) => line.includes("Setup complete:")),
+                false,
+                `SETUP COMPLETE/${trigger}: no setup chat message`
+            );
+            if (trigger === "geminiLiveApi") {
+                assert.equal(transportReads, 0, "skips transportMode");
+                assert.equal(sessionIdReads, 0, "skips sessionId");
+            }
+            if (trigger === "transportMode") {
+                assert.equal(sessionIdReads, 0, "skips sessionId");
+                assert.equal(resolvedModelReads, 0, "skips resolvedModel");
+            }
+            if (trigger === "sessionId") {
+                assert.equal(resolvedModelReads, 0, "skips resolvedModel");
+                assert.equal(modelReads, 0, "skips model");
+                assert.equal(endPointReads, 0, "skips endPoint");
+            }
+            if (trigger === "resolvedModel") {
+                assert.equal(modelReads, 0, "skips model");
+                assert.equal(endPointReads, 0, "skips endPoint");
+            }
+            if (trigger === "model") {
+                assert.equal(endPointReads, 0, "skips endPoint");
+            }
+        }
+    }
+
+    // 2. handleReceiveResponse() GENERATION_STARTED: re-entrant endSession() inside api.transportMode
+    //    skips reading api.enableOutputTranscript and skips marking model response/speaking.
+    for (const trigger of ["transportMode", "normal"]) {
+        const { context, element } = loadSession();
+        let transcriptReads = 0;
+        let hooked = false;
+        let inTrigger = false;
+        const api = {
+            disconnect() {},
+            setResumption() {},
+        };
+        Object.defineProperty(api, "transportMode", {
+            configurable: true,
+            get() {
+                if (trigger === "transportMode" && !hooked) {
+                    hooked = true;
+                    inTrigger = true;
+                    try {
+                        context.endSession();
+                    } finally {
+                        inTrigger = false;
+                    }
+                }
+                return "webrtc";
+            },
+        });
+        Object.defineProperty(api, "enableOutputTranscript", {
+            configurable: true,
+            get() {
+                if (!inTrigger) transcriptReads++;
+                return false;
+            },
+        });
+        context.AppState.geminiLiveApi = api;
+        element("speaking").hidden = true;
+        context.handleReceiveResponse({ type: "GENERATION_STARTED" });
+        if (trigger === "normal") {
+            assert.equal(transcriptReads, 1);
+            assert.equal(element("speaking").hidden, false);
+        } else {
+            assert.equal(hooked, true);
+            assert.equal(transcriptReads, 0, "GENERATION_STARTED: skips enableOutputTranscript after endSession()");
+            assert.equal(element("speaking").hidden, true, "GENERATION_STARTED: skips setModelSpeaking(true)");
+        }
+    }
+
+    // 3. connectBtnClick(): re-entrant endSession() inside AppState.liveAudioOutputManager (.clear / .resume)
+    //    and AppState.liveVideoOutputManager (.resetPlayer) skips reading and invoking the manager method.
+    for (const [field, method, triggerRead] of [
+        ["liveAudioOutputManager", "clear", 1],
+        ["liveVideoOutputManager", "resetPlayer", 1],
+        ["liveAudioOutputManager", "resume", 2],
+        ["liveAudioOutputManager", "normal", 0],
+    ]) {
+        const { context } = loadApp({ getAvatarVideoElement: () => null });
+        let connectCalls = 0;
+        const api = new Proxy(
+            {
+                disconnect() {},
+                connect() {
+                    connectCalls++;
+                    return Promise.resolve();
+                },
+            },
+            {
+                get(target, prop) {
+                    if (prop in target) return target[prop];
+                    return () => {};
+                },
+            }
+        );
+        context.AppState.geminiLiveApi = api;
+        const counts = { clearReads: 0, clearCalls: 0, resetReads: 0, resetCalls: 0, resumeReads: 0, resumeCalls: 0 };
+        let inTrigger = false;
+        let hooked = false;
+        const audioMgr = { close() {} };
+        Object.defineProperty(audioMgr, "clear", {
+            configurable: true,
+            get() {
+                if (!inTrigger) counts.clearReads++;
+                return () => {
+                    if (!inTrigger) counts.clearCalls++;
+                };
+            },
+        });
+        Object.defineProperty(audioMgr, "resume", {
+            configurable: true,
+            get() {
+                if (!inTrigger) counts.resumeReads++;
+                return () => {
+                    if (!inTrigger) counts.resumeCalls++;
+                };
+            },
+        });
+        const videoMgr = {
+            getRecordings: () => [],
+            clearRecordedChunks() {},
+            initMediaSource() {},
+        };
+        Object.defineProperty(videoMgr, "resetPlayer", {
+            configurable: true,
+            get() {
+                if (!inTrigger) counts.resetReads++;
+                return () => {
+                    if (!inTrigger) counts.resetCalls++;
+                };
+            },
+        });
+        context.AppState.liveAudioOutputManager = audioMgr;
+        context.AppState.liveVideoOutputManager = videoMgr;
+        if (method !== "normal") {
+            let getterReads = 0;
+            const targetMgr = field === "liveAudioOutputManager" ? audioMgr : videoMgr;
+            Object.defineProperty(context.AppState, field, {
+                configurable: true,
+                get() {
+                    if (!inTrigger) {
+                        getterReads++;
+                        if (getterReads === triggerRead && !hooked) {
+                            hooked = true;
+                            inTrigger = true;
+                            try {
+                                context.endSession();
+                            } finally {
+                                inTrigger = false;
+                            }
+                        }
+                    }
+                    return targetMgr;
+                },
+                set() {},
+            });
+        }
+        context.connectBtnClick();
+        if (method === "normal") {
+            assert.equal(counts.clearReads, 1);
+            assert.equal(counts.clearCalls, 1);
+            assert.equal(counts.resetReads, 1);
+            assert.equal(counts.resetCalls, 1);
+            assert.equal(counts.resumeReads, 1);
+            assert.equal(counts.resumeCalls, 1);
+            assert.equal(connectCalls, 1);
+        } else {
+            assert.equal(hooked, true, `connectBtnClick/${method}: hook fired`);
+            assert.equal(connectCalls, 0, `connectBtnClick/${method}: connect aborted`);
+            if (method === "clear") {
+                assert.equal(counts.clearReads, 0, "connectBtnClick/clear: skips reading audioOutput.clear");
+                assert.equal(counts.clearCalls, 0);
+            } else if (method === "resetPlayer") {
+                assert.equal(counts.resetReads, 0, "connectBtnClick/resetPlayer: skips reading videoOutput.resetPlayer");
+                assert.equal(counts.resetCalls, 0);
+            } else if (method === "resume") {
+                assert.equal(counts.resumeReads, 0, "connectBtnClick/resume: skips reading audioOutput.resume");
+                assert.equal(counts.resumeCalls, 0);
+            }
+        }
+    }
+});
+
+test('setAppStatus("disconnected"), cancelFunctionCalls(), and upload/sample-avatar readers re-check ownership after getters', async () => {
+    // 1. setAppStatus("disconnected"): re-entrant setAppStatus("connecting") inside globalThis.document,
+    //    doc.createElement, globalThis.URL, or urlApi.createObjectURL stops subsequent global/method reads.
+    for (const trigger of ["document", "createElement", "URL", "createObjectURL"]) {
+        let createElementReads = 0;
+        let urlReads = 0;
+        let createObjectUrlReads = 0;
+        let clearCalls = 0;
+        let fired = false;
+        let inTrigger = false;
+        let appRef = null;
+        const fireSupersede = () => {
+            fired = true;
+            inTrigger = true;
+            try {
+                appRef.context.setAppStatus("connecting");
+            } finally {
+                inTrigger = false;
+            }
+        };
+        const urlObj = {
+            revokeObjectURL() {},
+        };
+        Object.defineProperty(urlObj, "createObjectURL", {
+            configurable: true,
+            get() {
+                if (!inTrigger) createObjectUrlReads++;
+                if (trigger === "createObjectURL" && !fired) fireSupersede();
+                return () => "blob:part";
+            },
+        });
+        const app = loadApp({ URL: urlObj });
+        appRef = app;
+        const realDoc = app.document;
+        const origCreateElement = realDoc.createElement.bind(realDoc);
+        Object.defineProperty(realDoc, "createElement", {
+            configurable: true,
+            get() {
+                if (!inTrigger) createElementReads++;
+                if (trigger === "createElement" && !fired) fireSupersede();
+                return origCreateElement;
+            },
+        });
+        let docReads = 0;
+        Object.defineProperty(app.context.globalThis, "document", {
+            configurable: true,
+            get() {
+                if (!inTrigger) {
+                    docReads++;
+                    if (trigger === "document" && docReads === 1 && !fired) fireSupersede();
+                }
+                return realDoc;
+            },
+        });
+        Object.defineProperty(app.context.globalThis, "URL", {
+            configurable: true,
+            get() {
+                if (!inTrigger) {
+                    urlReads++;
+                    if (trigger === "URL" && !fired) fireSupersede();
+                }
+                return urlObj;
+            },
+        });
+        app.context.AppState.liveVideoOutputManager = {
+            getRecordings: () => [{ part: 1 }, { part: 2 }],
+            clearRecordedChunks() {
+                clearCalls++;
+            },
+        };
+        // Pre-warm DOM reads before the recordingCount > 1 block by only arming the document trigger
+        // once getRecordings runs.
+        if (trigger === "document") {
+            docReads = -1000;
+            app.context.AppState.liveVideoOutputManager.getRecordings = () => {
+                docReads = 0;
+                return [{ part: 1 }, { part: 2 }];
+            };
+        }
+        app.context.setAppStatus("disconnected");
+        assert.equal(fired, true, `disconnected/${trigger}: hook fired`);
+        assert.equal(clearCalls, 0, `disconnected/${trigger}: skips clearRecordedChunks`);
+        assert.equal(app.element("connecting").hidden, false, `disconnected/${trigger}: connecting status preserved`);
+        if (trigger === "document") {
+            assert.equal(createElementReads, 0, "disconnected/document: skips doc.createElement");
+            assert.equal(urlReads, 0, "disconnected/document: skips globalThis.URL");
+            assert.equal(createObjectUrlReads, 0, "disconnected/document: skips URL.createObjectURL");
+        } else if (trigger === "createElement") {
+            assert.equal(urlReads, 0, "disconnected/createElement: skips globalThis.URL");
+            assert.equal(createObjectUrlReads, 0, "disconnected/createElement: skips URL.createObjectURL");
+        } else if (trigger === "URL") {
+            assert.equal(createObjectUrlReads, 0, "disconnected/URL: skips URL.createObjectURL");
+        }
+    }
+
+    // 2. setAppStatus("disconnected"): re-entrant setAppStatus("connecting") inside ChatState.savedVideoLinks
+    //    getter, savedLinks.push getter, or throwing ChatState.savedVideoLinks setter revokes the superseded URL,
+    //    neutralizes href, skips pushing/tracking, and skips clearRecordedChunks().
+    for (const trigger of ["savedVideoLinksGet", "pushGet", "savedVideoLinksSetThrow"]) {
+        const revoked = [];
+        const removedAttrs = [];
+        let pushCalls = 0;
+        let clearCalls = 0;
+        let fired = false;
+        const app = loadApp({
+            URL: {
+                createObjectURL: () => "blob:superseded-1",
+                revokeObjectURL(url) {
+                    revoked.push(url);
+                },
+            },
+        });
+        const origCreateElement = app.document.createElement.bind(app.document);
+        app.document.createElement = (tag) => {
+            const node = origCreateElement(tag);
+            node.children = [];
+            node.append = (...args) => node.children.push(...args);
+            node.removeAttribute = (name) => {
+                removedAttrs.push([tag, name]);
+                delete node[name];
+            };
+            return node;
+        };
+        const linksArr = [];
+        if (trigger === "savedVideoLinksGet") {
+            Object.defineProperty(app.context.ChatState, "savedVideoLinks", {
+                configurable: true,
+                get() {
+                    if (!fired) {
+                        fired = true;
+                        app.context.setAppStatus("connecting");
+                    }
+                    return linksArr;
+                },
+                set() {},
+            });
+        } else if (trigger === "pushGet") {
+            Object.defineProperty(linksArr, "push", {
+                configurable: true,
+                get() {
+                    if (!fired) {
+                        fired = true;
+                        app.context.setAppStatus("connecting");
+                    }
+                    return (...args) => {
+                        pushCalls++;
+                        return Array.prototype.push.apply(linksArr, args);
+                    };
+                },
+            });
+            app.context.ChatState.savedVideoLinks = linksArr;
+        } else if (trigger === "savedVideoLinksSetThrow") {
+            Object.defineProperty(app.context.ChatState, "savedVideoLinks", {
+                configurable: true,
+                get() {
+                    return null;
+                },
+                set() {
+                    if (!fired) {
+                        fired = true;
+                        app.context.setAppStatus("connecting");
+                    }
+                    throw new Error("readonly after supersede");
+                },
+            });
+        }
+        app.context.AppState.liveVideoOutputManager = {
+            getRecordings: () => [{ part: 1 }, { part: 2 }],
+            clearRecordedChunks() {
+                clearCalls++;
+            },
+        };
+        app.context.setAppStatus("disconnected");
+        assert.equal(fired, true, `savedLinks/${trigger}: hook fired`);
+        assert.equal(pushCalls, 0, `savedLinks/${trigger}: push skipped`);
+        assert.equal(linksArr.length, 0, `savedLinks/${trigger}: no stale link pushed`);
+        assert.deepEqual(revoked, ["blob:superseded-1"], `savedLinks/${trigger}: superseded URL revoked`);
+        assert.deepEqual(removedAttrs, [["a", "href"]], `savedLinks/${trigger}: stale link href removed`);
+        assert.equal(clearCalls, 0, `savedLinks/${trigger}: clearRecordedChunks skipped`);
+        assert.equal(app.element("connecting").hidden, false, `savedLinks/${trigger}: connecting status preserved`);
+    }
+
+    // 3. cancelFunctionCalls(): re-entrant endSession() or abortPendingFunctionCalls("replaced") inside
+    //    controller.abort getter skips invoking abort() and posting to chat; non-function abort is skipped cleanly.
+    for (const mode of ["endSession", "abortReplaced", "nonFunction", "normal"]) {
+        const { context, element } = loadSession();
+        const chat = [];
+        const chatEl = element("text-chat");
+        const origAppend = chatEl.appendChild.bind(chatEl);
+        chatEl.appendChild = (node) => {
+            chat.push(node.textContent);
+            return origAppend(node);
+        };
+        const abortReasons = [];
+        let hooked = false;
+        const call = {
+            cancelled: false,
+            controller: {},
+        };
+        Object.defineProperty(call.controller, "abort", {
+            configurable: true,
+            get() {
+                if (mode === "endSession" && !hooked) {
+                    hooked = true;
+                    context.endSession();
+                } else if (mode === "abortReplaced" && !hooked) {
+                    hooked = true;
+                    context.abortPendingFunctionCalls("replaced");
+                }
+                if (mode === "nonFunction") return null;
+                return (reason) => abortReasons.push(reason);
+            },
+        });
+        context.pendingFunctionCalls.set("fc-1", new Set([call]));
+        assert.doesNotThrow(() => context.cancelFunctionCalls(["fc-1"]));
+        if (mode === "normal") {
+            assert.deepEqual(abortReasons, ["cancelled"]);
+            assert.equal(chat.some((line) => line.includes("Function calls cancelled: fc-1")), true);
+        } else if (mode === "nonFunction") {
+            assert.deepEqual(abortReasons, []);
+            assert.equal(chat.some((line) => line.includes("Function calls cancelled: fc-1")), true);
+        } else {
+            assert.equal(hooked, true);
+            assert.deepEqual(abortReasons, [], `cancelFunctionCalls/${mode}: skips invoking stale abort()`);
+            assert.equal(
+                chat.some((line) => line.includes("Function calls cancelled:")),
+                false,
+                `cancelFunctionCalls/${mode}: skips stale chat notice`
+            );
+        }
+    }
+
+    // 4. handleAudioFileInputChange(), handleFcFileInputChange(), and useSampleAvatar():
+    //    re-entrant attempt bump inside file.arrayBuffer, file.text, or response.blob getters
+    //    skips invoking the returned method and shows no modal; non-function getters report cleanly.
+    {
+        const { context, element } = loadApp();
+        let modalShown = 0;
+        element("dialog").show = () => modalShown++;
+        let staleArrayBufferCalls = 0;
+        const audioFile = {
+            name: "voice.wav",
+            size: 16,
+            get arrayBuffer() {
+                context.AppState.voiceAttempt += 1;
+                return () => {
+                    staleArrayBufferCalls++;
+                    return Promise.resolve(new ArrayBuffer(8));
+                };
+            },
+        };
+        await context.handleAudioFileInputChange({ target: { files: [audioFile], value: "voice.wav" } });
+        assert.equal(staleArrayBufferCalls, 0, "handleAudioFileInputChange: skips stale file.arrayBuffer()");
+        assert.equal(modalShown, 0, "handleAudioFileInputChange: no modal when superseded in getter");
+
+        // Non-function arrayBuffer getter while still current reports an error modal cleanly.
+        await context.handleAudioFileInputChange({
+            target: { files: [{ name: "bad.wav", size: 16, arrayBuffer: null }], value: "bad.wav" },
+        });
+        assert.equal(modalShown, 1);
+        assert.match(element("dialogMessage").textContent, /Could not use "bad\.wav" as a voice sample/);
+    }
+    {
+        const { context, element } = loadApp();
+        let modalShown = 0;
+        element("dialog").show = () => modalShown++;
+        let staleTextCalls = 0;
+        const fcFile = {
+            name: "tools.json",
+            size: 16,
+            get text() {
+                context.AppState.fcAttempt += 1;
+                return () => {
+                    staleTextCalls++;
+                    return Promise.resolve("[]");
+                };
+            },
+        };
+        await context.handleFcFileInputChange({ target: { files: [fcFile], value: "tools.json" } });
+        assert.equal(staleTextCalls, 0, "handleFcFileInputChange: skips stale file.text()");
+        assert.equal(modalShown, 0, "handleFcFileInputChange: no modal when superseded in getter");
+
+        // Non-function text getter while still current reports an error modal cleanly.
+        await context.handleFcFileInputChange({
+            target: { files: [{ name: "bad.json", size: 16, text: null }], value: "bad.json" },
+        });
+        assert.equal(modalShown, 1);
+        assert.match(element("dialogMessage").textContent, /Could not use "bad\.json"/);
+    }
+    {
+        let staleBlobCalls = 0;
+        let sampleApp = null;
+        sampleApp = loadApp({
+            fetch: async () => ({
+                ok: true,
+                status: 200,
+                get blob() {
+                    sampleApp.context.AppState.avatarAttempt += 1;
+                    return () => {
+                        staleBlobCalls++;
+                        return Promise.resolve({ size: 8, type: "image/png" });
+                    };
+                },
+            }),
+        });
+        let modalShown = 0;
+        sampleApp.element("dialog").show = () => modalShown++;
+        await sampleApp.context.useSampleAvatar();
+        assert.equal(staleBlobCalls, 0, "useSampleAvatar: skips stale response.blob()");
+        assert.equal(modalShown, 0, "useSampleAvatar: no modal when superseded in getter");
+
+        // Non-function blob getter while still current reports an error modal cleanly.
+        const badApp = loadApp({
+            fetch: async () => ({ ok: true, status: 200, blob: null }),
+        });
+        let badModalShown = 0;
+        badApp.element("dialog").show = () => badModalShown++;
+        await badApp.context.useSampleAvatar();
+        assert.equal(badModalShown, 1);
+        assert.match(badApp.element("dialogMessage").textContent, /Could not load the sample avatar image/);
+    }
+});
