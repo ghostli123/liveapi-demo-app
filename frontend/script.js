@@ -2441,6 +2441,7 @@ async function handleAvatarFileInputChange(event) {
     try {
         ({ attempt, count: attemptCount } = nextAttempt("avatarAttempt"));
         hasAttempt = true;
+        if (isAttemptSuperseded("avatarAttempt", attempt, attemptCount)) return;
         await setAvatarImage(file, fileName, attempt, attemptCount);
     } catch (error) {
         if (isCatchSuperseded()) return;
@@ -2470,6 +2471,7 @@ async function useSampleAvatar() {
     try {
         ({ attempt, count: attemptCount } = nextAttempt("avatarAttempt"));
         hasAttempt = true;
+        if (isAttemptSuperseded("avatarAttempt", attempt, attemptCount)) return;
         const response = await fetch("/frontend/assets/avatar_image.png");
         if (isAttemptSuperseded("avatarAttempt", attempt, attemptCount)) return;
         const ok = response.ok;
@@ -2531,7 +2533,10 @@ async function handleAudioFileInputChange(event) {
     try {
         ({ attempt, count: attemptCount } = nextAttempt("voiceAttempt"));
         hasAttempt = true;
-        validateUploadSize(file.size, {
+        if (isAttemptSuperseded("voiceAttempt", attempt, attemptCount)) return;
+        const fileSize = file.size;
+        if (isAttemptStale("voiceAttempt", attempt, attemptCount)) return;
+        validateUploadSize(fileSize, {
             maxBytes: MAX_VOICE_FILE_BYTES,
             kind: "file",
             formatLimit: formatMegabytes,
@@ -2633,7 +2638,10 @@ async function handleFcFileInputChange(event) {
     try {
         ({ attempt, count: attemptCount } = nextAttempt("fcAttempt"));
         hasAttempt = true;
-        validateUploadSize(file.size, {
+        if (isAttemptSuperseded("fcAttempt", attempt, attemptCount)) return;
+        const fileSize = file.size;
+        if (isAttemptStale("fcAttempt", attempt, attemptCount)) return;
+        validateUploadSize(fileSize, {
             maxBytes: MAX_FC_FILE_BYTES,
             kind: "file",
             formatLimit: formatKilobytes,
@@ -5537,11 +5545,15 @@ async function turnBtnClick() {
     const modalOpenAtStart = modalOpenAttemptCount;
     const dialogGenAtStart = showModalGeneration;
     const turnAttemptCountAtStart = AppStateAttemptCounts.turnAttempt;
+    const isTurnPreOwned = () =>
+        endSessionCount === sessionAtStart && AppStateAttemptCounts.turnAttempt === turnAttemptCountAtStart;
     const initialApi = /** @type {GeminiLiveAPI | null | undefined} */ (readProp(AppState, "geminiLiveApi"));
-    if (!initialApi || !readProp(initialApi, "isSetupComplete")) {
+    if (!isTurnPreOwned()) return;
+    const isSetupComplete = initialApi ? readProp(initialApi, "isSetupComplete") : false;
+    if (!isTurnPreOwned()) return;
+    if (!initialApi || !isSetupComplete) {
         const isEarlyReadyOwned = () =>
-            endSessionCount === sessionAtStart &&
-            AppStateAttemptCounts.turnAttempt === turnAttemptCountAtStart &&
+            isTurnPreOwned() &&
             modalOpenAttemptCount === modalOpenAtStart &&
             showModalGeneration === dialogGenAtStart;
         if (isEarlyReadyOwned()) {
@@ -5555,7 +5567,6 @@ async function turnBtnClick() {
         }
         return;
     }
-    if (endSessionCount !== sessionAtStart || AppStateAttemptCounts.turnAttempt !== turnAttemptCountAtStart) return;
     const expectedAttemptCount = AppStateAttemptCounts.turnAttempt + 1;
     let attempt = 0;
     let attemptCount = 0;
@@ -5573,6 +5584,7 @@ async function turnBtnClick() {
     try {
         ({ attempt, count: attemptCount } = nextAttempt("turnAttempt"));
         hasAttempt = true;
+        if (endSessionCount !== sessionAtStart || AppStateAttemptCounts.turnAttempt !== attemptCount) return;
         setAppState("turnStarting", true);
         if (endSessionCount !== sessionAtStart || AppStateAttemptCounts.turnAttempt !== attemptCount) return;
         if (!isMicOn()) {
@@ -5781,6 +5793,7 @@ async function startCameraCapture() {
     try {
         ({ attempt, count: attemptCount } = nextAttempt("videoAttempt"));
         hasAttempt = true;
+        if (isStale()) return;
         setAppState("videoOwner", "camera");
         if (isStale()) return;
         runCleanupStep("liveScreenManager.stopCapture", () => {
@@ -5906,22 +5919,28 @@ async function startCameraCapture() {
 async function startScreenCapture() {
     const sessionAtStart = endSessionCount;
     const screenAttempt = ++screenCaptureAttempt;
+    const isPrePickerStale = () =>
+        endSessionCount !== sessionAtStart || screenCaptureAttempt !== screenAttempt;
     /** @type {LiveScreenManager | null | undefined} */
     let screen = null;
     try {
         screen = AppState.liveScreenManager;
+        if (isPrePickerStale()) return;
         const startCapture = screen?.startCapture;
-        if (endSessionCount !== sessionAtStart || screenCaptureAttempt !== screenAttempt) return;
+        if (isPrePickerStale()) return;
         if (!screen || typeof startCapture !== "function") {
             throw new Error("Screen capture is not available");
         }
-        screen.intervalMs = videoIntervalMs();
+        const intervalMs = videoIntervalMs();
+        if (isPrePickerStale()) return;
+        screen.intervalMs = intervalMs;
+        if (isPrePickerStale()) return;
         const sendFrames = !webRtcManagerIfActive();
-        if (endSessionCount !== sessionAtStart || screenCaptureAttempt !== screenAttempt) return;
+        if (isPrePickerStale()) return;
         // False: the session ended or the camera started while the picker
         // was open, and the pick was dropped.
         if (!(await startCapture.call(screen, { sendFrames }))) return;
-        if (endSessionCount !== sessionAtStart) {
+        if (isPrePickerStale()) {
             if (screenAttempt === screenCaptureAttempt) {
                 runCleanupStep("screen.stopCapture", () => {
                     const stopCapture = screen?.stopCapture;
@@ -5934,14 +5953,12 @@ async function startScreenCapture() {
             return;
         }
     } catch (err) {
-        const isPickerCatchSuperseded = () =>
-            endSessionCount !== sessionAtStart || screenCaptureAttempt !== screenAttempt;
-        if (isPickerCatchSuperseded()) return;
+        if (isPrePickerStale()) return;
         const modalOpenBeforeError = modalOpenAttemptCount;
         const dialogGenBeforeError = showModalGeneration;
         const name = errorName(err);
         if (
-            isPickerCatchSuperseded() ||
+            isPrePickerStale() ||
             modalOpenAttemptCount !== modalOpenBeforeError ||
             showModalGeneration !== dialogGenBeforeError
         ) {
@@ -5951,7 +5968,7 @@ async function startScreenCapture() {
         if (name !== "NotAllowedError") {
             const reason = deviceErrorReason(err);
             if (
-                isPickerCatchSuperseded() ||
+                isPrePickerStale() ||
                 modalOpenAttemptCount !== modalOpenBeforeError ||
                 showModalGeneration !== dialogGenBeforeError
             ) {
@@ -5977,6 +5994,7 @@ async function startScreenCapture() {
         // the picker doesn't invalidate a camera start already in flight.
         ({ attempt, count: attemptCount } = nextAttempt("videoAttempt"));
         hasAttempt = true;
+        if (isStale()) return;
         setAppState("videoOwner", "screen");
         if (isStale()) return;
         // The camera and the screen share the preview, so only one runs at a time.

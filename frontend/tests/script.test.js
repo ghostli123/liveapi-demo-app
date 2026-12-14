@@ -46661,3 +46661,451 @@ test("initMetricsDisclosure(), #brandedVoiceModal listeners, and #text-message k
         assert.deepEqual(sent, ["stay"]);
     }
 });
+
+test("turnBtnClick(), startCameraCapture(), and startScreenCapture() guard post-nextAttempt, pre-picker, and same-session screenCaptureAttempt ownership", async () => {
+    // 1a. turnBtnClick(): superseding inside AppState.geminiLiveApi skips isSetupComplete and modal;
+    //     superseding inside isSetupComplete skips nextAttempt("turnAttempt") and modal.
+    for (const reason of ["endSession", "cancelTurnStart"]) {
+        const { context } = loadSession();
+        const dialogs = recordDialogs(context);
+        let staleSetupReads = 0;
+        let triggered = false;
+        let afterTrigger = false;
+        const api = {
+            disconnect() {},
+            get isSetupComplete() {
+                if (afterTrigger) staleSetupReads++;
+                return true;
+            },
+        };
+        Object.defineProperty(context.AppState, "geminiLiveApi", {
+            configurable: true,
+            get() {
+                if (!triggered) {
+                    triggered = true;
+                    if (reason === "endSession") context.endSession();
+                    else context.cancelTurnStart();
+                    afterTrigger = true;
+                }
+                return api;
+            },
+            set() {},
+        });
+        await context.turnBtnClick();
+        assert.equal(staleSetupReads, 0, `${reason}: skips isSetupComplete read after supersession`);
+        assert.deepEqual(dialogs, [], `${reason}: shows no stale modal`);
+
+        const { context: ctx2 } = loadSession();
+        const dialogs2 = recordDialogs(ctx2);
+        let turnAttemptSetsAfterTrigger = 0;
+        let triggered2 = false;
+        let afterTrigger2 = false;
+        let ta = 0;
+        Object.defineProperty(ctx2.AppState, "turnAttempt", {
+            configurable: true,
+            get: () => ta,
+            set(v) {
+                if (afterTrigger2) turnAttemptSetsAfterTrigger++;
+                ta = v;
+            },
+        });
+        ctx2.AppState.geminiLiveApi = {
+            disconnect() {},
+            get isSetupComplete() {
+                if (!triggered2) {
+                    triggered2 = true;
+                    if (reason === "endSession") ctx2.endSession();
+                    else ctx2.cancelTurnStart();
+                    afterTrigger2 = true;
+                }
+                return true;
+            },
+        };
+        await ctx2.turnBtnClick();
+        assert.equal(turnAttemptSetsAfterTrigger, 0, `${reason}: skips nextAttempt("turnAttempt") when isSetupComplete supersedes`);
+        assert.deepEqual(dialogs2, [], `${reason}: shows no stale modal when isSetupComplete supersedes`);
+    }
+
+    // 1b. turnBtnClick(): superseding inside AppState.turnAttempt setter skips setAppState("turnStarting", true).
+    for (const reason of ["endSession", "cancelTurnStart"]) {
+        const { context } = loadSession();
+        context.AppState.geminiLiveApi = {
+            isSetupComplete: true,
+            disconnect() {},
+            sendVoiceActivityMessage() {
+                return true;
+            },
+        };
+        let ta = 0;
+        let hooked = false;
+        let turnStartingTrueWrites = 0;
+        let ts = false;
+        Object.defineProperty(context.AppState, "turnStarting", {
+            configurable: true,
+            get: () => ts,
+            set(v) {
+                if (v === true) turnStartingTrueWrites++;
+                ts = v;
+            },
+        });
+        Object.defineProperty(context.AppState, "turnAttempt", {
+            configurable: true,
+            get: () => ta,
+            set(v) {
+                ta = v;
+                if (!hooked) {
+                    hooked = true;
+                    if (reason === "endSession") context.endSession();
+                    else context.cancelTurnStart();
+                }
+            },
+        });
+        await context.turnBtnClick();
+        assert.equal(turnStartingTrueWrites, 0, `${reason}: skips writing turnStarting=true`);
+        assert.equal(context.AppState.turnStarting, false, `${reason}: turnStarting stays false`);
+    }
+
+    // 2a. startCameraCapture(): superseding inside AppState.videoAttempt setter skips setAppState("videoOwner", "camera").
+    for (const reason of ["endSession", "directSupersede"]) {
+        const { context } = loadSession();
+        let va = 0;
+        let hooked = false;
+        let cameraOwnerWrites = 0;
+        let owner = null;
+        Object.defineProperty(context.AppState, "videoOwner", {
+            configurable: true,
+            get: () => owner,
+            set(v) {
+                if (v === "camera") cameraOwnerWrites++;
+                owner = v;
+            },
+        });
+        Object.defineProperty(context.AppState, "videoAttempt", {
+            configurable: true,
+            get: () => va,
+            set(v) {
+                va = v;
+                if (!hooked) {
+                    hooked = true;
+                    if (reason === "endSession") context.endSession();
+                    else va = v + 1;
+                }
+            },
+        });
+        await context.startCameraCapture();
+        assert.equal(cameraOwnerWrites, 0, `${reason}: skips writing videoOwner="camera"`);
+        assert.equal(context.AppState.videoOwner, null, `${reason}: videoOwner stays null`);
+    }
+
+    // 2b. startScreenCapture(): post-pick superseding inside AppState.videoAttempt setter skips videoOwner="screen".
+    for (const reason of ["endSession", "directSupersede"]) {
+        const { context } = loadSession();
+        context.AppState.liveScreenManager = {
+            startCapture: async () => true,
+            stopCapture() {},
+        };
+        let va = 0;
+        let hooked = false;
+        let screenOwnerWrites = 0;
+        let owner = null;
+        Object.defineProperty(context.AppState, "videoOwner", {
+            configurable: true,
+            get: () => owner,
+            set(v) {
+                if (v === "screen") screenOwnerWrites++;
+                owner = v;
+            },
+        });
+        Object.defineProperty(context.AppState, "videoAttempt", {
+            configurable: true,
+            get: () => va,
+            set(v) {
+                va = v;
+                if (!hooked) {
+                    hooked = true;
+                    if (reason === "endSession") context.endSession();
+                    else va = v + 1;
+                }
+            },
+        });
+        await context.startScreenCapture();
+        assert.equal(screenOwnerWrites, 0, `${reason}: skips writing videoOwner="screen"`);
+        assert.equal(context.AppState.videoOwner, null, `${reason}: videoOwner stays null`);
+    }
+
+    // 3a. startScreenCapture() pre-picker: re-checks session and screenCaptureAttempt between consecutive reads/writes.
+    for (const point of ["liveScreenManager", "videoInterval", "intervalMs", "webRtc"]) {
+        const { context, element } = loadSession();
+        let startCaptureReads = 0;
+        let startCaptureCalls = 0;
+        let apiReadsAfterSupersede = 0;
+        let superseded = false;
+        let afterSupersede = false;
+        const triggerSupersede = () => {
+            if (!superseded) {
+                superseded = true;
+                context.endSession();
+                afterSupersede = true;
+            }
+        };
+        const fakeScreen = {
+            get startCapture() {
+                if (afterSupersede) startCaptureReads++;
+                return async () => {
+                    startCaptureCalls++;
+                    return false;
+                };
+            },
+            set intervalMs(_v) {
+                if (point === "intervalMs") triggerSupersede();
+            },
+            stopCapture() {},
+        };
+        if (point === "liveScreenManager") {
+            Object.defineProperty(context.AppState, "liveScreenManager", {
+                configurable: true,
+                get() {
+                    triggerSupersede();
+                    return fakeScreen;
+                },
+                set() {},
+            });
+        } else {
+            context.AppState.liveScreenManager = fakeScreen;
+        }
+        if (point === "videoInterval") {
+            const intervalEl = element("videoInterval");
+            Object.defineProperty(intervalEl, "value", {
+                configurable: true,
+                get() {
+                    triggerSupersede();
+                    return "1000";
+                },
+                set() {},
+            });
+        }
+        Object.defineProperty(context.AppState, "geminiLiveApi", {
+            configurable: true,
+            get() {
+                if (point === "webRtc" && !superseded) {
+                    triggerSupersede();
+                    return null;
+                }
+                if (afterSupersede) apiReadsAfterSupersede++;
+                return null;
+            },
+            set() {},
+        });
+        await context.startScreenCapture();
+        assert.equal(startCaptureReads, 0, `${point}: skips startCapture getter after supersession`);
+        assert.equal(apiReadsAfterSupersede, 0, `${point}: skips geminiLiveApi read after supersession`);
+        assert.equal(startCaptureCalls, 0, `${point}: skips startCapture() call after supersession`);
+    }
+
+    // 3b. startScreenCapture() post-picker (732-F7a): superseded same-session custom startCapture() resolving true
+    //     neither claims videoOwner="screen", bumps videoAttempt, nor stops a replacement screen share.
+    {
+        const { context } = loadSession();
+        let resolveFirst;
+        let callIdx = 0;
+        let stopCaptureCalls = 0;
+        const attemptBefore = context.AppState.videoAttempt;
+        context.AppState.liveScreenManager = {
+            startCapture() {
+                callIdx++;
+                if (callIdx === 1) {
+                    return new Promise((resolve) => {
+                        resolveFirst = resolve;
+                    });
+                }
+                return Promise.resolve(false);
+            },
+            stopCapture() {
+                stopCaptureCalls++;
+            },
+        };
+        const p1 = context.startScreenCapture();
+        const p2 = context.startScreenCapture();
+        await p2;
+        resolveFirst(true);
+        await p1;
+        assert.equal(context.AppState.videoOwner, null, "superseded screen pick does not claim videoOwner");
+        assert.equal(context.AppState.videoAttempt, attemptBefore, "superseded screen pick does not bump videoAttempt");
+        assert.equal(stopCaptureCalls, 0, "superseded screen pick does not stop a newer screenAttempt");
+    }
+});
+
+test("upload and sample avatar handlers guard post-nextAttempt and file.size ownership", async () => {
+    // 1. handleAudioFileInputChange(): post-nextAttempt supersession skips file.size;
+    //    file.size supersession skips validateUploadSize() and file.arrayBuffer.
+    {
+        const { context } = loadApp();
+        const dialogs = recordDialogs(context);
+        let staleVoiceSizeReads = 0;
+        let va = 0;
+        let hooked = false;
+        Object.defineProperty(context.AppState, "voiceAttempt", {
+            configurable: true,
+            get: () => va,
+            set(v) {
+                va = v;
+                if (!hooked) {
+                    hooked = true;
+                    va = v + 1;
+                }
+            },
+        });
+        await context.handleAudioFileInputChange({
+            target: {
+                value: "v.wav",
+                files: [
+                    {
+                        name: "v.wav",
+                        get size() {
+                            staleVoiceSizeReads++;
+                            return 16;
+                        },
+                        arrayBuffer: async () => new ArrayBuffer(8),
+                    },
+                ],
+            },
+        });
+        assert.equal(staleVoiceSizeReads, 0, "voiceAttempt supersession skips file.size read");
+        assert.deepEqual(dialogs, [], "voiceAttempt supersession shows no modal");
+
+        const { context: ctx2 } = loadApp();
+        const dialogs2 = recordDialogs(ctx2);
+        let arrayBufferReads = 0;
+        await ctx2.handleAudioFileInputChange({
+            target: {
+                value: "huge.wav",
+                files: [
+                    {
+                        name: "huge.wav",
+                        get size() {
+                            ctx2.AppState.voiceAttempt += 1;
+                            return Number.MAX_SAFE_INTEGER;
+                        },
+                        get arrayBuffer() {
+                            arrayBufferReads++;
+                            return async () => new ArrayBuffer(8);
+                        },
+                    },
+                ],
+            },
+        });
+        assert.equal(arrayBufferReads, 0, "file.size supersession skips file.arrayBuffer");
+        assert.deepEqual(dialogs2, [], "file.size supersession skips stale size-error modal");
+    }
+
+    // 2. handleFcFileInputChange(): post-nextAttempt supersession skips file.size;
+    //    file.size supersession skips validateUploadSize() and file.text.
+    {
+        const { context } = loadApp();
+        const dialogs = recordDialogs(context);
+        let staleFcSizeReads = 0;
+        let fa = 0;
+        let hooked = false;
+        Object.defineProperty(context.AppState, "fcAttempt", {
+            configurable: true,
+            get: () => fa,
+            set(v) {
+                fa = v;
+                if (!hooked) {
+                    hooked = true;
+                    fa = v + 1;
+                }
+            },
+        });
+        await context.handleFcFileInputChange({
+            target: {
+                value: "fc.json",
+                files: [
+                    {
+                        name: "fc.json",
+                        get size() {
+                            staleFcSizeReads++;
+                            return 16;
+                        },
+                        text: async () => "[]",
+                    },
+                ],
+            },
+        });
+        assert.equal(staleFcSizeReads, 0, "fcAttempt supersession skips file.size read");
+        assert.deepEqual(dialogs, [], "fcAttempt supersession shows no modal");
+
+        const { context: ctx2 } = loadApp();
+        const dialogs2 = recordDialogs(ctx2);
+        let textReads = 0;
+        await ctx2.handleFcFileInputChange({
+            target: {
+                value: "huge.json",
+                files: [
+                    {
+                        name: "huge.json",
+                        get size() {
+                            ctx2.removeFunctionDeclarations();
+                            return Number.MAX_SAFE_INTEGER;
+                        },
+                        get text() {
+                            textReads++;
+                            return async () => "[]";
+                        },
+                    },
+                ],
+            },
+        });
+        assert.equal(textReads, 0, "file.size supersession skips file.text");
+        assert.deepEqual(dialogs2, [], "file.size supersession skips stale size-error modal");
+    }
+
+    // 3. handleAvatarFileInputChange() & useSampleAvatar(): post-nextAttempt supersession
+    //    skips setAvatarImage() (file.type/file.size) and fetch().
+    for (const reason of ["directSupersede", "useStockAvatar"]) {
+        let staleFetchCalls = 0;
+        const { context } = loadApp({
+            fetch: async () => {
+                staleFetchCalls++;
+                return { ok: true, status: 200, blob: async () => ({ size: 8, type: "image/png" }) };
+            },
+        });
+        const dialogs = recordDialogs(context);
+        let staleAvatarTypeReads = 0;
+        let aa = 0;
+        let hooked = false;
+        Object.defineProperty(context.AppState, "avatarAttempt", {
+            configurable: true,
+            get: () => aa,
+            set(v) {
+                aa = v;
+                if (!hooked) {
+                    hooked = true;
+                    if (reason === "useStockAvatar") context.useStockAvatar();
+                    else aa = v + 1;
+                }
+            },
+        });
+        await context.handleAvatarFileInputChange({
+            target: {
+                value: "a.png",
+                files: [
+                    {
+                        name: "a.png",
+                        get type() {
+                            staleAvatarTypeReads++;
+                            return "image/png";
+                        },
+                        size: 16,
+                    },
+                ],
+            },
+        });
+        assert.equal(staleAvatarTypeReads, 0, `${reason}: skips setAvatarImage/file.type`);
+
+        hooked = false;
+        await context.useSampleAvatar();
+        assert.equal(staleFetchCalls, 0, `${reason}: skips fetch() in useSampleAvatar`);
+        assert.deepEqual(dialogs, [], `${reason}: shows no stale modal`);
+    }
+});
