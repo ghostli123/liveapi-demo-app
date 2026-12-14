@@ -29580,10 +29580,16 @@ test("G3RtcWebRtcManager.initiateSession() clears unreadable pc and dataChannel 
     }
 
     // 2a. !dataChannelAssigned: store-then-throw dataChannel setter with throwing getter when close() does not run
-    //     clears backing field and closes createdDataChannel once.
+    //     in catch clears backing field and closes both createdDataChannel and the orphaned pc once.
     {
         const { G3RtcWebRtcManager, createdPcs, createdChannels } = makeHarness();
         const rtc = new G3RtcWebRtcManager(null);
+        let closeCalls = 0;
+        const origClose = rtc.close.bind(rtc);
+        rtc.close = (...args) => {
+            closeCalls++;
+            return origClose(...args);
+        };
         let storedDc = null;
         Object.defineProperty(rtc, "dataChannel", {
             configurable: true,
@@ -29599,10 +29605,11 @@ test("G3RtcWebRtcManager.initiateSession() clears unreadable pc and dataChannel 
             },
         });
         await assert.rejects(() => rtc.initiateSession(), /dc store-then-throw boom/);
+        assert.equal(closeCalls, 1, "only entry close() ran; catch did not invoke close()");
         assert.equal(createdChannels.length, 1);
         assert.equal(createdChannels[0].closed, 1);
         assert.equal(createdPcs.length, 1);
-        assert.equal(createdPcs[0].closed, 0);
+        assert.equal(createdPcs[0].closed, 1);
         assert.equal(storedDc, null);
     }
 
@@ -29630,12 +29637,25 @@ test("G3RtcWebRtcManager.initiateSession() clears unreadable pc and dataChannel 
         assert.equal(rtc.pc, null);
     }
 
-    // 2c. !dataChannelAssigned: readable re-entrant replacement dataChannel is preserved.
+    // 2c. !dataChannelAssigned: readable re-entrant replacement dataChannel and pc are preserved
+    //     while closing the orphaned outer pc and createdDataChannel once.
     {
         const { G3RtcWebRtcManager, createdPcs, createdChannels } = makeHarness();
         const rtc = new G3RtcWebRtcManager(null);
-        const replacementPc = { id: "replacement-pc", close() {} };
-        const replacementDc = { id: "replacement-dc", close() {} };
+        const replacementPc = {
+            id: "replacement-pc",
+            closed: 0,
+            close() {
+                this.closed++;
+            },
+        };
+        const replacementDc = {
+            id: "replacement-dc",
+            closed: 0,
+            close() {
+                this.closed++;
+            },
+        };
         let storedDc = null;
         Object.defineProperty(rtc, "dataChannel", {
             configurable: true,
@@ -29656,19 +29676,33 @@ test("G3RtcWebRtcManager.initiateSession() clears unreadable pc and dataChannel 
         assert.equal(createdChannels.length, 1);
         assert.equal(createdChannels[0].closed, 1);
         assert.equal(createdPcs.length, 1);
-        assert.equal(createdPcs[0].closed, 0);
+        assert.equal(createdPcs[0].closed, 1);
+        assert.equal(replacementPc.closed, 0);
+        assert.equal(replacementDc.closed, 0);
         assert.equal(rtc.pc, replacementPc);
         assert.equal(storedDc, replacementDc);
     }
 
     // 2d. !dataChannelAssigned: when a replacement peer connection owns rtc.pc and dataChannel getter throws,
-    //     preserve the replacement session's unreadable dataChannel while still closing createdDataChannel once.
+    //     preserve the replacement session's unreadable dataChannel and pc while closing the orphaned outer handles once.
     {
         let rtc;
         let breakDcGetter = false;
         let storedDc = null;
-        const replacementPc = { id: "replacement-pc" };
-        const replacementDc = { id: "replacement-dc" };
+        const replacementPc = {
+            id: "replacement-pc",
+            closed: 0,
+            close() {
+                this.closed++;
+            },
+        };
+        const replacementDc = {
+            id: "replacement-dc",
+            closed: 0,
+            close() {
+                this.closed++;
+            },
+        };
         const { G3RtcWebRtcManager, createdPcs, createdChannels } = makeHarness({
             onSetLocalDescription() {
                 rtc.pc = replacementPc;
@@ -29692,7 +29726,9 @@ test("G3RtcWebRtcManager.initiateSession() clears unreadable pc and dataChannel 
         assert.equal(createdChannels.length, 1);
         assert.equal(createdChannels[0].closed, 1);
         assert.equal(createdPcs.length, 1);
-        assert.equal(createdPcs[0].closed, 0);
+        assert.equal(createdPcs[0].closed, 1);
+        assert.equal(replacementPc.closed, 0);
+        assert.equal(replacementDc.closed, 0);
         assert.equal(rtc.pc, replacementPc);
         assert.equal(storedDc, replacementDc);
     }
@@ -29798,15 +29834,28 @@ test("G3RtcWebRtcManager.initiateSession() clears unreadable pc and dataChannel 
         assert.equal(createdPcs[0].closed, 1);
     }
 
-    // 3c. !pcClosedByClose fallback: readable replacement pc/dataChannel set by throwing close() are preserved.
+    // 3c. !pcClosedByClose fallback: readable replacement pc/dataChannel set by throwing close() are preserved
+    //     while closing the orphaned outer pc and dataChannel once.
     {
         const { G3RtcWebRtcManager, createdPcs, createdChannels } = makeHarness({
             onAddTransceiver() {
                 throw new Error("addTransceiver replaced boom");
             },
         });
-        const replacementPc = { id: "replacement-pc" };
-        const replacementDc = { id: "replacement-dc" };
+        const replacementPc = {
+            id: "replacement-pc",
+            closed: 0,
+            close() {
+                this.closed++;
+            },
+        };
+        const replacementDc = {
+            id: "replacement-dc",
+            closed: 0,
+            close() {
+                this.closed++;
+            },
+        };
         const origProtoClose = G3RtcWebRtcManager.prototype.close;
         let initialCloseDone = false;
         G3RtcWebRtcManager.prototype.close = function (...args) {
@@ -29821,20 +29870,34 @@ test("G3RtcWebRtcManager.initiateSession() clears unreadable pc and dataChannel 
         const rtc = new G3RtcWebRtcManager(null);
         await assert.rejects(() => rtc.initiateSession(), /addTransceiver replaced boom/);
         assert.equal(createdChannels.length, 1);
-        assert.equal(createdChannels[0].closed, 0);
+        assert.equal(createdChannels[0].closed, 1);
         assert.equal(createdPcs.length, 1);
-        assert.equal(createdPcs[0].closed, 0);
+        assert.equal(createdPcs[0].closed, 1);
+        assert.equal(replacementPc.closed, 0);
+        assert.equal(replacementDc.closed, 0);
         assert.equal(rtc.pc, replacementPc);
         assert.equal(rtc.dataChannel, replacementDc);
     }
 
     // 3d. !pcClosedByClose fallback: replacement pc set by throwing close() preserves replacement's unreadable dataChannel
-    //     while still closing the failed session's createdDataChannel once.
+    //     and pc while closing the failed session's orphaned createdDataChannel and pc once.
     {
         let breakDcGetter = false;
         let storedDc = null;
-        const replacementPc = { id: "replacement-pc" };
-        const replacementDc = { id: "replacement-dc" };
+        const replacementPc = {
+            id: "replacement-pc",
+            closed: 0,
+            close() {
+                this.closed++;
+            },
+        };
+        const replacementDc = {
+            id: "replacement-dc",
+            closed: 0,
+            close() {
+                this.closed++;
+            },
+        };
         const { G3RtcWebRtcManager, createdPcs, createdChannels } = makeHarness({
             onAddTransceiver() {
                 throw new Error("addTransceiver replaced unreadable dc");
@@ -29867,7 +29930,9 @@ test("G3RtcWebRtcManager.initiateSession() clears unreadable pc and dataChannel 
         assert.equal(createdChannels.length, 1);
         assert.equal(createdChannels[0].closed, 1);
         assert.equal(createdPcs.length, 1);
-        assert.equal(createdPcs[0].closed, 0);
+        assert.equal(createdPcs[0].closed, 1);
+        assert.equal(replacementPc.closed, 0);
+        assert.equal(replacementDc.closed, 0);
         assert.equal(rtc.pc, replacementPc);
         assert.equal(storedDc, replacementDc);
     }
@@ -53211,5 +53276,667 @@ test("LiveAudioInputManager and MicLevelMeter guard processor.port/onmessage wir
             assert.equal(tickLevel, 0, `${scenario}: clamped to 0`);
         }
         meter.stop();
+    }
+});
+
+test("LiveVideoOutputManager.initMediaSource() rolls back on failPlayback() and attachVideoListeners() sets videoListenersAttached after binding", () => {
+    // 1. initMediaSource() rolls back mediaSource, objectUrl, and video.src when failPlayback() runs
+    //    inside video.style, video.src setter, attachVideoListeners getter, or attachVideoListeners().
+    for (const point of ["style-getter", "src-setter", "attach-getter", "attach-call"]) {
+        const revoked = [];
+        let playCalls = 0;
+        let removeSrcCalls = 0;
+        let srcVal = "";
+        let displayWrites = 0;
+        let attachCalls = 0;
+        let vo;
+        const videoEl = {
+            get style() {
+                if (point === "style-getter") {
+                    vo.failPlayback("failed in style getter", "stopped");
+                }
+                return {
+                    set display(_) {
+                        displayWrites++;
+                    },
+                };
+            },
+            get src() {
+                return srcVal;
+            },
+            set src(v) {
+                srcVal = v;
+                if (point === "src-setter" && v) {
+                    vo.failPlayback("failed in src setter", "stopped");
+                }
+            },
+            getAttribute(name) {
+                return name === "src" ? srcVal : null;
+            },
+            removeAttribute(name) {
+                if (name === "src") {
+                    removeSrcCalls++;
+                    srcVal = "";
+                }
+            },
+            pause() {},
+            load() {},
+            play() {
+                playCalls++;
+                return Promise.resolve();
+            },
+            addEventListener() {},
+        };
+        class FakeMediaSource {
+            constructor() {
+                this.readyState = "closed";
+            }
+            addEventListener() {}
+            static isTypeSupported() {
+                return true;
+            }
+        }
+        const { LiveVideoOutputManager } = loadScript("live-media-manager.js", ["LiveVideoOutputManager"], {
+            MediaSource: FakeMediaSource,
+            URL: {
+                createObjectURL: () => "blob:mse-fail",
+                revokeObjectURL: (u) => revoked.push(u),
+            },
+            document: { getElementById: (id) => (id === "video_player" ? videoEl : null) },
+            console: { log() {}, warn() {}, error() {} },
+        });
+        vo = new LiveVideoOutputManager();
+        if (point === "attach-getter") {
+            Object.defineProperty(vo, "attachVideoListeners", {
+                configurable: true,
+                get() {
+                    vo.failPlayback("failed in attach getter", "stopped");
+                    return () => {
+                        attachCalls++;
+                    };
+                },
+            });
+        } else if (point === "attach-call") {
+            vo.attachVideoListeners = () => {
+                attachCalls++;
+                vo.failPlayback("failed in attach call", "stopped");
+            };
+        }
+        vo.initMediaSource();
+        assert.equal(vo.mediaSource, null, `${point}: mediaSource rolled back`);
+        assert.equal(vo.objectUrl, null, `${point}: objectUrl rolled back`);
+        assert.deepEqual(revoked, ["blob:mse-fail"], `${point}: objectUrl revoked once`);
+        assert.equal(srcVal, "", `${point}: video.src cleared`);
+        assert.equal(playCalls, 0, `${point}: video.play skipped`);
+        if (point === "style-getter") {
+            assert.equal(displayWrites, 0, "style-getter: skipped style.display = 'block'");
+            assert.equal(removeSrcCalls, 0, "style-getter: never assigned video.src");
+        } else {
+            assert.equal(removeSrcCalls, 1, `${point}: detached video.src`);
+        }
+        if (point === "attach-getter") {
+            assert.equal(attachCalls, 0, "attach-getter: skipped invoking stale attachVideoListeners");
+        }
+    }
+
+    // 2. initMediaSource(): video.style getter triggering JPEG playVideoChunk() skips style.display = "block".
+    {
+        let displayVal = "block";
+        let triggered = false;
+        const avatarImg = { style: { display: "none" }, src: "", removeAttribute() {} };
+        let vo;
+        const videoEl = {
+            get style() {
+                if (!triggered) {
+                    triggered = true;
+                    vo.playVideoChunk("AQID", "image/jpeg");
+                }
+                return {
+                    get display() {
+                        return displayVal;
+                    },
+                    set display(v) {
+                        displayVal = v;
+                    },
+                };
+            },
+            src: "",
+            play: () => Promise.resolve(),
+            addEventListener() {},
+        };
+        class FakeMediaSource {
+            constructor() {
+                this.readyState = "closed";
+            }
+            addEventListener() {}
+            static isTypeSupported() {
+                return true;
+            }
+        }
+        const { LiveVideoOutputManager } = loadScript("live-media-manager.js", ["LiveVideoOutputManager"], {
+            MediaSource: FakeMediaSource,
+            URL: { createObjectURL: () => "blob:jpeg-race", revokeObjectURL() {} },
+            document: {
+                getElementById: (id) =>
+                    id === "video_player" ? videoEl : id === "avatar_frame_img" ? avatarImg : null,
+            },
+            console: { log() {}, warn() {}, error() {} },
+        });
+        vo = new LiveVideoOutputManager();
+        vo.initMediaSource();
+        assert.equal(displayVal, "none", "JPEG frame hid video_player without initMediaSource re-showing it");
+    }
+
+    // 3. attachVideoListeners(): setting videoListenersAttached after binding binds all listeners even when
+    //    the videoListenersAttached setter triggers re-entrant initMediaSource(), and never duplicates on
+    //    re-entrant attachVideoListeners() inside video.addEventListener.
+    {
+        const bound = [];
+        const videoEl = {
+            style: { display: "none" },
+            src: "",
+            play: () => Promise.resolve(),
+            addEventListener(type, fn) {
+                bound.push({ type, fn });
+            },
+        };
+        class FakeMediaSource {
+            constructor() {
+                this.readyState = "closed";
+            }
+            addEventListener() {}
+            static isTypeSupported() {
+                return true;
+            }
+        }
+        const { LiveVideoOutputManager } = loadScript("live-media-manager.js", ["LiveVideoOutputManager"], {
+            MediaSource: FakeMediaSource,
+            URL: { createObjectURL: () => "blob:v1", revokeObjectURL() {} },
+            document: { getElementById: (id) => (id === "video_player" ? videoEl : null) },
+            console: { log() {}, warn() {}, error() {} },
+        });
+        const vo = new LiveVideoOutputManager();
+        let attachedFlag = false;
+        let reentered = false;
+        Object.defineProperty(vo, "videoListenersAttached", {
+            configurable: true,
+            get() {
+                return attachedFlag;
+            },
+            set(v) {
+                attachedFlag = v;
+                if (v && !reentered) {
+                    reentered = true;
+                    vo.initMediaSource();
+                }
+            },
+        });
+        vo.attachVideoListeners(videoEl);
+        assert.equal(vo.videoListenersAttached, true);
+        assert.deepEqual(
+            bound.map((b) => b.type),
+            ["waiting", "playing", "play"],
+            "listeners bound once despite re-entrant initMediaSource() in videoListenersAttached setter"
+        );
+
+        // Re-entrant attachVideoListeners() inside video.addEventListener does not bind duplicates.
+        const bound2 = [];
+        const vo2 = new LiveVideoOutputManager();
+        let nestedAttach = false;
+        const videoEl2 = {
+            addEventListener(type) {
+                bound2.push(type);
+                if (!nestedAttach) {
+                    nestedAttach = true;
+                    vo2.attachVideoListeners(videoEl2);
+                }
+            },
+        };
+        vo2.attachVideoListeners(videoEl2);
+        assert.equal(vo2.videoListenersAttached, true);
+        assert.deepEqual(bound2, ["waiting", "playing", "play"]);
+
+        // First addEventListener throws after calling resetPlayer() -> videoListenersAttached stays false.
+        const vo3 = new LiveVideoOutputManager();
+        vo3.attachVideoListeners({
+            addEventListener() {
+                vo3.resetPlayer();
+                throw new Error("first listener boom");
+            },
+        });
+        assert.equal(vo3.videoListenersAttached, false);
+    }
+});
+
+test("LiveVideoManager/LiveScreenManager snapshot lifecycle counts before ++generation and LiveFrameSource._attach() catch snapshots before reading stream/interval", async () => {
+    const makeVideoStream = () => {
+        const track = {
+            kind: "video",
+            readyState: "live",
+            stopped: 0,
+            stop() {
+                this.stopped++;
+                this.readyState = "ended";
+            },
+            addEventListener() {},
+        };
+        return {
+            track,
+            getTracks: () => [track],
+            getVideoTracks: () => [track],
+        };
+    };
+
+    // 1. startWebcam() and startCapture() abort before getUserMedia/getDisplayMedia when this.generation
+    //    getter calls stopWebcam()/stopCapture().
+    for (const kind of ["webcam", "screen"]) {
+        let promptCalls = 0;
+        const { LiveVideoManager, LiveScreenManager } = loadScript(
+            "live-media-manager.js",
+            ["LiveVideoManager", "LiveScreenManager"],
+            {
+                navigator: {
+                    mediaDevices: {
+                        getUserMedia: async () => {
+                            promptCalls++;
+                            return makeVideoStream();
+                        },
+                        getDisplayMedia: async () => {
+                            promptCalls++;
+                            return makeVideoStream();
+                        },
+                    },
+                },
+                setInterval: () => 1,
+                clearInterval() {},
+                console: { log() {}, warn() {}, error() {} },
+            }
+        );
+        const mgr = kind === "webcam" ? new LiveVideoManager(null, null) : new LiveScreenManager(null, null);
+        let genVal = 0;
+        let reads = 0;
+        Object.defineProperty(mgr, "generation", {
+            configurable: true,
+            get() {
+                reads++;
+                if (reads === 1) {
+                    const prev = genVal;
+                    if (kind === "webcam") {
+                        mgr.stopWebcam();
+                    } else {
+                        mgr.stopCapture();
+                    }
+                    return prev;
+                }
+                return genVal;
+            },
+            set(v) {
+                genVal = v;
+            },
+        });
+        const ok =
+            kind === "webcam"
+                ? await mgr.startWebcam({ sendFrames: false })
+                : await mgr.startCapture({ sendFrames: false });
+        assert.equal(ok, false, `${kind}: aborted when generation getter stopped`);
+        assert.equal(promptCalls, 0, `${kind}: never called media prompt`);
+    }
+
+    // 2. LiveFrameSource._attach() catch: this.stream getter calling _detach() does not double-run _detach().
+    {
+        let detachCalls = 0;
+        const { LiveFrameSource } = loadScript("live-media-manager.js", ["LiveFrameSource"], {
+            setInterval: () => 1,
+            clearInterval() {},
+            console: { log() {}, warn() {}, error() {} },
+        });
+        const fs = new LiveFrameSource(null, null);
+        const origDetach = fs._detach;
+        fs._detach = function () {
+            detachCalls++;
+            return origDetach.call(this);
+        };
+        let streamVal = null;
+        let triggerOnCatchRead = false;
+        Object.defineProperty(fs, "stream", {
+            configurable: true,
+            get() {
+                if (triggerOnCatchRead) {
+                    triggerOnCatchRead = false;
+                    fs._detach();
+                }
+                return streamVal;
+            },
+            set(v) {
+                streamVal = v;
+            },
+        });
+        fs.startSendingFrames = () => {
+            triggerOnCatchRead = true;
+            throw new Error("startSendingFrames boom");
+        };
+        const stream = makeVideoStream();
+        assert.throws(() => fs._attach(stream, true), /startSendingFrames boom/);
+        assert.equal(detachCalls, 1, "catch did not double-run _detach()");
+        assert.equal(stream.track.stopped, 1, "track stopped once");
+    }
+
+    // 3. LiveFrameSource._attach() catch fallback: when _detach throws and this.interval getter starts a
+    //    replacement interval via startSendingFrames(), catch does not clear the replacement interval.
+    {
+        let nextTimer = 10;
+        const cleared = [];
+        const { LiveFrameSource } = loadScript("live-media-manager.js", ["LiveFrameSource"], {
+            setInterval: () => nextTimer++,
+            clearInterval: (id) => cleared.push(id),
+            console: { log() {}, warn() {}, error() {} },
+        });
+        const origProtoDetach = LiveFrameSource.prototype._detach;
+        LiveFrameSource.prototype._detach = () => {
+            throw new Error("proto detach boom");
+        };
+        try {
+            const fs = new LiveFrameSource(null, null);
+            let intervalVal = null;
+            let triggerReplacement = false;
+            Object.defineProperty(fs, "interval", {
+                configurable: true,
+                get() {
+                    if (triggerReplacement) {
+                        triggerReplacement = false;
+                        fs.startSendingFrames();
+                    }
+                    return intervalVal;
+                },
+                set(v) {
+                    intervalVal = v;
+                },
+            });
+            let firstStart = true;
+            const origStartSendingFrames = fs.startSendingFrames;
+            fs.startSendingFrames = function () {
+                if (firstStart) {
+                    firstStart = false;
+                    triggerReplacement = true;
+                    throw new Error("first startSendingFrames boom");
+                }
+                return origStartSendingFrames.call(this);
+            };
+            assert.throws(() => fs._attach(makeVideoStream(), true), /first startSendingFrames boom/);
+            assert.equal(intervalVal, 10, "replacement interval preserved");
+            assert.deepEqual(cleared, [], "replacement interval not cleared");
+        } finally {
+            LiveFrameSource.prototype._detach = origProtoDetach;
+        }
+    }
+});
+
+test("G3RtcWebRtcManager closes unowned pc/dataChannel in initiateSession catch, snapshots counts before sender reads, and re-checks this.pc in stats/completeSession", async () => {
+    const fakeTrack = (kind) => ({
+        kind,
+        readyState: "live",
+        stop() {
+            this.readyState = "ended";
+        },
+        addEventListener() {},
+    });
+
+    // 1a. initiateSession() catch closes pc and dataChannel once when this.pc getter returns null
+    //     or a replacement pc (including with a non-delegating close() override).
+    for (const mode of ["null", "replacement", "non-delegating-close-supersedes"]) {
+        const createdPcs = [];
+        const closedPcs = [];
+        const closedDcs = [];
+        const replacementPc = {
+            id: "rep-pc",
+            closed: 0,
+            close() {
+                this.closed++;
+            },
+        };
+        let triggerCatch = false;
+        let rtc;
+        const { G3RtcWebRtcManager } = loadScript("live-media-manager.js", ["G3RtcWebRtcManager"], {
+            RTCPeerConnection: class {
+                constructor() {
+                    this.id = createdPcs.length + 1;
+                    createdPcs.push(this);
+                }
+                createDataChannel() {
+                    const dc = {
+                        closed: 0,
+                        close() {
+                            this.closed++;
+                            closedDcs.push(this);
+                        },
+                    };
+                    return dc;
+                }
+                addTransceiver(kind) {
+                    return {
+                        mid: kind === "audio" ? "0" : "1",
+                        sender: { replaceTrack: async () => {} },
+                        receiver: { track: fakeTrack(kind) },
+                    };
+                }
+                setLocalDescription() {
+                    if (this.id > 1) {
+                        return new Promise(() => {});
+                    }
+                    triggerCatch = true;
+                    return Promise.reject(new Error(`sdp boom ${mode}`));
+                }
+                close() {
+                    closedPcs.push(this);
+                }
+            },
+            MediaStream: class {
+                constructor() {
+                    this.id = "r1";
+                }
+                addTrack() {}
+            },
+            randomId: () => "g1",
+            console: { log() {}, warn() {}, error() {} },
+        });
+        rtc = new G3RtcWebRtcManager(null);
+        if (mode === "non-delegating-close-supersedes") {
+            let entryClosed = false;
+            let startedReplacement = false;
+            rtc.close = () => {
+                if (!entryClosed) {
+                    entryClosed = true;
+                    return;
+                }
+                if (startedReplacement) {
+                    return;
+                }
+                startedReplacement = true;
+                // Non-delegating override starts a replacement session without closing the outer pc.
+                rtc.initiateSession({ wantsVideo: false }).catch(() => {});
+            };
+        } else {
+            rtc.close = () => {};
+            let pcVal = null;
+            Object.defineProperty(rtc, "pc", {
+                configurable: true,
+                get() {
+                    if (triggerCatch) {
+                        triggerCatch = false;
+                        pcVal = mode === "replacement" ? replacementPc : null;
+                        return pcVal;
+                    }
+                    return pcVal;
+                },
+                set(v) {
+                    pcVal = v;
+                },
+            });
+        }
+        await assert.rejects(() => rtc.initiateSession({ wantsVideo: false }), new RegExp(`sdp boom ${mode}`));
+        assert.equal(closedPcs.length, 1, `${mode}: outer pc closed once`);
+        assert.equal(closedPcs[0], createdPcs[0], `${mode}: closed outer pc`);
+        assert.equal(closedDcs.length, 1, `${mode}: outer dataChannel closed once`);
+        if (mode === "replacement") {
+            assert.equal(replacementPc.closed, 0, "replacement: replacementPc untouched");
+            assert.equal(rtc.pc, replacementPc, "replacement: rtc.pc preserved");
+        } else if (mode === "non-delegating-close-supersedes") {
+            assert.equal(createdPcs.length, 2, "replacement session created");
+            assert.equal(rtc.pc, createdPcs[1], "replacement pc preserved");
+        }
+    }
+
+    // 2. stopMicrophone() and detachVideoStream() snapshot close/initiate counts before reading
+    //    this.audioSender / this.videoSender, so a getter starting a replacement session skips _clearSenderTrack.
+    for (const kind of ["audio", "video"]) {
+        let newSenderCleared = 0;
+        const { G3RtcWebRtcManager } = loadScript("live-media-manager.js", ["G3RtcWebRtcManager"], {
+            RTCPeerConnection: class {
+                createDataChannel() {
+                    return { close() {} };
+                }
+                addTransceiver(k) {
+                    return {
+                        mid: k === "audio" ? "0" : "1",
+                        sender: {
+                            replaceTrack: async (t) => {
+                                if (t === null) newSenderCleared++;
+                            },
+                        },
+                        receiver: { track: fakeTrack(k) },
+                    };
+                }
+                setLocalDescription() {
+                    return new Promise(() => {});
+                }
+                close() {}
+            },
+            MediaStream: class {
+                constructor() {
+                    this.id = "r1";
+                }
+                addTrack() {}
+            },
+            randomId: () => "g2",
+            console: { log() {}, warn() {}, error() {} },
+        });
+        const rtc = new G3RtcWebRtcManager(null);
+        const field = kind === "audio" ? "audioSender" : "videoSender";
+        let senderVal = { replaceTrack: async () => {} };
+        let triggerNewSession = true;
+        Object.defineProperty(rtc, field, {
+            configurable: true,
+            get() {
+                if (triggerNewSession) {
+                    triggerNewSession = false;
+                    void rtc.initiateSession({ wantsVideo: true });
+                }
+                return senderVal;
+            },
+            set(v) {
+                senderVal = v;
+            },
+        });
+        if (kind === "audio") {
+            rtc.stopMicrophone();
+        } else {
+            rtc.detachVideoStream();
+        }
+        assert.equal(newSenderCleared, 0, `${kind}: replacement session sender was not cleared`);
+    }
+
+    // 3. startStatsPolling() tick re-checks this.pc === pc after reading pc.getStats.
+    {
+        const intervals = [];
+        let staleGetStatsCalls = 0;
+        const { G3RtcWebRtcManager } = loadScript("live-media-manager.js", ["G3RtcWebRtcManager"], {
+            setInterval: (fn) => {
+                intervals.push(fn);
+                return 1;
+            },
+            clearInterval() {},
+            performance: { now: () => 1000 },
+            console: { log() {}, warn() {}, error() {} },
+        });
+        const rtc = new G3RtcWebRtcManager(null);
+        const pc1 = {
+            get getStats() {
+                rtc.pc = { getStats: async () => [] };
+                return async () => {
+                    staleGetStatsCalls++;
+                    return [];
+                };
+            },
+        };
+        rtc.pc = pc1;
+        rtc.startStatsPolling();
+        await intervals[0]();
+        assert.equal(staleGetStatsCalls, 0, "stale pc.getStats skipped after this.pc swapped in getter");
+    }
+
+    // 4. completeSession() re-checks this.pc === pc after reading videoEl.removeAttribute and mediaErrorName(err).
+    {
+        let removeCalls = 0;
+        let srcObjectWrites = 0;
+        const { G3RtcWebRtcManager } = loadScript("live-media-manager.js", ["G3RtcWebRtcManager"], {
+            setInterval: () => 1,
+            clearInterval() {},
+            setTimeout: () => 1,
+            clearTimeout() {},
+            console: { log() {}, warn() {}, error() {} },
+        });
+        const pc1 = {
+            connectionState: "connected",
+            setRemoteDescription: async () => {},
+        };
+        const pc2 = { connectionState: "new" };
+        let rtc;
+        const videoEl = {
+            get removeAttribute() {
+                rtc.pc = pc2;
+                return () => {
+                    removeCalls++;
+                };
+            },
+            set srcObject(_) {
+                srcObjectWrites++;
+            },
+        };
+        rtc = new G3RtcWebRtcManager(videoEl);
+        rtc.pc = pc1;
+        rtc.remoteStream = { id: "r1" };
+        await rtc.completeSession("v=0\r\n");
+        assert.equal(removeCalls, 0, "removeAttribute skipped after this.pc swapped in getter");
+        assert.equal(srcObjectWrites, 0, "srcObject not written after this.pc swapped");
+
+        // mediaErrorName(err) getter swapping this.pc skips onAutoplayBlocked.
+        let blockedCalls = 0;
+        const pc3 = {
+            connectionState: "connected",
+            setRemoteDescription: async () => {},
+        };
+        const pc4 = { connectionState: "new" };
+        let rtc2;
+        const playErr = {};
+        Object.defineProperty(playErr, "name", {
+            get() {
+                rtc2.pc = pc4;
+                return "NotAllowedError";
+            },
+        });
+        const videoEl2 = {
+            removeAttribute() {},
+            srcObject: null,
+            play: () => Promise.reject(playErr),
+        };
+        rtc2 = new G3RtcWebRtcManager(videoEl2);
+        rtc2.pc = pc3;
+        rtc2.remoteStream = { id: "r2" };
+        rtc2.onAutoplayBlocked = () => {
+            blockedCalls++;
+        };
+        await rtc2.completeSession("v=0\r\n");
+        await new Promise((r) => setImmediate(r));
+        assert.equal(blockedCalls, 0, "onAutoplayBlocked skipped after err.name getter swapped this.pc");
     }
 });

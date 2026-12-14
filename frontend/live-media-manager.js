@@ -4754,6 +4754,12 @@ class LiveFrameSource {
                 return false;
             }
         } catch (error) {
+            const detachCountInCatch = frameSourceDetachCounts.get(this) || 0;
+            const stopCountInCatch = frameSourceStopCounts.get(this) || 0;
+            const isCatchDetachOwned = () =>
+                (frameSourceAttachCounts.get(this) || 0) === attachCount &&
+                (frameSourceDetachCounts.get(this) || 0) === detachCountInCatch &&
+                (frameSourceStopCounts.get(this) || 0) === stopCountInCatch;
             let currentStream;
             let streamReadable = true;
             try {
@@ -4770,22 +4776,22 @@ class LiveFrameSource {
             /** @type {FrameSourceDetachOutcome} */
             const outcome = { protoRan: false, stoppedStream: null, clearedPreview: null };
             let stoppedByDetach = false;
-            if (shouldDetach) {
-                const detachCountInCatch = frameSourceDetachCounts.get(this) || 0;
-                const stopCountInCatch = frameSourceStopCounts.get(this) || 0;
-                const isCatchDetachOwned = () =>
-                    (frameSourceAttachCounts.get(this) || 0) === attachCount &&
-                    (frameSourceDetachCounts.get(this) || 0) === detachCountInCatch &&
-                    (frameSourceStopCounts.get(this) || 0) === stopCountInCatch;
+            if (shouldDetach && isCatchDetachOwned()) {
                 const detached = runFrameSourceDetach(this, outcome, isCatchDetachOwned);
                 if (!detached && isCatchDetachOwned()) {
+                    const timerArmBeforeInterval = frameSourceTimerArmCounts.get(this) || 0;
                     const interval = readTeardownField(() => /** @type {unknown} */ (this.interval));
-                    if (isCatchDetachOwned()) {
+                    const isIntervalStillOwned = () =>
+                        isCatchDetachOwned() &&
+                        (frameSourceTimerArmCounts.get(this) || 0) === timerArmBeforeInterval;
+                    if (isIntervalStillOwned()) {
                         writeTeardownField(() => {
                             this.interval = null;
                         });
                     }
-                    clearIntervalQuietly(interval);
+                    if (isIntervalStillOwned()) {
+                        clearIntervalQuietly(interval);
+                    }
                     if (isCatchDetachOwned()) {
                         writeTeardownField(() => {
                             this.stream = null;
@@ -5129,15 +5135,18 @@ class LiveVideoManager extends LiveFrameSource {
         if (this.stream) {
             return true; // Already started
         }
-        const generation = ++this.generation;
-        const startCount = (frameSourceStartCounts.get(this) || 0) + 1;
-        frameSourceStartCounts.set(this, startCount);
         const stopCount = frameSourceStopCounts.get(this) || 0;
         const attachCount = frameSourceAttachCounts.get(this) || 0;
+        const startCount = (frameSourceStartCounts.get(this) || 0) + 1;
+        frameSourceStartCounts.set(this, startCount);
         const isSupersededByLifecycle = () =>
             (frameSourceStopCounts.get(this) || 0) !== stopCount ||
             (frameSourceStartCounts.get(this) || 0) !== startCount ||
             (frameSourceAttachCounts.get(this) || 0) !== attachCount;
+        const generation = ++this.generation;
+        if (isSupersededByLifecycle()) {
+            return false;
+        }
         let stream;
         try {
             const deviceId = this.deviceId;
@@ -5225,15 +5234,18 @@ class LiveScreenManager extends LiveFrameSource {
      */
     async startCapture(options = {}) {
         const sendFrames = readBooleanOption(options, "sendFrames", true);
-        const generation = ++this.generation;
-        const startCount = (frameSourceStartCounts.get(this) || 0) + 1;
-        frameSourceStartCounts.set(this, startCount);
         const stopCount = frameSourceStopCounts.get(this) || 0;
         const attachCount = frameSourceAttachCounts.get(this) || 0;
+        const startCount = (frameSourceStartCounts.get(this) || 0) + 1;
+        frameSourceStartCounts.set(this, startCount);
         const isSupersededByLifecycle = () =>
             (frameSourceStopCounts.get(this) || 0) !== stopCount ||
             (frameSourceStartCounts.get(this) || 0) !== startCount ||
             (frameSourceAttachCounts.get(this) || 0) !== attachCount;
+        const generation = ++this.generation;
+        if (isSupersededByLifecycle()) {
+            return false;
+        }
         let stream;
         try {
             const nav = navigator;
@@ -5705,6 +5717,14 @@ const videoOutputHideFrameCounts = new WeakMap();
 const videoOutputMarkUnplayableCounts = new WeakMap();
 
 /**
+ * Tracks LiveVideoOutputManager instances currently running
+ * attachVideoListeners() so a re-entrant call inside video.addEventListener
+ * does not bind duplicate listeners before videoListenersAttached is set.
+ * @type {WeakSet<object>}
+ */
+const attachingVideoListeners = new WeakSet();
+
+/**
  * Snapshots reset, init, and fail counts for a LiveVideoOutputManager and
  * returns a predicate that becomes true as soon as any lifecycle transition
  * runs (without reading any instance properties).
@@ -5992,27 +6012,28 @@ class LiveVideoOutputManager {
             return;
         }
         const failBefore = videoOutputFailCounts.get(this) || 0;
+        const frameBefore = videoOutputFrameCounts.get(this) || 0;
         const isStreamSuperseded = () =>
             isSuperseded() || (videoOutputFailCounts.get(this) || 0) !== failBefore;
 
         const MediaSourceClass = getMediaSourceClass();
-        if (isSuperseded()) return;
+        if (isStreamSuperseded()) return;
         const codec = this.codec;
-        if (isSuperseded()) return;
+        if (isStreamSuperseded()) return;
         let codecSupported = false;
         if (MediaSourceClass) {
             try {
                 const isTypeSupported = MediaSourceClass.isTypeSupported;
-                if (isSuperseded()) return;
+                if (isStreamSuperseded()) return;
                 if (typeof isTypeSupported === "function") {
                     codecSupported = Boolean(isTypeSupported.call(MediaSourceClass, codec));
                 }
             } catch (e) {
-                if (isSuperseded()) return;
+                if (isStreamSuperseded()) return;
                 console.warn("MediaSource.isTypeSupported warning:", e);
             }
         }
-        if (isSuperseded()) return;
+        if (isStreamSuperseded()) return;
         if (!MediaSourceClass || !codecSupported) {
             runVideoOutputMethod(this, "markUnplayable", {
                 args: [`Media Source Extensions can't play ${codec}`],
@@ -6021,11 +6042,11 @@ class LiveVideoOutputManager {
         }
 
         const mediaSource = new MediaSourceClass();
-        if (isSuperseded()) return;
+        if (isStreamSuperseded()) return;
         const urlApi = URL;
-        if (isSuperseded()) return;
+        if (isStreamSuperseded()) return;
         const createObjectUrl = urlApi.createObjectURL;
-        if (isSuperseded()) return;
+        if (isStreamSuperseded()) return;
         const objectUrl = createObjectUrl.call(urlApi, mediaSource);
         const initRecord = { manager: this, objectUrl, revoked: false };
         activeVideoOutputInits.push(initRecord);
@@ -6055,19 +6076,19 @@ class LiveVideoOutputManager {
             }
         };
         try {
-            if (isSuperseded()) {
+            if (isStreamSuperseded()) {
                 rollbackInit();
                 return;
             }
             mediaSourceAttempted = true;
             this.mediaSource = mediaSource;
-            if (isSuperseded()) {
+            if (isStreamSuperseded()) {
                 rollbackInit();
                 return;
             }
             objectUrlAttempted = true;
             this.objectUrl = objectUrl;
-            if (isSuperseded()) {
+            if (isStreamSuperseded()) {
                 rollbackInit();
                 return;
             }
@@ -6203,29 +6224,36 @@ class LiveVideoOutputManager {
 
             try {
                 const style = video.style;
-                if (style) style.display = "block";
+                if (
+                    style &&
+                    !isStreamSuperseded() &&
+                    (videoOutputFrameCounts.get(this) || 0) === frameBefore
+                ) {
+                    style.display = "block";
+                }
             } catch (e) {
-                console.warn("initMediaSource video style warning:", e);
+                if (!isStreamSuperseded()) {
+                    console.warn("initMediaSource video style warning:", e);
+                }
             }
-            if (isSuperseded()) {
+            if (isStreamSuperseded()) {
                 rollbackInit();
                 return;
             }
             videoSrcAttempted = true;
             video.src = objectUrl;
             videoSrcAssigned = true;
-            if (isSuperseded()) {
+            if (isStreamSuperseded()) {
                 rollbackInit();
                 return;
             }
             const attachVideoListeners = this.attachVideoListeners;
-            if (isSuperseded()) {
+            if (isStreamSuperseded()) {
                 rollbackInit();
                 return;
             }
-            if (isStreamSuperseded()) return;
             attachVideoListeners.call(this, video);
-            if (isSuperseded()) {
+            if (isStreamSuperseded()) {
                 rollbackInit();
                 return;
             }
@@ -6253,6 +6281,7 @@ class LiveVideoOutputManager {
 
     attachVideoListeners(video) {
         if (!video) return;
+        if (attachingVideoListeners.has(this)) return;
         const isSuperseded = trackVideoOutputLifecycle(this);
         if (this.videoListenersAttached || isSuperseded()) return;
         /** @type {((type: string, listener: () => void) => void) | null} */
@@ -6271,8 +6300,6 @@ class LiveVideoOutputManager {
         }
         if (!addEventListener || isSuperseded()) return;
         const bindListener = addEventListener;
-        this.videoListenersAttached = true;
-        if (isSuperseded()) return;
 
         let attached = false;
         /**
@@ -6291,88 +6318,95 @@ class LiveVideoOutputManager {
             }
         };
 
-        addVideoListener('waiting', () => {
-            const isWaitingSuperseded = trackVideoOutputLifecycle(this);
-            // Ignore WebRTC streams (attached via srcObject) and failed MSE playback
-            // so #recommended-video-bitrate (WebSocket-only) is not overwritten.
-            if (readTeardownField(() => this.playbackFailed) || isWaitingSuperseded()) return;
-            if (readTeardownField(() => video.srcObject) || isWaitingSuperseded()) return;
-            let rawDownloadKBps = 0;
-            const downloadSpeedElement = getDocumentElementById('download-speed');
-            if (isWaitingSuperseded()) return;
-            if (downloadSpeedElement) {
-                try {
-                    rawDownloadKBps = Number(downloadSpeedElement.textContent);
-                } catch (e) {
-                    if (!isWaitingSuperseded()) {
-                        console.warn("waiting download-speed read warning:", e);
+        attachingVideoListeners.add(this);
+        try {
+            addVideoListener('waiting', () => {
+                const isWaitingSuperseded = trackVideoOutputLifecycle(this);
+                // Ignore WebRTC streams (attached via srcObject) and failed MSE playback
+                // so #recommended-video-bitrate (WebSocket-only) is not overwritten.
+                if (readTeardownField(() => this.playbackFailed) || isWaitingSuperseded()) return;
+                if (readTeardownField(() => video.srcObject) || isWaitingSuperseded()) return;
+                let rawDownloadKBps = 0;
+                const downloadSpeedElement = getDocumentElementById('download-speed');
+                if (isWaitingSuperseded()) return;
+                if (downloadSpeedElement) {
+                    try {
+                        rawDownloadKBps = Number(downloadSpeedElement.textContent);
+                    } catch (e) {
+                        if (!isWaitingSuperseded()) {
+                            console.warn("waiting download-speed read warning:", e);
+                        }
                     }
                 }
-            }
-            if (isWaitingSuperseded()) return;
-            const downloadKBps =
-                Number.isFinite(rawDownloadKBps) && rawDownloadKBps > 0 ? rawDownloadKBps : 0;
-            const rawBitrate = downloadKBps * 1024 * 8 * 0.5;
-            const bitrate = Number.isFinite(rawBitrate) ? rawBitrate : 0;
-            const recommendedBitrateElement = getDocumentElementById('recommended-video-bitrate');
-            if (isWaitingSuperseded()) return;
-            if (recommendedBitrateElement) {
-                try {
-                    recommendedBitrateElement.textContent = bitrate.toFixed(2);
-                } catch (e) {
-                    if (!isWaitingSuperseded()) {
-                        console.warn("waiting bitrate element warning:", e);
+                if (isWaitingSuperseded()) return;
+                const downloadKBps =
+                    Number.isFinite(rawDownloadKBps) && rawDownloadKBps > 0 ? rawDownloadKBps : 0;
+                const rawBitrate = downloadKBps * 1024 * 8 * 0.5;
+                const bitrate = Number.isFinite(rawBitrate) ? rawBitrate : 0;
+                const recommendedBitrateElement = getDocumentElementById('recommended-video-bitrate');
+                if (isWaitingSuperseded()) return;
+                if (recommendedBitrateElement) {
+                    try {
+                        recommendedBitrateElement.textContent = bitrate.toFixed(2);
+                    } catch (e) {
+                        if (!isWaitingSuperseded()) {
+                            console.warn("waiting bitrate element warning:", e);
+                        }
                     }
                 }
-            }
-        });
+            });
 
-        addVideoListener('playing', () => {
-            const isPlayingSuperseded = trackVideoOutputLifecycle(this);
-            // Ignore WebRTC streams (attached via srcObject) and failed MSE playback
-            // so #recommended-video-bitrate (WebSocket-only) is not overwritten.
-            if (readTeardownField(() => this.playbackFailed) || isPlayingSuperseded()) return;
-            if (readTeardownField(() => video.srcObject) || isPlayingSuperseded()) return;
-            const recommendedBitrateElement = getDocumentElementById('recommended-video-bitrate');
-            if (isPlayingSuperseded()) return;
-            if (recommendedBitrateElement) {
-                try {
-                    recommendedBitrateElement.textContent = "0";
-                } catch (e) {
-                    if (!isPlayingSuperseded()) {
-                        console.warn("playing bitrate element warning:", e);
+            addVideoListener('playing', () => {
+                const isPlayingSuperseded = trackVideoOutputLifecycle(this);
+                // Ignore WebRTC streams (attached via srcObject) and failed MSE playback
+                // so #recommended-video-bitrate (WebSocket-only) is not overwritten.
+                if (readTeardownField(() => this.playbackFailed) || isPlayingSuperseded()) return;
+                if (readTeardownField(() => video.srcObject) || isPlayingSuperseded()) return;
+                const recommendedBitrateElement = getDocumentElementById('recommended-video-bitrate');
+                if (isPlayingSuperseded()) return;
+                if (recommendedBitrateElement) {
+                    try {
+                        recommendedBitrateElement.textContent = "0";
+                    } catch (e) {
+                        if (!isPlayingSuperseded()) {
+                            console.warn("playing bitrate element warning:", e);
+                        }
                     }
                 }
-            }
-        });
+            });
 
-        // After a pause (or blocked autoplay) the playhead is behind the
-        // stream; jump to the live edge instead of playing stale video.
-        addVideoListener('play', () => {
-            const isPlaySuperseded = trackVideoOutputLifecycle(this);
-            try {
-                if (this.playbackFailed || isPlaySuperseded()) return;
-                const sourceBuffer = this.sourceBuffer;
-                if (!sourceBuffer || isPlaySuperseded() || video.srcObject || isPlaySuperseded()) return;
-                const buffered = sourceBuffer.buffered;
-                if (!buffered || isPlaySuperseded()) return;
-                const bufferedLength = buffered.length;
-                if (isPlaySuperseded() || !Number.isInteger(bufferedLength) || bufferedLength <= 0) return;
-                const bufferedEnd = buffered.end;
-                if (isPlaySuperseded()) return;
-                const liveEdge = bufferedEnd.call(buffered, bufferedLength - 1);
-                if (isPlaySuperseded() || !Number.isFinite(liveEdge)) return;
-                const currentTime = video.currentTime;
-                if (!isPlaySuperseded() && liveEdge - currentTime > VIDEO_MAX_LAG_S) {
-                    video.currentTime = liveEdge - 0.3;
+            // After a pause (or blocked autoplay) the playhead is behind the
+            // stream; jump to the live edge instead of playing stale video.
+            addVideoListener('play', () => {
+                const isPlaySuperseded = trackVideoOutputLifecycle(this);
+                try {
+                    if (this.playbackFailed || isPlaySuperseded()) return;
+                    const sourceBuffer = this.sourceBuffer;
+                    if (!sourceBuffer || isPlaySuperseded() || video.srcObject || isPlaySuperseded()) return;
+                    const buffered = sourceBuffer.buffered;
+                    if (!buffered || isPlaySuperseded()) return;
+                    const bufferedLength = buffered.length;
+                    if (isPlaySuperseded() || !Number.isInteger(bufferedLength) || bufferedLength <= 0) return;
+                    const bufferedEnd = buffered.end;
+                    if (isPlaySuperseded()) return;
+                    const liveEdge = bufferedEnd.call(buffered, bufferedLength - 1);
+                    if (isPlaySuperseded() || !Number.isFinite(liveEdge)) return;
+                    const currentTime = video.currentTime;
+                    if (!isPlaySuperseded() && liveEdge - currentTime > VIDEO_MAX_LAG_S) {
+                        video.currentTime = liveEdge - 0.3;
+                    }
+                } catch {
+                    // Chrome throws InvalidStateError if the SourceBuffer was
+                    // removed from its MediaSource before processQueue() noticed.
                 }
-            } catch {
-                // Chrome throws InvalidStateError if the SourceBuffer was
-                // removed from its MediaSource before processQueue() noticed.
-            }
-        });
+            });
+        } finally {
+            attachingVideoListeners.delete(this);
+        }
 
-        if (!attached && !isSuperseded()) this.videoListenersAttached = false;
+        if (attached && !isSuperseded()) {
+            this.videoListenersAttached = true;
+        }
     }
 
     playVideoChunk(base64Chunk, mimeType = "") {
@@ -7487,6 +7521,22 @@ const g3RtcTeardownCounters = {
 };
 
 /**
+ * Counts synthetic counter bumps made by runWebRtcTeardownMethod() for
+ * non-delegating overrides so delegatedToPrototype() only reports true when
+ * the prototype teardown method itself actually ran.
+ * @type {Record<string, WeakMap<object, number>>}
+ */
+const g3RtcSyntheticTeardownCounters = {
+    close: new WeakMap(),
+    stopStatsPolling: new WeakMap(),
+    clearConnectTimer: new WeakMap(),
+    _failConnection: new WeakMap(),
+    stopMicrophone: new WeakMap(),
+    detachVideoStream: new WeakMap(),
+    _clearSenderTrack: new WeakMap(),
+};
+
+/**
  * Runs a G3RtcWebRtcManager teardown or failure helper in isolation, falling
  * back to the prototype method if the property getter throws, is not a
  * function, or throws during execution (without double-running when the
@@ -7505,8 +7555,15 @@ function runWebRtcTeardownMethod(manager, methodName, options = {}) {
     const counterMap = Object.prototype.hasOwnProperty.call(g3RtcTeardownCounters, methodName)
         ? g3RtcTeardownCounters[methodName]
         : null;
+    const syntheticCounterMap = Object.prototype.hasOwnProperty.call(g3RtcSyntheticTeardownCounters, methodName)
+        ? g3RtcSyntheticTeardownCounters[methodName]
+        : null;
     const beforeCount = counterMap ? counterMap.get(manager) || 0 : 0;
-    const delegatedToPrototype = () => counterMap !== null && (counterMap.get(manager) || 0) !== beforeCount;
+    const beforeSyntheticCount = syntheticCounterMap ? syntheticCounterMap.get(manager) || 0 : 0;
+    const delegatedToPrototype = () =>
+        counterMap !== null &&
+        (counterMap.get(manager) || 0) - beforeCount >
+            (syntheticCounterMap ? (syntheticCounterMap.get(manager) || 0) - beforeSyntheticCount : 0);
     /** @type {unknown} */
     let called = null;
     try {
@@ -7517,12 +7574,17 @@ function runWebRtcTeardownMethod(manager, methodName, options = {}) {
         }
         called = method;
         /** @type {(...a: any[]) => any} */ (method).apply(manager, args);
-        if (
-            (!shouldRun || shouldRun()) &&
-            counterMap &&
-            (counterMap.get(manager) || 0) === beforeCount
-        ) {
+        if (delegatedToPrototype()) {
+            return true;
+        }
+        if (shouldRun && !shouldRun()) {
+            return false;
+        }
+        if (counterMap && (counterMap.get(manager) || 0) === beforeCount) {
             counterMap.set(manager, beforeCount + 1);
+            if (syntheticCounterMap) {
+                syntheticCounterMap.set(manager, (syntheticCounterMap.get(manager) || 0) + 1);
+            }
         }
         return true;
     } catch (error) {
@@ -7964,75 +8026,67 @@ class G3RtcWebRtcManager {
                 }
                 closeResourceOnce(createdDataChannel);
             }
-            if (isSuperseded()) {
+            const cleanupSupersededOrUnowned = () => {
                 clearOwnedField("audioSender", sendAudioSender);
                 clearOwnedField("videoSender", sendVideoSender);
                 clearOwnedField("remoteStream", remoteStream);
-                const clearedDataChannel =
-                    createdDataChannel && dataChannelAssigned
-                        ? clearOwnedField("dataChannel", createdDataChannel)
-                        : false;
-                const clearedPc = clearOwnedField("pc", pc);
-                if (initRecord.protoClosed) {
-                    if (createdDataChannel && dataChannelAssigned) {
-                        closeResourceOnce(createdDataChannel);
-                    }
-                    closeResourceOnce(pc);
-                } else {
-                    if (clearedDataChannel) {
-                        closeResourceOnce(createdDataChannel);
-                    }
-                    if (clearedPc) {
-                        closeResourceOnce(pc);
-                    }
+                if (createdDataChannel && dataChannelAssigned) {
+                    clearOwnedField("dataChannel", createdDataChannel);
+                    closeResourceOnce(createdDataChannel);
                 }
+                clearOwnedField("pc", pc);
+                closeResourceOnce(pc);
+            };
+            if (isSuperseded()) {
+                cleanupSupersededOrUnowned();
                 throw error;
             }
             let ownsPc;
             let closeWillSeePc = false;
-            let pcClosedByClose = false;
             try {
                 ownsPc = this.pc === pc;
                 closeWillSeePc = ownsPc;
             } catch {
                 ownsPc = true;
             }
-            if (ownsPc) {
-                let closeWillSeeDataChannel = false;
-                if (createdDataChannel && dataChannelAssigned && !isSuperseded()) {
-                    try {
-                        closeWillSeeDataChannel = this.dataChannel === createdDataChannel;
-                    } catch {
-                        closeWillSeeDataChannel = false;
-                    }
-                }
-                pcClosedByClose = runWebRtcTeardownMethod(this, "close", {
-                    args: [{ keepLocalMedia: true, markClosed: !failed }],
-                    shouldRun: () => !isSuperseded(),
-                });
-                if (pcClosedByClose) {
-                    if (createdDataChannel && dataChannelAssigned && !closeWillSeeDataChannel) {
-                        closeResourceOnce(createdDataChannel);
-                    }
-                    if (!closeWillSeePc) {
-                        closeResourceOnce(pc);
-                    }
-                } else if (isSuperseded()) {
-                    if (createdDataChannel && dataChannelAssigned) {
-                        clearOwnedField("dataChannel", createdDataChannel);
-                        closeResourceOnce(createdDataChannel);
-                    }
-                    clearOwnedField("pc", pc);
-                    closeResourceOnce(pc);
+            if (isSuperseded() || !ownsPc) {
+                cleanupSupersededOrUnowned();
+                throw error;
+            }
+            let closeWillSeeDataChannel = false;
+            if (createdDataChannel && dataChannelAssigned && !isSuperseded()) {
+                try {
+                    closeWillSeeDataChannel = this.dataChannel === createdDataChannel;
+                } catch {
+                    closeWillSeeDataChannel = false;
                 }
             }
-            if (ownsPc && !pcClosedByClose && !isSuperseded()) {
+            if (isSuperseded()) {
+                cleanupSupersededOrUnowned();
+                throw error;
+            }
+            const pcClosedByClose = runWebRtcTeardownMethod(this, "close", {
+                args: [{ keepLocalMedia: true, markClosed: !failed }],
+                shouldRun: () => !isSuperseded(),
+            });
+            if (pcClosedByClose) {
+                if (
+                    createdDataChannel &&
+                    dataChannelAssigned &&
+                    (!closeWillSeeDataChannel || initRecord.protoClosed)
+                ) {
+                    closeResourceOnce(createdDataChannel);
+                }
+                if (!closeWillSeePc || initRecord.protoClosed) {
+                    closeResourceOnce(pc);
+                }
+            } else if (isSuperseded()) {
+                cleanupSupersededOrUnowned();
+            } else {
                 if (createdDataChannel && dataChannelAssigned) {
-                    let stillOwnsDataChannel = true;
                     let clearDataChannelField = true;
                     try {
                         clearDataChannelField = this.dataChannel === createdDataChannel;
-                        stillOwnsDataChannel = clearDataChannelField;
                     } catch {
                         // Best effort: getter threw after assignment; clear unless a
                         // replacement peer connection owns the manager, and still close below.
@@ -8057,9 +8111,7 @@ class G3RtcWebRtcManager {
                             this.dataChannel = null;
                         });
                     }
-                    if (stillOwnsDataChannel || isSuperseded()) {
-                        closeResourceOnce(createdDataChannel);
-                    }
+                    closeResourceOnce(createdDataChannel);
                 }
                 let stillOwnsPc = !isSuperseded();
                 if (stillOwnsPc) {
@@ -8073,10 +8125,8 @@ class G3RtcWebRtcManager {
                     writeTeardownField(() => {
                         this.pc = null;
                     });
-                    closeResourceOnce(pc);
-                } else if (isSuperseded()) {
-                    closeResourceOnce(pc);
                 }
+                closeResourceOnce(pc);
             }
             throw error;
         } finally {
@@ -8322,7 +8372,9 @@ class G3RtcWebRtcManager {
             try {
                 // Not `src = ""`, which makes Firefox try to load the page as media.
                 const removeAttribute = videoEl.removeAttribute;
-                if (!isSessionOwned()) return;
+                if (!isSessionOwned() || readTeardownField(() => this.pc) !== pc || !isSessionOwned()) {
+                    return;
+                }
                 if (typeof removeAttribute === "function") {
                     removeAttribute.call(videoEl, "src");
                 }
@@ -8343,12 +8395,14 @@ class G3RtcWebRtcManager {
                 // and a resume renegotiates, so unmuting here would undo a mute
                 // the user set from the player's controls.
                 playVideoElement(videoEl, (err) => {
-                    if (!isSessionOwned() || readTeardownField(() => this.pc) !== pc || !isSessionOwned()) {
+                    const isPlayStillOwned = () =>
+                        isSessionOwned() && readTeardownField(() => this.pc) === pc && isSessionOwned();
+                    if (!isPlayStillOwned()) {
                         return;
                     }
                     console.warn("[WebRTC] Auto-play warning on video_player:", err);
-                    if (mediaErrorName(err) === "NotAllowedError" && isSessionOwned()) {
-                        invokeMediaCallbackIf(this, "onAutoplayBlocked", isSessionOwned);
+                    if (mediaErrorName(err) === "NotAllowedError" && isPlayStillOwned()) {
+                        invokeMediaCallbackIf(this, "onAutoplayBlocked", isPlayStillOwned);
                     }
                 });
                 // A synchronous videoEl.play() throw can invoke onAutoplayBlocked
@@ -9085,16 +9139,17 @@ class G3RtcWebRtcManager {
             stopStreamTracks(micStream, "microphone");
         }
         if (isSuperseded()) return;
-        const audioSender = readTeardownField(() => this.audioSender);
-        if (isSuperseded()) return;
         const closeCountAtClear = g3RtcCloseCounts.get(this) || 0;
         const initiateCountAtClear = g3RtcInitiateCounts.get(this) || 0;
+        const isSenderClearOwned = () =>
+            !isSuperseded() &&
+            (g3RtcCloseCounts.get(this) || 0) === closeCountAtClear &&
+            (g3RtcInitiateCounts.get(this) || 0) === initiateCountAtClear;
+        const audioSender = readTeardownField(() => this.audioSender);
+        if (!isSenderClearOwned()) return;
         runWebRtcTeardownMethod(this, "_clearSenderTrack", {
             args: [audioSender],
-            shouldRun: () =>
-                !isSuperseded() &&
-                (g3RtcCloseCounts.get(this) || 0) === closeCountAtClear &&
-                (g3RtcInitiateCounts.get(this) || 0) === initiateCountAtClear,
+            shouldRun: isSenderClearOwned,
         });
     }
 
@@ -9312,16 +9367,17 @@ class G3RtcWebRtcManager {
             this.videoTrack = null;
         });
         if (isSuperseded()) return;
-        const videoSender = readTeardownField(() => this.videoSender);
-        if (isSuperseded()) return;
         const closeCountAtClear = g3RtcCloseCounts.get(this) || 0;
         const initiateCountAtClear = g3RtcInitiateCounts.get(this) || 0;
+        const isSenderClearOwned = () =>
+            !isSuperseded() &&
+            (g3RtcCloseCounts.get(this) || 0) === closeCountAtClear &&
+            (g3RtcInitiateCounts.get(this) || 0) === initiateCountAtClear;
+        const videoSender = readTeardownField(() => this.videoSender);
+        if (!isSenderClearOwned()) return;
         runWebRtcTeardownMethod(this, "_clearSenderTrack", {
             args: [videoSender],
-            shouldRun: () =>
-                !isSuperseded() &&
-                (g3RtcCloseCounts.get(this) || 0) === closeCountAtClear &&
-                (g3RtcInitiateCounts.get(this) || 0) === initiateCountAtClear,
+            shouldRun: isSenderClearOwned,
         });
     }
 
@@ -9430,13 +9486,13 @@ class G3RtcWebRtcManager {
                         if (disarmed || !isPollOwned()) return;
                         const pc = this.pc;
                         if (disarmed || !isPollOwned() || !pc) return;
-                        const getStats = pc.getStats;
-                        if (disarmed || !isPollOwned()) return;
-                        const stats = await getStats.call(pc);
                         // Chrome still delivers stats after close(); a newer session
                         // reset the counters, and a closed one shows nothing.
                         const isTickCurrent = () =>
                             !disarmed && isPollOwned() && this.pc === pc && !disarmed && isPollOwned();
+                        const getStats = pc.getStats;
+                        if (!isTickCurrent()) return;
+                        const stats = await getStats.call(pc);
                         if (!isTickCurrent()) return;
                         let bytesReceived = 0;
                         let hasBytesReceived = false;
