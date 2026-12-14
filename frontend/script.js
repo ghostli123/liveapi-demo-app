@@ -3222,7 +3222,9 @@ function handleReceiveResponse(messageResponse) {
     try {
         messageType = messageResponse.type;
     } catch (error) {
-        console.error("Failed to read message response type:", error);
+        if (isSameSession()) {
+            console.error("Failed to read message response type:", error);
+        }
         return;
     }
     if (!isSameSession()) return;
@@ -3295,7 +3297,9 @@ function handleReceiveResponse(messageResponse) {
                         playAudioChunk.call(audioOutput, audioData);
                     }
                 } catch (error) {
-                    console.error("Failed to play audio chunk:", error);
+                    if (isSameSession()) {
+                        console.error("Failed to play audio chunk:", error);
+                    }
                 }
             }
             break;
@@ -3323,7 +3327,9 @@ function handleReceiveResponse(messageResponse) {
                         );
                     }
                 } catch (error) {
-                    console.error("Failed to play video chunk:", error);
+                    if (isSameSession()) {
+                        console.error("Failed to play video chunk:", error);
+                    }
                 }
             }
             break;
@@ -3357,7 +3363,9 @@ function handleReceiveResponse(messageResponse) {
                 try {
                     enableResumption.checked = true;
                 } catch (error) {
-                    console.error("Failed to enable resumption checkbox:", error);
+                    if (isSameSession()) {
+                        console.error("Failed to enable resumption checkbox:", error);
+                    }
                 }
                 if (!isSameSession()) break;
             }
@@ -3368,7 +3376,9 @@ function handleReceiveResponse(messageResponse) {
                 try {
                     resumptionHandle.value = handle;
                 } catch (error) {
-                    console.error("Failed to store resumption handle:", error);
+                    if (isSameSession()) {
+                        console.error("Failed to store resumption handle:", error);
+                    }
                 }
             }
             break;
@@ -3385,7 +3395,9 @@ function handleReceiveResponse(messageResponse) {
                     action = goAwayAction.call(api);
                 }
             } catch (error) {
-                console.error("Failed to determine GoAway action:", error);
+                if (isSameSession()) {
+                    console.error("Failed to determine GoAway action:", error);
+                }
             }
             if (!isSameSession()) break;
             switch (action) {
@@ -3539,7 +3551,9 @@ function handleReceiveResponse(messageResponse) {
             const calls = readProp(messageResponse, "data");
             if (!isFcSession()) break;
             handleFunctionCallRequest(calls).catch((error) => {
-                console.error("Failed to handle function call request:", error);
+                if (isFcSession()) {
+                    console.error("Failed to handle function call request:", error);
+                }
             });
             break;
         }
@@ -4062,22 +4076,27 @@ async function handleSessionResumptionReconnect() {
         resumptionHandle = api.latestResumptionHandle;
         if (!isSessionUnended()) return;
     } catch (error) {
-        console.error("Session resumption setup failed:", error);
         if (!isSessionUnended()) return;
+        console.error("Session resumption setup failed:", error);
         const modalOpenBeforeError = modalOpenAttemptCount;
         const dialogGenBeforeError = showModalGeneration;
         const message = `Could not resume the session: ${errorReason(error)}`;
         if (isSessionUnended()) {
+            let callbackRunning = false;
             try {
                 const onErrorMessage = api.onErrorMessage;
                 if (isSessionUnended() && typeof onErrorMessage === "function") {
+                    callbackRunning = true;
                     const result = /** @type {unknown} */ (onErrorMessage.call(api, message));
+                    callbackRunning = false;
                     attachOwnedRejectionHandler(result, isSessionUnended, (callbackError) => {
                         console.error("Session resumption error callback rejected:", callbackError);
                     });
                 }
             } catch (callbackError) {
-                console.error("Session resumption error callback failed:", callbackError);
+                if (callbackRunning || isSessionUnended()) {
+                    console.error("Session resumption error callback failed:", callbackError);
+                }
             }
             reportResumeFailure(message, modalOpenBeforeError, dialogGenBeforeError);
         }
@@ -4091,8 +4110,9 @@ async function handleSessionResumptionReconnect() {
         // non-function/throwing onErrorMessage, custom resume(), or a pre-try
         // throw), end the session and report the failure so the UI never
         // sticks in "connecting".
-        console.error("Session resumption failed: ", error);
         if (isSessionUnended()) {
+            console.error("Session resumption failed: ", error);
+            if (!isSessionUnended()) return;
             const modalOpenBeforeError = modalOpenAttemptCount;
             const dialogGenBeforeError = showModalGeneration;
             const message = `Could not resume the session: ${errorReason(error)}`;
@@ -4159,6 +4179,7 @@ function cancelFunctionCalls(ids) {
         try {
             id = ids[i];
         } catch (error) {
+            if (!isSameSession()) return;
             console.error("Skipping malformed function call cancellation ID:", error);
             if (!isSameSession()) return;
             continue;
@@ -4187,6 +4208,7 @@ function cancelFunctionCalls(ids) {
                     abort.call(controller, "cancelled");
                 }
             } catch (error) {
+                if (!isSameSession()) return;
                 console.error(`Failed to cancel function call "${id}":`, error);
             }
             if (!isSameSession()) return;
@@ -5052,28 +5074,30 @@ let userMessageGeneration = 0;
 
 function newUserMessage() {
     const msgGen = ++userMessageGeneration;
-    const modalOpenAtStart = modalOpenAttemptCount;
-    const dialogGenAtStart = showModalGeneration;
-    const textMessage = AppUI.getControl("text-message");
-    if (!textMessage || userMessageGeneration !== msgGen) return;
-
-    let rawValue;
-    try {
-        rawValue = textMessage.value;
-    } catch (error) {
-        console.error("Failed to read message input:", error);
-        return;
-    }
-    if (userMessageGeneration !== msgGen) return;
-    const val = typeof rawValue === "string" ? rawValue : "";
-    if (val.trim() === "") return;
-
     const sessionAtStart = endSessionCount;
     const resumeAtStart = resumeAttempt;
     const isSameSession = () =>
         userMessageGeneration === msgGen &&
         endSessionCount === sessionAtStart &&
         resumeAttempt === resumeAtStart;
+    const modalOpenAtStart = modalOpenAttemptCount;
+    const dialogGenAtStart = showModalGeneration;
+    const textMessage = AppUI.getControl("text-message");
+    if (!textMessage || !isSameSession()) return;
+
+    let rawValue;
+    try {
+        rawValue = textMessage.value;
+    } catch (error) {
+        if (isSameSession()) {
+            console.error("Failed to read message input:", error);
+        }
+        return;
+    }
+    if (!isSameSession()) return;
+    const val = typeof rawValue === "string" ? rawValue : "";
+    if (val.trim() === "") return;
+
     const api = /** @type {GeminiLiveAPI | null | undefined} */ (readProp(AppState, "geminiLiveApi"));
     if (!isSameSession()) return;
     let sent = false;
@@ -5085,8 +5109,8 @@ function newUserMessage() {
                 sent = !!sendTextMessage.call(api, val);
             }
         } catch (error) {
-            console.error("Failed to send text message:", error);
             if (isSameSession()) {
+                console.error("Failed to send text message:", error);
                 const reason = errorReason(error);
                 if (
                     isSameSession() &&
@@ -5124,7 +5148,9 @@ function newUserMessage() {
     try {
         textMessage.value = "";
     } catch (error) {
-        console.error("Failed to clear message input:", error);
+        if (isSameSession()) {
+            console.error("Failed to clear message input:", error);
+        }
     }
 }
 

@@ -50586,3 +50586,388 @@ test("syncTransportForEnvironment(), setMediaButtonsEnabled(), and runCleanupSte
         assert.deepEqual(errors, [], "superseded clearOwnedAppStateField setter must suppress stale error");
     }
 });
+
+test("newUserMessage() and handleReceiveResponse() suppress stale catch logs on session/generation supersession", async () => {
+    // 1. newUserMessage(): superseded value read, sendTextMessage, and value clear suppress stale logs,
+    //    while non-superseded throws still log.
+    {
+        const errors = [];
+        const { context, element } = loadApp({
+            console: { log() {}, warn() {}, error: (...a) => errors.push(a.join(" ")) },
+        });
+        const input = element("text-message");
+
+        // 1a. Re-entrant newUserMessage() inside textMessage.value getter suppresses stale read error.
+        let nested = false;
+        Object.defineProperty(input, "value", {
+            configurable: true,
+            get() {
+                if (!nested) {
+                    nested = true;
+                    context.newUserMessage();
+                    throw new Error("superseded read boom");
+                }
+                return "";
+            },
+        });
+        context.newUserMessage();
+        assert.equal(nested, true);
+        assert.deepEqual(errors, [], "superseded value getter must not log");
+
+        // Non-superseded value getter throw still logs.
+        Object.defineProperty(input, "value", {
+            configurable: true,
+            get() {
+                throw new Error("owned read boom");
+            },
+        });
+        context.newUserMessage();
+        assert.equal(errors.length, 1);
+        assert.match(errors[0], /Failed to read message input:/);
+        errors.length = 0;
+
+        // 1b. sendTextMessage() ending the session before throwing suppresses stale send log and modal.
+        Object.defineProperty(input, "value", { configurable: true, writable: true, value: "hello" });
+        const modals = [];
+        context.AppUI.showModal = (msg) => modals.push(msg);
+        context.AppState.geminiLiveApi = {
+            sendTextMessage() {
+                context.endSession();
+                throw new Error("superseded send boom");
+            },
+        };
+        context.newUserMessage();
+        assert.deepEqual(errors, [], "superseded sendTextMessage must not log");
+        assert.deepEqual(modals, [], "superseded sendTextMessage must not open modal");
+
+        // Non-superseded sendTextMessage throw still logs and shows modal.
+        context.AppState.geminiLiveApi = {
+            sendTextMessage() {
+                throw new Error("owned send boom");
+            },
+        };
+        context.newUserMessage();
+        assert.equal(errors.length, 1);
+        assert.match(errors[0], /Failed to send text message:/);
+        assert.equal(modals.length, 1);
+        errors.length = 0;
+
+        // 1c. textMessage.value = "" ending the session before throwing suppresses stale clear log.
+        Object.defineProperty(input, "value", {
+            configurable: true,
+            get: () => "hi",
+            set() {
+                context.endSession();
+                throw new Error("superseded clear boom");
+            },
+        });
+        context.AppState.geminiLiveApi = { sendTextMessage: () => true };
+        context.newUserMessage();
+        assert.deepEqual(errors, [], "superseded value clear must not log");
+
+        // Non-superseded value clear throw still logs.
+        Object.defineProperty(input, "value", {
+            configurable: true,
+            get: () => "hi",
+            set() {
+                throw new Error("owned clear boom");
+            },
+        });
+        context.newUserMessage();
+        assert.equal(errors.length, 1);
+        assert.match(errors[0], /Failed to clear message input:/);
+    }
+
+    // 2. handleReceiveResponse(): superseded type, AUDIO, VIDEO, RESUMPTION, GO_AWAY, and FUNCTION_CALL
+    //    catches suppress stale logs while non-superseded throws still log.
+    {
+        const errors = [];
+        const { context, element } = loadApp({
+            console: { log() {}, warn() {}, error: (...a) => errors.push(a.join(" ")) },
+        });
+
+        // 2a. messageResponse.type getter.
+        const badTypeSuperseded = {};
+        Object.defineProperty(badTypeSuperseded, "type", {
+            get() {
+                context.endSession();
+                throw new Error("superseded type boom");
+            },
+        });
+        context.handleReceiveResponse(badTypeSuperseded);
+        assert.deepEqual(errors, [], "superseded type getter must not log");
+
+        const badTypeOwned = {};
+        Object.defineProperty(badTypeOwned, "type", {
+            get() {
+                throw new Error("owned type boom");
+            },
+        });
+        context.handleReceiveResponse(badTypeOwned);
+        assert.equal(errors.length, 1);
+        assert.match(errors[0], /Failed to read message response type:/);
+        errors.length = 0;
+
+        // 2b. AUDIO playAudioChunk.
+        context.AppState.geminiLiveApi = { transportMode: "websocket" };
+        context.AppState.liveAudioOutputManager = {
+            playAudioChunk() {
+                context.endSession();
+                throw new Error("superseded audio boom");
+            },
+        };
+        context.handleReceiveResponse({ type: "AUDIO", data: "AAAA" });
+        assert.deepEqual(errors, [], "superseded AUDIO catch must not log");
+
+        context.AppState.geminiLiveApi = { transportMode: "websocket" };
+        context.AppState.liveAudioOutputManager = {
+            playAudioChunk() {
+                throw new Error("owned audio boom");
+            },
+        };
+        context.handleReceiveResponse({ type: "AUDIO", data: "AAAA" });
+        assert.equal(errors.length, 1);
+        assert.match(errors[0], /Failed to play audio chunk:/);
+        errors.length = 0;
+
+        // 2c. VIDEO playVideoChunk.
+        context.AppState.geminiLiveApi = { transportMode: "websocket" };
+        context.AppState.liveVideoOutputManager = {
+            playVideoChunk() {
+                context.endSession();
+                throw new Error("superseded video boom");
+            },
+        };
+        context.handleReceiveResponse({ type: "VIDEO", data: "AAAA", mimeType: "image/jpeg" });
+        assert.deepEqual(errors, [], "superseded VIDEO catch must not log");
+
+        context.AppState.geminiLiveApi = { transportMode: "websocket" };
+        context.AppState.liveVideoOutputManager = {
+            playVideoChunk() {
+                throw new Error("owned video boom");
+            },
+        };
+        context.handleReceiveResponse({ type: "VIDEO", data: "AAAA", mimeType: "image/jpeg" });
+        assert.equal(errors.length, 1);
+        assert.match(errors[0], /Failed to play video chunk:/);
+        errors.length = 0;
+
+        // 2d. RESUMPTION checkbox and handle setters.
+        const resumption = element("resumption");
+        const handle = element("handle");
+        Object.defineProperty(resumption, "checked", {
+            configurable: true,
+            set() {
+                context.endSession();
+                throw new Error("superseded checked boom");
+            },
+        });
+        context.handleReceiveResponse({ type: "RESUMPTION", data: "h1" });
+        assert.deepEqual(errors, [], "superseded RESUMPTION checked setter must not log");
+
+        Object.defineProperty(resumption, "checked", {
+            configurable: true,
+            set() {
+                throw new Error("owned checked boom");
+            },
+        });
+        Object.defineProperty(handle, "value", {
+            configurable: true,
+            set() {
+                context.endSession();
+                throw new Error("superseded handle boom");
+            },
+        });
+        context.handleReceiveResponse({ type: "RESUMPTION", data: "h2" });
+        assert.equal(errors.length, 1);
+        assert.match(errors[0], /Failed to enable resumption checkbox:/);
+        errors.length = 0;
+
+        Object.defineProperty(resumption, "checked", { configurable: true, writable: true, value: false });
+        Object.defineProperty(handle, "value", {
+            configurable: true,
+            set() {
+                throw new Error("owned handle boom");
+            },
+        });
+        context.handleReceiveResponse({ type: "RESUMPTION", data: "h3" });
+        assert.equal(errors.length, 1);
+        assert.match(errors[0], /Failed to store resumption handle:/);
+        errors.length = 0;
+
+        // 2e. GO_AWAY goAwayAction.
+        context.AppState.geminiLiveApi = {
+            goAwayAction() {
+                context.endSession();
+                throw new Error("superseded goAway boom");
+            },
+        };
+        context.handleReceiveResponse({ type: "GO_AWAY", data: "5s" });
+        assert.deepEqual(errors, [], "superseded GO_AWAY catch must not log");
+
+        context.AppState.geminiLiveApi = {
+            goAwayAction() {
+                throw new Error("owned goAway boom");
+            },
+        };
+        context.handleReceiveResponse({ type: "GO_AWAY", data: "5s" });
+        assert.equal(errors.length, 1);
+        assert.match(errors[0], /Failed to determine GoAway action:/);
+        errors.length = 0;
+
+        // 2f. FUNCTION_CALL rejection after session end suppresses the handleReceiveResponse .catch log.
+        const fcApp = loadFunctionCalls();
+        const origSet = fcApp.context.pendingFunctionCalls.set.bind(fcApp.context.pendingFunctionCalls);
+        fcApp.context.pendingFunctionCalls.set = () => {
+            fcApp.context.endSession();
+            throw new Error("superseded fc tracking boom");
+        };
+        try {
+            fcApp.context.handleReceiveResponse({
+                type: "FUNCTION_CALL",
+                data: [{ id: "c1", name: "fn", args: {} }],
+            });
+            await settle();
+        } finally {
+            fcApp.context.pendingFunctionCalls.set = origSet;
+        }
+        assert.deepEqual(fcApp.errors, [], "superseded FUNCTION_CALL rejection must not log");
+    }
+});
+
+test("handleSessionResumptionReconnect() and cancelFunctionCalls() suppress stale catch logs on session supersession", async () => {
+    // 1. handleSessionResumptionReconnect(): superseded setup catch, onErrorMessage getter/then catch,
+    //    and resumeFn catch suppress stale logs while owned failures and invoked-callback throws still log.
+    {
+        const app = loadFunctionCalls();
+        const api1 = {
+            get resume() {
+                app.context.endSession();
+                throw new Error("superseded resume getter");
+            },
+        };
+        app.context.AppState.geminiLiveApi = api1;
+        await app.context.handleSessionResumptionReconnect();
+        assert.deepEqual(app.errors, [], "superseded setup catch must not log");
+
+        // Superseded api.onErrorMessage getter during setup failure suppresses callback error log
+        // (while still logging the owned setup failure itself).
+        const app2 = loadFunctionCalls();
+        app2.api.resume = null;
+        Object.defineProperty(app2.api, "onErrorMessage", {
+            configurable: true,
+            get() {
+                app2.context.endSession();
+                throw new Error("superseded onErrorMessage getter");
+            },
+        });
+        await app2.context.handleSessionResumptionReconnect();
+        assert.equal(app2.errors.length, 1);
+        assert.match(app2.errors[0], /Session resumption setup failed:/);
+
+        // Superseded result.then getter after onErrorMessage returns suppresses callback error log.
+        const app3 = loadFunctionCalls();
+        app3.api.resume = null;
+        app3.api.onErrorMessage = () => {
+            const thenable = {};
+            Object.defineProperty(thenable, "then", {
+                configurable: true,
+                get() {
+                    app3.context.endSession();
+                    throw new Error("superseded then getter");
+                },
+            });
+            return thenable;
+        };
+        await app3.context.handleSessionResumptionReconnect();
+        assert.equal(app3.errors.length, 1);
+        assert.match(app3.errors[0], /Session resumption setup failed:/);
+
+        // Superseded await resumeFn rejection suppresses stale "Session resumption failed:" log.
+        const app4 = loadFunctionCalls();
+        app4.api.latestResumptionHandle = "h4";
+        app4.api.resume = async () => {
+            app4.context.endSession();
+            throw new Error("superseded resume rejection");
+        };
+        await app4.context.handleSessionResumptionReconnect();
+        assert.deepEqual(app4.errors, [], "superseded resume rejection must not log");
+
+        // Owned await resumeFn rejection (session still unended) still logs and reports failure.
+        const app5 = loadFunctionCalls();
+        app5.api.latestResumptionHandle = "h5";
+        app5.api.resume = async () => {
+            throw new Error("owned resume rejection");
+        };
+        await app5.context.handleSessionResumptionReconnect();
+        assert.equal(app5.errors.length, 1);
+        assert.match(app5.errors[0], /Session resumption failed:/);
+        assert.match(app5.element("dialogMessage").textContent, /Could not resume the session: owned resume rejection/);
+    }
+
+    // 2. cancelFunctionCalls(): superseded ID getter and controller.abort catches suppress stale logs,
+    //    while non-superseded throws still log.
+    {
+        const errors = [];
+        const { context } = loadApp({
+            console: { log() {}, warn() {}, error: (...a) => errors.push(a.join(" ")) },
+        });
+
+        const supersededIds = [];
+        Object.defineProperty(supersededIds, "0", {
+            get() {
+                context.endSession();
+                throw new Error("superseded id getter");
+            },
+        });
+        supersededIds.length = 1;
+        context.cancelFunctionCalls(supersededIds);
+        assert.deepEqual(errors, [], "superseded ID getter must not log");
+
+        const ownedIds = [];
+        Object.defineProperty(ownedIds, "0", {
+            get() {
+                throw new Error("owned id getter");
+            },
+        });
+        ownedIds.length = 1;
+        context.cancelFunctionCalls(ownedIds);
+        assert.equal(errors.length, 1);
+        assert.match(errors[0], /Skipping malformed function call cancellation ID:/);
+        errors.length = 0;
+
+        context.pendingFunctionCalls.set(
+            "c1",
+            new Set([
+                {
+                    cancelled: false,
+                    controller: {
+                        abort() {
+                            context.endSession();
+                            throw new Error("superseded abort boom");
+                        },
+                    },
+                },
+            ])
+        );
+        context.cancelFunctionCalls(["c1"]);
+        assert.deepEqual(errors, [], "superseded controller.abort must not log");
+
+        context.pendingFunctionCalls.set(
+            "c2",
+            new Set([
+                {
+                    cancelled: false,
+                    controller: {
+                        abort() {
+                            throw new Error("owned abort boom");
+                        },
+                    },
+                },
+            ])
+        );
+        context.cancelFunctionCalls(["c2"]);
+        assert.equal(errors.length, 1);
+        assert.match(errors[0], /Failed to cancel function call "c2":/);
+    }
+});
