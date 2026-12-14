@@ -22,7 +22,13 @@ def _token(minutes_left, source="fake"):
 class GetAccessTokenTest(unittest.TestCase):
     def setUp(self):
         get_credentials._cached_token = None
+        get_credentials._preferred_source = None
+        get_credentials._demoted_sources.clear()
+        get_credentials._source_by_tag.clear()
         self.addCleanup(setattr, get_credentials, "_cached_token", None)
+        self.addCleanup(setattr, get_credentials, "_preferred_source", None)
+        self.addCleanup(get_credentials._demoted_sources.clear)
+        self.addCleanup(get_credentials._source_by_tag.clear)
 
     def use_sources(self, *fetchers):
         patcher = mock.patch.object(
@@ -39,6 +45,99 @@ class GetAccessTokenTest(unittest.TestCase):
 
         self.use_sources(failing, lambda: _token(60, "gcloud"))
         self.assertEqual(get_credentials.get_access_token().source, "gcloud")
+
+    def test_prefers_last_working_source_and_falls_back_when_it_fails(self):
+        first_fail = True
+        second_fail = False
+        calls = []
+
+        def first():
+            calls.append("first")
+            if first_fail:
+                raise RuntimeError("Account restricted")
+            return _token(60, "first")
+
+        def second():
+            calls.append("second")
+            if second_fail:
+                raise RuntimeError("LOAS expired")
+            return _token(60, "second")
+
+        self.use_sources(first, second)
+
+        # Cold fetch tries sources in default order and learns that second works.
+        self.assertEqual(get_credentials.get_access_token().source, "second")
+        self.assertEqual(calls, ["first", "second"])
+
+        # Subsequent refresh tries second directly without retrying first.
+        calls.clear()
+        get_credentials._cached_token = _token(1, "second")
+        self.assertEqual(get_credentials.get_access_token().source, "second")
+        self.assertEqual(calls, ["second"])
+
+        # If the preferred source later fails, fall back and promote the new winner.
+        calls.clear()
+        first_fail = False
+        second_fail = True
+        get_credentials._cached_token = _token(1, "second")
+        self.assertEqual(get_credentials.get_access_token().source, "first")
+        self.assertEqual(calls, ["second", "first"])
+
+        calls.clear()
+        get_credentials._cached_token = _token(1, "first")
+        self.assertEqual(get_credentials.get_access_token().source, "first")
+        self.assertEqual(calls, ["first"])
+
+    def test_invalidate_demotes_rejected_source_so_fallback_is_tried_next(self):
+        calls = []
+
+        def gcloud():
+            calls.append("gcloud")
+            return _token(60, "gcloud")
+
+        def loas():
+            calls.append("loas")
+            return _token(60, "loas")
+
+        self.use_sources(gcloud, loas)
+
+        rejected = get_credentials.get_access_token()
+        self.assertEqual(rejected.source, "gcloud")
+        self.assertTrue(get_credentials.invalidate(rejected))
+
+        # Next fetch tries loas before retrying the rejected gcloud source.
+        calls.clear()
+        replacement = get_credentials.get_access_token()
+        self.assertEqual(replacement.source, "loas")
+        self.assertEqual(calls, ["loas"])
+
+        # Subsequent refreshes stay on loas.
+        calls.clear()
+        get_credentials._cached_token = _token(1, "loas")
+        self.assertEqual(get_credentials.get_access_token().source, "loas")
+        self.assertEqual(calls, ["loas"])
+
+    def test_invalidate_still_retries_rejected_source_if_no_other_works(self):
+        calls = []
+
+        def gcloud():
+            calls.append("gcloud")
+            return _token(60, "gcloud")
+
+        def failing():
+            calls.append("failing")
+            raise RuntimeError("not available")
+
+        self.use_sources(gcloud, failing)
+
+        first = get_credentials.get_access_token()
+        self.assertEqual(first.source, "gcloud")
+        self.assertTrue(get_credentials.invalidate(first))
+
+        calls.clear()
+        retried = get_credentials.get_access_token()
+        self.assertEqual(retried.source, "gcloud")
+        self.assertEqual(calls, ["failing", "gcloud"])
 
     def test_caches_until_near_expiry(self):
         fetch = mock.Mock(side_effect=[_token(60, "first"), _token(60, "second")])

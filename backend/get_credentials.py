@@ -13,6 +13,7 @@ expires, so opening a session doesn't cost a token fetch.
 """
 
 import asyncio
+from collections.abc import Callable
 import concurrent.futures
 import contextlib
 import contextvars
@@ -75,6 +76,16 @@ _cache_lock = threading.Lock()
 _failed_fetches = 0
 _last_failure = ""
 _adc_credentials: google.auth.credentials.Credentials | None = None
+# Last source that succeeded; tried first on future refreshes so environments
+# that rely on a fallback (e.g. LOAS helper when ADC/gcloud are restricted)
+# don't spend ~12 s retrying failing earlier sources against FETCH_TIMEOUT_S.
+_preferred_source: tuple[str, Callable[[], AccessToken]] | None = None
+# Sources whose token was rejected by upstream (invalidate()); tried after
+# other sources so a token valid only for one environment (e.g. gcloud ADC on
+# staging) falls through to another working source (e.g. LOAS) instead of
+# looping on the same rejected source.
+_demoted_sources: set[tuple[str, Callable[[], AccessToken]]] = set()
+_source_by_tag: dict[str, tuple[str, Callable[[], AccessToken]]] = {}
 
 
 def _utcnow() -> datetime.datetime:
@@ -218,9 +229,27 @@ def _timeout_error() -> str:
     return f"Timed out after {FETCH_TIMEOUT_S} s waiting for an access token"
 
 
+def _ordered_sources() -> tuple[tuple[str, Callable[[], AccessToken]], ...]:
+    """Returns _SOURCES with the last working source first and rejected ones last."""
+    with _cache_lock:
+        preferred = _preferred_source
+        demoted = set(_demoted_sources)
+    first: list[tuple[str, Callable[[], AccessToken]]] = []
+    middle: list[tuple[str, Callable[[], AccessToken]]] = []
+    last: list[tuple[str, Callable[[], AccessToken]]] = []
+    for source in _SOURCES:
+        if source in demoted:
+            last.append(source)
+        elif source == preferred:
+            first.append(source)
+        else:
+            middle.append(source)
+    return tuple(first + middle + last)
+
+
 def get_access_token() -> AccessToken:
     """Returns a cached or freshly fetched token. Blocks; call off the event loop."""
-    global _cached_token, _failed_fetches, _last_failure
+    global _cached_token, _failed_fetches, _last_failure, _preferred_source
     failed_before = _failed_fetches
     # Waiting threads would otherwise pile up behind a stuck fetch.
     if not _lock.acquire(timeout=FETCH_TIMEOUT_S):
@@ -233,7 +262,7 @@ def get_access_token() -> AccessToken:
         if _failed_fetches != failed_before:
             return _fallback_token(_last_failure)
         errors = []
-        for name, fetch in _SOURCES:
+        for name, fetch in _ordered_sources():
             try:
                 token = fetch()
             except Exception as e:  # Each source fails in its own way.
@@ -246,8 +275,12 @@ def get_access_token() -> AccessToken:
                 name,
                 token.expiry.isoformat(),
             )
+            source_entry = (name, fetch)
             with _cache_lock:
                 _cached_token = token
+                _preferred_source = source_entry
+                _demoted_sources.discard(source_entry)
+                _source_by_tag[token.source] = source_entry
             return token
         _last_failure = "No access token available. " + " | ".join(errors)
         _failed_fetches += 1
@@ -266,13 +299,20 @@ def invalidate(token: AccessToken) -> bool:
 
     For a token the upstream rejected (revoked, or the ADC account changed, or
     a source whose lifetime was assumed): kept, it would fail every session
-    until it expires. A token another caller already replaced stays replaced.
+    until it expires. Also demotes that token's source so the next fetch tries
+    any alternative source before retrying the rejected one. A token another
+    caller already replaced stays replaced.
     """
-    global _cached_token
+    global _cached_token, _preferred_source
     with _cache_lock:
         if _cached_token is None or _cached_token.token != token.token:
             return False
         _cached_token = None
+        rejected_source = _source_by_tag.get(token.source)
+        if rejected_source is not None:
+            _demoted_sources.add(rejected_source)
+            if _preferred_source == rejected_source:
+                _preferred_source = None
         return True
 
 
