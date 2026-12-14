@@ -478,6 +478,14 @@ function readMediaPerformanceNow() {
 const audioOutputCloseCounts = new WeakMap();
 
 /**
+ * Counts synthetic audioOutputCloseCounts bumps made by runAudioOutputMethod()
+ * for non-delegating `close` overrides so delegation checks only report true
+ * when LiveAudioOutputManager.prototype.close itself actually ran.
+ * @type {WeakMap<object, number>}
+ */
+const audioOutputSyntheticCloseCounts = new WeakMap();
+
+/**
  * Counts resume() runs per LiveAudioOutputManager so processorFailed(),
  * backOff(), and reportFailure() detect re-entrant resume() calls even when
  * resume() does not call close() or start a new initialization.
@@ -679,6 +687,7 @@ function isAudioOutputWorkletReleased(manager, workletNode) {
 function runAudioOutputMethod(manager, methodName, ...args) {
     const fallback = /** @type {(...a: any[]) => any} */ (LiveAudioOutputManager.prototype[methodName]);
     const beforeCloseCount = audioOutputCloseCounts.get(manager) || 0;
+    const beforeSyntheticCloseCount = audioOutputSyntheticCloseCounts.get(manager) || 0;
     const beforeResumeCount = audioOutputResumeCounts.get(manager) || 0;
     const beforeInitCount = audioOutputInitCounts.get(manager) || 0;
     const beforeCrashCount = audioOutputCrashCounts.get(manager) || 0;
@@ -686,11 +695,12 @@ function runAudioOutputMethod(manager, methodName, ...args) {
     const beforeReportCount = audioOutputReportCounts.get(manager) || 0;
     const beforeResumeContextCount = audioOutputResumeContextCounts.get(manager) || 0;
     const beforeResumeAudioContextCount = audioOutputResumeAudioContextCounts.get(manager) || 0;
-    const coreLifecycleChanged = () =>
-        (audioOutputCloseCounts.get(manager) || 0) !== beforeCloseCount ||
+    const otherCoreLifecycleChanged = () =>
         (audioOutputResumeCounts.get(manager) || 0) !== beforeResumeCount ||
         (audioOutputInitCounts.get(manager) || 0) !== beforeInitCount ||
         (audioOutputCrashCounts.get(manager) || 0) !== beforeCrashCount;
+    const coreLifecycleChanged = () =>
+        (audioOutputCloseCounts.get(manager) || 0) !== beforeCloseCount || otherCoreLifecycleChanged();
     const lifecycleChanged = () =>
         coreLifecycleChanged() ||
         ((methodName === "backOff" || methodName === "resumeContext" || methodName === "_resumeAudioContext") &&
@@ -700,6 +710,27 @@ function runAudioOutputMethod(manager, methodName, ...args) {
             (audioOutputResumeContextCounts.get(manager) || 0) !== beforeResumeContextCount) ||
         (methodName === "_resumeAudioContext" &&
             (audioOutputResumeAudioContextCounts.get(manager) || 0) !== beforeResumeAudioContextCount);
+    const delegatedToPrototype = () => {
+        if (methodName === "close") {
+            return (
+                (audioOutputCloseCounts.get(manager) || 0) - beforeCloseCount >
+                (audioOutputSyntheticCloseCounts.get(manager) || 0) - beforeSyntheticCloseCount
+            );
+        }
+        if (methodName === "resumeContext") {
+            return (audioOutputResumeContextCounts.get(manager) || 0) !== beforeResumeContextCount;
+        }
+        if (methodName === "_resumeAudioContext") {
+            return (audioOutputResumeAudioContextCounts.get(manager) || 0) !== beforeResumeAudioContextCount;
+        }
+        if (methodName === "reportFailure") {
+            return (audioOutputReportCounts.get(manager) || 0) !== beforeReportCount;
+        }
+        if (methodName === "backOff") {
+            return (audioOutputBackOffCounts.get(manager) || 0) !== beforeBackOffCount;
+        }
+        return false;
+    };
     /** @type {unknown} */
     let called = null;
     try {
@@ -710,12 +741,31 @@ function runAudioOutputMethod(manager, methodName, ...args) {
         }
         called = method;
         /** @type {(...a: any[]) => any} */ (method).apply(manager, args);
-        if (methodName === "close" && !coreLifecycleChanged()) {
-            audioOutputCloseCounts.set(manager, beforeCloseCount + 1);
+        if (methodName === "close") {
+            if (delegatedToPrototype() && !otherCoreLifecycleChanged()) {
+                return true;
+            }
+            if (otherCoreLifecycleChanged()) {
+                return false;
+            }
+            if ((audioOutputCloseCounts.get(manager) || 0) === beforeCloseCount) {
+                audioOutputCloseCounts.set(manager, beforeCloseCount + 1);
+                audioOutputSyntheticCloseCounts.set(
+                    manager,
+                    (audioOutputSyntheticCloseCounts.get(manager) || 0) + 1
+                );
+            }
+            return true;
+        }
+        if (delegatedToPrototype()) {
+            return true;
+        }
+        if (lifecycleChanged()) {
+            return false;
         }
         return true;
     } catch {
-        if (!lifecycleChanged() && called !== fallback && typeof fallback === "function") {
+        if (!lifecycleChanged() && !delegatedToPrototype() && called !== fallback && typeof fallback === "function") {
             try {
                 fallback.apply(manager, args);
                 return true;
@@ -727,10 +777,9 @@ function runAudioOutputMethod(manager, methodName, ...args) {
         return (
             methodName === "close" &&
             called !== null &&
+            delegatedToPrototype() &&
             (audioOutputCloseCounts.get(manager) || 0) === beforeCloseCount + 1 &&
-            (audioOutputResumeCounts.get(manager) || 0) === beforeResumeCount &&
-            (audioOutputInitCounts.get(manager) || 0) === beforeInitCount &&
-            (audioOutputCrashCounts.get(manager) || 0) === beforeCrashCount
+            !otherCoreLifecycleChanged()
         );
     }
 }
@@ -2471,6 +2520,15 @@ const releasedAudioInputResources = new WeakSet();
 const audioInputDisconnectCounts = new WeakMap();
 
 /**
+ * Counts synthetic audioInputDisconnectCounts bumps made by
+ * runAudioInputMethod() for non-delegating `disconnectMicrophone` overrides so
+ * delegation checks only report true when
+ * LiveAudioInputManager.prototype.disconnectMicrophone itself actually ran.
+ * @type {WeakMap<object, number>}
+ */
+const audioInputSyntheticDisconnectCounts = new WeakMap();
+
+/**
  * Counts connectMicrophone() entries per LiveAudioInputManager so stale
  * connect/ended paths detect a replacement connectMicrophone() even if
  * `disconnectMicrophone` is overridden or `this.generation` is non-writable.
@@ -2540,33 +2598,43 @@ function runAudioInputMethod(manager, methodName, options = {}) {
     const fallback = /** @type {(...a: any[]) => any} */ (LiveAudioInputManager.prototype[methodName]);
     const beforeConnectCount = audioInputConnectCounts.get(manager) || 0;
     const beforeDisconnectCount = audioInputDisconnectCounts.get(manager) || 0;
+    const beforeSyntheticDisconnectCount = audioInputSyntheticDisconnectCounts.get(manager) || 0;
     const beforeReleaseCount = audioInputReleaseConnectCounts.get(manager) || 0;
     const lifecycleChanged = () =>
         (audioInputConnectCounts.get(manager) || 0) !== beforeConnectCount ||
         (audioInputDisconnectCounts.get(manager) || 0) !== beforeDisconnectCount;
-    const methodDelegated = () =>
-        methodName === "_releaseConnectResources" &&
-        (audioInputReleaseConnectCounts.get(manager) || 0) !== beforeReleaseCount;
+    const delegatedToPrototype = () =>
+        methodName === "_releaseConnectResources"
+            ? (audioInputReleaseConnectCounts.get(manager) || 0) !== beforeReleaseCount
+            : methodName === "disconnectMicrophone" &&
+              (audioInputDisconnectCounts.get(manager) || 0) - beforeDisconnectCount >
+                  (audioInputSyntheticDisconnectCounts.get(manager) || 0) - beforeSyntheticDisconnectCount;
     /** @type {unknown} */
     let called = null;
     try {
         const method = /** @type {unknown} */ (manager[methodName]);
-        if (lifecycleChanged() || methodDelegated() || (shouldRun && !shouldRun())) return false;
+        if (lifecycleChanged() || delegatedToPrototype() || (shouldRun && !shouldRun())) return false;
         if (typeof method !== "function") {
             throw new TypeError(`${methodName} is not a function`);
         }
         called = method;
         /** @type {(...a: any[]) => any} */ (method).apply(manager, args);
-        if (
-            methodName === "disconnectMicrophone" &&
-            !lifecycleChanged() &&
-            (!shouldRun || shouldRun())
-        ) {
+        if (delegatedToPrototype()) {
+            return true;
+        }
+        if (lifecycleChanged() || (shouldRun && !shouldRun())) {
+            return false;
+        }
+        if (methodName === "disconnectMicrophone") {
             audioInputDisconnectCounts.set(manager, beforeDisconnectCount + 1);
+            audioInputSyntheticDisconnectCounts.set(
+                manager,
+                (audioInputSyntheticDisconnectCounts.get(manager) || 0) + 1
+            );
         }
         return true;
     } catch {
-        if (lifecycleChanged() || methodDelegated() || (shouldRun && !shouldRun())) return false;
+        if (lifecycleChanged() || delegatedToPrototype() || (shouldRun && !shouldRun())) return false;
         if (called !== fallback && typeof fallback === "function") {
             try {
                 fallback.apply(manager, args);
@@ -3714,6 +3782,15 @@ const stoppingMicLevelMeters = new WeakSet();
 const micLevelMeterStopCounts = new WeakMap();
 
 /**
+ * Counts synthetic micLevelMeterStopCounts bumps made by
+ * runMicLevelMeterStop() for non-delegating `stop` overrides so delegation
+ * checks only report true when MicLevelMeter.prototype.stop itself actually
+ * ran.
+ * @type {WeakMap<object, number>}
+ */
+const micLevelMeterSyntheticStopCounts = new WeakMap();
+
+/**
  * Counts start() entries per MicLevelMeter so stop() can detect re-entrant
  * start() calls across frame cancellation, context teardown, and _emitLevel(0).
  * @type {WeakMap<object, number>}
@@ -3765,11 +3842,15 @@ function runMicLevelMeterStop(meter, shouldRun = null) {
     const fallback = MicLevelMeter.prototype.stop;
     const beforeStartCount = micLevelMeterStartCounts.get(meter) || 0;
     const beforeStopCount = micLevelMeterStopCounts.get(meter) || 0;
+    const beforeSyntheticStopCount = micLevelMeterSyntheticStopCounts.get(meter) || 0;
     const beforeFrameArmCount = micLevelMeterFrameArmCounts.get(meter) || 0;
     const lifecycleChanged = () =>
         (micLevelMeterStartCounts.get(meter) || 0) !== beforeStartCount ||
         (micLevelMeterStopCounts.get(meter) || 0) !== beforeStopCount ||
         (micLevelMeterFrameArmCounts.get(meter) || 0) !== beforeFrameArmCount;
+    const delegatedToPrototype = () =>
+        (micLevelMeterStopCounts.get(meter) || 0) - beforeStopCount >
+        (micLevelMeterSyntheticStopCounts.get(meter) || 0) - beforeSyntheticStopCount;
     /** @type {unknown} */
     let called = null;
     try {
@@ -3780,16 +3861,22 @@ function runMicLevelMeterStop(meter, shouldRun = null) {
         }
         called = method;
         method.call(meter);
-        if (
-            !lifecycleChanged() &&
-            (!shouldRun || shouldRun()) &&
-            (micLevelMeterStopCounts.get(meter) || 0) === beforeStopCount
-        ) {
+        if (delegatedToPrototype()) {
+            return true;
+        }
+        if (lifecycleChanged() || (shouldRun && !shouldRun())) {
+            return false;
+        }
+        if ((micLevelMeterStopCounts.get(meter) || 0) === beforeStopCount) {
             micLevelMeterStopCounts.set(meter, beforeStopCount + 1);
+            micLevelMeterSyntheticStopCounts.set(
+                meter,
+                (micLevelMeterSyntheticStopCounts.get(meter) || 0) + 1
+            );
         }
         return true;
     } catch {
-        if (lifecycleChanged() || (shouldRun && !shouldRun())) return false;
+        if (lifecycleChanged() || delegatedToPrototype() || (shouldRun && !shouldRun())) return false;
         if (called !== fallback && typeof fallback === "function") {
             try {
                 fallback.call(meter);
@@ -4277,6 +4364,14 @@ const activeFrameSourceDetaches = [];
 const frameSourceDetachCounts = new WeakMap();
 
 /**
+ * Counts synthetic frameSourceDetachCounts bumps made for non-delegating
+ * `_detach` overrides so delegation checks only report true when
+ * LiveFrameSource.prototype._detach itself actually ran.
+ * @type {WeakMap<object, number>}
+ */
+const frameSourceSyntheticDetachCounts = new WeakMap();
+
+/**
  * Counts _attach() runs per LiveFrameSource so an outer _attach() or
  * startSendingFrames() detects synchronous replacement by a newer _attach().
  * @type {WeakMap<object, number>}
@@ -4512,6 +4607,10 @@ function runFrameSourceDetach(source, outcome = null, shouldRun = null) {
     if (shouldRun && !shouldRun()) return false;
     const fallback = LiveFrameSource.prototype._detach;
     const beforeDetachCount = frameSourceDetachCounts.get(source) || 0;
+    const beforeSyntheticDetachCount = frameSourceSyntheticDetachCounts.get(source) || 0;
+    const delegatedToPrototype = () =>
+        (frameSourceDetachCounts.get(source) || 0) - beforeDetachCount >
+        (frameSourceSyntheticDetachCounts.get(source) || 0) - beforeSyntheticDetachCount;
     /** @type {unknown} */
     let called = null;
     const record = outcome ? { source, outcome } : null;
@@ -4521,18 +4620,28 @@ function runFrameSourceDetach(source, outcome = null, shouldRun = null) {
     try {
         try {
             const method = /** @type {any} */ (source)._detach;
-            if (shouldRun && !shouldRun()) return false;
+            if (delegatedToPrototype() || (shouldRun && !shouldRun())) return false;
             if (typeof method !== "function") {
                 throw new TypeError("_detach is not a function");
             }
             called = method;
             method.call(source);
-            if ((!shouldRun || shouldRun()) && (frameSourceDetachCounts.get(source) || 0) === beforeDetachCount) {
+            if (delegatedToPrototype()) {
+                return true;
+            }
+            if (shouldRun && !shouldRun()) {
+                return false;
+            }
+            if ((frameSourceDetachCounts.get(source) || 0) === beforeDetachCount) {
                 frameSourceDetachCounts.set(source, beforeDetachCount + 1);
+                frameSourceSyntheticDetachCounts.set(
+                    source,
+                    (frameSourceSyntheticDetachCounts.get(source) || 0) + 1
+                );
             }
             return true;
         } catch {
-            if (shouldRun && !shouldRun()) return false;
+            if (delegatedToPrototype() || (shouldRun && !shouldRun())) return false;
             if (called !== fallback && typeof fallback === "function") {
                 try {
                     fallback.call(source);
@@ -5293,6 +5402,10 @@ class LiveScreenManager extends LiveFrameSource {
         // if an override throws, without leaking the newly picked stream.
         const fallbackDetach = LiveFrameSource.prototype._detach;
         const beforeDetachCount = frameSourceDetachCounts.get(this) || 0;
+        const beforeSyntheticDetachCount = frameSourceSyntheticDetachCounts.get(this) || 0;
+        const delegatedDetachToPrototype = () =>
+            (frameSourceDetachCounts.get(this) || 0) - beforeDetachCount >
+            (frameSourceSyntheticDetachCounts.get(this) || 0) - beforeSyntheticDetachCount;
         /** @type {unknown} */
         let calledDetach = null;
         try {
@@ -5308,11 +5421,15 @@ class LiveScreenManager extends LiveFrameSource {
             detach.call(this);
             if (!isSupersededByLifecycle() && (frameSourceDetachCounts.get(this) || 0) === beforeDetachCount) {
                 frameSourceDetachCounts.set(this, beforeDetachCount + 1);
+                frameSourceSyntheticDetachCounts.set(
+                    this,
+                    (frameSourceSyntheticDetachCounts.get(this) || 0) + 1
+                );
             }
         } catch (error) {
             if (
                 !isSupersededByLifecycle() &&
-                (frameSourceDetachCounts.get(this) || 0) === beforeDetachCount &&
+                !delegatedDetachToPrototype() &&
                 calledDetach !== fallbackDetach &&
                 typeof fallbackDetach === "function"
             ) {

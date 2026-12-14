@@ -25763,11 +25763,7 @@ test("prepare(), openPreparedWebSocket(), _startIdleTimerForSession(), connect()
                 throw new Error(`${hookName} boom`);
             }
         };
-        if (hookName === "_teardownSessionQuietly") {
-            assert.equal(await api.prepare(), false, "prepare(_teardownSessionQuietly): superseded returns false");
-        } else {
-            await assert.rejects(() => api.prepare(), /init fail/);
-        }
+        assert.equal(await api.prepare(), false, `prepare(${hookName}): superseded returns false`);
         assert.equal(reentered, true, `prepare(${hookName}): reentered`);
         assert.equal(sockets.length, 1, `prepare(${hookName}): replacement created`);
         assert.equal(sockets[0].closed, false, `prepare(${hookName}): replacement open`);
@@ -29633,5 +29629,195 @@ test("_startIdleTimerForSession() reports throwing custom startIdleTimer overrid
         assert.equal(sockets.length, 1, "own socket control: created own socket");
         assert.equal(sockets[0].closeCalls.length, 1, "own socket control: teardown closed own socket");
         assert.deepEqual(abandoned, [], "own socket control: skips redundant abandonSession");
+    }
+});
+
+test("runGeminiTeardownMethodIf() and runGeminiErrorTeardownAndReport() distinguish real prototype delegation from superseded non-delegating overrides", async () => {
+    const baseGlobals = () => ({
+        AbortController,
+        performance: { now: () => 1000 },
+        setTimeout: () => 1,
+        clearTimeout: () => {},
+        setInterval: () => 2,
+        clearInterval: () => {},
+        document: { getElementById: () => null },
+        console: { log() {}, warn() {}, error() {} },
+    });
+
+    // 1. runGeminiTeardownMethodIf(): non-throwing non-delegating override that flips shouldRun()
+    //    false returns false and skips synthetic counter bumps, while delegating to prototype returns true.
+    {
+        const { GeminiLiveAPI, runGeminiTeardownMethodIf } = loadScript(
+            "gemini-live-api.js",
+            ["GeminiLiveAPI", "runGeminiTeardownMethodIf"],
+            baseGlobals()
+        );
+        const api = new GeminiLiveAPI("ws://localhost:18731/ws", "/api/control", "/api/post_endpoint");
+        let owned = true;
+        api.clearIdleTimer = () => {
+            owned = false;
+        };
+        assert.equal(
+            runGeminiTeardownMethodIf(api, "clearIdleTimer", () => owned),
+            false,
+            "non-delegating override flipping shouldRun() false returns false"
+        );
+
+        let owned2 = true;
+        api.clearIdleTimer = function () {
+            GeminiLiveAPI.prototype.clearIdleTimer.call(this);
+            owned2 = false;
+        };
+        assert.equal(
+            runGeminiTeardownMethodIf(api, "clearIdleTimer", () => owned2),
+            true,
+            "delegating override returns true even if shouldRun() flips false afterwards"
+        );
+    }
+
+    // 2. Shared counter map synthetic vs real delegation: a nested synthetic bump on
+    //    _teardownSessionQuietly does not fool an outer throwing _teardownSession override into
+    //    skipping prototype._teardownSession fallback.
+    {
+        const { GeminiLiveAPI, runGeminiTeardownMethodIf } = loadScript(
+            "gemini-live-api.js",
+            ["GeminiLiveAPI", "runGeminiTeardownMethodIf"],
+            baseGlobals()
+        );
+        const origProto = GeminiLiveAPI.prototype._teardownSession;
+        let protoCalls = 0;
+        GeminiLiveAPI.prototype._teardownSession = function (...args) {
+            protoCalls++;
+            return origProto.apply(this, args);
+        };
+        const api = new GeminiLiveAPI("ws://localhost:18731/ws", "/api/control", "/api/post_endpoint");
+        api._teardownSessionQuietly = () => {};
+        api._teardownSession = function () {
+            // Triggers a synthetic sessionTeardownCounts bump without running prototype._teardownSession.
+            runGeminiTeardownMethodIf(this, "_teardownSessionQuietly", null);
+            throw new Error("after nested synthetic bump");
+        };
+        const res = runGeminiTeardownMethodIf(api, "_teardownSession", null);
+        assert.equal(res, true, "fallback prototype._teardownSession runs after synthetic-only bump");
+        assert.equal(protoCalls, 1, "prototype._teardownSession called exactly once");
+    }
+
+    // 3. runGeminiErrorTeardownAndReport(): returns false when _reportError getter or non-delegating
+    //    override supersedes the session without reporting, and returns true when delegating to
+    //    prototype._reportError before throwing.
+    {
+        const { GeminiLiveAPI, runGeminiErrorTeardownAndReport } = loadScript(
+            "gemini-live-api.js",
+            ["GeminiLiveAPI", "runGeminiErrorTeardownAndReport"],
+            baseGlobals()
+        );
+        const api1 = new GeminiLiveAPI("ws://localhost:18731/ws", "/api/control", "/api/post_endpoint");
+        let reported1 = 0;
+        api1.onErrorMessage = () => {
+            reported1++;
+        };
+        Object.defineProperty(api1, "_reportError", {
+            configurable: true,
+            get() {
+                api1.disconnect();
+                return () => {
+                    reported1++;
+                };
+            },
+        });
+        assert.equal(
+            runGeminiErrorTeardownAndReport(api1, "boom"),
+            false,
+            "returns false when _reportError getter supersedes session"
+        );
+        assert.equal(reported1, 0, "superseded _reportError getter does not invoke callback");
+
+        const api2 = new GeminiLiveAPI("ws://localhost:18731/ws", "/api/control", "/api/post_endpoint");
+        let reported2 = 0;
+        api2.onErrorMessage = () => {
+            reported2++;
+        };
+        api2._reportError = () => {
+            api2.disconnect();
+        };
+        assert.equal(
+            runGeminiErrorTeardownAndReport(api2, "boom"),
+            false,
+            "returns false when non-delegating _reportError override supersedes session"
+        );
+        assert.equal(reported2, 0, "superseded non-delegating _reportError does not invoke callback");
+
+        const api3 = new GeminiLiveAPI("ws://localhost:18731/ws", "/api/control", "/api/post_endpoint");
+        const errors3 = [];
+        api3.onErrorMessage = (msg) => errors3.push(msg);
+        api3._reportError = function (msg) {
+            GeminiLiveAPI.prototype._reportError.call(this, msg);
+            throw new Error("post-delegate throw");
+        };
+        assert.equal(
+            runGeminiErrorTeardownAndReport(api3, "real boom"),
+            true,
+            "returns true when override delegated to prototype._reportError before throwing"
+        );
+        assert.deepEqual(errors3, ["real boom"], "prototype._reportError notified once");
+    }
+
+    // 4. openPreparedWebSocket() and _startIdleTimerForSession(): when _reportError getter
+    //    supersedes the session, callers bump supersededErrorCounts instead of handledSessionErrorCounts.
+    {
+        const {
+            GeminiLiveAPI,
+            handledSessionErrorCounts,
+            supersededErrorCounts,
+        } = loadScript(
+            "gemini-live-api.js",
+            ["GeminiLiveAPI", "handledSessionErrorCounts", "supersededErrorCounts"],
+            baseGlobals()
+        );
+        const apiOpen = new GeminiLiveAPI("ws://localhost:18731/ws", "/api/control", "/api/post_endpoint");
+        apiOpen.abandonSession = () => {};
+        apiOpen.setupWebSocketToService = () => {
+            throw new Error("ws open fail");
+        };
+        let openReported = 0;
+        apiOpen.onErrorMessage = () => {
+            openReported++;
+        };
+        Object.defineProperty(apiOpen, "_reportError", {
+            configurable: true,
+            get() {
+                apiOpen.disconnect();
+                return () => {
+                    openReported++;
+                };
+            },
+        });
+        assert.throws(() => apiOpen.openPreparedWebSocket("s-open"), /ws open fail/);
+        assert.equal(openReported, 0, "openPreparedWebSocket: superseded getter skips reporting");
+        assert.equal(supersededErrorCounts.get(apiOpen) || 0, 1, "openPreparedWebSocket: bumps supersededErrorCounts");
+        assert.equal(handledSessionErrorCounts.get(apiOpen) || 0, 0, "openPreparedWebSocket: skips handledSessionErrorCounts");
+
+        const apiIdle = new GeminiLiveAPI("ws://localhost:18731/ws", "/api/control", "/api/post_endpoint");
+        apiIdle.abandonSession = () => {};
+        apiIdle.startIdleTimer = () => {
+            throw new Error("idle start fail");
+        };
+        let idleReported = 0;
+        apiIdle.onErrorMessage = () => {
+            idleReported++;
+        };
+        Object.defineProperty(apiIdle, "_reportError", {
+            configurable: true,
+            get() {
+                apiIdle.disconnect();
+                return () => {
+                    idleReported++;
+                };
+            },
+        });
+        assert.throws(() => apiIdle._startIdleTimerForSession("s-idle"), /idle start fail/);
+        assert.equal(idleReported, 0, "_startIdleTimerForSession: superseded getter skips reporting");
+        assert.equal(supersededErrorCounts.get(apiIdle) || 0, 1, "_startIdleTimerForSession: bumps supersededErrorCounts");
+        assert.equal(handledSessionErrorCounts.get(apiIdle) || 0, 0, "_startIdleTimerForSession: skips handledSessionErrorCounts");
     }
 });

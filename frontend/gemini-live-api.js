@@ -1422,6 +1422,26 @@ const GEMINI_TEARDOWN_DELEGATION_COUNTER_MAPS = {
     _setBandwidthText: bandwidthTextCounts,
 };
 
+/** @type {WeakMap<WeakMap<object, number>, WeakMap<object, number>>} */
+const GEMINI_SYNTHETIC_BY_COUNTER_MAP = new WeakMap();
+
+/**
+ * Returns the synthetic-bump WeakMap paired with a teardown counter WeakMap so
+ * `runGeminiTeardownMethodIf()` distinguishes real prototype delegation from
+ * synthetic counter bumps for non-delegating overrides.
+ * @param {WeakMap<object, number> | undefined} counterMap
+ * @returns {WeakMap<object, number> | null}
+ */
+function getSyntheticApiCounterMap(counterMap) {
+    if (!counterMap) return null;
+    let syntheticMap = GEMINI_SYNTHETIC_BY_COUNTER_MAP.get(counterMap);
+    if (!syntheticMap) {
+        syntheticMap = new WeakMap();
+        GEMINI_SYNTHETIC_BY_COUNTER_MAP.set(counterMap, syntheticMap);
+    }
+    return syntheticMap;
+}
+
 /**
  * Invokes a teardown or bandwidth helper on `instance` while `shouldRun()`
  * remains true, falling back to the prototype implementation if the property
@@ -1438,10 +1458,14 @@ function runGeminiTeardownMethodIf(instance, methodName, shouldRun, ...args) {
     if (shouldRun && !shouldRun()) return false;
     const fallback = /** @type {any} */ (GeminiLiveAPI.prototype)[methodName];
     const counterMap = GEMINI_TEARDOWN_COUNTER_MAPS[methodName];
+    const syntheticCounterMap = getSyntheticApiCounterMap(counterMap);
     const beforeCount = counterMap ? getApiCounter(counterMap, instance) : 0;
     const beforeDisconnectCount =
         methodName === "disconnect" ? getApiCounter(disconnectCounts, instance) : 0;
+    const syntheticDisconnectMap =
+        methodName === "disconnect" ? getSyntheticApiCounterMap(disconnectCounts) : null;
     const delegationCounterMap = GEMINI_TEARDOWN_DELEGATION_COUNTER_MAPS[methodName];
+    const delegationSyntheticMap = getSyntheticApiCounterMap(delegationCounterMap);
     const beforeDelegationCount =
         delegationCounterMap === counterMap
             ? beforeCount
@@ -1450,37 +1474,54 @@ function runGeminiTeardownMethodIf(instance, methodName, shouldRun, ...args) {
               : delegationCounterMap
                 ? getApiCounter(delegationCounterMap, instance)
                 : 0;
+    const beforeDelegationSyntheticCount = delegationSyntheticMap
+        ? getApiCounter(delegationSyntheticMap, instance)
+        : 0;
+    const delegatedToPrototype = () =>
+        Boolean(delegationCounterMap) &&
+        getApiCounter(/** @type {WeakMap<object, number>} */ (delegationCounterMap), instance) -
+            beforeDelegationCount >
+            (delegationSyntheticMap
+                ? getApiCounter(delegationSyntheticMap, instance) - beforeDelegationSyntheticCount
+                : 0);
     /** @type {unknown} */
     let called = null;
     try {
         const method = /** @type {any} */ (instance)[methodName];
-        if (shouldRun && !shouldRun()) return false;
+        if (delegatedToPrototype() || (shouldRun && !shouldRun())) return false;
         if (typeof method !== "function") {
             throw new TypeError(`${methodName} is not a function`);
         }
         called = method;
         const ok = method.apply(instance, args) !== false;
-        if (!shouldRun || shouldRun()) {
-            if (counterMap && getApiCounter(counterMap, instance) === beforeCount) {
-                bumpApiCounter(counterMap, instance);
+        if (delegatedToPrototype()) {
+            return ok;
+        }
+        if (shouldRun && !shouldRun()) {
+            return false;
+        }
+        if (counterMap && getApiCounter(counterMap, instance) === beforeCount) {
+            bumpApiCounter(counterMap, instance);
+            if (syntheticCounterMap) {
+                bumpApiCounter(syntheticCounterMap, instance);
             }
-            if (
-                methodName === "disconnect" &&
-                getApiCounter(disconnectCounts, instance) === beforeDisconnectCount
-            ) {
-                bumpApiCounter(disconnectCounts, instance);
+        }
+        if (
+            methodName === "disconnect" &&
+            getApiCounter(disconnectCounts, instance) === beforeDisconnectCount
+        ) {
+            bumpApiCounter(disconnectCounts, instance);
+            if (syntheticDisconnectMap) {
+                bumpApiCounter(syntheticDisconnectMap, instance);
             }
-            if (methodName === "abandonSession") {
-                markAbandonedSession(instance, args[0]);
-            }
+        }
+        if (methodName === "abandonSession") {
+            markAbandonedSession(instance, args[0]);
         }
         return ok;
     } catch {
         if (shouldRun && !shouldRun()) return false;
-        if (
-            delegationCounterMap &&
-            getApiCounter(delegationCounterMap, instance) !== beforeDelegationCount
-        ) {
+        if (delegatedToPrototype()) {
             return false;
         }
         if (called !== fallback) {
@@ -1512,7 +1553,7 @@ function runGeminiTeardownMethod(instance, methodName, ...args) {
  * @param {string | (() => string)} getErrorMessage
  * @param {{abandonConnecting?: boolean, closeWebRtc?: boolean, markClosed?: boolean} | undefined} [teardownOptions]
  * @param {{allowDisconnect?: boolean, checkIdleStart?: boolean} | undefined} [supersededOptions]
- * @returns {boolean} Whether teardown and message formatting completed without being superseded before `_reportError`.
+ * @returns {boolean} Whether teardown, message formatting, and `_reportError` ran without being superseded.
  */
 function runGeminiErrorTeardownAndReport(
     instance,
@@ -1539,7 +1580,10 @@ function runGeminiErrorTeardownAndReport(
     const errorMessage = typeof getErrorMessage === "function" ? getErrorMessage() : getErrorMessage;
     if (isSupersededAfterTeardown(instance, teardownSnap, supersededOptions)) return false;
     const teardownAfter = getApiCounter(sessionTeardownCounts, instance);
-    runGeminiTeardownMethodIf(
+    const reportBefore = getApiCounter(reportErrorCounts, instance);
+    const syntheticReportMap = getSyntheticApiCounterMap(reportErrorCounts);
+    const syntheticReportBefore = syntheticReportMap ? getApiCounter(syntheticReportMap, instance) : 0;
+    const reported = runGeminiTeardownMethodIf(
         instance,
         "_reportError",
         () =>
@@ -1547,7 +1591,10 @@ function runGeminiErrorTeardownAndReport(
             getApiCounter(sessionTeardownCounts, instance) === teardownAfter,
         errorMessage
     );
-    return true;
+    const delegatedProtoReport =
+        getApiCounter(reportErrorCounts, instance) - reportBefore >
+        (syntheticReportMap ? getApiCounter(syntheticReportMap, instance) - syntheticReportBefore : 0);
+    return reported || delegatedProtoReport;
 }
 
 /**

@@ -53940,3 +53940,219 @@ test("G3RtcWebRtcManager closes unowned pc/dataChannel in initiateSession catch,
         assert.equal(blockedCalls, 0, "onAutoplayBlocked skipped after err.name getter swapped this.pc");
     }
 });
+
+test("teardown-delegation wrappers distinguish real prototype delegation from superseded non-delegating overrides and avoid stream leaks or double fallbacks", async () => {
+    const makeVideoStream = (id) => {
+        const track = {
+            id,
+            kind: "video",
+            readyState: "live",
+            stopped: 0,
+            stop() {
+                this.stopped++;
+                this.readyState = "ended";
+            },
+            addEventListener() {},
+        };
+        return { track, getTracks: () => [track], getVideoTracks: () => [track] };
+    };
+
+    // 1. LiveFrameSource._attach() catch: non-delegating _detach() override starting a replacement
+    //    _attach() returns false from runFrameSourceDetach(), stopping the outer stream without
+    //    touching the replacement stream.
+    {
+        const { LiveFrameSource } = loadScript("live-media-manager.js", ["LiveFrameSource"], {
+            setInterval: () => 1,
+            clearInterval() {},
+            console: { log() {}, warn() {}, error() {} },
+        });
+        const fs = new LiveFrameSource(null, null);
+        const s1 = makeVideoStream("s1");
+        const s2 = makeVideoStream("s2");
+        fs._detach = () => {
+            fs._attach(s2, false);
+        };
+        fs.startSendingFrames = () => {
+            throw new Error("startSendingFrames boom");
+        };
+        assert.throws(() => fs._attach(s1, true), /startSendingFrames boom/);
+        assert.equal(s1.track.stopped, 1, "outer stream track stopped instead of leaked");
+        assert.equal(s2.track.stopped, 0, "replacement stream track preserved");
+        assert.equal(fs.stream, s2, "replacement stream remains attached");
+    }
+
+    // 2. runFrameSourceDetach(source, null, null): throwing _detach() override that already
+    //    delegated to prototype._detach() skips duplicate fallback, while a synthetic-only nested
+    //    bump still falls back to prototype._detach() once.
+    {
+        const { LiveFrameSource, runFrameSourceDetach } = loadScript(
+            "live-media-manager.js",
+            ["LiveFrameSource", "runFrameSourceDetach"],
+            { console: { log() {}, warn() {}, error() {} } }
+        );
+        const origProto = LiveFrameSource.prototype._detach;
+        let protoCalls = 0;
+        LiveFrameSource.prototype._detach = function () {
+            protoCalls++;
+            return origProto.call(this);
+        };
+        const fs1 = new LiveFrameSource(null, null);
+        fs1._detach = function () {
+            LiveFrameSource.prototype._detach.call(this);
+            throw new Error("after proto detach boom");
+        };
+        assert.equal(runFrameSourceDetach(fs1, null, null), false, "delegating-then-throwing returns false");
+        assert.equal(protoCalls, 1, "prototype._detach runs once, not twice");
+
+        protoCalls = 0;
+        const fs2 = new LiveFrameSource(null, null);
+        let nestedOnce = false;
+        fs2._detach = function () {
+            if (!nestedOnce) {
+                nestedOnce = true;
+                // Inner call performs a synthetic bump without calling prototype._detach.
+                runFrameSourceDetach(this, null, null);
+                throw new Error("after synthetic-only bump");
+            }
+        };
+        assert.equal(runFrameSourceDetach(fs2, null, null), true, "falls back after synthetic-only bump");
+        assert.equal(protoCalls, 1, "prototype._detach fallback runs once");
+    }
+
+    // 3. runAudioOutputMethod(), runAudioInputMethod(), and runMicLevelMeterStop():
+    //    non-throwing non-delegating overrides that supersede lifecycle or flip shouldRun() false
+    //    return false, while delegating overrides return true; MicLevelMeter.start() catch closes
+    //    its local AudioContext when a non-delegating stop() override supersedes without closing it.
+    {
+        const createdContexts = [];
+        const closedContexts = [];
+        let failNextRaf = true;
+        class FakeCtx {
+            constructor() {
+                this.state = "running";
+                createdContexts.push(this);
+            }
+            createMediaStreamSource() {
+                return { connect() {} };
+            }
+            createAnalyser() {
+                return { fftSize: 256, getFloatTimeDomainData() {} };
+            }
+            close() {
+                this.state = "closed";
+                closedContexts.push(this);
+                return Promise.resolve();
+            }
+            resume() {
+                return Promise.resolve();
+            }
+        }
+        const {
+            LiveAudioOutputManager,
+            LiveAudioInputManager,
+            MicLevelMeter,
+            runAudioOutputMethod,
+            runAudioInputMethod,
+            runMicLevelMeterStop,
+        } = loadScript(
+            "live-media-manager.js",
+            [
+                "LiveAudioOutputManager",
+                "LiveAudioInputManager",
+                "MicLevelMeter",
+                "runAudioOutputMethod",
+                "runAudioInputMethod",
+                "runMicLevelMeterStop",
+            ],
+            {
+                AudioContext: FakeCtx,
+                requestAnimationFrame: () => {
+                    if (failNextRaf) {
+                        failNextRaf = false;
+                        throw new Error("rAF boom");
+                    }
+                    return 42;
+                },
+                cancelAnimationFrame: () => {},
+                console: { log() {}, warn() {}, error() {} },
+            }
+        );
+
+        const out = new LiveAudioOutputManager();
+        out.close = () => {
+            out.resume();
+        };
+        assert.equal(runAudioOutputMethod(out, "close"), false, "runAudioOutputMethod(close): superseded non-delegating returns false");
+        out.backOff = () => {
+            out.resume();
+        };
+        assert.equal(runAudioOutputMethod(out, "backOff"), false, "runAudioOutputMethod(backOff): superseded non-delegating returns false");
+        out.reportFailure = () => {
+            out.close = LiveAudioOutputManager.prototype.close;
+            out.close();
+        };
+        assert.equal(runAudioOutputMethod(out, "reportFailure"), false, "runAudioOutputMethod(reportFailure): superseded non-delegating returns false");
+        assert.equal(runAudioOutputMethod(out, "close"), true, "runAudioOutputMethod(close): prototype delegation returns true");
+
+        const inp = new LiveAudioInputManager();
+        let inpOwned = true;
+        inp.disconnectMicrophone = () => {
+            inpOwned = false;
+        };
+        assert.equal(
+            runAudioInputMethod(inp, "disconnectMicrophone", { shouldRun: () => inpOwned }),
+            false,
+            "runAudioInputMethod(disconnectMicrophone): superseded non-delegating returns false"
+        );
+        let inpOwned2 = true;
+        inp.disconnectMicrophone = function () {
+            LiveAudioInputManager.prototype.disconnectMicrophone.call(this);
+            inpOwned2 = false;
+        };
+        assert.equal(
+            runAudioInputMethod(inp, "disconnectMicrophone", { shouldRun: () => inpOwned2 }),
+            true,
+            "runAudioInputMethod(disconnectMicrophone): delegating override returns true"
+        );
+
+        const meter = new MicLevelMeter(() => {});
+        let meterOwned = true;
+        meter.stop = () => {
+            meterOwned = false;
+        };
+        assert.equal(
+            runMicLevelMeterStop(meter, () => meterOwned),
+            false,
+            "runMicLevelMeterStop: superseded non-delegating returns false"
+        );
+        let meterOwned2 = true;
+        meter.stop = function () {
+            MicLevelMeter.prototype.stop.call(this);
+            meterOwned2 = false;
+        };
+        assert.equal(
+            runMicLevelMeterStop(meter, () => meterOwned2),
+            true,
+            "runMicLevelMeterStop: delegating override returns true"
+        );
+
+        // End-to-end MicLevelMeter.start() catch: non-delegating stop() override that triggers a
+        // nested start() (without closing the outer context) returns false, so start() catch closes
+        // the outer AudioContext instead of leaking it while keeping the replacement context open.
+        createdContexts.length = 0;
+        closedContexts.length = 0;
+        const meter2 = new MicLevelMeter(() => {});
+        let stopCalls = 0;
+        meter2.stop = () => {
+            stopCalls++;
+            if (stopCalls === 2) {
+                meter2.start({});
+            }
+        };
+        assert.throws(() => meter2.start({}), /rAF boom/);
+        assert.equal(createdContexts.length, 2, "outer and replacement AudioContexts created");
+        assert.equal(createdContexts[0].state, "closed", "outer AudioContext closed instead of leaked");
+        assert.equal(createdContexts[1].state, "running", "replacement AudioContext preserved");
+        assert.equal(closedContexts.length, 1, "only outer AudioContext closed");
+    }
+});
