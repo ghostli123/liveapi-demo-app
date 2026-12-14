@@ -56321,3 +56321,379 @@ test("G3RtcWebRtcManager completeSession/waitForIceGathering and LiveVideoOutput
         }
     }
 });
+
+test("LiveVideoOutputManager resetPlayer/initMediaSource/_finishRecording and G3RtcWebRtcManager completeSession gate stale catch logs", async () => {
+    const settle = () => new Promise((r) => setTimeout(r, 0));
+
+    // 1. LiveVideoOutputManager.resetPlayer(): endOfStream, video.style, and bitrate catches.
+    {
+        const b64 = Buffer.from([1, 2]).toString("base64");
+        for (const supersede of ["initMediaSource", "resetPlayer", "none"]) {
+            const warns = [];
+            let mgr;
+            let tripped = false;
+            const videoEl = {
+                style: {},
+                getAttribute: () => null,
+                pause() {},
+                removeAttribute() {},
+                load() {},
+                addEventListener() {},
+                play: () => Promise.resolve(),
+            };
+            const { LiveVideoOutputManager } = loadScript("live-media-manager.js", ["LiveVideoOutputManager"], {
+                console: { log() {}, warn: (...a) => warns.push(String(a[0])), error() {} },
+                document: { getElementById: (id) => (id === "video_player" ? videoEl : null) },
+                MediaSource: class {
+                    constructor() {
+                        this.readyState = "closed";
+                    }
+                    static isTypeSupported() {
+                        return true;
+                    }
+                    addEventListener() {}
+                },
+                URL: { createObjectURL: () => "blob:new", revokeObjectURL() {} },
+            });
+            mgr = new LiveVideoOutputManager();
+            mgr.mediaSource = {
+                get readyState() {
+                    if (!tripped) {
+                        tripped = true;
+                        if (supersede === "initMediaSource") mgr.initMediaSource();
+                        else if (supersede === "resetPlayer") mgr.resetPlayer();
+                        throw new Error("endOfStream boom");
+                    }
+                    return "closed";
+                },
+            };
+            mgr.resetPlayer();
+            if (supersede === "none") {
+                assert.deepEqual(warns, ["resetPlayer endOfStream warning:"], "active resetPlayer endOfStream warns");
+            } else {
+                assert.deepEqual(warns, [], `superseded (${supersede}) resetPlayer endOfStream suppresses warning`);
+            }
+        }
+
+        for (const site of ["style", "bitrate"]) {
+            for (const supersede of ["initMediaSource", "resetPlayer", "newFrame", "none"]) {
+                const warns = [];
+                let mgr;
+                let tripped = false;
+                const trigger = () => {
+                    if (supersede === "initMediaSource") mgr.initMediaSource();
+                    else if (supersede === "resetPlayer") mgr.resetPlayer();
+                    else if (supersede === "newFrame") mgr.playVideoChunk(b64, "image/jpeg");
+                };
+                const bitrateEl = {};
+                if (site === "bitrate") {
+                    Object.defineProperty(bitrateEl, "textContent", {
+                        configurable: true,
+                        set() {
+                            if (!tripped) {
+                                tripped = true;
+                                trigger();
+                                throw new Error("bitrate boom");
+                            }
+                        },
+                    });
+                }
+                const videoEl = {
+                    style: {},
+                    getAttribute: () => null,
+                    pause() {},
+                    removeAttribute() {},
+                    load() {},
+                    addEventListener() {},
+                    play: () => Promise.resolve(),
+                };
+                if (site === "style") {
+                    Object.defineProperty(videoEl, "style", {
+                        configurable: true,
+                        get() {
+                            if (!tripped) {
+                                tripped = true;
+                                trigger();
+                                throw new Error("style boom");
+                            }
+                            return {};
+                        },
+                    });
+                }
+                const imgEl = { style: {}, removeAttribute() {} };
+                const { LiveVideoOutputManager } = loadScript("live-media-manager.js", ["LiveVideoOutputManager"], {
+                    atob,
+                    console: { log() {}, warn: (...a) => warns.push(String(a[0])), error() {} },
+                    document: {
+                        getElementById: (id) => {
+                            if (id === "video_player") return videoEl;
+                            if (id === "recommended-video-bitrate") return bitrateEl;
+                            if (id === "avatar_frame_img") return imgEl;
+                            return null;
+                        },
+                    },
+                    MediaSource: class {
+                        constructor() {
+                            this.readyState = "closed";
+                        }
+                        static isTypeSupported() {
+                            return true;
+                        }
+                        addEventListener() {}
+                    },
+                    URL: { createObjectURL: () => "blob:new", revokeObjectURL() {} },
+                });
+                mgr = new LiveVideoOutputManager();
+                mgr.resetPlayer();
+                if (supersede === "none") {
+                    const expected =
+                        site === "style" ? "resetPlayer video style warning:" : "resetPlayer bitrate element warning:";
+                    assert.deepEqual(warns, [expected], `active resetPlayer ${site} warns`);
+                } else {
+                    assert.deepEqual(warns, [], `superseded (${supersede}) resetPlayer ${site} suppresses warning`);
+                }
+            }
+        }
+    }
+
+    // 2. LiveVideoOutputManager.initMediaSource(): sourceopen, updateend, and playVideoElement catches.
+    {
+        for (const site of ["sourceopen", "updateend", "playVideoElement"]) {
+            for (const supersede of ["resetPlayer", "initMediaSource", "failPlayback", "none"]) {
+                const warns = [];
+                let msListeners = {};
+                let sbListeners = {};
+                let playErr = site === "playVideoElement" ? new Error("autoplay") : null;
+                const videoEl = {
+                    style: {},
+                    getAttribute: () => null,
+                    pause() {},
+                    removeAttribute() {},
+                    load() {},
+                    addEventListener() {},
+                    play: () => (playErr ? Promise.reject(playErr) : Promise.resolve()),
+                };
+                class FakeMS {
+                    constructor() {
+                        this.readyState = "open";
+                    }
+                    static isTypeSupported() {
+                        return true;
+                    }
+                    addEventListener(type, fn) {
+                        msListeners[type] = fn;
+                    }
+                    addSourceBuffer() {
+                        return {
+                            updating: false,
+                            abort() {},
+                            addEventListener(type, fn) {
+                                sbListeners[type] = fn;
+                            },
+                        };
+                    }
+                    endOfStream() {}
+                }
+                const { LiveVideoOutputManager } = loadScript("live-media-manager.js", ["LiveVideoOutputManager"], {
+                    console: { log() {}, warn: (...a) => warns.push(String(a[0])), error() {} },
+                    document: { getElementById: (id) => (id === "video_player" ? videoEl : null) },
+                    MediaSource: FakeMS,
+                    URL: { createObjectURL: () => "blob:ms", revokeObjectURL() {} },
+                });
+                const mgr = new LiveVideoOutputManager();
+                mgr.initMediaSource();
+                const ms = mgr.mediaSource;
+                const trigger = () => {
+                    if (supersede === "resetPlayer") mgr.resetPlayer();
+                    else if (supersede === "initMediaSource") {
+                        playErr = null;
+                        mgr.initMediaSource();
+                    } else if (supersede === "failPlayback") {
+                        mgr.failPlayback("failed");
+                    }
+                };
+                if (site === "sourceopen") {
+                    const sourceopen = msListeners.sourceopen;
+                    Object.defineProperty(mgr, "mediaSource", {
+                        configurable: true,
+                        get() {
+                            Object.defineProperty(mgr, "mediaSource", {
+                                configurable: true,
+                                writable: true,
+                                value: ms,
+                            });
+                            trigger();
+                            throw new Error("sourceopen read boom");
+                        },
+                    });
+                    sourceopen();
+                } else if (site === "updateend") {
+                    msListeners.sourceopen();
+                    const updateend = sbListeners.updateend;
+                    mgr.processQueue = () => {
+                        trigger();
+                        throw new Error("updateend processQueue boom");
+                    };
+                    updateend();
+                } else {
+                    Object.defineProperty(mgr, "mediaSource", {
+                        configurable: true,
+                        get() {
+                            Object.defineProperty(mgr, "mediaSource", {
+                                configurable: true,
+                                writable: true,
+                                value: ms,
+                            });
+                            trigger();
+                            throw new Error("playVideoElement read boom");
+                        },
+                    });
+                    await settle();
+                }
+                if (supersede === "none") {
+                    const expected =
+                        site === "sourceopen"
+                            ? "sourceopen state check warning:"
+                            : site === "updateend"
+                              ? "updateend processQueue warning:"
+                              : "playVideoElement state check warning:";
+                    assert.deepEqual(warns, [expected], `active initMediaSource ${site} warns`);
+                } else {
+                    assert.deepEqual(warns, [], `superseded (${supersede}) initMediaSource ${site} suppresses warning`);
+                }
+            }
+        }
+    }
+
+    // 3. LiveVideoOutputManager._finishRecording(): catch gated on isFinishSuperseded().
+    {
+        for (const supersede of ["clearRecordedChunks", "resetPlayer", "initMediaSource", "reentrantFinish", "none"]) {
+            const errors = [];
+            let mgr;
+            let tripped = false;
+            const videoEl = {
+                style: {},
+                getAttribute: () => null,
+                pause() {},
+                removeAttribute() {},
+                load() {},
+                addEventListener() {},
+                play: () => Promise.resolve(),
+            };
+            const { LiveVideoOutputManager } = loadScript("live-media-manager.js", ["LiveVideoOutputManager"], {
+                console: { log() {}, warn() {}, error: (...a) => errors.push(String(a[0])) },
+                document: { getElementById: (id) => (id === "video_player" ? videoEl : null) },
+                MediaSource: class {
+                    static isTypeSupported() {
+                        return false;
+                    }
+                },
+                Blob: function () {
+                    if (!tripped) {
+                        tripped = true;
+                        if (supersede === "clearRecordedChunks") mgr.clearRecordedChunks();
+                        else if (supersede === "resetPlayer") mgr.resetPlayer();
+                        else if (supersede === "initMediaSource") mgr.initMediaSource();
+                        else if (supersede === "reentrantFinish") mgr._finishRecording();
+                        throw new Error("Blob ctor boom");
+                    }
+                    return { size: 1 };
+                },
+            });
+            mgr = new LiveVideoOutputManager();
+            mgr.recordedChunks = [new Uint8Array([1, 2, 3])];
+            const res = mgr._finishRecording();
+            assert.equal(res, null);
+            if (supersede === "none") {
+                assert.deepEqual(errors, ["Error finalizing avatar video recording:"], "active _finishRecording logs");
+            } else {
+                assert.deepEqual(errors, [], `superseded (${supersede}) _finishRecording suppresses error log`);
+            }
+        }
+    }
+
+    // 4. G3RtcWebRtcManager.completeSession(): connectionState and startStatsPolling catches.
+    {
+        for (const site of ["connectionState", "startStatsPollingGetter", "startStatsPollingCall"]) {
+            for (const supersede of ["close", "replacePc", "none"]) {
+                const warns = [];
+                let statsStopped = 0;
+                let timerCleared = 0;
+                const { G3RtcWebRtcManager } = loadScript("live-media-manager.js", ["G3RtcWebRtcManager"], {
+                    console: { log() {}, warn: (...a) => warns.push(String(a[0])), error() {} },
+                    document: { getElementById: () => null },
+                });
+                const mgr = new G3RtcWebRtcManager(null);
+                const otherPc = { close() {} };
+                const pc = {
+                    setRemoteDescription: async () => {},
+                    connectionState: "connected",
+                    close() {},
+                };
+                const trigger = () => {
+                    if (supersede === "close") mgr.close();
+                    else if (supersede === "replacePc") mgr.pc = otherPc;
+                    statsStopped = 0;
+                    timerCleared = 0;
+                };
+                if (site === "connectionState") {
+                    mgr.stopStatsPolling = () => {
+                        statsStopped++;
+                    };
+                    mgr.clearConnectTimer = () => {
+                        timerCleared++;
+                    };
+                    Object.defineProperty(pc, "connectionState", {
+                        configurable: true,
+                        get() {
+                            trigger();
+                            throw new Error("connectionState boom");
+                        },
+                    });
+                } else if (site === "startStatsPollingGetter") {
+                    Object.defineProperty(mgr, "startStatsPolling", {
+                        configurable: true,
+                        get() {
+                            trigger();
+                            throw new Error("startStatsPolling getter boom");
+                        },
+                    });
+                } else {
+                    mgr.stopStatsPolling = () => {
+                        statsStopped++;
+                    };
+                    mgr.startStatsPolling = () => {
+                        trigger();
+                        throw new Error("startStatsPolling call boom");
+                    };
+                }
+                mgr.pc = pc;
+                await mgr.completeSession("v=0\r\n");
+                if (supersede === "none") {
+                    const expected =
+                        site === "connectionState"
+                            ? "[WebRTC] Error reading connectionState:"
+                            : "[WebRTC] Could not start stats polling:";
+                    assert.deepEqual(warns, [expected], `active completeSession ${site} warns`);
+                    if (site === "connectionState") {
+                        assert.equal(statsStopped, 1, "active connectionState catch stops stats polling");
+                        assert.equal(timerCleared, 1, "active connectionState catch clears connect timer");
+                    }
+                } else {
+                    assert.deepEqual(warns, [], `superseded (${supersede}) completeSession ${site} suppresses warning`);
+                    if (site === "connectionState") {
+                        assert.equal(statsStopped, 0, "superseded connectionState catch skips stopStatsPolling");
+                        assert.equal(timerCleared, 0, "superseded connectionState catch skips clearConnectTimer");
+                    }
+                    if (site === "startStatsPollingCall" && supersede === "replacePc") {
+                        assert.equal(
+                            statsStopped,
+                            1,
+                            "startStatsPolling catch still cleans up owned stats polling when pc was replaced"
+                        );
+                    }
+                }
+            }
+        }
+    }
+});

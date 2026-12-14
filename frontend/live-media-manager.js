@@ -6483,7 +6483,9 @@ class LiveVideoOutputManager {
                         return;
                     }
                 } catch (e) {
-                    console.warn("sourceopen state check warning:", e);
+                    if (!isStreamSuperseded()) {
+                        console.warn("sourceopen state check warning:", e);
+                    }
                     return;
                 }
                 if (isStreamSuperseded()) return;
@@ -6524,7 +6526,9 @@ class LiveVideoOutputManager {
                             if (isStreamSuperseded()) return;
                             processQueue.call(this);
                         } catch (e) {
-                            console.warn("updateend processQueue warning:", e);
+                            if (!isStreamSuperseded()) {
+                                console.warn("updateend processQueue warning:", e);
+                            }
                         }
                     });
                     if (isStreamSuperseded()) return;
@@ -6648,7 +6652,9 @@ class LiveVideoOutputManager {
             try {
                 if (this.mediaSource !== mediaSource || this.playbackFailed) return;
             } catch (readErr) {
-                console.warn("playVideoElement state check warning:", readErr);
+                if (!isStreamSuperseded()) {
+                    console.warn("playVideoElement state check warning:", readErr);
+                }
                 return;
             }
             if (isStreamSuperseded()) return;
@@ -7576,6 +7582,7 @@ class LiveVideoOutputManager {
             if (isFinishSuperseded()) return null;
             return finishedRecordings;
         } catch (error) {
+            if (isFinishSuperseded()) return null;
             console.error("Error finalizing avatar video recording:", error);
             return null;
         }
@@ -7704,7 +7711,9 @@ class LiveVideoOutputManager {
                     mediaSource.endOfStream();
                 }
             } catch (e) {
-                console.warn("resetPlayer endOfStream warning:", e);
+                if (!isPlayerReplaced()) {
+                    console.warn("resetPlayer endOfStream warning:", e);
+                }
             }
         }
         if (!isFrameOrPlayerReplaced()) {
@@ -7720,7 +7729,9 @@ class LiveVideoOutputManager {
                         const style = video.style;
                         if (style && !isFrameOrPlayerReplaced()) style.display = "block";
                     } catch (e) {
-                        console.warn("resetPlayer video style warning:", e);
+                        if (!isFrameOrPlayerReplaced()) {
+                            console.warn("resetPlayer video style warning:", e);
+                        }
                     }
                 }
                 // Ending the stream doesn't stop playback: without this, the
@@ -7744,7 +7755,9 @@ class LiveVideoOutputManager {
                 try {
                     recommendedBitrateElement.textContent = "--";
                 } catch (e) {
-                    console.warn("resetPlayer bitrate element warning:", e);
+                    if (!isFrameOrPlayerReplaced()) {
+                        console.warn("resetPlayer bitrate element warning:", e);
+                    }
                 }
             }
         }
@@ -8839,8 +8852,9 @@ class G3RtcWebRtcManager {
         try {
             connectionState = pc.connectionState ?? null;
         } catch (error) {
-            console.warn("[WebRTC] Error reading connectionState:", error);
             const stillOwnedSession = () => isSessionOwned() && readTeardownField(() => this.pc) === pc && isSessionOwned();
+            if (!stillOwnedSession()) return;
+            console.warn("[WebRTC] Error reading connectionState:", error);
             if (stillOwnedSession()) {
                 stopOwnedStatsPolling();
             }
@@ -8871,6 +8885,7 @@ class G3RtcWebRtcManager {
         try {
             startStatsPolling = this.startStatsPolling;
         } catch (error) {
+            if (!isSessionOwned() || readTeardownField(() => this.pc) !== pc || !isSessionOwned()) return;
             console.warn("[WebRTC] Could not start stats polling:", error);
         }
         if (!isSessionOwned() || this.pc !== pc || !isSessionOwned()) {
@@ -8883,7 +8898,9 @@ class G3RtcWebRtcManager {
                 startStatsPolling.call(this);
             }
         } catch (error) {
-            console.warn("[WebRTC] Could not start stats polling:", error);
+            if (isSessionOwned() && readTeardownField(() => this.pc) === pc && isSessionOwned()) {
+                console.warn("[WebRTC] Could not start stats polling:", error);
+            }
         }
 
         const statsStartCountAfterStart = g3RtcStatsStartCounts.get(this) || 0;
