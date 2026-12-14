@@ -52585,3 +52585,631 @@ test("LiveVideoOutputManager.attachVideoListeners() ignores waiting/playing for 
         assert.equal(bitrateEl.textContent, "0");
     }
 });
+
+test("LiveAudioOutputManager guards port/postMessage getters, constructor lookups, processorFailed workletNode getter, and stale closeRecord registration", async () => {
+    const settle = async () => {
+        for (let i = 0; i < 6; i++) await Promise.resolve();
+    };
+
+    // 1. playAudioChunk() and clear() re-check generation, audioContext.state, and supersession after workletNode.port and port.postMessage getters.
+    for (const op of ["playAudioChunk", "clear"]) {
+        for (const hook of ["port", "postMessage"]) {
+            for (const trigger of ["generation", "contextClosed", "close"]) {
+                const posted = [];
+                let postMessageReads = 0;
+                let triggerFired = false;
+                let ctxState = "running";
+                const { LiveAudioOutputManager } = loadScript("live-media-manager.js", ["LiveAudioOutputManager"], {
+                    atob: globalThis.atob,
+                    AudioContext: class {
+                        constructor() {
+                            this.destination = {};
+                            this.audioWorklet = { addModule: async () => {} };
+                        }
+                        get state() {
+                            return ctxState;
+                        }
+                        close() {
+                            ctxState = "closed";
+                            return Promise.resolve();
+                        }
+                    },
+                    AudioWorkletNode: class {
+                        constructor() {}
+                        connect() {}
+                        disconnect() {}
+                    },
+                    performance: { now: () => 1000 },
+                    console: { log() {}, warn() {}, error() {} },
+                });
+                const ao = new LiveAudioOutputManager();
+                await ao.initializeAudioContext();
+                const fireTrigger = () => {
+                    if (triggerFired) return;
+                    triggerFired = true;
+                    if (trigger === "generation") ao.generation++;
+                    else if (trigger === "contextClosed") ctxState = "closed";
+                    else ao.close();
+                };
+                const port = {};
+                Object.defineProperty(port, "postMessage", {
+                    configurable: true,
+                    get() {
+                        postMessageReads++;
+                        if (hook === "postMessage") fireTrigger();
+                        return (msg) => posted.push(msg);
+                    },
+                });
+                Object.defineProperty(ao.workletNode, "port", {
+                    configurable: true,
+                    get() {
+                        if (hook === "port") fireTrigger();
+                        return port;
+                    },
+                });
+                if (op === "playAudioChunk") {
+                    ao.playAudioChunk(AUDIO_CHUNK);
+                } else {
+                    ao.clear();
+                }
+                await settle();
+                assert.equal(triggerFired, true, `${op}/${hook}/${trigger}: trigger ran`);
+                if (trigger === "close") {
+                    // ao.close() itself posts one "clear" before closing the context, but the stale op must not post.
+                    assert.deepEqual(posted, ["clear"], `${op}/${hook}/${trigger}: only close()'s own clear posted`);
+                    if (hook === "port") {
+                        assert.equal(postMessageReads, 1, `${op}/${hook}/${trigger}: stale op skipped port.postMessage`);
+                    }
+                } else {
+                    assert.deepEqual(posted, [], `${op}/${hook}/${trigger}: must not post stale message`);
+                    if (hook === "port") {
+                        assert.equal(postMessageReads, 0, `${op}/${hook}/${trigger}: must skip port.postMessage read`);
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. _initializeAudioContext() aborts before constructing AudioContext or AudioWorkletNode if constructor lookup supersedes.
+    {
+        let ctxConstructed = 0;
+        let ao;
+        const win = {};
+        Object.defineProperty(win, "AudioContext", {
+            configurable: true,
+            get() {
+                if (ao) ao.close();
+                return class {
+                    constructor() {
+                        ctxConstructed++;
+                        this.state = "running";
+                        this.destination = {};
+                        this.audioWorklet = { addModule: async () => {} };
+                    }
+                    close() {
+                        this.state = "closed";
+                        return Promise.resolve();
+                    }
+                };
+            },
+        });
+        const { LiveAudioOutputManager } = loadScript("live-media-manager.js", ["LiveAudioOutputManager"], {
+            window: win,
+            performance: { now: () => 1000 },
+            console: { log() {}, warn() {}, error() {} },
+        });
+        ao = new LiveAudioOutputManager();
+        await assert.rejects(() => ao.initializeAudioContext(), /superseded/i);
+        assert.equal(ctxConstructed, 0, "AudioContext ctor must not run after close() in getter");
+        assert.equal(ao.failed, null, "superseded AudioContext getter must not set backoff");
+    }
+    for (const mode of ["close", "generation", "externalClose"]) {
+        let nodeConstructed = 0;
+        let ctxCloses = 0;
+        let ao;
+        let createdCtx;
+        const win = {};
+        Object.defineProperty(win, "AudioWorkletNode", {
+            configurable: true,
+            get() {
+                if (mode === "close") ao.close();
+                else if (mode === "generation") ao.generation++;
+                else createdCtx.state = "closed";
+                return class {
+                    constructor() {
+                        nodeConstructed++;
+                        this.port = { postMessage() {} };
+                    }
+                    connect() {}
+                    disconnect() {}
+                };
+            },
+        });
+        const { LiveAudioOutputManager } = loadScript("live-media-manager.js", ["LiveAudioOutputManager"], {
+            window: win,
+            AudioContext: class {
+                constructor() {
+                    createdCtx = this;
+                    this.state = "running";
+                    this.destination = {};
+                    this.audioWorklet = { addModule: async () => {} };
+                }
+                close() {
+                    ctxCloses++;
+                    this.state = "closed";
+                    return Promise.resolve();
+                }
+            },
+            performance: { now: () => 1000 },
+            console: { log() {}, warn() {}, error() {} },
+        });
+        ao = new LiveAudioOutputManager();
+        const expectedErr = mode === "externalClose" ? /closed during initialization/i : /superseded/i;
+        await assert.rejects(() => ao.initializeAudioContext(), expectedErr);
+        assert.equal(nodeConstructed, 0, `${mode}: AudioWorkletNode ctor must not run`);
+        assert.equal(ctxCloses, mode === "externalClose" ? 0 : 1, `${mode}: audioContext close count`);
+        if (mode !== "generation") {
+            assert.equal(ao.audioContext, null, `${mode}: audioContext cleared`);
+        }
+        assert.equal(ao.failed, null, `${mode}: no backoff recorded`);
+    }
+
+    // 3. processorFailed() snapshots WeakMap counts before reading this.workletNode.
+    for (const action of ["close", "resume", "init"]) {
+        const errors = [];
+        let nodeDisconnects = 0;
+        const { LiveAudioOutputManager } = loadScript("live-media-manager.js", ["LiveAudioOutputManager"], {
+            AudioContext: class {
+                constructor() {
+                    this.state = "running";
+                    this.destination = {};
+                    this.audioWorklet = { addModule: async () => {} };
+                }
+                close() {
+                    this.state = "closed";
+                    return Promise.resolve();
+                }
+            },
+            AudioWorkletNode: class {
+                constructor() {
+                    this.port = { postMessage() {} };
+                }
+                connect() {}
+                disconnect() {}
+            },
+            performance: { now: () => 1000 },
+            console: { log() {}, warn() {}, error() {} },
+        });
+        const ao = new LiveAudioOutputManager();
+        ao.onPlayerError = (msg) => errors.push(msg);
+        const node = {
+            disconnect() {
+                nodeDisconnects++;
+            },
+            port: { postMessage() {} },
+        };
+        ao.workletNode = node;
+        let triggered = false;
+        Object.defineProperty(ao, "workletNode", {
+            configurable: true,
+            get() {
+                if (!triggered) {
+                    triggered = true;
+                    if (action === "close") ao.close();
+                    else if (action === "resume") ao.resume();
+                    else ao._initializeAudioContext();
+                }
+                return node;
+            },
+            set() {},
+        });
+        ao.processorFailed(node, new Error("boom"));
+        assert.deepEqual(errors, [], `${action}: processorFailed must not report error after getter supersession`);
+        assert.equal(nodeDisconnects, 1, `${action}: workletNode disconnected once by superseding call`);
+    }
+
+    // 4. _initializeAudioContext(staleCtx) returns rejectedSuperseded() if this.audioContext = null setter supersedes and throws,
+    //    and close() registers closeRecord before clearing fields so re-entrant close() does not double-close/double-disconnect.
+    {
+        let staleCloses = 0;
+        const { LiveAudioOutputManager } = loadScript("live-media-manager.js", ["LiveAudioOutputManager"], {
+            AudioContext: class {
+                constructor() {
+                    this.state = "running";
+                    this.destination = {};
+                    this.audioWorklet = { addModule: async () => {} };
+                }
+                close() {
+                    this.state = "closed";
+                    return Promise.resolve();
+                }
+            },
+            performance: { now: () => 1000 },
+            console: { log() {}, warn() {}, error() {} },
+        });
+        const ao = new LiveAudioOutputManager();
+        const staleCtx = {
+            state: "running",
+            close() {
+                staleCloses++;
+                this.state = "closed";
+                return Promise.resolve();
+            },
+        };
+        let threwOnce = false;
+        Object.defineProperty(ao, "audioContext", {
+            configurable: true,
+            get() {
+                return staleCtx;
+            },
+            set(v) {
+                if (v === null && !threwOnce) {
+                    threwOnce = true;
+                    ao.close();
+                    throw new Error("clear boom after close");
+                }
+            },
+        });
+        const result = ao._initializeAudioContext(staleCtx);
+        await assert.rejects(() => result.ready, /superseded/i);
+        assert.equal(staleCloses, 1, "stale context closed once");
+    }
+    {
+        let ctxCloses = 0;
+        let nodeDisconnects = 0;
+        const { LiveAudioOutputManager } = loadScript("live-media-manager.js", ["LiveAudioOutputManager"], {
+            console: { log() {}, warn() {}, error() {} },
+        });
+        const ao = new LiveAudioOutputManager();
+        const ctx = {
+            state: "running",
+            close() {
+                ctxCloses++;
+                this.state = "closed";
+                return Promise.resolve();
+            },
+        };
+        const node = {
+            onprocessorerror: null,
+            port: { postMessage() {} },
+            disconnect() {
+                nodeDisconnects++;
+            },
+        };
+        ao.audioContext = ctx;
+        ao.workletNode = node;
+        let reentered = false;
+        let readyVal = null;
+        Object.defineProperty(ao, "ready", {
+            configurable: true,
+            get() {
+                return readyVal;
+            },
+            set(v) {
+                readyVal = v;
+                if (!reentered) {
+                    reentered = true;
+                    ao.close(ctx, node);
+                }
+            },
+        });
+        ao.close();
+        assert.equal(nodeDisconnects, 1, "re-entrant close() during field clear disconnects workletNode once");
+        assert.equal(ctxCloses, 1, "re-entrant close() during field clear closes audioContext once");
+    }
+});
+
+test("LiveAudioInputManager and MicLevelMeter guard processor.port/onmessage wiring, re-entrant stop _emitLevel/onLevel, and non-finite fftSize/samples", async () => {
+    // 1. LiveAudioInputManager.connectMicrophone() re-checks isDisconnected() across processor.onprocessorerror, processor.port, and port.onmessage.
+    for (const hook of ["onprocessorerrorSet", "portGet", "onmessageSet"]) {
+        let sourceConnects = 0;
+        let intervalsArmed = 0;
+        let portReads = 0;
+        let onmessageVal = null;
+        let ai;
+        const port = {};
+        Object.defineProperty(port, "onmessage", {
+            configurable: true,
+            get() {
+                return onmessageVal;
+            },
+            set(v) {
+                onmessageVal = v;
+                if (hook === "onmessageSet" && v !== null) {
+                    ai.disconnectMicrophone();
+                }
+            },
+        });
+        const { LiveAudioInputManager } = loadScript("live-media-manager.js", ["LiveAudioInputManager"], {
+            AudioContext: class {
+                constructor() {
+                    this.state = "running";
+                    this.audioWorklet = { addModule: async () => {} };
+                }
+                createMediaStreamSource() {
+                    return {
+                        connect() {
+                            sourceConnects++;
+                        },
+                    };
+                }
+                close() {
+                    this.state = "closed";
+                    return Promise.resolve();
+                }
+            },
+            AudioWorkletNode: class {
+                constructor() {
+                    this._onprocessorerror = null;
+                }
+                get onprocessorerror() {
+                    return this._onprocessorerror;
+                }
+                set onprocessorerror(v) {
+                    this._onprocessorerror = v;
+                    if (hook === "onprocessorerrorSet" && v !== null) {
+                        ai.disconnectMicrophone();
+                    }
+                }
+                get port() {
+                    portReads++;
+                    if (hook === "portGet" && portReads === 1) {
+                        ai.disconnectMicrophone();
+                    }
+                    return port;
+                }
+                disconnect() {}
+            },
+            navigator: {
+                mediaDevices: {
+                    getUserMedia: async () => ({
+                        getTracks: () => [{ kind: "audio", readyState: "live", stop() {}, addEventListener() {} }],
+                        getAudioTracks: () => [{ kind: "audio", readyState: "live", stop() {}, addEventListener() {} }],
+                    }),
+                },
+            },
+            setInterval() {
+                intervalsArmed++;
+                return 1;
+            },
+            clearInterval() {},
+            console: { log() {}, warn() {}, error() {} },
+        });
+        ai = new LiveAudioInputManager();
+        await ai.connectMicrophone();
+        assert.equal(onmessageVal, null, `${hook}: port.onmessage cleared / never left attached`);
+        assert.equal(sourceConnects, 0, `${hook}: source.connect skipped`);
+        assert.equal(intervalsArmed, 0, `${hook}: interval not armed`);
+    }
+
+    // 2. MicLevelMeter.start() aborts before constructing AudioContext if window.AudioContext getter stops or restarts it.
+    for (const action of ["stop", "restart"]) {
+        let ctxConstructed = 0;
+        let meter;
+        let reentered = false;
+        const win = {};
+        Object.defineProperty(win, "AudioContext", {
+            configurable: true,
+            get() {
+                if (!reentered) {
+                    reentered = true;
+                    if (action === "stop") meter.stop();
+                    else meter.start({ id: "s2" });
+                }
+                return class {
+                    constructor() {
+                        ctxConstructed++;
+                        this.state = "running";
+                    }
+                    createAnalyser() {
+                        return { fftSize: 4, getFloatTimeDomainData() {} };
+                    }
+                    createMediaStreamSource() {
+                        return { connect() {} };
+                    }
+                    close() {
+                        this.state = "closed";
+                        return Promise.resolve();
+                    }
+                };
+            },
+        });
+        const { MicLevelMeter } = loadScript("live-media-manager.js", ["MicLevelMeter"], {
+            window: win,
+            requestAnimationFrame: () => 1,
+            cancelAnimationFrame() {},
+            console: { log() {}, warn() {}, error() {} },
+        });
+        meter = new MicLevelMeter(() => {});
+        meter.start({ id: "s1" });
+        assert.equal(ctxConstructed, action === "stop" ? 0 : 1, `${action}: no leaked stale AudioContext`);
+        meter.stop();
+    }
+
+    // 3. MicLevelMeter.stop() emits onLevel(0) once when this._emitLevel getter calls re-entrant stop(),
+    //    and skips onLevel(0) when this._emitLevel or this.onLevel getter calls re-entrant start();
+    //    runTick() also skips stale onLevel(level) when this.onLevel getter calls stop() or restart.
+    {
+        const levels = [];
+        const { MicLevelMeter } = loadScript("live-media-manager.js", ["MicLevelMeter"], {
+            requestAnimationFrame: () => 1,
+            cancelAnimationFrame() {},
+            AudioContext: class {
+                constructor() {
+                    this.state = "running";
+                }
+                createAnalyser() {
+                    return { fftSize: 4, getFloatTimeDomainData() {} };
+                }
+                createMediaStreamSource() {
+                    return { connect() {} };
+                }
+                close() {
+                    this.state = "closed";
+                    return Promise.resolve();
+                }
+            },
+            console: { log() {}, warn() {}, error() {} },
+        });
+        const meter = new MicLevelMeter((v) => levels.push(v));
+        meter.start({ id: "s1" });
+        levels.length = 0;
+        const origEmit = meter._emitLevel;
+        let reentered = false;
+        Object.defineProperty(meter, "_emitLevel", {
+            configurable: true,
+            get() {
+                if (!reentered) {
+                    reentered = true;
+                    meter.stop();
+                }
+                return origEmit;
+            },
+        });
+        meter.stop();
+        assert.deepEqual(levels, [0], "re-entrant stop() in _emitLevel getter still emits onLevel(0) once");
+    }
+    for (const where of ["_emitLevelGetterRestartInStop", "onLevelGetterRestartInStop", "onLevelGetterStopInTick"]) {
+        const levels = [];
+        let sampleVal = 0.5;
+        let tickArmed = false;
+        let triggerFired = false;
+        const { MicLevelMeter } = loadScript("live-media-manager.js", ["MicLevelMeter"], {
+            requestAnimationFrame: () => 1,
+            cancelAnimationFrame() {},
+            AudioContext: class {
+                constructor() {
+                    this.state = "running";
+                }
+                createAnalyser() {
+                    return {
+                        fftSize: 4,
+                        getFloatTimeDomainData(buf) {
+                            buf.fill(sampleVal);
+                            tickArmed = true;
+                        },
+                    };
+                }
+                createMediaStreamSource() {
+                    return { connect() {} };
+                }
+                close() {
+                    this.state = "closed";
+                    return Promise.resolve();
+                }
+            },
+            console: { log() {}, warn() {}, error() {} },
+        });
+        const record = (v) => levels.push(v);
+        const meter = new MicLevelMeter(record);
+        if (where === "onLevelGetterStopInTick") {
+            Object.defineProperty(meter, "onLevel", {
+                configurable: true,
+                get() {
+                    if (tickArmed && !triggerFired) {
+                        triggerFired = true;
+                        meter.stop();
+                    }
+                    return record;
+                },
+            });
+            meter.start({ id: "s1" });
+            assert.equal(triggerFired, true, "onLevel getter triggered stop() during runTick()");
+            assert.deepEqual(levels, [0, 0], "stop() inside runTick() onLevel getter suppresses non-zero level after initial stop 0 and tick stop 0");
+        } else {
+            meter.start({ id: "s1" });
+            levels.length = 0;
+            sampleVal = 0.25;
+            let reentered = false;
+            if (where === "_emitLevelGetterRestartInStop") {
+                const origEmit = meter._emitLevel;
+                Object.defineProperty(meter, "_emitLevel", {
+                    configurable: true,
+                    get() {
+                        if (!reentered) {
+                            reentered = true;
+                            meter.start({ id: "s2" });
+                        }
+                        return origEmit;
+                    },
+                });
+            } else {
+                Object.defineProperty(meter, "onLevel", {
+                    configurable: true,
+                    get() {
+                        if (!reentered) {
+                            reentered = true;
+                            meter.start({ id: "s2" });
+                        }
+                        return record;
+                    },
+                });
+            }
+            meter.stop();
+            assert.ok(levels.length >= 1, `${where}: replacement start emitted level`);
+            assert.ok(levels[levels.length - 1] > 0, `${where}: stale stop() did not emit 0 after replacement start`);
+            meter.stop();
+        }
+    }
+
+    // 4. MicLevelMeter.start() never emits NaN on read-only fftSize <= 0 / NaN or NaN audio samples.
+    for (const scenario of ["fftSize0", "fftSizeNeg", "fftSizeNaN", "allNaNSamples", "mixedNaNSamples"]) {
+        const levels = [];
+        const { MicLevelMeter } = loadScript("live-media-manager.js", ["MicLevelMeter"], {
+            requestAnimationFrame: () => 1,
+            cancelAnimationFrame() {},
+            AudioContext: class {
+                constructor() {
+                    this.state = "running";
+                }
+                createAnalyser() {
+                    const fixedFft =
+                        scenario === "fftSize0"
+                            ? 0
+                            : scenario === "fftSizeNeg"
+                              ? -4
+                              : scenario === "fftSizeNaN"
+                                ? Number.NaN
+                                : 4;
+                    return {
+                        get fftSize() {
+                            return fixedFft;
+                        },
+                        set fftSize(_) {},
+                        getFloatTimeDomainData(buf) {
+                            if (scenario === "allNaNSamples") {
+                                buf.fill(Number.NaN);
+                            } else if (scenario === "mixedNaNSamples") {
+                                buf[0] = Number.NaN;
+                                buf[1] = 0.5;
+                                buf[2] = Number.POSITIVE_INFINITY;
+                                buf[3] = 0.5;
+                            }
+                        },
+                    };
+                }
+                createMediaStreamSource() {
+                    return { connect() {} };
+                }
+                close() {
+                    this.state = "closed";
+                    return Promise.resolve();
+                }
+            },
+            console: { log() {}, warn() {}, error() {} },
+        });
+        const meter = new MicLevelMeter((v) => levels.push(v));
+        meter.start({ id: "s1" });
+        // start() calls stop() (emitting 0) before the first tick emits its measured level.
+        assert.equal(levels.length, 2, `${scenario}: emitted initial stop 0 plus one tick level`);
+        const tickLevel = levels[1];
+        assert.ok(Number.isFinite(tickLevel), `${scenario}: emitted finite level, got ${tickLevel}`);
+        assert.ok(tickLevel >= 0 && tickLevel <= 1, `${scenario}: level in [0, 1]`);
+        if (scenario === "mixedNaNSamples") {
+            assert.ok(tickLevel > 0, `${scenario}: finite samples still measured`);
+        } else {
+            assert.equal(tickLevel, 0, `${scenario}: clamped to 0`);
+        }
+        meter.stop();
+    }
+});
