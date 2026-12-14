@@ -4745,6 +4745,13 @@ class LiveFrameSource {
             endedTrack = videoTracks.find((track) => readTrackReadyState(track) === "ended");
         } catch (error) {
             stopStreamTracks(stream, "video");
+            if (
+                (frameSourceAttachCounts.get(this) || 0) !== initialAttachCount ||
+                (frameSourceDetachCounts.get(this) || 0) !== initialDetachCount ||
+                (frameSourceStopCounts.get(this) || 0) !== initialStopCount
+            ) {
+                return false;
+            }
             throw error;
         }
         if (endedTrack) {
@@ -4899,6 +4906,10 @@ class LiveFrameSource {
                 return false;
             }
         } catch (error) {
+            if (isSupersededOrDetached()) {
+                cleanupSuperseded();
+                return false;
+            }
             const detachCountInCatch = frameSourceDetachCounts.get(this) || 0;
             const stopCountInCatch = frameSourceStopCounts.get(this) || 0;
             const isCatchDetachOwned = () =>
@@ -5471,12 +5482,25 @@ class LiveScreenManager extends LiveFrameSource {
                 );
             }
         } catch (error) {
+            let superseded = isSupersededByLifecycle();
+            if (!superseded) {
+                try {
+                    superseded = generation !== this.generation;
+                } catch {
+                    // Treat unreadable generation as still current so fallback cleanup and error run.
+                }
+                if (!superseded) {
+                    superseded = isSupersededByLifecycle();
+                }
+            }
+            let ranFallbackDetach = false;
             if (
-                !isSupersededByLifecycle() &&
+                !superseded &&
                 !delegatedDetachToPrototype() &&
                 calledDetach !== fallbackDetach &&
                 typeof fallbackDetach === "function"
             ) {
+                ranFallbackDetach = true;
                 try {
                     fallbackDetach.call(this);
                 } catch {
@@ -5484,7 +5508,14 @@ class LiveScreenManager extends LiveFrameSource {
                 }
             }
             stopStreamTracks(stream, "screen");
-            if (isSupersededByLifecycle()) return false;
+            if (superseded || isSupersededByLifecycle()) return false;
+            if (ranFallbackDetach) {
+                try {
+                    if (generation !== this.generation || isSupersededByLifecycle()) return false;
+                } catch {
+                    // Treat unreadable generation as still current so the error surfaces.
+                }
+            }
             throw error;
         }
         if (isSupersededByLifecycle()) {
@@ -5627,21 +5658,48 @@ function invokeMediaCallbackIf(receiver, propertyName, shouldRun, ...args) {
         handled = true;
         console.error(`Error in ${propertyName} callback:`, error);
     };
+    /** @param {unknown} value */
+    const suppressNativePromiseRejection = (value) => {
+        try {
+            Promise.prototype.then.call(value, undefined, () => {});
+        } catch {
+            // Non-Promise thenable or hostile constructor: skip stale invocation.
+        }
+    };
     let invoked = false;
+    let result;
     try {
         const callback = /** @type {Record<string, unknown>} */ (receiver)[propertyName];
         if (!shouldRun() || typeof callback !== "function") return;
         invoked = true;
-        const result = callback.apply(receiver, args);
-        if (result && (typeof result === "object" || typeof result === "function")) {
-            const then = /** @type {{then?: unknown}} */ (result).then;
-            if (typeof then === "function") {
-                then.call(result, undefined, logOnce);
-            }
-        }
+        result = callback.apply(receiver, args);
     } catch (error) {
         if (!invoked && !shouldRun()) return;
         logOnce(error);
+        return;
+    }
+    if (result && (typeof result === "object" || typeof result === "function")) {
+        if (!shouldRun()) {
+            suppressNativePromiseRejection(result);
+            return;
+        }
+        try {
+            const then = /** @type {{then?: unknown}} */ (result).then;
+            if (!shouldRun()) {
+                suppressNativePromiseRejection(result);
+                return;
+            }
+            if (typeof then === "function") {
+                then.call(result, undefined, (error) => {
+                    if (!shouldRun()) return;
+                    logOnce(error);
+                });
+            }
+        } catch (error) {
+            suppressNativePromiseRejection(result);
+            if (!shouldRun()) return;
+            logOnce(error);
+        }
     }
 }
 

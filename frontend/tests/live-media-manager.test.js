@@ -6010,6 +6010,7 @@ test("onPlayerError, onMicrophoneEnded, onMicrophoneFailed, and onEnded guard th
             await assert.doesNotReject(input.connectMicrophone());
             assert.doesNotThrow(() => processors[0].onprocessorerror({ type: "processorerror" }));
             assert.doesNotThrow(() => track.end());
+            await settle();
             input.disconnectMicrophone();
         }
         {
@@ -6093,6 +6094,7 @@ test("onPlayerError, onMicrophoneEnded, onMicrophoneFailed, and onEnded guard th
             rtc.onMicrophoneEnded = cb;
             await assert.doesNotReject(rtc.startMicrophone());
             assert.doesNotThrow(() => track.end());
+            await settle();
             rtc.stopMicrophone();
         }
         {
@@ -6336,6 +6338,7 @@ test("onNewAudioRecordingChunk and onConnectionFailed guard throwing, rejecting,
             expected.writeInt16LE(100, 0);
             expected.writeInt16LE(200, 2);
             assert.equal(gotChunk, expected.toString("base64"));
+            await settle();
             input.disconnectMicrophone();
         }
 
@@ -6402,6 +6405,7 @@ test("onNewAudioRecordingChunk and onConnectionFailed guard throwing, rejecting,
                 assert.doesNotThrow(() => pc.onconnectionstatechange());
                 assert.equal(stateEl.textContent, "failed");
                 assert.equal(rtc.inConnectionFailed, false);
+                await settle();
                 rtc.close({ markClosed: true });
                 assert.equal(stateEl.textContent, "closed");
             }
@@ -6414,6 +6418,7 @@ test("onNewAudioRecordingChunk and onConnectionFailed guard throwing, rejecting,
                 assert.doesNotThrow(() => fireConnectTimeout());
                 assert.equal(stateEl.textContent, "failed");
                 assert.equal(rtc.inConnectionFailed, false);
+                await settle();
                 rtc.close({ markClosed: true });
                 assert.equal(stateEl.textContent, "closed");
             }
@@ -26954,7 +26959,7 @@ test("LiveFrameSource._attach() cleans up interval, preview srcObject, and track
             },
         });
         const stream1 = makeStream(track1);
-        assert.throws(() => cam._attach(stream1, true), /reentrant addEventListener boom/);
+        assert.equal(cam._attach(stream1, true), false);
         assert.equal(cam.stream, stream2);
         assert.equal(preview.srcObject, stream2);
         assert.equal(timers.active.size, 1);
@@ -31934,7 +31939,7 @@ test("LiveFrameSource clears unreadable stream and previewVideoElement.srcObject
                 throw new Error("reentrant addEventListener boom");
             },
         });
-        assert.throws(() => camC._attach(makeStream(track1), true), /reentrant addEventListener boom/);
+        assert.equal(camC._attach(makeStream(track1), true), false);
         assert.equal(camC.stream, stream2);
         assert.equal(storedSrcC, stream2, "replacement stream2 preview must be preserved");
         assert.equal(track1.readyState, "ended");
@@ -32678,11 +32683,7 @@ test("LiveFrameSource._attach(), startSendingFrames(), and MicLevelMeter.start()
                 storedInterval = v;
             },
         });
-        if (mode.shouldThrow) {
-            assert.throws(() => cam._attach(makeStream(track), true), /interval setter boom/);
-        } else {
-            assert.equal(cam._attach(makeStream(track), true), false);
-        }
+        assert.equal(cam._attach(makeStream(track), true), false);
         assert.equal(cam.stream, null, `${JSON.stringify(mode)}: stream cleared`);
         assert.equal(storedInterval, null, `${JSON.stringify(mode)}: interval cleared`);
         assert.equal(track.stopped, 1, `${JSON.stringify(mode)}: track stopped once`);
@@ -32724,11 +32725,7 @@ test("LiveFrameSource._attach(), startSendingFrames(), and MicLevelMeter.start()
                 }
             },
         });
-        if (shouldThrow) {
-            assert.throws(() => cam._attach(stream1, true), /replace interval boom/);
-        } else {
-            assert.equal(cam._attach(stream1, true), false);
-        }
+        assert.equal(cam._attach(stream1, true), false);
         assert.equal(cam.stream, stream2);
         assert.equal(preview.srcObject, stream2);
         assert.equal(storedInterval, 31);
@@ -32905,7 +32902,7 @@ test("LiveFrameSource._attach(), startSendingFrames(), and MicLevelMeter.start()
                 throw new Error("track2 addEventListener boom");
             },
         });
-        assert.throws(() => cam._attach(makeStream(t1, t2), false), /track2 addEventListener boom/);
+        assert.equal(cam._attach(makeStream(t1, t2), false), false);
         assert.equal(t1.stopped, 1);
         assert.equal(t2.stopped, 1);
     }
@@ -54681,5 +54678,188 @@ test("clearOwnedMediaField(), runVideoOutputMethod(), and runFrameSourceAttach()
             assert.equal(fs.stream, stream, "does not overwrite source.stream after shouldRun() flipped false");
             assert.equal(preview.srcObject, stream, "does not clear preview.srcObject after shouldRun() flipped false");
         }
+    }
+});
+
+test("invokeMediaCallbackIf(), LiveFrameSource._attach(), and LiveScreenManager.startCapture() guard superseded thenables and throws", async () => {
+    const unhandled = [];
+    const onUnhandled = (reason) => unhandled.push(reason);
+    process.on("unhandledRejection", onUnhandled);
+    try {
+        // 1. invokeMediaCallbackIf(): skips result.then when shouldRun() flips false inside callback,
+        //    suppresses native Promise rejections without unhandledRejection, suppresses .then-getter
+        //    supersession throws and late async rejections, while still logging owned async rejections.
+        {
+            const errors = [];
+            const { invokeMediaCallbackIf } = loadScript("live-media-manager.js", ["invokeMediaCallbackIf"], {
+                console: { error: (...args) => errors.push(args.join(" ")), warn() {}, log() {} },
+            });
+
+            // 1a. Callback supersedes ownership and returns thenable with throwing .then getter -> .then never read.
+            let owned = true;
+            let thenGetterReads = 0;
+            const receiver = {
+                onTest() {
+                    owned = false;
+                    return {
+                        get then() {
+                            thenGetterReads++;
+                            throw new Error("stale then getter boom");
+                        },
+                    };
+                },
+                onSupersededNativePromise() {
+                    owned = false;
+                    return Promise.reject(new Error("superseded native rejection"));
+                },
+                onThenGetterSupersedes() {
+                    return {
+                        get then() {
+                            owned = false;
+                            throw new Error("then getter superseded boom");
+                        },
+                    };
+                },
+                onLateReject() {
+                    return new Promise((_, reject) => {
+                        queueMicrotask(() => {
+                            owned = false;
+                            reject(new Error("late superseded rejection"));
+                        });
+                    });
+                },
+                onOwnedReject() {
+                    return Promise.reject(new Error("owned async rejection"));
+                },
+            };
+
+            invokeMediaCallbackIf(receiver, "onTest", () => owned);
+            assert.equal(thenGetterReads, 0, "does not read result.then after callback supersedes shouldRun()");
+            assert.equal(errors.length, 0, "no error logged for superseded thenable");
+
+            owned = true;
+            invokeMediaCallbackIf(receiver, "onSupersededNativePromise", () => owned);
+
+            owned = true;
+            invokeMediaCallbackIf(receiver, "onThenGetterSupersedes", () => owned);
+
+            owned = true;
+            invokeMediaCallbackIf(receiver, "onLateReject", () => owned);
+
+            let owned2 = true;
+            invokeMediaCallbackIf(receiver, "onOwnedReject", () => owned2);
+
+            await new Promise((r) => setTimeout(r, 20));
+            assert.deepEqual(unhandled, [], "no unhandled rejections from superseded native Promises");
+            assert.equal(errors.length, 1, `only owned rejection logs (got ${JSON.stringify(errors)})`);
+            assert.match(errors[0], /Error in onOwnedReject callback:.*owned async rejection/);
+        }
+
+        // 2. LiveFrameSource._attach(): superseded throws in interval setter, stream setter, and
+        //    getVideoTracks return false and stop tracks without rethrowing.
+        {
+            const cleared = [];
+            const { LiveFrameSource } = loadScript("live-media-manager.js", ["LiveFrameSource"], {
+                setInterval: () => 11,
+                clearInterval: (id) => cleared.push(id),
+                console: { error() {}, warn() {}, log() {} },
+            });
+
+            // 2a. interval setter calls _detach() and throws -> returns false, stops stream, clears interval.
+            const src = new LiveFrameSource(null, null);
+            let backing = null;
+            Object.defineProperty(src, "interval", {
+                configurable: true,
+                get: () => backing,
+                set(v) {
+                    if (v !== null) {
+                        src._detach();
+                        throw new Error("superseded _attach interval boom");
+                    }
+                    backing = v;
+                },
+            });
+            let stops1 = 0;
+            const track1 = {
+                kind: "video",
+                readyState: "live",
+                stop() {
+                    stops1++;
+                    this.readyState = "ended";
+                },
+                addEventListener() {},
+            };
+            const stream1 = { getTracks: () => [track1], getVideoTracks: () => [track1] };
+            assert.equal(src._attach(stream1, true), false, "superseded interval setter throw returns false");
+            assert.equal(stops1, 1, "superseded stream stopped once");
+            assert.deepEqual(cleared, [11], "interval cleared once");
+
+            // 2b. getVideoTracks() calls _detach() and throws -> returns false and stops stream.
+            const src2 = new LiveFrameSource(null, null);
+            let stops2 = 0;
+            const track2 = {
+                kind: "video",
+                readyState: "live",
+                stop() {
+                    stops2++;
+                    this.readyState = "ended";
+                },
+                addEventListener() {},
+            };
+            const stream2 = {
+                getTracks: () => [track2],
+                getVideoTracks() {
+                    src2._detach();
+                    throw new Error("superseded getVideoTracks boom");
+                },
+            };
+            assert.equal(src2._attach(stream2, false), false, "superseded getVideoTracks throw returns false");
+            assert.equal(stops2, 1, "stops stream on superseded getVideoTracks throw");
+        }
+
+        // 3. LiveScreenManager.startCapture(): _detach override bumping this.generation++ and throwing
+        //    returns false, stops picked stream, and skips prototype._detach fallback so any replacement
+        //    share is preserved.
+        {
+            let stops = 0;
+            const track = {
+                kind: "video",
+                readyState: "live",
+                stop() {
+                    stops++;
+                    this.readyState = "ended";
+                },
+                addEventListener() {},
+            };
+            const stream = { getTracks: () => [track], getVideoTracks: () => [track] };
+            const { LiveFrameSource, LiveScreenManager } = loadScript(
+                "live-media-manager.js",
+                ["LiveFrameSource", "LiveScreenManager"],
+                {
+                    navigator: { mediaDevices: { getDisplayMedia: async () => stream } },
+                    console: { error() {}, warn() {}, log() {} },
+                }
+            );
+            let protoDetachCalls = 0;
+            const origProtoDetach = LiveFrameSource.prototype._detach;
+            LiveFrameSource.prototype._detach = function () {
+                protoDetachCalls++;
+                return origProtoDetach.call(this);
+            };
+            const mgr = new LiveScreenManager(null, null);
+            mgr._detach = function () {
+                this.generation++;
+                throw new Error("gen-bumped detach boom");
+            };
+            assert.equal(
+                await mgr.startCapture({ sendFrames: false }),
+                false,
+                "generation-bumped _detach throw returns false instead of rejecting"
+            );
+            assert.equal(stops, 1, "stops newly picked screen track");
+            assert.equal(protoDetachCalls, 0, "skips prototype._detach fallback when generation was superseded");
+        }
+    } finally {
+        process.off("unhandledRejection", onUnhandled);
     }
 });

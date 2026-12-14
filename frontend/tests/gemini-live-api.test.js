@@ -30084,3 +30084,142 @@ test("invokeApiCallbackIf() and clearOwnedApiField() check entry ownership and s
         assert.equal(target2.webSocket, null, "clears matching field when still owned");
     }
 });
+
+test("runWithErrorHandler() and GeminiLiveAPI callbacks skip stale .then reads and late rejections when superseded", async () => {
+    const unhandled = [];
+    const onUnhandled = (reason) => unhandled.push(reason);
+    process.on("unhandledRejection", onUnhandled);
+    try {
+        const errors = [];
+        class FakeWebSocket {
+            static OPEN = 1;
+            static CONNECTING = 0;
+            static CLOSED = 3;
+            constructor() {
+                this.readyState = FakeWebSocket.OPEN;
+                this.send = () => {};
+                this.close = () => {};
+            }
+        }
+        const { GeminiLiveAPI, runWithErrorHandler } = loadScript(
+            "gemini-live-api.js",
+            ["GeminiLiveAPI", "runWithErrorHandler"],
+            {
+                WebSocket: FakeWebSocket,
+                setTimeout: () => 1,
+                clearTimeout() {},
+                console: { error: (...args) => errors.push(args.join(" ")), warn() {}, log() {} },
+            }
+        );
+
+        // 1. Direct runWithErrorHandler(): skips result.then when shouldAttachThen() flips false,
+        //    suppresses native Promise rejections, suppresses .then-getter supersession throws and
+        //    late async rejections, and still reports owned rejections.
+        {
+            const handled = [];
+            let owned = true;
+            let thenReads = 0;
+            assert.equal(
+                runWithErrorHandler(
+                    () => {
+                        owned = false;
+                        return {
+                            get then() {
+                                thenReads++;
+                                throw new Error("stale then getter");
+                            },
+                        };
+                    },
+                    (err) => handled.push(err),
+                    () => owned
+                ),
+                true
+            );
+            assert.equal(thenReads, 0, "skips result.then when shouldAttachThen() flipped false");
+            assert.equal(handled.length, 0, "does not call onError for superseded thenable");
+
+            owned = true;
+            runWithErrorHandler(
+                () => {
+                    owned = false;
+                    return Promise.reject(new Error("superseded native promise"));
+                },
+                (err) => handled.push(err),
+                () => owned
+            );
+
+            owned = true;
+            runWithErrorHandler(
+                () => ({
+                    get then() {
+                        owned = false;
+                        throw new Error("then getter superseded");
+                    },
+                }),
+                (err) => handled.push(err),
+                () => owned
+            );
+
+            owned = true;
+            runWithErrorHandler(
+                () =>
+                    new Promise((_, reject) => {
+                        queueMicrotask(() => {
+                            owned = false;
+                            reject(new Error("late superseded reject"));
+                        });
+                    }),
+                (err) => handled.push(err),
+                () => owned
+            );
+
+            runWithErrorHandler(
+                () => Promise.reject(new Error("owned reject")),
+                (err) => handled.push(err),
+                () => true
+            );
+
+            await new Promise((r) => setTimeout(r, 20));
+            assert.deepEqual(unhandled, [], "no unhandled rejections from superseded native Promises");
+            assert.equal(handled.length, 1, "only owned rejection invokes onError");
+            assert.match(String(handled[0]), /owned reject/);
+        }
+
+        // 2. GeminiLiveAPI.onReceiveMessage(): callback calling disconnect() and returning a thenable
+        //    or rejected Promise neither reads .then nor logs a stale error.
+        {
+            const api = new GeminiLiveAPI("ws://x", "/c", "/fr");
+            api.sessionId = "s1";
+            api.setupWebSocketToService();
+            let thenGetterReads = 0;
+            api.onReceiveResponse = () => {
+                api.disconnect();
+                return {
+                    get then() {
+                        thenGetterReads++;
+                        return () => {};
+                    },
+                };
+            };
+            api.onReceiveMessage({
+                data: JSON.stringify({ serverContent: { turnComplete: true } }),
+            });
+            assert.equal(thenGetterReads, 0, "onReceiveResponse disconnect skips result.then");
+
+            api.sessionId = "s2";
+            api.setupWebSocketToService();
+            api.onConnectionStarted = () => {
+                api.disconnect();
+                return Promise.reject(new Error("superseded onConnectionStarted rejection"));
+            };
+            api.onReceiveMessage({
+                data: JSON.stringify({ setupComplete: {} }),
+            });
+            await new Promise((r) => setTimeout(r, 20));
+            assert.deepEqual(unhandled, [], "superseded onConnectionStarted native rejection suppressed");
+            assert.equal(errors.length, 0, `no stale console.error logged (got ${JSON.stringify(errors)})`);
+        }
+    } finally {
+        process.off("unhandledRejection", onUnhandled);
+    }
+});

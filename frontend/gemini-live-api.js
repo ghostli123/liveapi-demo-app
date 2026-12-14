@@ -620,12 +620,16 @@ function listenForAbort(signal, onAbort) {
  * Invokes `fn` and routes both synchronous throws and async thenable rejections
  * to `onError` at most once. Returns `false` if `onError` already ran
  * synchronously (e.g. a synchronous throw or synchronous thenable rejection),
- * `true` otherwise.
+ * `true` otherwise. When `shouldAttachThen` is supplied and returns `false`
+ * after `fn()` returns (or before an async rejection settles), skips reading
+ * `result.then` (suppressing native Promise rejections) and suppresses stale
+ * rejection errors.
  * @param {() => unknown} fn
  * @param {(error: unknown) => void} onError
+ * @param {(() => boolean) | null} [shouldAttachThen]
  * @returns {boolean}
  */
-function runWithErrorHandler(fn, onError) {
+function runWithErrorHandler(fn, onError, shouldAttachThen = null) {
     let handled = false;
     /** @param {unknown} error */
     const handleOnce = (error) => {
@@ -633,19 +637,47 @@ function runWithErrorHandler(fn, onError) {
         handled = true;
         onError(error);
     };
-    try {
-        const result = fn();
-        if (result && (typeof result === "object" || typeof result === "function")) {
-            const then = /** @type {{then?: unknown}} */ (result).then;
-            if (typeof then === "function") {
-                then.call(result, undefined, handleOnce);
-            }
+    const isOwned = () => typeof shouldAttachThen !== "function" || Boolean(shouldAttachThen());
+    /** @param {unknown} value */
+    const suppressNativePromiseRejection = (value) => {
+        try {
+            Promise.prototype.then.call(value, undefined, () => {});
+        } catch {
+            // Non-Promise thenable or hostile constructor: skip stale invocation.
         }
-        return !handled;
+    };
+    let result;
+    try {
+        result = fn();
     } catch (error) {
         handleOnce(error);
         return false;
     }
+    if (result && (typeof result === "object" || typeof result === "function")) {
+        if (!isOwned()) {
+            suppressNativePromiseRejection(result);
+            return !handled;
+        }
+        try {
+            const then = /** @type {{then?: unknown}} */ (result).then;
+            if (!isOwned()) {
+                suppressNativePromiseRejection(result);
+                return !handled;
+            }
+            if (typeof then === "function") {
+                then.call(result, undefined, (error) => {
+                    if (!isOwned()) return;
+                    handleOnce(error);
+                });
+            }
+        } catch (error) {
+            suppressNativePromiseRejection(result);
+            if (!isOwned()) return !handled;
+            handleOnce(error);
+            return false;
+        }
+    }
+    return !handled;
 }
 
 /**
@@ -682,7 +714,8 @@ function invokeApiCallbackIf(receiver, propertyName, canInvoke, ...args) {
                 return;
             }
             console.error(`Error in ${propertyName} callback:`, error);
-        }
+        },
+        canInvoke
     );
 }
 
@@ -4921,7 +4954,8 @@ class GeminiLiveAPI {
                                 () => `Could not switch media to the WebSocket: ${formatErrorReason(error)}`,
                                 { closeWebRtc: !closedWebRtc }
                             );
-                        }
+                        },
+                        isCurrent
                     );
                     if (!ok || !isCurrent()) return; // The session has ended; drop the rest.
                 }
@@ -4988,7 +5022,8 @@ class GeminiLiveAPI {
                             this,
                             () => `WebRTC answer negotiation failed: ${formatErrorReason(err)}`
                         );
-                    }
+                    },
+                    isCurrent
                 );
                 if (!ok || !isCurrent()) return;
             }
@@ -5003,7 +5038,8 @@ class GeminiLiveAPI {
                 },
                 (error) => {
                     console.error(`Error handling ${message.type} event:`, error);
-                }
+                },
+                isCurrent
             );
             if (!isCurrent()) return;
             if (message.type === "SETUP COMPLETE") {
@@ -5025,7 +5061,8 @@ class GeminiLiveAPI {
                             this,
                             () => `Could not start the session: ${formatErrorReason(error)}`
                         );
-                    }
+                    },
+                    isCurrent
                 );
                 if (!ok || !isCurrent()) return; // The session has ended; drop the rest.
             }
@@ -5498,7 +5535,8 @@ class GeminiLiveAPI {
                                 () => !isReconnectErrorCounterSuperseded(),
                                 resumeErrorMessage
                             );
-                        }
+                        },
+                        () => !isCloseSuperseded() && getResumeHandledCount(this) === resumeHandledBefore
                     );
                     return;
                 }
