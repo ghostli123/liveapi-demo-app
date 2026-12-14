@@ -51934,3 +51934,141 @@ test("setAppStatus('disconnected'), setModalOpen(), openModal(), abandonActiveRe
         assert.match(errors[0], /Failed to update transport mode control:/);
     }
 });
+
+test("startScreenCapture() pre-picker ownership checks videoAttempt supersession while preserving prior in-flight camera on cancel", async () => {
+    // 1. 762-F4: synchronous startCameraCapture(), stopSendingVideoTrack(), or direct AppState.videoAttempt mutation
+    //    before startCapture() skips opening the screen picker and preserves camera ownership.
+    for (const trigger of ["cameraInIntervalMs", "stopVideoInIntervalMs", "directAttemptMutation"]) {
+        const { context } = loadSession();
+        let screenCaptureCalls = 0;
+        let camStartCalls = 0;
+        const camPrompt = Promise.withResolvers();
+        context.AppState.liveVideoManager = {
+            stream: { id: "cam-stream" },
+            stopWebcam() {},
+            startWebcam() {
+                camStartCalls++;
+                return camPrompt.promise;
+            },
+            startSendingFrames() {},
+        };
+        context.AppState.liveScreenManager = {
+            set intervalMs(_) {
+                if (trigger === "cameraInIntervalMs") {
+                    void context.startCameraCapture();
+                } else if (trigger === "stopVideoInIntervalMs") {
+                    context.stopSendingVideoTrack();
+                } else if (trigger === "directAttemptMutation") {
+                    context.AppState.videoAttempt += 1;
+                }
+            },
+            startCapture() {
+                screenCaptureCalls++;
+                return Promise.resolve(true);
+            },
+            stopCapture() {},
+            startSendingFrames() {},
+        };
+        await context.startScreenCapture();
+        assert.equal(screenCaptureCalls, 0, `${trigger}: skips startCapture() after videoAttempt supersession`);
+        assert.notEqual(context.AppState.videoOwner, "screen", `${trigger}: does not claim videoOwner='screen'`);
+        if (trigger === "cameraInIntervalMs") {
+            assert.equal(camStartCalls, 1, "camera start ran");
+            assert.equal(context.AppState.videoOwner, "camera", "camera retains videoOwner");
+            camPrompt.resolve(true);
+            await new Promise((resolve) => setImmediate(resolve));
+            assert.equal(context.AppState.videoOwner, "camera", "camera completes cleanly");
+        }
+    }
+
+    // 2. If startCameraCapture() runs while the screen picker is pending, a custom startCapture() resolving true is
+    //    stopped without taking videoOwner, and a non-NotAllowedError rejection suppresses its stale modal.
+    for (const outcome of ["resolveTrue", "rejectDeviceError"]) {
+        const { context } = loadSession();
+        const dialogs = recordDialogs(context);
+        const picker = Promise.withResolvers();
+        const camPrompt = Promise.withResolvers();
+        let screenStopCalls = 0;
+        context.AppState.liveVideoManager = {
+            stream: { id: "cam-stream" },
+            stopWebcam() {},
+            startWebcam: () => camPrompt.promise,
+            startSendingFrames() {},
+        };
+        context.AppState.liveScreenManager = {
+            stream: { id: "scr-stream" },
+            startCapture: () => picker.promise,
+            stopCapture() {
+                screenStopCalls++;
+            },
+            startSendingFrames() {},
+        };
+        const screenPromise = context.startScreenCapture();
+        const camPromise = context.startCameraCapture();
+        const stopsAfterCamStart = screenStopCalls;
+        if (outcome === "resolveTrue") {
+            picker.resolve(true);
+        } else {
+            picker.reject(new Error("picker hardware boom"));
+        }
+        await screenPromise;
+        assert.equal(context.AppState.videoOwner, "camera", `${outcome}: camera keeps videoOwner`);
+        assert.deepEqual(dialogs, [], `${outcome}: no stale screen error modal shown`);
+        if (outcome === "resolveTrue") {
+            assert.equal(screenStopCalls, stopsAfterCamStart + 1, "stale picked screen stream is stopped");
+        }
+        camPrompt.resolve(true);
+        await camPromise;
+        assert.equal(context.AppState.videoOwner, "camera");
+    }
+
+    // 3. A camera start ALREADY in flight before startScreenCapture() is unaffected when the screen picker is
+    //    cancelled (NotAllowedError), and is cleanly superseded when the user picks a screen.
+    for (const pickerOutcome of ["cancel", "pick"]) {
+        const { context } = loadSession();
+        const dialogs = recordDialogs(context);
+        const camPrompt = Promise.withResolvers();
+        const picker = Promise.withResolvers();
+        let camFramesStarted = 0;
+        let screenFramesStarted = 0;
+        context.AppState.liveVideoManager = {
+            stream: { id: "cam-stream" },
+            stopWebcam() {},
+            startWebcam: () => camPrompt.promise,
+            startSendingFrames() {
+                camFramesStarted++;
+            },
+        };
+        context.AppState.liveScreenManager = {
+            stream: { id: "scr-stream" },
+            startCapture: () => picker.promise,
+            stopCapture() {},
+            startSendingFrames() {
+                screenFramesStarted++;
+            },
+        };
+        const camPromise = context.startCameraCapture();
+        const screenPromise = context.startScreenCapture();
+        if (pickerOutcome === "cancel") {
+            const cancelErr = new Error("User denied");
+            cancelErr.name = "NotAllowedError";
+            picker.reject(cancelErr);
+            await screenPromise;
+            camPrompt.resolve(true);
+            await camPromise;
+            assert.equal(context.AppState.videoOwner, "camera", "cancelled picker preserves prior in-flight camera");
+            assert.equal(camFramesStarted, 1, "prior in-flight camera starts sending frames");
+            assert.equal(screenFramesStarted, 0, "cancelled screen does not send frames");
+            assert.deepEqual(dialogs, [], "cancelled picker shows no dialog");
+        } else {
+            picker.resolve(true);
+            await screenPromise;
+            camPrompt.resolve(true);
+            await camPromise;
+            assert.equal(context.AppState.videoOwner, "screen", "picked screen supersedes prior in-flight camera");
+            assert.equal(screenFramesStarted, 1, "picked screen starts sending frames");
+            assert.equal(camFramesStarted, 0, "superseded prior camera does not send frames");
+            assert.deepEqual(dialogs, []);
+        }
+    }
+});

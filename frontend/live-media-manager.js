@@ -4049,6 +4049,7 @@ class MicLevelMeter {
         }
         /** @type {AudioContext | null} */
         let createdContext = null;
+        let contextAssigned = false;
         try {
             const AudioContextCtor = getAudioContextConstructor();
             if (!isStartCurrent()) return;
@@ -4056,11 +4057,16 @@ class MicLevelMeter {
                 throw new Error("AudioContext is not supported in this browser");
             }
             const context = new AudioContextCtor();
+            createdContext = context;
             if (!isStartCurrent() || this.generation !== generation || !isStartCurrent()) {
-                closeAudioContext(context);
+                createdContext = null;
+                if (!isWeakKey(context) || !closedMicLevelContexts.has(context)) {
+                    if (isWeakKey(context)) closedMicLevelContexts.add(context);
+                    closeAudioContext(context);
+                }
                 return;
             }
-            createdContext = context;
+            contextAssigned = true;
             this.context = context;
             // Created after awaiting getUserMedia, i.e. possibly without a user
             // gesture, so it can start suspended (always in Safari).
@@ -4340,7 +4346,7 @@ class MicLevelMeter {
             const stoppedSinceStart = (micLevelMeterStopCounts.get(this) || 0) !== startStopCount;
             if (isCurrentGeneration && !stoppedSinceStart) {
                 try {
-                    contextOwnedByStop = Boolean(createdContext && this.context === createdContext);
+                    contextOwnedByStop = Boolean(contextAssigned && createdContext && this.context === createdContext);
                 } catch {
                     contextOwnedByStop = false;
                 }
@@ -4349,7 +4355,7 @@ class MicLevelMeter {
                 }
             }
             if (createdContext && !contextOwnedByStop) {
-                if ((micLevelMeterStartCounts.get(this) || 0) === startCount) {
+                if (contextAssigned && (micLevelMeterStartCounts.get(this) || 0) === startCount) {
                     const stopCountBeforeClear = micLevelMeterStopCounts.get(this) || 0;
                     clearOwnedMediaField(
                         this,
@@ -4361,7 +4367,8 @@ class MicLevelMeter {
                             (micLevelMeterStopCounts.get(this) || 0) === stopCountBeforeClear
                     );
                 }
-                if (!closedMicLevelContexts.has(createdContext)) {
+                if (!isWeakKey(createdContext) || !closedMicLevelContexts.has(createdContext)) {
+                    if (isWeakKey(createdContext)) closedMicLevelContexts.add(createdContext);
                     closeAudioContext(createdContext);
                 }
             }
@@ -8945,7 +8952,8 @@ class G3RtcWebRtcManager {
             const clearCount = g3RtcConnectTimerClearCounts.get(this) || 0;
             const armCount = (g3RtcConnectTimerArmCounts.get(this) || 0) + 1;
             g3RtcConnectTimerArmCounts.set(this, armCount);
-            if (connectionState !== "connected" && !this.hasConnected) {
+            if (connectionState !== "connected") {
+                const hasConnected = this.hasConnected;
                 if (!isSessionOwned() || this.pc !== pc || !isSessionOwned()) {
                     if (shouldStopOwnedStats()) {
                         runWebRtcTeardownMethod(this, "stopStatsPolling", { shouldRun: shouldStopOwnedStats });
@@ -8953,6 +8961,7 @@ class G3RtcWebRtcManager {
                     return;
                 }
                 if (
+                    hasConnected ||
                     (g3RtcConnectTimerClearCounts.get(this) || 0) !== clearCount ||
                     (g3RtcConnectTimerArmCounts.get(this) || 0) !== armCount
                 ) {
@@ -10004,12 +10013,14 @@ class G3RtcWebRtcManager {
                         if (!isTickCurrent()) return;
                         if (typeof forEach === "function") {
                             forEach.call(stats, (report) => {
-                                if (disarmed || !isPollOwned()) return;
+                                if (!isTickStillOwned()) return;
                                 try {
                                     if (!report || typeof report !== "object") return;
                                     const type = report.type;
+                                    if (!isTickStillOwned()) return;
                                     if (type === "inbound-rtp") {
                                         const received = report.bytesReceived;
+                                        if (!isTickStillOwned()) return;
                                         if (
                                             typeof received === "number" &&
                                             Number.isFinite(received) &&
@@ -10019,11 +10030,14 @@ class G3RtcWebRtcManager {
                                             hasBytesReceived = true;
                                         }
                                         const lost = report.packetsLost;
+                                        if (!isTickStillOwned()) return;
                                         if (typeof lost === "number" && Number.isFinite(lost)) {
                                             packetsLost += lost;
                                         }
                                         if (report.kind === "video") {
+                                            if (!isTickStillOwned()) return;
                                             const fps = report.framesPerSecond;
+                                            if (!isTickStillOwned()) return;
                                             if (
                                                 typeof fps === "number" &&
                                                 Number.isFinite(fps) &&
@@ -10034,6 +10048,7 @@ class G3RtcWebRtcManager {
                                         }
                                     } else if (type === "outbound-rtp") {
                                         const sent = report.bytesSent;
+                                        if (!isTickStillOwned()) return;
                                         if (
                                             typeof sent === "number" &&
                                             Number.isFinite(sent) &&

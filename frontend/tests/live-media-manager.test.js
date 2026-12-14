@@ -57174,3 +57174,224 @@ test("G3RtcWebRtcManager startStatsPolling/close/_replaceTrack/connectTimer and 
         }
     }
 });
+
+test("MicLevelMeter.start() closes created AudioContext on generation throw and G3RtcWebRtcManager guards pc swaps in completeSession() and startStatsPolling()", async () => {
+    // 1. 762-F1: MicLevelMeter.start() closes the newly constructed AudioContext if this.generation throws right after
+    //    new AudioContextCtor() (persistent throw, one-shot throw, and re-entrant start() before throw).
+    for (const mode of ["persistentThrow", "oneShotThrow", "reentrantStartThrow"]) {
+        const created = [];
+        const { MicLevelMeter } = loadScript("live-media-manager.js", ["MicLevelMeter"], {
+            requestAnimationFrame: () => 1,
+            cancelAnimationFrame() {},
+            AudioContext: class {
+                constructor() {
+                    this.state = "running";
+                    this.closeCalls = 0;
+                    created.push(this);
+                }
+                createAnalyser() {
+                    return { fftSize: 512, getFloatTimeDomainData() {} };
+                }
+                createMediaStreamSource() {
+                    return { connect() {} };
+                }
+                close() {
+                    this.closeCalls++;
+                    this.state = "closed";
+                    return Promise.resolve();
+                }
+            },
+            console: { log() {}, warn() {}, error() {} },
+        });
+        const meter = new MicLevelMeter(() => {});
+        const stream = { getTracks: () => [], getAudioTracks: () => [] };
+        let genVal = 0;
+        let genReads = 0;
+        let tripped = false;
+        Object.defineProperty(meter, "generation", {
+            configurable: true,
+            get() {
+                genReads++;
+                // Read 1: ++this.generation; Read 2: pre-ctor check; Read 3: right after new AudioContextCtor().
+                if (mode === "persistentThrow" && genReads >= 3) {
+                    throw new Error("gen boom persistent");
+                }
+                if (!tripped && genReads === 3) {
+                    tripped = true;
+                    if (mode === "reentrantStartThrow") {
+                        meter.start(stream);
+                    }
+                    throw new Error(`gen boom ${mode}`);
+                }
+                return genVal;
+            },
+            set(v) {
+                genVal = v;
+            },
+        });
+        assert.throws(() => meter.start(stream), /gen boom/);
+        assert.equal(created[0].closeCalls, 1, `${mode}: first AudioContext closed once`);
+        assert.equal(created[0].state, "closed", `${mode}: first AudioContext closed`);
+        if (mode === "reentrantStartThrow") {
+            assert.equal(created.length, 2, `${mode}: replacement start created its own context`);
+            assert.equal(created[1].closeCalls, 0, `${mode}: replacement context preserved open`);
+            assert.equal(meter.context, created[1], `${mode}: replacement context kept on meter`);
+        } else {
+            assert.equal(created.length, 1, `${mode}: only one AudioContext constructed`);
+            assert.equal(meter.context, null, `${mode}: meter.context stays null`);
+        }
+    }
+
+    // 2. 762-F2a: G3RtcWebRtcManager.completeSession() stops owned statsInterval when this.hasConnected swaps or clears
+    //    this.pc (even if returning true), preserves a replacement pc2's statsInterval, and still short-circuits when
+    //    connectionState === "connected".
+    for (const mode of ["swapReturnTrue", "nullReturnTrue", "swapReturnFalse", "swapWithNewPolling", "connectedShortCircuit"]) {
+        const cleared = [];
+        let nextIntervalId = 100;
+        const { G3RtcWebRtcManager } = loadScript("live-media-manager.js", ["G3RtcWebRtcManager"], {
+            setInterval: () => ++nextIntervalId,
+            clearInterval: (id) => cleared.push(id),
+            setTimeout: () => 1,
+            clearTimeout() {},
+            performance: { now: () => 1000 },
+            console: { log() {}, warn() {}, error() {} },
+        });
+        const rtc = new G3RtcWebRtcManager(null);
+        const pc1 = {
+            connectionState: mode === "connectedShortCircuit" ? "connected" : "connecting",
+            setRemoteDescription: async () => {},
+            getStats: async () => [],
+            close() {},
+        };
+        const pc2 = {
+            connectionState: "connected",
+            setRemoteDescription: async () => {},
+            getStats: async () => [],
+            close() {},
+        };
+        rtc.pc = pc1;
+        let swapOnHasConnected = false;
+        let hasConnectedReads = 0;
+        let hasConnectedVal = false;
+        Object.defineProperty(rtc, "hasConnected", {
+            configurable: true,
+            get() {
+                hasConnectedReads++;
+                if (mode === "connectedShortCircuit") {
+                    throw new Error("hasConnected must not be read when connected");
+                }
+                if (swapOnHasConnected) {
+                    swapOnHasConnected = false;
+                    rtc.pc = mode === "nullReturnTrue" ? null : pc2;
+                    if (mode === "swapWithNewPolling") {
+                        G3RtcWebRtcManager.prototype.startStatsPolling.call(rtc);
+                    }
+                    return mode !== "swapReturnFalse";
+                }
+                return hasConnectedVal;
+            },
+            set(v) {
+                hasConnectedVal = v;
+            },
+        });
+        const origStartStats = rtc.startStatsPolling;
+        rtc.startStatsPolling = function () {
+            const result = origStartStats.call(this);
+            swapOnHasConnected = true;
+            return result;
+        };
+        await rtc.completeSession("v=0\r\n");
+        if (mode === "connectedShortCircuit") {
+            assert.equal(hasConnectedReads, 0, "connected short-circuits before reading hasConnected");
+            assert.equal(rtc.statsInterval, 101, "connected keeps statsInterval armed");
+            assert.deepEqual(cleared, [], "connected does not clear statsInterval");
+        } else if (mode === "swapWithNewPolling") {
+            assert.equal(rtc.statsInterval, 102, "replacement pc2 statsInterval preserved");
+            assert.deepEqual(cleared, [101], "only old pc1 statsInterval cleared by replacement startStatsPolling");
+        } else {
+            assert.equal(rtc.statsInterval, null, `${mode}: statsInterval cleared after pc swap in hasConnected`);
+            assert.deepEqual(cleared, [101], `${mode}: owned statsInterval stopped`);
+        }
+    }
+
+    // 3. 762-F2b: G3RtcWebRtcManager.startStatsPolling() stops reading remaining fields and subsequent reports once
+    //    this.pc changes mid-forEach, while still reading normally when this.pc is unchanged or unreadable inside forEach.
+    for (const mode of ["swapInType", "swapInBytesReceived", "unchanged", "throwingPcInForEach"]) {
+        const ticks = [];
+        let firstBytesReads = 0;
+        let firstLostReads = 0;
+        let secondTypeReads = 0;
+        const elements = new Map();
+        const { G3RtcWebRtcManager } = loadScript("live-media-manager.js", ["G3RtcWebRtcManager"], {
+            document: {
+                getElementById(id) {
+                    if (!elements.has(id)) elements.set(id, { textContent: "--" });
+                    return elements.get(id);
+                },
+            },
+            setInterval: (fn) => {
+                ticks.push(fn);
+                return 1;
+            },
+            clearInterval() {},
+            performance: { now: () => 2000 },
+            console: { log() {}, warn() {}, error() {} },
+        });
+        const rtc = new G3RtcWebRtcManager(null);
+        let throwPc = false;
+        const pc2 = { getStats: async () => [] };
+        const pc1 = {
+            getStats: async () => [
+                {
+                    get type() {
+                        if (mode === "swapInType") currentPc = pc2;
+                        else if (mode === "throwingPcInForEach") throwPc = true;
+                        return "inbound-rtp";
+                    },
+                    get bytesReceived() {
+                        firstBytesReads++;
+                        if (mode === "swapInBytesReceived") currentPc = pc2;
+                        return 4096;
+                    },
+                    get packetsLost() {
+                        firstLostReads++;
+                        return 2;
+                    },
+                },
+                {
+                    get type() {
+                        secondTypeReads++;
+                        return "outbound-rtp";
+                    },
+                    bytesSent: 1024,
+                },
+            ],
+        };
+        let currentPc = pc1;
+        Object.defineProperty(rtc, "pc", {
+            configurable: true,
+            get() {
+                if (throwPc) throw new Error("transient pc getter boom");
+                return currentPc;
+            },
+            set(v) {
+                currentPc = v;
+            },
+        });
+        rtc.startStatsPolling();
+        await ticks[0]();
+        if (mode === "swapInType") {
+            assert.equal(firstBytesReads, 0, "swapInType: stops before bytesReceived on same report");
+            assert.equal(firstLostReads, 0, "swapInType: stops before packetsLost on same report");
+            assert.equal(secondTypeReads, 0, "swapInType: skips subsequent report getters");
+        } else if (mode === "swapInBytesReceived") {
+            assert.equal(firstBytesReads, 1, "swapInBytesReceived: reads bytesReceived once");
+            assert.equal(firstLostReads, 0, "swapInBytesReceived: stops before packetsLost");
+            assert.equal(secondTypeReads, 0, "swapInBytesReceived: skips subsequent report getters");
+        } else {
+            assert.equal(firstBytesReads, 1, `${mode}: reads first report bytesReceived`);
+            assert.equal(firstLostReads, 1, `${mode}: reads first report packetsLost`);
+            assert.equal(secondTypeReads, 1, `${mode}: reads second report type`);
+        }
+    }
+});

@@ -6462,8 +6462,21 @@ async function startCameraCapture() {
 async function startScreenCapture() {
     const sessionAtStart = endSessionCount;
     const screenAttempt = ++screenCaptureAttempt;
+    const videoAttemptCountAtStart = AppStateAttemptCounts.videoAttempt;
+    let videoAttemptAtStart;
+    try {
+        const desc = Object.getOwnPropertyDescriptor(AppState, "videoAttempt");
+        if (desc && "value" in desc && typeof desc.value === "number") {
+            videoAttemptAtStart = desc.value;
+        }
+    } catch {
+        // Ignore descriptor lookup errors; private attempt counts still guard supersession.
+    }
     const isPrePickerStale = () =>
-        endSessionCount !== sessionAtStart || screenCaptureAttempt !== screenAttempt;
+        endSessionCount !== sessionAtStart ||
+        screenCaptureAttempt !== screenAttempt ||
+        AppStateAttemptCounts.videoAttempt !== videoAttemptCountAtStart ||
+        (videoAttemptAtStart !== undefined && isAttemptDataValueSuperseded("videoAttempt", videoAttemptAtStart));
     /** @type {LiveScreenManager | null | undefined} */
     let screen = null;
     try {
@@ -6485,13 +6498,17 @@ async function startScreenCapture() {
         if (!(await startCapture.call(screen, { sendFrames }))) return;
         if (isPrePickerStale()) {
             if (screenAttempt === screenCaptureAttempt) {
-                runCleanupStep("screen.stopCapture", () => {
-                    const stopCapture = screen?.stopCapture;
-                    if (screenAttempt !== screenCaptureAttempt) return;
-                    if (screen && typeof stopCapture === "function") {
-                        stopCapture.call(screen);
-                    }
-                });
+                runCleanupStep(
+                    "screen.stopCapture",
+                    () => {
+                        const stopCapture = screen?.stopCapture;
+                        if (screenAttempt !== screenCaptureAttempt) return;
+                        if (screen && typeof stopCapture === "function") {
+                            stopCapture.call(screen);
+                        }
+                    },
+                    () => screenAttempt === screenCaptureAttempt
+                );
             }
             return;
         }
