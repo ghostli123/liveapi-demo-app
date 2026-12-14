@@ -52345,3 +52345,243 @@ test("LiveVideoOutputManager.attachVideoListeners() re-checks WeakMap lifecycle 
         assert.equal(bitrateEl.textContent, "0");
     }
 });
+
+test("LiveVideoOutputManager.attachVideoListeners() ignores waiting/playing for WebRTC streams, failed MSE playback, and re-entrant getters", async () => {
+    // 1. WebSocket initMediaSource() -> resetPlayer() -> WebRTC completeSession() setting srcObject:
+    //    waiting and playing leave #recommended-video-bitrate at "--" without reading #download-speed,
+    //    and resume updating after WebRTC close() clears srcObject for a later WebSocket session.
+    {
+        const listeners = {};
+        const videoEl = {
+            style: {},
+            src: "",
+            srcObject: null,
+            addEventListener(type, fn) {
+                (listeners[type] ||= []).push(fn);
+            },
+            removeAttribute(name) {
+                if (name === "src") this.src = "";
+            },
+            pause() {},
+            load() {},
+            play: () => Promise.resolve(),
+        };
+        let downloadReads = 0;
+        const downloadEl = {
+            get textContent() {
+                downloadReads++;
+                return "100.00";
+            },
+        };
+        const bitrateEl = { textContent: "--" };
+        class FakeMediaSource {
+            constructor() {
+                this.readyState = "open";
+            }
+            addEventListener() {}
+            endOfStream() {}
+            static isTypeSupported() {
+                return true;
+            }
+        }
+        const g = loadScript("live-media-manager.js", ["LiveVideoOutputManager", "G3RtcWebRtcManager"], {
+            MediaSource: FakeMediaSource,
+            URL: { createObjectURL: () => "blob:ws-video", revokeObjectURL() {} },
+            document: {
+                getElementById(id) {
+                    if (id === "video_player") return videoEl;
+                    if (id === "download-speed") return downloadEl;
+                    if (id === "recommended-video-bitrate") return bitrateEl;
+                    return null;
+                },
+            },
+            setInterval: () => 1,
+            clearInterval() {},
+            setTimeout: () => 1,
+            clearTimeout() {},
+            performance: { now: () => 1000 },
+            console: { log() {}, warn() {}, error() {} },
+        });
+        const vo = new g.LiveVideoOutputManager();
+        vo.initMediaSource();
+        vo.resetPlayer();
+        assert.equal(bitrateEl.textContent, "--");
+
+        const rtc = new g.G3RtcWebRtcManager(null);
+        rtc.remoteStream = { id: "webrtc-remote" };
+        rtc.pc = {
+            connectionState: "connected",
+            setRemoteDescription: async () => {},
+            getStats: async () => [],
+            close() {},
+        };
+        await rtc.completeSession("v=0\r\n");
+        assert.equal(videoEl.srcObject, rtc.remoteStream);
+
+        for (const fn of listeners.waiting || []) fn();
+        assert.equal(bitrateEl.textContent, "--");
+        assert.equal(downloadReads, 0);
+        for (const fn of listeners.playing || []) fn();
+        assert.equal(bitrateEl.textContent, "--");
+
+        // Closing WebRTC clears srcObject; a subsequent WebSocket session updates bitrate normally.
+        rtc.close();
+        assert.equal(videoEl.srcObject, null);
+        vo.initMediaSource();
+        for (const fn of listeners.waiting || []) fn();
+        assert.equal(bitrateEl.textContent, (100 * 1024 * 8 * 0.5).toFixed(2));
+        assert.equal(downloadReads, 1);
+        for (const fn of listeners.playing || []) fn();
+        assert.equal(bitrateEl.textContent, "0");
+    }
+
+    // 2. Failed MSE playback (failPlayback()) suppresses waiting/playing bitrate writes until reset.
+    {
+        let downloadReads = 0;
+        const downloadEl = {
+            get textContent() {
+                downloadReads++;
+                return "50.00";
+            },
+        };
+        const bitrateEl = { textContent: "--" };
+        const { LiveVideoOutputManager } = loadScript("live-media-manager.js", ["LiveVideoOutputManager"], {
+            document: {
+                getElementById(id) {
+                    if (id === "download-speed") return downloadEl;
+                    if (id === "recommended-video-bitrate") return bitrateEl;
+                    return null;
+                },
+            },
+            console: { log() {}, warn() {}, error() {} },
+        });
+        const vo = new LiveVideoOutputManager();
+        const handlers = {};
+        vo.attachVideoListeners({
+            srcObject: null,
+            addEventListener(type, fn) {
+                handlers[type] = fn;
+            },
+        });
+        vo.failPlayback("decode failed", null);
+        assert.equal(vo.playbackFailed, true);
+
+        handlers.waiting();
+        assert.equal(bitrateEl.textContent, "--");
+        assert.equal(downloadReads, 0);
+        handlers.playing();
+        assert.equal(bitrateEl.textContent, "--");
+
+        vo.resetPlayer();
+        handlers.waiting();
+        assert.equal(bitrateEl.textContent, (50 * 1024 * 8 * 0.5).toFixed(2));
+        assert.equal(downloadReads, 1);
+        handlers.playing();
+        assert.equal(bitrateEl.textContent, "0");
+    }
+
+    // 3. Re-entrant resetPlayer() / failPlayback() inside this.playbackFailed or video.srcObject getters
+    //    (whether returning falsy or throwing) aborts waiting and playing without reading #download-speed
+    //    or overwriting #recommended-video-bitrate.
+    for (const eventType of ["waiting", "playing"]) {
+        for (const getterName of ["playbackFailed", "srcObject"]) {
+            for (const mode of ["return-falsy", "throw"]) {
+                let downloadReads = 0;
+                const downloadEl = {
+                    get textContent() {
+                        downloadReads++;
+                        return "80.00";
+                    },
+                };
+                const bitrateEl = { textContent: "--" };
+                const { LiveVideoOutputManager } = loadScript("live-media-manager.js", ["LiveVideoOutputManager"], {
+                    document: {
+                        getElementById(id) {
+                            if (id === "download-speed") return downloadEl;
+                            if (id === "recommended-video-bitrate") return bitrateEl;
+                            return null;
+                        },
+                    },
+                    console: { log() {}, warn() {}, error() {} },
+                });
+                const vo = new LiveVideoOutputManager();
+                const handlers = {};
+                let reentered = false;
+                const video = {
+                    addEventListener(type, fn) {
+                        handlers[type] = fn;
+                    },
+                };
+                if (getterName === "playbackFailed") {
+                    Object.defineProperty(vo, "playbackFailed", {
+                        configurable: true,
+                        get() {
+                            if (!reentered) {
+                                reentered = true;
+                                vo.resetPlayer();
+                                bitrateEl.textContent = "preserved";
+                            }
+                            if (mode === "throw") throw new Error("playbackFailed getter boom");
+                            return false;
+                        },
+                        set() {},
+                    });
+                } else {
+                    Object.defineProperty(video, "srcObject", {
+                        configurable: true,
+                        get() {
+                            if (!reentered) {
+                                reentered = true;
+                                vo.resetPlayer();
+                                bitrateEl.textContent = "preserved";
+                            }
+                            if (mode === "throw") throw new Error("srcObject getter boom");
+                            return null;
+                        },
+                    });
+                }
+                vo.attachVideoListeners(video);
+                assert.doesNotThrow(() => handlers[eventType]());
+                assert.equal(reentered, true, `${eventType}/${getterName}/${mode}: reentered`);
+                assert.equal(bitrateEl.textContent, "preserved", `${eventType}/${getterName}/${mode}: bitrate preserved`);
+                assert.equal(downloadReads, 0, `${eventType}/${getterName}/${mode}: no stale download-speed read`);
+            }
+        }
+    }
+
+    // 4. Non-superseding throwing playbackFailed and srcObject getters are absorbed safely without breaking MSE updates.
+    {
+        const bitrateEl = { textContent: "--" };
+        const downloadEl = { textContent: "25.00" };
+        const { LiveVideoOutputManager } = loadScript("live-media-manager.js", ["LiveVideoOutputManager"], {
+            document: {
+                getElementById(id) {
+                    if (id === "download-speed") return downloadEl;
+                    if (id === "recommended-video-bitrate") return bitrateEl;
+                    return null;
+                },
+            },
+            console: { log() {}, warn() {}, error() {} },
+        });
+        const vo = new LiveVideoOutputManager();
+        Object.defineProperty(vo, "playbackFailed", {
+            configurable: true,
+            get() {
+                throw new Error("playbackFailed boom");
+            },
+        });
+        const handlers = {};
+        vo.attachVideoListeners({
+            get srcObject() {
+                throw new Error("srcObject boom");
+            },
+            addEventListener(type, fn) {
+                handlers[type] = fn;
+            },
+        });
+        assert.doesNotThrow(() => handlers.waiting());
+        assert.equal(bitrateEl.textContent, (25 * 1024 * 8 * 0.5).toFixed(2));
+        assert.doesNotThrow(() => handlers.playing());
+        assert.equal(bitrateEl.textContent, "0");
+    }
+});

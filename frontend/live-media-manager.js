@@ -6210,6 +6210,10 @@ class LiveVideoOutputManager {
 
         addVideoListener('waiting', () => {
             const isWaitingSuperseded = trackVideoOutputLifecycle(this);
+            // Ignore WebRTC streams (attached via srcObject) and failed MSE playback
+            // so #recommended-video-bitrate (WebSocket-only) is not overwritten.
+            if (readTeardownField(() => this.playbackFailed) || isWaitingSuperseded()) return;
+            if (readTeardownField(() => video.srcObject) || isWaitingSuperseded()) return;
             let rawDownloadKBps = 0;
             const downloadSpeedElement = getDocumentElementById('download-speed');
             if (isWaitingSuperseded()) return;
@@ -6242,6 +6246,10 @@ class LiveVideoOutputManager {
 
         addVideoListener('playing', () => {
             const isPlayingSuperseded = trackVideoOutputLifecycle(this);
+            // Ignore WebRTC streams (attached via srcObject) and failed MSE playback
+            // so #recommended-video-bitrate (WebSocket-only) is not overwritten.
+            if (readTeardownField(() => this.playbackFailed) || isPlayingSuperseded()) return;
+            if (readTeardownField(() => video.srcObject) || isPlayingSuperseded()) return;
             const recommendedBitrateElement = getDocumentElementById('recommended-video-bitrate');
             if (isPlayingSuperseded()) return;
             if (recommendedBitrateElement) {
