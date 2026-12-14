@@ -50971,3 +50971,555 @@ test("handleSessionResumptionReconnect() and cancelFunctionCalls() suppress stal
         assert.match(errors[0], /Failed to cancel function call "c2":/);
     }
 });
+
+test("handleFunctionCallRequest() and simulateFunctionResponse() suppress stale catch logs on batch/call supersession", async () => {
+    // 1. handleFunctionCallRequest(): all five catch blocks suppress logs when superseded
+    //    and still log when the batch remains active.
+    {
+        // 1a. Malformed entry getter catch.
+        const app = loadFunctionCalls();
+        await app.context.handleFunctionCallRequest([
+            {
+                get name() {
+                    app.context.abortPendingFunctionCalls();
+                    throw new Error("superseded entry boom");
+                },
+            },
+        ]);
+        assert.deepEqual(app.errors, [], "superseded entry catch must not log");
+
+        await app.context.handleFunctionCallRequest([
+            {
+                get name() {
+                    throw new Error("owned entry boom");
+                },
+            },
+        ]);
+        assert.equal(app.errors.length, 1);
+        assert.match(app.errors[0], /Skipping malformed function call entry:/);
+        app.errors.length = 0;
+
+        // 1b. Session metadata catch (api.webSocket / api.sessionId).
+        app.context.AppState.geminiLiveApi = {
+            get webSocket() {
+                app.context.abortPendingFunctionCalls();
+                throw new Error("superseded metadata boom");
+            },
+        };
+        await app.context.handleFunctionCallRequest([{ name: "fn1", id: "1", args: {} }]);
+        assert.deepEqual(app.errors, [], "superseded metadata catch must not log");
+
+        app.context.AppState.geminiLiveApi = {
+            get webSocket() {
+                throw new Error("owned metadata boom");
+            },
+        };
+        await app.context.handleFunctionCallRequest([{ name: "fn1", id: "1", args: {} }]);
+        assert.equal(app.errors.length, 1);
+        assert.match(app.errors[0], /Failed to read session metadata for function call:/);
+        app.errors.length = 0;
+
+        // 1c. Pre-call connection state check catch (2nd api.webSocket read).
+        const ws1 = {};
+        let wsReads = 0;
+        app.context.AppState.geminiLiveApi = {
+            sessionId: "s1",
+            get webSocket() {
+                wsReads++;
+                if (wsReads === 1) return ws1;
+                app.context.abortPendingFunctionCalls();
+                throw new Error("superseded pre-call ws boom");
+            },
+        };
+        await app.context.handleFunctionCallRequest([{ name: "fn1", id: "1", args: {} }]);
+        assert.deepEqual(app.errors, [], "superseded pre-call connection check must not log");
+
+        wsReads = 0;
+        app.context.AppState.geminiLiveApi = {
+            sessionId: "s1",
+            get webSocket() {
+                wsReads++;
+                if (wsReads === 1) return ws1;
+                if (wsReads === 2) throw new Error("owned pre-call ws boom");
+                return ws1;
+            },
+        };
+        await app.context.handleFunctionCallRequest([{ name: "fn1", id: "1", args: {} }]);
+        assert.equal(app.errors.length, 1);
+        assert.match(app.errors[0], /Failed to check function call connection state:/);
+        app.errors.length = 0;
+
+        // 1d. Pre-send connection verification catch (3rd api.webSocket read).
+        const appSend = loadFunctionCalls();
+        const wsSend = {};
+        let sendWsReads = 0;
+        appSend.context.AppState.geminiLiveApi = {
+            sessionId: "s1",
+            frUrl: "/api/post",
+            sendPostRequest: async () => ({ ok: true }),
+            sendMessage() {},
+            get webSocket() {
+                sendWsReads++;
+                if (sendWsReads <= 2) return wsSend;
+                appSend.context.endSession();
+                throw new Error("superseded pre-send ws boom");
+            },
+        };
+        await appSend.context.handleFunctionCallRequest([{ name: "fn1", id: "1", args: {} }]);
+        assert.deepEqual(appSend.errors, [], "superseded pre-send verification must not log");
+
+        sendWsReads = 0;
+        appSend.context.AppState.geminiLiveApi = {
+            sessionId: "s1",
+            frUrl: "/api/post",
+            sendPostRequest: async () => ({ ok: true }),
+            sendMessage() {},
+            get webSocket() {
+                sendWsReads++;
+                if (sendWsReads <= 2) return wsSend;
+                throw new Error("owned pre-send ws boom");
+            },
+        };
+        await appSend.context.handleFunctionCallRequest([{ name: "fn1", id: "1", args: {} }]);
+        assert.equal(appSend.errors.length, 1);
+        assert.match(appSend.errors[0], /Failed to verify function call connection before sending response:/);
+        appSend.errors.length = 0;
+
+        // 1e. sendMessage catch.
+        appSend.context.AppState.geminiLiveApi = {
+            sessionId: "s1",
+            webSocket: wsSend,
+            frUrl: "/api/post",
+            sendPostRequest: async () => ({ ok: true }),
+            sendMessage() {
+                appSend.context.endSession();
+                throw new Error("superseded sendMessage boom");
+            },
+        };
+        await appSend.context.handleFunctionCallRequest([{ name: "fn1", id: "1", args: {} }]);
+        assert.deepEqual(appSend.errors, [], "superseded sendMessage catch must not log");
+
+        appSend.context.AppState.geminiLiveApi = {
+            sessionId: "s1",
+            webSocket: wsSend,
+            frUrl: "/api/post",
+            sendPostRequest: async () => ({ ok: true }),
+            sendMessage() {
+                throw new Error("owned sendMessage boom");
+            },
+        };
+        await appSend.context.handleFunctionCallRequest([{ name: "fn1", id: "1", args: {} }]);
+        assert.equal(appSend.errors.length, 1);
+        assert.match(appSend.errors[0], /Failed to handle function call request:/);
+    }
+
+    // 2. simulateFunctionResponse(): timeout abort catch and session-state verification catch
+    //    suppress stale logs when cancelled/superseded, and still log when active.
+    {
+        // 2a. Timeout abort catch: superseded by call.cancelled inside abort().
+        let timeoutCb = null;
+        const errors = [];
+        const { context } = loadApp({
+            console: { log() {}, warn() {}, error: (...a) => errors.push(a.join(" ")) },
+            setTimeout(fn) {
+                timeoutCb = fn;
+                return 1;
+            },
+            clearTimeout() {},
+        });
+        const ws = {};
+        context.AppState.geminiLiveApi = {
+            webSocket: ws,
+            sessionId: "s1",
+            frUrl: "/api/post",
+            sendPostRequest: () => new Promise(() => {}),
+        };
+        const call1 = {
+            cancelled: false,
+            controller: {
+                signal: { aborted: false },
+                abort() {
+                    call1.cancelled = true;
+                    throw new Error("superseded abort boom");
+                },
+            },
+        };
+        context.simulateFunctionResponse({ name: "fn1", args: {} }, "s1", ws, call1);
+        timeoutCb();
+        assert.deepEqual(errors, [], "superseded timeout abort catch must not log");
+
+        // 2b. Timeout abort catch: superseded inside funcCall.name getter during catch.
+        const call2 = {
+            cancelled: false,
+            controller: {
+                signal: { aborted: false },
+                abort() {
+                    throw new Error("abort before name-cancel");
+                },
+            },
+        };
+        let nameReads = 0;
+        context.simulateFunctionResponse(
+            {
+                get name() {
+                    nameReads++;
+                    if (nameReads === 1) return "fn2";
+                    call2.cancelled = true;
+                    return "fn2";
+                },
+                args: {},
+            },
+            "s1",
+            ws,
+            call2
+        );
+        timeoutCb();
+        assert.deepEqual(errors, [], "timeout abort catch superseded during name read must not log");
+
+        // 2c. Timeout abort catch: owned failure still logs.
+        const call3 = {
+            cancelled: false,
+            controller: {
+                signal: { aborted: false },
+                abort() {
+                    throw new Error("owned abort boom");
+                },
+            },
+        };
+        context.simulateFunctionResponse({ name: "fn3", args: {} }, "s1", ws, call3);
+        timeoutCb();
+        assert.equal(errors.length, 1);
+        assert.match(errors[0], /Failed to abort timed-out function call "fn3":/);
+        errors.length = 0;
+
+        // 2d. Session-state verification catch: superseded returns null and suppresses stale log.
+        const simWs = {};
+        context.AppState.geminiLiveApi = {
+            sessionId: "s1",
+            frUrl: "/api/post",
+            sendPostRequest: async () => {
+                throw new Error("post boom");
+            },
+            get webSocket() {
+                context.endSession();
+                throw new Error("superseded session-state boom");
+            },
+        };
+        const resSuperseded = await context.simulateFunctionResponse(
+            { name: "fn4", args: {} },
+            "s1",
+            simWs,
+            { cancelled: false, controller: { signal: { aborted: false }, abort() {} } }
+        );
+        assert.equal(resSuperseded, null);
+        assert.equal(errors.length, 1, "only owned Simulating failure should log");
+        assert.match(errors[0], /Simulating fn4 failed:/);
+        errors.length = 0;
+
+        // 2e. Session-state verification catch: owned throw logs and returns { error }.
+        context.AppState.geminiLiveApi = {
+            sessionId: "s1",
+            frUrl: "/api/post",
+            sendPostRequest: async () => {
+                throw new Error("post boom 2");
+            },
+            get webSocket() {
+                throw new Error("owned session-state boom");
+            },
+        };
+        const resOwned = await context.simulateFunctionResponse(
+            { name: "fn5", args: {} },
+            "s1",
+            simWs,
+            { cancelled: false, controller: { signal: { aborted: false }, abort() {} } }
+        );
+        assert.deepEqual(JSON.parse(JSON.stringify(resOwned)), { error: "post boom 2" });
+        assert.equal(errors.length, 2);
+        assert.match(errors[0], /Simulating fn5 failed:/);
+        assert.match(errors[1], /Failed to verify function call session state:/);
+    }
+});
+
+test("appendTranscript()/setTranscriptLine(), showMicState()/showCameraState()/webRtcManagerIfActive(), and startConnectionTimer() suppress stale catch logs", () => {
+    // 1. setTranscriptLine() and appendTranscript(): suppress stale logs on supersession,
+    //    preserve owned error logs.
+    {
+        const errors = [];
+        const { context } = loadApp({
+            console: { log() {}, warn() {}, error: (...a) => errors.push(a.join(" ")) },
+        });
+
+        // 1a. appendTranscript options.fixSpacing catch.
+        context.appendTranscript("output", "hello", {
+            get fixSpacing() {
+                context.endSession();
+                throw new Error("superseded opts boom");
+            },
+        });
+        assert.deepEqual(errors, [], "superseded transcript options catch must not log");
+
+        context.appendTranscript("output", "hello", {
+            get fixSpacing() {
+                throw new Error("owned opts boom");
+            },
+        });
+        assert.equal(errors.length, 1);
+        assert.match(errors[0], /Failed to read transcript options:/);
+        errors.length = 0;
+
+        // 1b. appendTranscript line.isConnected catch.
+        context.ChatState.transcriptLines.output = {
+            get isConnected() {
+                context.endSession();
+                throw new Error("superseded isConnected boom");
+            },
+        };
+        context.appendTranscript("output", "world");
+        assert.deepEqual(errors, [], "superseded isConnected catch must not log");
+
+        context.ChatState.transcriptLines.output = {
+            get isConnected() {
+                throw new Error("owned isConnected boom");
+            },
+        };
+        context.appendTranscript("output", "world");
+        assert.equal(errors.length, 1);
+        assert.match(errors[0], /Failed to check transcript line connection:/);
+        errors.length = 0;
+
+        // 1c. appendTranscript line.textContent catch.
+        context.ChatState.transcriptLines.output = {
+            isConnected: true,
+            get textContent() {
+                context.endSession();
+                throw new Error("superseded textContent boom");
+            },
+        };
+        context.appendTranscript("output", "more");
+        assert.deepEqual(errors, [], "superseded textContent catch must not log");
+
+        context.ChatState.transcriptLines.output = {
+            isConnected: true,
+            get textContent() {
+                throw new Error("owned textContent boom");
+            },
+        };
+        context.appendTranscript("output", "more");
+        assert.equal(errors.length, 1);
+        assert.match(errors[0], /Failed to update transcript line:/);
+        errors.length = 0;
+
+        // 1d. setTranscriptLine ChatState.transcriptLines setter catch.
+        const frozenLines = Object.freeze({ input: null, output: null });
+        let setterMode = "supersede";
+        Object.defineProperty(context.ChatState, "transcriptLines", {
+            configurable: true,
+            get: () => frozenLines,
+            set() {
+                if (setterMode === "supersede") {
+                    setterMode = "noop";
+                    context.endSession();
+                    throw new Error("superseded transcriptLines boom");
+                }
+                if (setterMode === "owned") {
+                    throw new Error("owned transcriptLines boom");
+                }
+            },
+        });
+        context.appendTranscript("input", "hi");
+        assert.deepEqual(errors, [], "superseded setTranscriptLine catch must not log");
+
+        setterMode = "owned";
+        context.appendTranscript("input", "hi");
+        assert.equal(errors.length, 1);
+        assert.match(errors[0], /Failed to update transcript line state:/);
+    }
+
+    // 2. webRtcManagerIfActive(), showMicState(), and showCameraState().
+    {
+        const errors = [];
+        const { context, element } = loadApp({
+            console: { log() {}, warn() {}, error: (...a) => errors.push(a.join(" ")) },
+        });
+
+        // 2a. webRtcManagerIfActive().
+        assert.equal(
+            context.webRtcManagerIfActive({
+                transportMode: "webrtc",
+                get webRtcManager() {
+                    context.endSession();
+                    throw new Error("superseded rtc boom");
+                },
+            }),
+            null
+        );
+        assert.deepEqual(errors, [], "superseded webRtcManagerIfActive catch must not log");
+
+        assert.equal(
+            context.webRtcManagerIfActive({
+                transportMode: "webrtc",
+                get webRtcManager() {
+                    throw new Error("owned rtc boom");
+                },
+            }),
+            null
+        );
+        assert.equal(errors.length, 1);
+        assert.match(errors[0], /Failed to read WebRTC manager:/);
+        errors.length = 0;
+
+        // 2b. showMicState() #micBtn and #micOffBtn.
+        const micBtn = element("micBtn");
+        const micOffBtn = element("micOffBtn");
+        let micTrip = false;
+        Object.defineProperty(micBtn, "hidden", {
+            configurable: true,
+            get: () => false,
+            set() {
+                if (!micTrip) {
+                    micTrip = true;
+                    context.endSession();
+                    throw new Error("superseded micBtn boom");
+                }
+            },
+        });
+        context.showMicState(true);
+        assert.deepEqual(errors, [], "superseded #micBtn catch must not log");
+
+        Object.defineProperty(micBtn, "hidden", {
+            configurable: true,
+            get: () => false,
+            set() {
+                throw new Error("owned micBtn boom");
+            },
+        });
+        context.showMicState(true);
+        assert.equal(errors.length, 1);
+        assert.match(errors[0], /Failed to update hidden state for #micBtn:/);
+        errors.length = 0;
+
+        Object.defineProperty(micBtn, "hidden", { configurable: true, writable: true, value: false });
+        let micOffTrip = false;
+        Object.defineProperty(micOffBtn, "hidden", {
+            configurable: true,
+            get: () => false,
+            set() {
+                if (!micOffTrip) {
+                    micOffTrip = true;
+                    context.endSession();
+                    throw new Error("superseded micOffBtn boom");
+                }
+            },
+        });
+        context.showMicState(true);
+        assert.deepEqual(errors, [], "superseded #micOffBtn catch must not log");
+
+        Object.defineProperty(micOffBtn, "hidden", {
+            configurable: true,
+            get: () => false,
+            set() {
+                throw new Error("owned micOffBtn boom");
+            },
+        });
+        context.showMicState(true);
+        assert.equal(errors.length, 1);
+        assert.match(errors[0], /Failed to update hidden state for #micOffBtn:/);
+        errors.length = 0;
+        Object.defineProperty(micOffBtn, "hidden", { configurable: true, writable: true, value: false });
+
+        // 2c. showCameraState() #cameraBtn and #cameraOffBtn.
+        const cameraBtn = element("cameraBtn");
+        const cameraOffBtn = element("cameraOffBtn");
+        let camTrip = false;
+        Object.defineProperty(cameraBtn, "hidden", {
+            configurable: true,
+            get: () => false,
+            set() {
+                if (!camTrip) {
+                    camTrip = true;
+                    context.endSession();
+                    throw new Error("superseded cameraBtn boom");
+                }
+            },
+        });
+        context.showCameraState(true);
+        assert.deepEqual(errors, [], "superseded #cameraBtn catch must not log");
+
+        Object.defineProperty(cameraBtn, "hidden", {
+            configurable: true,
+            get: () => false,
+            set() {
+                throw new Error("owned cameraBtn boom");
+            },
+        });
+        context.showCameraState(true);
+        assert.equal(errors.length, 1);
+        assert.match(errors[0], /Failed to update hidden state for #cameraBtn:/);
+        errors.length = 0;
+
+        Object.defineProperty(cameraBtn, "hidden", { configurable: true, writable: true, value: false });
+        let camOffTrip = false;
+        Object.defineProperty(cameraOffBtn, "hidden", {
+            configurable: true,
+            get: () => false,
+            set() {
+                if (!camOffTrip) {
+                    camOffTrip = true;
+                    context.endSession();
+                    throw new Error("superseded cameraOffBtn boom");
+                }
+            },
+        });
+        context.showCameraState(true);
+        assert.deepEqual(errors, [], "superseded #cameraOffBtn catch must not log");
+
+        Object.defineProperty(cameraOffBtn, "hidden", {
+            configurable: true,
+            get: () => false,
+            set() {
+                throw new Error("owned cameraOffBtn boom");
+            },
+        });
+        context.showCameraState(true);
+        assert.equal(errors.length, 1);
+        assert.match(errors[0], /Failed to update hidden state for #cameraOffBtn:/);
+    }
+
+    // 3. startConnectionTimer() setInterval catch.
+    {
+        const errors = [];
+        let mode = "supersede";
+        let cleared = [];
+        let nextId = 10;
+        let ctxRef = null;
+        const { context } = loadApp({
+            console: { log() {}, warn() {}, error: (...a) => errors.push(a.join(" ")) },
+            setInterval() {
+                if (mode === "supersede") {
+                    mode = "allow";
+                    ctxRef.startConnectionTimer();
+                    throw new Error("superseded setInterval boom");
+                }
+                if (mode === "owned") {
+                    throw new Error("owned setInterval boom");
+                }
+                return ++nextId;
+            },
+            clearInterval(id) {
+                cleared.push(id);
+            },
+        });
+        ctxRef = context;
+
+        context.startConnectionTimer();
+        assert.deepEqual(errors, [], "superseded setInterval catch must not log");
+        // The inner restarted timer handle (11) must still be active and cleared on stopConnectionTimer().
+        context.stopConnectionTimer();
+        assert.deepEqual(cleared, [11]);
+
+        mode = "owned";
+        context.startConnectionTimer();
+        assert.equal(errors.length, 1);
+        assert.match(errors[0], /Failed to start connection timer:/);
+    }
+});

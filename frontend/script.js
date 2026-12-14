@@ -3906,9 +3906,11 @@ function startConnectionTimer() {
     try {
         timer = setInterval(tick, 1000);
     } catch (error) {
-        console.error("Failed to start connection timer:", error);
         if (isCurrent()) {
-            connectionTimer = null;
+            console.error("Failed to start connection timer:", error);
+            if (isCurrent()) {
+                connectionTimer = null;
+            }
         }
         return;
     }
@@ -4276,7 +4278,12 @@ async function simulateFunctionResponse(funcCall, sessionId, webSocket, call) {
                 }
                 abort.call(controller, "timeout");
             } catch (error) {
-                console.error(`Failed to abort timed-out function call "${readProp(funcCall, "name")}":`, error);
+                if (!readCancelState(signal).cancelled) {
+                    const funcName = readProp(funcCall, "name");
+                    if (!readCancelState(signal).cancelled) {
+                        console.error(`Failed to abort timed-out function call "${funcName}":`, error);
+                    }
+                }
             }
         }, FUNCTION_RESPONSE_TIMEOUT_MS);
         if (checkAbortedOrCancelled(signal)) {
@@ -4354,6 +4361,9 @@ async function simulateFunctionResponse(funcCall, sessionId, webSocket, call) {
                     sameSession = currentSessionId === sessionId;
                 }
             } catch (sessionError) {
+                if (readCancelState(activeSignal).cancelled) {
+                    return null;
+                }
                 console.error("Failed to verify function call session state:", sessionError);
             }
         }
@@ -4410,6 +4420,7 @@ async function handleFunctionCallRequest(functionCalls) {
             args = rawCall.args;
             if (!isBatchActive()) return;
         } catch (error) {
+            if (!isBatchActive()) return;
             console.error("Skipping malformed function call entry:", error);
             if (!isBatchActive()) return;
             continue;
@@ -4427,7 +4438,9 @@ async function handleFunctionCallRequest(functionCalls) {
         if (!isBatchActive()) return;
         sessionId = api.sessionId;
     } catch (error) {
-        console.error("Failed to read session metadata for function call:", error);
+        if (isBatchActive()) {
+            console.error("Failed to read session metadata for function call:", error);
+        }
         return;
     }
     if (!isBatchActive()) return;
@@ -4498,7 +4511,9 @@ async function handleFunctionCallRequest(functionCalls) {
                 try {
                     stillSameSocket = api.webSocket === webSocket && isBatchActive();
                 } catch (error) {
-                    console.error("Failed to check function call connection state:", error);
+                    if (isBatchActive()) {
+                        console.error("Failed to check function call connection state:", error);
+                    }
                 }
             }
             if (!stillSameSocket) break;
@@ -4567,7 +4582,9 @@ async function handleFunctionCallRequest(functionCalls) {
         try {
             sameConnection = currentApi.webSocket === webSocket && isBatchActive();
         } catch (error) {
-            console.error("Failed to verify function call connection before sending response:", error);
+            if (isBatchActive()) {
+                console.error("Failed to verify function call connection before sending response:", error);
+            }
         }
     }
     if (!currentApi || !sameConnection) {
@@ -4598,7 +4615,9 @@ async function handleFunctionCallRequest(functionCalls) {
             sendMessage.call(currentApi, { toolResponse: { functionResponses } });
         }
     } catch (error) {
-        console.error("Failed to handle function call request:", error);
+        if (isBatchActive()) {
+            console.error("Failed to handle function call request:", error);
+        }
     }
 }
 
@@ -4964,6 +4983,7 @@ function setTranscriptLine(lines, stream, line) {
             clearTranscriptLinesFallback();
             return;
         } catch (error) {
+            if (!isStillOwned()) return;
             console.error("Failed to update transcript line state:", error);
         }
         if (!isStillOwned()) return;
@@ -4997,6 +5017,7 @@ function appendTranscript(stream, text, options = {}) {
         try {
             fixSpacing = options.fixSpacing !== false;
         } catch (error) {
+            if (!isStillOwned()) return;
             console.error("Failed to read transcript options:", error);
         }
         if (!isStillOwned()) return;
@@ -5010,6 +5031,7 @@ function appendTranscript(stream, text, options = {}) {
         try {
             connected = Boolean(line.isConnected);
         } catch (error) {
+            if (!isStillOwned()) return;
             console.error("Failed to check transcript line connection:", error);
         }
         if (!isStillOwned()) return;
@@ -5033,7 +5055,9 @@ function appendTranscript(stream, text, options = {}) {
         }
         line.textContent = existingText + text;
     } catch (error) {
-        console.error("Failed to update transcript line:", error);
+        if (isStillOwned()) {
+            console.error("Failed to update transcript line:", error);
+        }
         return;
     }
     if (!isStillOwned()) return;
@@ -5170,7 +5194,9 @@ function webRtcManagerIfActive(api) {
         );
         return endSessionCount === sessionAtStart ? webRtcManager : null;
     } catch (error) {
-        console.error("Failed to read WebRTC manager:", error);
+        if (endSessionCount === sessionAtStart) {
+            console.error("Failed to read WebRTC manager:", error);
+        }
         return null;
     }
 }
@@ -5197,6 +5223,7 @@ function showMicState(on) {
         try {
             micBtn.hidden = !isOn;
         } catch (error) {
+            if (!isStillOwned()) return;
             console.error("Failed to update hidden state for #micBtn:", error);
         }
         if (!isStillOwned()) return;
@@ -5207,7 +5234,9 @@ function showMicState(on) {
         try {
             micOffBtn.hidden = isOn;
         } catch (error) {
-            console.error("Failed to update hidden state for #micOffBtn:", error);
+            if (isStillOwned()) {
+                console.error("Failed to update hidden state for #micOffBtn:", error);
+            }
         }
     }
 }
@@ -5223,6 +5252,7 @@ function showCameraState(on) {
         try {
             cameraBtn.hidden = !isOn;
         } catch (error) {
+            if (!isStillOwned()) return;
             console.error("Failed to update hidden state for #cameraBtn:", error);
         }
         if (!isStillOwned()) return;
@@ -5233,7 +5263,9 @@ function showCameraState(on) {
         try {
             cameraOffBtn.hidden = isOn;
         } catch (error) {
-            console.error("Failed to update hidden state for #cameraOffBtn:", error);
+            if (isStillOwned()) {
+                console.error("Failed to update hidden state for #cameraOffBtn:", error);
+            }
         }
     }
 }
