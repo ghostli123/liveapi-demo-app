@@ -2410,7 +2410,9 @@ class GeminiLiveAPI {
                 close.call(manager, options);
             }
         } catch (error) {
-            console.error("Error closing WebRTC manager:", error);
+            if (!isSuperseded()) {
+                console.error("Error closing WebRTC manager:", error);
+            }
         }
     }
 
@@ -4725,8 +4727,13 @@ class GeminiLiveAPI {
                     return;
                 }
             } catch (error) {
+                if (
+                    isSuperseded() ||
+                    (hasArmedTimer && getApiCounter(idleTimerArmCounts, this) !== checkArmSeq)
+                ) {
+                    return;
+                }
                 console.error("Idle timer check failed:", error);
-                if (isSuperseded()) return;
                 stopSessionAndReport(
                     "_reportError",
                     () => `Session idle timer failed: ${formatErrorReason(error)}`
@@ -4778,7 +4785,9 @@ class GeminiLiveAPI {
                 isOpen = typeof openState === "number" && webSocket.readyState === openState;
             }
         } catch (error) {
-            console.error("sendMessage(): Failed to check WebSocket state:", error);
+            if (!isSuperseded()) {
+                console.error("sendMessage(): Failed to check WebSocket state:", error);
+            }
             return false;
         }
         if (isSuperseded()) return false;
@@ -4790,7 +4799,9 @@ class GeminiLiveAPI {
         try {
             payload = JSON.stringify(message);
         } catch (error) {
-            console.error("sendMessage(): Failed to serialize message:", error);
+            if (!isSuperseded()) {
+                console.error("sendMessage(): Failed to serialize message:", error);
+            }
             return false;
         }
         if (isSuperseded()) return false;
@@ -4808,7 +4819,9 @@ class GeminiLiveAPI {
             send.call(webSocket, payload);
             return true;
         } catch (error) {
-            console.error("sendMessage(): Failed to send message:", error);
+            if (!isSuperseded()) {
+                console.error("sendMessage(): Failed to send message:", error);
+            }
             return false;
         }
     }
@@ -4845,7 +4858,9 @@ class GeminiLiveAPI {
         try {
             data = messageEvent.data;
         } catch (error) {
-            console.warn("Received unreadable WebSocket message event, ignoring:", error);
+            if (!isLifecycleSuperseded()) {
+                console.warn("Received unreadable WebSocket message event, ignoring:", error);
+            }
             return;
         }
         if (isLifecycleSuperseded()) return;
@@ -4874,7 +4889,9 @@ class GeminiLiveAPI {
         try {
             events = GeminiLiveResponseMessage.parseAll(JSON.parse(data));
         } catch (error) {
-            console.error("Failed to parse incoming WebSocket message as JSON:", error);
+            if (!isLifecycleSuperseded()) {
+                console.error("Failed to parse incoming WebSocket message as JSON:", error);
+            }
             return;
         }
         /** @param {"webSocket" | "connectAttempt"} key */
@@ -4918,13 +4935,12 @@ class GeminiLiveAPI {
                 try {
                     this.isSetupComplete = true;
                 } catch (error) {
+                    if (!isCurrent()) return;
                     console.error("Error recording setup completion:", error);
-                    if (isCurrent()) {
-                        runGeminiErrorTeardownAndReport(
-                            this,
-                            () => `Could not start the session: ${formatErrorReason(error)}`
-                        );
-                    }
+                    runGeminiErrorTeardownAndReport(
+                        this,
+                        () => `Could not start the session: ${formatErrorReason(error)}`
+                    );
                     return;
                 }
                 if (!isCurrent()) return;
@@ -4945,8 +4961,8 @@ class GeminiLiveAPI {
                             return fallback.call(this);
                         },
                         (error) => {
-                            console.error("Error switching media to the WebSocket:", error);
                             if (!isCurrent()) return;
+                            console.error("Error switching media to the WebSocket:", error);
                             // Skip closing again if fallBackToWebSocketMedia() already closed WebRTC.
                             const closedWebRtc = getWebRtcCloseCount(this) !== closeCountBefore;
                             runGeminiErrorTeardownAndReport(
@@ -5037,6 +5053,7 @@ class GeminiLiveAPI {
                     return undefined;
                 },
                 (error) => {
+                    if (!isCurrent()) return;
                     console.error(`Error handling ${message.type} event:`, error);
                 },
                 isCurrent
@@ -5055,8 +5072,8 @@ class GeminiLiveAPI {
                         return undefined;
                     },
                     (error) => {
-                        console.error("Error starting the connection:", error);
                         if (!isCurrent()) return;
+                        console.error("Error starting the connection:", error);
                         runGeminiErrorTeardownAndReport(
                             this,
                             () => `Could not start the session: ${formatErrorReason(error)}`
@@ -5109,7 +5126,9 @@ class GeminiLiveAPI {
                 updateBandwidthUsage.call(this);
             }
         } catch (error) {
-            console.warn("Could not start bandwidth usage updates:", error);
+            if (!isFallbackSuperseded()) {
+                console.warn("Could not start bandwidth usage updates:", error);
+            }
         }
         if (isFallbackSuperseded()) return undefined;
         const onTransportFallback = this.onTransportFallback;
@@ -5550,6 +5569,13 @@ class GeminiLiveAPI {
 
             // An error is always followed by a close event, which reports it.
             webSocket.onerror = (event) => {
+                if (
+                    isSetupSuperseded() ||
+                    readErrorProp(this, "webSocket") !== webSocket ||
+                    isSetupSuperseded()
+                ) {
+                    return; // Superseded by disconnect() or resume().
+                }
                 console.warn("websocket error: ", event);
             };
 

@@ -30223,3 +30223,384 @@ test("runWithErrorHandler() and GeminiLiveAPI callbacks skip stale .then reads a
         process.off("unhandledRejection", onUnhandled);
     }
 });
+
+test("GeminiLiveAPI gates stale catch/error logs on lifecycle ownership across idle timer, sendMessage, onReceiveMessage, fallback, _closeWebRtcManager, and webSocket.onerror", () => {
+    const errors = [];
+    const warns = [];
+    const timers = [];
+    class FakeWS {
+        static OPEN = 1;
+        constructor() {
+            this.readyState = 1;
+            this.send = () => {};
+            this.close = () => {};
+        }
+    }
+    const { GeminiLiveAPI, GeminiLiveResponseMessage } = loadScript(
+        "gemini-live-api.js",
+        ["GeminiLiveAPI", "GeminiLiveResponseMessage"],
+        {
+            console: {
+                log() {},
+                warn: (...args) => warns.push(args.join(" ")),
+                error: (...args) => errors.push(args.join(" ")),
+            },
+            WebSocket: FakeWS,
+            performance: { now: () => 1000 },
+            setTimeout: (fn, ms) => {
+                timers.push({ fn, ms });
+                return timers.length;
+            },
+            clearTimeout() {},
+            setInterval: () => 1,
+            clearInterval() {},
+        }
+    );
+
+    const clearLogs = () => {
+        errors.length = 0;
+        warns.length = 0;
+    };
+
+    // 1. startIdleTimer() check callback catch
+    {
+        clearLogs();
+        timers.length = 0;
+        const api = new GeminiLiveAPI("http://localhost:8080", "ws://localhost:8080/ws", "m");
+        const reported = [];
+        api.onErrorMessage = (msg) => reported.push(msg);
+        api.idleTimeoutMs = 5000;
+        api.startIdleTimer();
+        let fired = false;
+        Object.defineProperty(api, "lastActivityAt", {
+            configurable: true,
+            get() {
+                if (!fired) {
+                    fired = true;
+                    api.disconnect();
+                    throw new Error("superseded idle getter boom");
+                }
+                return 1000;
+            },
+        });
+        timers[0].fn();
+        assert.equal(fired, true);
+        assert.deepEqual(errors, [], "superseded startIdleTimer check logs no stale error");
+        assert.deepEqual(reported, [], "superseded startIdleTimer check reports no error");
+
+        // Re-armed idleTimeoutMs getter supersedes old timer silently.
+        clearLogs();
+        timers.length = 0;
+        const apiRearm = new GeminiLiveAPI("http://localhost:8080", "ws://localhost:8080/ws", "m");
+        apiRearm.idleTimeoutMs = 5000;
+        apiRearm.startIdleTimer();
+        let rearmFired = false;
+        Object.defineProperty(apiRearm, "idleTimeoutMs", {
+            configurable: true,
+            get() {
+                if (!rearmFired) {
+                    rearmFired = true;
+                    Object.defineProperty(apiRearm, "idleTimeoutMs", {
+                        configurable: true,
+                        writable: true,
+                        value: 8000,
+                    });
+                    apiRearm.startIdleTimer();
+                    throw new Error("superseded idleTimeoutMs boom");
+                }
+                return 8000;
+            },
+        });
+        timers[0].fn();
+        assert.equal(rearmFired, true);
+        assert.deepEqual(errors, [], "re-armed startIdleTimer check logs no stale error");
+
+        // Positive control: non-superseded throw still logs and reports.
+        clearLogs();
+        timers.length = 0;
+        const apiLive = new GeminiLiveAPI("http://localhost:8080", "ws://localhost:8080/ws", "m");
+        const liveReported = [];
+        apiLive.onErrorMessage = (msg) => liveReported.push(msg);
+        apiLive.idleTimeoutMs = 5000;
+        apiLive.startIdleTimer();
+        Object.defineProperty(apiLive, "lastActivityAt", {
+            configurable: true,
+            get() {
+                throw new Error("active idle getter boom");
+            },
+        });
+        timers[0].fn();
+        assert.ok(errors.some((e) => e.includes("Idle timer check failed:")));
+        assert.equal(liveReported.length, 1);
+    }
+
+    // 2. sendMessage() catch blocks (webSocket getter, JSON.stringify toJSON, webSocket.send)
+    {
+        clearLogs();
+        const apiWs = new GeminiLiveAPI("http://localhost:8080", "ws://localhost:8080/ws", "m");
+        apiWs.webSocket = new FakeWS();
+        let wsGetterFired = false;
+        Object.defineProperty(apiWs, "webSocket", {
+            configurable: true,
+            get() {
+                if (!wsGetterFired) {
+                    wsGetterFired = true;
+                    apiWs.disconnect();
+                    throw new Error("superseded webSocket getter boom");
+                }
+                return null;
+            },
+            set() {},
+        });
+        assert.equal(apiWs.sendMessage({ ok: true }), false);
+        assert.equal(wsGetterFired, true);
+        assert.deepEqual(errors, [], "superseded webSocket getter logs no stale error");
+
+        clearLogs();
+        const apiJson = new GeminiLiveAPI("http://localhost:8080", "ws://localhost:8080/ws", "m");
+        apiJson.webSocket = new FakeWS();
+        assert.equal(
+            apiJson.sendMessage({
+                toJSON() {
+                    apiJson.disconnect();
+                    throw new Error("superseded toJSON boom");
+                },
+            }),
+            false
+        );
+        assert.deepEqual(errors, [], "superseded JSON.stringify logs no stale error");
+
+        clearLogs();
+        const apiSend = new GeminiLiveAPI("http://localhost:8080", "ws://localhost:8080/ws", "m");
+        const ws = new FakeWS();
+        ws.send = () => {
+            apiSend.disconnect();
+            throw new Error("superseded send boom");
+        };
+        apiSend.webSocket = ws;
+        assert.equal(apiSend.sendMessage({ hello: "world" }), false);
+        assert.deepEqual(errors, [], "superseded webSocket.send logs no stale error");
+
+        // Positive controls: non-superseded throws still log.
+        clearLogs();
+        const apiLive = new GeminiLiveAPI("http://localhost:8080", "ws://localhost:8080/ws", "m");
+        const liveWs = new FakeWS();
+        liveWs.send = () => {
+            throw new Error("live send boom");
+        };
+        apiLive.webSocket = liveWs;
+        assert.equal(
+            apiLive.sendMessage({
+                toJSON() {
+                    throw new Error("live toJSON boom");
+                },
+            }),
+            false
+        );
+        assert.equal(apiLive.sendMessage({ ok: true }), false);
+        assert.ok(errors.some((e) => e.includes("sendMessage(): Failed to serialize message:")));
+        assert.ok(errors.some((e) => e.includes("sendMessage(): Failed to send message:")));
+    }
+
+    // 3. onReceiveMessage() error handlers
+    {
+        // 3a. messageEvent.data getter disconnects then throws.
+        clearLogs();
+        const apiData = new GeminiLiveAPI("http://localhost:8080", "ws://localhost:8080/ws", "m");
+        apiData.webSocket = new FakeWS();
+        apiData.onReceiveMessage({
+            get data() {
+                apiData.disconnect();
+                throw new Error("superseded data getter boom");
+            },
+        });
+        assert.deepEqual(warns, [], "superseded messageEvent.data getter logs no stale warning");
+
+        // 3b. parseAll disconnects then throws.
+        clearLogs();
+        const origParseAll = GeminiLiveResponseMessage.parseAll;
+        const apiParse = new GeminiLiveAPI("http://localhost:8080", "ws://localhost:8080/ws", "m");
+        apiParse.webSocket = new FakeWS();
+        try {
+            GeminiLiveResponseMessage.parseAll = () => {
+                apiParse.disconnect();
+                throw new Error("superseded parseAll boom");
+            };
+            apiParse.onReceiveMessage({ data: JSON.stringify({ setupComplete: {} }) });
+        } finally {
+            GeminiLiveResponseMessage.parseAll = origParseAll;
+        }
+        assert.deepEqual(errors, [], "superseded parseAll logs no stale error");
+
+        // 3c. isSetupComplete setter disconnects then throws.
+        clearLogs();
+        const apiSetup = new GeminiLiveAPI("http://localhost:8080", "ws://localhost:8080/ws", "m");
+        const setupReported = [];
+        apiSetup.onErrorMessage = (msg) => setupReported.push(msg);
+        apiSetup.webSocket = new FakeWS();
+        apiSetup.transportMode = "websocket";
+        let setupVal = false;
+        let setupThrew = false;
+        Object.defineProperty(apiSetup, "isSetupComplete", {
+            configurable: true,
+            get: () => setupVal,
+            set(v) {
+                if (v === true && !setupThrew) {
+                    setupThrew = true;
+                    apiSetup.disconnect();
+                    throw new Error("superseded isSetupComplete setter boom");
+                }
+                setupVal = v;
+            },
+        });
+        apiSetup.onReceiveMessage({ data: JSON.stringify({ setupComplete: {} }) });
+        assert.equal(setupThrew, true);
+        assert.deepEqual(errors, [], "superseded isSetupComplete setter logs no stale error");
+        assert.deepEqual(setupReported, []);
+
+        // 3d. fallBackToWebSocketMedia disconnects then throws.
+        clearLogs();
+        const apiFb = new GeminiLiveAPI("http://localhost:8080", "ws://localhost:8080/ws", "m");
+        const fbReported = [];
+        apiFb.onErrorMessage = (msg) => fbReported.push(msg);
+        apiFb.webSocket = new FakeWS();
+        apiFb.transportMode = "webrtc";
+        apiFb.fallBackToWebSocketMedia = () => {
+            apiFb.disconnect();
+            throw new Error("superseded fallback boom");
+        };
+        apiFb.onReceiveMessage({ data: JSON.stringify({ setupComplete: {} }) });
+        assert.deepEqual(errors, [], "superseded fallBackToWebSocketMedia logs no stale error");
+        assert.deepEqual(fbReported, []);
+
+        // 3e. onReceiveResponse disconnects then throws.
+        clearLogs();
+        const apiResp = new GeminiLiveAPI("http://localhost:8080", "ws://localhost:8080/ws", "m");
+        apiResp.webSocket = new FakeWS();
+        apiResp.transportMode = "websocket";
+        apiResp.onReceiveResponse = () => {
+            apiResp.disconnect();
+            throw new Error("superseded onReceiveResponse boom");
+        };
+        apiResp.onReceiveMessage({ data: JSON.stringify({ setupComplete: {} }) });
+        assert.deepEqual(errors, [], "superseded onReceiveResponse logs no stale error");
+
+        // 3f. onConnectionStarted disconnects then throws.
+        clearLogs();
+        const apiStart = new GeminiLiveAPI("http://localhost:8080", "ws://localhost:8080/ws", "m");
+        const startReported = [];
+        apiStart.onErrorMessage = (msg) => startReported.push(msg);
+        apiStart.webSocket = new FakeWS();
+        apiStart.transportMode = "websocket";
+        apiStart.onConnectionStarted = () => {
+            apiStart.disconnect();
+            throw new Error("superseded onConnectionStarted boom");
+        };
+        apiStart.onReceiveMessage({ data: JSON.stringify({ setupComplete: {} }) });
+        assert.deepEqual(errors, [], "superseded onConnectionStarted logs no stale error");
+        assert.deepEqual(startReported, []);
+
+        // Positive controls: non-superseded throws still log.
+        clearLogs();
+        const apiLive = new GeminiLiveAPI("http://localhost:8080", "ws://localhost:8080/ws", "m");
+        apiLive.webSocket = new FakeWS();
+        apiLive.transportMode = "websocket";
+        apiLive.onReceiveResponse = () => {
+            throw new Error("live onReceiveResponse boom");
+        };
+        apiLive.onConnectionStarted = () => {
+            throw new Error("live onConnectionStarted boom");
+        };
+        apiLive.onReceiveMessage({ data: JSON.stringify({ setupComplete: {} }) });
+        assert.ok(errors.some((e) => e.includes("Error handling SETUP COMPLETE event:")));
+        assert.ok(errors.some((e) => e.includes("Error starting the connection:")));
+    }
+
+    // 4. fallBackToWebSocketMedia() updateBandwidthUsage catch
+    {
+        clearLogs();
+        const api = new GeminiLiveAPI("http://localhost:8080", "ws://localhost:8080/ws", "m");
+        api.transportMode = "webrtc";
+        api.updateBandwidthUsage = () => {
+            api.disconnect();
+            throw new Error("superseded bw boom");
+        };
+        api.fallBackToWebSocketMedia();
+        assert.equal(
+            warns.filter((w) => w.includes("Could not start bandwidth usage updates:")).length,
+            0,
+            "superseded fallBackToWebSocketMedia logs no stale bandwidth warning"
+        );
+
+        // Positive control: non-superseded throw still warns.
+        clearLogs();
+        const apiLive = new GeminiLiveAPI("http://localhost:8080", "ws://localhost:8080/ws", "m");
+        apiLive.transportMode = "webrtc";
+        apiLive.updateBandwidthUsage = () => {
+            throw new Error("live bw boom");
+        };
+        apiLive.fallBackToWebSocketMedia();
+        assert.ok(warns.some((w) => w.includes("Could not start bandwidth usage updates:")));
+    }
+
+    // 5. _closeWebRtcManager() catch and webSocket.onerror
+    {
+        clearLogs();
+        const api = new GeminiLiveAPI("http://localhost:8080", "ws://localhost:8080/ws", "m");
+        let closedOnce = false;
+        api.webRtcManager = {
+            close() {
+                if (!closedOnce) {
+                    closedOnce = true;
+                    api.disconnect();
+                    throw new Error("superseded close boom");
+                }
+            },
+        };
+        api._closeWebRtcManager();
+        assert.deepEqual(errors, [], "superseded _closeWebRtcManager logs no stale error");
+
+        // Positive control: non-superseded _closeWebRtcManager throw still logs.
+        clearLogs();
+        api.webRtcManager = {
+            close() {
+                throw new Error("live close boom");
+            },
+        };
+        api._closeWebRtcManager();
+        assert.ok(errors.some((e) => e.includes("Error closing WebRTC manager:")));
+
+        // webSocket.onerror: active socket warns, disconnected/replaced socket is silent.
+        clearLogs();
+        api.sessionId = "s1";
+        api.setupWebSocketToService();
+        const ws1 = api.webSocket;
+        const onerror1 = ws1.onerror;
+        onerror1({ type: "error" });
+        assert.equal(
+            warns.filter((w) => w.includes("websocket error:")).length,
+            1,
+            "active socket onerror still warns"
+        );
+        clearLogs();
+        api.disconnect();
+        onerror1({ type: "error" });
+        assert.equal(
+            warns.filter((w) => w.includes("websocket error:")).length,
+            0,
+            "disconnected socket onerror logs no stale warning"
+        );
+
+        clearLogs();
+        api.sessionId = "s2";
+        api.setupWebSocketToService();
+        const onerror2 = api.webSocket.onerror;
+        api.webSocket = new FakeWS();
+        onerror2({ type: "error" });
+        assert.equal(
+            warns.filter((w) => w.includes("websocket error:")).length,
+            0,
+            "replaced webSocket onerror logs no stale warning"
+        );
+    }
+});
