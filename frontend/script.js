@@ -2484,6 +2484,7 @@ async function setAvatarImage(blob, name, attempt, attemptCount = AppStateAttemp
     if (!blob || typeof blob !== "object") {
         throw new Error("use a PNG, JPEG or WebP image.");
     }
+    if (isAttemptStale("avatarAttempt", attempt, attemptCount)) return;
     const rawType = blob.type;
     if (isAttemptStale("avatarAttempt", attempt, attemptCount)) return;
     const mimeType = typeof rawType === "string" ? rawType.split(";", 1)[0].trim().toLowerCase() : "";
@@ -2681,12 +2682,15 @@ async function handleAudioFileInputChange(event) {
         const expectedVoiceCount = attemptCount + 1;
         const expectedAddGen = addBrandedVoiceGeneration + 1;
         if (!addBrandedVoice(fileName, base64)) {
+            const hasAddFailureScalars = () =>
+                addBrandedVoiceGeneration === expectedAddGen &&
+                brandedVoiceSelectionGeneration === selectionGenBeforeAdd &&
+                modalOpenAttemptCount === modalOpenBeforeAdd &&
+                showModalGeneration === dialogGenBeforeAdd;
             if (
+                !hasAddFailureScalars() ||
                 isAttemptStale("voiceAttempt", attempt, attemptCount) ||
-                addBrandedVoiceGeneration !== expectedAddGen ||
-                brandedVoiceSelectionGeneration !== selectionGenBeforeAdd ||
-                modalOpenAttemptCount !== modalOpenBeforeAdd ||
-                showModalGeneration !== dialogGenBeforeAdd
+                !hasAddFailureScalars()
             ) {
                 return;
             }
@@ -2694,28 +2698,25 @@ async function handleAudioFileInputChange(event) {
         }
         const voiceBump = AppStateAttemptLastBumped.voiceAttempt;
         const postAttempt = voiceBump && voiceBump.count === expectedVoiceCount ? voiceBump.attempt : undefined;
+        const hasVoiceUploadScalars = () =>
+            addBrandedVoiceGeneration === expectedAddGen &&
+            lastSelectedBrandedVoiceGen === expectedAddGen &&
+            brandedVoiceSelectionGeneration === selectionGenBeforeAdd + 1 &&
+            AppStateAttemptCounts.voiceAttempt === expectedVoiceCount;
         const isVoiceUploadSuperseded = () => {
-            if (
-                addBrandedVoiceGeneration !== expectedAddGen ||
-                lastSelectedBrandedVoiceGen !== expectedAddGen ||
-                brandedVoiceSelectionGeneration !== selectionGenBeforeAdd + 1
-            ) {
-                return true;
-            }
-            if (AppStateAttemptCounts.voiceAttempt !== expectedVoiceCount) return true;
+            if (!hasVoiceUploadScalars()) return true;
             if (postAttempt !== undefined) {
                 if (postAttempt !== attempt + 1) return true;
-                return isAttemptSuperseded("voiceAttempt", postAttempt, expectedVoiceCount);
+                if (isAttemptSuperseded("voiceAttempt", postAttempt, expectedVoiceCount)) return true;
+                if (!hasVoiceUploadScalars()) return true;
             }
             return false;
         };
         if (isVoiceUploadSuperseded()) return;
         setOwnedText(AppUI, "fileName", `File: ${fileName} (${durationS.toFixed(1)} s)`, () => !isVoiceUploadSuperseded());
-        if (
-            isVoiceUploadSuperseded() ||
-            modalOpenAttemptCount !== modalOpenBeforeAdd ||
-            showModalGeneration !== dialogGenBeforeAdd
-        ) {
+        const hasVoiceModalScalars = () =>
+            modalOpenAttemptCount === modalOpenBeforeAdd && showModalGeneration === dialogGenBeforeAdd;
+        if (!hasVoiceModalScalars() || isVoiceUploadSuperseded() || !hasVoiceModalScalars()) {
             return;
         }
         AppUI.showModal(
@@ -2725,20 +2726,20 @@ async function handleAudioFileInputChange(event) {
                 : `Branded voice "${fileName}" is selected. It applies from the next connection.`
         );
     } catch (error) {
-        console.error("Could not read voice sample:", error);
         if (isCatchSuperseded()) return;
         const selectionGenBeforeReason = brandedVoiceSelectionGeneration;
         const addGenBeforeReason = addBrandedVoiceGeneration;
         const modalOpenBeforeReason = modalOpenAttemptCount;
         const dialogGenBeforeReason = showModalGeneration;
+        const hasCatchReasonScalars = () =>
+            brandedVoiceSelectionGeneration === selectionGenBeforeReason &&
+            addBrandedVoiceGeneration === addGenBeforeReason &&
+            modalOpenAttemptCount === modalOpenBeforeReason &&
+            showModalGeneration === dialogGenBeforeReason;
+        console.error("Could not read voice sample:", error);
+        if (!hasCatchReasonScalars() || isCatchSuperseded() || !hasCatchReasonScalars()) return;
         const reason = errorReason(error);
-        if (
-            isCatchSuperseded() ||
-            brandedVoiceSelectionGeneration !== selectionGenBeforeReason ||
-            addBrandedVoiceGeneration !== addGenBeforeReason ||
-            modalOpenAttemptCount !== modalOpenBeforeReason ||
-            showModalGeneration !== dialogGenBeforeReason
-        ) {
+        if (!hasCatchReasonScalars() || isCatchSuperseded() || !hasCatchReasonScalars()) {
             return;
         }
         AppUI.showModal(`Could not use "${fileName}" as a voice sample: ${reason}`);
@@ -2795,7 +2796,16 @@ async function handleFcFileInputChange(event) {
             throw new Error(`the file can't be read (${reason})`);
         });
         if (modalSuperseded || isAttemptStale("fcAttempt", attempt, attemptCount)) return;
-        const rawDeclarations = GeminiLiveAPI.toFunctionDeclarations(JSON.parse(text));
+        const parsed = JSON.parse(text);
+        if (isAttemptStale("fcAttempt", attempt, attemptCount)) return;
+        const apiClass = GeminiLiveAPI;
+        if (isAttemptStale("fcAttempt", attempt, attemptCount)) return;
+        const toFunctionDeclarations = apiClass ? apiClass.toFunctionDeclarations : null;
+        if (isAttemptStale("fcAttempt", attempt, attemptCount)) return;
+        if (typeof toFunctionDeclarations !== "function") {
+            throw new TypeError("GeminiLiveAPI.toFunctionDeclarations is not a function");
+        }
+        const rawDeclarations = toFunctionDeclarations.call(apiClass, parsed);
         if (isAttemptStale("fcAttempt", attempt, attemptCount)) return;
         /** @type {Record<string, unknown>[]} */
         const declarations = [];
@@ -8335,13 +8345,16 @@ async function handleRecordClick() {
     const modalStateAtStart = modalStateChangeCount;
     const takeTokenAtStart = recordingTakeToken;
     const abandonCountBeforeClick = recordingAbandonCount;
+    const stopCountBeforeClick = recordingStopCount;
     const recordingRecord = snapshotAttempt("recordingAttempt");
-    const isSameRecordingState = () =>
+    const hasSameRecordingScalars = () =>
         recordingTakeToken === takeTokenAtStart &&
         recordingAbandonCount === abandonCountBeforeClick &&
+        recordingStopCount === stopCountBeforeClick;
+    const isSameRecordingState = () =>
+        hasSameRecordingScalars() &&
         !isAttemptRecordSuperseded("recordingAttempt", recordingRecord) &&
-        recordingTakeToken === takeTokenAtStart &&
-        recordingAbandonCount === abandonCountBeforeClick;
+        hasSameRecordingScalars();
     const isModalUnchanged = () =>
         modalOpenAttemptCount === modalOpenAtStart &&
         showModalGeneration === dialogGenAtStart &&
@@ -8744,16 +8757,18 @@ async function handleRecordClick() {
                         "It applies from the next connection."
                     );
                 } catch (error) {
-                    console.error("Could not process the recording:", error);
                     if (abandoned()) return;
                     const modalGenBeforeReset = modalStateChangeCount;
                     const modalOpenBeforeReset = modalOpenAttemptCount;
                     const dialogGenBeforeReset = showModalGeneration;
+                    const hasErrorUiScalars = () =>
+                        modalStateChangeCount === modalGenBeforeReset &&
+                        modalOpenAttemptCount === modalOpenBeforeReset &&
+                        showModalGeneration === dialogGenBeforeReset;
                     const isErrorUiSuperseded = () =>
-                        abandoned() ||
-                        modalStateChangeCount !== modalGenBeforeReset ||
-                        modalOpenAttemptCount !== modalOpenBeforeReset ||
-                        showModalGeneration !== dialogGenBeforeReset;
+                        !hasErrorUiScalars() || abandoned() || !hasErrorUiScalars();
+                    console.error("Could not process the recording:", error);
+                    if (isErrorUiSuperseded()) return;
                     resetRecordButton();
                     if (isErrorUiSuperseded()) return;
                     const reason = errorReason(error);
@@ -8768,9 +8783,11 @@ async function handleRecordClick() {
             }
             const stopCountAtStart = recordingStopCount;
             const isTakeStillRecording = () => {
-                if (recordingStopCount !== stopCountAtStart) return false;
+                if (recordingStopCount !== stopCountAtStart || isTakeScalarSuperseded() || cleanedUp) return false;
                 if (AppStateFallback.isRecording.active) return Boolean(AppStateFallback.isRecording.value);
                 const stateRead = tryReadProp(AppState, "isRecording");
+                if (recordingStopCount !== stopCountAtStart || isTakeScalarSuperseded() || cleanedUp) return false;
+                if (AppStateFallback.isRecording.active) return Boolean(AppStateFallback.isRecording.value);
                 return !stateRead.ok || Boolean(stateRead.value);
             };
             const startRecorder = recorder.start;
@@ -8810,15 +8827,25 @@ async function handleRecordClick() {
                 abortSupersededTake();
                 return;
             }
-            if (!isTakeStillRecording()) return;
+            if (!isTakeStillRecording()) {
+                if (recordingStopCount === stopCountAtStart && (isTakeSuperseded() || cleanedUp)) {
+                    abortSupersededTake();
+                }
+                return;
+            }
 
             const recordingUiGen = ++recordButtonUiGeneration;
-            const isRecordingUiOwned = () =>
+            const hasRecordingUiScalars = () =>
                 recordButtonUiGeneration === recordingUiGen &&
                 recordingStopCount === stopCountAtStart &&
+                !isTakeScalarSuperseded() &&
+                !cleanedUp;
+            const isRecordingUiOwned = () =>
+                hasRecordingUiScalars() &&
                 !isTakeSuperseded() &&
-                !cleanedUp &&
-                isTakeStillRecording();
+                hasRecordingUiScalars() &&
+                isTakeStillRecording() &&
+                hasRecordingUiScalars();
             AppUI.setButtonWithIcon("recordButton", "stop", "Stop Recording", isRecordingUiOwned);
             if (recordingStopCount !== stopCountAtStart) return;
             if (isTakeSuperseded() || cleanedUp) {
@@ -8828,7 +8855,12 @@ async function handleRecordClick() {
                 abortSupersededTake();
                 return;
             }
-            if (!isRecordingUiOwned()) return;
+            if (!isRecordingUiOwned()) {
+                if (recordingStopCount === stopCountAtStart && (isTakeSuperseded() || cleanedUp)) {
+                    abortSupersededTake();
+                }
+                return;
+            }
             setOwnedText(
                 AppUI,
                 "recordStatus",
@@ -8836,7 +8868,6 @@ async function handleRecordClick() {
                 isRecordingUiOwned
             );
         } catch (error) {
-            console.error("Could not start the reference voice recording:", error);
             const alreadyCancelled = cancelled;
             cancelled = true;
             if (recorderStarted && cancel && !cleanedUp && !alreadyCancelled) {
@@ -8857,6 +8888,7 @@ async function handleRecordClick() {
                 clearOwnedRecordingFields();
             }
             const isCatchFallbackScalarSuperseded = () =>
+                alreadyCancelled ||
                 recordingAbandonCount !== abandonCountAtStart ||
                 (takeToken !== 0 && !isCurrentTake()) ||
                 AppStateAttemptCounts.recordingAttempt !== (hasAttempt ? attemptCount : expectedAttemptCount);
@@ -8871,20 +8903,25 @@ async function handleRecordClick() {
             const modalGenBeforeReset = modalStateChangeCount;
             const modalOpenBeforeReset = modalOpenAttemptCount;
             const dialogGenBeforeReset = showModalGeneration;
+            const hasCatchUiModalScalars = () =>
+                modalStateChangeCount === modalGenBeforeReset &&
+                modalOpenAttemptCount === modalOpenBeforeReset &&
+                showModalGeneration === dialogGenBeforeReset;
             const isCatchUiSuperseded = () =>
+                !hasCatchUiModalScalars() ||
                 isCatchFallbackSuperseded() ||
                 (hasAttempt &&
                     (recorderStarted
                         ? isAttemptSuperseded("recordingAttempt", attempt, attemptCount)
                         : isAttemptDataValueSuperseded("recordingAttempt", attempt))) ||
                 isCatchFallbackScalarSuperseded() ||
-                modalStateChangeCount !== modalGenBeforeReset ||
-                modalOpenAttemptCount !== modalOpenBeforeReset ||
-                showModalGeneration !== dialogGenBeforeReset;
+                !hasCatchUiModalScalars();
             if (hasAttempt && !superseded) {
                 writeAppStateWithFallback("isRecording", false, "clear isRecording");
             }
             if (superseded || isCatchUiSuperseded()) return;
+            console.error("Could not start the reference voice recording:", error);
+            if (isCatchUiSuperseded()) return;
             if (recorderStarted) {
                 resetRecordButton();
                 if (isCatchUiSuperseded()) return;

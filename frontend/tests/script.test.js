@@ -49826,3 +49826,416 @@ test("sibling media, turn, and recording predicates re-check scalar generation c
         assert.equal(closed, false, "closeModal: returned false when getter opened another dialog");
     }
 });
+
+test("setAvatarImage(), handleAudioFileInputChange(), and handleFcFileInputChange() guard entry, intermediate, and catch ownership", async () => {
+    // 1. setAvatarImage(): already-superseded direct call returns without reading blob.type.
+    {
+        const { context } = loadApp();
+        context.useStockAvatar();
+        let typeReads = 0;
+        const blob = {
+            get type() {
+                typeReads++;
+                return "image/png";
+            },
+            size: 16,
+        };
+        await context.setAvatarImage(blob, "stale.png", 0, 0);
+        assert.equal(typeReads, 0, "setAvatarImage: stale call skips blob.type");
+    }
+
+    // 2a. handleAudioFileInputChange(): AppState.voiceAttempt getter calling selectBrandedVoice("")
+    //     during isVoiceUploadSuperseded() suppresses stale #fileName write and success modal.
+    {
+        const pcm = new Float32Array(2400);
+        pcm[0] = 0.25;
+        const fakeAudioBuf = {
+            duration: 12,
+            length: pcm.length,
+            sampleRate: 24000,
+            numberOfChannels: 1,
+            getChannelData: () => pcm,
+        };
+        const fakeOfflineCtx = class {
+            decodeAudioData() {
+                return Promise.resolve(fakeAudioBuf);
+            }
+            createBufferSource() {
+                return { buffer: null, connect() {}, start() {} };
+            }
+            startRendering() {
+                return Promise.resolve(fakeAudioBuf);
+            }
+        };
+        const { context, element } = loadApp({
+            OfflineAudioContext: fakeOfflineCtx,
+            Blob: class {
+                constructor(parts, opts) {
+                    this.parts = parts;
+                    this.type = opts?.type || "";
+                }
+            },
+            FileReader: class {
+                readAsDataURL() {
+                    this.result = "data:audio/wav;base64,UklGRg==";
+                    this.onload();
+                }
+            },
+        });
+        let fileNameWrites = 0;
+        Object.defineProperty(element("fileName"), "textContent", {
+            configurable: true,
+            get() {
+                return "";
+            },
+            set() {
+                fileNameWrites++;
+            },
+        });
+        let attemptVal = 0;
+        let readsAt2 = 0;
+        let reentered = false;
+        let inInner = false;
+        Object.defineProperty(context.AppState, "voiceAttempt", {
+            configurable: true,
+            get() {
+                if (attemptVal === 2 && !inInner) {
+                    readsAt2++;
+                    if (readsAt2 === 10 && !reentered) {
+                        reentered = true;
+                        inInner = true;
+                        try {
+                            context.selectBrandedVoice("");
+                        } finally {
+                            inInner = false;
+                        }
+                    }
+                }
+                return attemptVal;
+            },
+            set(v) {
+                attemptVal = v;
+            },
+        });
+        const fakeFile = {
+            name: "sample.wav",
+            size: 100,
+            arrayBuffer: () => Promise.resolve(new ArrayBuffer(16)),
+        };
+        await context.handleAudioFileInputChange({ target: { files: [fakeFile], value: "sample.wav" } });
+        assert.equal(reentered, true, "handleAudioFileInputChange: voiceAttempt getter re-entered");
+        assert.equal(fileNameWrites, 0, "handleAudioFileInputChange: suppressed stale #fileName write");
+        assert.equal(element("dialogMessage").textContent || "", "", "handleAudioFileInputChange: suppressed stale modal");
+    }
+
+    // 2b. handleAudioFileInputChange() catch suppresses console.error when superseded, and still logs when owned.
+    {
+        const errors = [];
+        const { context, element } = loadApp({
+            console: { log() {}, warn() {}, error: (msg) => errors.push(msg) },
+        });
+        const supersededFile = {
+            name: "stale.wav",
+            get size() {
+                context.AppState.voiceAttempt = 99;
+                throw new Error("superseded size boom");
+            },
+        };
+        await context.handleAudioFileInputChange({ target: { files: [supersededFile], value: "" } });
+        assert.deepEqual(errors, [], "handleAudioFileInputChange: suppressed stale catch console.error");
+        assert.equal(
+            element("dialogMessage").textContent || "",
+            "",
+            "handleAudioFileInputChange: suppressed stale catch modal"
+        );
+
+        const ownedFile = {
+            name: "owned.wav",
+            get size() {
+                throw new Error("owned size boom");
+            },
+        };
+        await context.handleAudioFileInputChange({ target: { files: [ownedFile], value: "" } });
+        assert.deepEqual(errors, ["Could not read voice sample:"], "handleAudioFileInputChange: owned error still logs");
+        assert.match(element("dialogMessage").textContent, /owned size boom/);
+    }
+
+    // 3. handleFcFileInputChange(): supersession inside JSON.parse(text) or GeminiLiveAPI.toFunctionDeclarations
+    //    getter skips calling toFunctionDeclarations().
+    {
+        let toFnCalls = 0;
+        const { context } = loadApp({
+            GeminiLiveAPI: Object.assign(class {}, {
+                toFunctionDeclarations(x) {
+                    toFnCalls++;
+                    return x;
+                },
+            }),
+        });
+        const hostileText = {
+            toString() {
+                context.removeFunctionDeclarations();
+                return '[{"name":"ping"}]';
+            },
+        };
+        await context.handleFcFileInputChange({
+            target: { files: [{ name: "fc.json", size: 20, text: () => Promise.resolve(hostileText) }], value: "" },
+        });
+        assert.equal(toFnCalls, 0, "handleFcFileInputChange: skipped toFunctionDeclarations after JSON.parse supersession");
+
+        const apiWithGetter = class {};
+        Object.defineProperty(apiWithGetter, "toFunctionDeclarations", {
+            configurable: true,
+            get() {
+                context2.removeFunctionDeclarations();
+                return (x) => {
+                    toFnCalls++;
+                    return x;
+                };
+            },
+        });
+        const { context: context2 } = loadApp({ GeminiLiveAPI: apiWithGetter });
+        await context2.handleFcFileInputChange({
+            target: {
+                files: [{ name: "fc2.json", size: 20, text: () => Promise.resolve('[{"name":"ping"}]') }],
+                value: "",
+            },
+        });
+        assert.equal(
+            toFnCalls,
+            0,
+            "handleFcFileInputChange: skipped toFunctionDeclarations after method-getter supersession"
+        );
+    }
+});
+
+test("handleRecordClick() suppresses stale catch logs and re-checks recordingStopCount across isRecording and recordingStartTime getters", async () => {
+    // 1. Outer catch suppresses console.error when superseded, while still stopping tracks and logging owned errors.
+    {
+        const errors = [];
+        const { context, element } = loadApp({
+            console: { log() {}, warn() {}, error: (msg) => errors.push(msg) },
+            navigator: {
+                mediaDevices: {
+                    getUserMedia() {
+                        context.closeModal();
+                        return Promise.reject(new Error("superseded gUM"));
+                    },
+                },
+            },
+        });
+        context.openModal();
+        element("newVoiceName").value = "v1";
+        await context.handleRecordClick();
+        assert.deepEqual(errors, [], "handleRecordClick outer catch: suppressed stale console.error");
+        assert.equal(
+            element("dialogMessage").textContent || "",
+            "",
+            "handleRecordClick outer catch: suppressed stale modal"
+        );
+
+        const ownedErrors = [];
+        const owned = loadApp({
+            console: { log() {}, warn() {}, error: (msg) => ownedErrors.push(msg) },
+            navigator: {
+                mediaDevices: {
+                    getUserMedia: () => Promise.reject(new Error("owned gUM")),
+                },
+            },
+        });
+        owned.context.openModal();
+        owned.element("newVoiceName").value = "v1b";
+        await owned.context.handleRecordClick();
+        assert.deepEqual(
+            ownedErrors,
+            ["Could not start the reference voice recording:"],
+            "handleRecordClick outer catch: owned error still logs"
+        );
+        assert.match(owned.element("dialogMessage").textContent, /owned gUM/);
+    }
+
+    // 2. recorder.onstop catch suppresses console.error when abandoned, and still logs owned decode errors.
+    {
+        for (const closeDuringDecode of [true, false]) {
+            const errors = [];
+            let recorderRef = null;
+            const { context, element } = loadApp({
+                console: { log() {}, warn() {}, error: (msg) => errors.push(msg) },
+                navigator: {
+                    mediaDevices: {
+                        getUserMedia: () =>
+                            Promise.resolve({ getTracks: () => [{ stop() {}, addEventListener() {} }] }),
+                    },
+                },
+                MediaRecorder: class {
+                    constructor() {
+                        this.state = "inactive";
+                        recorderRef = this;
+                    }
+                    start() {
+                        this.state = "recording";
+                    }
+                    stop() {
+                        this.state = "inactive";
+                    }
+                },
+                Blob: class {
+                    arrayBuffer() {
+                        if (closeDuringDecode) context.closeModal();
+                        return Promise.reject(new Error("decode fail"));
+                    }
+                },
+                setTimeout: () => 1,
+                clearTimeout() {},
+            });
+            context.openModal();
+            element("newVoiceName").value = "v2";
+            await context.handleRecordClick();
+            recorderRef.ondataavailable({ data: { size: 10 } });
+            await recorderRef.onstop();
+            if (closeDuringDecode) {
+                assert.deepEqual(errors, [], "recorder.onstop catch: suppressed stale console.error");
+                assert.equal(
+                    element("dialogMessage").textContent || "",
+                    "",
+                    "recorder.onstop catch: suppressed stale modal"
+                );
+            } else {
+                assert.deepEqual(
+                    errors,
+                    ["Could not process the recording:"],
+                    "recorder.onstop catch: owned error still logs"
+                );
+                assert.match(element("dialogMessage").textContent, /decode fail/);
+            }
+        }
+    }
+
+    // 3. isTakeStillRecording() / isRecordingUiOwned(): AppState.isRecording getter calling stopRecording()
+    //    (even on the very last ownership check inside setOwnedText) and returning true blocks stale status write.
+    {
+        // Sweep across every read index after isRecording = true so both direct and setOwnedText checks are verified.
+        let totalFired = 0;
+        for (let triggerRead = 1; triggerRead <= 16; triggerRead++) {
+            let readsAfterStart = 0;
+            let fired = false;
+            let inInner = false;
+            let recVal = false;
+            let staleStatusWrites = 0;
+            const { context, element } = loadApp({
+                navigator: {
+                    mediaDevices: {
+                        getUserMedia: () =>
+                            Promise.resolve({ getTracks: () => [{ stop() {}, addEventListener() {} }] }),
+                    },
+                },
+                MediaRecorder: class {
+                    constructor() {
+                        this.state = "inactive";
+                    }
+                    start() {
+                        this.state = "recording";
+                    }
+                    stop() {
+                        this.state = "inactive";
+                    }
+                },
+                setTimeout: () => 1,
+                clearTimeout() {},
+            });
+            context.openModal();
+            element("newVoiceName").value = "v3";
+            Object.defineProperty(element("recordStatus"), "textContent", {
+                configurable: true,
+                get() {
+                    return "";
+                },
+                set(v) {
+                    if (fired && !inInner && String(v).startsWith("Recording...")) {
+                        staleStatusWrites++;
+                    }
+                },
+            });
+            Object.defineProperty(context.AppState, "isRecording", {
+                configurable: true,
+                get() {
+                    if (recVal && !inInner) {
+                        readsAfterStart++;
+                        if (readsAfterStart === triggerRead && !fired) {
+                            fired = true;
+                            totalFired++;
+                            inInner = true;
+                            try {
+                                context.stopRecording();
+                            } finally {
+                                inInner = false;
+                            }
+                            return true;
+                        }
+                    }
+                    return recVal;
+                },
+                set(v) {
+                    recVal = v;
+                },
+            });
+            await context.handleRecordClick();
+            assert.equal(
+                staleStatusWrites,
+                0,
+                `isTakeStillRecording/isRecordingUiOwned: triggerRead=${triggerRead} suppressed stale Recording... write`
+            );
+        }
+        assert.ok(totalFired >= 6, `expected isRecording getter to fire across multiple read sites, got ${totalFired}`);
+    }
+
+    // 4. handleRecordClick() stop branch: AppState.recordingStartTime getter calling stopRecording()
+    //    suppresses stale "< 10 seconds" modal and duplicate recorder.stop().
+    {
+        let stopCalls = 0;
+        const { context, element } = loadApp({
+            performance: { now: () => 2000 },
+            navigator: {
+                mediaDevices: {
+                    getUserMedia: () => Promise.resolve({ getTracks: () => [{ stop() {}, addEventListener() {} }] }),
+                },
+            },
+            MediaRecorder: class {
+                constructor() {
+                    this.state = "inactive";
+                }
+                start() {
+                    this.state = "recording";
+                }
+                stop() {
+                    stopCalls++;
+                    this.state = "inactive";
+                }
+            },
+            setTimeout: () => 1,
+            clearTimeout() {},
+        });
+        context.openModal();
+        element("newVoiceName").value = "v4";
+        await context.handleRecordClick();
+        let reentered = false;
+        Object.defineProperty(context.AppState, "recordingStartTime", {
+            configurable: true,
+            get() {
+                if (!reentered) {
+                    reentered = true;
+                    context.stopRecording();
+                }
+                return 1900; // < 10 s
+            },
+        });
+        await context.handleRecordClick();
+        assert.equal(reentered, true, "handleRecordClick stop branch: recordingStartTime getter re-entered");
+        assert.equal(stopCalls, 1, "handleRecordClick stop branch: no duplicate stopRecording()");
+        assert.equal(
+            element("dialogMessage").textContent || "",
+            "",
+            "handleRecordClick stop branch: suppressed stale <10 s modal"
+        );
+    }
+});
