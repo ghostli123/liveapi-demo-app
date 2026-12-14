@@ -43350,3 +43350,575 @@ test("stopAudioInput(), cameraBtnClick(), resetSessionResources(), and endSessio
         }
     }
 });
+
+test("liveVideoManager/liveScreenManager onNewFrame and liveAudioOutputManager.onPlayerError re-check ownership after getters", () => {
+    // 1. liveVideoManager.onNewFrame & liveScreenManager.onNewFrame: re-entrant endSession() or videoAttempt bump
+    //    inside AppState.geminiLiveApi or currentApi.sendImageMessage skips stale reads/calls; normal path sends once.
+    for (const mgrKey of ["liveVideoManager", "liveScreenManager"]) {
+        for (const mode of [
+            "apiGetter-endSession",
+            "apiGetter-videoAttempt",
+            "methodGetter-endSession",
+            "methodGetter-videoAttempt",
+            "normal",
+        ]) {
+            const { context } = loadApp();
+            const mgr = {};
+            let methodReads = 0;
+            let sendCalls = 0;
+            let sentPayload = null;
+            let sentReceiver = null;
+            let hooked = false;
+            let inTrigger = false;
+            const fireSupersede = (kind) => {
+                inTrigger = true;
+                try {
+                    if (kind === "endSession") {
+                        context.endSession();
+                    } else {
+                        context.AppState.videoAttempt += 1;
+                    }
+                } finally {
+                    inTrigger = false;
+                }
+            };
+            const api = { disconnect() {}, setResumption() {} };
+            Object.defineProperty(api, "sendImageMessage", {
+                configurable: true,
+                get() {
+                    if (!inTrigger) methodReads++;
+                    if (mode.startsWith("methodGetter-") && !hooked) {
+                        hooked = true;
+                        fireSupersede(mode.slice("methodGetter-".length));
+                    }
+                    return function (frame) {
+                        if (!inTrigger) {
+                            sendCalls++;
+                            sentPayload = frame;
+                            sentReceiver = this;
+                        }
+                    };
+                },
+            });
+            context.AppState[mgrKey] = mgr;
+            context.AppState.geminiLiveApi = api;
+            context.initApplicationManagers();
+            if (mode.startsWith("apiGetter-")) {
+                Object.defineProperty(context.AppState, "geminiLiveApi", {
+                    configurable: true,
+                    get() {
+                        if (!hooked) {
+                            hooked = true;
+                            fireSupersede(mode.slice("apiGetter-".length));
+                        }
+                        return api;
+                    },
+                    set() {},
+                });
+            }
+            mgr.onNewFrame("frame-b64");
+            if (mode === "normal") {
+                assert.equal(methodReads, 1, `${mgrKey}/normal: reads sendImageMessage once`);
+                assert.equal(sendCalls, 1, `${mgrKey}/normal: invokes sendImageMessage once`);
+                assert.equal(sentPayload, "frame-b64");
+                assert.equal(sentReceiver, api);
+            } else if (mode.startsWith("apiGetter-")) {
+                assert.equal(hooked, true);
+                assert.equal(methodReads, 0, `${mgrKey}/${mode}: skips sendImageMessage getter`);
+                assert.equal(sendCalls, 0, `${mgrKey}/${mode}: skips sendImageMessage call`);
+            } else {
+                assert.equal(hooked, true);
+                assert.equal(methodReads, 1);
+                assert.equal(sendCalls, 0, `${mgrKey}/${mode}: skips stale sendImageMessage call`);
+            }
+        }
+    }
+
+    // 2. liveAudioOutputManager.onPlayerError: re-entrant endSession() inside #disconnected.hidden suppresses stale
+    //    chat error; normal connected path posts the chat error once.
+    for (const mode of ["endSession", "normal"]) {
+        const { context, element } = loadApp();
+        const chatMessages = [];
+        const chatEl = element("text-chat");
+        const origAppend = chatEl.appendChild.bind(chatEl);
+        chatEl.appendChild = (child) => {
+            chatMessages.push(child?.textContent ?? "");
+            return origAppend(child);
+        };
+        const audioOut = {};
+        context.AppState.liveAudioOutputManager = audioOut;
+        context.initApplicationManagers();
+        let fired = false;
+        const disconnectedEl = element("disconnected");
+        Object.defineProperty(disconnectedEl, "hidden", {
+            configurable: true,
+            get() {
+                if (mode === "endSession" && !fired) {
+                    fired = true;
+                    context.endSession();
+                }
+                return true;
+            },
+            set() {},
+        });
+        audioOut.onPlayerError("Audio player error");
+        if (mode === "endSession") {
+            assert.equal(fired, true);
+            assert.deepEqual(chatMessages, [], "onPlayerError skips chat error after re-entrant endSession()");
+        } else {
+            assert.deepEqual(chatMessages, ["Audio player error"]);
+        }
+    }
+});
+
+test("simulateFunctionResponse(), handleFunctionCallRequest(), endAudioStream(), and endUserTurn() re-check ownership after getters", async () => {
+    const timerGlobals = {
+        setTimeout: () => 1,
+        clearTimeout() {},
+        AbortController,
+    };
+
+    // 1. simulateFunctionResponse(): re-entrant endSession() inside api.frUrl, funcCall.name, funcCall.args,
+    //    catch AppState.geminiLiveApi, catch currentApi.webSocket, or timeout controller.abort stops stale reads/calls.
+    for (const trigger of ["frUrl", "name", "args"]) {
+        const { context } = loadApp(timerGlobals);
+        let nameReads = 0;
+        let argsReads = 0;
+        let postCalls = 0;
+        const api = {
+            disconnect() {},
+            setResumption() {},
+            sendPostRequest: async () => {
+                postCalls++;
+                return { ok: true };
+            },
+        };
+        Object.defineProperty(api, "frUrl", {
+            configurable: true,
+            get() {
+                if (trigger === "frUrl") context.endSession();
+                return "/api/post_endpoint";
+            },
+        });
+        context.AppState.geminiLiveApi = api;
+        const funcCall = {};
+        Object.defineProperty(funcCall, "name", {
+            configurable: true,
+            get() {
+                nameReads++;
+                if (trigger === "name") context.endSession();
+                return "fn";
+            },
+        });
+        Object.defineProperty(funcCall, "args", {
+            configurable: true,
+            get() {
+                argsReads++;
+                if (trigger === "args") context.endSession();
+                return { k: 1 };
+            },
+        });
+        const res = await context.simulateFunctionResponse(
+            funcCall,
+            "s1",
+            {},
+            { controller: new AbortController(), cancelled: false }
+        );
+        assert.equal(res, null, `simulateFunctionResponse/${trigger}: returns null`);
+        assert.equal(postCalls, 0, `simulateFunctionResponse/${trigger}: skips sendPostRequest`);
+        if (trigger === "frUrl") {
+            assert.equal(nameReads, 0, "frUrl supersede skips funcCall.name");
+            assert.equal(argsReads, 0, "frUrl supersede skips funcCall.args");
+        } else if (trigger === "name") {
+            assert.equal(nameReads, 1);
+            assert.equal(argsReads, 0, "name supersede skips funcCall.args");
+        } else {
+            assert.equal(nameReads, 1);
+            assert.equal(argsReads, 1);
+        }
+    }
+
+    for (const trigger of ["catchApi", "catchWs"]) {
+        const { context } = loadApp(timerGlobals);
+        const ws = {};
+        let wsReads = 0;
+        let sidReads = 0;
+        const api = {
+            disconnect() {},
+            setResumption() {},
+            frUrl: "/api/post_endpoint",
+            sendPostRequest: async () => {
+                throw new Error("sim boom");
+            },
+        };
+        Object.defineProperty(api, "webSocket", {
+            configurable: true,
+            get() {
+                wsReads++;
+                if (trigger === "catchWs") context.endSession();
+                return ws;
+            },
+        });
+        Object.defineProperty(api, "sessionId", {
+            configurable: true,
+            get() {
+                sidReads++;
+                return "s1";
+            },
+        });
+        let apiReads = 0;
+        Object.defineProperty(context.AppState, "geminiLiveApi", {
+            configurable: true,
+            get() {
+                apiReads++;
+                if (trigger === "catchApi" && apiReads === 2) context.endSession();
+                return api;
+            },
+            set() {},
+        });
+        const res = await context.simulateFunctionResponse(
+            { name: "fn", args: {} },
+            "s1",
+            ws,
+            { controller: new AbortController(), cancelled: false }
+        );
+        assert.equal(res, null, `simulateFunctionResponse/${trigger}: returns null`);
+        if (trigger === "catchApi") {
+            assert.equal(wsReads, 0, "catchApi supersede skips currentApi.webSocket");
+            assert.equal(sidReads, 0, "catchApi supersede skips currentApi.sessionId");
+        } else {
+            assert.equal(wsReads, 1);
+            assert.equal(sidReads, 0, "catchWs supersede skips currentApi.sessionId");
+        }
+    }
+
+    // Timeout callback: re-entrant endSession() inside controller.abort getter skips invoking abort("timeout").
+    {
+        const scheduled = [];
+        let resolvePost;
+        const { context } = loadApp({
+            setTimeout: (fn) => {
+                scheduled.push(fn);
+                return scheduled.length;
+            },
+            clearTimeout() {},
+            AbortController,
+        });
+        context.AppState.geminiLiveApi = {
+            disconnect() {},
+            setResumption() {},
+            frUrl: "/api/post_endpoint",
+            sendPostRequest: () =>
+                new Promise((resolve) => {
+                    resolvePost = resolve;
+                }),
+        };
+        let abortCalls = 0;
+        const controller = { signal: { aborted: false, reason: undefined } };
+        Object.defineProperty(controller, "abort", {
+            configurable: true,
+            get() {
+                context.endSession();
+                return () => {
+                    abortCalls++;
+                };
+            },
+        });
+        const pending = context.simulateFunctionResponse(
+            { name: "fn", args: {} },
+            "s1",
+            {},
+            { controller, cancelled: false }
+        );
+        assert.equal(scheduled.length, 1);
+        scheduled[0]();
+        assert.equal(abortCalls, 0, "timeout callback skips abort() after re-entrant endSession()");
+        resolvePost({ ok: true });
+        assert.equal(await pending, null);
+    }
+
+    // 2. handleFunctionCallRequest(): re-entrant endSession() inside api.toolBehavior skips fcScheduling; inside
+    //    loop AppState.geminiLiveApi skips api.webSocket; inside controller.signal skips signal.aborted.
+    {
+        const { context } = loadApp(timerGlobals);
+        let fcSchedulingReads = 0;
+        const api = {
+            disconnect() {},
+            setResumption() {},
+            webSocket: {},
+            sessionId: "s1",
+        };
+        Object.defineProperty(api, "toolBehavior", {
+            configurable: true,
+            get() {
+                context.endSession();
+                return "NON_BLOCKING";
+            },
+        });
+        Object.defineProperty(api, "fcScheduling", {
+            configurable: true,
+            get() {
+                fcSchedulingReads++;
+                return "INTERRUPT";
+            },
+        });
+        context.AppState.geminiLiveApi = api;
+        await context.handleFunctionCallRequest([{ id: "c1", name: "fn", args: {} }]);
+        assert.equal(fcSchedulingReads, 0, "toolBehavior supersede skips api.fcScheduling");
+    }
+
+    {
+        const { context } = loadApp(timerGlobals);
+        const ws = {};
+        let wsReads = 0;
+        let apiReads = 0;
+        const api = {
+            disconnect() {},
+            setResumption() {},
+            sessionId: "s1",
+            toolBehavior: "BLOCKING",
+            sendPostRequest: async () => ({}),
+        };
+        Object.defineProperty(api, "webSocket", {
+            configurable: true,
+            get() {
+                wsReads++;
+                return ws;
+            },
+        });
+        Object.defineProperty(context.AppState, "geminiLiveApi", {
+            configurable: true,
+            get() {
+                apiReads++;
+                if (apiReads === 2) context.endSession();
+                return api;
+            },
+            set() {},
+        });
+        await context.handleFunctionCallRequest([{ id: "c1", name: "fn", args: {} }]);
+        assert.equal(wsReads, 1, "loop AppState.geminiLiveApi supersede skips api.webSocket");
+    }
+
+    {
+        let abortedReads = 0;
+        let hookContext = null;
+        class ReentrantSignalAbortController {
+            get signal() {
+                if (hookContext) hookContext.endSession();
+                return {
+                    get aborted() {
+                        abortedReads++;
+                        return false;
+                    },
+                };
+            }
+            abort() {}
+        }
+        const { context } = loadApp({ ...timerGlobals, AbortController: ReentrantSignalAbortController });
+        hookContext = context;
+        context.AppState.geminiLiveApi = {
+            disconnect() {},
+            setResumption() {},
+            webSocket: {},
+            sessionId: "s1",
+            toolBehavior: "BLOCKING",
+            sendPostRequest: async () => ({}),
+        };
+        await context.handleFunctionCallRequest([{ id: "c1", name: "fn", args: {} }]);
+        assert.equal(abortedReads, 0, "controller.signal supersede skips signal.aborted");
+    }
+
+    // 3. endAudioStream(): re-entrant endSession() or micAttempt bump stops before later getters.
+    for (const trigger of ["isSetupComplete", "disableDetection", "transportMode", "wsAudioStreamActive", "normal"]) {
+        for (const supersede of trigger === "normal" ? ["none"] : ["endSession", "micAttempt"]) {
+            const { context, element } = loadApp();
+            element("micBtn").hidden = false;
+            let disableReads = 0;
+            let transportReads = 0;
+            let processorReads = 0;
+            let recordChunkCalls = 0;
+            let streamEndCalls = 0;
+            let hooked = false;
+            let inTrigger = false;
+            const fireSupersede = () => {
+                inTrigger = true;
+                try {
+                    if (supersede === "endSession") {
+                        context.endSession();
+                    } else {
+                        context.AppState.micAttempt += 1;
+                    }
+                } finally {
+                    inTrigger = false;
+                }
+            };
+            const api = {
+                disconnect() {},
+                setResumption() {},
+                sendAudioStreamEnd() {
+                    if (!inTrigger) streamEndCalls++;
+                },
+            };
+            Object.defineProperty(api, "isSetupComplete", {
+                configurable: true,
+                get() {
+                    if (trigger === "isSetupComplete" && !hooked) {
+                        hooked = true;
+                        fireSupersede();
+                    }
+                    return true;
+                },
+            });
+            Object.defineProperty(api, "disableDetection", {
+                configurable: true,
+                get() {
+                    if (!inTrigger) disableReads++;
+                    if (trigger === "disableDetection" && !hooked) {
+                        hooked = true;
+                        fireSupersede();
+                    }
+                    return false;
+                },
+            });
+            Object.defineProperty(api, "transportMode", {
+                configurable: true,
+                get() {
+                    if (!inTrigger) transportReads++;
+                    if (trigger === "transportMode" && !hooked) {
+                        hooked = true;
+                        fireSupersede();
+                    }
+                    return "websocket";
+                },
+            });
+            const audioInput = {
+                recordChunk() {
+                    if (!inTrigger) recordChunkCalls++;
+                },
+            };
+            Object.defineProperty(audioInput, "processor", {
+                configurable: true,
+                get() {
+                    if (!inTrigger) processorReads++;
+                    return {};
+                },
+            });
+            context.AppState.geminiLiveApi = api;
+            context.AppState.liveAudioInputManager = audioInput;
+            if (trigger === "wsAudioStreamActive") {
+                Object.defineProperty(context.AppState, "wsAudioStreamActive", {
+                    configurable: true,
+                    get() {
+                        if (!hooked) {
+                            hooked = true;
+                            fireSupersede();
+                        }
+                        return false;
+                    },
+                    set() {},
+                });
+            } else {
+                context.AppState.wsAudioStreamActive = false;
+            }
+            context.endAudioStream(api);
+            if (trigger === "normal") {
+                assert.equal(disableReads, 1);
+                assert.equal(transportReads, 1);
+                assert.equal(processorReads, 1);
+                assert.equal(recordChunkCalls, 1);
+                assert.equal(streamEndCalls, 1);
+            } else {
+                assert.equal(hooked, true);
+                assert.equal(recordChunkCalls, 0, `endAudioStream/${trigger}/${supersede}: skips recordChunk`);
+                assert.equal(streamEndCalls, 0, `endAudioStream/${trigger}/${supersede}: skips sendAudioStreamEnd`);
+                if (trigger === "isSetupComplete") {
+                    assert.equal(disableReads, 0, `endAudioStream/${trigger}/${supersede}: skips disableDetection`);
+                }
+                if (trigger === "disableDetection") {
+                    assert.equal(transportReads, 0, `endAudioStream/${trigger}/${supersede}: skips transportMode`);
+                }
+                if (trigger === "wsAudioStreamActive") {
+                    assert.equal(processorReads, 0, `endAudioStream/${trigger}/${supersede}: skips processor`);
+                }
+            }
+        }
+    }
+
+    // 4. endUserTurn(): re-entrant endSession() inside api.transportMode or AppState.liveAudioInputManager
+    //    skips reading audioInput.recordChunk and invoking sendVoiceActivityMessage; normal path invokes both.
+    for (const trigger of ["transportMode", "liveAudioInputManager", "normal"]) {
+        const { context } = loadApp();
+        context.AppState.userTurnActive = true;
+        let audioInputReads = 0;
+        let recordChunkReads = 0;
+        let recordChunkCalls = 0;
+        let voiceActivityCalls = 0;
+        let hooked = false;
+        let inTrigger = false;
+        const api = {
+            disconnect() {},
+            setResumption() {},
+            sendVoiceActivityMessage() {
+                if (!inTrigger) voiceActivityCalls++;
+            },
+        };
+        Object.defineProperty(api, "transportMode", {
+            configurable: true,
+            get() {
+                if (trigger === "transportMode" && !hooked) {
+                    hooked = true;
+                    inTrigger = true;
+                    try {
+                        context.endSession();
+                    } finally {
+                        inTrigger = false;
+                    }
+                }
+                return "websocket";
+            },
+        });
+        const audioInput = {};
+        Object.defineProperty(audioInput, "recordChunk", {
+            configurable: true,
+            get() {
+                if (!inTrigger) recordChunkReads++;
+                return () => {
+                    if (!inTrigger) recordChunkCalls++;
+                };
+            },
+        });
+        context.AppState.geminiLiveApi = api;
+        Object.defineProperty(context.AppState, "liveAudioInputManager", {
+            configurable: true,
+            get() {
+                if (!inTrigger) audioInputReads++;
+                if (trigger === "liveAudioInputManager" && !hooked) {
+                    hooked = true;
+                    inTrigger = true;
+                    try {
+                        context.endSession();
+                    } finally {
+                        inTrigger = false;
+                    }
+                }
+                return audioInput;
+            },
+            set() {},
+        });
+        context.endUserTurn();
+        if (trigger === "normal") {
+            assert.equal(audioInputReads, 1);
+            assert.equal(recordChunkReads, 1);
+            assert.equal(recordChunkCalls, 1);
+            assert.equal(voiceActivityCalls, 1);
+        } else {
+            assert.equal(hooked, true);
+            assert.equal(recordChunkReads, 0, `endUserTurn/${trigger}: skips audioInput.recordChunk`);
+            assert.equal(recordChunkCalls, 0, `endUserTurn/${trigger}: skips recordChunk call`);
+            assert.equal(voiceActivityCalls, 0, `endUserTurn/${trigger}: skips sendVoiceActivityMessage`);
+            if (trigger === "transportMode") {
+                assert.equal(audioInputReads, 0, "endUserTurn/transportMode: skips liveAudioInputManager");
+            }
+        }
+    }
+});

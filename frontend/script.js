@@ -681,7 +681,14 @@ function initApplicationManagers() {
     const liveAudioOutputManager = AppState.liveAudioOutputManager;
     if (liveAudioOutputManager) {
         liveAudioOutputManager.onPlayerError = (message) => {
-            if (AppUI.isHidden("disconnected")) {
+            const sessionAtStart = endSessionCount;
+            const connectAtStart = connectAttempt;
+            const resumeAtStart = resumeAttempt;
+            const isSameSession = () =>
+                endSessionCount === sessionAtStart &&
+                connectAttempt === connectAtStart &&
+                resumeAttempt === resumeAtStart;
+            if (AppUI.isHidden("disconnected") && isSameSession()) {
                 runCleanupStep("report audio player error in chat", () => newErrorMessage(message));
             }
         };
@@ -758,16 +765,32 @@ function initApplicationManagers() {
     addElementListener(videoElement, "loadedmetadata", () => AppUI.setHidden("previewPlaceholder", true));
     addElementListener(videoElement, "emptied", () => AppUI.setHidden("previewPlaceholder", false));
 
+    /**
+     * @param {string} label
+     * @param {string} b64Image
+     */
+    const sendVideoFrame = (label, b64Image) => {
+        const sessionAtStart = endSessionCount;
+        const connectAtStart = connectAttempt;
+        const resumeAtStart = resumeAttempt;
+        const videoRecord = snapshotAttempt("videoAttempt");
+        const isStillOwned = () =>
+            endSessionCount === sessionAtStart &&
+            connectAttempt === connectAtStart &&
+            resumeAttempt === resumeAtStart &&
+            !isAttemptRecordSuperseded("videoAttempt", videoRecord);
+        if (!isStillOwned()) return;
+        const currentApi = /** @type {GeminiLiveAPI | null | undefined} */ (readProp(AppState, "geminiLiveApi"));
+        if (!isStillOwned() || !currentApi) return;
+        const sendImageMessage = readProp(currentApi, "sendImageMessage");
+        if (!isStillOwned() || typeof sendImageMessage !== "function") return;
+        runCleanupStep(label, () => {
+            sendImageMessage.call(currentApi, b64Image);
+        });
+    };
+
     if (liveVideoManager) {
-        liveVideoManager.onNewFrame = (b64Image) => {
-            const currentApi = /** @type {GeminiLiveAPI | null | undefined} */ (readProp(AppState, "geminiLiveApi"));
-            const sendImageMessage = readProp(currentApi, "sendImageMessage");
-            if (currentApi && typeof sendImageMessage === "function") {
-                runCleanupStep("send camera frame", () => {
-                    sendImageMessage.call(currentApi, b64Image);
-                });
-            }
-        };
+        liveVideoManager.onNewFrame = (b64Image) => sendVideoFrame("send camera frame", b64Image);
         liveVideoManager.onEnded = (track) => {
             const sessionAtStart = endSessionCount;
             const connectAtStart = connectAttempt;
@@ -807,15 +830,7 @@ function initApplicationManagers() {
 
     const liveScreenManager = AppState.liveScreenManager;
     if (liveScreenManager) {
-        liveScreenManager.onNewFrame = (b64Image) => {
-            const currentApi = /** @type {GeminiLiveAPI | null | undefined} */ (readProp(AppState, "geminiLiveApi"));
-            const sendImageMessage = readProp(currentApi, "sendImageMessage");
-            if (currentApi && typeof sendImageMessage === "function") {
-                runCleanupStep("send screen frame", () => {
-                    sendImageMessage.call(currentApi, b64Image);
-                });
-            }
-        };
+        liveScreenManager.onNewFrame = (b64Image) => sendVideoFrame("send screen frame", b64Image);
         // The user ended the share with the browser's "Stop sharing" button.
         liveScreenManager.onEnded = (track) => {
             runCleanupStep("stopSendingVideoTrack", () => stopSendingVideoTrack(track, "screen"));
@@ -3815,24 +3830,26 @@ function cancelFunctionCalls(ids) {
  *     "cancelled", "disconnected", "replaced", or "timeout".
  */
 async function simulateFunctionResponse(funcCall, sessionId, webSocket, call) {
-    const api = /** @type {GeminiLiveAPI | null | undefined} */ (readProp(AppState, "geminiLiveApi"));
-    if (!api || !funcCall || !call) return null;
-    const controller = /** @type {AbortController | null | undefined} */ (readProp(call, "controller"));
-    if (!controller) return null;
     const startAbortCount = abortFunctionCallsCount;
     const startEndCount = endSessionCount;
+    const isSessionCancelled = () =>
+        abortFunctionCallsCount !== startAbortCount || endSessionCount !== startEndCount;
+    const api = /** @type {GeminiLiveAPI | null | undefined} */ (readProp(AppState, "geminiLiveApi"));
+    if (!api || !funcCall || !call || isSessionCancelled()) return null;
+    const controller = /** @type {AbortController | null | undefined} */ (readProp(call, "controller"));
+    if (!controller || isSessionCancelled()) return null;
     /** @type {number | null} */
     let timer = null;
     let signal;
     const readCancelState = (activeSignal) => {
         const reason = readProp(activeSignal, "reason");
         const cancelled = Boolean(
-            abortFunctionCallsCount !== startAbortCount ||
-                endSessionCount !== startEndCount ||
-                readProp(call, "cancelled") ||
+            isSessionCancelled() ||
                 reason === "cancelled" ||
                 reason === "disconnected" ||
-                reason === "replaced"
+                reason === "replaced" ||
+                readProp(call, "cancelled") ||
+                isSessionCancelled()
         );
         return { cancelled, reason };
     };
@@ -3854,7 +3871,11 @@ async function simulateFunctionResponse(funcCall, sessionId, webSocket, call) {
                 return;
             }
             try {
-                controller.abort("timeout");
+                const abort = controller.abort;
+                if (readCancelState(signal).cancelled || typeof abort !== "function") {
+                    return;
+                }
+                abort.call(controller, "timeout");
             } catch (error) {
                 console.error(`Failed to abort timed-out function call "${readProp(funcCall, "name")}":`, error);
             }
@@ -3870,7 +3891,13 @@ async function simulateFunctionResponse(funcCall, sessionId, webSocket, call) {
             throw new Error("Function simulator client is unavailable");
         }
         const frUrl = api.frUrl;
+        if (checkAbortedOrCancelled(signal)) {
+            return null;
+        }
         const functionName = funcCall.name;
+        if (checkAbortedOrCancelled(signal)) {
+            return null;
+        }
         const functionArgs = funcCall.args;
         if (checkAbortedOrCancelled(signal)) {
             return null;
@@ -3910,13 +3937,23 @@ async function simulateFunctionResponse(funcCall, sessionId, webSocket, call) {
         console.error(`Simulating ${funcName} failed:`, error);
         // After a disconnect or reconnect the old session is gone; that isn't the function's fault.
         const currentApi = /** @type {GeminiLiveAPI | null | undefined} */ (readProp(AppState, "geminiLiveApi"));
+        if (readCancelState(activeSignal).cancelled) {
+            return null;
+        }
         let sameSession = false;
         if (currentApi && currentApi === api) {
             try {
-                sameSession =
-                    currentApi.webSocket === webSocket &&
-                    currentApi.sessionId === sessionId &&
-                    !readCancelState(activeSignal).cancelled;
+                const currentWebSocket = currentApi.webSocket;
+                if (readCancelState(activeSignal).cancelled) {
+                    return null;
+                }
+                if (currentWebSocket === webSocket) {
+                    const currentSessionId = currentApi.sessionId;
+                    if (readCancelState(activeSignal).cancelled) {
+                        return null;
+                    }
+                    sameSession = currentSessionId === sessionId;
+                }
             } catch (sessionError) {
                 console.error("Failed to verify function call session state:", sessionError);
             }
@@ -3997,11 +4034,15 @@ async function handleFunctionCallRequest(functionCalls) {
     const calls = [];
 
     // Scheduling only applies to NON_BLOCKING functions.
-    const schedulingVal =
-        readProp(api, "toolBehavior") === "NON_BLOCKING"
-            ? readProp(api, "fcScheduling") || "WHEN_IDLE"
-            : null;
+    const toolBehavior = readProp(api, "toolBehavior");
     if (!isBatchActive()) return;
+    /** @type {unknown} */
+    let schedulingVal = null;
+    if (toolBehavior === "NON_BLOCKING") {
+        const fcScheduling = readProp(api, "fcScheduling");
+        if (!isBatchActive()) return;
+        schedulingVal = fcScheduling || "WHEN_IDLE";
+    }
     // Sequential, since the simulator is one chat session per connection.
     const responses = [];
     try {
@@ -4048,7 +4089,9 @@ async function handleFunctionCallRequest(functionCalls) {
         for (const [i, funcCall] of validCalls.entries()) {
             if (!isBatchActive()) break;
             let stillSameSocket = false;
-            if (readProp(AppState, "geminiLiveApi") === api) {
+            const currentApi = readProp(AppState, "geminiLiveApi");
+            if (!isBatchActive()) break;
+            if (currentApi === api) {
                 try {
                     stillSameSocket = api.webSocket === webSocket && isBatchActive();
                 } catch (error) {
@@ -4056,10 +4099,12 @@ async function handleFunctionCallRequest(functionCalls) {
                 }
             }
             if (!stillSameSocket) break;
-            if (
-                calls[i].cancelled ||
-                readProp(readProp(calls[i].controller, "signal"), "aborted")
-            ) {
+            if (calls[i].cancelled) {
+                continue; // Cancelled before it started.
+            }
+            const callSignal = readProp(calls[i].controller, "signal");
+            if (!isBatchActive()) break;
+            if (readProp(callSignal, "aborted")) {
                 continue; // Cancelled before it started.
             }
             if (!isBatchActive()) break;
@@ -5145,26 +5190,25 @@ function endAudioStream(api) {
     const micRecord = snapshotAttempt("micAttempt");
     const isStillOwned = () =>
         endSessionCount === sessionAtStart && !isAttemptRecordSuperseded("micAttempt", micRecord);
+    if (!isStillOwned()) return;
     const currentApi = /** @type {GeminiLiveAPI | null | undefined} */ (
         arguments.length > 0 ? api : readProp(AppState, "geminiLiveApi")
     );
-    if (
-        !isStillOwned() ||
-        !currentApi ||
-        !readProp(currentApi, "isSetupComplete") ||
-        readProp(currentApi, "disableDetection") ||
-        isWebRtcTransport(currentApi) ||
-        !isMicOn() ||
-        !isStillOwned()
-    ) {
-        return;
-    }
+    if (!isStillOwned() || !currentApi) return;
+    if (!readProp(currentApi, "isSetupComplete") || !isStillOwned()) return;
+    if (readProp(currentApi, "disableDetection") || !isStillOwned()) return;
+    if (isWebRtcTransport(currentApi) || !isStillOwned()) return;
+    if (!isMicOn() || !isStillOwned()) return;
     const audioInput = /** @type {LiveAudioInputManager | null | undefined} */ (
         readProp(AppState, "liveAudioInputManager")
     );
     if (!isStillOwned()) return;
-    if (!readAppStateWithFallback("wsAudioStreamActive", false) && !readProp(audioInput, "processor")) return;
+    const streamActive = readAppStateWithFallback("wsAudioStreamActive", false);
     if (!isStillOwned()) return;
+    if (!streamActive) {
+        const processor = readProp(audioInput, "processor");
+        if (!isStillOwned() || !processor) return;
+    }
     runCleanupStep("endAudioStream recordChunk", () => {
         const recordChunk = audioInput?.recordChunk;
         if (isStillOwned() && typeof recordChunk === "function") {
@@ -5550,10 +5594,11 @@ function endUserTurn() {
     // Over WebSocket, audio is sent every audioInterval ms; send what is
     // buffered first, or the end of the utterance arrives after activity_end.
     runCleanupStep("endUserTurn recordChunk", () => {
-        if (!isStillOwned() || isWebRtcTransport(api)) return;
+        if (!isStillOwned() || isWebRtcTransport(api) || !isStillOwned()) return;
         const audioInput = AppState.liveAudioInputManager;
-        const recordChunk = audioInput?.recordChunk;
-        if (isStillOwned() && audioInput && typeof recordChunk === "function") {
+        if (!isStillOwned() || !audioInput) return;
+        const recordChunk = audioInput.recordChunk;
+        if (isStillOwned() && typeof recordChunk === "function") {
             recordChunk.call(audioInput);
         }
     });
