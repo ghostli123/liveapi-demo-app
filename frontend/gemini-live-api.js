@@ -1199,7 +1199,7 @@ const activeSetupWsRecords = [];
  * Tracks active `openPreparedWebSocket()` invocations so catch/post-open checks
  * know whether a nested `setupWebSocketToService()`, `abandonSession()`, or
  * teardown already superseded or handled the session.
- * @type {Array<{ api: unknown, sessionId: unknown, invokingOwnSetup: boolean, ownSetupWsGen: number | null, abandoned: boolean, teardownHandledWs: boolean }>}
+ * @type {Array<{ api: unknown, sessionId: unknown, invokingOwnSetup: boolean, ownSetupWsGen: number | null, openedWebSockets: Set<unknown>, abandoned: boolean, teardownHandledWs: boolean }>}
  */
 const activeOpenWsRecords = [];
 
@@ -1318,10 +1318,35 @@ function markAbandonedSession(api, sessionId) {
 
 /**
  * @param {unknown} api
+ * @param {number} setupWsGen
+ * @param {unknown} sessionId
+ * @param {unknown} webSocket
  */
-function markOpenWsHandledByTeardown(api) {
+function recordOpenedWebSocket(api, setupWsGen, sessionId, webSocket) {
+    if (!webSocket) return;
     for (let i = activeOpenWsRecords.length - 1; i >= 0; i--) {
-        if (activeOpenWsRecords[i].api === api) {
+        const record = activeOpenWsRecords[i];
+        if (
+            record.api === api &&
+            (record.ownSetupWsGen === setupWsGen ||
+                (sessionId !== undefined && sessionId !== null && record.sessionId === sessionId))
+        ) {
+            record.openedWebSockets.add(webSocket);
+        }
+    }
+}
+
+/**
+ * @param {unknown} api
+ * @param {unknown} webSocket
+ */
+function markOpenWsHandledByTeardown(api, webSocket) {
+    if (!webSocket) return;
+    for (let i = activeOpenWsRecords.length - 1; i >= 0; i--) {
+        if (
+            activeOpenWsRecords[i].api === api &&
+            activeOpenWsRecords[i].openedWebSockets.has(webSocket)
+        ) {
             activeOpenWsRecords[i].teardownHandledWs = true;
         }
     }
@@ -2379,7 +2404,7 @@ class GeminiLiveAPI {
                 }
             }
             if (webSocket) {
-                markOpenWsHandledByTeardown(this);
+                markOpenWsHandledByTeardown(this, webSocket);
                 for (const prop of /** @type {const} */ (["onopen", "onclose", "onerror", "onmessage"])) {
                     try {
                         webSocket[prop] = null;
@@ -2557,12 +2582,13 @@ class GeminiLiveAPI {
         const setupWsBefore = getApiCounter(setupWsAttemptCounts, this);
         const wsCloseBefore = getApiCounter(wsCloseCounts, this);
         const startBefore = getApiCounter(sessionStartCounts, this);
-        /** @type {{ api: unknown, sessionId: unknown, invokingOwnSetup: boolean, ownSetupWsGen: number | null, abandoned: boolean, teardownHandledWs: boolean }} */
+        /** @type {{ api: unknown, sessionId: unknown, invokingOwnSetup: boolean, ownSetupWsGen: number | null, openedWebSockets: Set<unknown>, abandoned: boolean, teardownHandledWs: boolean }} */
         const openRecord = {
             api: this,
             sessionId,
             invokingOwnSetup: false,
             ownSetupWsGen: null,
+            openedWebSockets: new Set(),
             abandoned: false,
             teardownHandledWs: false,
         };
@@ -2692,7 +2718,7 @@ class GeminiLiveAPI {
                 getApiCounter(setupWsAttemptCounts, this) !== setupWsBefore ||
                 getApiCounter(wsCloseCounts, this) !== wsCloseBefore ||
                 getApiCounter(idleTimerStartCounts, this) !== expectedIdleStart ||
-                (startRecord.ownIdleStartGen === null &&
+                (!startRecord.invokingOwnStart &&
                     getApiCounter(idleTimerClearCounts, this) !== idleClearBefore)
             );
         };
@@ -3107,7 +3133,7 @@ class GeminiLiveAPI {
                 (allowOwnIdleStart
                     ? getApiCounter(idleTimerStartCounts, this) > idleStartBeforeIdle + 1
                     : getApiCounter(idleTimerStartCounts, this) !== idleStartBeforeIdle) ||
-                (getApiCounter(idleTimerStartCounts, this) === idleStartBeforeIdle &&
+                (!allowOwnIdleStart &&
                     getApiCounter(idleTimerClearCounts, this) !== idleClearBeforeIdle) ||
                 (currentAttemptVal !== undefined && currentAttemptVal !== attempt)
             );
@@ -3958,7 +3984,7 @@ class GeminiLiveAPI {
                 (allowOwnIdleStart
                     ? getApiCounter(idleTimerStartCounts, this) > idleStartBeforeIdle + 1
                     : getApiCounter(idleTimerStartCounts, this) !== idleStartBeforeIdle) ||
-                (getApiCounter(idleTimerStartCounts, this) === idleStartBeforeIdle &&
+                (!allowOwnIdleStart &&
                     getApiCounter(idleTimerClearCounts, this) !== idleClearBeforeIdle) ||
                 (currentAttemptVal !== undefined && currentAttemptVal !== attempt)
             );
@@ -5133,6 +5159,7 @@ class GeminiLiveAPI {
             }
         };
         try {
+            recordOpenedWebSocket(this, setupWsGen, sessionId, webSocket);
             webSocketAttempted = true;
             this.webSocket = webSocket;
             if (isSetupSuperseded()) {

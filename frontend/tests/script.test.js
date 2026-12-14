@@ -47508,3 +47508,244 @@ test("handleFunctionCallRequest() and handleRecordClick() catch re-check cancell
         }
     }
 });
+
+test("onNewAudioRecordingChunk, newMicSelected, refreshDeviceLists, handleSessionResumptionReconnect, and record-button helpers guard post-attempt and isSessionUnended ownership", async () => {
+    // 1. liveAudioInputManager.onNewAudioRecordingChunk: supersession inside AppState.micAttempt
+    //    getter during snapshotAttempt("micAttempt") aborts before reading AppState.geminiLiveApi.
+    {
+        const app = loadSession();
+        let staleApiReads = 0;
+        let ended = false;
+        let inEndSession = false;
+        const api = app.context.AppState.geminiLiveApi;
+        Object.defineProperty(app.context.AppState, "geminiLiveApi", {
+            configurable: true,
+            get() {
+                if (ended && !inEndSession) staleApiReads++;
+                return api;
+            },
+            set() {},
+        });
+        Object.defineProperty(app.context.AppState, "micAttempt", {
+            configurable: true,
+            get() {
+                if (!ended) {
+                    ended = true;
+                    inEndSession = true;
+                    app.context.endSession();
+                    inEndSession = false;
+                }
+                return 1;
+            },
+            set() {},
+        });
+        app.context.AppState.liveAudioInputManager.onNewAudioRecordingChunk("AAAA");
+        assert.equal(ended, true, "onNewAudioRecordingChunk: endSession fired in micAttempt getter");
+        assert.equal(staleApiReads, 0, "onNewAudioRecordingChunk: skips AppState.geminiLiveApi after supersession");
+    }
+
+    // 2. newMicSelected(): supersession inside AppState.micAttempt getter during
+    //    snapshotAttempt("micAttempt") aborts before reading AppState.liveAudioInputManager.
+    {
+        const app = loadSession();
+        let staleAudioInputReads = 0;
+        let ended = false;
+        let inEndSession = false;
+        Object.defineProperty(app.context.AppState, "liveAudioInputManager", {
+            configurable: true,
+            get() {
+                if (ended && !inEndSession) staleAudioInputReads++;
+                return null;
+            },
+            set() {},
+        });
+        Object.defineProperty(app.context.AppState, "micAttempt", {
+            configurable: true,
+            get() {
+                if (!ended) {
+                    ended = true;
+                    inEndSession = true;
+                    app.context.endSession();
+                    inEndSession = false;
+                }
+                return 1;
+            },
+            set() {},
+        });
+        app.context.newMicSelected();
+        assert.equal(ended, true, "newMicSelected: endSession fired in micAttempt getter");
+        assert.equal(
+            staleAudioInputReads,
+            0,
+            "newMicSelected: skips AppState.liveAudioInputManager after supersession"
+        );
+    }
+
+    // 3. refreshDeviceLists(): nested refreshDeviceLists() triggered during nextAttempt("deviceListAttempt")
+    //    stops the superseded outer call before invoking enumerateDevices(), while frozen AppState still runs.
+    {
+        let enumerateCalls = 0;
+        const app = loadApp({
+            navigator: {
+                mediaDevices: {
+                    enumerateDevices: async () => {
+                        enumerateCalls++;
+                        return [];
+                    },
+                },
+            },
+        });
+        let stored = 0;
+        let nested = false;
+        let nestedPromise = null;
+        Object.defineProperty(app.context.AppState, "deviceListAttempt", {
+            configurable: true,
+            get() {
+                return stored;
+            },
+            set(value) {
+                stored = value;
+                if (!nested) {
+                    nested = true;
+                    nestedPromise = app.context.refreshDeviceLists();
+                }
+            },
+        });
+        await app.context.refreshDeviceLists();
+        await nestedPromise;
+        assert.equal(nested, true, "refreshDeviceLists: nested refresh triggered");
+        assert.equal(enumerateCalls, 2, "refreshDeviceLists: superseded outer call skips enumerateDevices()");
+    }
+    {
+        let enumerateCalls = 0;
+        const app = loadApp({
+            navigator: {
+                mediaDevices: {
+                    enumerateDevices: async () => {
+                        enumerateCalls++;
+                        return [];
+                    },
+                },
+            },
+            console: { log() {}, warn() {}, error() {} },
+        });
+        Object.freeze(app.context.AppState);
+        await app.context.refreshDeviceLists();
+        assert.equal(enumerateCalls, 2, "refreshDeviceLists: frozen AppState still enumerates devices");
+    }
+
+    // 4. handleSessionResumptionReconnect(): re-entrant endSession() inside AppState.geminiLiveApi
+    //    getter (both on entry and inside isSessionUnended(), returning api or throwing) skips resume().
+    for (const mode of ["entry-return", "mid-return", "mid-throw"]) {
+        const app = loadApp();
+        let readHandle = false;
+        let ended = false;
+        let resumeCalls = 0;
+        const api = {
+            transportMode: "webrtc",
+            get latestResumptionHandle() {
+                readHandle = true;
+                return "h-1";
+            },
+            resume() {
+                resumeCalls++;
+                return Promise.resolve();
+            },
+            disconnect() {},
+            onErrorMessage() {},
+        };
+        Object.defineProperty(app.context.AppState, "geminiLiveApi", {
+            configurable: true,
+            get() {
+                if (mode === "entry-return" && !ended) {
+                    ended = true;
+                    app.context.endSession();
+                    return api;
+                }
+                if (mode !== "entry-return" && readHandle && !ended) {
+                    ended = true;
+                    app.context.endSession();
+                    if (mode === "mid-throw") {
+                        throw new Error("geminiLiveApi getter boom");
+                    }
+                }
+                return api;
+            },
+            set() {},
+        });
+        await app.context.handleSessionResumptionReconnect();
+        assert.equal(ended, true, `handleSessionResumptionReconnect(${mode}): endSession ran`);
+        assert.equal(resumeCalls, 0, `handleSessionResumptionReconnect(${mode}): skips stale resume()`);
+    }
+
+    // 5. showRecordingProcessing() and resetRecordButton(): supersession inside AppState.recordingAttempt
+    //    getter during snapshotAttempt("recordingAttempt") skips AppState.isRecording and #recordButton writes.
+    {
+        const app = loadApp();
+        let abandoned = false;
+        let staleIsRecordingWrites = 0;
+        let storedIsRecording = true;
+        Object.defineProperty(app.context.AppState, "isRecording", {
+            configurable: true,
+            get() {
+                return storedIsRecording;
+            },
+            set(value) {
+                if (abandoned && value === false) staleIsRecordingWrites++;
+                storedIsRecording = value;
+            },
+        });
+        Object.defineProperty(app.context.AppState, "recordingAttempt", {
+            configurable: true,
+            get() {
+                if (!abandoned) {
+                    abandoned = true;
+                    app.context.abandonActiveRecording();
+                    storedIsRecording = true;
+                    staleIsRecordingWrites = 0;
+                }
+                return 1;
+            },
+            set() {},
+        });
+        app.context.showRecordingProcessing();
+        assert.equal(abandoned, true, "showRecordingProcessing: abandon ran in recordingAttempt getter");
+        assert.equal(staleIsRecordingWrites, 0, "showRecordingProcessing: skips stale isRecording = false");
+        assert.equal(storedIsRecording, true, "showRecordingProcessing: preserves replacement take isRecording");
+    }
+    {
+        const app = loadApp();
+        const recordBtn = app.element("recordButton");
+        recordBtn.disabled = true;
+        let abandoned = false;
+        let staleDisabledWrites = 0;
+        let storedDisabled = true;
+        Object.defineProperty(recordBtn, "disabled", {
+            configurable: true,
+            get() {
+                return storedDisabled;
+            },
+            set(value) {
+                if (abandoned && value === false) staleDisabledWrites++;
+                storedDisabled = value;
+            },
+        });
+        Object.defineProperty(app.context.AppState, "recordingAttempt", {
+            configurable: true,
+            get() {
+                if (!abandoned) {
+                    abandoned = true;
+                    app.context.abandonActiveRecording();
+                    storedDisabled = true;
+                    staleDisabledWrites = 0;
+                }
+                return 1;
+            },
+            set() {},
+        });
+        app.context.resetRecordButton();
+        assert.equal(abandoned, true, "resetRecordButton: abandon ran in recordingAttempt getter");
+        assert.equal(staleDisabledWrites, 0, "resetRecordButton: skips stale recordButton.disabled = false");
+        assert.equal(storedDisabled, true, "resetRecordButton: preserves replacement recordButton.disabled");
+    }
+});

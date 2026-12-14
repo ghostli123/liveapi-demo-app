@@ -737,6 +737,7 @@ function initApplicationManagers() {
                 endSessionCount === sessionAtStart &&
                 audioStreamEndCount === streamEndAtStart &&
                 !isAttemptRecordSuperseded("micAttempt", micRecord);
+            if (!isStillOwned()) return;
             const currentApi = /** @type {GeminiLiveAPI | null | undefined} */ (readProp(AppState, "geminiLiveApi"));
             if (!isStillOwned() || !currentApi) return;
             const sendAudioMessage = readProp(currentApi, "sendAudioMessage");
@@ -3695,21 +3696,32 @@ function showUsage(usage) {
 }
 
 async function handleSessionResumptionReconnect() {
-    const api = /** @type {GeminiLiveAPI | null | undefined} */ (readProp(AppState, "geminiLiveApi"));
-    if (!api) return;
-
     const sessionAtStart = endSessionCount;
     const connectAtStart = connectAttempt;
+    const resumeAtEntry = resumeAttempt;
+    const api = /** @type {GeminiLiveAPI | null | undefined} */ (readProp(AppState, "geminiLiveApi"));
+    if (
+        !api ||
+        endSessionCount !== sessionAtStart ||
+        connectAttempt !== connectAtStart ||
+        resumeAttempt !== resumeAtEntry
+    ) {
+        return;
+    }
+
     const attempt = ++resumeAttempt;
+    const isSessionCountersCurrent = () =>
+        endSessionCount === sessionAtStart && connectAttempt === connectAtStart && attempt === resumeAttempt;
     const isSessionUnended = () => {
-        if (endSessionCount !== sessionAtStart || connectAttempt !== connectAtStart || attempt !== resumeAttempt) {
+        if (!isSessionCountersCurrent()) {
             return false;
         }
         try {
-            return AppState.geminiLiveApi === api;
+            const matchesApi = AppState.geminiLiveApi === api;
+            return isSessionCountersCurrent() && matchesApi;
         } catch {
             // Best effort; still recover the stuck UI if AppState.geminiLiveApi throws.
-            return true;
+            return isSessionCountersCurrent();
         }
     };
     const reportResumeFailure = (
@@ -6271,6 +6283,7 @@ function newMicSelected() {
         endSessionCount === sessionAtStart &&
         micSelectionGeneration === selectionGen &&
         !isAttemptRecordSuperseded("micAttempt", micRecord);
+    if (!isStillOwned()) return;
     const audioInput = /** @type {LiveAudioInputManager | null | undefined} */ (
         readProp(AppState, "liveAudioInputManager")
     );
@@ -6479,6 +6492,9 @@ async function refreshDeviceLists() {
     const isSuperseded = () =>
         AppStateAttemptCounts.deviceListAttempt !== attemptCount ||
         (hasAttempt && isAttemptSuperseded("deviceListAttempt", attempt, attemptCount));
+    if (isSuperseded()) {
+        return;
+    }
     const [cameras, mics] = await Promise.all([
         getAvailableDevices("videoinput", "Camera"),
         getAvailableDevices("audioinput", "Microphone"),
@@ -7959,6 +7975,7 @@ function resetRecordButton() {
         recordingTakeToken === takeTokenAtStart &&
         recordingAbandonCount === abandonCountAtStart &&
         !isAttemptRecordSuperseded("recordingAttempt", recordingRecord);
+    if (!isStillOwned()) return;
     runCleanupStep("enable recordButton", () => setOwnedDisabled(AppUI, "recordButton", false, isStillOwned));
     if (!isStillOwned()) return;
     runCleanupStep("reset recordButton label", () =>
@@ -8778,6 +8795,7 @@ function showRecordingProcessing(skipClearIsRecording = false) {
         recordingTakeToken === takeTokenAtStart &&
         recordingAbandonCount === abandonCountAtStart &&
         !isAttemptRecordSuperseded("recordingAttempt", recordingRecord);
+    if (!isStillOwned()) return;
     if (!skipClearIsRecording) {
         writeAppStateWithFallback("isRecording", false, "clear isRecording");
         if (!isStillOwned()) return;

@@ -29374,3 +29374,264 @@ test("setupWebSocketToService() rolls back superseded sockets across updateBandw
         );
     }
 });
+
+test("_startIdleTimerForSession() reports throwing custom startIdleTimer overrides after clearIdleTimer() and _teardownSession() ignores foreign webSocket handles", async () => {
+    // 1. 732-F7b (idle): custom startIdleTimer() override calling clearIdleTimer() then throwing
+    //    is not misclassified as superseded, so abandonSession(), teardown, and onErrorMessage() run;
+    //    pre-call clearIdleTimer() inside the startIdleTimer getter remains superseded.
+    {
+        const abandoned = [];
+        const errors = [];
+        const { GeminiLiveAPI } = loadScript("gemini-live-api.js", ["GeminiLiveAPI"], {
+            AbortController,
+            console: { log() {}, warn() {}, error() {} },
+        });
+        const api = new GeminiLiveAPI("ws://localhost/ws", "http://localhost/ctrl", "http://localhost/fr");
+        api.abandonSession = (id) => abandoned.push(id);
+        api.onErrorMessage = (msg) => errors.push(msg);
+        api.startIdleTimer = function () {
+            this.clearIdleTimer();
+            throw new Error("custom idle boom");
+        };
+        assert.throws(() => api._startIdleTimerForSession("s-idle"), /custom idle boom/);
+        assert.deepEqual(abandoned, ["s-idle"], "custom startIdleTimer throw abandons session");
+        assert.deepEqual(
+            errors,
+            ["Could not start the session idle timer: custom idle boom"],
+            "custom startIdleTimer throw reports error"
+        );
+    }
+    {
+        const abandoned = [];
+        const errors = [];
+        const { GeminiLiveAPI } = loadScript("gemini-live-api.js", ["GeminiLiveAPI"], {
+            AbortController,
+            console: { log() {}, warn() {}, error() {} },
+        });
+        const api = new GeminiLiveAPI("ws://localhost/ws", "http://localhost/ctrl", "http://localhost/fr");
+        api.abandonSession = (id) => abandoned.push(id);
+        api.onErrorMessage = (msg) => errors.push(msg);
+        Object.defineProperty(api, "startIdleTimer", {
+            configurable: true,
+            get() {
+                this.clearIdleTimer();
+                throw new Error("pre-call getter boom");
+            },
+        });
+        assert.throws(() => api._startIdleTimerForSession("s-pre-idle"), /pre-call getter boom/);
+        assert.deepEqual(abandoned, [], "pre-call getter clearIdleTimer remains superseded (no abandon)");
+        assert.deepEqual(errors, [], "pre-call getter clearIdleTimer remains superseded (no error)");
+    }
+
+    // 1b. connect() and resume(): custom _startIdleTimerForSession() override calling clearIdleTimer()
+    //     then throwing still abandons, tears down, and reports the error.
+    for (const flow of ["connect", "resume"]) {
+        const sockets = [];
+        class FakeWS {
+            constructor() {
+                this.readyState = 1;
+                this.closeCalls = [];
+                sockets.push(this);
+            }
+            send() {}
+            close(code) {
+                this.closeCalls.push(code);
+            }
+        }
+        FakeWS.CONNECTING = 0;
+        FakeWS.OPEN = 1;
+        FakeWS.CLOSED = 3;
+        const abandoned = [];
+        const errors = [];
+        const { GeminiLiveAPI } = loadScript("gemini-live-api.js", ["GeminiLiveAPI"], {
+            AbortController,
+            WebSocket: FakeWS,
+            setTimeout: () => 1,
+            clearTimeout: () => {},
+            setInterval: () => 2,
+            clearInterval: () => {},
+            console: { log() {}, warn() {}, error() {} },
+            fetch: async (url, init) => {
+                const body = JSON.parse(init.body);
+                if (body.command === "disconnect") {
+                    abandoned.push(body.session_id);
+                }
+                return {
+                    ok: true,
+                    status: 200,
+                    headers: { get: () => "application/json" },
+                    json: async () => ({ project_id: "p1", idle_timeout_s: 30 }),
+                };
+            },
+        });
+        const api = new GeminiLiveAPI("ws://localhost:18731/ws", "/api/control", "/api/post_endpoint");
+        api.onErrorMessage = (msg) => errors.push(msg);
+        api._startIdleTimerForSession = function () {
+            this.clearIdleTimer();
+            throw new Error(`custom ${flow} idle boom`);
+        };
+        if (flow === "connect") {
+            await api.connect();
+        } else {
+            await assert.rejects(() => api.resume("h-1"), /custom resume idle boom/);
+        }
+        assert.equal(abandoned.length, 1, `${flow}: custom _startIdleTimerForSession throw abandons session`);
+        assert.deepEqual(
+            errors,
+            [`Could not start the session idle timer: custom ${flow} idle boom`],
+            `${flow}: custom _startIdleTimerForSession throw reports error`
+        );
+        assert.equal(sockets.length, 1, `${flow}: created socket`);
+        assert.equal(sockets[0].closeCalls.length, 1, `${flow}: tore down socket on idle error`);
+    }
+
+    // 2. 732-F7b (teardown): _teardownSession() closing a foreign pre-existing this.webSocket
+    //    before setupWebSocketToService() opens its own socket does not mark openPreparedWebSocket()
+    //    as handled, so openPreparedWebSocket() still abandons the prepared sessionId.
+    for (const stage of ["getter", "proxyUrl", "other-session"]) {
+        const sockets = [];
+        class FakeWS {
+            constructor(url) {
+                this.url = String(url);
+                this.readyState = 1;
+                this.closeCalls = [];
+                sockets.push(this);
+            }
+            send() {}
+            close(code) {
+                this.closeCalls.push(code);
+            }
+        }
+        FakeWS.CONNECTING = 0;
+        FakeWS.OPEN = 1;
+        FakeWS.CLOSED = 3;
+        const abandoned = [];
+        const { GeminiLiveAPI } = loadScript("gemini-live-api.js", ["GeminiLiveAPI"], {
+            AbortController,
+            WebSocket: FakeWS,
+            setTimeout: () => 1,
+            clearTimeout: () => {},
+            setInterval: () => 2,
+            clearInterval: () => {},
+            console: { log() {}, warn() {}, error() {} },
+        });
+        const api = new GeminiLiveAPI("ws://localhost:18731/ws", "/api/control", "/api/post_endpoint");
+        api.abandonSession = (id) => abandoned.push(id);
+        const foreignClosed = [];
+        const foreignWs = {
+            readyState: 1,
+            close(code) {
+                foreignClosed.push(code);
+            },
+        };
+        api.webSocket = foreignWs;
+        api.sessionId = "s-prepared";
+        const origSetup = GeminiLiveAPI.prototype.setupWebSocketToService;
+        if (stage === "getter") {
+            let triggered = false;
+            Object.defineProperty(api, "setupWebSocketToService", {
+                configurable: true,
+                get() {
+                    if (!triggered) {
+                        triggered = true;
+                        api.disconnect();
+                    }
+                    return origSetup;
+                },
+            });
+        } else if (stage === "proxyUrl") {
+            let triggered = false;
+            Object.defineProperty(api, "proxyUrl", {
+                configurable: true,
+                get() {
+                    if (!triggered) {
+                        triggered = true;
+                        api.disconnect();
+                    }
+                    return "ws://localhost:18731/ws";
+                },
+            });
+        } else {
+            // A nested setupWebSocketToService() for a different sessionId opens a socket that
+            // teardown closes; the outer prepared sessionId still was never opened and must abandon.
+            let triggered = false;
+            Object.defineProperty(api, "proxyUrl", {
+                configurable: true,
+                get() {
+                    if (!triggered) {
+                        triggered = true;
+                        api.sessionId = "s-other";
+                        origSetup.call(api);
+                        api._teardownSession({ abandonConnecting: false });
+                    }
+                    return "ws://localhost:18731/ws";
+                },
+            });
+        }
+        api.openPreparedWebSocket("s-prepared");
+        assert.deepEqual(
+            abandoned,
+            ["s-prepared"],
+            `foreign webSocket (${stage}): openPreparedWebSocket() still abandons s-prepared`
+        );
+        if (stage !== "other-session") {
+            assert.deepEqual(foreignClosed, [1000], `foreign webSocket (${stage}): foreign socket closed`);
+        } else {
+            assert.equal(sockets.length, 1, "other-session: opened only s-other socket");
+            assert.equal(sockets[0].closeCalls.length, 1, "other-session: s-other socket closed");
+        }
+    }
+
+    // 2b. Control: when setupWebSocketToService() DID open its own socket and _teardownSession()
+    //     closed that socket, openPreparedWebSocket() does not send a redundant abandonSession().
+    {
+        const sockets = [];
+        class FakeWS {
+            constructor() {
+                this.readyState = 1;
+                this.closeCalls = [];
+                sockets.push(this);
+            }
+            send() {}
+            close(code) {
+                this.closeCalls.push(code);
+            }
+        }
+        FakeWS.CONNECTING = 0;
+        FakeWS.OPEN = 1;
+        FakeWS.CLOSED = 3;
+        const abandoned = [];
+        const { GeminiLiveAPI } = loadScript("gemini-live-api.js", ["GeminiLiveAPI"], {
+            AbortController,
+            WebSocket: FakeWS,
+            setTimeout: () => 1,
+            clearTimeout: () => {},
+            setInterval: () => 2,
+            clearInterval: () => {},
+            console: { log() {}, warn() {}, error() {} },
+        });
+        const api = new GeminiLiveAPI("ws://localhost:18731/ws", "/api/control", "/api/post_endpoint");
+        api.abandonSession = (id) => abandoned.push(id);
+        api.sessionId = "s-own";
+        let storedWs = null;
+        let toreDown = false;
+        Object.defineProperty(api, "webSocket", {
+            configurable: true,
+            get() {
+                return storedWs;
+            },
+            set(ws) {
+                storedWs = ws;
+                if (ws && !toreDown) {
+                    toreDown = true;
+                    api._teardownSession({ abandonConnecting: false });
+                }
+            },
+        });
+        api.openPreparedWebSocket("s-own");
+        assert.equal(toreDown, true, "own socket control: teardown ran on opened socket");
+        assert.equal(sockets.length, 1, "own socket control: created own socket");
+        assert.equal(sockets[0].closeCalls.length, 1, "own socket control: teardown closed own socket");
+        assert.deepEqual(abandoned, [], "own socket control: skips redundant abandonSession");
+    }
+});
