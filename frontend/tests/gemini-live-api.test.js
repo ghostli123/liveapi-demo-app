@@ -31007,3 +31007,352 @@ test("fetchJson()/postWithRetry() post-response abort TypeErrors, 1001 onReconne
         );
     }
 });
+
+test("GeminiLiveAPI gates remaining stale catch/warning logs in connect(), initBackendService(), onclose onReconnectNeeded, updateBandwidthUsage(), sendInitialSetupMessages(), and cancelPrepare()", async () => {
+    const flush = () => new Promise((r) => setImmediate(r));
+    const okFetch = async () => ({
+        ok: true,
+        status: 200,
+        statusText: "OK",
+        headers: { get: () => "application/json" },
+        json: async () => ({ status: "ok", project_id: "p1", idle_timeout_s: 300 }),
+    });
+    const makeCtx = (logs, extraGlobals = {}) =>
+        loadScript("gemini-live-api.js", ["GeminiLiveAPI"], {
+            AbortController,
+            WebSocket: FakeWebSocket,
+            fetch: okFetch,
+            document: { getElementById: () => null },
+            console: {
+                log() {},
+                warn: (...a) => logs.warns.push(a.join(" ")),
+                error: (...a) => logs.errors.push(a.join(" ")),
+            },
+            setTimeout: () => 1,
+            clearTimeout: () => {},
+            setInterval: () => 1,
+            clearInterval: () => {},
+            ...extraGlobals,
+        });
+
+    // 1a. connect(): all 4 catch blocks suppress logs when superseded (override + prototype supersededErrorCounts).
+    for (const stage of [
+        "pre-prepare",
+        "prepare",
+        "open-override",
+        "open-proto",
+        "idle-override",
+        "idle-proto",
+    ]) {
+        const logs = { warns: [], errors: [] };
+        const ctx = makeCtx(logs);
+        const api = new ctx.GeminiLiveAPI("ws://x/ws", "/api/control", "/api/post_endpoint");
+        api.transportMode = "websocket";
+        if (stage === "pre-prepare") {
+            Object.defineProperty(api, "sessionId", {
+                configurable: true,
+                set() {
+                    api.disconnect();
+                    throw new Error("superseded pre-prepare boom");
+                },
+            });
+        } else if (stage === "prepare") {
+            api.prepare = async () => {
+                api.disconnect();
+                throw new Error("superseded prepare boom");
+            };
+        } else if (stage === "open-override") {
+            api.openPreparedWebSocket = () => {
+                api.disconnect();
+                throw new Error("superseded open boom");
+            };
+        } else if (stage === "open-proto") {
+            api.setupWebSocketToService = () => {
+                api.disconnect();
+                throw new Error("superseded proto open boom");
+            };
+        } else if (stage === "idle-override") {
+            api._startIdleTimerForSession = () => {
+                api.disconnect();
+                throw new Error("superseded idle boom");
+            };
+        } else {
+            api.startIdleTimer = () => {
+                api.disconnect();
+                throw new Error("superseded proto idle boom");
+            };
+        }
+        await api.connect();
+        assert.equal(
+            logs.errors.filter((l) => l.includes("connect(): Connection sequence failed.")).length,
+            0,
+            `connect()/${stage}: stale log suppressed`
+        );
+    }
+
+    // 1b. connect(): outer superseded prepare() that triggers an inner failing connect() does not double-log.
+    {
+        const logs = { warns: [], errors: [] };
+        const ctx = makeCtx(logs, {
+            fetch: async () => ({
+                ok: false,
+                status: 500,
+                statusText: "Internal Server Error",
+                headers: { get: () => "application/json" },
+                json: async () => ({ error: "boom" }),
+            }),
+        });
+        const api = new ctx.GeminiLiveAPI("ws://x/ws", "/api/control", "/api/post_endpoint");
+        api.transportMode = "websocket";
+        const origPrepare = ctx.GeminiLiveAPI.prototype.prepare;
+        let outer = true;
+        api.prepare = async function (attempt) {
+            if (outer) {
+                outer = false;
+                await api.connect();
+                throw new Error("outer stale prepare boom");
+            }
+            return origPrepare.call(this, attempt);
+        };
+        await api.connect();
+        assert.equal(
+            logs.errors.filter((l) => l.includes("connect(): Connection sequence failed.")).length,
+            1,
+            "connect(): only the inner owned connect() logs Connection sequence failed"
+        );
+    }
+
+    // 1c. connect(): positive controls — non-superseded failures in all 4 stages still log once.
+    for (const stage of ["pre-prepare", "prepare-proto", "open-proto", "idle-proto"]) {
+        const logs = { warns: [], errors: [] };
+        const reported = [];
+        const ctx = makeCtx(logs, {
+            fetch:
+                stage === "prepare-proto"
+                    ? async () => ({
+                          ok: false,
+                          status: 500,
+                          statusText: "Internal Server Error",
+                          headers: { get: () => "application/json" },
+                          json: async () => ({ error: "backend 500" }),
+                      })
+                    : okFetch,
+            WebSocket:
+                stage === "open-proto"
+                    ? class ThrowingWS {
+                          constructor() {
+                              throw new Error("ws ctor boom");
+                          }
+                      }
+                    : FakeWebSocket,
+        });
+        const api = new ctx.GeminiLiveAPI("ws://x/ws", "/api/control", "/api/post_endpoint");
+        api.transportMode = "websocket";
+        api.onErrorMessage = (m) => {
+            reported.push(m);
+            api.disconnect();
+        };
+        if (stage === "pre-prepare") {
+            Object.defineProperty(api, "sessionId", {
+                configurable: true,
+                set() {
+                    throw new Error("live pre-prepare boom");
+                },
+            });
+        } else if (stage === "idle-proto") {
+            api.startIdleTimer = () => {
+                throw new Error("live idle boom");
+            };
+        }
+        await api.connect();
+        assert.equal(
+            logs.errors.filter((l) => l.includes("connect(): Connection sequence failed.")).length,
+            1,
+            `connect()/${stage} control: owned error still logs once`
+        );
+        assert.equal(reported.length, 1, `connect()/${stage} control: error reported`);
+    }
+
+    // 2. initBackendService(): suppresses stale log on lifecycle supersession, aborted signal, or false/throwing isCurrent.
+    for (const mode of ["disconnect", "signal-aborted", "not-current", "throwing-current"]) {
+        const logs = { warns: [], errors: [] };
+        const ctx = makeCtx(logs);
+        const api = new ctx.GeminiLiveAPI("ws://x/ws", "/api/control", "/api/post_endpoint");
+        const ac = new AbortController();
+        let currentFlag = true;
+        let throwCurrent = false;
+        Object.defineProperty(api, "controlUrl", {
+            configurable: true,
+            get() {
+                if (mode === "disconnect") api.disconnect();
+                else if (mode === "signal-aborted") ac.abort();
+                else if (mode === "not-current") currentFlag = false;
+                else throwCurrent = true;
+                throw new Error(`superseded controlUrl (${mode})`);
+            },
+        });
+        await assert.rejects(
+            () =>
+                api.initBackendService(
+                    "s1",
+                    () => {
+                        if (throwCurrent) throw new Error("isCurrent boom");
+                        return currentFlag;
+                    },
+                    ac.signal
+                ),
+            /superseded controlUrl/
+        );
+        assert.equal(
+            logs.errors.filter((l) => l.includes("Error in initBackendService:")).length,
+            0,
+            `initBackendService()/${mode}: stale log suppressed`
+        );
+    }
+    // Positive control for initBackendService()
+    {
+        const logs = { warns: [], errors: [] };
+        const ctx = makeCtx(logs);
+        const api = new ctx.GeminiLiveAPI("ws://x/ws", "/api/control", "/api/post_endpoint");
+        Object.defineProperty(api, "controlUrl", {
+            configurable: true,
+            get() {
+                throw new Error("live controlUrl boom");
+            },
+        });
+        await assert.rejects(() => api.initBackendService("s1"), /live controlUrl boom/);
+        assert.equal(
+            logs.errors.filter((l) => l.includes("Error in initBackendService:")).length,
+            1,
+            "initBackendService() control: owned error still logs once"
+        );
+    }
+
+    // 3. webSocket.onclose onReconnectNeeded: suppresses stale sync/async error log; preserves owned sync throw log.
+    for (const mode of ["getter-superseded", "sync-superseded", "async-superseded", "sync-owned"]) {
+        const logs = { warns: [], errors: [] };
+        const reported = [];
+        const ctx = makeCtx(logs);
+        const api = new ctx.GeminiLiveAPI("ws://x/ws", "/api/control", "/api/post_endpoint");
+        api.transportMode = "websocket";
+        api.sessionId = "s1";
+        api.onErrorMessage = (m) => reported.push(m);
+        api.setupWebSocketToService();
+        const ws = api.webSocket;
+        ws.readyState = FakeWebSocket.OPEN;
+        ws.onopen();
+        api.isSetupComplete = true;
+        api.setResumption(true, "handle-1");
+        api.latestResumptionHandle = "handle-1";
+        if (mode === "getter-superseded") {
+            Object.defineProperty(api, "onReconnectNeeded", {
+                configurable: true,
+                get() {
+                    api.disconnect();
+                    throw new Error("superseded reconnect getter boom");
+                },
+            });
+        } else if (mode === "sync-superseded") {
+            api.onReconnectNeeded = () => {
+                api.disconnect();
+                throw new Error("superseded reconnect sync boom");
+            };
+        } else if (mode === "async-superseded") {
+            api.onReconnectNeeded = async () => {
+                api.disconnect();
+                throw new Error("superseded reconnect async boom");
+            };
+        } else {
+            api.onReconnectNeeded = () => {
+                throw new Error("owned reconnect sync boom");
+            };
+        }
+        ws.readyState = FakeWebSocket.CLOSED;
+        ws.onclose({ code: 1001, reason: "restart" });
+        await flush();
+        const expected = mode === "sync-owned" ? 1 : 0;
+        assert.equal(
+            logs.errors.filter((l) => l.includes("Error resuming the session:")).length,
+            expected,
+            `onclose onReconnectNeeded/${mode}: error log count`
+        );
+        assert.equal(reported.length, expected, `onclose onReconnectNeeded/${mode}: reported count`);
+    }
+
+    // 4a. updateBandwidthUsage(): suppresses stale setInterval catch warning; preserves owned warning.
+    for (const superseded of [true, false]) {
+        const logs = { warns: [], errors: [] };
+        let apiRef = null;
+        const ctx = makeCtx(logs, {
+            setInterval() {
+                if (superseded) apiRef.disconnect();
+                throw new Error("setInterval boom");
+            },
+        });
+        const api = new ctx.GeminiLiveAPI("ws://x/ws", "/api/control", "/api/post_endpoint");
+        apiRef = api;
+        api.updateBandwidthUsage();
+        assert.equal(
+            logs.warns.filter((l) => l.includes("Could not start bandwidth usage updates:")).length,
+            superseded ? 0 : 1,
+            `updateBandwidthUsage() superseded=${superseded}: warn count`
+        );
+    }
+
+    // 4b. sendInitialSetupMessages(): suppresses stale log catch warning on disconnect or socket swap; preserves owned warning.
+    for (const mode of ["disconnect", "ws-swap", "owned"]) {
+        const logs = { warns: [], errors: [] };
+        let apiRef = null;
+        let replacementWs = null;
+        const ctx = makeCtx(logs, {
+            console: {
+                log(...a) {
+                    if (apiRef && String(a[0]).includes("setup message")) {
+                        if (mode === "disconnect") apiRef.disconnect();
+                        else if (mode === "ws-swap") apiRef.webSocket = replacementWs;
+                        throw new Error("setup log boom");
+                    }
+                },
+                warn: (...a) => logs.warns.push(a.join(" ")),
+                error: (...a) => logs.errors.push(a.join(" ")),
+            },
+        });
+        const api = new ctx.GeminiLiveAPI("ws://x/ws", "/api/control", "/api/post_endpoint");
+        apiRef = api;
+        api.transportMode = "websocket";
+        api.model = "m";
+        api.responseModalities = ["AUDIO"];
+        const ws = new ctx.WebSocket("ws://x/ws");
+        ws.readyState = FakeWebSocket.OPEN;
+        replacementWs = new ctx.WebSocket("ws://x/ws?other=1");
+        replacementWs.readyState = FakeWebSocket.OPEN;
+        api.webSocket = ws;
+        await api.sendInitialSetupMessages(ws);
+        assert.equal(
+            logs.warns.filter((l) => l.includes("Could not log setup message:")).length,
+            mode === "owned" ? 1 : 0,
+            `sendInitialSetupMessages()/${mode}: warn count`
+        );
+        assert.equal(ws.sent.length, mode === "owned" ? 1 : 0, `sendInitialSetupMessages()/${mode}: sent count`);
+    }
+
+    // 5. cancelPrepare(): suppresses stale cancelResumeClose catch warning; preserves owned warning.
+    for (const mode of ["setupWs", "disconnect", "owned"]) {
+        const logs = { warns: [], errors: [] };
+        const ctx = makeCtx(logs);
+        const api = new ctx.GeminiLiveAPI("ws://x/ws", "/api/control", "/api/post_endpoint");
+        api.sessionId = "s1";
+        api.cancelResumeClose = () => {
+            if (mode === "setupWs") api.setupWebSocketToService();
+            else if (mode === "disconnect") api.disconnect();
+            throw new Error("cancelClose boom");
+        };
+        api.cancelPrepare();
+        assert.equal(
+            logs.warns.filter((l) => l.includes("Error cancelling resume close:")).length,
+            mode === "owned" ? 1 : 0,
+            `cancelPrepare()/${mode}: warn count`
+        );
+        api.disconnect();
+    }
+});
