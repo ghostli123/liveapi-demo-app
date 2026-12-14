@@ -45628,3 +45628,477 @@ test('setAppStatus("disconnected") re-checks status ownership across link setter
         }
     }
 });
+
+test("setModalOpen(true), openModal(), and closeModal() re-check ownership across document and recordingAttempt getters", () => {
+    // 1. setModalOpen(true): re-entrant setModalOpen(false) inside globalThis.document getter
+    //    stops before reading doc.activeElement, writing modalOpener, or toggling inert.
+    {
+        const { context, element } = loadApp();
+        let activeElementReads = 0;
+        let docReads = 0;
+        const fakeDoc = {
+            getElementById: (id) => element(id),
+            get activeElement() {
+                activeElementReads++;
+                return { focus() {} };
+            },
+        };
+        Object.defineProperty(context.globalThis, "document", {
+            configurable: true,
+            get() {
+                docReads++;
+                // Read 1 is AppUI.getElement("brandedVoiceModal"); read 2 is opener lookup in setModalOpen(true).
+                if (docReads === 2) {
+                    context.setModalOpen(false);
+                }
+                return fakeDoc;
+            },
+        });
+        const opened = context.setModalOpen(true);
+        assert.equal(opened, false, "setModalOpen(true) returns false when document getter closes modal");
+        assert.equal(activeElementReads, 0, "skips doc.activeElement after modal supersession");
+        assert.equal(context.AppState.modalOpener, null, "does not overwrite modalOpener after supersession");
+        assert.equal(element("brandedVoiceModal").style.display, "none", "modal stays closed");
+        assert.equal(element("appContainer").inert, false, "background stays non-inert");
+    }
+
+    // 1b. Control: normal setModalOpen(true) captures activeElement and sets modalOpener + inert.
+    {
+        const { context, element, document } = loadApp();
+        const opener = { focus() {} };
+        document.activeElement = opener;
+        assert.equal(context.setModalOpen(true), true);
+        assert.equal(context.AppState.modalOpener, opener);
+        assert.equal(element("brandedVoiceModal").style.display, "flex");
+        assert.equal(element("appContainer").inert, true);
+    }
+
+    // 2. openModal(): re-entrant closeModal() inside AppState.recordingAttempt getter during
+    //    abandonActiveRecording() or post-abandon ownership check stops before setModalOpen(true).
+    for (const triggerAtRead of [1, 2]) {
+        const { context, element } = loadApp();
+        let displayWrites = 0;
+        let displayVal = "none";
+        Object.defineProperty(element("brandedVoiceModal").style, "display", {
+            configurable: true,
+            get() {
+                return displayVal;
+            },
+            set(v) {
+                displayWrites++;
+                displayVal = v;
+            },
+        });
+        element("newVoiceName").value = "KeepMe";
+        let attemptVal = 0;
+        let reads = 0;
+        let triggered = false;
+        Object.defineProperty(context.AppState, "recordingAttempt", {
+            configurable: true,
+            get() {
+                reads++;
+                const valBefore = attemptVal;
+                if (!triggered && reads === triggerAtRead) {
+                    triggered = true;
+                    context.closeModal();
+                    // Return stale pre-closeModal value on read 2 to verify post-read count check.
+                    return valBefore;
+                }
+                return attemptVal;
+            },
+            set(v) {
+                attemptVal = v;
+            },
+        });
+
+        context.openModal();
+        assert.equal(triggered, true, `openModal triggerAtRead=${triggerAtRead}: getter fired`);
+        assert.equal(displayWrites, 0, `openModal triggerAtRead=${triggerAtRead}: skips setModalOpen(true)`);
+        assert.equal(displayVal, "none", `openModal triggerAtRead=${triggerAtRead}: modal stays closed`);
+        assert.equal(element("newVoiceName").value, "KeepMe", `openModal triggerAtRead=${triggerAtRead}: skips clear`);
+    }
+
+    // 2b. openModal(): re-entrant setModalOpen(true) + throw in post-abandon recordingAttempt getter
+    //     also aborts before openModal() writes display or clears #newVoiceName.
+    {
+        const { context, element } = loadApp();
+        element("brandedVoiceModal").style.display = "none";
+        element("newVoiceName").value = "KeepOnThrow";
+        let attemptVal = 0;
+        let reads = 0;
+        let triggered = false;
+        Object.defineProperty(context.AppState, "recordingAttempt", {
+            configurable: true,
+            get() {
+                reads++;
+                if (!triggered && reads === 2) {
+                    triggered = true;
+                    context.closeModal();
+                    throw new Error("attempt boom after close");
+                }
+                return attemptVal;
+            },
+            set(v) {
+                attemptVal = v;
+            },
+        });
+        assert.doesNotThrow(() => context.openModal());
+        assert.equal(triggered, true);
+        assert.equal(element("brandedVoiceModal").style.display, "none");
+        assert.equal(element("newVoiceName").value, "KeepOnThrow");
+    }
+
+    // 3. closeModal(): re-entrant openModal() inside AppState.recordingAttempt getter during
+    //    snapshotAttempt() stops before setModalOpen(false) and returns false.
+    for (const mode of ["normal", "returnStale", "throwAfterSupersede"]) {
+        const { context, element } = loadApp();
+        element("brandedVoiceModal").style.display = "flex";
+        let displayWrites = 0;
+        let displayVal = "flex";
+        Object.defineProperty(element("brandedVoiceModal").style, "display", {
+            configurable: true,
+            get() {
+                return displayVal;
+            },
+            set(v) {
+                displayWrites++;
+                displayVal = v;
+            },
+        });
+        let attemptVal = 0;
+        let hooked = false;
+        Object.defineProperty(context.AppState, "recordingAttempt", {
+            configurable: true,
+            get() {
+                const before = attemptVal;
+                if (!hooked) {
+                    hooked = true;
+                    context.openModal();
+                    if (mode === "returnStale") return before;
+                    if (mode === "throwAfterSupersede") throw new Error("close boom");
+                }
+                return attemptVal;
+            },
+            set(v) {
+                attemptVal = v;
+            },
+        });
+
+        const closed = context.closeModal();
+        assert.equal(closed, false, `closeModal(${mode}): returns false`);
+        assert.equal(displayWrites, 0, `closeModal(${mode}): skips setModalOpen(false)`);
+        assert.equal(displayVal, "flex", `closeModal(${mode}): keeps modal open`);
+    }
+
+    // 3b. Control: normal openModal() and closeModal() still open and close cleanly.
+    {
+        const { context, element } = loadApp();
+        element("newVoiceName").value = "Old";
+        context.openModal();
+        assert.equal(element("brandedVoiceModal").style.display, "flex");
+        assert.equal(element("newVoiceName").value, "");
+        assert.equal(context.closeModal(), true);
+        assert.equal(element("brandedVoiceModal").style.display, "none");
+    }
+});
+
+test("sendFramesIfWebSocket(), stopSendingVideoTrack(), and handleRecordClick() entry & ondataavailable re-check ownership across getters", async () => {
+    // 1. sendFramesIfWebSocket(): re-entrant endSession() or nested sendFramesIfWebSocket() inside
+    //    AppState.videoAttempt getter stops before webRtcManagerIfActive() / AppState.geminiLiveApi.
+    for (const mode of ["endSession", "nestedCall"]) {
+        const { context } = loadApp();
+        let inSideEffect = false;
+        let superseded = false;
+        let staleApiReads = 0;
+        let startGetterReads = 0;
+        let startCalls = 0;
+        Object.defineProperty(context.AppState, "geminiLiveApi", {
+            configurable: true,
+            get() {
+                if (superseded && !inSideEffect) staleApiReads++;
+                return null;
+            },
+            set() {},
+        });
+        let attemptVal = 0;
+        Object.defineProperty(context.AppState, "videoAttempt", {
+            configurable: true,
+            get() {
+                if (!superseded) {
+                    superseded = true;
+                    inSideEffect = true;
+                    try {
+                        if (mode === "endSession") {
+                            context.endSession();
+                        } else {
+                            context.sendFramesIfWebSocket(null, null);
+                        }
+                    } finally {
+                        inSideEffect = false;
+                    }
+                }
+                return attemptVal;
+            },
+            set(v) {
+                attemptVal = v;
+            },
+        });
+        const source = {
+            get startSendingFrames() {
+                startGetterReads++;
+                return () => {
+                    startCalls++;
+                };
+            },
+        };
+        context.sendFramesIfWebSocket(source);
+        assert.equal(staleApiReads, 0, `sendFramesIfWebSocket(${mode}): skips webRtcManagerIfActive()`);
+        assert.equal(startGetterReads, 0, `sendFramesIfWebSocket(${mode}): skips source.startSendingFrames`);
+        assert.equal(startCalls, 0, `sendFramesIfWebSocket(${mode}): does not start sending frames`);
+    }
+
+    // 1b. Control: normal sendFramesIfWebSocket() on WebSocket calls source.startSendingFrames().
+    {
+        const { context } = loadApp();
+        let started = 0;
+        context.sendFramesIfWebSocket({
+            startSendingFrames() {
+                started++;
+            },
+        });
+        assert.equal(started, 1);
+    }
+
+    // 2. stopSendingVideoTrack(): re-entrant endSession() or nested stopSendingVideoTrack() inside
+    //    AppState.videoAttempt getter stops before reading AppState.videoOwner or detaching WebRTC.
+    for (const mode of ["endSession", "nestedCall"]) {
+        const { context } = loadApp();
+        let inSideEffect = false;
+        let superseded = false;
+        let staleOwnerReads = 0;
+        let detachCalls = 0;
+        const track = { readyState: "live" };
+        context.AppState.geminiLiveApi = {
+            webRtcManager: {
+                videoTrack: track,
+                detachVideoStream() {
+                    detachCalls++;
+                },
+            },
+        };
+        Object.defineProperty(context.AppState, "videoOwner", {
+            configurable: true,
+            get() {
+                if (superseded && !inSideEffect) staleOwnerReads++;
+                return "camera";
+            },
+            set() {},
+        });
+        let attemptVal = 0;
+        Object.defineProperty(context.AppState, "videoAttempt", {
+            configurable: true,
+            get() {
+                if (!superseded) {
+                    superseded = true;
+                    inSideEffect = true;
+                    try {
+                        if (mode === "endSession") {
+                            context.endSession();
+                        } else {
+                            context.stopSendingVideoTrack({ readyState: "live" }, "screen");
+                        }
+                    } finally {
+                        inSideEffect = false;
+                    }
+                }
+                return attemptVal;
+            },
+            set(v) {
+                attemptVal = v;
+            },
+        });
+        context.stopSendingVideoTrack(track, "camera");
+        assert.equal(staleOwnerReads, 0, `stopSendingVideoTrack(${mode}): skips AppState.videoOwner`);
+        if (mode === "nestedCall") {
+            assert.equal(detachCalls, 0, "stopSendingVideoTrack(nestedCall): skips stale detachVideoStream");
+        }
+    }
+
+    // 2b. Control: normal stopSendingVideoTrack() clears videoOwner and detaches WebRTC track.
+    {
+        const { context } = loadApp();
+        let detached = 0;
+        const track = { readyState: "ended" };
+        context.AppState.videoOwner = "camera";
+        context.AppState.geminiLiveApi = {
+            webRtcManager: {
+                videoTrack: track,
+                detachVideoStream() {
+                    detached++;
+                },
+            },
+        };
+        const beforeAttempt = context.AppState.videoAttempt;
+        context.stopSendingVideoTrack(track, "camera");
+        assert.equal(context.AppState.videoAttempt, beforeAttempt + 1);
+        assert.equal(context.AppState.videoOwner, null);
+        assert.equal(detached, 1);
+    }
+
+    // 3. handleRecordClick() entry: re-entrant closeModal() or setModalOpen(false) inside
+    //    AppState.recordingAttempt getter stops before reading AppState.isRecording.
+    for (const mode of ["closeModal", "setModalOpenFalse"]) {
+        const { context } = loadApp();
+        context.openModal();
+        let superseded = false;
+        let inSideEffect = false;
+        let staleIsRecordingReads = 0;
+        Object.defineProperty(context.AppState, "isRecording", {
+            configurable: true,
+            get() {
+                if (superseded && !inSideEffect) staleIsRecordingReads++;
+                return false;
+            },
+            set() {},
+        });
+        let attemptVal = context.AppState.recordingAttempt;
+        Object.defineProperty(context.AppState, "recordingAttempt", {
+            configurable: true,
+            get() {
+                if (!superseded) {
+                    superseded = true;
+                    inSideEffect = true;
+                    try {
+                        if (mode === "closeModal") {
+                            context.closeModal();
+                        } else {
+                            context.setModalOpen(false);
+                        }
+                    } finally {
+                        inSideEffect = false;
+                    }
+                }
+                return attemptVal;
+            },
+            set(v) {
+                attemptVal = v;
+            },
+        });
+        await context.handleRecordClick();
+        assert.equal(staleIsRecordingReads, 0, `handleRecordClick(${mode}): skips AppState.isRecording`);
+    }
+
+    // 4. recorder.ondataavailable: ignores late events after cancel/onstop, stops before chunk.size
+    //    when event.data supersedes, and skips push when chunk.size supersedes.
+    {
+        const devices = fakeRecordingDevices({ deferStop: true });
+        const blobPartCounts = [];
+        class TrackingBlob extends Blob {
+            constructor(parts, opts) {
+                super(parts, opts);
+                if (!opts || opts.type !== "audio/wav") {
+                    blobPartCounts.push(Array.isArray(parts) ? parts.length : -1);
+                }
+            }
+        }
+        const { context, element } = loadApp({
+            ...devices.globals,
+            Blob: TrackingBlob,
+            FileReader: FakeFileReader,
+            OfflineAudioContext: fakeOfflineAudioContext(12),
+        });
+
+        // 4a. Cancelled take does not read event.data or chunk.size.
+        context.openModal();
+        element("newVoiceName").value = "LateChunkVoice";
+        const click1 = context.handleRecordClick();
+        devices.prompts[0].grant();
+        await click1;
+        context.closeModal();
+        let lateDataReads = 0;
+        devices.recorders[0].ondataavailable({
+            get data() {
+                lateDataReads++;
+                return { size: 128 };
+            },
+        });
+        assert.equal(lateDataReads, 0, "abandoned take skips event.data read");
+
+        // 4b. event.data getter cancelling take skips chunk.size read.
+        context.openModal();
+        element("newVoiceName").value = "DataCancelVoice";
+        const click2 = context.handleRecordClick();
+        devices.prompts[1].grant();
+        await click2;
+        let sizeReadsAfterDataCancel = 0;
+        devices.recorders[1].ondataavailable({
+            get data() {
+                context.closeModal();
+                return {
+                    get size() {
+                        sizeReadsAfterDataCancel++;
+                        return 64;
+                    },
+                };
+            },
+        });
+        assert.equal(sizeReadsAfterDataCancel, 0, "event.data supersession skips chunk.size read");
+
+        // 4c. chunk.size getter superseding recordingAttempt skips chunks.push; normal chunk during
+        //     stopRecording() still saves, and post-onstop dataavailable does not read event.data.
+        context.openModal();
+        element("newVoiceName").value = "SizeAndControlVoice";
+        const click3 = context.handleRecordClick();
+        devices.prompts[2].grant();
+        await click3;
+        const validChunk = new Blob([new Uint8Array([1, 2, 3, 4])], { type: "audio/webm" });
+        devices.recorders[2].ondataavailable({ data: validChunk });
+        // Normal intentional stop before final dataavailable + onstop:
+        context.stopRecording();
+        devices.recorders[2].ondataavailable({ data: validChunk });
+        await devices.recorders[2].finishStop();
+        assert.equal(blobPartCounts.at(-1), 2, "normal chunks before and during stop are collected");
+        assert.equal(context.BrandedVoices.size, 1, "control take saves branded voice");
+
+        let postStopDataReads = 0;
+        devices.recorders[2].ondataavailable({
+            get data() {
+                postStopDataReads++;
+                return { size: 64 };
+            },
+        });
+        assert.equal(postStopDataReads, 0, "post-onstop dataavailable skips event.data read");
+
+        // 4d. chunk.size getter mutating AppState.recordingAttempt suppresses push (verified via
+        //     mutating before push and checking no chunk added if recordingAttempt restored? Better:
+        //     observe direct supersession via custom chunk.size calling closeModal before finishStop
+        //     and also verify non-push via Array.prototype.push spy on chunk!).
+        context.openModal();
+        element("newVoiceName").value = "SizeCancelVoice";
+        const click4 = context.handleRecordClick();
+        devices.prompts[3].grant();
+        await click4;
+        const pushedChunks = [];
+        const origPush = context.globalThis.Array.prototype.push;
+        context.globalThis.Array.prototype.push = function (...args) {
+            if (args[0] && args[0]._sentinel === "sizeCancel") {
+                pushedChunks.push(args[0]);
+            }
+            return origPush.apply(this, args);
+        };
+        try {
+            devices.recorders[3].ondataavailable({
+                data: {
+                    _sentinel: "sizeCancel",
+                    get size() {
+                        context.closeModal();
+                        return 128;
+                    },
+                },
+            });
+        } finally {
+            context.globalThis.Array.prototype.push = origPush;
+        }
+        assert.equal(pushedChunks.length, 0, "chunk.size supersession skips chunks.push()");
+    }
+});

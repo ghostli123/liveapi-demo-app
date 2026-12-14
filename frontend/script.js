@@ -5254,10 +5254,14 @@ function isAttemptSuperseded(key, attempt, attemptCount) {
         return true;
     }
     try {
-        return AppState[key] !== attempt;
+        const current = AppState[key];
+        if (attemptCount !== undefined && AppStateAttemptCounts[key] !== attemptCount) {
+            return true;
+        }
+        return current !== attempt;
     } catch (error) {
         console.error(`Failed to read AppState.${key}:`, error);
-        return false;
+        return attemptCount !== undefined && AppStateAttemptCounts[key] !== attemptCount;
     }
 }
 
@@ -6042,7 +6046,12 @@ function sendFramesIfWebSocket(source, webRtcManager) {
         endSessionCount === sessionAtStart &&
         connectAttempt === connectAtStart &&
         resumeAttempt === resumeAtStart &&
-        !isAttemptRecordSuperseded("videoAttempt", videoRecord);
+        !isAttemptRecordSuperseded("videoAttempt", videoRecord) &&
+        sendFramesGeneration === sendGen &&
+        endSessionCount === sessionAtStart &&
+        connectAttempt === connectAtStart &&
+        resumeAttempt === resumeAtStart;
+    if (!isStillOwned()) return;
     const activeWebRtc = arguments.length > 1 ? webRtcManager : webRtcManagerIfActive();
     if (!isStillOwned() || activeWebRtc || !source) return;
     const startSendingFrames = source.startSendingFrames;
@@ -6069,7 +6078,10 @@ function stopSendingVideoTrack(track, source) {
     const isStillOwned = () =>
         endSessionCount === sessionAtStart &&
         stopVideoTrackCallCount === callToken &&
-        !isAttemptRecordSuperseded("videoAttempt", videoRecord);
+        !isAttemptRecordSuperseded("videoAttempt", videoRecord) &&
+        endSessionCount === sessionAtStart &&
+        stopVideoTrackCallCount === callToken;
+    if (!isStillOwned()) return;
     // Only invalidate the current videoAttempt if this source actually claimed
     // ownership: an already-ended screen pick before startScreenCapture()
     // claims videoAttempt must not cancel a camera start in flight.
@@ -7683,6 +7695,7 @@ function setModalOpen(open) {
         let opener = null;
         try {
             const doc = globalThis.document;
+            if (!isCurrentModalState()) return false;
             opener = /** @type {HTMLElement | null} */ ((doc && doc.activeElement) || null);
         } catch {
             opener = null;
@@ -7729,12 +7742,29 @@ function setModalOpen(open) {
 
 function openModal() {
     const openAttempt = ++modalOpenAttemptCount;
-    abandonActiveRecording();
-    if (modalOpenAttemptCount !== openAttempt) return;
     const modalGenAtStart = modalStateChangeCount;
     const takeTokenAtStart = recordingTakeToken;
-    const abandonCountAtStart = recordingAbandonCount;
-    const recordingRecord = snapshotAttempt("recordingAttempt");
+    const abandonCountBeforeAbandon = recordingAbandonCount;
+    const expectedAttemptCount = AppStateAttemptCounts.recordingAttempt + 1;
+    abandonActiveRecording();
+    const abandonCountAtStart = abandonCountBeforeAbandon + 1;
+    const recordingRecord =
+        AppStateAttemptLastBumped.recordingAttempt &&
+        AppStateAttemptLastBumped.recordingAttempt.count === expectedAttemptCount
+            ? AppStateAttemptLastBumped.recordingAttempt
+            : { count: expectedAttemptCount, attempt: undefined };
+    const isStillBeforeOpen = () =>
+        modalOpenAttemptCount === openAttempt &&
+        modalStateChangeCount === modalGenAtStart &&
+        recordingTakeToken === takeTokenAtStart &&
+        recordingAbandonCount === abandonCountAtStart;
+    if (
+        !isStillBeforeOpen() ||
+        isAttemptRecordSuperseded("recordingAttempt", recordingRecord) ||
+        !isStillBeforeOpen()
+    ) {
+        return;
+    }
     const transitioned = setModalOpen(true);
     const expectedModalGen = transitioned ? modalGenAtStart + 1 : modalGenAtStart;
     const isStillCurrentOpen = () =>
@@ -7742,7 +7772,11 @@ function openModal() {
         modalStateChangeCount === expectedModalGen &&
         recordingTakeToken === takeTokenAtStart &&
         recordingAbandonCount === abandonCountAtStart &&
-        !isAttemptRecordSuperseded("recordingAttempt", recordingRecord);
+        !isAttemptRecordSuperseded("recordingAttempt", recordingRecord) &&
+        modalOpenAttemptCount === openAttempt &&
+        modalStateChangeCount === expectedModalGen &&
+        recordingTakeToken === takeTokenAtStart &&
+        recordingAbandonCount === abandonCountAtStart;
     if (!isStillCurrentOpen()) return;
 
     const nameInput = AppUI.getControl("newVoiceName");
@@ -7800,14 +7834,29 @@ function closeModal() {
     const takeTokenAtStart = recordingTakeToken;
     const abandonCountAtStart = recordingAbandonCount;
     const recordingRecord = snapshotAttempt("recordingAttempt");
+    const isStillBeforeClose = () =>
+        modalStateChangeCount === modalGenAtStart &&
+        modalOpenAttemptCount === modalOpenAtStart &&
+        recordingTakeToken === takeTokenAtStart &&
+        recordingAbandonCount === abandonCountAtStart;
+    if (
+        !isStillBeforeClose() ||
+        isAttemptRecordSuperseded("recordingAttempt", recordingRecord) ||
+        !isStillBeforeClose()
+    ) {
+        return false;
+    }
     const transitioned = setModalOpen(false);
     const expectedModalGen = transitioned ? modalGenAtStart + 1 : modalGenAtStart;
+    const isStillAfterClose = () =>
+        modalStateChangeCount === expectedModalGen &&
+        modalOpenAttemptCount === modalOpenAtStart &&
+        recordingTakeToken === takeTokenAtStart &&
+        recordingAbandonCount === abandonCountAtStart;
     if (
-        modalStateChangeCount !== expectedModalGen ||
-        modalOpenAttemptCount !== modalOpenAtStart ||
-        recordingTakeToken !== takeTokenAtStart ||
-        recordingAbandonCount !== abandonCountAtStart ||
-        isAttemptRecordSuperseded("recordingAttempt", recordingRecord)
+        !isStillAfterClose() ||
+        isAttemptRecordSuperseded("recordingAttempt", recordingRecord) ||
+        !isStillAfterClose()
     ) {
         return false;
     }
@@ -7840,11 +7889,20 @@ async function handleRecordClick() {
     const isSameRecordingState = () =>
         recordingTakeToken === takeTokenAtStart &&
         recordingAbandonCount === abandonCountBeforeClick &&
-        !isAttemptRecordSuperseded("recordingAttempt", recordingRecord);
+        !isAttemptRecordSuperseded("recordingAttempt", recordingRecord) &&
+        recordingTakeToken === takeTokenAtStart &&
+        recordingAbandonCount === abandonCountBeforeClick;
     const isModalUnchanged = () =>
         modalOpenAttemptCount === modalOpenAtStart &&
         showModalGeneration === dialogGenAtStart &&
         modalStateChangeCount === modalStateAtStart;
+    if (
+        !isSameRecordingState() ||
+        modalOpenAttemptCount !== modalOpenAtStart ||
+        modalStateChangeCount !== modalStateAtStart
+    ) {
+        return;
+    }
     if (readAppStateWithFallback("isRecording", false)) {
         if (!isSameRecordingState()) return;
         // The take is saved under the name it started with, so Stop works
@@ -8009,7 +8067,11 @@ async function handleRecordClick() {
                 !cleanedUp &&
                 recordingAbandonCount === abandonCountAtStart &&
                 isCurrentTake() &&
-                !isAttemptSuperseded("recordingAttempt", attempt, attemptCount);
+                !isAttemptSuperseded("recordingAttempt", attempt, attemptCount) &&
+                !cancelled &&
+                !cleanedUp &&
+                recordingAbandonCount === abandonCountAtStart &&
+                isCurrentTake();
             limitTimer = setTimeout(() => {
                 if (!isLimitOwned()) {
                     return;
@@ -8064,11 +8126,16 @@ async function handleRecordClick() {
                 return;
             }
 
+            let onstopHandled = false;
+            const isChunkOwned = () => !onstopHandled && isLimitOwned() && !onstopHandled;
             recorder.ondataavailable = (event) => {
+                if (!isChunkOwned()) return;
                 try {
                     const chunk = event && event.data;
+                    if (!isChunkOwned()) return;
                     if (!chunk || typeof chunk !== "object") return;
                     const size = chunk.size;
+                    if (!isChunkOwned()) return;
                     if (typeof size === "number" && Number.isFinite(size) && size > 0) {
                         chunks.push(chunk);
                     }
@@ -8077,7 +8144,6 @@ async function handleRecordClick() {
                 }
             };
 
-            let onstopHandled = false;
             recorder.onstop = async () => {
                 if (onstopHandled) return;
                 onstopHandled = true;
