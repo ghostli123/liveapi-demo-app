@@ -947,7 +947,7 @@ function saveSettings() {
     }
     if (!isStillOwned()) return;
     try {
-        const modality = getSelectedResponseModality();
+        const modality = getSelectedResponseModality(isStillOwned);
         if (!isStillOwned()) return;
         settings.responseModality = modality;
     } catch (error) {
@@ -1117,7 +1117,7 @@ async function restoreSettings() {
             const value = saved[id];
             if (!isStillOwned()) return;
             // Skip choices the page no longer offers, e.g. a retired model.
-            if (typeof value === "string" && offersValue(element, value)) {
+            if (typeof value === "string" && offersValue(element, value, isStillOwned)) {
                 if (!isStillOwned()) return;
                 element.value = value;
             }
@@ -1150,7 +1150,8 @@ async function restoreSettings() {
             const rawTransport = transportSelect.value;
             if (!isStillOwned()) return;
             const currentTransport = typeof rawTransport === "string" ? rawTransport : "";
-            const hasPreferred = typeof preferred === "string" && offersValue(transportSelect, preferred);
+            const hasPreferred =
+                typeof preferred === "string" && offersValue(transportSelect, preferred, isStillOwned);
             if (!isStillOwned()) return;
             const nextPreferred = hasPreferred ? preferred : currentTransport;
             writeAppStateWithFallback("preferredTransport", nextPreferred, 'restore setting "preferredTransport"');
@@ -1172,8 +1173,10 @@ async function restoreSettings() {
  * True if `element` accepts `value`: any value for a text field, a listed one for a select.
  * @param {FormControl} element
  * @param {string} value
+ * @param {() => boolean} [isStillOwned]
  */
-function offersValue(element, value) {
+function offersValue(element, value, isStillOwned) {
+    if (isStillOwned && !isStillOwned()) return false;
     if (!element || typeof element !== "object") return false;
     let options;
     try {
@@ -1181,21 +1184,39 @@ function offersValue(element, value) {
     } catch {
         return false;
     }
+    if (isStillOwned && !isStillOwned()) return false;
     if (!options) return true;
     try {
         const iterator = options[Symbol.iterator];
+        if (isStillOwned && !isStillOwned()) return false;
         if (typeof iterator !== "function") return false;
-        for (const option of {
-            [Symbol.iterator]() {
-                return iterator.call(options);
-            },
-        }) {
+        const iter = iterator.call(options);
+        if (isStillOwned && !isStillOwned()) return false;
+        if (!iter || typeof iter !== "object") return false;
+        const next = iter.next;
+        if (isStillOwned && !isStillOwned()) return false;
+        if (typeof next !== "function") return false;
+        while (true) {
+            if (isStillOwned && !isStillOwned()) return false;
+            const step = next.call(iter);
+            if (isStillOwned && !isStillOwned()) return false;
+            if (!step || typeof step !== "object") break;
+            const done = step.done;
+            if (isStillOwned && !isStillOwned()) return false;
+            if (done) break;
+            const option = step.value;
+            if (isStillOwned && !isStillOwned()) return false;
             try {
-                if (option && typeof option === "object" && option.value === value) {
-                    return true;
+                if (option && typeof option === "object") {
+                    const optionValue = option.value;
+                    if (isStillOwned && !isStillOwned()) return false;
+                    if (optionValue === value) {
+                        return true;
+                    }
                 }
             } catch {
                 // Skip unreadable option entries.
+                if (isStillOwned && !isStillOwned()) return false;
             }
         }
     } catch {
@@ -2820,12 +2841,23 @@ function getResponseModalityRadios() {
     }
 }
 
-function getSelectedResponseModality() {
+/**
+ * @param {() => boolean} [isStillOwned]
+ * @returns {string}
+ */
+function getSelectedResponseModality(isStillOwned) {
     let selectedValue = "VIDEO";
-    for (const radioButton of getResponseModalityRadios()) {
+    if (isStillOwned && !isStillOwned()) return selectedValue;
+    const radios = getResponseModalityRadios();
+    if (isStillOwned && !isStillOwned()) return selectedValue;
+    for (const radioButton of radios) {
+        if (isStillOwned && !isStillOwned()) return selectedValue;
         try {
-            if (!radioButton.checked) continue;
+            const checked = radioButton.checked;
+            if (isStillOwned && !isStillOwned()) return selectedValue;
+            if (!checked) continue;
             const value = radioButton.value;
+            if (isStillOwned && !isStillOwned()) return selectedValue;
             if (typeof value === "string") {
                 const trimmed = value.trim();
                 if (trimmed) {
@@ -2835,6 +2867,7 @@ function getSelectedResponseModality() {
             }
         } catch {
             // Skip radio controls whose checked/value getters throw.
+            if (isStillOwned && !isStillOwned()) return selectedValue;
         }
     }
     return selectedValue;
@@ -4382,19 +4415,40 @@ function setSavedVideoLinks(links) {
 
 const TRANSCRIPT_LABELS = { input: "You: ", output: "Gemini: " };
 
-function isScrolledToBottom(container) {
+/**
+ * @param {HTMLElement} container
+ * @param {() => boolean} [isStillOwned]
+ * @returns {boolean}
+ */
+function isScrolledToBottom(container, isStillOwned) {
+    if (isStillOwned && !isStillOwned()) return false;
     try {
-        return container.scrollHeight - container.scrollTop - container.clientHeight < 24;
+        const scrollHeight = container.scrollHeight;
+        if (isStillOwned && !isStillOwned()) return false;
+        const scrollTop = container.scrollTop;
+        if (isStillOwned && !isStillOwned()) return false;
+        const clientHeight = container.clientHeight;
+        if (isStillOwned && !isStillOwned()) return false;
+        return scrollHeight - scrollTop - clientHeight < 24;
     } catch (error) {
+        if (isStillOwned && !isStillOwned()) return false;
         console.error("Failed to read chat scroll position:", error);
         return false;
     }
 }
 
-function scrollToBottom(container) {
+/**
+ * @param {HTMLElement} container
+ * @param {() => boolean} [isStillOwned]
+ */
+function scrollToBottom(container, isStillOwned) {
+    if (isStillOwned && !isStillOwned()) return;
     try {
-        container.scrollTop = container.scrollHeight;
+        const scrollHeight = container.scrollHeight;
+        if (isStillOwned && !isStillOwned()) return;
+        container.scrollTop = scrollHeight;
     } catch (error) {
+        if (isStillOwned && !isStillOwned()) return;
         console.error("Failed to scroll chat to bottom:", error);
     }
 }
@@ -4451,7 +4505,7 @@ function addMessageToChat(text, kind = "system", dom) {
         return null;
     }
 
-    const atBottom = isScrolledToBottom(textChat);
+    const atBottom = isScrolledToBottom(textChat, isSameSession);
     if (!isSameSession()) return null;
     /** @type {HTMLElement | null} */
     let line;
@@ -4472,7 +4526,7 @@ function addMessageToChat(text, kind = "system", dom) {
         return null;
     }
     if (atBottom && isSameSession()) {
-        scrollToBottom(textChat);
+        scrollToBottom(textChat, isSameSession);
     }
     return line;
 }
@@ -4522,10 +4576,14 @@ function newSystemMessage(message) {
                                 const nextCount = prevCount + 1;
                                 dataset.count = String(nextCount);
                                 if (!isStillOwned()) return last;
-                                const collapsedText = `${message} (×${nextCount})`;
-                                if (!isStillOwned()) return last;
-                                last.textContent = collapsedText;
-                                return last;
+                                if (chatAppendGeneration === chatAppendAtStart) {
+                                    const collapsedText = `${message} (×${nextCount})`;
+                                    if (!isStillOwned()) return last;
+                                    if (chatAppendGeneration === chatAppendAtStart) {
+                                        last.textContent = collapsedText;
+                                        return last;
+                                    }
+                                }
                             }
                         }
                     }
@@ -4576,10 +4634,13 @@ function readTranscriptLine(lines, stream) {
  * Returns `ChatState.transcriptLines` when it is a non-array object, or
  * replaces corrupted values with a fresh `{ input: null, output: null }`.
  * Falls back to a private sentinel when `ChatState.transcriptLines` cannot be written.
+ * @param {() => boolean} [isStillOwned]
  * @returns {{input: HTMLElement | null, output: HTMLElement | null}}
  */
-function ensureTranscriptLines() {
+function ensureTranscriptLines(isStillOwned) {
+    if (isStillOwned && !isStillOwned()) return fallbackTranscriptLines;
     const existing = readProp(ChatState, "transcriptLines");
+    if (isStillOwned && !isStillOwned()) return fallbackTranscriptLines;
     if (isNonArrayObject(existing)) {
         return /** @type {{input: HTMLElement | null, output: HTMLElement | null}} */ (existing);
     }
@@ -4590,6 +4651,7 @@ function ensureTranscriptLines() {
     };
     try {
         setTranscriptLinesObject(fresh);
+        if (isStillOwned && !isStillOwned()) return fresh;
         clearTranscriptLinesFallback();
         return fresh;
     } catch {
@@ -4677,7 +4739,7 @@ function appendTranscript(stream, text, options = {}) {
         }
         if (!isStillOwned()) return;
     }
-    const lines = ensureTranscriptLines();
+    const lines = ensureTranscriptLines(isStillOwned);
     if (!isStillOwned()) return;
     let line = readTranscriptLine(lines, stream);
     if (!isStillOwned()) return;
@@ -4697,7 +4759,7 @@ function appendTranscript(stream, text, options = {}) {
         if (!isStillOwned()) return;
     }
     if (!line) return;
-    const atBottom = isScrolledToBottom(textChat);
+    const atBottom = isScrolledToBottom(textChat, isStillOwned);
     if (!isStillOwned()) return;
     try {
         const rawExisting = line.textContent;
@@ -4714,7 +4776,7 @@ function appendTranscript(stream, text, options = {}) {
     }
     if (!isStillOwned()) return;
     if (atBottom) {
-        scrollToBottom(textChat);
+        scrollToBottom(textChat, isStillOwned);
     }
 }
 
@@ -4730,7 +4792,7 @@ function closeTranscriptLine(stream) {
         endSessionCount === sessionAtStart &&
         connectAttempt === connectAtStart &&
         resumeAttempt === resumeAtStart;
-    const lines = ensureTranscriptLines();
+    const lines = ensureTranscriptLines(isStillOwned);
     if (!isStillOwned()) return;
     setTranscriptLine(lines, stream, null);
 }
@@ -7402,7 +7464,7 @@ function connectBtnClick() {
             }
         }
 
-        const responseModality = getSelectedResponseModality();
+        const responseModality = getSelectedResponseModality(isCurrentConnect);
         if (!isCurrentConnect()) return;
         api.responseModalities = [responseModality];
         if (!isCurrentConnect()) return;

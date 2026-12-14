@@ -48007,3 +48007,546 @@ test("isAttemptStale(), stopAudioInput(), micBtnClick(), microphoneEnded(), stop
         assert.equal(voiceActCalls, 0, "endUserTurn: skips sendVoiceActivityMessage(false) after supersession");
     }
 });
+
+test("ensureTranscriptLines(), isScrolledToBottom()/scrollToBottom(), newSystemMessage(), offersValue(), and getSelectedResponseModality() enforce caller ownership guards", async () => {
+    // 1. ensureTranscriptLines(): re-entrant endSession() inside ChatState.transcriptLines getter
+    //    during appendTranscript() and closeTranscriptLine() skips stale fresh object writes, and
+    //    re-entrant supersession inside ChatState.transcriptLines setter preserves replacement fallback.
+    {
+        for (const mode of ["append", "close"]) {
+            const app = loadApp();
+            let staleWrites = 0;
+            let fired = false;
+            let inInner = false;
+            let backing = null;
+            Object.defineProperty(app.context.ChatState, "transcriptLines", {
+                configurable: true,
+                get() {
+                    if (!fired) {
+                        fired = true;
+                        inInner = true;
+                        try {
+                            app.context.endSession();
+                        } finally {
+                            inInner = false;
+                        }
+                        return null;
+                    }
+                    return backing;
+                },
+                set(v) {
+                    if (!inInner) staleWrites++;
+                    backing = v;
+                },
+            });
+            if (mode === "append") {
+                app.context.appendTranscript("output", "hello");
+            } else {
+                app.context.closeTranscriptLine("output");
+            }
+            assert.equal(fired, true, `ensureTranscriptLines(${mode}): endSession ran in getter`);
+            assert.equal(staleWrites, 0, `ensureTranscriptLines(${mode}): skips stale transcriptLines write`);
+        }
+
+        // Setter supersedes into a frozen ChatState fallback; outer must not clear fallback.
+        const app = loadApp();
+        const chat = app.element("text-chat");
+        chat.children = [];
+        chat.appendChild = (node) => {
+            node.isConnected = true;
+            chat.children.push(node);
+            return node;
+        };
+        let setterFired = false;
+        let backing = null;
+        Object.defineProperty(app.context.ChatState, "transcriptLines", {
+            configurable: true,
+            get() {
+                return backing;
+            },
+            set(v) {
+                if (!setterFired) {
+                    setterFired = true;
+                    // Simulate newer appendTranscript writing into private fallback while ChatState rejects writes.
+                    Object.defineProperty(app.context.ChatState, "transcriptLines", {
+                        configurable: true,
+                        get() {
+                            return null;
+                        },
+                        set() {
+                            throw new Error("frozen");
+                        },
+                    });
+                    app.context.appendTranscript("output", "inner");
+                    return;
+                }
+                backing = v;
+            },
+        });
+        app.context.appendTranscript("output", "outer");
+        assert.equal(setterFired, true, "ensureTranscriptLines(setter): inner appendTranscript ran");
+        assert.equal(chat.children.length, 1, "ensureTranscriptLines(setter): only inner line appended");
+        // Follow-up append must reuse inner's private fallback line rather than creating a second line.
+        app.context.appendTranscript("output", " more");
+        assert.equal(chat.children.length, 1, "ensureTranscriptLines(setter): inner fallback preserved");
+        assert.equal(chat.children[0].textContent, "Gemini: inner more");
+    }
+
+    // 2. isScrolledToBottom() & scrollToBottom(): re-entrant endSession() inside scrollHeight or
+    //    scrollTop getters stops further scroll reads, scrollTop writes, and stale error logs.
+    {
+        for (const caller of ["addMessageToChat", "appendTranscript"]) {
+            const errors = [];
+            const app = loadApp({
+                console: { error: (...args) => errors.push(args.join(" ")), warn() {}, log() {} },
+            });
+            const chat = app.element("text-chat");
+            chat.children = [];
+            chat.appendChild = (node) => {
+                node.isConnected = true;
+                chat.children.push(node);
+                return node;
+            };
+            let fired = false;
+            let staleScrollTopReads = 0;
+            let staleClientHeightReads = 0;
+            let staleScrollTopWrites = 0;
+            Object.defineProperty(chat, "scrollHeight", {
+                configurable: true,
+                get() {
+                    if (!fired) {
+                        fired = true;
+                        app.context.endSession();
+                        throw new Error("superseded scrollHeight");
+                    }
+                    return 200;
+                },
+            });
+            Object.defineProperty(chat, "scrollTop", {
+                configurable: true,
+                get() {
+                    if (fired) staleScrollTopReads++;
+                    return 190;
+                },
+                set() {
+                    staleScrollTopWrites++;
+                },
+            });
+            Object.defineProperty(chat, "clientHeight", {
+                configurable: true,
+                get() {
+                    if (fired) staleClientHeightReads++;
+                    return 10;
+                },
+            });
+            if (caller === "addMessageToChat") {
+                app.context.addMessageToChat("hi", "system");
+            } else {
+                app.context.ChatState.transcriptLines.output = { textContent: "Gemini: ", isConnected: true };
+                app.context.appendTranscript("output", "hi");
+            }
+            assert.equal(fired, true, `${caller} isScrolledToBottom: endSession ran`);
+            assert.equal(staleScrollTopReads, 0, `${caller}: skips scrollTop read after supersession`);
+            assert.equal(staleClientHeightReads, 0, `${caller}: skips clientHeight read after supersession`);
+            assert.equal(staleScrollTopWrites, 0, `${caller}: skips scrollTop write after supersession`);
+            assert.equal(errors.length, 0, `${caller}: suppresses stale isScrolledToBottom error log`);
+
+            // Supersede on second scrollHeight read (inside scrollToBottom).
+            const errors2 = [];
+            const app2 = loadApp({
+                console: { error: (...args) => errors2.push(args.join(" ")), warn() {}, log() {} },
+            });
+            const chat2 = app2.element("text-chat");
+            chat2.children = [];
+            chat2.appendChild = (node) => {
+                node.isConnected = true;
+                chat2.children.push(node);
+                return node;
+            };
+            let reads2 = 0;
+            let staleWrites2 = 0;
+            Object.defineProperty(chat2, "scrollHeight", {
+                configurable: true,
+                get() {
+                    reads2++;
+                    if (reads2 === 2) {
+                        app2.context.endSession();
+                        throw new Error("superseded scrollToBottom");
+                    }
+                    return 250;
+                },
+            });
+            Object.defineProperty(chat2, "scrollTop", {
+                configurable: true,
+                get() {
+                    return 240;
+                },
+                set() {
+                    staleWrites2++;
+                },
+            });
+            Object.defineProperty(chat2, "clientHeight", { configurable: true, get: () => 10 });
+            if (caller === "addMessageToChat") {
+                app2.context.addMessageToChat("hi2", "system");
+            } else {
+                app2.context.ChatState.transcriptLines.output = { textContent: "Gemini: ", isConnected: true };
+                app2.context.appendTranscript("output", "hi2");
+            }
+            assert.equal(reads2, 2, `${caller} scrollToBottom: reached scrollToBottom scrollHeight getter`);
+            assert.equal(staleWrites2, 0, `${caller} scrollToBottom: skips scrollTop write after supersession`);
+            assert.equal(errors2.length, 0, `${caller} scrollToBottom: suppresses stale error log`);
+        }
+
+        // Supersede inside scrollTop getter stops before reading clientHeight.
+        const app = loadApp();
+        const chat = app.element("text-chat");
+        let clientHeightReads = 0;
+        let fired = false;
+        Object.defineProperty(chat, "scrollHeight", { configurable: true, get: () => 200 });
+        Object.defineProperty(chat, "scrollTop", {
+            configurable: true,
+            get() {
+                if (!fired) {
+                    fired = true;
+                    app.context.endSession();
+                }
+                return 190;
+            },
+            set() {},
+        });
+        Object.defineProperty(chat, "clientHeight", {
+            configurable: true,
+            get() {
+                clientHeightReads++;
+                return 10;
+            },
+        });
+        app.context.addMessageToChat("hi3", "system");
+        assert.equal(fired, true);
+        assert.equal(clientHeightReads, 0, "isScrolledToBottom: skips clientHeight read when scrollTop supersedes");
+    }
+
+    // 3. newSystemMessage(): re-entrant addMessageToChat() inside dataset.count setter skips
+    //    mutating old last.textContent and appends a new system line after the newer chat line.
+    {
+        const app = loadApp();
+        const chat = app.element("text-chat");
+        chat.children = [];
+        Object.defineProperty(chat, "lastElementChild", {
+            configurable: true,
+            get() {
+                return chat.children[chat.children.length - 1] || null;
+            },
+        });
+        chat.appendChild = (node) => {
+            chat.children.push(node);
+            return node;
+        };
+        app.document.createElement = () => {
+            const classes = new Set();
+            return {
+                dataset: {},
+                textContent: "",
+                _className: "",
+                get className() {
+                    return this._className;
+                },
+                set className(v) {
+                    this._className = v;
+                    classes.clear();
+                    for (const part of String(v).split(/\s+/).filter(Boolean)) classes.add(part);
+                },
+                classList: { contains: (c) => classes.has(c) },
+            };
+        };
+        const first = app.context.newSystemMessage("Retry");
+        let staleCollapseWrite = 0;
+        let countVal = "1";
+        let reentered = false;
+        Object.defineProperty(first.dataset, "count", {
+            configurable: true,
+            get() {
+                return countVal;
+            },
+            set(v) {
+                countVal = v;
+                if (!reentered) {
+                    reentered = true;
+                    app.context.addMessageToChat("newer message", "user");
+                }
+            },
+        });
+        Object.defineProperty(first, "textContent", {
+            configurable: true,
+            get() {
+                return "Retry";
+            },
+            set() {
+                staleCollapseWrite++;
+            },
+        });
+        const second = app.context.newSystemMessage("Retry");
+        assert.equal(reentered, true, "newSystemMessage: dataset.count setter appended newer chat line");
+        assert.equal(staleCollapseWrite, 0, "newSystemMessage: skips stale collapse write on old last line");
+        assert.notEqual(second, first, "newSystemMessage: appends fresh system line after newer chat line");
+        assert.equal(chat.children.length, 3);
+        assert.equal(chat.children[0].textContent, "Retry");
+        assert.equal(chat.children[1].textContent, "newer message");
+        assert.equal(chat.children[2].textContent, "Retry");
+    }
+
+    // 4. offersValue() inside restoreSettings(): re-entrant restoreSettings() inside option[0].value
+    //    or iterator hooks stops iterating remaining options for both PERSISTED_FIELDS and preferredTransport.
+    {
+        for (const field of ["liveApiModel", "preferredTransport"]) {
+            let staleSecondOptionReads = 0;
+            const saved =
+                field === "liveApiModel"
+                    ? JSON.stringify({ liveApiModel: "target-model" })
+                    : JSON.stringify({ preferredTransport: "websocket" });
+            let storageReads = 0;
+            const app = loadApp({
+                localStorage: {
+                    getItem() {
+                        storageReads++;
+                        return storageReads === 1 ? saved : JSON.stringify({});
+                    },
+                    setItem() {},
+                    removeItem() {},
+                },
+            });
+            const selectEl = app.element(field === "liveApiModel" ? "liveApiModel" : "transportMode");
+            let fired = false;
+            let inInner = false;
+            selectEl.options = [
+                {
+                    get value() {
+                        if (!fired) {
+                            fired = true;
+                            inInner = true;
+                            try {
+                                app.context.restoreSettings();
+                            } finally {
+                                inInner = false;
+                            }
+                        }
+                        return "other";
+                    },
+                },
+                {
+                    get value() {
+                        if (!inInner) staleSecondOptionReads++;
+                        return field === "liveApiModel" ? "target-model" : "websocket";
+                    },
+                },
+            ];
+            await app.context.restoreSettings();
+            assert.equal(fired, true, `offersValue(${field}): inner restoreSettings ran`);
+            assert.equal(
+                staleSecondOptionReads,
+                0,
+                `offersValue(${field}): skips remaining option reads after supersession`
+            );
+        }
+
+        // Direct offersValue() with false-on-entry or mid-iteration isStillOwned predicate stops immediately.
+        const { context } = loadApp();
+        let optionsReads = 0;
+        assert.equal(
+            context.offersValue(
+                {
+                    get options() {
+                        optionsReads++;
+                        return [{ value: "a" }];
+                    },
+                },
+                "a",
+                () => false
+            ),
+            false
+        );
+        assert.equal(optionsReads, 0, "offersValue(entry): skips reading options when already superseded");
+
+        let owned = true;
+        let secondNextCalls = 0;
+        let firstSteps = 0;
+        const customOptions = {
+            [Symbol.iterator]() {
+                return {
+                    next() {
+                        firstSteps++;
+                        if (firstSteps === 1) {
+                            owned = false;
+                            return { done: false, value: { value: "a" } };
+                        }
+                        secondNextCalls++;
+                        return { done: true, value: undefined };
+                    },
+                };
+            },
+        };
+        assert.equal(
+            context.offersValue({ options: customOptions }, "a", () => owned),
+            false
+        );
+        assert.equal(secondNextCalls, 0, "offersValue(iter.next): stops before reading option.value or next step");
+    }
+
+    // 5. getSelectedResponseModality() inside saveSettings() and connectBtnClick():
+    //    re-entrant supersession inside radio[0].checked or radio[0].value stops reading
+    //    radio[0].value and later radios.
+    {
+        let staleRadioValueReads = 0;
+        let staleSecondRadioCheckedReads = 0;
+        let fired = false;
+        let inInner = false;
+        let app;
+        const radios = [
+            {
+                get checked() {
+                    if (!fired) {
+                        fired = true;
+                        inInner = true;
+                        try {
+                            app.context.saveSettings();
+                        } finally {
+                            inInner = false;
+                        }
+                        return true;
+                    }
+                    return false;
+                },
+                get value() {
+                    if (!inInner) staleRadioValueReads++;
+                    return "";
+                },
+            },
+            {
+                get checked() {
+                    if (!inInner) staleSecondRadioCheckedReads++;
+                    return true;
+                },
+                value: "AUDIO",
+            },
+        ];
+        app = loadApp({}, { radios });
+        app.context.saveSettings();
+        assert.equal(fired, true, "getSelectedResponseModality(saveSettings): inner saveSettings ran");
+        assert.equal(staleRadioValueReads, 0, "getSelectedResponseModality(saveSettings): skips radio[0].value");
+        assert.equal(
+            staleSecondRadioCheckedReads,
+            0,
+            "getSelectedResponseModality(saveSettings): skips radio[1].checked"
+        );
+
+        // Supersede inside radio[0].value getter (throwing) stops before radio[1].checked.
+        let secondCheckedReadsAfterValue = 0;
+        let valFired = false;
+        let inValInner = false;
+        let appVal;
+        const radiosVal = [
+            {
+                checked: true,
+                get value() {
+                    if (!valFired) {
+                        valFired = true;
+                        inValInner = true;
+                        try {
+                            appVal.context.saveSettings();
+                        } finally {
+                            inValInner = false;
+                        }
+                        throw new Error("superseded value");
+                    }
+                    return "TEXT";
+                },
+            },
+            {
+                get checked() {
+                    if (!inValInner) secondCheckedReadsAfterValue++;
+                    return true;
+                },
+                value: "AUDIO",
+            },
+        ];
+        appVal = loadApp({}, { radios: radiosVal });
+        appVal.context.saveSettings();
+        assert.equal(valFired, true);
+        assert.equal(
+            secondCheckedReadsAfterValue,
+            0,
+            "getSelectedResponseModality(value throw): skips radio[1].checked after supersession"
+        );
+
+        // Inside connectBtnClick(): endSession() inside radio[0].checked stops before radio[0].value / radio[1].checked.
+        let connectStaleValueReads = 0;
+        let connectStaleSecondChecked = 0;
+        let connectFired = false;
+        let appConn;
+        const connRadios = [
+            {
+                get checked() {
+                    if (!connectFired) {
+                        connectFired = true;
+                        appConn.context.endSession();
+                    }
+                    return true;
+                },
+                get value() {
+                    connectStaleValueReads++;
+                    return "";
+                },
+            },
+            {
+                get checked() {
+                    connectStaleSecondChecked++;
+                    return true;
+                },
+                value: "AUDIO",
+            },
+        ];
+        const fakeApi = {
+            setModel() {},
+            setTranscript() {},
+            setResumption() {},
+            setBitrates() {},
+            setVoice() {},
+            setActivityDetection() {},
+            setFunctionDeclarations() {},
+            setCustomAvatar() {},
+            setCustomVoice() {},
+            setEnableS2ST() {},
+            setTransportMode() {},
+            connect() {
+                return Promise.resolve();
+            },
+            disconnect() {},
+        };
+        appConn = loadApp(
+            {
+                GeminiLiveAPI: function () {
+                    return fakeApi;
+                },
+                getAvatarVideoElement: () => null,
+            },
+            { radios: connRadios }
+        );
+        appConn.context.AppState.liveAudioOutputManager = { resume() {}, close() {}, clear() {} };
+        appConn.context.AppState.liveVideoOutputManager = {
+            initMediaSource() {},
+            resetPlayer() {},
+            getRecordings() {
+                return [];
+            },
+            clearRecordedChunks() {},
+        };
+        appConn.context.connectBtnClick();
+        assert.equal(connectFired, true, "getSelectedResponseModality(connectBtnClick): endSession ran");
+        assert.equal(connectStaleValueReads, 0, "getSelectedResponseModality(connectBtnClick): skips radio[0].value");
+        assert.equal(
+            connectStaleSecondChecked,
+            0,
+            "getSelectedResponseModality(connectBtnClick): skips radio[1].checked"
+        );
+    }
+});
