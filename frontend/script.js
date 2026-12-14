@@ -1916,8 +1916,11 @@ let modelEnvRewriteGeneration = 0;
 function handleEnvironmentChange() {
     const envGen = ++environmentChangeGeneration;
     const modelRewriteAtStart = modelEnvRewriteGeneration;
+    const restoreAtStart = restoreSettingsGeneration;
     const isStillOwned = () =>
-        environmentChangeGeneration === envGen && modelEnvRewriteGeneration === modelRewriteAtStart;
+        environmentChangeGeneration === envGen &&
+        modelEnvRewriteGeneration === modelRewriteAtStart &&
+        restoreSettingsGeneration === restoreAtStart;
     const envVal = AppUI.getValue("envApiHost");
     if (!isStillOwned()) return;
     const modelSelect = AppUI.getControl("liveApiModel");
@@ -1941,6 +1944,7 @@ function handleEnvironmentChange() {
                 modelSelect.value = "gemini-3.1-flash-live-preview-04-2026";
             }
         } catch (error) {
+            if (!isStillOwned()) return;
             console.error("Failed to update model for environment:", error);
         }
         if (!isStillOwned()) return;
@@ -1953,8 +1957,11 @@ function handleEnvironmentChange() {
 function handleModelChange() {
     const modelGen = ++modelChangeGeneration;
     const envGenAtStart = environmentChangeGeneration;
+    const restoreAtStart = restoreSettingsGeneration;
     const isStillOwned = () =>
-        modelChangeGeneration === modelGen && environmentChangeGeneration === envGenAtStart;
+        modelChangeGeneration === modelGen &&
+        environmentChangeGeneration === envGenAtStart &&
+        restoreSettingsGeneration === restoreAtStart;
     const selectedModel = AppUI.getValue("liveApiModel");
     if (!isStillOwned() || !US_CENTRAL1_REGIONAL_ONLY_MODELS.has(selectedModel)) {
         return;
@@ -1971,6 +1978,7 @@ function handleModelChange() {
                 locationInput.value = "us-central1";
             }
         } catch (error) {
+            if (!isStillOwned()) return;
             console.error("Failed to update location for model:", error);
         }
         if (!isStillOwned()) return;
@@ -1998,6 +2006,7 @@ function handleModelChange() {
                 nextEnv = targetEnv;
             }
         } catch (error) {
+            if (!isStillOwned()) return;
             console.error("Failed to update environment for model:", error);
         }
         if (!isStillOwned()) return;
@@ -6368,38 +6377,57 @@ function newMicSelected() {
 }
 
 // --- Device Enumeration ---
-async function getAvailableDevices(deviceType, fallbackName) {
+/**
+ * @param {string} deviceType
+ * @param {string} fallbackName
+ * @param {() => boolean} [isStillOwned]
+ * @returns {Promise<{id: string, name: string}[]>}
+ */
+async function getAvailableDevices(deviceType, fallbackName, isStillOwned) {
+    if (isStillOwned && !isStillOwned()) return [];
     try {
         const nav = globalThis.navigator;
+        if (isStillOwned && !isStillOwned()) return [];
         const mediaDevices = nav ? nav.mediaDevices : null;
+        if (isStillOwned && !isStillOwned()) return [];
         const enumerateDevices = mediaDevices ? mediaDevices.enumerateDevices : null;
+        if (isStillOwned && !isStillOwned()) return [];
         if (!mediaDevices || typeof enumerateDevices !== "function") {
             return [];
         }
         const allDevices = await enumerateDevices.call(mediaDevices);
+        if (isStillOwned && !isStillOwned()) return [];
         if (!isArrayValue(allDevices)) {
             return [];
         }
         /** @type {{id: string, name: string}[]} */
         const devices = [];
         const deviceCount = arrayLength(allDevices);
+        if (isStillOwned && !isStillOwned()) return [];
         for (let i = 0; i < deviceCount; i++) {
+            if (isStillOwned && !isStillOwned()) return [];
             let device;
             try {
                 device = allDevices[i];
             } catch {
+                if (isStillOwned && !isStillOwned()) return [];
                 continue;
             }
+            if (isStillOwned && !isStillOwned()) return [];
             if (!device || typeof device !== "object") continue;
             let kind;
             let deviceId;
             let label;
             try {
                 kind = device.kind;
+                if (isStillOwned && !isStillOwned()) return [];
                 if (kind !== deviceType) continue;
                 deviceId = device.deviceId;
+                if (isStillOwned && !isStillOwned()) return [];
                 label = device.label;
+                if (isStillOwned && !isStillOwned()) return [];
             } catch {
+                if (isStillOwned && !isStillOwned()) return [];
                 continue;
             }
             devices.push({
@@ -6410,6 +6438,7 @@ async function getAvailableDevices(deviceType, fallbackName) {
         }
         return devices;
     } catch (error) {
+        if (isStillOwned && !isStillOwned()) return [];
         console.error("Error enumerating media devices:", error);
         return [];
     }
@@ -6418,11 +6447,18 @@ async function getAvailableDevices(deviceType, fallbackName) {
 /** @type {WeakMap<object, number>} */
 const materialSelectGeneration = new WeakMap();
 
-function setMaterialSelect(allOptions, selectElement) {
+/**
+ * @param {{id: string, name: string}[]} allOptions
+ * @param {any} selectElement
+ * @param {() => boolean} [isCallerOwned]
+ */
+function setMaterialSelect(allOptions, selectElement, isCallerOwned) {
     if (!selectElement || (typeof selectElement !== "object" && typeof selectElement !== "function")) return;
+    if (isCallerOwned && !isCallerOwned()) return;
     const selectGen = (materialSelectGeneration.get(selectElement) || 0) + 1;
     materialSelectGeneration.set(selectElement, selectGen);
-    const isStillOwned = () => materialSelectGeneration.get(selectElement) === selectGen;
+    const isStillOwned = () =>
+        materialSelectGeneration.get(selectElement) === selectGen && (!isCallerOwned || isCallerOwned());
     /** @type {{id: string, name: string}[]} */
     const options = [];
     if (isArrayValue(allOptions)) {
@@ -6433,6 +6469,7 @@ function setMaterialSelect(allOptions, selectElement) {
             try {
                 o = allOptions[i];
             } catch (error) {
+                if (!isStillOwned()) return;
                 console.error("Failed to read select option:", error);
                 if (!isStillOwned()) return;
                 continue;
@@ -6446,6 +6483,7 @@ function setMaterialSelect(allOptions, selectElement) {
                 if (!isStillOwned()) return;
                 options.push({ id, name });
             } catch (error) {
+                if (!isStillOwned()) return;
                 console.error("Failed to read select option:", error);
                 if (!isStillOwned()) return;
             }
@@ -6457,6 +6495,7 @@ function setMaterialSelect(allOptions, selectElement) {
     try {
         previousValue = selectElement.value;
     } catch (error) {
+        if (!isStillOwned()) return;
         console.error("Failed to read select value:", error);
     }
     if (!isStillOwned()) return;
@@ -6472,6 +6511,7 @@ function setMaterialSelect(allOptions, selectElement) {
             replaceChildren.call(selectElement); // Clean old options securely
         }
     } catch (error) {
+        if (!isStillOwned()) return;
         console.error("Failed to clear select options:", error);
     }
     if (!isStillOwned()) return;
@@ -6510,6 +6550,7 @@ function setMaterialSelect(allOptions, selectElement) {
             }
         }
     } catch (error) {
+        if (!isStillOwned()) return;
         console.error("Failed to populate select options:", error);
     }
     if (!isStillOwned()) return;
@@ -6518,6 +6559,7 @@ function setMaterialSelect(allOptions, selectElement) {
     try {
         selectElement.value = selectedId;
     } catch (error) {
+        if (!isStillOwned()) return;
         console.error("Failed to set select value:", error);
         return;
     }
@@ -6533,11 +6575,13 @@ function setMaterialSelect(allOptions, selectElement) {
                     if (!isStillOwned()) return;
                     if (currentValue === selectedId) selectElement.value = selectedId;
                 } catch (error) {
+                    if (!isStillOwned()) return;
                     console.error("Failed to sync select value:", error);
                 }
             });
         }
     } catch (error) {
+        if (!isStillOwned()) return;
         console.error("Failed to schedule select value sync:", error);
     }
 }
@@ -6557,12 +6601,13 @@ async function refreshDeviceLists() {
     const isSuperseded = () =>
         AppStateAttemptCounts.deviceListAttempt !== attemptCount ||
         (hasAttempt && isAttemptSuperseded("deviceListAttempt", attempt, attemptCount));
+    const isOwned = () => !isSuperseded();
     if (isSuperseded()) {
         return;
     }
     const [cameras, mics] = await Promise.all([
-        getAvailableDevices("videoinput", "Camera"),
-        getAvailableDevices("audioinput", "Microphone"),
+        getAvailableDevices("videoinput", "Camera", isOwned),
+        getAvailableDevices("audioinput", "Microphone", isOwned),
     ]);
     if (isSuperseded()) {
         return;
@@ -6572,7 +6617,7 @@ async function refreshDeviceLists() {
         return;
     }
     runCleanupStep("setMaterialSelect(cameraSource)", () => {
-        setMaterialSelect(cameras, cameraSource);
+        setMaterialSelect(cameras, cameraSource, isOwned);
     });
     if (isSuperseded()) {
         return;
@@ -6582,7 +6627,7 @@ async function refreshDeviceLists() {
         return;
     }
     runCleanupStep("setMaterialSelect(audioSource)", () => {
-        setMaterialSelect(mics, audioSource);
+        setMaterialSelect(mics, audioSource, isOwned);
     });
 }
 
@@ -6663,7 +6708,7 @@ function setAppStatus(status) {
                     if (recordingCount === 1) {
                         const firstRecording = recordings[0];
                         if (!isCurrentStatus()) return;
-                        downloadBlob(firstRecording, `received_video_${stamp}.mp4`);
+                        downloadBlob(firstRecording, `received_video_${stamp}.mp4`, isCurrentStatus);
                     } else if (recordingCount > 1) {
                         const doc = globalThis.document ?? null;
                         if (!isCurrentStatus()) return;
@@ -8994,7 +9039,13 @@ function bufferToWave(abuffer) {
     return new Blob([view], { type: "audio/wav" });
 }
 
-function downloadBlob(blob, filename) {
+/**
+ * @param {Blob} blob
+ * @param {string} filename
+ * @param {() => boolean} [isStillOwned]
+ */
+function downloadBlob(blob, filename, isStillOwned) {
+    if (isStillOwned && !isStillOwned()) return;
     /** @type {Document} */
     let doc;
     /** @type {typeof URL} */
@@ -9007,23 +9058,30 @@ function downloadBlob(blob, filename) {
     let click;
     try {
         const candidateDoc = globalThis.document;
+        if (isStillOwned && !isStillOwned()) return;
         if (!candidateDoc) return;
         doc = candidateDoc;
         const candidateUrl = globalThis.URL;
+        if (isStillOwned && !isStillOwned()) return;
         if (!candidateUrl) return;
         urlApi = candidateUrl;
         const createUrl = urlApi.createObjectURL;
+        if (isStillOwned && !isStillOwned()) return;
         if (typeof createUrl !== "function") return;
         createObjectURL = createUrl;
         const createElement = doc.createElement;
+        if (isStillOwned && !isStillOwned()) return;
         if (typeof createElement !== "function") return;
         const created = /** @type {HTMLAnchorElement | null} */ (createElement.call(doc, "a"));
+        if (isStillOwned && !isStillOwned()) return;
         if (!created) return;
         const clickFn = created.click;
+        if (isStillOwned && !isStillOwned()) return;
         if (typeof clickFn !== "function") return;
         a = created;
         click = clickFn;
     } catch (error) {
+        if (isStillOwned && !isStillOwned()) return;
         console.warn("Could not create download link:", error);
         return;
     }
@@ -9032,20 +9090,30 @@ function downloadBlob(blob, filename) {
     let body = null;
     let appended = false;
     try {
+        if (isStillOwned && !isStillOwned()) return;
         try {
             body = doc.body;
         } catch {
             // Fall back to clicking the detached anchor when document.body throws.
         }
+        if (isStillOwned && !isStillOwned()) return;
         const style = a.style;
-        if (style) style.display = "none";
+        if (isStillOwned && !isStillOwned()) return;
+        if (style) {
+            style.display = "none";
+            if (isStillOwned && !isStillOwned()) return;
+        }
         a.href = url;
+        if (isStillOwned && !isStillOwned()) return;
         a.download = filename;
+        if (isStillOwned && !isStillOwned()) return;
         if (body) {
             const appendChild = body.appendChild;
+            if (isStillOwned && !isStillOwned()) return;
             if (typeof appendChild === "function") {
                 appendChild.call(body, a);
                 appended = true;
+                if (isStillOwned && !isStillOwned()) return;
             }
         }
         click.call(a);

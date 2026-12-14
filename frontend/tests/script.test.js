@@ -48550,3 +48550,406 @@ test("ensureTranscriptLines(), isScrolledToBottom()/scrollToBottom(), newSystemM
         );
     }
 });
+
+test("downloadBlob(), handleEnvironmentChange(), handleModelChange(), setMaterialSelect(), and getAvailableDevices() enforce caller and restoreSettingsGeneration ownership guards", async () => {
+    // 1. downloadBlob(): entry check, supersession inside a.download via setAppStatus("disconnected"),
+    //    blob URL revocation on abort, and suppressed console.warn when setup throws after supersession.
+    {
+        let docReads = 0;
+        const { context } = loadApp();
+        Object.defineProperty(context.globalThis, "document", {
+            configurable: true,
+            get() {
+                docReads++;
+                return null;
+            },
+        });
+        context.downloadBlob({}, "skipped.mp4", () => false);
+        assert.equal(docReads, 0, "downloadBlob(entry): skips document read when isStillOwned is false");
+
+        let clicks = 0;
+        const revoked = [];
+        const detached = [];
+        let superseded = false;
+        let appDl;
+        const fakeBody = {
+            appendChild(node) {
+                node.parentNode = fakeBody;
+                return node;
+            },
+            removeChild(node) {
+                detached.push(node);
+                node.parentNode = null;
+                return node;
+            },
+        };
+        const baseDoc = loadApp().document;
+        const origCreateElement = baseDoc.createElement.bind(baseDoc);
+        appDl = loadApp({
+            URL: {
+                createObjectURL() {
+                    return "blob:dl-1";
+                },
+                revokeObjectURL(url) {
+                    revoked.push(url);
+                },
+            },
+        });
+        appDl.document.body = fakeBody;
+        appDl.document.createElement = (tag) => {
+            if (tag === "a") {
+                const anchor = {
+                    style: {},
+                    href: "",
+                    parentNode: null,
+                    click() {
+                        clicks++;
+                    },
+                };
+                Object.defineProperty(anchor, "download", {
+                    configurable: true,
+                    set() {
+                        if (!superseded) {
+                            superseded = true;
+                            appDl.context.setAppStatus("connecting");
+                        }
+                    },
+                });
+                return anchor;
+            }
+            return origCreateElement(tag);
+        };
+        appDl.context.AppState.liveVideoOutputManager = {
+            getRecordings() {
+                return [{ size: 12 }];
+            },
+            clearRecordedChunks() {},
+        };
+        appDl.context.setAppStatus("disconnected");
+        assert.equal(superseded, true, "downloadBlob(status): superseded inside a.download setter");
+        assert.equal(clicks, 0, "downloadBlob(status): skips click() after supersession");
+        assert.deepEqual(revoked, ["blob:dl-1"], "downloadBlob(status): revokes blob URL after supersession");
+        assert.equal(detached.length, 0, "downloadBlob(status): never appended anchor after supersession");
+
+        // Superseded setup throw suppresses console.warn.
+        const warns = [];
+        let warnOwned = true;
+        const appWarn = loadApp({
+            console: { warn: (...args) => warns.push(args), error() {}, log() {} },
+            URL: {
+                createObjectURL() {
+                    return "blob:unused";
+                },
+                revokeObjectURL() {},
+            },
+        });
+        appWarn.document.createElement = () => {
+            warnOwned = false;
+            throw new Error("superseded createElement");
+        };
+        appWarn.context.downloadBlob({}, "err.mp4", () => warnOwned);
+        assert.equal(warns.length, 0, "downloadBlob(catch): suppresses console.warn when superseded");
+    }
+
+    // 2. handleEnvironmentChange(): re-entrant restoreSettings() inside #envApiHost getter or
+    //    throwing #liveApiModel setter aborts before overwriting #liveApiModel, saving, or logging.
+    {
+        const storage = fakeStorage({});
+        const errors = [];
+        let appEnv;
+        let modelWrites = 0;
+        let envReentered = false;
+        appEnv = loadApp({
+            localStorage: storage,
+            console: { error: (...args) => errors.push(args), warn() {}, log() {} },
+        });
+        const envEl = appEnv.element("envApiHost");
+        const modelEl = appEnv.element("liveApiModel");
+        modelEl.options = [
+            { value: "gemini-3.8-live" },
+            { value: "live_avatar_v2_rev25_rc2" },
+            { value: "gemini-3.1-flash-live-preview-04-2026" },
+        ];
+        let modelVal = "live_avatar_v2_rev25_rc2";
+        Object.defineProperty(modelEl, "value", {
+            configurable: true,
+            get() {
+                return modelVal;
+            },
+            set(v) {
+                modelWrites++;
+                modelVal = v;
+            },
+        });
+        let envVal = "prod-us-rep";
+        Object.defineProperty(envEl, "value", {
+            configurable: true,
+            get() {
+                if (!envReentered) {
+                    envReentered = true;
+                    appEnv.context.restoreSettings();
+                }
+                return envVal;
+            },
+            set(v) {
+                envVal = v;
+            },
+        });
+        let saves = 0;
+        const origSetItem = storage.setItem.bind(storage);
+        storage.setItem = (...args) => {
+            saves++;
+            return origSetItem(...args);
+        };
+        appEnv.context.handleEnvironmentChange();
+        assert.equal(envReentered, true, "handleEnvironmentChange: restoreSettings re-entered");
+        assert.equal(modelWrites, 0, "handleEnvironmentChange: does not overwrite #liveApiModel after restoreSettings");
+        assert.equal(saves, 0, "handleEnvironmentChange: does not call saveSettings() after restoreSettings");
+
+        // Throwing #liveApiModel getter that triggers restoreSettings() suppresses console.error.
+        let modelErrFired = false;
+        const appEnvErr = loadApp({
+            console: { error: (...args) => errors.push(args), warn() {}, log() {} },
+        });
+        appEnvErr.element("envApiHost").value = "prod-us-rep";
+        Object.defineProperty(appEnvErr.element("liveApiModel"), "value", {
+            configurable: true,
+            get() {
+                if (!modelErrFired) {
+                    modelErrFired = true;
+                    appEnvErr.context.restoreSettings();
+                    throw new Error("superseded model read");
+                }
+                return "gemini-3.8-live";
+            },
+        });
+        appEnvErr.context.handleEnvironmentChange();
+        assert.equal(modelErrFired, true);
+        assert.equal(errors.length, 0, "handleEnvironmentChange(catch): suppresses console.error when superseded");
+    }
+
+    // 3. handleModelChange(): re-entrant restoreSettings() inside #liveApiModel getter or
+    //    throwing #location/#envApiHost accessors aborts before overwriting controls, saving, or logging.
+    {
+        const storage = fakeStorage({});
+        const errors = [];
+        let locWrites = 0;
+        let modelReentered = false;
+        const appMod = loadApp({
+            localStorage: storage,
+            console: { error: (...args) => errors.push(args), warn() {}, log() {} },
+        });
+        const modelEl = appMod.element("liveApiModel");
+        const locEl = appMod.element("location");
+        let locVal = "europe-west4";
+        Object.defineProperty(locEl, "value", {
+            configurable: true,
+            get() {
+                return locVal;
+            },
+            set(v) {
+                locWrites++;
+                locVal = v;
+            },
+        });
+        let mVal = "gemini-3.5-live-early-exp";
+        Object.defineProperty(modelEl, "value", {
+            configurable: true,
+            get() {
+                if (!modelReentered) {
+                    modelReentered = true;
+                    appMod.context.restoreSettings();
+                }
+                return mVal;
+            },
+            set(v) {
+                mVal = v;
+            },
+        });
+        let saves = 0;
+        const origSetItem = storage.setItem.bind(storage);
+        storage.setItem = (...args) => {
+            saves++;
+            return origSetItem(...args);
+        };
+        appMod.context.handleModelChange();
+        assert.equal(modelReentered, true, "handleModelChange: restoreSettings re-entered");
+        assert.equal(locWrites, 0, "handleModelChange: does not overwrite #location after restoreSettings");
+        assert.equal(saves, 0, "handleModelChange: does not call saveSettings() after restoreSettings");
+
+        // Throwing #location and #envApiHost getters that trigger restoreSettings() suppress console.error.
+        for (const field of ["location", "envApiHost"]) {
+            let fired = false;
+            const fieldErrors = [];
+            const appErr = loadApp({
+                console: { error: (...args) => fieldErrors.push(args), warn() {}, log() {} },
+            });
+            appErr.element("liveApiModel").value = "gemini-3.5-live-early-exp";
+            appErr.element("location").value = "us-central1";
+            Object.defineProperty(appErr.element(field), "value", {
+                configurable: true,
+                get() {
+                    if (!fired) {
+                        fired = true;
+                        appErr.context.restoreSettings();
+                        throw new Error(`superseded ${field}`);
+                    }
+                    return "us-central1";
+                },
+            });
+            appErr.context.handleModelChange();
+            assert.equal(fired, true);
+            assert.equal(fieldErrors.length, 0, `handleModelChange(${field} catch): suppresses console.error`);
+        }
+    }
+
+    // 4. setMaterialSelect(): pre-claim isCallerOwned check preserves an active outer caller,
+    //    and replaceChildren() triggering a newer refreshDeviceLists() aborts value write & rAF.
+    {
+        const rafs = [];
+        const errors = [];
+        let appSel;
+        appSel = loadApp({
+            requestAnimationFrame: (cb) => rafs.push(cb),
+            console: { error: (...args) => errors.push(args), warn() {}, log() {} },
+        });
+        const sel = appSel.element("cameraSource");
+        sel.replaceChildren = () => {
+            // A superseded nested call must NOT clobber the active outer setMaterialSelect's generation.
+            appSel.context.setMaterialSelect([{ id: "stale", name: "Stale" }], sel, () => false);
+        };
+        sel.appendChild = () => {};
+        appSel.context.setMaterialSelect([{ id: "active-cam", name: "Active Cam" }], sel, () => true);
+        assert.equal(sel.value, "active-cam", "setMaterialSelect(entry): superseded inner call does not clobber outer");
+        assert.equal(rafs.length, 1, "setMaterialSelect(entry): active outer call still schedules rAF");
+
+        // Inside refreshDeviceLists(): replaceChildren() triggering a newer refreshDeviceLists()
+        // stops the stale call before setting selectElement.value or scheduling rAF.
+        const rafs2 = [];
+        const writtenValues = [];
+        let enumCalls = 0;
+        const innerEnumDeferred = Promise.withResolvers();
+        let innerPromise = null;
+        let reentered = false;
+        const appRef = loadApp({
+            requestAnimationFrame: (cb) => rafs2.push(cb),
+            navigator: {
+                mediaDevices: {
+                    async enumerateDevices() {
+                        enumCalls++;
+                        if (enumCalls <= 2) {
+                            return [{ kind: "videoinput", deviceId: "cam-stale", label: "Stale Cam" }];
+                        }
+                        return innerEnumDeferred.promise;
+                    },
+                },
+            },
+        });
+        const camSel = appRef.element("cameraSource");
+        let camVal = "";
+        Object.defineProperty(camSel, "value", {
+            configurable: true,
+            get() {
+                return camVal;
+            },
+            set(v) {
+                writtenValues.push(v);
+                camVal = v;
+            },
+        });
+        camSel.replaceChildren = () => {
+            if (!reentered) {
+                reentered = true;
+                innerPromise = appRef.context.refreshDeviceLists();
+            }
+        };
+        camSel.appendChild = () => {};
+        await appRef.context.refreshDeviceLists();
+        assert.equal(reentered, true, "setMaterialSelect(refresh): newer refreshDeviceLists re-entered");
+        assert.deepEqual(writtenValues, [], "setMaterialSelect(refresh): skips stale selectElement.value write");
+        assert.equal(rafs2.length, 0, "setMaterialSelect(refresh): skips stale rAF scheduling");
+        innerEnumDeferred.resolve([{ kind: "videoinput", deviceId: "cam-fresh", label: "Fresh Cam" }]);
+        if (innerPromise) await innerPromise;
+        assert.deepEqual(writtenValues, ["cam-fresh"], "setMaterialSelect(refresh): newer refresh writes fresh value");
+        assert.equal(errors.length, 0);
+    }
+
+    // 5. getAvailableDevices(): entry ownership check, supersession inside device[0].kind
+    //    skips device[1], and throwing enumerateDevices after supersession suppresses console.error.
+    {
+        let navReads = 0;
+        const appEntry = loadApp();
+        Object.defineProperty(appEntry.context.globalThis, "navigator", {
+            configurable: true,
+            get() {
+                navReads++;
+                return null;
+            },
+        });
+        const emptyRes = await appEntry.context.getAvailableDevices("audioinput", "Microphone", () => false);
+        assert.deepEqual(JSON.parse(JSON.stringify(emptyRes)), []);
+        assert.equal(navReads, 0, "getAvailableDevices(entry): skips navigator read when not owned");
+
+        let device2KindReads = 0;
+        let superseded = false;
+        let inInner = false;
+        let innerPromise = null;
+        let appEnum;
+        const devicesList = [
+            {
+                get kind() {
+                    if (!superseded) {
+                        superseded = true;
+                        inInner = true;
+                        try {
+                            innerPromise = appEnum.context.refreshDeviceLists();
+                        } finally {
+                            inInner = false;
+                        }
+                    }
+                    return "audioinput";
+                },
+                deviceId: "mic1",
+                label: "Mic 1",
+            },
+            {
+                get kind() {
+                    if (!inInner) device2KindReads++;
+                    return "audioinput";
+                },
+                deviceId: "mic2",
+                label: "Mic 2",
+            },
+        ];
+        appEnum = loadApp({
+            navigator: {
+                mediaDevices: {
+                    async enumerateDevices() {
+                        return inInner ? [] : devicesList;
+                    },
+                },
+            },
+        });
+        await appEnum.context.refreshDeviceLists();
+        if (innerPromise) await innerPromise;
+        assert.equal(superseded, true, "getAvailableDevices(loop): superseded inside device[0].kind");
+        assert.equal(device2KindReads, 0, "getAvailableDevices(loop): stops before reading device[1].kind");
+
+        // Superseded enumerateDevices rejection suppresses console.error.
+        const enumErrors = [];
+        let enumOwned = true;
+        const appEnumErr = loadApp({
+            console: { error: (...args) => enumErrors.push(args), warn() {}, log() {} },
+            navigator: {
+                mediaDevices: {
+                    async enumerateDevices() {
+                        enumOwned = false;
+                        throw new Error("superseded enumerate");
+                    },
+                },
+            },
+        });
+        await appEnumErr.context.getAvailableDevices("audioinput", "Microphone", () => enumOwned);
+        assert.equal(enumErrors.length, 0, "getAvailableDevices(catch): suppresses console.error when superseded");
+    }
+});
