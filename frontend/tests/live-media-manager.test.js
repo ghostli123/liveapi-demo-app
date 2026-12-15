@@ -8621,7 +8621,8 @@ test("G3RtcWebRtcManager.waitForIceGathering() resolves and cleans up if listene
     await pBadState;
     assert.equal(activeTimers.size, 0);
     assert.equal(rtcBadState.onSendersDropped.size, 0);
-    assert.ok(warnings.length >= 3);
+    // Case 1 suppresses the close-triggered removeEventListener warning; cases 2 and 3 still warn.
+    assert.equal(warnings.length, 2);
 });
 
 test("LiveVideoOutputManager.finishRecording() drains recordedChunks before new Blob() and survives Blob throws", () => {
@@ -57997,5 +57998,176 @@ test("connectMicrophone() disconnectLocalProcessor and playAudioChunk()/playVide
             `playVideoChunk/${mode}: recording behavior`
         );
         assert.equal(mgr.chunkQueue.length, 0, `playVideoChunk/${mode}: chunkQueue stays empty`);
+    }
+});
+
+test("G3RtcWebRtcManager waitForIceGathering() and completeSession() guard pc swaps and close()-triggered finish() warnings", async () => {
+    // 1. waitForIceGathering() settles immediately without leaving timers or listeners armed when
+    //    addEventListener, setTimeout, or onSendersDropped swaps this.pc without calling close().
+    for (const site of ["addEventListener", "setTimeout", "onSendersDroppedGetter", "onSendersDroppedAdd"]) {
+        const warns = [];
+        let armedTimers = 0;
+        let clearedTimers = 0;
+        let addedListeners = 0;
+        let removedListeners = 0;
+        let settled = false;
+        let rtc;
+        const pc2 = { iceGatheringState: "complete" };
+        const pc1 = {
+            iceGatheringState: "gathering",
+            addEventListener() {
+                addedListeners++;
+                if (site === "addEventListener") rtc.pc = pc2;
+            },
+            removeEventListener() {
+                removedListeners++;
+            },
+        };
+        const { G3RtcWebRtcManager } = loadScript("live-media-manager.js", ["G3RtcWebRtcManager"], {
+            setTimeout() {
+                armedTimers++;
+                if (site === "setTimeout") rtc.pc = pc2;
+                return armedTimers;
+            },
+            clearTimeout() {
+                clearedTimers++;
+            },
+            console: { log() {}, warn: (...a) => warns.push(String(a[0])), error() {} },
+        });
+        rtc = new G3RtcWebRtcManager(null);
+        rtc.pc = pc1;
+        if (site === "onSendersDroppedGetter") {
+            const set = new Set();
+            Object.defineProperty(rtc, "onSendersDropped", {
+                configurable: true,
+                get() {
+                    rtc.pc = pc2;
+                    return set;
+                },
+            });
+        } else if (site === "onSendersDroppedAdd") {
+            const backing = new Set();
+            rtc.onSendersDropped = {
+                add(fn) {
+                    backing.add(fn);
+                    rtc.pc = pc2;
+                },
+                delete(fn) {
+                    return backing.delete(fn);
+                },
+                get size() {
+                    return backing.size;
+                },
+            };
+        }
+        const p = rtc.waitForIceGathering(5000);
+        p.then(() => {
+            settled = true;
+        });
+        await p;
+        assert.equal(settled, true, `pc-swap/${site}: resolves immediately`);
+        assert.equal(clearedTimers, armedTimers, `pc-swap/${site}: clears any armed timer`);
+        assert.equal(removedListeners, addedListeners, `pc-swap/${site}: removes any added listener`);
+        assert.equal(rtc.onSendersDropped.size, 0, `pc-swap/${site}: no leaked sender-dropped callback`);
+        assert.deepEqual(warns, [], `pc-swap/${site}: no stale warnings`);
+    }
+
+    // 2. waitForIceGathering() finish() suppresses stale delete/removeEventListener warnings when
+    //    triggered by close() (via onSendersDropped) or pc swap, while preserving owned warnings.
+    for (const mode of ["closeTriggered", "pcSwapTriggered", "ownedComplete"]) {
+        const warns = [];
+        let stateListener = null;
+        const { G3RtcWebRtcManager } = loadScript("live-media-manager.js", ["G3RtcWebRtcManager"], {
+            setTimeout: () => 1,
+            clearTimeout() {},
+            console: { log() {}, warn: (...a) => warns.push(String(a[0])), error() {} },
+        });
+        const rtc = new G3RtcWebRtcManager(null);
+        const pc1 = {
+            iceGatheringState: "gathering",
+            addEventListener(_type, fn) {
+                stateListener = fn;
+            },
+            removeEventListener() {
+                throw new Error(`removeEventListener boom (${mode})`);
+            },
+            close() {},
+            getSenders: () => [],
+        };
+        const dropped = new Set();
+        rtc.onSendersDropped = {
+            add(fn) {
+                dropped.add(fn);
+            },
+            delete() {
+                throw new Error(`delete boom (${mode})`);
+            },
+            [Symbol.iterator]() {
+                return dropped[Symbol.iterator]();
+            },
+            clear() {
+                dropped.clear();
+            },
+        };
+        rtc.pc = pc1;
+        const p = rtc.waitForIceGathering(5000);
+        if (mode === "closeTriggered") {
+            rtc.close();
+        } else if (mode === "pcSwapTriggered") {
+            rtc.pc = { iceGatheringState: "complete" };
+            stateListener();
+        } else {
+            pc1.iceGatheringState = "complete";
+            stateListener();
+        }
+        await p;
+        assert.equal(
+            warns.filter((w) => w.includes("Error removing icegatheringstatechange listener:")).length,
+            mode === "ownedComplete" ? 1 : 0,
+            `finish/${mode}: removeEventListener warning count`
+        );
+        assert.equal(
+            warns.filter((w) => w.includes("Error removing sender-dropped listener:")).length,
+            mode === "ownedComplete" ? 1 : 0,
+            `finish/${mode}: sender-dropped delete warning count`
+        );
+    }
+
+    // 3. completeSession() skips reading this.remoteStream when this.videoPlayerElement swaps this.pc
+    //    without calling close(), while still attaching normally when pc stays owned.
+    for (const swapPc of [true, false]) {
+        let remoteStreamReads = 0;
+        let attached = false;
+        const videoEl = {
+            removeAttribute() {},
+            set srcObject(v) {
+                if (v) attached = true;
+            },
+            play: () => Promise.resolve(),
+        };
+        const { G3RtcWebRtcManager } = loadScript("live-media-manager.js", ["G3RtcWebRtcManager"], {
+            console: { log() {}, warn() {}, error() {} },
+        });
+        const rtc = new G3RtcWebRtcManager(null);
+        const pc1 = { setRemoteDescription: async () => {}, connectionState: "connected" };
+        const pc2 = { setRemoteDescription: async () => {}, connectionState: "connected" };
+        rtc.pc = pc1;
+        Object.defineProperty(rtc, "videoPlayerElement", {
+            configurable: true,
+            get() {
+                if (swapPc) rtc.pc = pc2;
+                return videoEl;
+            },
+        });
+        Object.defineProperty(rtc, "remoteStream", {
+            configurable: true,
+            get() {
+                remoteStreamReads++;
+                return { id: "stream-1" };
+            },
+        });
+        await rtc.completeSession("v=0\r\n");
+        assert.equal(remoteStreamReads, swapPc ? 0 : 1, `completeSession/swapPc=${swapPc}: remoteStream reads`);
+        assert.equal(attached, !swapPc, `completeSession/swapPc=${swapPc}: video srcObject attached`);
     }
 });

@@ -8841,15 +8841,25 @@ class G3RtcWebRtcManager {
             let timer = null;
             /** @type {Set<() => void> | null} */
             let registeredSendersDropped = null;
+            const isPcSwapped = () => {
+                // Check a plain own data property without re-invoking a one-shot
+                // this.pc getter during setup.
+                try {
+                    const desc = Object.getOwnPropertyDescriptor(this, "pc");
+                    return Boolean(desc && "value" in desc && desc.value !== pc);
+                } catch {
+                    return true;
+                }
+            };
             const isClosedOrCompleted = () => {
-                if (settled || isClosed()) return true;
+                if (settled || isClosed() || isPcSwapped()) return true;
                 let state;
                 try {
                     state = pc.iceGatheringState;
                 } catch {
                     return true;
                 }
-                return settled || state === "complete" || isClosed();
+                return settled || state === "complete" || isClosed() || isPcSwapped();
             };
             const checkState = () => {
                 if (settled || isClosed() || readTeardownField(() => this.pc) !== pc || settled || isClosed()) {
@@ -8870,10 +8880,7 @@ class G3RtcWebRtcManager {
             const finish = () => {
                 if (settled) return;
                 settled = true;
-                const finishCloseCount = g3RtcCloseCounts.get(this) || 0;
-                const isFinishSuperseded = () =>
-                    (g3RtcCloseCounts.get(this) || 0) !== finishCloseCount ||
-                    (g3RtcInitiateCounts.get(this) || 0) !== initiateCount;
+                const isFinishSuperseded = () => isClosed() || isPcSwapped();
                 const activeTimer = timer;
                 timer = null;
                 if (activeTimer !== null && activeTimer !== undefined) {
@@ -8976,7 +8983,7 @@ class G3RtcWebRtcManager {
                                 remove.call(onSendersDropped, finish);
                             }
                         } catch (error) {
-                            if (!isClosed()) {
+                            if (!isClosed() && !isPcSwapped()) {
                                 console.warn("[WebRTC] Error removing sender-dropped listener:", error);
                             }
                         }
@@ -9000,7 +9007,7 @@ class G3RtcWebRtcManager {
                                 remove.call(sendersDroppedCandidate, finish);
                             }
                         } catch (removeError) {
-                            if (!isClosed()) {
+                            if (!isClosed() && !isPcSwapped()) {
                                 console.warn("[WebRTC] Error removing sender-dropped listener:", removeError);
                             }
                         }
@@ -9054,7 +9061,7 @@ class G3RtcWebRtcManager {
         }
         /** @type {MediaStream | null} */
         let remoteStream = null;
-        if (videoEl && isSessionOwned()) {
+        if (videoEl && isSessionOwned() && readTeardownField(() => this.pc) === pc && isSessionOwned()) {
             try {
                 remoteStream = this.remoteStream;
             } catch (error) {

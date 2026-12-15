@@ -52722,3 +52722,81 @@ test("focusElement(), recorderStream()/recorderMimeType(), abortPendingFunctionC
         }
     }
 });
+
+test("window load insecure-context notice gates warning logs on modal ownership", async () => {
+    for (const mode of [
+        "asyncRejectSuperseded",
+        "asyncRejectOwned",
+        "syncWhenDefinedThrowSuperseded",
+        "syncWhenDefinedThrowOwned",
+        "showModalThrowSuperseded",
+        "showModalThrowOwned",
+    ]) {
+        const warns = [];
+        let loadCb = null;
+        let rejectDefined = null;
+        let resolveDefined = null;
+        const definedPromise = new Promise((res, rej) => {
+            resolveDefined = res;
+            rejectDefined = rej;
+        });
+        let appRef = null;
+        const customElements = {};
+        if (mode === "syncWhenDefinedThrowSuperseded" || mode === "syncWhenDefinedThrowOwned") {
+            customElements.whenDefined = () => {
+                if (mode === "syncWhenDefinedThrowSuperseded") {
+                    appRef.context.AppUI.showModal("Newer modal before sync throw");
+                }
+                throw new Error(`whenDefined sync boom (${mode})`);
+            };
+        } else {
+            customElements.whenDefined = () => definedPromise;
+        }
+        appRef = loadApp({
+            window: {
+                isSecureContext: false,
+                location: { protocol: "http:", host: "192.168.1.5:8080" },
+                addEventListener(type, cb) {
+                    if (type === "load") loadCb = cb;
+                },
+            },
+            customElements,
+            console: { log() {}, warn: (...a) => warns.push(String(a[0])), error() {} },
+        });
+        const { context } = appRef;
+        if (mode === "showModalThrowSuperseded" || mode === "showModalThrowOwned") {
+            const origShowModal = context.AppUI.showModal;
+            context.AppUI.showModal = function () {
+                if (mode === "showModalThrowSuperseded") {
+                    origShowModal.call(context.AppUI, "Newer modal before showModal throw");
+                }
+                throw new Error(`showModal boom (${mode})`);
+            };
+        }
+        loadCb();
+        if (mode === "asyncRejectSuperseded") {
+            context.AppUI.showModal("Newer modal before md-dialog reject");
+            rejectDefined(new Error("md-dialog reject superseded"));
+            await new Promise((r) => setTimeout(r, 0));
+        } else if (mode === "asyncRejectOwned") {
+            rejectDefined(new Error("md-dialog reject owned"));
+            await new Promise((r) => setTimeout(r, 0));
+        } else if (mode === "showModalThrowSuperseded" || mode === "showModalThrowOwned") {
+            resolveDefined();
+            await new Promise((r) => setTimeout(r, 0));
+        }
+
+        const waitWarns = warns.filter((w) => w.includes("Could not wait for md-dialog:"));
+        const showWarns = warns.filter((w) => w.includes("Could not show insecure-context notice:"));
+        assert.equal(
+            waitWarns.length,
+            mode === "asyncRejectOwned" || mode === "syncWhenDefinedThrowOwned" ? 1 : 0,
+            `${mode}: wait warning count`
+        );
+        assert.equal(
+            showWarns.length,
+            mode === "showModalThrowOwned" ? 1 : 0,
+            `${mode}: show warning count`
+        );
+    }
+});

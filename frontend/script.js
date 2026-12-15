@@ -1419,9 +1419,13 @@ window.addEventListener("load", () => {
         const showInsecureNotice = () => {
             if (!isInsecureNoticeOwned()) return;
             try {
-                AppUI.showModal(INSECURE_PAGE_MESSAGE);
+                const showModal = AppUI.showModal;
+                if (!isInsecureNoticeOwned() || typeof showModal !== "function") return;
+                showModal.call(AppUI, INSECURE_PAGE_MESSAGE);
             } catch (error) {
-                console.warn("Could not show insecure-context notice:", error);
+                if (isInsecureNoticeOwned()) {
+                    console.warn("Could not show insecure-context notice:", error);
+                }
             }
         };
         let waitingForDialog = false;
@@ -1432,13 +1436,17 @@ window.addEventListener("load", () => {
                 if (typeof whenDefined === "function" && isInsecureNoticeOwned()) {
                     const defined = Promise.resolve(whenDefined.call(registry, "md-dialog"));
                     waitingForDialog = true;
-                    defined
-                        .then(showInsecureNotice)
-                        .catch((error) => console.warn("Could not wait for md-dialog:", error));
+                    defined.then(showInsecureNotice).catch((error) => {
+                        if (isInsecureNoticeOwned()) {
+                            console.warn("Could not wait for md-dialog:", error);
+                        }
+                    });
                 }
             }
         } catch (error) {
-            console.warn("Could not wait for md-dialog:", error);
+            if (isInsecureNoticeOwned()) {
+                console.warn("Could not wait for md-dialog:", error);
+            }
         }
         if (!waitingForDialog) {
             showInsecureNotice();
