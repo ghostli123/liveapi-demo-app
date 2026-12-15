@@ -53439,3 +53439,128 @@ test("simulateFunctionResponse() normalizes non-coercible, symbol, blank, and mi
         assert.match(errors[0], new RegExp(`Failed to abort timed-out function call "${expectedLabel}":`));
     }
 });
+
+test("initApplicationManagers() onPlaybackError, onRecordingLimit, and liveScreenManager.onEnded gate stale cleanup logs", () => {
+    function makeApp() {
+        const errors = [];
+        const { context } = loadApp({
+            console: { log() {}, warn() {}, error: (...a) => errors.push(a.join(" ")) },
+            getAvatarVideoElement: () => null,
+            location: { protocol: "http:", host: "localhost:1234" },
+            GeminiLiveAPI: class extends FakeGeminiLiveAPI {
+                constructor(...args) {
+                    super(...args);
+                    this.latestResumptionHandle = "h1";
+                    this.webRtcManager = {
+                        close() {},
+                        detachVideoStream() {},
+                    };
+                    return new Proxy(this, {
+                        get(target, prop) {
+                            if (prop in target) return target[prop];
+                            return () => {};
+                        },
+                    });
+                }
+                connect() {}
+                resume() {}
+            },
+        });
+        return { context, errors };
+    }
+
+    const sessionSupersedeActions = [
+        ["endSession", (ctx) => ctx.endSession()],
+        ["connectBtnClick", (ctx) => ctx.connectBtnClick()],
+        ["handleSessionResumptionReconnect", (ctx) => ctx.handleSessionResumptionReconnect()],
+    ];
+
+    // 1. liveVideoOutputManager.onPlaybackError suppresses stale cleanup logs when superseded, logs when still owned.
+    for (const [label, supersede] of sessionSupersedeActions) {
+        const { context, errors } = makeApp();
+        let reentered = false;
+        context.newErrorMessage = () => {
+            if (reentered) return null;
+            reentered = true;
+            supersede(context);
+            throw new Error(`playback ${label} boom`);
+        };
+        assert.doesNotThrow(() => context.AppState.liveVideoOutputManager.onPlaybackError("codec error"));
+        assert.deepEqual(errors, [], `onPlaybackError should suppress stale log after ${label}`);
+    }
+    {
+        const { context, errors } = makeApp();
+        context.newErrorMessage = () => {
+            throw new Error("playback live boom");
+        };
+        assert.doesNotThrow(() => context.AppState.liveVideoOutputManager.onPlaybackError("codec error"));
+        assert.equal(errors.length, 1);
+        assert.match(errors[0], /Cleanup step failed \(report playback error in chat\):.*playback live boom/);
+    }
+
+    // 2. liveVideoOutputManager.onRecordingLimit suppresses stale cleanup logs when superseded, logs when still owned.
+    for (const [label, supersede] of sessionSupersedeActions) {
+        const { context, errors } = makeApp();
+        let reentered = false;
+        context.newSystemMessage = () => {
+            if (reentered) return null;
+            reentered = true;
+            supersede(context);
+            throw new Error(`limit ${label} boom`);
+        };
+        assert.doesNotThrow(() => context.AppState.liveVideoOutputManager.onRecordingLimit("512 MB reached"));
+        assert.deepEqual(errors, [], `onRecordingLimit should suppress stale log after ${label}`);
+    }
+    {
+        const { context, errors } = makeApp();
+        context.newSystemMessage = () => {
+            throw new Error("limit live boom");
+        };
+        assert.doesNotThrow(() => context.AppState.liveVideoOutputManager.onRecordingLimit("512 MB reached"));
+        assert.equal(errors.length, 1);
+        assert.match(errors[0], /Cleanup step failed \(report recording limit in chat\):.*limit live boom/);
+    }
+
+    // 3. liveScreenManager.onEnded suppresses stale cleanup logs on session supersession or nested stopSendingVideoTrack(), logs when still owned.
+    for (const [label, supersede] of sessionSupersedeActions) {
+        const { context, errors } = makeApp();
+        let reentered = false;
+        context.stopSendingVideoTrack = () => {
+            if (reentered) return;
+            reentered = true;
+            supersede(context);
+            throw new Error(`screen ${label} boom`);
+        };
+        assert.doesNotThrow(() => context.AppState.liveScreenManager.onEnded({ kind: "video" }));
+        assert.deepEqual(errors, [], `liveScreenManager.onEnded should suppress stale log after ${label}`);
+    }
+    {
+        // Re-entrant nested stopSendingVideoTrack() bumping stopVideoTrackCallCount past expectedStopToken suppresses outer stale log.
+        const { context, errors } = makeApp();
+        const origStop = context.stopSendingVideoTrack;
+        let nested = false;
+        Object.defineProperty(context.AppState, "videoOwner", {
+            configurable: true,
+            get() {
+                if (!nested) {
+                    nested = true;
+                    origStop({ kind: "video" }, "screen");
+                    throw new Error("nested screen stop boom");
+                }
+                return null;
+            },
+            set() {},
+        });
+        assert.doesNotThrow(() => context.AppState.liveScreenManager.onEnded({ kind: "video" }));
+        assert.deepEqual(errors, [], "liveScreenManager.onEnded should suppress stale log after nested stopSendingVideoTrack");
+    }
+    {
+        const { context, errors } = makeApp();
+        context.stopSendingVideoTrack = () => {
+            throw new Error("screen live boom");
+        };
+        assert.doesNotThrow(() => context.AppState.liveScreenManager.onEnded({ kind: "video" }));
+        assert.equal(errors.length, 1);
+        assert.match(errors[0], /Cleanup step failed \(stopSendingVideoTrack\):.*screen live boom/);
+    }
+});

@@ -759,10 +759,26 @@ function initApplicationManagers() {
     const liveVideoOutputManager = AppState.liveVideoOutputManager;
     if (liveVideoOutputManager) {
         liveVideoOutputManager.onAutoplayBlocked = showAutoplayBlocked;
-        liveVideoOutputManager.onPlaybackError = (message) =>
-            runCleanupStep("report playback error in chat", () => newErrorMessage(message));
-        liveVideoOutputManager.onRecordingLimit = (message) =>
-            runCleanupStep("report recording limit in chat", () => newSystemMessage(message));
+        liveVideoOutputManager.onPlaybackError = (message) => {
+            const sessionAtStart = endSessionCount;
+            const connectAtStart = connectAttempt;
+            const resumeAtStart = resumeAttempt;
+            const isSameSession = () =>
+                endSessionCount === sessionAtStart &&
+                connectAttempt === connectAtStart &&
+                resumeAttempt === resumeAtStart;
+            runCleanupStep("report playback error in chat", () => newErrorMessage(message), isSameSession);
+        };
+        liveVideoOutputManager.onRecordingLimit = (message) => {
+            const sessionAtStart = endSessionCount;
+            const connectAtStart = connectAttempt;
+            const resumeAtStart = resumeAttempt;
+            const isSameSession = () =>
+                endSessionCount === sessionAtStart &&
+                connectAttempt === connectAtStart &&
+                resumeAttempt === resumeAtStart;
+            runCleanupStep("report recording limit in chat", () => newSystemMessage(message), isSameSession);
+        };
     }
     const liveAudioOutputManager = AppState.liveAudioOutputManager;
     if (liveAudioOutputManager) {
@@ -960,7 +976,19 @@ function initApplicationManagers() {
         liveScreenManager.onNewFrame = (b64Image) => sendVideoFrame("send screen frame", b64Image);
         // The user ended the share with the browser's "Stop sharing" button.
         liveScreenManager.onEnded = (track) => {
-            runCleanupStep("stopSendingVideoTrack", () => stopSendingVideoTrack(track, "screen"));
+            const sessionAtStart = endSessionCount;
+            const connectAtStart = connectAttempt;
+            const resumeAtStart = resumeAttempt;
+            const expectedStopToken = stopVideoTrackCallCount + 1;
+            runCleanupStep(
+                "stopSendingVideoTrack",
+                () => stopSendingVideoTrack(track, "screen"),
+                () =>
+                    endSessionCount === sessionAtStart &&
+                    connectAttempt === connectAtStart &&
+                    resumeAttempt === resumeAtStart &&
+                    stopVideoTrackCallCount <= expectedStopToken
+            );
         };
     }
 }
