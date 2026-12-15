@@ -31887,3 +31887,72 @@ test("setupFuncDeclarationToService() and initBackendService() guard mutating er
         );
     }
 });
+
+test("postWithRetry() re-checks isCurrent and signal after retry warning before arming backoff", async () => {
+    for (const mode of ["notCurrent", "abort", "notCurrentTimeout", "owned"]) {
+        const warnings = [];
+        let timersArmed = 0;
+        let sendCalls = 0;
+        let current = true;
+        const ac = new AbortController();
+        const ctx = loadScript("gemini-live-api.js", ["GeminiLiveAPI"], {
+            console: {
+                log() {},
+                warn(...args) {
+                    warnings.push(args.join(" "));
+                    if (mode === "notCurrent" || mode === "notCurrentTimeout") {
+                        current = false;
+                    } else if (mode === "abort") {
+                        ac.abort();
+                    }
+                },
+                error() {},
+            },
+            setTimeout: (fn) => {
+                timersArmed++;
+                fn();
+                return timersArmed;
+            },
+            clearTimeout() {},
+        });
+        const api = new ctx.GeminiLiveAPI("ws://x/ws", "/api/control", "/api/post_endpoint");
+        api.sendPostRequest = async () => {
+            sendCalls++;
+            if (sendCalls === 1) {
+                if (mode === "notCurrentTimeout") {
+                    throw Object.assign(new Error("request timed out"), { timeout: true });
+                }
+                throw Object.assign(new Error("transient 503"), { status: 503 });
+            }
+            return { ok: true };
+        };
+        if (mode === "owned") {
+            const res = await api.postWithRetry(
+                "/api/control",
+                { command: "connect" },
+                { attempts: 2, isCurrent: () => current, signal: ac.signal }
+            );
+            assert.deepEqual(plain(res), { ok: true }, "postWithRetry/owned: retry succeeded");
+            assert.equal(timersArmed, 1, "postWithRetry/owned: armed one backoff timer");
+            assert.equal(sendCalls, 2, "postWithRetry/owned: retried once");
+            assert.equal(warnings.length, 1, "postWithRetry/owned: logged one warning");
+        } else {
+            await assert.rejects(
+                () =>
+                    api.postWithRetry(
+                        "/api/control",
+                        { command: "connect" },
+                        { attempts: 2, isCurrent: () => current, signal: ac.signal }
+                    ),
+                (err) =>
+                    err.cancelled === true &&
+                    err.timeouts === (mode === "notCurrentTimeout" ? 1 : 0) &&
+                    err.message === "cancelled",
+                `postWithRetry/${mode}: rejects cancelled immediately`
+            );
+            assert.equal(timersArmed, 0, `postWithRetry/${mode}: does not arm backoff timer`);
+            assert.equal(sendCalls, 1, `postWithRetry/${mode}: does not issue second attempt`);
+            assert.equal(warnings.length, 1, `postWithRetry/${mode}: logged retry warning once`);
+        }
+    }
+});

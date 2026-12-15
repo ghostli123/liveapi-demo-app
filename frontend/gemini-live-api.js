@@ -7284,6 +7284,9 @@ class GeminiLiveAPI {
                     throw Object.assign(new Error("cancelled"), { cancelled: true, timeouts });
                 }
                 console.warn(`POST ${urlText} failed (${reason}); retrying...`);
+                if (!checkCurrent() || isSignalAborted(signal)) {
+                    throw Object.assign(new Error("cancelled"), { cancelled: true, timeouts });
+                }
                 let backoffFailed = false;
                 await /** @type {Promise<void>} */ (
                     new Promise((resolve) => {

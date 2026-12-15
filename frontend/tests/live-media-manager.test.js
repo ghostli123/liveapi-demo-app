@@ -59043,3 +59043,256 @@ test("LiveVideoOutputManager.resetPlayer() gates clearMatchingVideoSrc() and #vi
         assert.deepEqual(revoked, ["blob:frame-only"], "image frame control: revokes objectUrl");
     }
 });
+
+test("runVideoOutputMethod() and runWebRtcTeardownMethod() re-check ownership after error and warning logs", async () => {
+    // 1. runVideoOutputMethod(): re-entrant resetPlayer(), initMediaSource(), clearRecordedChunks(),
+    //    prototype delegation, or shouldRun=false inside console.error() skips the prototype fallback,
+    //    while an owned failure still runs the prototype fallback.
+    for (const mode of [
+        "resetPlayer",
+        "initMediaSource",
+        "clearRecordedChunks",
+        "delegateProto",
+        "shouldRunFalse",
+        "owned",
+    ]) {
+        const errors = [];
+        let mgr;
+        let active = true;
+        let reentered = false;
+        let protoCalls = 0;
+        const ctx = loadScript("live-media-manager.js", ["LiveVideoOutputManager", "runVideoOutputMethod"], {
+            console: {
+                log() {},
+                warn() {},
+                error(...args) {
+                    errors.push(args.join(" "));
+                    if (reentered) return;
+                    reentered = true;
+                    if (mode === "resetPlayer") {
+                        mgr.resetPlayer();
+                        mgr.recordedChunks = [new Uint8Array([1, 2, 3])];
+                        mgr.recordedBytes = 3;
+                    } else if (mode === "initMediaSource") {
+                        delete mgr.finishRecording;
+                        mgr.initMediaSource();
+                        protoCalls = 0;
+                        mgr.recordedChunks = [new Uint8Array([4, 5, 6])];
+                        mgr.recordedBytes = 3;
+                    } else if (mode === "clearRecordedChunks") {
+                        mgr.clearRecordedChunks();
+                        mgr.recordedChunks = [new Uint8Array([7, 8, 9])];
+                        mgr.recordedBytes = 3;
+                    } else if (mode === "delegateProto") {
+                        ctx.LiveVideoOutputManager.prototype.finishRecording.call(mgr);
+                        mgr.recordedChunks = [new Uint8Array([10, 11, 12])];
+                        mgr.recordedBytes = 3;
+                    } else if (mode === "shouldRunFalse") {
+                        active = false;
+                    }
+                },
+            },
+            Blob: class FakeBlob {
+                constructor(parts) {
+                    this.parts = parts;
+                }
+            },
+        });
+        const origFinish = ctx.LiveVideoOutputManager.prototype.finishRecording;
+        ctx.LiveVideoOutputManager.prototype.finishRecording = function (...args) {
+            protoCalls++;
+            return origFinish.apply(this, args);
+        };
+        mgr = new ctx.LiveVideoOutputManager();
+        mgr.recordedChunks = [new Uint8Array([99])];
+        mgr.recordedBytes = 1;
+        mgr.finishRecording = () => {
+            throw new Error(`finishRecording boom (${mode})`);
+        };
+        if (mode === "shouldRunFalse" || mode === "clearRecordedChunks" || mode === "delegateProto") {
+            ctx.runVideoOutputMethod(mgr, "finishRecording", {
+                errorLabel: "Error finishing avatar video recording:",
+                shouldRun: () => active,
+            });
+        } else {
+            mgr.initMediaSource();
+        }
+        assert.equal(reentered, true, `runVideoOutputMethod/${mode}: console.error ran`);
+        assert.equal(
+            errors.filter((line) => line.includes("Error finishing avatar video recording:")).length,
+            1,
+            `runVideoOutputMethod/${mode}: logged override error once`
+        );
+        if (mode === "owned") {
+            assert.equal(protoCalls, 1, "runVideoOutputMethod/owned: prototype fallback ran once");
+            assert.equal(mgr.recordedChunks.length, 0, "runVideoOutputMethod/owned: drained chunks");
+            assert.equal(mgr.finishedRecordings.length, 1, "runVideoOutputMethod/owned: finalized recording");
+        } else if (mode === "delegateProto") {
+            assert.equal(protoCalls, 1, "runVideoOutputMethod/delegateProto: no duplicate fallback after delegation");
+            assert.equal(mgr.recordedChunks.length, 1, "runVideoOutputMethod/delegateProto: replacement chunks kept");
+            assert.equal(mgr.finishedRecordings.length, 1, "runVideoOutputMethod/delegateProto: only delegated blob");
+        } else if (mode === "shouldRunFalse") {
+            assert.equal(protoCalls, 0, "runVideoOutputMethod/shouldRunFalse: fallback skipped");
+            assert.equal(mgr.recordedChunks.length, 1, "runVideoOutputMethod/shouldRunFalse: chunks untouched");
+            assert.equal(mgr.finishedRecordings.length, 0, "runVideoOutputMethod/shouldRunFalse: no recording");
+        } else {
+            assert.equal(protoCalls, 0, `runVideoOutputMethod/${mode}: fallback skipped after supersession`);
+            assert.equal(mgr.recordedChunks.length, 1, `runVideoOutputMethod/${mode}: replacement chunks preserved`);
+            assert.equal(
+                mgr.finishedRecordings.length,
+                mode === "initMediaSource" ? 1 : 0,
+                `runVideoOutputMethod/${mode}: no stale recording`
+            );
+        }
+    }
+
+    // 2. runWebRtcTeardownMethod() via G3RtcWebRtcManager pc.onconnectionstatechange "failed":
+    //    re-entrant close(), initiateSession(), or prototype delegation inside console.warn()
+    //    skips the prototype _failConnection fallback, while an owned failure runs it once.
+    for (const mode of ["close", "delegateProto", "owned"]) {
+        const warnings = [];
+        const failedCallbacks = [];
+        let mgr;
+        let reentered = false;
+        let protoFailCalls = 0;
+        let createdPc = null;
+        class FakePC {
+            constructor() {
+                this.connectionState = "new";
+                this.iceGatheringState = "complete";
+                this.localDescription = { sdp: "v=0\r\n" };
+                this.onconnectionstatechange = null;
+                this.ontrack = null;
+                this.onicegatheringstatechange = null;
+                createdPc = this;
+            }
+            addTransceiver(kind) {
+                return {
+                    sender: { replaceTrack: async () => {}, track: null },
+                    receiver: { track: { kind } },
+                    mid: kind === "audio" ? "0" : "1",
+                };
+            }
+            createDataChannel() {
+                return { close() {} };
+            }
+            async createOffer() {
+                return { type: "offer", sdp: "v=0\r\n" };
+            }
+            async setLocalDescription(desc) {
+                this.localDescription = desc;
+            }
+            close() {}
+        }
+        const stateEl = { textContent: "" };
+        const ctx = loadScript("live-media-manager.js", ["G3RtcWebRtcManager"], {
+            RTCPeerConnection: FakePC,
+            MediaStream: class FakeMediaStream {
+                constructor() {
+                    this.tracks = [];
+                }
+                addTrack(track) {
+                    this.tracks.push(track);
+                }
+                getTracks() {
+                    return this.tracks;
+                }
+            },
+            randomId: () => "test-id",
+            document: { getElementById: (id) => (id === "webrtc-state" ? stateEl : null) },
+            console: {
+                log() {},
+                warn(...args) {
+                    const line = args.join(" ");
+                    warnings.push(line);
+                    if (reentered || !line.includes("connectionState failure handler error:")) return;
+                    reentered = true;
+                    if (mode === "close") {
+                        mgr.close();
+                        mgr.onConnectionFailed = () => failedCallbacks.push("replacement");
+                    } else if (mode === "delegateProto") {
+                        ctx.G3RtcWebRtcManager.prototype._failConnection.call(mgr);
+                    }
+                },
+                error() {},
+            },
+            setTimeout: () => 1,
+            clearTimeout() {},
+            setInterval: () => 1,
+            clearInterval() {},
+        });
+        const origFail = ctx.G3RtcWebRtcManager.prototype._failConnection;
+        ctx.G3RtcWebRtcManager.prototype._failConnection = function (...args) {
+            protoFailCalls++;
+            return origFail.apply(this, args);
+        };
+        mgr = new ctx.G3RtcWebRtcManager(null);
+        mgr.onConnectionFailed = () => failedCallbacks.push("initial");
+        await mgr.initiateSession();
+        mgr._failConnection = () => {
+            throw new Error(`_failConnection boom (${mode})`);
+        };
+        createdPc.connectionState = "failed";
+        createdPc.onconnectionstatechange();
+        assert.equal(reentered, true, `runWebRtcTeardownMethod/${mode}: console.warn ran`);
+        assert.equal(
+            warnings.filter((w) => w.includes("connectionState failure handler error:")).length,
+            1,
+            `runWebRtcTeardownMethod/${mode}: logged override warning once`
+        );
+        if (mode === "close") {
+            assert.equal(protoFailCalls, 0, "runWebRtcTeardownMethod/close: fallback skipped after close()");
+            assert.deepEqual(failedCallbacks, [], "runWebRtcTeardownMethod/close: replacement callback not invoked");
+        } else if (mode === "delegateProto") {
+            assert.equal(protoFailCalls, 1, "runWebRtcTeardownMethod/delegateProto: no duplicate fallback");
+            assert.deepEqual(failedCallbacks, ["initial"], "runWebRtcTeardownMethod/delegateProto: fired once");
+        } else {
+            assert.equal(protoFailCalls, 1, "runWebRtcTeardownMethod/owned: prototype fallback ran once");
+            assert.deepEqual(failedCallbacks, ["initial"], "runWebRtcTeardownMethod/owned: callback fired once");
+        }
+    }
+
+    // 3. Direct runWebRtcTeardownMethod() with warnLabel and shouldRun:
+    //    console.warn() flipping shouldRun to false skips prototype stopStatsPolling fallback;
+    //    keeping shouldRun true runs it.
+    for (const mode of ["superseded", "owned"]) {
+        const clearedTimers = [];
+        const warnings = [];
+        let active = true;
+        let mgr;
+        const ctx = loadScript("live-media-manager.js", ["G3RtcWebRtcManager", "runWebRtcTeardownMethod"], {
+            console: {
+                log() {},
+                warn(...args) {
+                    warnings.push(args.join(" "));
+                    if (mode === "superseded") {
+                        active = false;
+                        mgr.statsInterval = 999;
+                    }
+                },
+                error() {},
+            },
+            clearInterval: (id) => clearedTimers.push(id),
+            clearTimeout() {},
+        });
+        mgr = new ctx.G3RtcWebRtcManager(null);
+        mgr.statsInterval = 42;
+        mgr.stopStatsPolling = () => {
+            throw new Error(`stopStatsPolling boom (${mode})`);
+        };
+        const ran = ctx.runWebRtcTeardownMethod(mgr, "stopStatsPolling", {
+            warnLabel: "Error stopping WebRTC stats polling:",
+            shouldRun: () => active,
+        });
+        assert.equal(warnings.length, 1, `runWebRtcTeardownMethod-direct/${mode}: warning logged once`);
+        if (mode === "superseded") {
+            assert.equal(ran, false, "runWebRtcTeardownMethod-direct/superseded: returns false");
+            assert.deepEqual(clearedTimers, [], "runWebRtcTeardownMethod-direct/superseded: no clearInterval");
+            assert.equal(mgr.statsInterval, 999, "runWebRtcTeardownMethod-direct/superseded: replacement kept");
+        } else {
+            assert.equal(ran, true, "runWebRtcTeardownMethod-direct/owned: returns true");
+            assert.deepEqual(clearedTimers, [42], "runWebRtcTeardownMethod-direct/owned: cleared original timer");
+            assert.equal(mgr.statsInterval, null, "runWebRtcTeardownMethod-direct/owned: statsInterval cleared");
+        }
+    }
+});

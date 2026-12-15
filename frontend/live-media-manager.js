@@ -6543,6 +6543,9 @@ function runVideoOutputMethod(manager, methodName, options = {}) {
         }
         if (errorLabel) {
             console.error(errorLabel, error);
+            if (otherLifecycleChanged() || delegatedToPrototype() || (shouldRun && !shouldRun())) {
+                return undefined;
+            }
         }
         if (called !== fallback && typeof fallback === "function") {
             try {
@@ -8339,6 +8342,9 @@ function runWebRtcTeardownMethod(manager, methodName, options = {}) {
         }
         if (warnLabel) {
             console.warn(warnLabel, error);
+            if (delegatedToPrototype() || (shouldRun && !shouldRun())) {
+                return false;
+            }
         }
         if (called !== fallback && typeof fallback === "function") {
             try {
