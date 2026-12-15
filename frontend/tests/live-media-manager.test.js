@@ -60053,3 +60053,131 @@ test("G3RtcWebRtcManager onTrackEnded/onconnectionstatechange and LiveVideoOutpu
         }
     }
 });
+
+test("G3RtcWebRtcManager caps outbound WebRTC video framerate to 1 fps via sendEncodings and setParameters", async () => {
+    // 1. initiateSession() passes sendEncodings: [{ maxFramerate: 1 }] on the sendonly
+    //    video transceiver and applies setParameters() when re-attaching a live videoTrack.
+    {
+        const transceiverInits = [];
+        const appliedParams = [];
+        const videoSender = {
+            replaceTrack: async () => {},
+            getParameters() {
+                return { encodings: [{ active: true }] };
+            },
+            async setParameters(params) {
+                appliedParams.push(structuredClone(params));
+            },
+        };
+        class FakeRTCPeerConnection {
+            constructor() {
+                this.iceGatheringState = "complete";
+                this.localDescription = { sdp: "v=0\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\n" };
+            }
+            createDataChannel() {
+                return { close() {} };
+            }
+            addTransceiver(kind, init) {
+                transceiverInits.push({ kind, init });
+                return {
+                    sender: kind === "video" && init.direction === "sendonly"
+                        ? videoSender
+                        : { replaceTrack: async () => {} },
+                    receiver: { track: {} },
+                    mid: null,
+                };
+            }
+            async setLocalDescription() {}
+            close() {}
+        }
+        class FakeMediaStream {
+            constructor() {
+                this.id = "remote-1";
+            }
+            addTrack() {}
+        }
+        const { G3RtcWebRtcManager } = loadScript("live-media-manager.js", ["G3RtcWebRtcManager"], {
+            RTCPeerConnection: FakeRTCPeerConnection,
+            MediaStream: FakeMediaStream,
+            randomId: () => "stream-1",
+            document: { getElementById: () => null },
+            console: { log() {}, warn() {}, error() {} },
+        });
+        const rtc = new G3RtcWebRtcManager();
+        rtc.videoTrack = { kind: "video", readyState: "live" };
+        await rtc.initiateSession({ wantsVideo: true });
+
+        const sendVideoInit = transceiverInits.find(
+            (entry) => entry.kind === "video" && entry.init && entry.init.direction === "sendonly"
+        );
+        assert.ok(sendVideoInit, "expected sendonly video transceiver");
+        assert.deepEqual(structuredClone(sendVideoInit.init.sendEncodings), [{ maxFramerate: 1 }]);
+        assert.deepEqual(appliedParams, [{ encodings: [{ active: true, maxFramerate: 1 }] }]);
+    }
+
+    // 2. attachVideoStream() applies maxFramerate: 1 when encodings is empty or pre-populated,
+    //    and preserves videoTrack when setParameters() rejects.
+    {
+        const { G3RtcWebRtcManager } = loadScript("live-media-manager.js", ["G3RtcWebRtcManager"], {
+            document: { getElementById: () => null },
+            console: { log() {}, warn() {}, error() {} },
+        });
+        const rtc = new G3RtcWebRtcManager();
+        const appliedParams = [];
+        rtc.videoSender = {
+            replaceTrack: async () => {},
+            getParameters() {
+                return { encodings: [] };
+            },
+            async setParameters(params) {
+                appliedParams.push(structuredClone(params));
+            },
+        };
+        const track1 = { kind: "video", readyState: "live" };
+        await rtc.attachVideoStream({ getVideoTracks: () => [track1] });
+        assert.equal(rtc.videoTrack, track1);
+        assert.deepEqual(appliedParams, [{ encodings: [{ maxFramerate: 1 }] }]);
+
+        // Rejecting setParameters() is best-effort and must not reject or clear videoTrack.
+        rtc.videoSender = {
+            replaceTrack: async () => {},
+            getParameters() {
+                return { encodings: [{ maxBitrate: 500000 }] };
+            },
+            async setParameters() {
+                throw new Error("InvalidModificationError");
+            },
+        };
+        const track2 = { kind: "video", readyState: "live" };
+        await rtc.attachVideoStream({ getVideoTracks: () => [track2] });
+        assert.equal(rtc.videoTrack, track2);
+    }
+
+    // 3. close() unblocks attachVideoStream() promptly if setParameters() never settles.
+    {
+        const { G3RtcWebRtcManager } = loadScript("live-media-manager.js", ["G3RtcWebRtcManager"], {
+            document: { getElementById: () => null },
+            console: { log() {}, warn() {}, error() {} },
+        });
+        const rtc = new G3RtcWebRtcManager();
+        let setParametersStarted;
+        const startedPromise = new Promise((resolve) => {
+            setParametersStarted = resolve;
+        });
+        rtc.videoSender = {
+            replaceTrack: async () => {},
+            getParameters() {
+                return { encodings: [{}] };
+            },
+            setParameters() {
+                setParametersStarted();
+                return new Promise(() => {});
+            },
+        };
+        const track = { kind: "video", readyState: "live" };
+        const attaching = rtc.attachVideoStream({ getVideoTracks: () => [track] });
+        await startedPromise;
+        rtc.close();
+        await attaching;
+    }
+});

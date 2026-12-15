@@ -8189,6 +8189,9 @@ class LiveVideoOutputManager {
 const WEBRTC_CONNECT_TIMEOUT_MS = 15000;
 // Default ICE gathering wait before sending the SDP offer anyway.
 const WEBRTC_ICE_GATHERING_TIMEOUT_MS = 3000;
+// Cap outbound camera/screen WebRTC video to 1 fps to match Gemini Live input
+// expectations and prevent flooding server-side video frame selection.
+const WEBRTC_MAX_VIDEO_FRAMERATE = 1;
 // Longest delay setTimeout supports without overflowing a signed 32-bit int.
 const WEBRTC_MAX_TIMEOUT_MS = 2 ** 31 - 1;
 /**
@@ -8686,6 +8689,7 @@ class G3RtcWebRtcManager {
             ensureOpen();
             const sendVideoTransceiver = addSendVideoTransceiver.call(pc, "video", {
                 direction: "sendonly",
+                sendEncodings: [{ maxFramerate: WEBRTC_MAX_VIDEO_FRAMERATE }],
             });
             ensureOpen();
             sendVideoSender = sendVideoTransceiver.sender;
@@ -8738,6 +8742,15 @@ class G3RtcWebRtcManager {
                 if (!isVideoChanged()) {
                     await replaceTrack.call(this, sendVideoSender, videoTrack, isVideoChanged);
                     ensureOpen();
+                    if (!isVideoChanged()) {
+                        await G3RtcWebRtcManager.prototype._applyVideoSenderMaxFramerate.call(
+                            this,
+                            sendVideoSender,
+                            WEBRTC_MAX_VIDEO_FRAMERATE,
+                            () => isSuperseded() || isVideoChanged()
+                        );
+                        ensureOpen();
+                    }
                 }
             }
 
@@ -10002,6 +10015,116 @@ class G3RtcWebRtcManager {
     }
 
     /**
+     * Best-effort cap on a video sender's outbound frame rate via
+     * `RTCRtpSender.setParameters()`. Tolerates mock senders without
+     * `getParameters`/`setParameters`, rejected promises, and mid-flight
+     * `close()`/`detachVideoStream()` without breaking video attachment.
+     * @param {RTCRtpSender | null} sender
+     * @param {number} [maxFramerate]
+     * @param {(() => boolean) | null} [shouldAbort]
+     */
+    async _applyVideoSenderMaxFramerate(
+        sender,
+        maxFramerate = WEBRTC_MAX_VIDEO_FRAMERATE,
+        shouldAbort = null
+    ) {
+        if (!sender) return;
+        let isDropped = false;
+        /** @type {() => void} */
+        let markDropped = () => {};
+        const dropped = new Promise((resolve) => {
+            markDropped = () => {
+                isDropped = true;
+                resolve(undefined);
+            };
+        });
+        const isAborted = () => {
+            if (isDropped) return true;
+            if (typeof shouldAbort === "function") {
+                try {
+                    return Boolean(shouldAbort());
+                } catch {
+                    return true;
+                }
+            }
+            return false;
+        };
+        if (isAborted()) return;
+        let getParameters;
+        let setParameters;
+        try {
+            getParameters = sender.getParameters;
+            if (isAborted() || typeof getParameters !== "function") return;
+            setParameters = sender.setParameters;
+            if (isAborted() || typeof setParameters !== "function") return;
+        } catch {
+            return;
+        }
+        /** @type {RTCRtpSendParameters} */
+        let params;
+        try {
+            params = getParameters.call(sender);
+        } catch {
+            return;
+        }
+        if (isAborted() || !params || typeof params !== "object") return;
+        try {
+            const encodings = params.encodings;
+            if (!Array.isArray(encodings) || encodings.length === 0) {
+                params.encodings = [{ maxFramerate }];
+            } else {
+                for (const encoding of encodings) {
+                    if (encoding && typeof encoding === "object") {
+                        encoding.maxFramerate = maxFramerate;
+                    }
+                }
+            }
+        } catch {
+            return;
+        }
+        /** @type {Set<() => void> | null} */
+        let registeredSendersDropped = null;
+        try {
+            const onSendersDropped = this.onSendersDropped;
+            if (isAborted()) return;
+            const add = onSendersDropped ? onSendersDropped.add : null;
+            if (isAborted()) return;
+            if (typeof add === "function") {
+                add.call(onSendersDropped, markDropped);
+                registeredSendersDropped = onSendersDropped;
+            }
+        } catch {
+            // Best effort; proceed without sender-dropped listener if unavailable.
+        }
+        try {
+            if (isAborted()) return;
+            const pending = setParameters.call(sender, params);
+            if (isAborted()) {
+                suppressPromiseRejection(pending);
+                return;
+            }
+            try {
+                await Promise.race([pending, dropped]);
+            } catch {
+                suppressNativePromiseRejection(pending);
+            }
+        } catch {
+            // Best effort; never break video streaming if a browser rejects maxFramerate.
+        } finally {
+            if (registeredSendersDropped) {
+                try {
+                    const remove = registeredSendersDropped.delete;
+                    if (typeof remove === "function") {
+                        remove.call(registeredSendersDropped, markDropped);
+                    }
+                } catch {
+                    // Best effort cleanup.
+                }
+            }
+        }
+    }
+
+    /**
      * Clears a sender's track best-effort without letting a synchronous throw
      * or non-Promise return abort stopMicrophone(), detachVideoStream(), or close().
      * @param {RTCRtpSender | null} sender
@@ -10279,6 +10402,14 @@ class G3RtcWebRtcManager {
             if (isDetached() || isSupersededByNewerAttach() || generation !== postReplaceGeneration) {
                 clearOwnedVideoSender();
                 return;
+            }
+            if (isVideoSenderStillOwned()) {
+                await G3RtcWebRtcManager.prototype._applyVideoSenderMaxFramerate.call(
+                    this,
+                    videoSender,
+                    WEBRTC_MAX_VIDEO_FRAMERATE,
+                    () => !isVideoSenderStillOwned()
+                );
             }
         }
     }
