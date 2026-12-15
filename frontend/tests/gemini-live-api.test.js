@@ -31494,3 +31494,201 @@ test("abortControllerSafely() suppresses stale warnings when superseded in cance
         api.disconnect();
     }
 });
+
+test("abandonSession() and postWithRetry() gate stale warnings on lifecycle ownership", async () => {
+    // 1. abandonSession(): checks lifecycle counters across controlUrl, sendPostRequest, request.then,
+    //    and async rejections; suppresses native Promise unhandledRejections if request.then throws.
+    const unhandled = [];
+    const onUnhandled = (reason) => unhandled.push(reason);
+    process.on("unhandledRejection", onUnhandled);
+    try {
+        for (const mode of [
+            "controlUrl-supersede-throw",
+            "controlUrl-supersede-return",
+            "sendPost-getter-supersede",
+            "sendPost-sync-throw-supersede",
+            "async-reject-after-disconnect",
+            "async-reject-after-new-abandon",
+            "native-promise-throwing-then-superseded",
+            "owned-sync-throw",
+            "owned-async-reject",
+        ]) {
+            const warns = [];
+            let postCalls = 0;
+            const ctx = loadScript("gemini-live-api.js", ["GeminiLiveAPI"], {
+                WebSocket: FakeWebSocket,
+                console: { log() {}, warn: (...a) => warns.push(String(a[0])), error() {} },
+                performance: { now: () => 0 },
+                setTimeout: () => 1,
+                clearTimeout() {},
+                setInterval: () => 1,
+                clearInterval() {},
+            });
+            const api = new ctx.GeminiLiveAPI("ws://x/ws", "/api/control", "/api/post_endpoint");
+            let rejectReq;
+            if (mode === "controlUrl-supersede-throw" || mode === "controlUrl-supersede-return") {
+                Object.defineProperty(api, "controlUrl", {
+                    configurable: true,
+                    get() {
+                        api.disconnect();
+                        if (mode === "controlUrl-supersede-throw") throw new Error("controlUrl boom");
+                        return "/api/control";
+                    },
+                });
+                api.sendPostRequest = () => {
+                    postCalls++;
+                    return Promise.resolve({});
+                };
+            } else if (mode === "sendPost-getter-supersede") {
+                Object.defineProperty(api, "sendPostRequest", {
+                    configurable: true,
+                    get() {
+                        api.disconnect();
+                        return () => {
+                            postCalls++;
+                            return Promise.resolve({});
+                        };
+                    },
+                });
+            } else if (mode === "sendPost-sync-throw-supersede") {
+                api.sendPostRequest = () => {
+                    postCalls++;
+                    api.disconnect();
+                    throw new Error("sync post boom");
+                };
+            } else if (mode === "async-reject-after-disconnect" || mode === "async-reject-after-new-abandon") {
+                api.sendPostRequest = () => {
+                    postCalls++;
+                    if (postCalls === 1) {
+                        return new Promise((_, reject) => {
+                            rejectReq = reject;
+                        });
+                    }
+                    return Promise.resolve({});
+                };
+            } else if (mode === "native-promise-throwing-then-superseded") {
+                api.sendPostRequest = () => {
+                    postCalls++;
+                    const p = Promise.reject(new Error("native abandon rejection"));
+                    Object.defineProperty(p, "then", {
+                        configurable: true,
+                        get() {
+                            api.disconnect();
+                            throw new Error("then getter boom");
+                        },
+                    });
+                    return p;
+                };
+            } else if (mode === "owned-sync-throw") {
+                api.sendPostRequest = () => {
+                    postCalls++;
+                    throw new Error("owned sync boom");
+                };
+            } else if (mode === "owned-async-reject") {
+                api.sendPostRequest = () => {
+                    postCalls++;
+                    return Promise.reject(new Error("owned async boom"));
+                };
+            }
+
+            api.abandonSession("sess-1");
+            if (mode === "async-reject-after-disconnect") {
+                api.disconnect();
+                rejectReq(new Error("stale disconnect reject"));
+            } else if (mode === "async-reject-after-new-abandon") {
+                api.abandonSession("sess-2");
+                rejectReq(new Error("stale older abandon reject"));
+            }
+            await new Promise((resolve) => setImmediate(resolve));
+
+            const expectWarn = mode === "owned-sync-throw" || mode === "owned-async-reject";
+            assert.deepEqual(
+                warns,
+                expectWarn ? ["Could not release session:"] : [],
+                `abandonSession/${mode}: warns`
+            );
+            if (mode === "controlUrl-supersede-return" || mode === "sendPost-getter-supersede") {
+                assert.equal(postCalls, 0, `abandonSession/${mode}: skips sendPostRequest after supersession`);
+            }
+        }
+        assert.deepEqual(unhandled, [], "abandonSession: no unhandled rejections");
+    } finally {
+        process.off("unhandledRejection", onUnhandled);
+    }
+
+    // 2. postWithRetry(): re-checks checkCurrent() and signal.aborted after formatErrorReason(error)
+    //    and String(url) before logging retry warning or arming retry backoff.
+    for (const mode of ["message-supersedes", "signal-aborted-in-message", "url-supersedes", "non-coercible-url", "owned"]) {
+        const warns = [];
+        let current = true;
+        let timersArmed = 0;
+        let postCalls = 0;
+        const controller = new AbortController();
+        const ctx = loadScript("gemini-live-api.js", ["GeminiLiveAPI"], {
+            WebSocket: FakeWebSocket,
+            console: { log() {}, warn: (...a) => warns.push(String(a[0])), error() {} },
+            performance: { now: () => 0 },
+            setTimeout: (fn) => {
+                timersArmed++;
+                fn();
+                return timersArmed;
+            },
+            clearTimeout() {},
+        });
+        const api = new ctx.GeminiLiveAPI("ws://x/ws", "/api/control", "/api/post_endpoint");
+        api.sendPostRequest = async () => {
+            postCalls++;
+            if (postCalls === 1) {
+                throw {
+                    status: 503,
+                    get message() {
+                        if (mode === "message-supersedes") current = false;
+                        else if (mode === "signal-aborted-in-message") controller.abort();
+                        return "503 transient";
+                    },
+                };
+            }
+            return { ok: true };
+        };
+        const urlArg =
+            mode === "url-supersedes"
+                ? {
+                      toString() {
+                          current = false;
+                          return "/api/control";
+                      },
+                  }
+                : mode === "non-coercible-url"
+                  ? Object.create(null)
+                  : "/api/control";
+
+        if (mode === "owned" || mode === "non-coercible-url") {
+            const res = await api.postWithRetry(urlArg, {}, {
+                attempts: 2,
+                isCurrent: () => current,
+                signal: controller.signal,
+            });
+            assert.deepEqual(plain(res), { ok: true }, `postWithRetry/${mode}: retried and succeeded`);
+            assert.equal(timersArmed, 1, `postWithRetry/${mode}: backoff timer armed`);
+            const expectedUrl = mode === "non-coercible-url" ? "request" : "/api/control";
+            assert.deepEqual(
+                warns,
+                [`POST ${expectedUrl} failed (503 transient); retrying...`],
+                `postWithRetry/${mode}: retry warning logged`
+            );
+        } else {
+            await assert.rejects(
+                () =>
+                    api.postWithRetry(urlArg, {}, {
+                        attempts: 2,
+                        isCurrent: () => current,
+                        signal: controller.signal,
+                    }),
+                (err) => Boolean(err && err.cancelled),
+                `postWithRetry/${mode}: rejects cancelled`
+            );
+            assert.deepEqual(warns, [], `postWithRetry/${mode}: stale retry warning suppressed`);
+            assert.equal(timersArmed, 0, `postWithRetry/${mode}: no backoff timer armed`);
+        }
+    }
+});

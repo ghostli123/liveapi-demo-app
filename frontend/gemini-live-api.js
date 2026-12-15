@@ -2325,29 +2325,59 @@ class GeminiLiveAPI {
      * @param {string} sessionId
      */
     abandonSession(sessionId) {
-        bumpApiCounter(abandonSessionCounts, this);
+        const abandonGen = bumpApiCounter(abandonSessionCounts, this);
+        const disconnectBefore = getApiCounter(disconnectCounts, this);
+        const teardownBefore = getApiCounter(sessionTeardownCounts, this);
+        const prepareBefore = getApiCounter(prepareAttemptCounts, this);
+        const startBefore = getApiCounter(sessionStartCounts, this);
+        const setupWsBefore = getApiCounter(setupWsAttemptCounts, this);
+        const isSuperseded = () =>
+            getApiCounter(abandonSessionCounts, this) !== abandonGen ||
+            getApiCounter(disconnectCounts, this) !== disconnectBefore ||
+            getApiCounter(sessionTeardownCounts, this) !== teardownBefore ||
+            getApiCounter(prepareAttemptCounts, this) !== prepareBefore ||
+            getApiCounter(sessionStartCounts, this) !== startBefore ||
+            getApiCounter(setupWsAttemptCounts, this) !== setupWsBefore;
         markAbandonedSession(this, sessionId);
         try {
             const controlUrl = this.controlUrl;
+            if (isSuperseded()) return;
             const sendPostRequest = this.sendPostRequest;
-            if (typeof sendPostRequest !== "function") return;
+            if (isSuperseded() || typeof sendPostRequest !== "function") return;
             const request = sendPostRequest.call(
                 this,
                 controlUrl,
                 { command: "disconnect", session_id: sessionId },
                 { timeoutMs: CONTROL_TIMEOUT_MS }
             );
-            const then =
-                request && (typeof request === "object" || typeof request === "function")
-                    ? request.then
-                    : null;
-            if (typeof then === "function") {
-                then.call(request, undefined, (error) =>
-                    console.warn("Could not release session:", sessionId, error)
-                );
+            let attachedRejectionHandler = false;
+            try {
+                const then =
+                    request && (typeof request === "object" || typeof request === "function")
+                        ? request.then
+                        : null;
+                if (typeof then === "function") {
+                    then.call(request, undefined, (error) => {
+                        if (!isSuperseded()) {
+                            console.warn("Could not release session:", sessionId, error);
+                        }
+                    });
+                    attachedRejectionHandler = true;
+                }
+            } catch (error) {
+                if (!attachedRejectionHandler && request && (typeof request === "object" || typeof request === "function")) {
+                    try {
+                        Promise.prototype.then.call(request, undefined, () => {});
+                    } catch {
+                        // Best effort; suppress unhandled rejection on native or cross-realm Promise.
+                    }
+                }
+                throw error;
             }
         } catch (error) {
-            console.warn("Could not release session:", sessionId, error);
+            if (!isSuperseded()) {
+                console.warn("Could not release session:", sessionId, error);
+            }
         }
     }
 
@@ -7234,10 +7264,20 @@ class GeminiLiveAPI {
                         serializationError: isSerializationError,
                     });
                 }
-                if (!checkCurrent()) {
+                if (!checkCurrent() || isSignalAborted(signal)) {
                     throw Object.assign(new Error("cancelled"), { cancelled: true, timeouts });
                 }
-                console.warn(`POST ${url} failed (${formatErrorReason(error)}); retrying...`);
+                const reason = formatErrorReason(error);
+                let urlText;
+                try {
+                    urlText = String(url);
+                } catch {
+                    urlText = "request";
+                }
+                if (!checkCurrent() || isSignalAborted(signal)) {
+                    throw Object.assign(new Error("cancelled"), { cancelled: true, timeouts });
+                }
+                console.warn(`POST ${urlText} failed (${reason}); retrying...`);
                 let backoffFailed = false;
                 await /** @type {Promise<void>} */ (
                     new Promise((resolve) => {

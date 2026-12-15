@@ -917,17 +917,6 @@ class LiveAudioOutputManager {
         if (typeof base64AudioChunk !== "string") return;
         const trimmedChunk = base64AudioChunk.trim();
         if (!trimmedChunk) return;
-        let float32Data;
-        try {
-            const arrayBuffer =
-                LiveAudioOutputManager.base64ToArrayBuffer(trimmedChunk);
-            if (arrayBuffer.byteLength === 0) return;
-            float32Data = LiveAudioOutputManager.convertPCM16LEToFloat32(arrayBuffer);
-        } catch (error) {
-            console.error("Error decoding audio chunk:", error);
-            return;
-        }
-        if (float32Data.length === 0) return;
         const readExternalCloseCount = () =>
             (audioOutputCloseCounts.get(this) || 0) - (audioOutputSelfCloseCounts.get(this) || 0);
         const externalCloseBefore = readExternalCloseCount();
@@ -945,6 +934,21 @@ class LiveAudioOutputManager {
             (initBaseline !== null && (audioOutputInitCounts.get(this) || 0) !== initBaseline);
         const isFailureSuperseded = () =>
             isPlaybackSuperseded() || (audioOutputResumeCounts.get(this) || 0) !== resumeBefore;
+        let float32Data;
+        try {
+            const arrayBuffer =
+                LiveAudioOutputManager.base64ToArrayBuffer(trimmedChunk);
+            if (isFailureSuperseded() || (audioOutputInitCounts.get(this) || 0) !== initBeforeEntry) return;
+            if (arrayBuffer.byteLength === 0) return;
+            float32Data = LiveAudioOutputManager.convertPCM16LEToFloat32(arrayBuffer);
+            if (isFailureSuperseded() || (audioOutputInitCounts.get(this) || 0) !== initBeforeEntry) return;
+        } catch (error) {
+            if (!isFailureSuperseded() && (audioOutputInitCounts.get(this) || 0) === initBeforeEntry) {
+                console.error("Error decoding audio chunk:", error);
+            }
+            return;
+        }
+        if (float32Data.length === 0) return;
         /**
          * @param {unknown} targetReady
          * @param {unknown} [targetThenFn]
@@ -2962,7 +2966,8 @@ class LiveAudioInputManager {
         let audioContextAttempted = false;
         let streamAttempted = false;
         let processorAttempted = false;
-        const disconnectLocalProcessor = () => {
+        /** @param {(() => boolean) | null} [isStillOwned] */
+        const disconnectLocalProcessor = (isStillOwned = null) => {
             if (!createdProcessor) return;
             if (isWeakKey(createdProcessor)) {
                 if (releasedAudioInputResources.has(createdProcessor)) return;
@@ -2972,7 +2977,9 @@ class LiveAudioInputManager {
                 const port = createdProcessor.port;
                 if (port) port.onmessage = null;
             } catch (error) {
-                console.error("Error clearing microphone processor message handler", error);
+                if (isOwnedForLog(isStillOwned)) {
+                    console.error("Error clearing microphone processor message handler", error);
+                }
             }
             try {
                 const disconnect = /** @type {unknown} */ (createdProcessor.disconnect);
@@ -2980,7 +2987,9 @@ class LiveAudioInputManager {
                     disconnect.call(createdProcessor);
                 }
             } catch (error) {
-                console.error("Error disconnecting microphone processor", error);
+                if (isOwnedForLog(isStillOwned)) {
+                    console.error("Error disconnecting microphone processor", error);
+                }
             }
         };
         const releaseLocalResources = (targetContext, targetStream, options) => {
@@ -3074,7 +3083,7 @@ class LiveAudioInputManager {
                     !isWeakKey(createdProcessor) ||
                     !releasedAudioInputResources.has(createdProcessor)
                 ) {
-                    disconnectLocalProcessor();
+                    disconnectLocalProcessor(() => false);
                 }
             }
             const canClearFields = !isReplacedByNewerConnect();
@@ -3130,7 +3139,16 @@ class LiveAudioInputManager {
                     shouldRun: () => !cleanupLifecycleChanged(),
                 });
             }
+            const disconnectAfterOwnDisconnect = audioInputDisconnectCounts.get(this) || 0;
             const connectReplacedDuringCleanup = (audioInputConnectCounts.get(this) || 0) !== connectBeforeCleanup;
+            const isFailureProcessorLogOwned = () =>
+                !disconnectedBefore &&
+                !isReplacedByNewerConnect() &&
+                !connectReplacedDuringCleanup &&
+                (ownedByDisconnect
+                    ? disconnectAfterOwnDisconnect === disconnectBeforeCleanup + 1 &&
+                      (audioInputDisconnectCounts.get(this) || 0) === disconnectAfterOwnDisconnect
+                    : !cleanupLifecycleChanged());
             if (
                 createdProcessor &&
                 !(
@@ -3150,7 +3168,7 @@ class LiveAudioInputManager {
                         this.processor = null;
                     });
                 }
-                disconnectLocalProcessor();
+                disconnectLocalProcessor(isFailureProcessorLogOwned);
             }
             const clearContextField =
                 !ownedByDisconnect &&
@@ -7171,15 +7189,6 @@ class LiveVideoOutputManager {
             }
             return;
         }
-        let arrayBuffer;
-        try {
-            arrayBuffer = LiveVideoOutputManager.base64ToArrayBuffer(trimmedChunk);
-        } catch (error) {
-            console.error("Error decoding video chunk:", error);
-            return;
-        }
-        const byteLength = arrayBuffer.byteLength;
-        if (byteLength === 0) return;
         const isSuperseded = trackVideoOutputLifecycle(this);
         const resetBeforeRecord = videoOutputResetCounts.get(this) || 0;
         const initBeforeRecord = videoOutputInitCounts.get(this) || 0;
@@ -7188,6 +7197,18 @@ class LiveVideoOutputManager {
             (videoOutputResetCounts.get(this) || 0) !== resetBeforeRecord ||
             (videoOutputInitCounts.get(this) || 0) !== initBeforeRecord ||
             (videoOutputRecordClearCounts.get(this) || 0) !== clearBeforeRecord;
+        let arrayBuffer;
+        try {
+            arrayBuffer = LiveVideoOutputManager.base64ToArrayBuffer(trimmedChunk);
+        } catch (error) {
+            if (!isSuperseded()) {
+                console.error("Error decoding video chunk:", error);
+            }
+            return;
+        }
+        if (isSuperseded() && isRecordSuperseded()) return;
+        const byteLength = arrayBuffer.byteLength;
+        if (byteLength === 0) return;
         // Recording is the user's choice and doesn't need the player.
         try {
             const recordingEnabled = this.recordingEnabled;

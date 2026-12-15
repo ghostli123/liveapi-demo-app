@@ -57813,3 +57813,189 @@ test("readVideoCurrentTime() and readStreamTracksSafe() suppress stale warnings 
         rtc.close();
     }
 });
+
+test("connectMicrophone() disconnectLocalProcessor and playAudioChunk()/playVideoChunk() decode catches gate logs on ownership", async () => {
+    // 1. LiveAudioInputManager.connectMicrophone() disconnectLocalProcessor:
+    //    suppresses port/disconnect error logs when superseded (releaseIfStillOwned or superseded cleanupOnFailure),
+    //    and preserves both error logs on an owned failure.
+    for (const mode of ["superseded-disconnect", "superseded-reconnect", "failure-superseded-in-port", "owned-failure"]) {
+        const errors = [];
+        let mgr;
+        let portAttempts = 0;
+        let disconnectAttempts = 0;
+        let workletCalls = 0;
+        const makeCtx = () => ({
+            state: "running",
+            audioWorklet: { addModule: async () => {} },
+            createMediaStreamSource: () => ({
+                connect() {
+                    if (mode === "owned-failure" || mode === "failure-superseded-in-port") {
+                        throw new Error("source connect boom");
+                    }
+                },
+            }),
+            close: async () => {},
+        });
+        const proc = {
+            get port() {
+                portAttempts++;
+                if (mode === "failure-superseded-in-port") {
+                    mgr.disconnectMicrophone();
+                }
+                throw new Error(`${mode} port boom`);
+            },
+            disconnect() {
+                disconnectAttempts++;
+                throw new Error(`${mode} disconnect boom`);
+            },
+        };
+        const ctx = loadScript("live-media-manager.js", ["LiveAudioInputManager"], {
+            console: { log() {}, warn() {}, error: (...a) => errors.push(String(a[0])) },
+            navigator: {
+                mediaDevices: {
+                    getUserMedia: async () => ({
+                        getTracks: () => [{ readyState: "live", stop() {}, addEventListener() {} }],
+                        getAudioTracks: () => [{ readyState: "live", stop() {}, addEventListener() {} }],
+                    }),
+                },
+            },
+            AudioContext: function () {
+                return makeCtx();
+            },
+            AudioWorkletNode: function () {
+                workletCalls++;
+                if (workletCalls === 1) {
+                    if (mode === "superseded-disconnect") {
+                        mgr.disconnectMicrophone();
+                    } else if (mode === "superseded-reconnect") {
+                        mgr.connectMicrophone().catch(() => {});
+                    }
+                    return proc;
+                }
+                return { port: { onmessage: null }, disconnect() {} };
+            },
+            setInterval: () => 1,
+            clearInterval() {},
+            performance: { now: () => 0 },
+        });
+        mgr = new ctx.LiveAudioInputManager();
+        if (mode === "owned-failure" || mode === "failure-superseded-in-port") {
+            // Make this.processor silent-set so disconnectMicrophone() doesn't see proc and
+            // cleanupOnFailure() reaches disconnectLocalProcessor().
+            Object.defineProperty(mgr, "processor", {
+                configurable: true,
+                get() {
+                    return null;
+                },
+                set() {},
+            });
+        }
+        await mgr.connectMicrophone().catch(() => {});
+        assert.ok(portAttempts >= 1 && disconnectAttempts >= 1, `${mode}: disconnectLocalProcessor ran`);
+        assert.deepEqual(
+            errors,
+            mode === "owned-failure"
+                ? [
+                      "Error clearing microphone processor message handler",
+                      "Error disconnecting microphone processor",
+                  ]
+                : [],
+            `${mode}: disconnectLocalProcessor error logs`
+        );
+        mgr.disconnectMicrophone();
+    }
+
+    // 2. LiveAudioOutputManager.playAudioChunk(): snapshots lifecycle counters before decode so
+    //    superseded atob/decoder throws stay silent, superseded returns skip init, and owned decode errors still log.
+    for (const mode of ["close-throw", "resume-throw", "crash-throw", "close-return", "owned-throw"]) {
+        const errors = [];
+        let mgr;
+        let initCalls = 0;
+        const ctx = loadScript("live-media-manager.js", ["LiveAudioOutputManager"], {
+            console: { log() {}, warn() {}, error: (...a) => errors.push(String(a[0])) },
+            atob() {
+                if (mode === "close-throw") {
+                    mgr.close();
+                    throw new Error("superseded audio atob boom");
+                }
+                if (mode === "resume-throw") {
+                    mgr.resume();
+                    throw new Error("resumed audio atob boom");
+                }
+                if (mode === "crash-throw") {
+                    const node = { disconnect() {} };
+                    mgr.workletNode = node;
+                    mgr.processorFailed(node, new Error("crash"));
+                    throw new Error("crashed audio atob boom");
+                }
+                if (mode === "close-return") {
+                    mgr.close();
+                    return "\x00\x00\x00\x00";
+                }
+                throw new Error("owned audio atob boom");
+            },
+        });
+        mgr = new ctx.LiveAudioOutputManager();
+        mgr._initializeAudioContext = () => {
+            initCalls++;
+            return { ready: Promise.resolve(null), audioContext: null, generation: 0 };
+        };
+        mgr.playAudioChunk("AAAA");
+        assert.deepEqual(
+            errors.filter((e) => e.includes("Error decoding audio chunk:")),
+            mode === "owned-throw" ? ["Error decoding audio chunk:"] : [],
+            `playAudioChunk/${mode}: error logs`
+        );
+        assert.equal(
+            initCalls,
+            mode === "resume-throw" ? 1 : 0,
+            `playAudioChunk/${mode}: superseded decode does not initialize audio context`
+        );
+    }
+
+    // 3. LiveVideoOutputManager.playVideoChunk(): snapshots lifecycle counters before decode so
+    //    superseded reset/fail throws stay silent, superseded returns skip recording/playback,
+    //    failPlayback-then-return still records without playing, and owned decode errors still log.
+    for (const mode of ["reset-throw", "fail-throw", "reset-return", "fail-return", "owned-throw"]) {
+        const errors = [];
+        const recorded = [];
+        let mgr;
+        const ctx = loadScript("live-media-manager.js", ["LiveVideoOutputManager"], {
+            console: { log() {}, warn() {}, error: (...a) => errors.push(String(a[0])) },
+            atob() {
+                if (mode === "reset-throw") {
+                    mgr.resetPlayer();
+                    throw new Error("superseded video atob boom");
+                }
+                if (mode === "fail-throw") {
+                    mgr.failPlayback("decode fail", "video failed");
+                    throw new Error("failed video atob boom");
+                }
+                if (mode === "reset-return") {
+                    mgr.resetPlayer();
+                    return "ABCD";
+                }
+                if (mode === "fail-return") {
+                    mgr.failPlayback("playback fail", "video failed");
+                    return "ABCD";
+                }
+                throw new Error("owned video atob boom");
+            },
+        });
+        mgr = new ctx.LiveVideoOutputManager();
+        mgr.recordingEnabled = true;
+        mgr.recordChunk = (buf) => recorded.push(buf.byteLength);
+        mgr.playVideoChunk("AAAA", "video/mp4");
+        assert.deepEqual(
+            errors.filter((e) => e.includes("Error decoding video chunk:")),
+            mode === "owned-throw" ? ["Error decoding video chunk:"] : [],
+            `playVideoChunk/${mode}: error logs`
+        );
+        assert.deepEqual(
+            recorded,
+            mode === "fail-return" ? [4] : [],
+            `playVideoChunk/${mode}: recording behavior`
+        );
+        assert.equal(mgr.chunkQueue.length, 0, `playVideoChunk/${mode}: chunkQueue stays empty`);
+    }
+});
