@@ -201,6 +201,71 @@ function isOwnedForLog(isStillOwned) {
 }
 
 /**
+ * Suppresses an unhandled rejection on a native Promise without reading its
+ * `.then` or `.catch` property (which may throw or trigger side effects on a
+ * hostile or superseded thenable). Returns true when handled as a native
+ * Promise.
+ * @param {unknown} value
+ * @returns {boolean}
+ */
+function suppressNativePromiseRejection(value) {
+    if (!value || (typeof value !== "object" && typeof value !== "function")) return false;
+    try {
+        Promise.prototype.then.call(value, undefined, () => {});
+        return true;
+    } catch {
+        // Non-Promise thenable or hostile constructor: skip.
+        return false;
+    }
+}
+
+/**
+ * Best-effort suppression of rejections on either a native Promise (without
+ * reading hostile `.then`/`.catch` getters) or a custom thenable.
+ * @param {unknown} value
+ */
+function suppressPromiseRejection(value) {
+    if (!value || (typeof value !== "object" && typeof value !== "function")) return;
+    if (suppressNativePromiseRejection(value)) return;
+    try {
+        const catchFn = /** @type {{ catch?: unknown }} */ (value).catch;
+        if (typeof catchFn === "function") {
+            catchFn.call(value, () => {});
+            return;
+        }
+        const thenFn = /** @type {{ then?: unknown }} */ (value).then;
+        if (typeof thenFn === "function") {
+            thenFn.call(value, undefined, () => {});
+        }
+    } catch {
+        // Best effort; ignore throwing thenables.
+    }
+}
+
+/**
+ * Wraps a return value into a clean Promise without letting a hostile `.then`
+ * getter on a native Promise leave its rejection unhandled or throw on later
+ * `.then()`/`.catch()` chaining.
+ * @param {unknown} value
+ * @returns {Promise<unknown>}
+ */
+function toSafePromise(value) {
+    if (value && (typeof value === "object" || typeof value === "function")) {
+        let isNative = false;
+        const wrapped = new Promise((resolve, reject) => {
+            try {
+                Promise.prototype.then.call(value, resolve, reject);
+                isNative = true;
+            } catch {
+                // Non-Promise thenable or hostile constructor: fall back below.
+            }
+        });
+        if (isNative) return wrapped;
+    }
+    return Promise.resolve(value);
+}
+
+/**
  * Best-effort close of an AudioContext. Tolerates throwing `.state` getters,
  * missing/throwing `close()`, non-Promise return values, and rejections.
  * @param {AudioContext | null | undefined} audioContext
@@ -209,13 +274,16 @@ function isOwnedForLog(isStillOwned) {
  */
 function closeAudioContext(audioContext, errorMessage, isStillOwned = null) {
     if (!audioContext || readAudioContextState(audioContext) === "closed") return;
+    let closeResult;
     try {
         const close = audioContext.close;
         if (typeof close !== "function") return;
-        Promise.resolve(close.call(audioContext)).catch(() => {});
+        closeResult = close.call(audioContext);
     } catch (error) {
         if (errorMessage && isOwnedForLog(isStillOwned)) console.error(errorMessage, error);
+        return;
     }
+    suppressPromiseRejection(closeResult);
 }
 
 /**
@@ -952,14 +1020,17 @@ class LiveAudioOutputManager {
         /**
          * @param {unknown} targetReady
          * @param {unknown} [targetThenFn]
+         * @param {boolean} [alreadyReadThen=false]
          */
-        const suppressReadyRejection = (targetReady, targetThenFn) => {
+        const suppressReadyRejection = (targetReady, targetThenFn, alreadyReadThen = false) => {
             if (!targetReady || (typeof targetReady !== "object" && typeof targetReady !== "function")) return;
+            if (suppressNativePromiseRejection(targetReady)) return;
             try {
-                const fn =
-                    typeof targetThenFn === "function"
-                        ? targetThenFn
-                        : /** @type {{ then?: unknown }} */ (targetReady).then;
+                const fn = alreadyReadThen
+                    ? targetThenFn
+                    : typeof targetThenFn === "function"
+                      ? targetThenFn
+                      : /** @type {{ then?: unknown }} */ (targetReady).then;
                 if (typeof fn === "function") {
                     fn.call(targetReady, undefined, () => {});
                 }
@@ -971,7 +1042,10 @@ class LiveAudioOutputManager {
         let ready = null;
         /** @type {unknown} */
         let thenFn = null;
+        let thenRead = false;
         let readyAttached = false;
+        /** @type {unknown} */
+        let chained = null;
         let initCalled = false;
         let audioContext;
         let generation;
@@ -1007,8 +1081,9 @@ class LiveAudioOutputManager {
                 throw new TypeError("Audio player initialization did not return a ready promise");
             }
             thenFn = /** @type {{ then?: unknown }} */ (/** @type {unknown} */ (ready)).then;
+            thenRead = true;
             if (isFailureSuperseded()) {
-                suppressReadyRejection(ready, thenFn);
+                suppressReadyRejection(ready, thenFn, true);
                 return;
             }
             if (typeof thenFn !== "function") {
@@ -1016,11 +1091,11 @@ class LiveAudioOutputManager {
             }
             generation = this.generation;
             if (isFailureSuperseded()) {
-                suppressReadyRejection(ready, thenFn);
+                suppressReadyRejection(ready, thenFn, true);
                 return;
             }
             readyAttached = true;
-            const chained = thenFn.call(
+            chained = thenFn.call(
                 ready,
                 (workletNode) => {
                     const isStalePlayback = () =>
@@ -1053,7 +1128,7 @@ class LiveAudioOutputManager {
                 }
             );
             if (chained && (typeof chained === "object" || typeof chained === "function")) {
-                const catchFn = /** @type {{ catch?: unknown }} */ (/** @type {unknown} */ (chained)).catch;
+                const catchFn = /** @type {{ catch?: unknown }} */ (chained).catch;
                 if (typeof catchFn === "function") {
                     catchFn.call(chained, (error) => {
                         if (isPlaybackSuperseded() || (ready && supersededAudioOutputPromises.has(ready))) {
@@ -1075,11 +1150,15 @@ class LiveAudioOutputManager {
                         }
                         console.error("Error playing audio chunk:", error);
                     });
+                } else {
+                    suppressNativePromiseRejection(chained);
                 }
             }
         } catch (error) {
             if (!readyAttached) {
-                suppressReadyRejection(ready, thenFn);
+                suppressReadyRejection(ready, thenFn, thenRead);
+            } else {
+                suppressNativePromiseRejection(chained);
             }
             const isCatchSuperseded = () =>
                 isFailureSuperseded() || (!initCalled && (audioOutputInitCounts.get(this) || 0) !== initBeforeEntry);
@@ -1111,26 +1190,41 @@ class LiveAudioOutputManager {
             (audioOutputInitCounts.get(this) || 0) !== initCount ||
             (audioOutputCrashCounts.get(this) || 0) !== crashCount;
         const ready = readTeardownField(() => this.ready);
-        if (isSuperseded()) return;
+        if (isSuperseded()) {
+            suppressNativePromiseRejection(ready);
+            return;
+        }
         if (!ready || (typeof ready !== "object" && typeof ready !== "function")) return;
         let then;
         try {
             then = /** @type {{ then?: unknown }} */ (/** @type {unknown} */ (ready)).then;
         } catch {
+            suppressNativePromiseRejection(ready);
             return;
         }
-        if (isSuperseded() || typeof then !== "function") return;
+        if (isSuperseded() || typeof then !== "function") {
+            suppressNativePromiseRejection(ready);
+            return;
+        }
         const audioContext = readTeardownField(() => this.audioContext);
-        if (isSuperseded() || readAudioContextState(audioContext) === "closed" || isSuperseded()) return;
+        if (isSuperseded() || readAudioContextState(audioContext) === "closed" || isSuperseded()) {
+            suppressNativePromiseRejection(ready);
+            return;
+        }
         let generation;
         try {
             generation = this.generation;
         } catch {
+            suppressNativePromiseRejection(ready);
             return;
         }
-        if (isSuperseded()) return;
+        if (isSuperseded()) {
+            suppressNativePromiseRejection(ready);
+            return;
+        }
+        let result;
         try {
-            const result = then.call(
+            result = then.call(
                 ready,
                 (workletNode) => {
                     const isClearStale = () => {
@@ -1162,14 +1256,11 @@ class LiveAudioOutputManager {
                 },
                 () => {} // The worklet failed to load; nothing to clear.
             );
-            if (result && (typeof result === "object" || typeof result === "function")) {
-                const catchFn = /** @type {{ catch?: unknown }} */ (result).catch;
-                if (typeof catchFn === "function") {
-                    catchFn.call(result, () => {});
-                }
-            }
+            suppressPromiseRejection(result);
         } catch {
             // Best effort; ignore throwing thenables during clear.
+            suppressNativePromiseRejection(ready);
+            suppressNativePromiseRejection(result);
         }
     }
 
@@ -1459,14 +1550,6 @@ class LiveAudioOutputManager {
                 warned = true;
                 console.warn("Could not resume audio playback:", error);
             };
-            /** @param {unknown} value */
-            const suppressNativePromiseRejection = (value) => {
-                try {
-                    Promise.prototype.then.call(value, undefined, () => {});
-                } catch {
-                    // Non-Promise thenable or hostile constructor: skip stale invocation.
-                }
-            };
             let result;
             try {
                 const resume = audioContext.resume;
@@ -1560,22 +1643,13 @@ class LiveAudioOutputManager {
             (audioOutputCrashCounts.get(this) || 0) !== crashBeforeEntry ||
             (audioOutputCrashCounts.get(this) || 0) !== crashCountAfterInit ||
             (audioOutputResumeContextCounts.get(this) || 0) !== resumeContextCount;
+        let ready = null;
         try {
-            const ready = init ? init.ready : null;
-            if (ready && (typeof ready === "object" || typeof ready === "function")) {
-                const catchFn = /** @type {{ catch?: unknown }} */ (/** @type {unknown} */ (ready)).catch;
-                if (typeof catchFn === "function") {
-                    catchFn.call(ready, () => {});
-                } else {
-                    const thenFn = /** @type {{ then?: unknown }} */ (/** @type {unknown} */ (ready)).then;
-                    if (typeof thenFn === "function") {
-                        thenFn.call(ready, undefined, () => {});
-                    }
-                }
-            }
+            ready = init ? init.ready : null;
         } catch {
-            // Best effort; ignore throwing thenables while resuming playback.
+            // Best effort; ignore throwing init.ready getters while resuming playback.
         }
+        suppressPromiseRejection(ready);
         if (isSupersededAfterInit()) return;
         let audioContext = null;
         try {
@@ -1848,6 +1922,7 @@ class LiveAudioOutputManager {
         // Browsers leave out audioWorklet on insecure pages (plain http from
         // another machine); reject like a failed load rather than throw.
         let loaded;
+        let moduleResult;
         try {
             const audioWorklet = audioContext.audioWorklet;
             if (isSuperseded()) {
@@ -1867,11 +1942,20 @@ class LiveAudioOutputManager {
                 if (typeof addModule !== "function") {
                     throw new TypeError("AudioWorklet.addModule is not a function");
                 }
-                loaded = Promise.resolve(addModule.call(audioWorklet, "/frontend/pcm-processor.js"));
+                moduleResult = addModule.call(audioWorklet, "/frontend/pcm-processor.js");
+                if (isSuperseded()) {
+                    suppressNativePromiseRejection(moduleResult);
+                    aborted = true;
+                    closeOnce();
+                    unregisterAudioOutputInit(this, initRecord);
+                    return { ready: rejectedSuperseded(), audioContext: null };
+                }
+                loaded = toSafePromise(moduleResult);
             } else {
                 loaded = Promise.reject(new Error("AudioWorklet is unavailable: the page needs HTTPS or localhost"));
             }
         } catch (error) {
+            suppressNativePromiseRejection(moduleResult);
             const wasSupersededBeforeLog = isSuperseded();
             if (!wasSupersededBeforeLog) {
                 try {
@@ -4296,13 +4380,19 @@ class MicLevelMeter {
             // Created after awaiting getUserMedia, i.e. possibly without a user
             // gesture, so it can start suspended (always in Safari).
             if (readAudioContextState(context) === "suspended" && isStartCurrent()) {
+                let resumeResult;
                 try {
                     const resume = context.resume;
                     if (isStartCurrent() && typeof resume === "function") {
-                        Promise.resolve(resume.call(context)).catch(() => {});
+                        resumeResult = resume.call(context);
                     }
                 } catch {
                     // Best effort; the meter still reads silence if resume is blocked.
+                }
+                if (isStartCurrent()) {
+                    suppressPromiseRejection(resumeResult);
+                } else {
+                    suppressNativePromiseRejection(resumeResult);
                 }
             }
             if ((micLevelMeterStartCounts.get(this) || 0) !== startCount) {
@@ -5611,21 +5701,14 @@ class LiveFrameSource {
             return;
         }
         if (frameData && (typeof frameData === "object" || typeof frameData === "function")) {
-            const suppressNativePromiseRejection = () => {
-                try {
-                    Promise.prototype.then.call(frameData, undefined, () => {});
-                } catch {
-                    // Non-Promise thenable or hostile constructor: skip stale invocation.
-                }
-            };
             if (isSuperseded()) {
-                suppressNativePromiseRejection();
+                suppressNativePromiseRejection(frameData);
                 return;
             }
             try {
                 const then = /** @type {{then?: unknown}} */ (frameData).then;
                 if (isSuperseded()) {
-                    suppressNativePromiseRejection();
+                    suppressNativePromiseRejection(frameData);
                     return;
                 }
                 if (typeof then === "function") {
@@ -5635,7 +5718,7 @@ class LiveFrameSource {
                     });
                 }
             } catch (error) {
-                suppressNativePromiseRejection();
+                suppressNativePromiseRejection(frameData);
                 if (isSuperseded()) return;
                 console.error("Error capturing video frame:", error);
             }
@@ -6031,14 +6114,6 @@ function invokeMediaCallbackIf(receiver, propertyName, shouldRun, ...args) {
         handled = true;
         console.error(`Error in ${propertyName} callback:`, error);
     };
-    /** @param {unknown} value */
-    const suppressNativePromiseRejection = (value) => {
-        try {
-            Promise.prototype.then.call(value, undefined, () => {});
-        } catch {
-            // Non-Promise thenable or hostile constructor: skip stale invocation.
-        }
-    };
     let invoked = false;
     let result;
     try {
@@ -6096,14 +6171,6 @@ function playVideoElement(video, onError, isStillOwned = null) {
         if (handled || !shouldRun()) return;
         handled = true;
         onError(error);
-    };
-    /** @param {unknown} value */
-    const suppressNativePromiseRejection = (value) => {
-        try {
-            Promise.prototype.then.call(value, undefined, () => {});
-        } catch {
-            // Non-Promise thenable or hostile constructor: skip stale invocation.
-        }
     };
     let result;
     try {
@@ -9904,10 +9971,15 @@ class G3RtcWebRtcManager {
             }
             const pending = replaceTrack.call(sender, track);
             if (isAborted()) {
-                Promise.resolve(pending).catch(() => {});
+                suppressPromiseRejection(pending);
                 return;
             }
-            await Promise.race([pending, dropped]);
+            try {
+                await Promise.race([pending, dropped]);
+            } catch (error) {
+                suppressNativePromiseRejection(pending);
+                throw error;
+            }
         } finally {
             if (registeredSendersDropped) {
                 try {
@@ -9932,13 +10004,15 @@ class G3RtcWebRtcManager {
     _clearSenderTrack(sender) {
         g3RtcClearSenderTrackCounts.set(this, (g3RtcClearSenderTrackCounts.get(this) || 0) + 1);
         if (!sender) return;
+        let result;
         try {
             const replaceTrack = sender.replaceTrack;
             if (typeof replaceTrack !== "function") return;
-            Promise.resolve(replaceTrack.call(sender, null)).catch(() => {});
+            result = replaceTrack.call(sender, null);
         } catch {
             // Clearing is best effort; the sender is detached or dropped either way.
         }
+        suppressPromiseRejection(result);
     }
 
     stopMicrophone() {

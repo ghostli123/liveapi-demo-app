@@ -59296,3 +59296,327 @@ test("runVideoOutputMethod() and runWebRtcTeardownMethod() re-check ownership af
         }
     }
 });
+
+test("best-effort rejection handlers suppress native rejected Promises with hostile .then/.catch getters", async () => {
+    const unhandled = [];
+    const onUnhandled = (reason) => unhandled.push(String(reason && reason.message ? reason.message : reason));
+    process.on("unhandledRejection", onUnhandled);
+
+    const makeHostileRejected = (PromiseCtor, label, prop = "then") => {
+        const p = PromiseCtor.reject(new Error(label));
+        Object.defineProperty(p, prop, {
+            configurable: true,
+            get() {
+                throw new Error(`hostile .${prop} getter (${label})`);
+            },
+        });
+        return p;
+    };
+
+    try {
+        const errors = [];
+        const ctx = loadScript(
+            "live-media-manager.js",
+            ["closeAudioContext", "LiveAudioOutputManager", "MicLevelMeter", "G3RtcWebRtcManager", "globalThis"],
+            {
+                console: { log() {}, warn() {}, error: (...args) => errors.push(args.join(" ")) },
+                window: { atob: globalThis.atob },
+                atob: globalThis.atob,
+                performance: { now: () => 1000 },
+                setTimeout: () => 1,
+                clearTimeout() {},
+                requestAnimationFrame: () => 1,
+                cancelAnimationFrame() {},
+            }
+        );
+        const VmPromise = ctx.globalThis.Promise;
+
+        // 1. closeAudioContext(): cross-realm & same-realm hostile .then/.catch + custom thenable + sync throw.
+        for (const [realmName, PromiseCtor] of [
+            ["outer", Promise],
+            ["vm", VmPromise],
+        ]) {
+            for (const prop of ["then", "catch"]) {
+                assert.doesNotThrow(() =>
+                    ctx.closeAudioContext(
+                        {
+                            state: "running",
+                            close: () => makeHostileRejected(PromiseCtor, `close-${realmName}-${prop}`, prop),
+                        },
+                        "closeAudioContext error:"
+                    )
+                );
+            }
+        }
+        let customCloseCatchCalls = 0;
+        ctx.closeAudioContext({
+            state: "running",
+            close: () => ({
+                then(_, onRejected) {
+                    customCloseCatchCalls++;
+                    onRejected(new Error("custom close fail"));
+                },
+            }),
+        });
+        assert.equal(errors.length, 0, "closeAudioContext: no error log for rejected promises");
+
+        // 2. LiveAudioOutputManager.playAudioChunk(): superseded init.ready, active hostile ready.then,
+        //    and hostile chained.catch / non-function chained.catch.
+        {
+            const mgrSuperseded = new ctx.LiveAudioOutputManager();
+            mgrSuperseded._initializeAudioContext = () => {
+                mgrSuperseded.close();
+                return {
+                    audioContext: { state: "running" },
+                    ready: makeHostileRejected(Promise, "playAudioChunk-superseded"),
+                };
+            };
+            assert.doesNotThrow(() => mgrSuperseded.playAudioChunk("AAAAAA=="));
+
+            const reported = [];
+            const mgrActive = new ctx.LiveAudioOutputManager();
+            mgrActive.onPlayerError = (msg) => reported.push(msg);
+            mgrActive._initializeAudioContext = () => ({
+                audioContext: { state: "running" },
+                ready: makeHostileRejected(Promise, "playAudioChunk-active-hostile-then"),
+            });
+            assert.doesNotThrow(() => mgrActive.playAudioChunk("AAAAAA=="));
+            assert.equal(reported.length, 1, "playAudioChunk: active hostile ready.then still reports failure");
+
+            const mgrHostileChained = new ctx.LiveAudioOutputManager();
+            mgrHostileChained._initializeAudioContext = () => ({
+                audioContext: { state: "running" },
+                ready: {
+                    then() {
+                        return makeHostileRejected(Promise, "playAudioChunk-chained-hostile-catch", "catch");
+                    },
+                },
+            });
+            assert.doesNotThrow(() => mgrHostileChained.playAudioChunk("AAAAAA=="));
+
+            const mgrNullChainedCatch = new ctx.LiveAudioOutputManager();
+            mgrNullChainedCatch._initializeAudioContext = () => ({
+                audioContext: { state: "running" },
+                ready: {
+                    then() {
+                        const p = Promise.reject(new Error("playAudioChunk-chained-null-catch"));
+                        p.catch = null;
+                        return p;
+                    },
+                },
+            });
+            assert.doesNotThrow(() => mgrNullChainedCatch.playAudioChunk("AAAAAA=="));
+        }
+
+        // 3. LiveAudioOutputManager.clear(): hostile ready.then, non-function ready.then, closed context,
+        //    throwing generation, throwing then(), and hostile result.catch.
+        {
+            const mgrHostile = new ctx.LiveAudioOutputManager();
+            mgrHostile.audioContext = { state: "running", close: () => Promise.resolve() };
+            mgrHostile.ready = makeHostileRejected(Promise, "clear-hostile-then");
+            assert.doesNotThrow(() => mgrHostile.clear());
+
+            const mgrNullThen = new ctx.LiveAudioOutputManager();
+            mgrNullThen.audioContext = { state: "running", close: () => Promise.resolve() };
+            const nullThenReady = Promise.reject(new Error("clear-null-then"));
+            nullThenReady.then = null;
+            mgrNullThen.ready = nullThenReady;
+            assert.doesNotThrow(() => mgrNullThen.clear());
+
+            const mgrClosed = new ctx.LiveAudioOutputManager();
+            mgrClosed.audioContext = { state: "closed" };
+            mgrClosed.ready = Promise.reject(new Error("clear-closed-context"));
+            assert.doesNotThrow(() => mgrClosed.clear());
+
+            const mgrThrowGen = new ctx.LiveAudioOutputManager();
+            mgrThrowGen.audioContext = { state: "running" };
+            mgrThrowGen.ready = Promise.reject(new Error("clear-throwing-generation"));
+            Object.defineProperty(mgrThrowGen, "generation", {
+                configurable: true,
+                get() {
+                    throw new Error("gen boom");
+                },
+            });
+            assert.doesNotThrow(() => mgrThrowGen.clear());
+
+            const mgrThrowThen = new ctx.LiveAudioOutputManager();
+            mgrThrowThen.audioContext = { state: "running" };
+            const throwThenReady = Promise.reject(new Error("clear-throwing-then-call"));
+            throwThenReady.then = () => {
+                throw new Error("then call boom");
+            };
+            mgrThrowThen.ready = throwThenReady;
+            assert.doesNotThrow(() => mgrThrowThen.clear());
+
+            for (const prop of ["catch", "then"]) {
+                const mgrHostileResult = new ctx.LiveAudioOutputManager();
+                mgrHostileResult.audioContext = { state: "running" };
+                mgrHostileResult.ready = {
+                    then() {
+                        return makeHostileRejected(Promise, `clear-result-hostile-${prop}`, prop);
+                    },
+                };
+                assert.doesNotThrow(() => mgrHostileResult.clear());
+            }
+        }
+
+        // 4. LiveAudioOutputManager.resumeContext(): hostile .catch and .then getters + custom thenable.
+        {
+            for (const prop of ["catch", "then"]) {
+                const mgr = new ctx.LiveAudioOutputManager();
+                mgr._initializeAudioContext = () => ({
+                    ready: makeHostileRejected(Promise, `resumeContext-hostile-${prop}`, prop),
+                    audioContext: null,
+                });
+                assert.doesNotThrow(() => mgr.resumeContext());
+            }
+            let customResumeThenCalls = 0;
+            const mgrCustom = new ctx.LiveAudioOutputManager();
+            mgrCustom._initializeAudioContext = () => ({
+                ready: {
+                    then(_, onRejected) {
+                        customResumeThenCalls++;
+                        onRejected(new Error("custom resumeContext fail"));
+                    },
+                },
+                audioContext: null,
+            });
+            assert.doesNotThrow(() => mgrCustom.resumeContext());
+            assert.equal(customResumeThenCalls, 1, "resumeContext: still suppresses custom thenable");
+        }
+
+        // 5. MicLevelMeter.start(): hostile context.resume() when active and when resume() re-entrantly stops meter.
+        for (const stopInResume of [false, true]) {
+            let meter;
+            const meterCtx = loadScript("live-media-manager.js", ["MicLevelMeter"], {
+                console: { log() {}, warn() {}, error() {} },
+                requestAnimationFrame: () => 1,
+                cancelAnimationFrame() {},
+                AudioContext: class {
+                    constructor() {
+                        this.state = "suspended";
+                    }
+                    resume() {
+                        if (stopInResume) meter.stop();
+                        return makeHostileRejected(Promise, `micLevelMeter-resume-${stopInResume}`);
+                    }
+                    createAnalyser() {
+                        return { fftSize: 512, getFloatTimeDomainData() {} };
+                    }
+                    createMediaStreamSource() {
+                        return { connect() {} };
+                    }
+                    close() {
+                        return Promise.resolve();
+                    }
+                },
+            });
+            meter = new meterCtx.MicLevelMeter(() => {});
+            assert.doesNotThrow(() => meter.start({}));
+            meter.stop();
+        }
+
+        // 6. G3RtcWebRtcManager._replaceTrack(): hostile pending both when aborted in replaceTrack() and when active.
+        {
+            const rtcAborted = new ctx.G3RtcWebRtcManager(null);
+            await assert.doesNotReject(() =>
+                rtcAborted._replaceTrack(
+                    {
+                        replaceTrack() {
+                            rtcAborted.close();
+                            return makeHostileRejected(Promise, "replaceTrack-aborted");
+                        },
+                    },
+                    {}
+                )
+            );
+
+            const rtcActive = new ctx.G3RtcWebRtcManager(null);
+            await assert.rejects(
+                () =>
+                    rtcActive._replaceTrack(
+                        {
+                            replaceTrack() {
+                                return makeHostileRejected(Promise, "replaceTrack-active");
+                            },
+                        },
+                        {}
+                    ),
+                /hostile \.then getter \(replaceTrack-active\)/
+            );
+        }
+
+        // 7. G3RtcWebRtcManager._clearSenderTrack(): hostile .then & .catch getters + custom thenable.
+        let customClearCalls = 0;
+        {
+            const rtc = new ctx.G3RtcWebRtcManager(null);
+            for (const prop of ["then", "catch"]) {
+                assert.doesNotThrow(() =>
+                    rtc._clearSenderTrack({
+                        replaceTrack: () => makeHostileRejected(Promise, `clearSenderTrack-${prop}`, prop),
+                    })
+                );
+            }
+            rtc._clearSenderTrack({
+                replaceTrack: () => ({
+                    then(_, onRejected) {
+                        customClearCalls++;
+                        onRejected(new Error("custom clear fail"));
+                    },
+                }),
+            });
+        }
+
+        // 8. LiveAudioOutputManager._initializeAudioContext(): audioWorklet.addModule() hostile rejected native
+        //    Promise across both outer and VM realms, active and superseded.
+        for (const [realmName, useVm] of [
+            ["outer", false],
+            ["vm", true],
+        ]) {
+            for (const supersede of [false, true]) {
+                let closed = 0;
+                const initErrors = [];
+                let mgr;
+                const initCtx = loadScript("live-media-manager.js", ["LiveAudioOutputManager", "globalThis"], {
+                    window: {},
+                    console: { log() {}, warn() {}, error: (...args) => initErrors.push(args.join(" ")) },
+                    performance: { now: () => 1000 },
+                    setTimeout: () => 1,
+                    clearTimeout() {},
+                    AudioContext: class {
+                        constructor() {
+                            this.state = "running";
+                            this.audioWorklet = {
+                                addModule() {
+                                    if (supersede) mgr.close();
+                                    const Ctor = useVm ? initCtx.globalThis.Promise : Promise;
+                                    return makeHostileRejected(Ctor, `addModule-${realmName}-${supersede}`);
+                                },
+                            };
+                        }
+                        close() {
+                            closed++;
+                            return Promise.resolve();
+                        }
+                    },
+                });
+                mgr = new initCtx.LiveAudioOutputManager();
+                const ready = mgr.initializeAudioContext();
+                if (supersede) {
+                    await assert.rejects(() => ready, /superseded/);
+                } else {
+                    await assert.rejects(() => ready, new RegExp(`addModule-${realmName}-false`));
+                    assert.equal(initErrors.length, 1, `addModule/${realmName}/active: logged load failure once`);
+                }
+                assert.equal(closed, 1, `addModule/${realmName}/${supersede}: closed AudioContext once`);
+            }
+        }
+
+        await new Promise((resolve) => setTimeout(resolve, 30));
+        assert.equal(customCloseCatchCalls, 1, "closeAudioContext: still suppresses custom thenable");
+        assert.equal(customClearCalls, 1, "_clearSenderTrack: still suppresses custom thenable");
+        assert.deepEqual(unhandled, [], "no unhandledRejection leaked across all 8 sites");
+    } finally {
+        process.off("unhandledRejection", onUnhandled);
+    }
+});
