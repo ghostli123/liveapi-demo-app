@@ -799,16 +799,30 @@ function initApplicationManagers() {
     }
     const micLevelMeter = AppState.micLevelMeter;
     if (micLevelMeter) {
+        let levelGeneration = 0;
         micLevelMeter.onLevel = (level) => {
             if (!micLevelBar || typeof level !== "number" || !Number.isFinite(level)) return;
+            const levelGen = ++levelGeneration;
+            const sessionAtStart = endSessionCount;
+            const micRecord = snapshotAttempt("micAttempt");
+            const hasScalarOwnership = () =>
+                levelGeneration === levelGen && endSessionCount === sessionAtStart;
+            const isStillOwned = () =>
+                hasScalarOwnership() &&
+                !isAttemptRecordSuperseded("micAttempt", micRecord) &&
+                hasScalarOwnership();
+            if (!isStillOwned()) return;
             const clamped = Math.min(1, Math.max(0, level));
             try {
                 const style = micLevelBar.style;
+                if (!isStillOwned()) return;
                 if (style) {
                     style.transform = `scaleY(${clamped.toFixed(3)})`;
                 }
             } catch (error) {
-                console.error("Failed to update microphone level indicator:", error);
+                if (isStillOwned()) {
+                    console.error("Failed to update microphone level indicator:", error);
+                }
             }
         };
     }
@@ -4170,15 +4184,29 @@ let screenCaptureAttempt = 0;
 
 /** Aborts every in-flight function-simulator request for the current session. */
 function abortPendingFunctionCalls(reason) {
-    abortFunctionCallsCount++;
+    const abortGen = ++abortFunctionCallsCount;
+    const sessionAtStart = endSessionCount;
+    const connectAtStart = connectAttempt;
+    const resumeAtStart = resumeAttempt;
+    const isAbortOwned = () =>
+        abortFunctionCallsCount === abortGen &&
+        endSessionCount === sessionAtStart &&
+        connectAttempt === connectAtStart &&
+        resumeAttempt === resumeAtStart;
     const controllers = [...activeFunctionCalls];
     activeFunctionCalls.clear();
     pendingFunctionCalls.clear();
     for (const controller of controllers) {
+        if (!controller) continue;
         try {
-            controller.abort(reason);
+            const abort = controller.abort;
+            if (typeof abort === "function") {
+                abort.call(controller, reason);
+            }
         } catch (error) {
-            console.error("Failed to abort pending function call:", error);
+            if (isAbortOwned()) {
+                console.error("Failed to abort pending function call:", error);
+            }
         }
     }
 }
@@ -5505,19 +5533,35 @@ function startMicLevelMeter(stream) {
 }
 
 /**
+ * Evaluates an optional ownership predicate for error logging. Returns `true`
+ * when no predicate is provided or when it throws, so best-effort helpers
+ * never let a predicate error escape.
+ * @param {(() => boolean) | null | undefined} isStillOwned
+ * @returns {boolean}
+ */
+function isScriptLogOwned(isStillOwned) {
+    if (typeof isStillOwned !== "function") return true;
+    try {
+        return Boolean(isStillOwned());
+    } catch {
+        return true;
+    }
+}
+
+/**
  * Runs a teardown step in isolation so one failing step cannot prevent later
  * media, timer, or UI cleanup steps from completing. When `isStillOwned` is
  * provided and returns false after `step` throws, suppresses the stale error
  * log without re-reading ownership on the non-throwing path.
  * @param {string} label - Short step name for error logs.
  * @param {() => void} step
- * @param {(() => boolean) | undefined} [isStillOwned]
+ * @param {(() => boolean) | null | undefined} [isStillOwned]
  */
 function runCleanupStep(label, step, isStillOwned) {
     try {
         step();
     } catch (error) {
-        if (isStillOwned && !isStillOwned()) return;
+        if (!isScriptLogOwned(isStillOwned)) return;
         console.error(`Cleanup step failed (${label}):`, error);
     }
 }
@@ -8274,28 +8318,45 @@ function isModalOpen() {
     }
 }
 
-/** @param {{ focus?: unknown } | null | undefined} element */
-function focusElement(element) {
+/**
+ * @param {{ focus?: unknown } | null | undefined} element
+ * @param {(() => boolean) | null} [isStillOwned=null]
+ */
+function focusElement(element, isStillOwned = null) {
     if (!element) return;
+    if (typeof isStillOwned === "function" && !isScriptLogOwned(isStillOwned)) return;
     try {
         const focus = element.focus;
+        if (typeof isStillOwned === "function" && !isScriptLogOwned(isStillOwned)) return;
         if (typeof focus === "function") focus.call(element);
     } catch (error) {
-        console.error("Failed to focus element:", error);
+        if (isScriptLogOwned(isStillOwned)) {
+            console.error("Failed to focus element:", error);
+        }
     }
 }
 
 /**
  * Reads a MediaRecorder's stream without letting a throwing getter abort cleanup.
  * @param {MediaRecorder | null | undefined} recorder
+ * @param {(() => boolean) | null} [isStillOwned=null]
  * @returns {MediaStream | null}
  */
-function recorderStream(recorder) {
+function recorderStream(recorder, isStillOwned = null) {
     if (!recorder) return null;
+    const takeTokenAtStart = recordingTakeToken;
+    const abandonCountAtStart = recordingAbandonCount;
+    const stopCountAtStart = recordingStopCount;
     try {
         return recorder.stream || null;
     } catch (error) {
-        console.error("Error reading voice recording stream:", error);
+        const isDefaultOwned =
+            recordingTakeToken === takeTokenAtStart &&
+            recordingAbandonCount === abandonCountAtStart &&
+            recordingStopCount === stopCountAtStart;
+        if (isScriptLogOwned(isStillOwned) && isDefaultOwned) {
+            console.error("Error reading voice recording stream:", error);
+        }
         return null;
     }
 }
@@ -8304,15 +8365,25 @@ function recorderStream(recorder) {
  * Reads a MediaRecorder's MIME type without letting a throwing getter or
  * non-string value abort recording processing.
  * @param {MediaRecorder | null | undefined} recorder
+ * @param {(() => boolean) | null} [isStillOwned=null]
  * @returns {string}
  */
-function recorderMimeType(recorder) {
+function recorderMimeType(recorder, isStillOwned = null) {
     if (!recorder) return "";
+    const takeTokenAtStart = recordingTakeToken;
+    const abandonCountAtStart = recordingAbandonCount;
+    const stopCountAtStart = recordingStopCount;
     try {
         const mimeType = recorder.mimeType;
         return typeof mimeType === "string" ? mimeType : "";
     } catch (error) {
-        console.error("Error reading voice recording MIME type:", error);
+        const isDefaultOwned =
+            recordingTakeToken === takeTokenAtStart &&
+            recordingAbandonCount === abandonCountAtStart &&
+            recordingStopCount === stopCountAtStart;
+        if (isScriptLogOwned(isStillOwned) && isDefaultOwned) {
+            console.error("Error reading voice recording MIME type:", error);
+        }
         return "";
     }
 }
@@ -8351,10 +8422,15 @@ const stoppingRecorders = new WeakSet();
  */
 function cleanupActiveRecording(recorder, cleanupHook, options) {
     const takeTokenAtStart = recordingTakeToken;
+    const abandonCountAtStart = recordingAbandonCount;
+    const stopCountAtStart = recordingStopCount;
     const isSameTake =
         options && typeof options.isSameTake === "function"
             ? options.isSameTake
-            : () => recordingTakeToken === takeTokenAtStart;
+            : () =>
+                  recordingTakeToken === takeTokenAtStart &&
+                  recordingAbandonCount === abandonCountAtStart &&
+                  recordingStopCount === stopCountAtStart;
     const hasExplicitCleanup = arguments.length >= 2;
     const cleanupRead = hasExplicitCleanup
         ? { ok: true, value: cleanupHook }
@@ -8389,7 +8465,7 @@ function cleanupActiveRecording(recorder, cleanupHook, options) {
     if (!cleaned) {
         runCleanupStep(
             "stop voice recording stream",
-            () => stopStreamTracks(recorderStream(recorder), "voice recording", isSameTake),
+            () => stopStreamTracks(recorderStream(recorder, isSameTake), "voice recording", isSameTake),
             isSameTake
         );
     }
@@ -8653,7 +8729,7 @@ function setModalOpen(open) {
                 isCurrentModalState
             );
             if (!isCurrentModalState()) return false;
-            focusElement(opener);
+            focusElement(opener, isCurrentModalState);
             if (!isCurrentModalState()) return false;
         }
     }
@@ -8712,7 +8788,7 @@ function openModal() {
         const modalOpen = isModalOpen();
         if (!isStillCurrentOpen()) return;
         if (modalOpen) {
-            focusElement(nameInput);
+            focusElement(nameInput, isStillCurrentOpen);
             if (!isStillCurrentOpen()) return;
         }
     }
@@ -8869,13 +8945,13 @@ async function handleRecordClick() {
         if (voiceName === "") {
             if (isModalUnchanged()) {
                 AppUI.showModal("Please enter a name for the reference voice.");
-                if (
+                const isFocusOwned = () =>
                     isSameRecordingState() &&
                     modalOpenAttemptCount === modalOpenAtStart &&
                     modalStateChangeCount === modalStateAtStart &&
-                    showModalGeneration === dialogGenAtStart + 1
-                ) {
-                    focusElement(nameInput);
+                    showModalGeneration === dialogGenAtStart + 1;
+                if (isFocusOwned()) {
+                    focusElement(nameInput, isFocusOwned);
                 }
             }
             return;
@@ -8955,7 +9031,7 @@ async function handleRecordClick() {
             } else {
                 runCleanupStep(
                     "stop voice recording stream",
-                    () => stopStreamTracks(recorderStream(recorder) || stream, "voice recording", () => false),
+                    () => stopStreamTracks(recorderStream(recorder, () => false) || stream, "voice recording", () => false),
                     () => false
                 );
                 clearOwnedRecordingFields();
@@ -9034,7 +9110,7 @@ async function handleRecordClick() {
                 cleanedUp = true;
                 runCleanupStep(
                     "stop voice recording stream",
-                    () => stopStreamTracks(recorderStream(activeRecorder) || stream, "voice recording", isCurrentTake),
+                    () => stopStreamTracks(recorderStream(activeRecorder, isCurrentTake) || stream, "voice recording", isCurrentTake),
                     isCurrentTake
                 );
                 clearLimitTimer();
@@ -9127,7 +9203,7 @@ async function handleRecordClick() {
                 }
                 const takenChunks = chunks.splice(0);
                 try {
-                    const mimeType = recorderMimeType(activeRecorder);
+                    const mimeType = recorderMimeType(activeRecorder, () => !abandoned());
                     if (abandoned()) return;
                     const BlobCtor = Blob;
                     if (abandoned()) return;
@@ -9385,7 +9461,7 @@ async function handleRecordClick() {
                 const isCatchStreamOwned = () => !isCatchFallbackSuperseded();
                 runCleanupStep(
                     "stop voice recording stream",
-                    () => stopStreamTracks(recorderStream(recorder) || stream, "voice recording", isCatchStreamOwned),
+                    () => stopStreamTracks(recorderStream(recorder, isCatchStreamOwned) || stream, "voice recording", isCatchStreamOwned),
                     isCatchStreamOwned
                 );
                 clearLimitTimer();

@@ -52430,3 +52430,295 @@ test("script.js threads ownership predicates into getAvatarVideoElement() and st
         assert.deepEqual(errors, [], "superseded voice recording grant suppresses stopStreamTracks error log");
     }
 });
+
+test("focusElement(), recorderStream()/recorderMimeType(), abortPendingFunctionCalls(), and micLevelMeter.onLevel gate stale error logs on ownership", async () => {
+    const throwingPred = () => {
+        throw new Error("pred boom");
+    };
+
+    // 1. focusElement(): direct predicate, non-throwing getter supersession, and setModalOpen()/openModal()/handleRecordClick() callers.
+    {
+        const errors = [];
+        const { context } = loadApp({
+            console: { log() {}, warn() {}, error: (...a) => errors.push(a.join(" ")) },
+        });
+        const badEl = {
+            focus() {
+                throw new Error("focus boom");
+            },
+        };
+        context.focusElement(badEl, () => false);
+        assert.equal(errors.length, 0, "direct focusElement with false predicate suppresses error");
+        let focused = 0;
+        let owned = true;
+        context.focusElement(
+            {
+                get focus() {
+                    owned = false;
+                    return () => {
+                        focused++;
+                    };
+                },
+            },
+            () => owned
+        );
+        assert.equal(focused, 0, "focusElement skips focus() when getter supersedes ownership");
+        context.focusElement(badEl, () => true);
+        context.focusElement(badEl);
+        context.focusElement(badEl, throwingPred);
+        assert.equal(
+            errors.filter((e) => e.includes("Failed to focus element:")).length,
+            3,
+            "direct focusElement preserves owned, omitted, and throwing-predicate error logs"
+        );
+    }
+
+    for (const mode of ["superseded", "owned"]) {
+        const errors = [];
+        const { context, element } = loadApp({
+            console: { log() {}, warn() {}, error: (...a) => errors.push(a.join(" ")) },
+        });
+        // setModalOpen(false) opener focus
+        element("brandedVoiceModal").style.display = "flex";
+        context.AppState.modalOpener = {
+            get focus() {
+                if (mode === "superseded") context.setModalOpen(true);
+                throw new Error("opener focus boom");
+            },
+        };
+        context.setModalOpen(false);
+        assert.equal(
+            errors.filter((e) => e.includes("Failed to focus element:")).length,
+            mode === "owned" ? 1 : 0,
+            `setModalOpen/${mode}: focus error count`
+        );
+
+        // openModal() nameInput focus
+        errors.length = 0;
+        const nameInput = element("newVoiceName");
+        Object.defineProperty(nameInput, "focus", {
+            configurable: true,
+            get() {
+                if (mode === "superseded") context.setModalOpen(false);
+                throw new Error("openModal focus boom");
+            },
+        });
+        context.openModal();
+        assert.equal(
+            errors.filter((e) => e.includes("Failed to focus element:")).length,
+            mode === "owned" ? 1 : 0,
+            `openModal/${mode}: focus error count`
+        );
+
+        // handleRecordClick() empty-name focus
+        errors.length = 0;
+        element("brandedVoiceModal").style.display = "flex";
+        nameInput.value = "";
+        await context.handleRecordClick();
+        assert.equal(
+            errors.filter((e) => e.includes("Failed to focus element:")).length,
+            mode === "owned" ? 1 : 0,
+            `handleRecordClick empty-name/${mode}: focus error count`
+        );
+    }
+
+    // 2. recorderStream() & recorderMimeType(): direct, cleanupActiveRecording(), and handleRecordClick() onstop.
+    for (const mode of ["superseded", "owned"]) {
+        const errors = [];
+        const { context } = loadApp({
+            console: { log() {}, warn() {}, error: (...a) => errors.push(a.join(" ")) },
+            stopStreamTracks() {},
+        });
+        let tripped = false;
+        const rec = {
+            get stream() {
+                if (!tripped) {
+                    tripped = true;
+                    if (mode === "superseded") context.abandonActiveRecording();
+                    throw new Error("stream getter boom");
+                }
+                return null;
+            },
+            get mimeType() {
+                if (mode === "superseded") context.abandonActiveRecording();
+                throw new Error("mimeType getter boom");
+            },
+        };
+        context.AppState.mediaRecorder = rec;
+        context.cleanupActiveRecording(rec, null, null);
+        assert.equal(
+            errors.filter((e) => e.includes("Error reading voice recording stream:")).length,
+            mode === "owned" ? 1 : 0,
+            `cleanupActiveRecording/${mode}: recorderStream error count`
+        );
+
+        errors.length = 0;
+        context.recorderMimeType(rec);
+        assert.equal(
+            errors.filter((e) => e.includes("Error reading voice recording MIME type:")).length,
+            mode === "owned" ? 1 : 0,
+            `direct recorderMimeType/${mode}: error count`
+        );
+    }
+
+    {
+        const errors = [];
+        const { context } = loadApp({
+            console: { log() {}, warn() {}, error: (...a) => errors.push(a.join(" ")) },
+        });
+        const badRec = {
+            get stream() {
+                throw new Error("bad stream");
+            },
+            get mimeType() {
+                throw new Error("bad mime");
+            },
+        };
+        assert.equal(context.recorderStream(badRec, () => false), null);
+        assert.equal(context.recorderMimeType(badRec, () => false), "");
+        assert.equal(errors.length, 0, "explicit false predicate suppresses recorderStream and recorderMimeType");
+        context.recorderStream(badRec, throwingPred);
+        context.recorderMimeType(badRec, throwingPred);
+        assert.equal(errors.length, 2, "throwing predicate preserves recorderStream and recorderMimeType error logs");
+    }
+
+    // handleRecordClick() onstop passes () => !abandoned() to recorderMimeType().
+    for (const mode of ["superseded", "owned"]) {
+        const errors = [];
+        let createdRecorder = null;
+        let stopStreamCalls = 0;
+        class FakeMediaRecorder {
+            constructor(stream) {
+                this.stream = stream;
+                this.state = "inactive";
+                this.ondataavailable = null;
+                this.onstop = null;
+                createdRecorder = this;
+            }
+            get mimeType() {
+                if (mode === "superseded") contextRef.abandonActiveRecording();
+                throw new Error("onstop mimeType boom");
+            }
+            start() {
+                this.state = "recording";
+            }
+            stop() {
+                this.state = "inactive";
+            }
+        }
+        let contextRef;
+        const { context, element } = loadApp({
+            console: { log() {}, warn() {}, error: (...a) => errors.push(a.join(" ")) },
+            stopStreamTracks() {
+                stopStreamCalls++;
+            },
+            setTimeout: () => 1,
+            clearTimeout() {},
+            MediaRecorder: FakeMediaRecorder,
+            Blob: class FakeBlob {
+                arrayBuffer() {
+                    return Promise.resolve(new ArrayBuffer(0));
+                }
+            },
+            navigator: {
+                mediaDevices: {
+                    getUserMedia: () => Promise.resolve({ getTracks: () => [] }),
+                },
+            },
+        });
+        contextRef = context;
+        context.openModal();
+        element("newVoiceName").value = "VoiceMimeTest";
+        await context.handleRecordClick();
+        assert.ok(createdRecorder && typeof createdRecorder.onstop === "function");
+        await createdRecorder.onstop();
+        assert.ok(stopStreamCalls >= 1);
+        assert.equal(
+            errors.filter((e) => e.includes("Error reading voice recording MIME type:")).length,
+            mode === "owned" ? 1 : 0,
+            `onstop recorderMimeType/${mode}: error count`
+        );
+    }
+
+    // 3. abortPendingFunctionCalls(): suppresses stale abort error logs when superseded, still aborts remaining controllers, preserves owned logs.
+    for (const mode of ["nestedAbort", "endSession", "owned"]) {
+        const errors = [];
+        let secondAborted = 0;
+        const { context } = loadApp({
+            console: { log() {}, warn() {}, error: (...a) => errors.push(a.join(" ")) },
+        });
+        context.activeFunctionCalls.add({
+            abort() {
+                if (mode === "nestedAbort") context.abortPendingFunctionCalls("newer");
+                else if (mode === "endSession") context.endSession();
+                throw new Error("abort controller boom");
+            },
+        });
+        context.activeFunctionCalls.add({
+            abort() {
+                secondAborted++;
+            },
+        });
+        context.abortPendingFunctionCalls("old");
+        assert.equal(secondAborted, 1, `abortPendingFunctionCalls/${mode}: remaining detached controller still aborted`);
+        assert.equal(
+            errors.filter((e) => e.includes("Failed to abort pending function call:")).length,
+            mode === "owned" ? 1 : 0,
+            `abortPendingFunctionCalls/${mode}: error count`
+        );
+    }
+
+    // 4. micLevelMeter.onLevel: suppresses stale errors and skips stale style writes on supersession, preserves owned updates/errors.
+    for (const mode of ["endSession", "micAttempt", "reentrantLevel", "owned"]) {
+        const errors = [];
+        let styleWriteCount = 0;
+        let lastTransform = null;
+        let contextRef;
+        const styleObj = {
+            set transform(v) {
+                styleWriteCount++;
+                lastTransform = v;
+                if (mode === "owned") throw new Error("owned transform boom");
+            },
+        };
+        const { context, element } = loadApp({
+            console: { log() {}, warn() {}, error: (...a) => errors.push(a.join(" ")) },
+        });
+        contextRef = context;
+        const micLevelBar = element("micLevelBar");
+        let triggered = false;
+        Object.defineProperty(micLevelBar, "style", {
+            configurable: true,
+            get() {
+                if (!triggered) {
+                    triggered = true;
+                    if (mode === "endSession") {
+                        contextRef.endSession();
+                        throw new Error("superseded style boom");
+                    }
+                    if (mode === "micAttempt") {
+                        contextRef.AppState.micAttempt = (contextRef.AppState.micAttempt || 0) + 1;
+                        return styleObj;
+                    }
+                    if (mode === "reentrantLevel") {
+                        contextRef.AppState.micLevelMeter.onLevel(0);
+                        return styleObj;
+                    }
+                }
+                return styleObj;
+            },
+        });
+        context.initApplicationManagers();
+        context.AppState.micLevelMeter.onLevel(0.75);
+        assert.equal(
+            errors.filter((e) => e.includes("Failed to update microphone level indicator:")).length,
+            mode === "owned" ? 1 : 0,
+            `micLevelMeter.onLevel/${mode}: error count`
+        );
+        if (mode === "micAttempt") {
+            assert.equal(styleWriteCount, 0, "micAttempt supersession skips stale style.transform write");
+        } else if (mode === "reentrantLevel") {
+            assert.equal(lastTransform, "scaleY(0.000)", "re-entrant onLevel(0) is not overwritten by outer 0.75");
+        }
+    }
+});

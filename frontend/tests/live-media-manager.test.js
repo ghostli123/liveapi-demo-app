@@ -57684,3 +57684,132 @@ test("shared teardown/DOM helpers suppress stale logs when superseded and preser
         );
     }
 });
+
+test("readVideoCurrentTime() and readStreamTracksSafe() suppress stale warnings on supersession while preserving owned warnings", async () => {
+    const throwingPred = () => {
+        throw new Error("pred boom");
+    };
+
+    // 1. Direct helper predicate checks.
+    {
+        const warns = [];
+        const ctx = loadScript("live-media-manager.js", ["readVideoCurrentTime", "readStreamTracksSafe"], {
+            console: { log() {}, warn: (...a) => warns.push(a.join(" ")), error() {} },
+        });
+        const badVideo = {
+            get currentTime() {
+                throw new Error("currentTime boom");
+            },
+        };
+        const badStream = {
+            getAudioTracks() {
+                throw new Error("getAudioTracks boom");
+            },
+        };
+        assert.equal(ctx.readVideoCurrentTime(badVideo, () => false), null);
+        assert.equal(ctx.readStreamTracksSafe(badStream, "getAudioTracks", "microphone", () => false).length, 0);
+        assert.equal(warns.length, 0, "false predicate suppresses readVideoCurrentTime and readStreamTracksSafe warnings");
+
+        assert.equal(ctx.readVideoCurrentTime(badVideo, () => true), null);
+        assert.equal(ctx.readVideoCurrentTime(badVideo), null);
+        assert.equal(ctx.readVideoCurrentTime(badVideo, throwingPred), null);
+        assert.equal(ctx.readStreamTracksSafe(badStream, "getAudioTracks", "microphone", () => true).length, 0);
+        assert.equal(ctx.readStreamTracksSafe(badStream, "getAudioTracks", "microphone").length, 0);
+        assert.equal(ctx.readStreamTracksSafe(badStream, "getAudioTracks", "microphone", throwingPred).length, 0);
+        assert.equal(
+            warns.filter((w) => w.includes("Error reading video currentTime:")).length,
+            3,
+            "readVideoCurrentTime logs for true, omitted, and throwing predicates"
+        );
+        assert.equal(
+            warns.filter((w) => w.includes("Ignoring unreadable microphone stream tracks:")).length,
+            3,
+            "readStreamTracksSafe logs for true, omitted, and throwing predicates"
+        );
+    }
+
+    // 2. LiveVideoOutputManager.trimBuffer() & trimBufferIfLarge() thread () => !isSuperseded() into readVideoCurrentTime().
+    for (const method of ["trimBuffer", "trimBufferIfLarge"]) {
+        for (const mode of ["superseded", "owned"]) {
+            const warns = [];
+            let mgr;
+            const videoEl = {
+                get currentTime() {
+                    if (mode === "superseded") mgr.resetPlayer();
+                    throw new Error(`${method} currentTime boom`);
+                },
+            };
+            const ctx = loadScript("live-media-manager.js", ["LiveVideoOutputManager"], {
+                console: { log() {}, warn: (...a) => warns.push(a.join(" ")), error() {} },
+                document: { getElementById: (id) => (id === "video_player" ? videoEl : null) },
+            });
+            mgr = new ctx.LiveVideoOutputManager();
+            const sb = {
+                updating: false,
+                buffered: { length: 1, start: () => 0, end: () => 120 },
+                remove() {},
+            };
+            mgr.sourceBuffer = sb;
+            mgr.mediaSource = { readyState: "open", endOfStream() {} };
+            const trimmed = method === "trimBuffer" ? mgr.trimBuffer(10, sb.buffered, sb) : mgr.trimBufferIfLarge(sb);
+            assert.equal(trimmed, false);
+            assert.equal(
+                warns.filter((w) => w.includes("Error reading video currentTime:")).length,
+                mode === "owned" ? 1 : 0,
+                `${method}/${mode}: currentTime warn count`
+            );
+        }
+    }
+
+    // 3. G3RtcWebRtcManager.initiateSession() threads session/mic/pc ownership into readStreamTracksSafe().
+    for (const mode of ["close", "stopMic", "swapPc", "owned"]) {
+        const warns = [];
+        const ctx = loadScript("live-media-manager.js", ["G3RtcWebRtcManager"], {
+            console: { log() {}, warn: (...a) => warns.push(a.join(" ")), error() {} },
+            randomId: () => "id1",
+            MediaStream: class FakeMediaStream {
+                constructor() {
+                    this.id = "ms1";
+                }
+                addTrack() {}
+            },
+            RTCPeerConnection: class FakePC {
+                constructor() {
+                    this.iceGatheringState = "complete";
+                    this.connectionState = "new";
+                }
+                addTransceiver() {
+                    return { sender: { replaceTrack: () => Promise.resolve() } };
+                }
+                createDataChannel() {
+                    return { close() {} };
+                }
+                createOffer() {
+                    return Promise.resolve({ type: "offer", sdp: "v=0\r\n" });
+                }
+                setLocalDescription() {
+                    return Promise.resolve();
+                }
+                addEventListener() {}
+                removeEventListener() {}
+                close() {}
+            },
+        });
+        const rtc = new ctx.G3RtcWebRtcManager(null);
+        rtc.micStream = {
+            getAudioTracks() {
+                if (mode === "close") rtc.close();
+                else if (mode === "stopMic") rtc.stopMicrophone();
+                else if (mode === "swapPc") rtc.pc = { close() {} };
+                throw new Error(`${mode} getAudioTracks boom`);
+            },
+        };
+        await rtc.initiateSession().catch(() => {});
+        assert.equal(
+            warns.filter((w) => w.includes("Ignoring unreadable microphone stream tracks:")).length,
+            mode === "owned" ? 1 : 0,
+            `initiateSession/${mode}: readStreamTracksSafe warn count`
+        );
+        rtc.close();
+    }
+});

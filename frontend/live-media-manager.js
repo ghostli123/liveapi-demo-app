@@ -447,14 +447,17 @@ function normalizeByteCount(value) {
  * Safely reads `video.currentTime`, returning `null` if the getter throws or
  * produces a non-finite value.
  * @param {HTMLVideoElement} video
+ * @param {(() => boolean) | null} [isStillOwned=null]
  * @returns {number | null}
  */
-function readVideoCurrentTime(video) {
+function readVideoCurrentTime(video, isStillOwned = null) {
     try {
         const currentTime = video.currentTime;
         return typeof currentTime === "number" && Number.isFinite(currentTime) ? currentTime : null;
     } catch (e) {
-        console.warn("Error reading video currentTime:", e);
+        if (isOwnedForLog(isStillOwned)) {
+            console.warn("Error reading video currentTime:", e);
+        }
         return null;
     }
 }
@@ -2471,20 +2474,23 @@ function readStreamTracks(stream, methodName) {
 }
 
 /**
- * Best-effort wrapper around `readStreamTracks()` for optional track reads
+ * Reads stream tracks for non-fatal, best-effort inspection during setup
  * (such as re-attaching an existing microphone stream during WebRTC offer
  * creation), returning `[]` if the stream is missing, malformed, or throws.
  * @param {MediaStream | null | undefined} stream
  * @param {"getAudioTracks" | "getVideoTracks"} methodName
  * @param {string} label
+ * @param {(() => boolean) | null} [isStillOwned=null]
  * @returns {MediaStreamTrack[]}
  */
-function readStreamTracksSafe(stream, methodName, label) {
+function readStreamTracksSafe(stream, methodName, label, isStillOwned = null) {
     if (!stream) return [];
     try {
         return readStreamTracks(stream, methodName);
     } catch (error) {
-        console.warn(`Ignoring unreadable ${label} stream tracks:`, error);
+        if (isOwnedForLog(isStillOwned)) {
+            console.warn(`Ignoring unreadable ${label} stream tracks:`, error);
+        }
         return [];
     }
 }
@@ -7391,7 +7397,7 @@ class LiveVideoOutputManager {
         if (isSuperseded()) return false;
         const bufferStart = start.call(buffered, 0);
         if (isSuperseded()) return false;
-        const currentTime = readVideoCurrentTime(video);
+        const currentTime = readVideoCurrentTime(video, () => !isSuperseded());
         if (isSuperseded() || currentTime === null) return false;
         const removeEnd = currentTime - keepSeconds;
         const removeBufferRange = this._removeBufferRange;
@@ -7635,7 +7641,7 @@ class LiveVideoOutputManager {
         if (isSuperseded()) return false;
         const bufferStart = start.call(buffered, 0);
         if (isSuperseded()) return false;
-        const currentTime = readVideoCurrentTime(video);
+        const currentTime = readVideoCurrentTime(video, () => !isSuperseded());
         if (
             isSuperseded() ||
             !Number.isFinite(bufferStart) ||
@@ -8517,7 +8523,17 @@ class G3RtcWebRtcManager {
                 (g3RtcMicStartCounts.get(this) || 0) !== micStartCount;
             const micStream = this.micStream;
             ensureOpen();
-            const micTracks = readStreamTracksSafe(micStream, "getAudioTracks", "microphone");
+            const micTracks = readStreamTracksSafe(
+                micStream,
+                "getAudioTracks",
+                "microphone",
+                () =>
+                    !isSuperseded() &&
+                    !isMicChanged() &&
+                    readTeardownField(() => this.pc) === pc &&
+                    !isSuperseded() &&
+                    !isMicChanged()
+            );
             ensureOpen();
             const micTrack = micTracks.find((track) => readTrackReadyState(track) === "live") || null;
             ensureOpen();
