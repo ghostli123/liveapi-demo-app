@@ -3583,12 +3583,14 @@ class LiveAudioInputManager {
             }
             // A worklet that throws is stopped by the browser and sends nothing
             // more, with the mic still on.
+            const isProcessorOwned = () =>
+                !isDisconnected() && readTeardownField(() => this.processor) === processor && !isDisconnected();
             processor.onprocessorerror = (event) => {
-                if (isDisconnected() || readTeardownField(() => this.processor) !== processor || isDisconnected()) {
+                if (!isProcessorOwned()) {
                     return;
                 }
                 console.error("The microphone's audio processor stopped:", event);
-                invokeMediaCallbackIf(this, "onMicrophoneFailed", () => !isDisconnected());
+                invokeMediaCallbackIf(this, "onMicrophoneFailed", isProcessorOwned);
             };
             if (isDisconnected()) {
                 releaseIfStillOwned();
@@ -3605,7 +3607,7 @@ class LiveAudioInputManager {
                 return;
             }
             processorPort.onmessage = (event) => {
-                if (isDisconnected() || readTeardownField(() => this.processor) !== processor || isDisconnected()) {
+                if (!isProcessorOwned()) {
                     return;
                 }
                 let samples;
@@ -3613,55 +3615,55 @@ class LiveAudioInputManager {
                 let pcmData;
                 try {
                     samples = event && event.data;
-                    if (isDisconnected() || !samples || typeof samples !== "object") return;
+                    if (!isProcessorOwned() || !samples || typeof samples !== "object") return;
                     length = samples.length;
-                    if (isDisconnected() || !Number.isFinite(length) || length <= 0) return;
+                    if (!isProcessorOwned() || !Number.isFinite(length) || length <= 0) return;
                     pcmData = this.pcmData;
-                    if (isDisconnected()) return;
+                    if (!isProcessorOwned()) return;
                     const pcmLen = isArrayValue(pcmData) ? readArrayLength(pcmData) : null;
-                    if (isDisconnected()) return;
+                    if (!isProcessorOwned()) return;
                     if (pcmLen === null) {
                         pcmData = [];
                         this.pcmData = pcmData;
-                        if (isDisconnected()) return;
+                        if (!isProcessorOwned()) return;
                     }
                     for (let i = 0; i < length; i++) {
                         const sample = samples[i];
-                        if (isDisconnected()) return;
+                        if (!isProcessorOwned()) return;
                         try {
                             const push = pcmData.push;
-                            if (isDisconnected()) return;
+                            if (!isProcessorOwned()) return;
                             push.call(pcmData, sample);
                         } catch {
-                            if (isDisconnected()) return;
+                            if (!isProcessorOwned()) return;
                             const priorLen = readArrayLength(pcmData);
-                            if (isDisconnected()) return;
+                            if (!isProcessorOwned()) return;
                             pcmData = priorLen === null ? [sample] : [...copyArrayItems(pcmData, priorLen), sample];
-                            if (isDisconnected()) return;
+                            if (!isProcessorOwned()) return;
                             this.pcmData = pcmData;
                         }
-                        if (isDisconnected()) return;
+                        if (!isProcessorOwned()) return;
                     }
                 } catch (error) {
-                    if (isDisconnected()) return;
+                    if (!isProcessorOwned()) return;
                     console.warn("Ignoring unreadable microphone audio chunk:", error);
                     return;
                 }
-                if (isDisconnected()) return;
+                if (!isProcessorOwned()) return;
                 try {
                     const bufferedLength = readArrayLength(pcmData);
-                    if (isDisconnected()) return;
+                    if (!isProcessorOwned()) return;
                     if (bufferedLength === null) {
                         this.pcmData = [];
                         return;
                     }
                     if (bufferedLength >= maxBufferedSamples) {
                         const recordChunk = this.recordChunk;
-                        if (isDisconnected()) return;
+                        if (!isProcessorOwned()) return;
                         recordChunk.call(this);
                     }
                 } catch (error) {
-                    if (isDisconnected()) return;
+                    if (!isProcessorOwned()) return;
                     console.error("Error sending buffered microphone audio chunk:", error);
                 }
             };
@@ -3688,8 +3690,10 @@ class LiveAudioInputManager {
             }
 
             onTrackEnded(audioTracks, () => {
-                if (!isDisconnected() && readTeardownField(() => this.stream) === stream && !isDisconnected()) {
-                    invokeMediaCallbackIf(this, "onMicrophoneEnded", () => !isDisconnected());
+                const isStreamOwned = () =>
+                    !isDisconnected() && readTeardownField(() => this.stream) === stream && !isDisconnected();
+                if (isStreamOwned()) {
+                    invokeMediaCallbackIf(this, "onMicrophoneEnded", isStreamOwned);
                 }
             });
 
@@ -7028,35 +7032,40 @@ class LiveVideoOutputManager {
                 const isWaitingSuperseded = trackVideoOutputLifecycle(this);
                 // Ignore WebRTC streams (attached via srcObject) and failed MSE playback
                 // so #recommended-video-bitrate (WebSocket-only) is not overwritten.
-                if (readTeardownField(() => this.playbackFailed) || isWaitingSuperseded()) return;
-                if (readTeardownField(() => video.srcObject) || isWaitingSuperseded()) return;
+                const isWaitingActive = () =>
+                    !isWaitingSuperseded() &&
+                    !readTeardownField(() => this.playbackFailed) &&
+                    !isWaitingSuperseded() &&
+                    !readTeardownField(() => video.srcObject) &&
+                    !isWaitingSuperseded();
+                if (!isWaitingActive()) return;
                 let rawDownloadKBps = 0;
-                const downloadSpeedElement = getDocumentElementById('download-speed', () => !isWaitingSuperseded());
-                if (isWaitingSuperseded()) return;
+                const downloadSpeedElement = getDocumentElementById('download-speed', isWaitingActive);
+                if (!isWaitingActive()) return;
                 if (downloadSpeedElement) {
                     try {
                         rawDownloadKBps = Number(downloadSpeedElement.textContent);
                     } catch (e) {
-                        if (!isWaitingSuperseded()) {
+                        if (isWaitingActive()) {
                             console.warn("waiting download-speed read warning:", e);
                         }
                     }
                 }
-                if (isWaitingSuperseded()) return;
+                if (!isWaitingActive()) return;
                 const downloadKBps =
                     Number.isFinite(rawDownloadKBps) && rawDownloadKBps > 0 ? rawDownloadKBps : 0;
                 const rawBitrate = downloadKBps * 1024 * 8 * 0.5;
                 const bitrate = Number.isFinite(rawBitrate) ? rawBitrate : 0;
                 const recommendedBitrateElement = getDocumentElementById(
                     'recommended-video-bitrate',
-                    () => !isWaitingSuperseded()
+                    isWaitingActive
                 );
-                if (isWaitingSuperseded()) return;
+                if (!isWaitingActive()) return;
                 if (recommendedBitrateElement) {
                     try {
                         recommendedBitrateElement.textContent = bitrate.toFixed(2);
                     } catch (e) {
-                        if (!isWaitingSuperseded()) {
+                        if (isWaitingActive()) {
                             console.warn("waiting bitrate element warning:", e);
                         }
                     }
@@ -7067,18 +7076,23 @@ class LiveVideoOutputManager {
                 const isPlayingSuperseded = trackVideoOutputLifecycle(this);
                 // Ignore WebRTC streams (attached via srcObject) and failed MSE playback
                 // so #recommended-video-bitrate (WebSocket-only) is not overwritten.
-                if (readTeardownField(() => this.playbackFailed) || isPlayingSuperseded()) return;
-                if (readTeardownField(() => video.srcObject) || isPlayingSuperseded()) return;
+                const isPlayingActive = () =>
+                    !isPlayingSuperseded() &&
+                    !readTeardownField(() => this.playbackFailed) &&
+                    !isPlayingSuperseded() &&
+                    !readTeardownField(() => video.srcObject) &&
+                    !isPlayingSuperseded();
+                if (!isPlayingActive()) return;
                 const recommendedBitrateElement = getDocumentElementById(
                     'recommended-video-bitrate',
-                    () => !isPlayingSuperseded()
+                    isPlayingActive
                 );
-                if (isPlayingSuperseded()) return;
+                if (!isPlayingActive()) return;
                 if (recommendedBitrateElement) {
                     try {
                         recommendedBitrateElement.textContent = "0";
                     } catch (e) {
-                        if (!isPlayingSuperseded()) {
+                        if (isPlayingActive()) {
                             console.warn("playing bitrate element warning:", e);
                         }
                     }
@@ -7089,20 +7103,26 @@ class LiveVideoOutputManager {
             // stream; jump to the live edge instead of playing stale video.
             addVideoListener('play', () => {
                 const isPlaySuperseded = trackVideoOutputLifecycle(this);
+                const isPlayActive = () =>
+                    !isPlaySuperseded() &&
+                    !this.playbackFailed &&
+                    !isPlaySuperseded() &&
+                    !video.srcObject &&
+                    !isPlaySuperseded();
                 try {
-                    if (this.playbackFailed || isPlaySuperseded()) return;
+                    if (!isPlayActive()) return;
                     const sourceBuffer = this.sourceBuffer;
-                    if (!sourceBuffer || isPlaySuperseded() || video.srcObject || isPlaySuperseded()) return;
+                    if (!sourceBuffer || !isPlayActive()) return;
                     const buffered = sourceBuffer.buffered;
-                    if (!buffered || isPlaySuperseded()) return;
+                    if (!buffered || !isPlayActive()) return;
                     const bufferedLength = buffered.length;
-                    if (isPlaySuperseded() || !Number.isInteger(bufferedLength) || bufferedLength <= 0) return;
+                    if (!isPlayActive() || !Number.isInteger(bufferedLength) || bufferedLength <= 0) return;
                     const bufferedEnd = buffered.end;
-                    if (isPlaySuperseded()) return;
+                    if (!isPlayActive()) return;
                     const liveEdge = bufferedEnd.call(buffered, bufferedLength - 1);
-                    if (isPlaySuperseded() || !Number.isFinite(liveEdge)) return;
+                    if (!isPlayActive() || !Number.isFinite(liveEdge)) return;
                     const currentTime = video.currentTime;
-                    if (!isPlaySuperseded() && liveEdge - currentTime > VIDEO_MAX_LAG_S) {
+                    if (isPlayActive() && liveEdge - currentTime > VIDEO_MAX_LAG_S) {
                         video.currentTime = liveEdge - 0.3;
                     }
                 } catch {

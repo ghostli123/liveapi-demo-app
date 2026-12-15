@@ -58510,3 +58510,362 @@ test("playVideoElement, initMediaSource clearMatchingVideoSrc, and _resumeAudioC
         process.off("unhandledRejection", onUnhandled);
     }
 });
+
+test("LiveAudioInputManager processor/stream callbacks and LiveVideoOutputManager.attachVideoListeners() guard mid-callback swaps", async () => {
+    const unhandled = [];
+    const onUnhandled = (reason) => unhandled.push(reason);
+    process.on("unhandledRejection", onUnhandled);
+    try {
+        const makeAudioInputHarness = () => {
+            const errors = [];
+            const warns = [];
+            let createdProcessor = null;
+            const track = fakeTrack();
+            const ctx = loadScript("live-media-manager.js", ["LiveAudioInputManager"], {
+                console: {
+                    log() {},
+                    warn: (...a) => warns.push(a.join(" ")),
+                    error: (...a) => errors.push(a.join(" ")),
+                },
+                setInterval: () => 1,
+                clearInterval() {},
+                navigator: {
+                    mediaDevices: {
+                        getUserMedia: () => Promise.resolve({ getTracks: () => [track], getAudioTracks: () => [track] }),
+                    },
+                },
+                AudioContext: class {
+                    constructor() {
+                        this.state = "running";
+                        this.audioWorklet = { addModule: () => Promise.resolve() };
+                    }
+                    createMediaStreamSource() {
+                        return { connect() {} };
+                    }
+                    close() {}
+                },
+                AudioWorkletNode: class {
+                    constructor() {
+                        this.port = { onmessage: null };
+                        createdProcessor = this;
+                    }
+                    disconnect() {}
+                },
+            });
+            return {
+                LiveAudioInputManager: ctx.LiveAudioInputManager,
+                getProcessor: () => createdProcessor,
+                track,
+                errors,
+                warns,
+            };
+        };
+
+        // 1. LiveAudioInputManager processor.onprocessorerror: swapping this.processor inside the
+        //    onMicrophoneFailed getter (returning or throwing) or returning a rejected promise after
+        //    swapping this.processor suppresses stale invocation and logs; owned errors still report.
+        for (const mode of ["getterSwap", "getterSwapThrow", "asyncRejectAfterSwap", "owned"]) {
+            const h = makeAudioInputHarness();
+            const mgr = new h.LiveAudioInputManager();
+            await mgr.connectMicrophone();
+            let failedCalls = 0;
+            if (mode === "getterSwap" || mode === "getterSwapThrow") {
+                Object.defineProperty(mgr, "onMicrophoneFailed", {
+                    configurable: true,
+                    get() {
+                        mgr.processor = { port: {}, disconnect() {} };
+                        if (mode === "getterSwapThrow") throw new Error("stale getter boom");
+                        return () => {
+                            failedCalls++;
+                        };
+                    },
+                });
+            } else if (mode === "asyncRejectAfterSwap") {
+                mgr.onMicrophoneFailed = () => {
+                    failedCalls++;
+                    mgr.processor = { port: {}, disconnect() {} };
+                    return Promise.reject(new Error("stale async fail"));
+                };
+            } else {
+                mgr.onMicrophoneFailed = () => {
+                    failedCalls++;
+                };
+            }
+            h.getProcessor().onprocessorerror({ message: "boom" });
+            await new Promise((r) => setTimeout(r, 10));
+            assert.equal(
+                failedCalls,
+                mode === "owned" || mode === "asyncRejectAfterSwap" ? 1 : 0,
+                `onprocessorerror/${mode}: failedCalls`
+            );
+            assert.equal(
+                h.errors.filter((m) => m.includes("Error in onMicrophoneFailed")).length,
+                0,
+                `onprocessorerror/${mode}: no stale onMicrophoneFailed error log`
+            );
+            mgr.disconnectMicrophone();
+        }
+
+        // 2. LiveAudioInputManager processorPort.onmessage: swapping this.processor inside event.data,
+        //    samples.length, samples[i], pcmData.push, or this.recordChunk (including throwing getters)
+        //    stops buffering, skips recordChunk(), and suppresses stale warn/error logs; owned chunks flush.
+        for (const mode of [
+            "eventDataSwap",
+            "eventDataSwapThrow",
+            "lengthSwap",
+            "elementSwap",
+            "pushSwap",
+            "recordChunkSwap",
+            "recordChunkSwapThrow",
+            "owned",
+        ]) {
+            const h = makeAudioInputHarness();
+            const mgr = new h.LiveAudioInputManager();
+            mgr.intervalMs = 20; // maxBufferedSamples = 640
+            await mgr.connectMicrophone();
+            mgr.pcmData = mode === "recordChunkSwap" || mode === "recordChunkSwapThrow" || mode === "owned"
+                ? new Array(639).fill(1)
+                : [];
+            let recordCalls = 0;
+            if (mode === "recordChunkSwap" || mode === "recordChunkSwapThrow") {
+                Object.defineProperty(mgr, "recordChunk", {
+                    configurable: true,
+                    get() {
+                        mgr.processor = { port: {}, disconnect() {} };
+                        if (mode === "recordChunkSwapThrow") throw new Error("stale recordChunk getter boom");
+                        return () => {
+                            recordCalls++;
+                        };
+                    },
+                });
+            } else {
+                mgr.recordChunk = () => {
+                    recordCalls++;
+                };
+            }
+            if (mode === "pushSwap") {
+                Object.defineProperty(mgr.pcmData, "push", {
+                    configurable: true,
+                    get() {
+                        mgr.processor = { port: {}, disconnect() {} };
+                        return Array.prototype.push;
+                    },
+                });
+            }
+
+            let evt;
+            if (mode === "eventDataSwap" || mode === "eventDataSwapThrow") {
+                evt = {
+                    get data() {
+                        mgr.processor = { port: {}, disconnect() {} };
+                        if (mode === "eventDataSwapThrow") throw new Error("stale data getter boom");
+                        return [100, 200];
+                    },
+                };
+            } else if (mode === "lengthSwap") {
+                evt = {
+                    data: {
+                        get length() {
+                            mgr.processor = { port: {}, disconnect() {} };
+                            return 2;
+                        },
+                        0: 100,
+                        1: 200,
+                    },
+                };
+            } else if (mode === "elementSwap") {
+                evt = {
+                    data: {
+                        length: 2,
+                        get 0() {
+                            mgr.processor = { port: {}, disconnect() {} };
+                            return 100;
+                        },
+                        1: 200,
+                    },
+                };
+            } else {
+                evt = { data: [100, 200] };
+            }
+
+            h.getProcessor().port.onmessage(evt);
+            if (mode === "owned") {
+                assert.equal(mgr.pcmData.length, 641, "onmessage/owned: appended samples");
+                assert.equal(recordCalls, 1, "onmessage/owned: flushed via recordChunk");
+            } else if (mode === "recordChunkSwap" || mode === "recordChunkSwapThrow") {
+                assert.equal(recordCalls, 0, `onmessage/${mode}: stale recordChunk skipped`);
+            } else {
+                assert.equal(mgr.pcmData.length, 0, `onmessage/${mode}: no stale samples buffered`);
+                assert.equal(recordCalls, 0, `onmessage/${mode}: no stale recordChunk`);
+            }
+            assert.deepEqual(h.warns, [], `onmessage/${mode}: no stale warnings`);
+            assert.deepEqual(h.errors, [], `onmessage/${mode}: no stale errors`);
+            mgr.disconnectMicrophone();
+        }
+
+        // 3. LiveAudioInputManager onTrackEnded: swapping this.stream inside onMicrophoneEnded getter
+        //    (normal or throwing) suppresses stale callback and error log; owned track end still fires.
+        for (const mode of ["getterSwap", "getterSwapThrow", "owned"]) {
+            const h = makeAudioInputHarness();
+            const mgr = new h.LiveAudioInputManager();
+            await mgr.connectMicrophone();
+            let endedCalls = 0;
+            if (mode === "owned") {
+                mgr.onMicrophoneEnded = () => {
+                    endedCalls++;
+                };
+            } else {
+                Object.defineProperty(mgr, "onMicrophoneEnded", {
+                    configurable: true,
+                    get() {
+                        mgr.stream = { getTracks: () => [], getAudioTracks: () => [] };
+                        if (mode === "getterSwapThrow") throw new Error("stale ended getter boom");
+                        return () => {
+                            endedCalls++;
+                        };
+                    },
+                });
+            }
+            h.track.end();
+            assert.equal(endedCalls, mode === "owned" ? 1 : 0, `onTrackEnded/${mode}: endedCalls`);
+            assert.deepEqual(h.errors, [], `onTrackEnded/${mode}: no stale error logs`);
+            mgr.disconnectMicrophone();
+        }
+
+        // 4. LiveVideoOutputManager.attachVideoListeners() 'waiting' and 'playing' listeners:
+        //    attaching video.srcObject or flipping playbackFailed inside DOM lookups or reads
+        //    (normal or throwing) preserves #recommended-video-bitrate and suppresses stale warnings;
+        //    owned MSE events still update #recommended-video-bitrate.
+        for (const [eventType, swapAt, swapKind, throwInHook] of [
+            ["waiting", "downloadEl", "srcObject", false],
+            ["waiting", "downloadEl", "srcObject", true],
+            ["waiting", "downloadText", "srcObject", false],
+            ["waiting", "downloadText", "srcObject", true],
+            ["waiting", "bitrateEl", "srcObject", false],
+            ["waiting", "bitrateEl", "playbackFailed", false],
+            ["waiting", "bitrateEl", "srcObject", true],
+            ["playing", "bitrateEl", "srcObject", false],
+            ["playing", "bitrateEl", "playbackFailed", false],
+            ["playing", "bitrateEl", "srcObject", true],
+            ["waiting", "none", "none", false],
+            ["playing", "none", "none", false],
+        ]) {
+            const warns = [];
+            const listeners = {};
+            const videoEl = {
+                srcObject: null,
+                addEventListener(type, fn) {
+                    listeners[type] = fn;
+                },
+            };
+            const bitrateEl = { textContent: "keep" };
+            let mgr;
+            const applySwap = () => {
+                if (swapKind === "srcObject") videoEl.srcObject = { id: "webrtc-stream" };
+                if (swapKind === "playbackFailed") mgr.playbackFailed = true;
+            };
+            const downloadEl = {
+                get textContent() {
+                    if (swapAt === "downloadText") {
+                        applySwap();
+                        if (throwInHook) throw new Error("download text boom");
+                    }
+                    return "10";
+                },
+            };
+            const ctx = loadScript("live-media-manager.js", ["LiveVideoOutputManager"], {
+                console: { log() {}, warn: (...a) => warns.push(a.join(" ")), error() {} },
+                document: {
+                    getElementById(id) {
+                        if (id === "download-speed") {
+                            if (swapAt === "downloadEl") {
+                                applySwap();
+                                if (throwInHook) throw new Error("download lookup boom");
+                            }
+                            return downloadEl;
+                        }
+                        if (id === "recommended-video-bitrate") {
+                            if (swapAt === "bitrateEl") {
+                                applySwap();
+                                if (throwInHook) throw new Error("bitrate lookup boom");
+                            }
+                            return bitrateEl;
+                        }
+                        return null;
+                    },
+                },
+            });
+            mgr = new ctx.LiveVideoOutputManager();
+            mgr.attachVideoListeners(videoEl);
+            listeners[eventType]();
+            const label = `${eventType}/${swapAt}/${swapKind}/throw=${throwInHook}`;
+            if (swapAt === "none") {
+                assert.equal(
+                    bitrateEl.textContent,
+                    eventType === "playing" ? "0" : (10 * 1024 * 8 * 0.5).toFixed(2),
+                    `${label}: owned update applied`
+                );
+            } else {
+                assert.equal(bitrateEl.textContent, "keep", `${label}: #recommended-video-bitrate preserved`);
+            }
+            assert.deepEqual(warns, [], `${label}: no stale warnings`);
+        }
+
+        // 5. LiveVideoOutputManager.attachVideoListeners() 'play' listener: attaching video.srcObject
+        //    or flipping playbackFailed mid-listener skips live-edge seek; owned MSE play still seeks.
+        for (const [swapAt, swapKind] of [
+            ["buffered", "srcObject"],
+            ["end", "srcObject"],
+            ["currentTime", "srcObject"],
+            ["currentTime", "playbackFailed"],
+            ["none", "none"],
+        ]) {
+            const listeners = {};
+            let currentTime = 0;
+            let mgr;
+            const videoEl = {
+                srcObject: null,
+                get currentTime() {
+                    if (swapAt === "currentTime") {
+                        if (swapKind === "srcObject") videoEl.srcObject = { id: "webrtc-stream" };
+                        if (swapKind === "playbackFailed") mgr.playbackFailed = true;
+                    }
+                    return currentTime;
+                },
+                set currentTime(v) {
+                    currentTime = v;
+                },
+                addEventListener(type, fn) {
+                    listeners[type] = fn;
+                },
+            };
+            const ctx = loadScript("live-media-manager.js", ["LiveVideoOutputManager"], {
+                console: { log() {}, warn() {}, error() {} },
+            });
+            mgr = new ctx.LiveVideoOutputManager();
+            mgr.sourceBuffer = {
+                get buffered() {
+                    if (swapAt === "buffered") videoEl.srcObject = { id: "webrtc-stream" };
+                    return {
+                        length: 1,
+                        end() {
+                            if (swapAt === "end") videoEl.srcObject = { id: "webrtc-stream" };
+                            return 10;
+                        },
+                    };
+                },
+            };
+            mgr.attachVideoListeners(videoEl);
+            listeners.play();
+            assert.equal(
+                currentTime,
+                swapAt === "none" ? 9.7 : 0,
+                `play/${swapAt}/${swapKind}: currentTime`
+            );
+        }
+
+        assert.deepEqual(unhandled, [], "zero unhandled rejections across swap-guard tests");
+    } finally {
+        process.off("unhandledRejection", onUnhandled);
+    }
+});
