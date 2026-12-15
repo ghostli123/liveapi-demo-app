@@ -58869,3 +58869,177 @@ test("LiveAudioInputManager processor/stream callbacks and LiveVideoOutputManage
         process.off("unhandledRejection", onUnhandled);
     }
 });
+
+test("LiveVideoOutputManager.resetPlayer() gates clearMatchingVideoSrc() and #video_player lookup on isPlayerReplaced()", () => {
+    // 1. Re-entrant resetPlayer() inside hideAvatarFrame() skips redundant #video_player lookup
+    //    and clearMatchingVideoSrc() in the outer call while still revoking the outer objectUrl.
+    {
+        const warns = [];
+        const revoked = [];
+        let videoLookups = 0;
+        let removeCalls = 0;
+        let mgr;
+        let reentered = false;
+        const videoEl = {
+            style: { display: "" },
+            getAttribute: () => "blob:outer",
+            pause() {
+                throw new Error("stale pause boom");
+            },
+            removeAttribute() {
+                removeCalls++;
+            },
+            load() {},
+        };
+        const ctx = loadScript("live-media-manager.js", ["LiveVideoOutputManager"], {
+            console: { log() {}, warn: (...a) => warns.push(a.join(" ")), error() {} },
+            document: {
+                getElementById(id) {
+                    if (id === "video_player") {
+                        videoLookups++;
+                        return videoEl;
+                    }
+                    return null;
+                },
+            },
+            URL: { revokeObjectURL: (u) => revoked.push(u) },
+        });
+        mgr = new ctx.LiveVideoOutputManager();
+        mgr.hideAvatarFrame = () => {
+            if (!reentered) {
+                reentered = true;
+                mgr.resetPlayer();
+            }
+        };
+        mgr.objectUrl = "blob:outer";
+        mgr.resetPlayer();
+        // Only the inner resetPlayer() (whose objectUrl was already null) looked up #video_player.
+        assert.equal(videoLookups, 1, "hideAvatarFrame re-entrant resetPlayer: outer skips redundant lookup");
+        assert.equal(removeCalls, 0, "hideAvatarFrame re-entrant resetPlayer: outer does not call removeAttribute");
+        assert.deepEqual(warns, [], "hideAvatarFrame re-entrant resetPlayer: zero stale warnings");
+        assert.deepEqual(revoked, ["blob:outer"], "hideAvatarFrame re-entrant resetPlayer: still revokes outer URL");
+    }
+
+    // 2. Re-entrant resetPlayer() inside video.getAttribute("src"), pause(), removeAttribute(),
+    //    or load() halts outer clearMatchingVideoSrc() with zero stale warnings or trailing DOM mutations.
+    for (const step of ["getAttribute", "pause", "removeAttribute", "load"]) {
+        const warns = [];
+        const revoked = [];
+        const calls = [];
+        let mgr;
+        let reentered = false;
+        const videoEl = {
+            style: { display: "" },
+            getAttribute(attr) {
+                calls.push(`getAttribute:${attr}`);
+                if (step === "getAttribute" && !reentered) {
+                    reentered = true;
+                    mgr.resetPlayer();
+                }
+                return "blob:old";
+            },
+            pause() {
+                calls.push("pause");
+                if (step === "pause" && !reentered) {
+                    reentered = true;
+                    mgr.resetPlayer();
+                    throw new Error("stale pause boom");
+                }
+                if (step === "getAttribute") throw new Error("stale pause after getAttribute");
+            },
+            removeAttribute(attr) {
+                calls.push(`removeAttribute:${attr}`);
+                if (step === "removeAttribute" && !reentered) {
+                    reentered = true;
+                    mgr.resetPlayer();
+                    throw new Error("stale removeAttribute boom");
+                }
+            },
+            load() {
+                calls.push("load");
+                if (step === "load" && !reentered) {
+                    reentered = true;
+                    mgr.resetPlayer();
+                    throw new Error("stale load boom");
+                }
+            },
+        };
+        const ctx = loadScript("live-media-manager.js", ["LiveVideoOutputManager"], {
+            console: { log() {}, warn: (...a) => warns.push(a.join(" ")), error() {} },
+            document: { getElementById: (id) => (id === "video_player" ? videoEl : null) },
+            URL: { revokeObjectURL: (u) => revoked.push(u) },
+        });
+        mgr = new ctx.LiveVideoOutputManager();
+        mgr.objectUrl = "blob:old";
+        mgr.resetPlayer();
+        assert.equal(reentered, true, `resetPlayer/${step}: reentered`);
+        assert.deepEqual(warns, [], `resetPlayer/${step}: suppresses stale warnings`);
+        assert.deepEqual(revoked, ["blob:old"], `resetPlayer/${step}: still revokes objectUrl`);
+        if (step === "getAttribute") {
+            assert.deepEqual(calls, ["getAttribute:src"], "resetPlayer/getAttribute: stops before pause/remove/load");
+        } else if (step === "pause") {
+            assert.deepEqual(calls, ["getAttribute:src", "pause"], "resetPlayer/pause: stops before remove/load");
+        } else if (step === "removeAttribute") {
+            assert.deepEqual(
+                calls,
+                ["getAttribute:src", "pause", "removeAttribute:src"],
+                "resetPlayer/removeAttribute: stops before load"
+            );
+        } else {
+            assert.deepEqual(
+                calls,
+                ["getAttribute:src", "pause", "removeAttribute:src", "load"],
+                "resetPlayer/load: invokes load once and suppresses stale warning"
+            );
+        }
+    }
+
+    // 3. Positive controls:
+    //    (a) re-entrant image frame via playVideoChunk() inside hideAvatarFrame() (frame replaced,
+    //        player NOT replaced) still clears matching video src without resetting video.style.display;
+    //    (b) owned resetPlayer() clears video src and still logs owned pause warning.
+    {
+        const warns = [];
+        const revoked = [];
+        let removeCalls = 0;
+        let loadCalls = 0;
+        let mgr;
+        const imgEl = { style: { display: "none" }, src: "" };
+        const videoEl = {
+            style: { display: "block" },
+            getAttribute: () => "blob:frame-only",
+            pause() {
+                throw new Error("owned pause boom");
+            },
+            removeAttribute() {
+                removeCalls++;
+            },
+            load() {
+                loadCalls++;
+            },
+        };
+        const ctx = loadScript("live-media-manager.js", ["LiveVideoOutputManager"], {
+            console: { log() {}, warn: (...a) => warns.push(a.join(" ")), error() {} },
+            document: {
+                getElementById(id) {
+                    if (id === "video_player") return videoEl;
+                    if (id === "avatar_frame_img") return imgEl;
+                    return null;
+                },
+            },
+            URL: { revokeObjectURL: (u) => revoked.push(u) },
+        });
+        mgr = new ctx.LiveVideoOutputManager();
+        mgr.hideAvatarFrame = () => {
+            mgr.playVideoChunk("AA==", "image/jpeg");
+        };
+        mgr.objectUrl = "blob:frame-only";
+        mgr.resetPlayer();
+        assert.equal(videoEl.style.display, "none", "image frame control: preserves display:none");
+        assert.equal(imgEl.style.display, "block", "image frame control: keeps replacement frame visible");
+        assert.equal(removeCalls, 1, "image frame control: still clears matching video src");
+        assert.equal(loadCalls, 1, "image frame control: still calls video.load()");
+        assert.equal(warns.length, 1, "image frame control: owned pause warning still logged");
+        assert.deepEqual(revoked, ["blob:frame-only"], "image frame control: revokes objectUrl");
+    }
+});

@@ -31692,3 +31692,198 @@ test("abandonSession() and postWithRetry() gate stale warnings on lifecycle owne
         }
     }
 });
+
+test("setupFuncDeclarationToService() and initBackendService() guard mutating error.cancelled logs and preserve wrapped cancelled flag", async () => {
+    // 1. setupFuncDeclarationToService(): mutating error.cancelled getter that disconnects or aborts
+    //    suppresses stale error log; owned error (including throwing cancelled getter) still logs once.
+    for (const mode of ["disconnect", "abort", "owned", "owned-throwing-cancelled"]) {
+        const errors = [];
+        const ctx = loadScript("gemini-live-api.js", ["GeminiLiveAPI", "Error"], {
+            console: { log() {}, warn() {}, error: (...args) => errors.push(args.join(" ")) },
+            setTimeout: () => 1,
+            clearTimeout() {},
+        });
+        const api = new ctx.GeminiLiveAPI("ws://x/ws", "/api/control", "/api/post_endpoint");
+        api.functionCallDefinition = [{ name: "f1" }];
+        const ac = new AbortController();
+        const rawErr = {
+            get cancelled() {
+                if (mode === "disconnect") api.disconnect();
+                else if (mode === "abort") ac.abort();
+                else if (mode === "owned-throwing-cancelled") throw new Error("cancelled getter boom");
+                return false;
+            },
+            message: `fc post boom (${mode})`,
+        };
+        api.sendPostRequest = async () => {
+            throw rawErr;
+        };
+        let thrown = null;
+        await api.setupFuncDeclarationToService("s1", ac.signal).catch((e) => {
+            thrown = e;
+        });
+        assert.ok(thrown instanceof ctx.Error, `setupFc/${mode}: threw Error`);
+        assert.match(thrown.message, new RegExp(`fc post boom \\(${mode}\\)`));
+        assert.equal(thrown.cause, rawErr, `setupFc/${mode}: preserves cause`);
+        assert.equal(Boolean(thrown.cancelled), false, `setupFc/${mode}: non-cancelled error stays non-cancelled`);
+        assert.equal(
+            errors.filter((line) => line.includes("Error in setupFuncDeclarationToService:")).length,
+            mode.startsWith("owned") ? 1 : 0,
+            `setupFc/${mode}: error log count`
+        );
+    }
+
+    // 2. setupFuncDeclarationToService(): superseding frUrl/sendPostRequest getters or cancelled
+    //    sendPostRequest rejection preserve cancelled: true and cause on the wrapped Error.
+    for (const mode of ["frUrl-disconnect", "frUrl-abort", "sendPost-disconnect", "sendPost-cancelled"]) {
+        const errors = [];
+        let postCalls = 0;
+        const ctx = loadScript("gemini-live-api.js", ["GeminiLiveAPI", "Error"], {
+            console: { log() {}, warn() {}, error: (...args) => errors.push(args.join(" ")) },
+            setTimeout: () => 1,
+            clearTimeout() {},
+        });
+        const api = new ctx.GeminiLiveAPI("ws://x/ws", "/api/control", "/api/post_endpoint");
+        api.functionCallDefinition = [{ name: "f1" }];
+        const ac = new AbortController();
+        const cancelledCause = Object.assign(new ctx.Error("cancelled"), { cancelled: true });
+        api.sendPostRequest = async () => {
+            postCalls++;
+            throw cancelledCause;
+        };
+        if (mode === "frUrl-disconnect" || mode === "frUrl-abort") {
+            Object.defineProperty(api, "frUrl", {
+                configurable: true,
+                get() {
+                    if (mode === "frUrl-disconnect") api.disconnect();
+                    else ac.abort();
+                    return "/api/post_endpoint";
+                },
+            });
+        } else if (mode === "sendPost-disconnect") {
+            const origSendPost = api.sendPostRequest;
+            Object.defineProperty(api, "sendPostRequest", {
+                configurable: true,
+                get() {
+                    api.disconnect();
+                    return origSendPost;
+                },
+            });
+        }
+        let thrown = null;
+        await api.setupFuncDeclarationToService("s2", ac.signal).catch((e) => {
+            thrown = e;
+        });
+        assert.ok(thrown instanceof ctx.Error, `setupFc-cancel/${mode}: threw Error`);
+        assert.match(thrown.message, /Could not set up function declarations: cancelled/);
+        assert.equal(thrown.cancelled, true, `setupFc-cancel/${mode}: wrapped error preserves cancelled: true`);
+        assert.equal(Boolean(thrown.cause && thrown.cause.cancelled), true, `setupFc-cancel/${mode}: preserves cause`);
+        assert.equal(
+            postCalls,
+            mode === "sendPost-cancelled" ? 1 : 0,
+            `setupFc-cancel/${mode}: sendPostRequest call count`
+        );
+        assert.deepEqual(errors, [], `setupFc-cancel/${mode}: no stale error log`);
+    }
+
+    // 3. initBackendService(): superseding controlUrl/postWithRetry getters or cancelled
+    //    postWithRetry rejection preserve cancelled: true and cause on the wrapped Error;
+    //    mutating error.cancelled getter returning false suppresses stale log while owned logs once.
+    for (const mode of [
+        "controlUrl-disconnect",
+        "controlUrl-abort",
+        "controlUrl-not-current",
+        "postWithRetry-disconnect",
+        "postWithRetry-cancelled",
+    ]) {
+        const errors = [];
+        let postCalls = 0;
+        let current = true;
+        const ctx = loadScript("gemini-live-api.js", ["GeminiLiveAPI", "Error"], {
+            console: { log() {}, warn() {}, error: (...args) => errors.push(args.join(" ")) },
+            setTimeout: () => 1,
+            clearTimeout() {},
+        });
+        const api = new ctx.GeminiLiveAPI("ws://x/ws", "/api/control", "/api/post_endpoint");
+        const ac = new AbortController();
+        const cancelledCause = Object.assign(new ctx.Error("cancelled"), { cancelled: true, timeouts: 0 });
+        api.postWithRetry = async () => {
+            postCalls++;
+            throw cancelledCause;
+        };
+        if (mode.startsWith("controlUrl-")) {
+            Object.defineProperty(api, "controlUrl", {
+                configurable: true,
+                get() {
+                    if (mode === "controlUrl-disconnect") api.disconnect();
+                    else if (mode === "controlUrl-abort") ac.abort();
+                    else current = false;
+                    return "/api/control";
+                },
+            });
+        } else if (mode === "postWithRetry-disconnect") {
+            const origPost = api.postWithRetry;
+            Object.defineProperty(api, "postWithRetry", {
+                configurable: true,
+                get() {
+                    api.disconnect();
+                    return origPost;
+                },
+            });
+        }
+        let thrown = null;
+        await api.initBackendService("s3", () => current, ac.signal).catch((e) => {
+            thrown = e;
+        });
+        assert.ok(thrown instanceof ctx.Error, `initBackend-cancel/${mode}: threw Error`);
+        assert.match(thrown.message, /Could not start the session: cancelled/);
+        assert.equal(thrown.cancelled, true, `initBackend-cancel/${mode}: wrapped error preserves cancelled: true`);
+        assert.equal(
+            Boolean(thrown.cause && thrown.cause.cancelled),
+            true,
+            `initBackend-cancel/${mode}: preserves cause`
+        );
+        assert.equal(
+            postCalls,
+            mode === "postWithRetry-cancelled" ? 1 : 0,
+            `initBackend-cancel/${mode}: postWithRetry call count`
+        );
+        assert.deepEqual(errors, [], `initBackend-cancel/${mode}: no stale error log`);
+    }
+
+    for (const mode of ["disconnect", "abort", "not-current", "owned"]) {
+        const errors = [];
+        let current = true;
+        const ctx = loadScript("gemini-live-api.js", ["GeminiLiveAPI", "Error"], {
+            console: { log() {}, warn() {}, error: (...args) => errors.push(args.join(" ")) },
+            setTimeout: () => 1,
+            clearTimeout() {},
+        });
+        const api = new ctx.GeminiLiveAPI("ws://x/ws", "/api/control", "/api/post_endpoint");
+        const ac = new AbortController();
+        const rawErr = {
+            get cancelled() {
+                if (mode === "disconnect") api.disconnect();
+                else if (mode === "abort") ac.abort();
+                else if (mode === "not-current") current = false;
+                return false;
+            },
+            message: `init boom (${mode})`,
+        };
+        api.postWithRetry = async () => {
+            throw rawErr;
+        };
+        let thrown = null;
+        await api.initBackendService("s4", () => current, ac.signal).catch((e) => {
+            thrown = e;
+        });
+        assert.ok(thrown instanceof ctx.Error, `initBackend-err/${mode}: threw Error`);
+        assert.equal(thrown.cause, rawErr, `initBackend-err/${mode}: preserves cause`);
+        assert.equal(Boolean(thrown.cancelled), false, `initBackend-err/${mode}: non-cancelled stays non-cancelled`);
+        assert.equal(
+            errors.filter((line) => line.includes("Error in initBackendService:")).length,
+            mode === "owned" ? 1 : 0,
+            `initBackend-err/${mode}: error log count`
+        );
+    }
+});

@@ -8069,7 +8069,7 @@ class LiveVideoOutputManager {
                 shouldRun: () => !isFrameOrPlayerReplaced(),
             });
         }
-        if (!isFrameOrPlayerReplaced() || (objectUrl && (videoOutputInitCounts.get(this) || 0) === initBefore)) {
+        if (!isFrameOrPlayerReplaced() || (objectUrl && !isPlayerReplaced())) {
             const video = getAvatarVideoElement(() => !isFrameOrPlayerReplaced());
             if (video) {
                 if (!isFrameOrPlayerReplaced()) {
@@ -8085,13 +8085,7 @@ class LiveVideoOutputManager {
                 // Ending the stream doesn't stop playback: without this, the
                 // buffered tail keeps playing, sound included, after Disconnect.
                 // A WebRTC stream is on srcObject, which the WebRTC manager clears.
-                clearMatchingVideoSrc(
-                    video,
-                    objectUrl,
-                    false,
-                    "resetPlayer",
-                    () => (videoOutputInitCounts.get(this) || 0) === initBefore
-                );
+                clearMatchingVideoSrc(video, objectUrl, false, "resetPlayer", () => !isPlayerReplaced());
             }
         }
         markRevokedVideoObjectUrl(this, objectUrl);

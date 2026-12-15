@@ -4342,11 +4342,8 @@ class GeminiLiveAPI {
                 signal,
             });
         } catch (error) {
-            if (
-                !isSignalAborted(signal) &&
-                !isLifecycleSuperseded() &&
-                !readErrorProp(error, "cancelled")
-            ) {
+            const errorCancelled = Boolean(readErrorProp(error, "cancelled"));
+            if (!errorCancelled && !isSignalAborted(signal) && !isLifecycleSuperseded()) {
                 let current = false;
                 try {
                     current = Boolean(checkCurrent());
@@ -4362,7 +4359,11 @@ class GeminiLiveAPI {
                 // gave up on, even if a later one failed another way.
                 runGeminiTeardownMethod(this, "abandonSession", effectiveSessionId);
             }
-            throw new Error(`Could not start the session: ${formatErrorReason(error)}`, { cause: error });
+            const wrapped = new Error(`Could not start the session: ${formatErrorReason(error)}`, { cause: error });
+            if (errorCancelled) {
+                Object.assign(wrapped, { cancelled: true });
+            }
+            throw wrapped;
         }
     }
 
@@ -4429,12 +4430,17 @@ class GeminiLiveAPI {
                 timeoutMs: CONTROL_TIMEOUT_MS,
             });
         } catch (error) {
-            if (!isSignalAborted(signal) && !isLifecycleSuperseded() && !readErrorProp(error, "cancelled")) {
+            const errorCancelled = Boolean(readErrorProp(error, "cancelled"));
+            if (!errorCancelled && !isSignalAborted(signal) && !isLifecycleSuperseded()) {
                 console.error("Error in setupFuncDeclarationToService:", error);
             }
-            throw new Error(`Could not set up function declarations: ${formatErrorReason(error)}`, {
+            const wrapped = new Error(`Could not set up function declarations: ${formatErrorReason(error)}`, {
                 cause: error,
             });
+            if (errorCancelled) {
+                Object.assign(wrapped, { cancelled: true });
+            }
+            throw wrapped;
         }
     }
 
