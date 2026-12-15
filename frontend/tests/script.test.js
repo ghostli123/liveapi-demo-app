@@ -139,6 +139,11 @@ function loadApp(globals = {}, { radios = [] } = {}) {
         "AppStateAttemptCounts",
         "handleReceiveResponse",
         "appendTranscript",
+        "closeTranscriptLine",
+        "ensureTranscriptLines",
+        "setTranscriptLine",
+        "readTranscriptLine",
+        "transcriptLinesFallback",
         "setMaterialSelect",
         "bufferToWave",
         "toVoiceSample",
@@ -53151,5 +53156,286 @@ test("handleRecordClick() cancel() and stopRecording() guard stoppingRecorders a
             gumResolvers[1].reject(new Error("cleanup"));
         }
         await click2;
+    }
+});
+
+test("ensureTranscriptLines() and setTranscriptLine() guard per-stream transcriptLinesFallback write generations across re-entrant writes", () => {
+    // 1. ensureTranscriptLines(): cross-stream re-entrant write into fallback is not wiped
+    //    when the outer ChatState.transcriptLines replacement succeeds.
+    {
+        const { context } = loadApp();
+        let val = null;
+        let reentered = false;
+        Object.defineProperty(context.ChatState, "transcriptLines", {
+            configurable: true,
+            get: () => val,
+            set(v) {
+                if (!reentered) {
+                    reentered = true;
+                    context.appendTranscript("output", "hello from output");
+                    val = v;
+                    return;
+                }
+                throw new Error("inner unwritable ChatState.transcriptLines");
+            },
+        });
+        context.appendTranscript("input", "hello from input");
+        assert.equal(context.transcriptLinesFallback.output.active, true);
+        assert.equal(
+            context.readTranscriptLine(context.ChatState.transcriptLines, "output")?.textContent,
+            "Gemini: hello from output"
+        );
+        assert.equal(
+            context.readTranscriptLine(context.ChatState.transcriptLines, "input")?.textContent,
+            "You: hello from input"
+        );
+    }
+
+    // 2. setTranscriptLine(): cross-stream re-entrant write into fallback is not wiped
+    //    when the outer frozen-object replacement succeeds.
+    {
+        const { context } = loadApp();
+        const frozenLines = Object.freeze({ input: null, output: null });
+        let val = frozenLines;
+        let reentered = false;
+        Object.defineProperty(context.ChatState, "transcriptLines", {
+            configurable: true,
+            get: () => val,
+            set(v) {
+                if (!reentered) {
+                    reentered = true;
+                    context.appendTranscript("output", "output fallback text");
+                    val = v;
+                    return;
+                }
+                throw new Error("inner unwritable ChatState.transcriptLines");
+            },
+        });
+        context.appendTranscript("input", "input text");
+        assert.equal(context.transcriptLinesFallback.output.active, true);
+        assert.equal(
+            context.readTranscriptLine(context.ChatState.transcriptLines, "output")?.textContent,
+            "Gemini: output fallback text"
+        );
+        assert.equal(
+            context.readTranscriptLine(context.ChatState.transcriptLines, "input")?.textContent,
+            "You: input text"
+        );
+    }
+
+    // 3. setTranscriptLine(): direct re-entrant same-stream write preserves the newer value
+    //    and suppresses stale fallback overwrite / error log on outer throw or clean return.
+    {
+        const errors = [];
+        const { context } = loadApp({
+            console: { log() {}, warn() {}, error: (...a) => errors.push(a[0]) },
+        });
+        const oldEl = { textContent: "old" };
+        const newEl = { textContent: "new" };
+        const frozenLines = Object.freeze({ input: null, output: null });
+        let mode = "outerThrows";
+        let nested = false;
+        let val = frozenLines;
+        Object.defineProperty(context.ChatState, "transcriptLines", {
+            configurable: true,
+            get: () => val,
+            set(v) {
+                if (!nested) {
+                    nested = true;
+                    if (mode === "outerThrows") {
+                        context.setTranscriptLine(frozenLines, "input", newEl);
+                        throw new Error("superseded outer setTranscriptLine");
+                    }
+                    if (mode === "outerClearsInnerFallback") {
+                        context.setTranscriptLine(frozenLines, "input", newEl);
+                        val = v;
+                        return;
+                    }
+                } else if (mode === "outerClearsInnerFallback") {
+                    throw new Error("inner fallback");
+                }
+                val = v;
+            },
+        });
+
+        context.setTranscriptLine(frozenLines, "input", oldEl);
+        assert.equal(context.readTranscriptLine(context.ChatState.transcriptLines, "input")?.textContent, "new");
+        assert.deepEqual(errors, [], "superseded outer setTranscriptLine throw must not log");
+
+        mode = "outerClearsInnerFallback";
+        nested = false;
+        context.setTranscriptLine(frozenLines, "input", oldEl);
+        assert.equal(context.transcriptLinesFallback.input.active, true);
+        assert.equal(context.readTranscriptLine(context.ChatState.transcriptLines, "input")?.textContent, "new");
+        assert.deepEqual(errors, ["Failed to update transcript line state:"]);
+    }
+
+    // 4. setTranscriptLine(): re-entrant same-stream write inside lines[stream] setter
+    //    neither wipes inner fallback on return nor overwrites on throw.
+    {
+        const errors = [];
+        const { context } = loadApp({
+            console: { log() {}, warn() {}, error: (...a) => errors.push(a[0]) },
+        });
+        const oldEl = { textContent: "old" };
+        const newEl = { textContent: "new" };
+        const frozenLines = Object.freeze({ input: null, output: null });
+        let innerNested = false;
+        const trapLines = { output: null };
+        Object.defineProperty(trapLines, "input", {
+            configurable: true,
+            get: () => oldEl,
+            set() {
+                if (!innerNested) {
+                    innerNested = true;
+                    Object.defineProperty(context.ChatState, "transcriptLines", {
+                        configurable: true,
+                        get: () => frozenLines,
+                        set() {
+                            throw new Error("inner fallback boom");
+                        },
+                    });
+                    context.setTranscriptLine(frozenLines, "input", newEl);
+                }
+            },
+        });
+        context.setTranscriptLine(trapLines, "input", oldEl);
+        assert.equal(context.transcriptLinesFallback.input.active, true);
+        assert.equal(context.readTranscriptLine(trapLines, "input")?.textContent, "new");
+        assert.deepEqual(errors, ["Failed to update transcript line state:"]);
+    }
+
+    // 5. Direct ensureTranscriptLines() preserves fallback written by re-entrant setTranscriptLine(),
+    //    and clears both fallbacks on normal non-reentrant replacement; invalid stream is ignored.
+    {
+        const { context } = loadApp();
+        const innerEl = { textContent: "inner-out" };
+        let val = null;
+        let reentered = false;
+        Object.defineProperty(context.ChatState, "transcriptLines", {
+            configurable: true,
+            get: () => val,
+            set(v) {
+                if (!reentered) {
+                    reentered = true;
+                    context.setTranscriptLine(Object.freeze({ input: null, output: null }), "output", innerEl);
+                    val = v;
+                    return;
+                }
+                throw new Error("inner fallback");
+            },
+        });
+        context.ensureTranscriptLines();
+        assert.equal(context.transcriptLinesFallback.output.active, true);
+        assert.equal(context.readTranscriptLine(context.ChatState.transcriptLines, "output")?.textContent, "inner-out");
+
+        // Normal non-reentrant replacement clears both fallback slots.
+        Object.defineProperty(context.ChatState, "transcriptLines", {
+            configurable: true,
+            writable: true,
+            value: null,
+        });
+        const replaced = context.ensureTranscriptLines();
+        assert.equal(context.transcriptLinesFallback.input.active, false);
+        assert.equal(context.transcriptLinesFallback.output.active, false);
+        assert.equal(replaced.output, innerEl);
+
+        assert.doesNotThrow(() => context.setTranscriptLine(replaced, "invalid", innerEl));
+    }
+});
+
+test("simulateFunctionResponse() normalizes non-coercible, symbol, blank, and missing funcCall.name in timeout and catch paths", async () => {
+    const hostileNames = [
+        { toString: null },
+        Object.create(null),
+        Symbol("fn"),
+        {
+            toString() {
+                throw new Error("toString boom");
+            },
+        },
+        "",
+        "   ",
+        null,
+        undefined,
+        42,
+    ];
+
+    // 1. Main catch path: resolves to { error } without throwing TypeError and logs/reports "unknown".
+    for (const rawName of hostileNames) {
+        const errors = [];
+        const chatLines = [];
+        const { context, element } = loadApp({
+            console: { log() {}, warn() {}, error: (...a) => errors.push(a.join(" ")) },
+            setTimeout: () => 1,
+            clearTimeout() {},
+        });
+        element("text-chat").appendChild = (el) => {
+            chatLines.push(el.textContent);
+            return el;
+        };
+        const ws = {};
+        context.AppState.geminiLiveApi = {
+            webSocket: ws,
+            sessionId: "s1",
+            frUrl: "/api/post_endpoint",
+            sendPostRequest: async () => {
+                throw new Error("sim failed");
+            },
+        };
+        const res = await context.simulateFunctionResponse(
+            { id: "1", name: rawName, args: {} },
+            "s1",
+            ws,
+            { controller: new AbortController(), cancelled: false }
+        );
+        assert.deepEqual(JSON.parse(JSON.stringify(res)), { error: "sim failed" });
+        assert.ok(
+            errors.some((line) => line.includes("Simulating unknown failed:")),
+            "logs normalized unknown name"
+        );
+        assert.ok(
+            chatLines.some((line) => line.includes("Function unknown failed: sim failed")),
+            "reports normalized unknown name in chat"
+        );
+    }
+
+    // 2. Timeout abort catch path: does not throw on non-coercible/symbol name, keeps valid string names.
+    for (const [rawName, expectedLabel] of [
+        [{ toString: null }, "unknown"],
+        [Symbol("timeoutFn"), "unknown"],
+        ["   ", "unknown"],
+        ["validFn", "validFn"],
+    ]) {
+        const errors = [];
+        let timeoutCb = null;
+        const { context } = loadApp({
+            console: { log() {}, warn() {}, error: (...a) => errors.push(a.join(" ")) },
+            setTimeout(fn) {
+                timeoutCb = fn;
+                return 1;
+            },
+            clearTimeout() {},
+        });
+        const ws = {};
+        context.AppState.geminiLiveApi = {
+            webSocket: ws,
+            sessionId: "s1",
+            frUrl: "/api/post_endpoint",
+            sendPostRequest: () => new Promise(() => {}),
+        };
+        const call = {
+            cancelled: false,
+            controller: {
+                signal: { aborted: false },
+                abort() {
+                    throw new Error("abort boom");
+                },
+            },
+        };
+        context.simulateFunctionResponse({ name: rawName, args: {} }, "s1", ws, call);
+        assert.doesNotThrow(() => timeoutCb(), `timeout callback should not throw for ${expectedLabel}`);
+        assert.equal(errors.length, 1);
+        assert.match(errors[0], new RegExp(`Failed to abort timed-out function call "${expectedLabel}":`));
     }
 });

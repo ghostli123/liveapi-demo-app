@@ -4282,6 +4282,17 @@ function cancelFunctionCalls(ids) {
 }
 
 /**
+ * Formats a function call's name for logs and chat error messages, falling back
+ * to `"unknown"` when missing, blank, or non-string (preventing `TypeError` on
+ * non-coercible values such as `{ toString: null }` or `Symbol`).
+ * @param {unknown} rawName
+ * @returns {string}
+ */
+function formatFunctionCallName(rawName) {
+    return typeof rawName === "string" && rawName.trim() ? rawName : "unknown";
+}
+
+/**
  * Asks the backend's simulator for a function's response. Returns null if the
  * server cancelled the call or the session ended/reconnected meanwhile.
  * @param {PendingFunctionCall} call - Its controller is aborted with
@@ -4336,7 +4347,7 @@ async function simulateFunctionResponse(funcCall, sessionId, webSocket, call) {
                 abort.call(controller, "timeout");
             } catch (error) {
                 if (!readCancelState(signal).cancelled) {
-                    const funcName = readProp(funcCall, "name");
+                    const funcName = formatFunctionCallName(readProp(funcCall, "name"));
                     if (!readCancelState(signal).cancelled) {
                         console.error(`Failed to abort timed-out function call "${funcName}":`, error);
                     }
@@ -4393,7 +4404,7 @@ async function simulateFunctionResponse(funcCall, sessionId, webSocket, call) {
         if (readCancelState(activeSignal).cancelled) {
             return null;
         }
-        const funcName = readProp(funcCall, "name");
+        const funcName = formatFunctionCallName(readProp(funcCall, "name"));
         if (readCancelState(activeSignal).cancelled) {
             return null;
         }
@@ -4697,6 +4708,8 @@ const transcriptLinesFallback = {
 };
 /** @type {{input: number, output: number}} */
 const transcriptStreamGeneration = { input: 0, output: 0 };
+/** @type {{input: number, output: number}} */
+const transcriptLineWriteGenerations = { input: 0, output: 0 };
 /** @type {{input: HTMLElement | null, output: HTMLElement | null}} */
 const fallbackTranscriptLines = Object.freeze({ input: null, output: null });
 
@@ -4982,6 +4995,13 @@ function ensureTranscriptLines(isStillOwned) {
     if (isNonArrayObject(existing)) {
         return /** @type {{input: HTMLElement | null, output: HTMLElement | null}} */ (existing);
     }
+    const inputStreamGen = transcriptStreamGeneration.input;
+    const outputStreamGen = transcriptStreamGeneration.output;
+    const inputWriteGen = transcriptLineWriteGenerations.input;
+    const outputWriteGen = transcriptLineWriteGenerations.output;
+    const sessionAtStart = endSessionCount;
+    const connectAtStart = connectAttempt;
+    const resumeAtStart = resumeAttempt;
     /** @type {{input: HTMLElement | null, output: HTMLElement | null}} */
     const fresh = {
         input: transcriptLinesFallback.input.active ? transcriptLinesFallback.input.value : null,
@@ -4990,7 +5010,24 @@ function ensureTranscriptLines(isStillOwned) {
     try {
         setTranscriptLinesObject(fresh);
         if (isStillOwned && !isStillOwned()) return fresh;
-        clearTranscriptLinesFallback();
+        if (
+            endSessionCount === sessionAtStart &&
+            connectAttempt === connectAtStart &&
+            resumeAttempt === resumeAtStart
+        ) {
+            if (
+                transcriptStreamGeneration.input === inputStreamGen &&
+                transcriptLineWriteGenerations.input === inputWriteGen
+            ) {
+                clearTranscriptLinesFallback("input");
+            }
+            if (
+                transcriptStreamGeneration.output === outputStreamGen &&
+                transcriptLineWriteGenerations.output === outputWriteGen
+            ) {
+                clearTranscriptLinesFallback("output");
+            }
+        }
         return fresh;
     } catch {
         // Keep using private fallback tracking when ChatState.transcriptLines is unwritable.
@@ -5008,12 +5045,16 @@ function ensureTranscriptLines(isStillOwned) {
  */
 function setTranscriptLine(lines, stream, line) {
     "use strict";
+    if (stream !== "input" && stream !== "output") return;
     const streamGen = transcriptStreamGeneration[stream];
+    const writeGen = ++transcriptLineWriteGenerations[stream];
+    const otherStream = stream === "input" ? "output" : "input";
     const sessionAtStart = endSessionCount;
     const connectAtStart = connectAttempt;
     const resumeAtStart = resumeAttempt;
     const isStillOwned = () =>
         transcriptStreamGeneration[stream] === streamGen &&
+        transcriptLineWriteGenerations[stream] === writeGen &&
         endSessionCount === sessionAtStart &&
         connectAttempt === connectAtStart &&
         resumeAttempt === resumeAtStart;
@@ -5027,7 +5068,8 @@ function setTranscriptLine(lines, stream, line) {
             // Fall back to replacing frozen/read-only/revoked transcriptLines below.
         }
         if (!isStillOwned()) return;
-        const otherStream = stream === "input" ? "output" : "input";
+        const otherStreamGen = transcriptStreamGeneration[otherStream];
+        const otherWriteGen = transcriptLineWriteGenerations[otherStream];
         const otherLine = readTranscriptLine(lines, otherStream);
         if (!isStillOwned()) return;
         /** @type {{input: HTMLElement | null, output: HTMLElement | null}} */
@@ -5037,7 +5079,13 @@ function setTranscriptLine(lines, stream, line) {
         try {
             ChatState.transcriptLines = fresh;
             if (!isStillOwned()) return;
-            clearTranscriptLinesFallback();
+            clearTranscriptLinesFallback(stream);
+            if (
+                transcriptStreamGeneration[otherStream] === otherStreamGen &&
+                transcriptLineWriteGenerations[otherStream] === otherWriteGen
+            ) {
+                clearTranscriptLinesFallback(otherStream);
+            }
             return;
         } catch (error) {
             if (!isStillOwned()) return;
