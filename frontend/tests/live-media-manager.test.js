@@ -59620,3 +59620,436 @@ test("best-effort rejection handlers suppress native rejected Promises with host
         process.off("unhandledRejection", onUnhandled);
     }
 });
+
+test("G3RtcWebRtcManager onTrackEnded/onconnectionstatechange and LiveVideoOutputManager updateend guard mid-callback field swaps", async () => {
+    // 1. G3RtcWebRtcManager.startMicrophone() onTrackEnded: this.micStream swapped mid-callback.
+    {
+        const makeMicCase = async () => {
+            const endedListeners = [];
+            const errors = [];
+            const track = {
+                readyState: "live",
+                stop() {
+                    this.readyState = "ended";
+                },
+                addEventListener(type, fn) {
+                    if (type === "ended") endedListeners.push(fn);
+                },
+            };
+            const stream = { getTracks: () => [track], getAudioTracks: () => [track] };
+            const { G3RtcWebRtcManager } = loadScript("live-media-manager.js", ["G3RtcWebRtcManager"], {
+                console: { log() {}, warn() {}, error: (...args) => errors.push(args.join(" ")) },
+                navigator: { mediaDevices: { getUserMedia: () => Promise.resolve(stream) } },
+            });
+            const rtc = new G3RtcWebRtcManager(null);
+            await rtc.startMicrophone();
+            return { rtc, endedListeners, errors };
+        };
+
+        // 1a. onMicrophoneEnded getter swaps this.micStream and returns a function -> skipped.
+        {
+            const { rtc, endedListeners, errors } = await makeMicCase();
+            let calls = 0;
+            Object.defineProperty(rtc, "onMicrophoneEnded", {
+                configurable: true,
+                get() {
+                    rtc.micStream = { getTracks: () => [], getAudioTracks: () => [] };
+                    return () => {
+                        calls++;
+                    };
+                },
+            });
+            endedListeners.forEach((fn) => fn());
+            assert.equal(calls, 0);
+            assert.deepEqual(errors, []);
+            rtc.close();
+        }
+
+        // 1b. onMicrophoneEnded getter swaps this.micStream and throws -> error suppressed.
+        {
+            const { rtc, endedListeners, errors } = await makeMicCase();
+            Object.defineProperty(rtc, "onMicrophoneEnded", {
+                configurable: true,
+                get() {
+                    rtc.micStream = { getTracks: () => [], getAudioTracks: () => [] };
+                    throw new Error("stale mic getter boom");
+                },
+            });
+            endedListeners.forEach((fn) => fn());
+            assert.deepEqual(errors, []);
+            rtc.close();
+        }
+
+        // 1c. onMicrophoneEnded swaps this.micStream and returns rejected Promise -> rejection suppressed, no log.
+        {
+            const { rtc, endedListeners, errors } = await makeMicCase();
+            const unhandled = [];
+            const onUnhandled = (reason) => unhandled.push(reason);
+            process.on("unhandledRejection", onUnhandled);
+            try {
+                rtc.onMicrophoneEnded = () => {
+                    rtc.micStream = { getTracks: () => [], getAudioTracks: () => [] };
+                    return Promise.reject(new Error("stale mic async reject"));
+                };
+                endedListeners.forEach((fn) => fn());
+                await new Promise((resolve) => setTimeout(resolve, 20));
+                assert.deepEqual(errors, []);
+                assert.deepEqual(unhandled, []);
+            } finally {
+                process.off("unhandledRejection", onUnhandled);
+                rtc.close();
+            }
+        }
+
+        // 1d. Control: active micStream still invokes onMicrophoneEnded and logs synchronous throw.
+        {
+            const { rtc, endedListeners, errors } = await makeMicCase();
+            let calls = 0;
+            rtc.onMicrophoneEnded = () => {
+                calls++;
+                throw new Error("active mic ended boom");
+            };
+            endedListeners.forEach((fn) => fn());
+            assert.equal(calls, 1);
+            assert.ok(errors.some((e) => e.includes("active mic ended boom")));
+            rtc.close();
+        }
+    }
+
+    // 2. LiveVideoOutputManager.initMediaSource() 'updateend': this.sourceBuffer swapped mid-callback.
+    {
+        const makeUpdateEndCase = () => {
+            const msListeners = {};
+            const sbListeners = {};
+            const warnings = [];
+            const sb = {
+                updating: false,
+                addEventListener(type, fn) {
+                    sbListeners[type] = fn;
+                },
+            };
+            const videoEl = {
+                style: {},
+                src: "",
+                addEventListener() {},
+                play: () => Promise.resolve(),
+            };
+            const { LiveVideoOutputManager } = loadScript("live-media-manager.js", ["LiveVideoOutputManager"], {
+                console: { log() {}, warn: (...args) => warnings.push(args.join(" ")), error() {} },
+                document: { getElementById: (id) => (id === "video_player" ? videoEl : null) },
+                URL: { createObjectURL: () => "blob:1", revokeObjectURL() {} },
+                MediaSource: class {
+                    static isTypeSupported() {
+                        return true;
+                    }
+                    constructor() {
+                        this.readyState = "open";
+                    }
+                    addEventListener(type, fn) {
+                        msListeners[type] = fn;
+                    }
+                    addSourceBuffer() {
+                        return sb;
+                    }
+                },
+            });
+            const vo = new LiveVideoOutputManager();
+            vo.initMediaSource();
+            msListeners.sourceopen();
+            return { vo, sbListeners, warnings };
+        };
+
+        // 2a. processQueue getter swaps this.sourceBuffer -> skipped, no warning.
+        {
+            const { vo, sbListeners, warnings } = makeUpdateEndCase();
+            let calls = 0;
+            Object.defineProperty(vo, "processQueue", {
+                configurable: true,
+                get() {
+                    vo.sourceBuffer = { updating: false };
+                    return () => {
+                        calls++;
+                    };
+                },
+            });
+            sbListeners.updateend();
+            assert.equal(calls, 0);
+            assert.deepEqual(warnings, []);
+        }
+
+        // 2b. processQueue getter swaps this.sourceBuffer and throws -> warning suppressed.
+        {
+            const { vo, sbListeners, warnings } = makeUpdateEndCase();
+            Object.defineProperty(vo, "processQueue", {
+                configurable: true,
+                get() {
+                    vo.sourceBuffer = { updating: false };
+                    throw new Error("stale processQueue getter boom");
+                },
+            });
+            sbListeners.updateend();
+            assert.deepEqual(warnings, []);
+        }
+
+        // 2c. processQueue method swaps this.sourceBuffer and throws -> warning suppressed.
+        {
+            const { vo, sbListeners, warnings } = makeUpdateEndCase();
+            vo.processQueue = function () {
+                this.sourceBuffer = { updating: false };
+                throw new Error("stale processQueue throw");
+            };
+            sbListeners.updateend();
+            assert.deepEqual(warnings, []);
+        }
+
+        // 2d. Control: active sourceBuffer still invokes processQueue and logs warning on throw.
+        {
+            const { vo, sbListeners, warnings } = makeUpdateEndCase();
+            let calls = 0;
+            vo.processQueue = () => {
+                calls++;
+                throw new Error("active processQueue boom");
+            };
+            sbListeners.updateend();
+            assert.equal(calls, 1);
+            assert.ok(warnings.some((w) => w.includes("updateend processQueue warning:")));
+        }
+    }
+
+    // 3. G3RtcWebRtcManager.initiateSession() pc.onconnectionstatechange: this.pc swapped mid-callback.
+    {
+        const makePcCase = async ({ onGetStateEl } = {}) => {
+            let createdPc;
+            const warnings = [];
+            const clearedTimers = [];
+            const stateEl = { textContent: "negotiating" };
+            const { G3RtcWebRtcManager } = loadScript("live-media-manager.js", ["G3RtcWebRtcManager"], {
+                console: { log() {}, warn: (...args) => warnings.push(args.join(" ")), error() {} },
+                clearTimeout: (id) => clearedTimers.push(id),
+                document: {
+                    getElementById(id) {
+                        if (id !== "webrtc-state") return null;
+                        if (onGetStateEl) return onGetStateEl(stateEl);
+                        return stateEl;
+                    },
+                },
+                randomId: () => "id-1",
+                MediaStream: class {
+                    addTrack() {}
+                },
+                RTCPeerConnection: class {
+                    constructor() {
+                        this.connectionState = "new";
+                        this.iceGatheringState = "complete";
+                        this.localDescription = { sdp: "v=0\r\n" };
+                        this.onconnectionstatechange = null;
+                        createdPc = this;
+                    }
+                    addTransceiver() {
+                        return { sender: { replaceTrack: () => Promise.resolve() }, receiver: { track: {} } };
+                    }
+                    createDataChannel() {
+                        return { close() {} };
+                    }
+                    createOffer() {
+                        return Promise.resolve({ type: "offer", sdp: "v=0\r\n" });
+                    }
+                    setLocalDescription() {
+                        return Promise.resolve();
+                    }
+                    addEventListener() {}
+                    removeEventListener() {}
+                    close() {}
+                },
+            });
+            const rtc = new G3RtcWebRtcManager(null);
+            await rtc.initiateSession();
+            rtc.connectTimer = 99;
+            return { rtc, pc: createdPc, stateEl, warnings, clearedTimers };
+        };
+
+        // 3a. state="failed": clearConnectTimer getter swaps this.pc -> skips clearConnectTimer & _failConnection read.
+        {
+            const { rtc, pc, warnings, clearedTimers } = await makePcCase();
+            let clearCalls = 0;
+            let failGetterReads = 0;
+            let replacementClosed = 0;
+            Object.defineProperty(rtc, "clearConnectTimer", {
+                configurable: true,
+                get() {
+                    rtc.pc = {
+                        close() {
+                            replacementClosed++;
+                        },
+                    };
+                    return () => {
+                        clearCalls++;
+                    };
+                },
+            });
+            Object.defineProperty(rtc, "_failConnection", {
+                configurable: true,
+                get() {
+                    failGetterReads++;
+                    return () => {};
+                },
+            });
+            pc.connectionState = "failed";
+            pc.onconnectionstatechange();
+            assert.equal(clearCalls, 0);
+            assert.equal(failGetterReads, 0);
+            assert.equal(replacementClosed, 0);
+            assert.deepEqual(clearedTimers, []);
+            assert.deepEqual(warnings, []);
+        }
+
+        // 3b. state="failed": clearConnectTimer method swaps this.pc -> skips _failConnection read/call.
+        {
+            const { rtc, pc, warnings } = await makePcCase();
+            let failGetterReads = 0;
+            rtc.clearConnectTimer = function () {
+                this.pc = { close() {} };
+            };
+            Object.defineProperty(rtc, "_failConnection", {
+                configurable: true,
+                get() {
+                    failGetterReads++;
+                    return () => {};
+                },
+            });
+            pc.connectionState = "failed";
+            pc.onconnectionstatechange();
+            assert.equal(failGetterReads, 0);
+            assert.deepEqual(warnings, []);
+        }
+
+        // 3c. state="failed": _failConnection getter swaps this.pc (returning fn or throwing) -> no call/fallback/warn.
+        for (const shouldThrow of [false, true]) {
+            const { rtc, pc, warnings } = await makePcCase();
+            let failCalls = 0;
+            let onConnFailedCalls = 0;
+            let replacementClosed = 0;
+            rtc.onConnectionFailed = () => {
+                onConnFailedCalls++;
+            };
+            Object.defineProperty(rtc, "_failConnection", {
+                configurable: true,
+                get() {
+                    rtc.pc = {
+                        close() {
+                            replacementClosed++;
+                        },
+                    };
+                    if (shouldThrow) throw new Error("stale fail getter boom");
+                    return () => {
+                        failCalls++;
+                    };
+                },
+            });
+            pc.connectionState = "failed";
+            pc.onconnectionstatechange();
+            assert.equal(failCalls, 0, `shouldThrow=${shouldThrow}: stale _failConnection not called`);
+            assert.equal(onConnFailedCalls, 0, `shouldThrow=${shouldThrow}: fallback onConnectionFailed not called`);
+            assert.equal(replacementClosed, 0, `shouldThrow=${shouldThrow}: replacement pc not closed`);
+            assert.deepEqual(warnings, [], `shouldThrow=${shouldThrow}: no stale warning`);
+        }
+
+        // 3d. state="connected": DOM getter in showState() swaps this.pc -> skips textContent, hasConnected, clearConnectTimer.
+        {
+            let rtcRef;
+            let clearGetterReads = 0;
+            let swapActive = false;
+            const { rtc, pc, stateEl, warnings, clearedTimers } = await makePcCase({
+                onGetStateEl(el) {
+                    if (swapActive) {
+                        rtcRef.pc = { close() {} };
+                    }
+                    return el;
+                },
+            });
+            rtcRef = rtc;
+            swapActive = true;
+            Object.defineProperty(rtc, "clearConnectTimer", {
+                configurable: true,
+                get() {
+                    clearGetterReads++;
+                    return () => {};
+                },
+            });
+            pc.connectionState = "connected";
+            pc.onconnectionstatechange();
+            assert.equal(stateEl.textContent, "negotiating");
+            assert.equal(rtc.hasConnected, false);
+            assert.equal(clearGetterReads, 0);
+            assert.deepEqual(clearedTimers, []);
+            assert.deepEqual(warnings, []);
+        }
+
+        // 3e. state="connected": hasConnected setter swaps this.pc -> skips clearConnectTimer.
+        {
+            const { rtc, pc, clearedTimers } = await makePcCase();
+            let clearGetterReads = 0;
+            let hasConnVal = false;
+            Object.defineProperty(rtc, "hasConnected", {
+                configurable: true,
+                get: () => hasConnVal,
+                set(v) {
+                    hasConnVal = v;
+                    rtc.pc = { close() {} };
+                },
+            });
+            Object.defineProperty(rtc, "clearConnectTimer", {
+                configurable: true,
+                get() {
+                    clearGetterReads++;
+                    return () => {};
+                },
+            });
+            pc.connectionState = "connected";
+            pc.onconnectionstatechange();
+            assert.equal(clearGetterReads, 0);
+            assert.deepEqual(clearedTimers, []);
+        }
+
+        // 3f. state="connected": clearConnectTimer getter swaps this.pc (returning fn or throwing) -> no call/fallback.
+        for (const shouldThrow of [false, true]) {
+            const { rtc, pc, clearedTimers } = await makePcCase();
+            let clearCalls = 0;
+            Object.defineProperty(rtc, "clearConnectTimer", {
+                configurable: true,
+                get() {
+                    rtc.pc = { close() {} };
+                    if (shouldThrow) throw new Error("stale clearConnectTimer getter boom");
+                    return () => {
+                        clearCalls++;
+                    };
+                },
+            });
+            pc.connectionState = "connected";
+            pc.onconnectionstatechange();
+            assert.equal(clearCalls, 0, `shouldThrow=${shouldThrow}: stale clearConnectTimer not called`);
+            assert.deepEqual(clearedTimers, [], `shouldThrow=${shouldThrow}: replacement connectTimer not cleared`);
+            assert.equal(rtc.connectTimer, 99, `shouldThrow=${shouldThrow}: connectTimer field preserved`);
+        }
+
+        // 3g. Control: active pc still handles both "connected" and "failed" normally.
+        {
+            const { rtc, pc, stateEl, clearedTimers } = await makePcCase();
+            let failedNotified = 0;
+            rtc.onConnectionFailed = () => {
+                failedNotified++;
+            };
+            pc.connectionState = "connected";
+            pc.onconnectionstatechange();
+            assert.equal(stateEl.textContent, "connected");
+            assert.equal(rtc.hasConnected, true);
+            assert.deepEqual(clearedTimers, [99]);
+
+            rtc.connectTimer = 100;
+            pc.connectionState = "failed";
+            pc.onconnectionstatechange();
+            assert.deepEqual(clearedTimers, [99, 100]);
+            assert.equal(failedNotified, 1);
+        }
+    }
+});

@@ -6907,15 +6907,17 @@ class LiveVideoOutputManager {
                     const addSourceBufferListener = attachedSourceBuffer.addEventListener;
                     if (isStreamSuperseded()) return;
                     addSourceBufferListener.call(attachedSourceBuffer, 'updateend', () => {
-                        if (isStreamSuperseded()) return;
-                        if (readTeardownField(() => this.sourceBuffer) !== attachedSourceBuffer) return;
-                        if (isStreamSuperseded()) return;
+                        const isSourceBufferOwned = () =>
+                            !isStreamSuperseded() &&
+                            readTeardownField(() => this.sourceBuffer) === attachedSourceBuffer &&
+                            !isStreamSuperseded();
+                        if (!isSourceBufferOwned()) return;
                         try {
                             const processQueue = this.processQueue;
-                            if (isStreamSuperseded()) return;
+                            if (!isSourceBufferOwned()) return;
                             processQueue.call(this);
                         } catch (e) {
-                            if (!isStreamSuperseded()) {
+                            if (isSourceBufferOwned()) {
                                 console.warn("updateend processQueue warning:", e);
                             }
                         }
@@ -8609,34 +8611,37 @@ class G3RtcWebRtcManager {
             // close() above showed "closed"; this connection is still being set up.
             G3RtcWebRtcManager.showState("negotiating", () => !isSuperseded());
             ensureOpen();
+            const isPcOwned = () =>
+                !isSuperseded() && readTeardownField(() => this.pc) === pc && !isSuperseded();
             pc.onconnectionstatechange = () => {
                 const state = readPeerConnectionState(pc);
                 if (!state) return;
                 console.log("[WebRTC] connectionState:", state);
-                if (isSuperseded() || readTeardownField(() => this.pc) !== pc || isSuperseded()) return; // A newer session replaced this one.
+                if (!isPcOwned()) return; // A newer session replaced this one.
                 if (state === "failed") {
                     failed = true;
                     const connectTimerArmCount = g3RtcConnectTimerArmCounts.get(this) || 0;
                     const connectTimerClearCount = g3RtcConnectTimerClearCounts.get(this) || 0;
                     runWebRtcTeardownMethod(this, "clearConnectTimer", {
                         shouldRun: () =>
-                            !isSuperseded() &&
+                            isPcOwned() &&
                             (g3RtcConnectTimerArmCounts.get(this) || 0) === connectTimerArmCount &&
                             (g3RtcConnectTimerClearCounts.get(this) || 0) === connectTimerClearCount,
                     });
+                    if (!isPcOwned()) return;
                     runWebRtcTeardownMethod(this, "_failConnection", {
                         warnLabel: "[WebRTC] connectionState failure handler error:",
-                        shouldRun: () => !isSuperseded(),
+                        shouldRun: isPcOwned,
                     });
                     return;
                 }
-                G3RtcWebRtcManager.showState(state, () => !isSuperseded());
-                if (isSuperseded()) return;
+                G3RtcWebRtcManager.showState(state, isPcOwned);
+                if (!isPcOwned()) return;
                 if (state === "connected") {
                     writeTeardownField(() => {
                         this.hasConnected = true;
                     });
-                    if (isSuperseded()) return;
+                    if (!isPcOwned()) return;
                     // The connect timeout only covers getting connected. A later
                     // drop shows as "disconnected", which can recover, and then
                     // "failed" if it doesn't.
@@ -8644,7 +8649,7 @@ class G3RtcWebRtcManager {
                     const connectTimerClearCount = g3RtcConnectTimerClearCounts.get(this) || 0;
                     runWebRtcTeardownMethod(this, "clearConnectTimer", {
                         shouldRun: () =>
-                            !isSuperseded() &&
+                            isPcOwned() &&
                             (g3RtcConnectTimerArmCounts.get(this) || 0) === connectTimerArmCount &&
                             (g3RtcConnectTimerClearCounts.get(this) || 0) === connectTimerClearCount,
                     });
@@ -9690,12 +9695,12 @@ class G3RtcWebRtcManager {
                 micStreamAttempted = true;
                 this.micStream = stream;
                 onTrackEnded(audioTracks, () => {
-                    if (
+                    const isMicStreamOwned = () =>
                         isMicStillActive() &&
                         readTeardownField(() => this.micStream) === stream &&
-                        isMicStillActive()
-                    ) {
-                        invokeMediaCallbackIf(this, "onMicrophoneEnded", isMicStillActive);
+                        isMicStillActive();
+                    if (isMicStreamOwned()) {
+                        invokeMediaCallbackIf(this, "onMicrophoneEnded", isMicStreamOwned);
                     }
                 });
                 audioTrack = audioTracks[0] || null;
