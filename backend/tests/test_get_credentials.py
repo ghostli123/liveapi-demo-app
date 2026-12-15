@@ -25,10 +25,12 @@ class GetAccessTokenTest(unittest.TestCase):
         get_credentials._preferred_source = None
         get_credentials._demoted_sources.clear()
         get_credentials._source_by_tag.clear()
+        get_credentials._recent_invalidations.clear()
         self.addCleanup(setattr, get_credentials, "_cached_token", None)
         self.addCleanup(setattr, get_credentials, "_preferred_source", None)
         self.addCleanup(get_credentials._demoted_sources.clear)
         self.addCleanup(get_credentials._source_by_tag.clear)
+        self.addCleanup(get_credentials._recent_invalidations.clear)
 
     def use_sources(self, *fetchers):
         patcher = mock.patch.object(
@@ -138,6 +140,363 @@ class GetAccessTokenTest(unittest.TestCase):
         retried = get_credentials.get_access_token()
         self.assertEqual(retried.source, "gcloud")
         self.assertEqual(calls, ["failing", "gcloud"])
+
+    def test_concurrent_invalidate_mid_fetch_falls_through_to_alternative_source(self):
+        def run_case(second_gcloud_tok: str) -> None:
+            get_credentials._cached_token = None
+            get_credentials._preferred_source = None
+            get_credentials._demoted_sources.clear()
+            get_credentials._source_by_tag.clear()
+            get_credentials._recent_invalidations.clear()
+
+            entered_gcloud = threading.Event()
+            release_gcloud = threading.Event()
+            self.addCleanup(release_gcloud.set)
+            calls: list[str] = []
+
+            def gcloud():
+                calls.append("gcloud")
+                if len(calls) == 1:
+                    return get_credentials.AccessToken(
+                        "tok-gcloud-1",
+                        get_credentials._utcnow() + datetime.timedelta(minutes=1),
+                        "gcloud",
+                    )
+                entered_gcloud.set()
+                self.assertTrue(release_gcloud.wait(5))
+                return get_credentials.AccessToken(
+                    second_gcloud_tok,
+                    get_credentials._utcnow() + datetime.timedelta(minutes=60),
+                    "gcloud",
+                )
+
+            def loas():
+                calls.append("loas")
+                return get_credentials.AccessToken(
+                    "tok-loas-1",
+                    get_credentials._utcnow() + datetime.timedelta(minutes=60),
+                    "loas",
+                )
+
+            self.use_sources(gcloud, loas)
+
+            first = get_credentials.get_access_token()
+            self.assertEqual((first.source, first.token), ("gcloud", "tok-gcloud-1"))
+
+            fetched: dict[str, get_credentials.AccessToken] = {}
+
+            def refresh():
+                fetched["token"] = get_credentials.get_access_token()
+
+            with self.assertLogs(level="INFO") as logs:
+                worker = threading.Thread(target=refresh)
+                worker.start()
+                self.assertTrue(entered_gcloud.wait(5))
+                # Upstream rejects first while the refresh is inside gcloud().
+                self.assertTrue(get_credentials.invalidate(first))
+                release_gcloud.set()
+                worker.join(timeout=5)
+                self.assertFalse(worker.is_alive())
+
+            self.assertEqual(calls, ["gcloud", "gcloud", "loas"])
+            self.assertEqual(fetched["token"].source, "loas")
+            self.assertEqual(fetched["token"].token, "tok-loas-1")
+            self.assertEqual(get_credentials._preferred_source, ("source1", loas))
+            self.assertIn(("source0", gcloud), get_credentials._demoted_sources)
+            self.assertNotIn(("source1", loas), get_credentials._demoted_sources)
+
+            # A retry immediately gets the alternative token from cache.
+            calls.clear()
+            retry = get_credentials.get_access_token()
+            self.assertEqual((retry.source, retry.token), ("loas", "tok-loas-1"))
+            self.assertEqual(calls, [])
+
+            output = "\n".join(logs.output)
+            self.assertNotIn("tok-gcloud-1", output)
+            self.assertNotIn("tok-gcloud-2", output)
+            self.assertNotIn("tok-loas-1", output)
+
+        for case, second_gcloud_tok in (
+            ("same rejected token", "tok-gcloud-1"),
+            ("fresh token from demoted source", "tok-gcloud-2"),
+        ):
+            with self.subTest(case=case):
+                run_case(second_gcloud_tok)
+
+    def test_concurrent_invalidate_mid_fetch_falls_back_when_no_alternative_succeeds(
+        self,
+    ):
+        def run_case(
+            second_gcloud_tok: str, with_failing_alt: bool, expect_cached: bool
+        ) -> None:
+            get_credentials._cached_token = None
+            get_credentials._preferred_source = None
+            get_credentials._demoted_sources.clear()
+            get_credentials._source_by_tag.clear()
+            get_credentials._recent_invalidations.clear()
+
+            entered_gcloud = threading.Event()
+            release_gcloud = threading.Event()
+            self.addCleanup(release_gcloud.set)
+            calls: list[str] = []
+
+            def gcloud():
+                calls.append("gcloud")
+                if len(calls) == 1:
+                    return get_credentials.AccessToken(
+                        "tok-gcloud-1",
+                        get_credentials._utcnow() + datetime.timedelta(minutes=1),
+                        "gcloud",
+                    )
+                entered_gcloud.set()
+                self.assertTrue(release_gcloud.wait(5))
+                return get_credentials.AccessToken(
+                    second_gcloud_tok,
+                    get_credentials._utcnow() + datetime.timedelta(minutes=60),
+                    "gcloud",
+                )
+
+            def failing():
+                calls.append("failing")
+                raise RuntimeError("loas unavailable")
+
+            if with_failing_alt:
+                self.use_sources(gcloud, failing)
+            else:
+                self.use_sources(gcloud)
+
+            first = get_credentials.get_access_token()
+            fetched: dict[str, get_credentials.AccessToken] = {}
+
+            def refresh():
+                fetched["token"] = get_credentials.get_access_token()
+
+            worker = threading.Thread(target=refresh)
+            worker.start()
+            self.assertTrue(entered_gcloud.wait(5))
+            self.assertTrue(get_credentials.invalidate(first))
+            release_gcloud.set()
+            worker.join(timeout=5)
+            self.assertFalse(worker.is_alive())
+
+            expected_calls = (
+                ["gcloud", "gcloud", "failing"]
+                if with_failing_alt
+                else ["gcloud", "gcloud"]
+            )
+            self.assertEqual(calls, expected_calls)
+            self.assertEqual(fetched["token"].token, second_gcloud_tok)
+            self.assertIsNone(get_credentials._preferred_source)
+            self.assertIn(("source0", gcloud), get_credentials._demoted_sources)
+            if expect_cached:
+                self.assertEqual(get_credentials.cached_token(), fetched["token"])
+            else:
+                self.assertIsNone(get_credentials.cached_token())
+
+        for case, second_gcloud_tok, with_failing_alt, expect_cached in (
+            ("single source same token", "tok-gcloud-1", False, False),
+            ("failing alt same token", "tok-gcloud-1", True, False),
+            ("single source fresh token", "tok-gcloud-2", False, True),
+            ("failing alt fresh token", "tok-gcloud-2", True, True),
+        ):
+            with self.subTest(case=case):
+                run_case(second_gcloud_tok, with_failing_alt, expect_cached)
+
+    def test_concurrent_invalidate_mid_fetch_of_different_source_only_blocks_same_token(
+        self,
+    ):
+        def run_case(gcloud_tok: str, expected_source: str) -> None:
+            get_credentials._cached_token = None
+            get_credentials._preferred_source = None
+            get_credentials._demoted_sources.clear()
+            get_credentials._source_by_tag.clear()
+            get_credentials._recent_invalidations.clear()
+
+            adc_calls = 0
+            entered_gcloud = threading.Event()
+            release_gcloud = threading.Event()
+            self.addCleanup(release_gcloud.set)
+            calls: list[str] = []
+
+            def adc():
+                nonlocal adc_calls
+                adc_calls += 1
+                calls.append("adc")
+                if adc_calls == 1:
+                    return get_credentials.AccessToken(
+                        "tok-adc-1",
+                        get_credentials._utcnow() + datetime.timedelta(minutes=1),
+                        "adc",
+                    )
+                raise RuntimeError("ADC restricted")
+
+            def gcloud():
+                calls.append("gcloud")
+                entered_gcloud.set()
+                self.assertTrue(release_gcloud.wait(5))
+                return get_credentials.AccessToken(
+                    gcloud_tok,
+                    get_credentials._utcnow() + datetime.timedelta(minutes=60),
+                    "gcloud",
+                )
+
+            def loas():
+                calls.append("loas")
+                return get_credentials.AccessToken(
+                    "tok-loas-1",
+                    get_credentials._utcnow() + datetime.timedelta(minutes=60),
+                    "loas",
+                )
+
+            self.use_sources(adc, gcloud, loas)
+
+            first = get_credentials.get_access_token()
+            self.assertEqual(first.source, "adc")
+
+            fetched: dict[str, get_credentials.AccessToken] = {}
+
+            def refresh():
+                fetched["token"] = get_credentials.get_access_token()
+
+            worker = threading.Thread(target=refresh)
+            worker.start()
+            self.assertTrue(entered_gcloud.wait(5))
+            self.assertTrue(get_credentials.invalidate(first))
+            release_gcloud.set()
+            worker.join(timeout=5)
+            self.assertFalse(worker.is_alive())
+
+            self.assertEqual(fetched["token"].source, expected_source)
+            self.assertIn(("source0", adc), get_credentials._demoted_sources)
+            if expected_source == "gcloud":
+                self.assertEqual(calls, ["adc", "adc", "gcloud"])
+                self.assertEqual(get_credentials._preferred_source, ("source1", gcloud))
+                self.assertNotIn(("source1", gcloud), get_credentials._demoted_sources)
+            else:
+                self.assertEqual(calls, ["adc", "adc", "gcloud", "loas"])
+                self.assertEqual(get_credentials._preferred_source, ("source2", loas))
+                self.assertIn(("source1", gcloud), get_credentials._demoted_sources)
+
+        for case, gcloud_tok, expected_source in (
+            ("distinct token keeps winner preferred", "tok-gcloud-1", "gcloud"),
+            ("identical rejected token still falls through", "tok-adc-1", "loas"),
+        ):
+            with self.subTest(case=case):
+                run_case(gcloud_tok, expected_source)
+
+    def test_concurrent_invalidate_mid_fetch_matches_unmapped_tag_and_reorders_sources(
+        self,
+    ):
+        # 1. Pre-populated cache (no _source_by_tag entry yet): invalidate()
+        # still demotes the matching source tag when fetch() returns.
+        entered_gcloud = threading.Event()
+        release_gcloud = threading.Event()
+        self.addCleanup(release_gcloud.set)
+        calls = []
+
+        def gcloud():
+            calls.append("gcloud")
+            entered_gcloud.set()
+            self.assertTrue(release_gcloud.wait(5))
+            return get_credentials.AccessToken(
+                "tok-gcloud-2",
+                get_credentials._utcnow() + datetime.timedelta(minutes=60),
+                "gcloud",
+            )
+
+        def loas():
+            calls.append("loas")
+            return get_credentials.AccessToken(
+                "tok-loas-1",
+                get_credentials._utcnow() + datetime.timedelta(minutes=60),
+                "loas",
+            )
+
+        self.use_sources(gcloud, loas)
+        prepopulated = get_credentials.AccessToken(
+            "tok-gcloud-1",
+            get_credentials._utcnow() + datetime.timedelta(minutes=1),
+            "gcloud",
+        )
+        get_credentials._cached_token = prepopulated
+
+        fetched = {}
+        worker = threading.Thread(
+            target=lambda: fetched.setdefault(
+                "token", get_credentials.get_access_token()
+            )
+        )
+        worker.start()
+        self.assertTrue(entered_gcloud.wait(5))
+        self.assertTrue(get_credentials.invalidate(prepopulated))
+        release_gcloud.set()
+        worker.join(timeout=5)
+        self.assertFalse(worker.is_alive())
+        self.assertEqual(calls, ["gcloud", "loas"])
+        self.assertEqual(fetched["token"].source, "loas")
+        self.assertIn(("source0", gcloud), get_credentials._demoted_sources)
+
+        # 2. Demoting an untried source while an earlier source fails moves it
+        # behind the remaining non-demoted source within the same refresh.
+        get_credentials._cached_token = None
+        get_credentials._preferred_source = None
+        get_credentials._demoted_sources.clear()
+        get_credentials._source_by_tag.clear()
+        get_credentials._recent_invalidations.clear()
+
+        entered_first = threading.Event()
+        release_first = threading.Event()
+        self.addCleanup(release_first.set)
+        order_calls = []
+        second_calls = 0
+
+        def first():
+            order_calls.append("first")
+            entered_first.set()
+            self.assertTrue(release_first.wait(5))
+            raise RuntimeError("first failed")
+
+        def second():
+            nonlocal second_calls
+            second_calls += 1
+            order_calls.append("second")
+            return get_credentials.AccessToken(
+                f"tok-second-{second_calls}",
+                get_credentials._utcnow() + datetime.timedelta(minutes=1),
+                "second",
+            )
+
+        def third():
+            order_calls.append("third")
+            return get_credentials.AccessToken(
+                "tok-third-1",
+                get_credentials._utcnow() + datetime.timedelta(minutes=60),
+                "third",
+            )
+
+        self.use_sources(first, second, third)
+        # Seed _source_by_tag["second"] and set _preferred_source = first.
+        second_tok = second()
+        get_credentials._cached_token = second_tok
+        get_credentials._source_by_tag["second"] = ("source1", second)
+        get_credentials._preferred_source = ("source0", first)
+        order_calls.clear()
+
+        fetched_order = {}
+        worker2 = threading.Thread(
+            target=lambda: fetched_order.setdefault(
+                "token", get_credentials.get_access_token()
+            )
+        )
+        worker2.start()
+        self.assertTrue(entered_first.wait(5))
+        self.assertTrue(get_credentials.invalidate(second_tok))
+        release_first.set()
+        worker2.join(timeout=5)
+        self.assertFalse(worker2.is_alive())
+        self.assertEqual(order_calls, ["first", "third"])
+        self.assertEqual(fetched_order["token"].source, "third")
+        self.assertIn(("source1", second), get_credentials._demoted_sources)
 
     def test_caches_until_near_expiry(self):
         fetch = mock.Mock(side_effect=[_token(60, "first"), _token(60, "second")])
@@ -970,7 +1329,15 @@ class GetAccessTokenTest(unittest.TestCase):
 class FetchAccessTokenTest(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         get_credentials._cached_token = None
+        get_credentials._preferred_source = None
+        get_credentials._demoted_sources.clear()
+        get_credentials._source_by_tag.clear()
+        get_credentials._recent_invalidations.clear()
         self.addCleanup(setattr, get_credentials, "_cached_token", None)
+        self.addCleanup(setattr, get_credentials, "_preferred_source", None)
+        self.addCleanup(get_credentials._demoted_sources.clear)
+        self.addCleanup(get_credentials._source_by_tag.clear)
+        self.addCleanup(get_credentials._recent_invalidations.clear)
         self.enterContext(mock.patch.object(get_credentials, "FETCH_TIMEOUT_S", 0.3))
         self.release = threading.Event()
         self.addCleanup(self.release.set)
