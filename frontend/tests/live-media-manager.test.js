@@ -58171,3 +58171,342 @@ test("G3RtcWebRtcManager waitForIceGathering() and completeSession() guard pc sw
         assert.equal(attached, !swapPc, `completeSession/swapPc=${swapPc}: video srcObject attached`);
     }
 });
+
+test("playVideoElement, initMediaSource clearMatchingVideoSrc, and _resumeAudioContext guard ownership and hostile native rejections", async () => {
+    const unhandled = [];
+    const onUnhandled = (reason) => {
+        unhandled.push(String(reason));
+    };
+    process.on("unhandledRejection", onUnhandled);
+    try {
+        // 1a. playVideoElement() direct-API: entry !isStillOwned(), hostile .then getter & method on
+        //     native rejected Promise, and normal owned rejection.
+        {
+            const { playVideoElement } = loadScript("live-media-manager.js", ["playVideoElement"], {
+                console: { log() {}, warn() {}, error() {} },
+            });
+
+            // Entry !isStillOwned() skips reading video.play.
+            let playGetterReads = 0;
+            playVideoElement(
+                {
+                    get play() {
+                        playGetterReads++;
+                        return () => Promise.resolve();
+                    },
+                },
+                () => assert.fail("onError must not run when entry isStillOwned is false"),
+                () => false
+            );
+            assert.equal(playGetterReads, 0, "entry !isStillOwned skips reading video.play");
+
+            // Hostile .then getter and hostile .then method on native rejected Promise:
+            // suppress native rejection and call onError once when owned (0 when superseded).
+            for (const mode of ["throwing-then-getter", "throwing-then-method", "superseded-play", "superseded-then"]) {
+                for (const owned of [true, false]) {
+                    if ((mode === "superseded-play" || mode === "superseded-then") && owned) continue;
+                    const seenErrors = [];
+                    let stillOwned = true;
+                    let thenReads = 0;
+                    const video = {
+                        play() {
+                            const p = Promise.reject(new Error(`native play rejection (${mode}/${owned})`));
+                            if (mode === "superseded-play") {
+                                stillOwned = false;
+                            }
+                            if (mode === "throwing-then-getter") {
+                                Object.defineProperty(p, "then", {
+                                    configurable: true,
+                                    get() {
+                                        thenReads++;
+                                        if (!owned) stillOwned = false;
+                                        throw new Error(`hostile .then getter (${owned})`);
+                                    },
+                                });
+                            } else if (mode === "throwing-then-method") {
+                                Object.defineProperty(p, "then", {
+                                    configurable: true,
+                                    value() {
+                                        thenReads++;
+                                        if (!owned) stillOwned = false;
+                                        throw new Error(`hostile .then method (${owned})`);
+                                    },
+                                });
+                            } else if (mode === "superseded-then") {
+                                Object.defineProperty(p, "then", {
+                                    configurable: true,
+                                    get() {
+                                        thenReads++;
+                                        stillOwned = false;
+                                        return () => assert.fail("stale then() must not run");
+                                    },
+                                });
+                            } else {
+                                Object.defineProperty(p, "then", {
+                                    configurable: true,
+                                    get() {
+                                        thenReads++;
+                                        return Promise.prototype.then;
+                                    },
+                                });
+                            }
+                            return p;
+                        },
+                    };
+                    playVideoElement(video, (e) => seenErrors.push(e), () => stillOwned);
+                    await new Promise((r) => setTimeout(r, 10));
+                    if (mode === "superseded-play") {
+                        assert.equal(thenReads, 0, "superseded play() skips reading result.then");
+                    }
+                    assert.equal(
+                        seenErrors.length,
+                        owned ? 1 : 0,
+                        `playVideoElement/${mode}/owned=${owned}: onError call count`
+                    );
+                }
+            }
+
+            // Positive control: normal owned rejection calls onError once.
+            const normalErrors = [];
+            playVideoElement({ play: () => Promise.reject(new Error("autoplay blocked")) }, (e) => normalErrors.push(e));
+            await new Promise((r) => setTimeout(r, 10));
+            assert.equal(normalErrors.length, 1, "owned play() rejection invokes onError once");
+        }
+
+        // 1b. LiveVideoOutputManager.initMediaSource() & G3RtcWebRtcManager.completeSession():
+        //     play getter superseding via resetPlayer()/close()/pc-swap skips play() and result.then.
+        {
+            let mgr;
+            let stalePlayCalls = 0;
+            let staleThenReads = 0;
+            let blockedCalls = 0;
+            const videoEl = {
+                style: {},
+                addEventListener() {},
+                get play() {
+                    mgr.resetPlayer();
+                    return () => {
+                        stalePlayCalls++;
+                        return {
+                            get then() {
+                                staleThenReads++;
+                                return undefined;
+                            },
+                        };
+                    };
+                },
+            };
+            const { LiveVideoOutputManager } = loadScript("live-media-manager.js", ["LiveVideoOutputManager"], {
+                console: { log() {}, warn() {}, error() {} },
+                document: { getElementById: (id) => (id === "video_player" ? videoEl : null) },
+                URL: { createObjectURL: () => "blob:play-guard-1", revokeObjectURL() {} },
+                MediaSource: class {
+                    static isTypeSupported() {
+                        return true;
+                    }
+                    addEventListener() {}
+                },
+            });
+            mgr = new LiveVideoOutputManager();
+            mgr.onAutoplayBlocked = () => {
+                blockedCalls++;
+            };
+            mgr.initMediaSource();
+            assert.equal(stalePlayCalls, 0, "initMediaSource: superseded video.play getter skips play()");
+            assert.equal(staleThenReads, 0, "initMediaSource: superseded video.play getter skips result.then");
+            assert.equal(blockedCalls, 0, "initMediaSource: superseded video.play skips onAutoplayBlocked");
+        }
+
+        for (const supersede of ["close", "pcSwap"]) {
+            let rtc;
+            let stalePlayCalls = 0;
+            let staleThenReads = 0;
+            const warns = [];
+            const videoEl = {
+                removeAttribute() {},
+                srcObject: null,
+                get play() {
+                    if (supersede === "close") rtc.close();
+                    else rtc.pc = { connectionState: "connected" };
+                    return () => {
+                        stalePlayCalls++;
+                        return {
+                            get then() {
+                                staleThenReads++;
+                                return undefined;
+                            },
+                        };
+                    };
+                },
+            };
+            const { G3RtcWebRtcManager } = loadScript("live-media-manager.js", ["G3RtcWebRtcManager"], {
+                console: { log() {}, warn: (...a) => warns.push(a.join(" ")), error() {} },
+            });
+            rtc = new G3RtcWebRtcManager(videoEl);
+            rtc.pc = { setRemoteDescription: async () => {}, connectionState: "connected", close() {}, getSenders: () => [] };
+            rtc.remoteStream = { id: "remote-1" };
+            await rtc.completeSession("v=0\r\n");
+            assert.equal(stalePlayCalls, 0, `completeSession/${supersede}: superseded video.play getter skips play()`);
+            assert.equal(staleThenReads, 0, `completeSession/${supersede}: superseded video.play getter skips result.then`);
+            assert.deepEqual(warns, [], `completeSession/${supersede}: no stale autoplay warnings`);
+        }
+
+        // 2. LiveVideoOutputManager.initMediaSource() clearMatchingVideoSrc() honors resetPlayer()
+        //    supersession both inside video.getAttribute("src") and prior to lookup (hideAvatarFrame),
+        //    while still clearing matching src when owned.
+        for (const mode of ["resetInGetAttr", "resetInHideFrame", "owned"]) {
+            let mgr;
+            let tripped = false;
+            const warns = [];
+            const revoked = [];
+            let videoLookups = 0;
+            let pauseCalls = 0;
+            let removeCalls = 0;
+            let loadCalls = 0;
+            const videoEl = {
+                style: {},
+                addEventListener() {},
+                play: () => Promise.resolve(),
+                getAttribute(name) {
+                    if (name === "src") {
+                        if (mode === "resetInGetAttr" && !tripped) {
+                            tripped = true;
+                            mgr.resetPlayer();
+                        }
+                        return "blob:old-1";
+                    }
+                    return null;
+                },
+                pause() {
+                    pauseCalls++;
+                    if (mode === "resetInGetAttr") {
+                        throw new Error("pause boom after resetPlayer");
+                    }
+                },
+                removeAttribute(name) {
+                    if (name === "src") removeCalls++;
+                },
+                load() {
+                    loadCalls++;
+                },
+            };
+            const { LiveVideoOutputManager } = loadScript("live-media-manager.js", ["LiveVideoOutputManager"], {
+                console: { log() {}, warn: (...a) => warns.push(a.join(" ")), error() {} },
+                document: {
+                    getElementById(id) {
+                        if (id === "video_player") {
+                            videoLookups++;
+                            return videoEl;
+                        }
+                        return null;
+                    },
+                },
+                URL: {
+                    createObjectURL: () => "blob:new-2",
+                    revokeObjectURL: (u) => revoked.push(u),
+                },
+                MediaSource: class {
+                    static isTypeSupported() {
+                        return true;
+                    }
+                    addEventListener() {}
+                },
+            });
+            mgr = new LiveVideoOutputManager();
+            if (mode === "resetInHideFrame") {
+                mgr.hideAvatarFrame = () => {
+                    if (!tripped) {
+                        tripped = true;
+                        mgr.resetPlayer();
+                    }
+                };
+            }
+            mgr.objectUrl = "blob:old-1";
+            mgr.initMediaSource();
+            assert.deepEqual(warns, [], `initMediaSource/${mode}: warnings`);
+            assert.deepEqual(revoked, ["blob:old-1"], `initMediaSource/${mode}: previousObjectUrl still revoked`);
+            if (mode === "owned") {
+                assert.equal(pauseCalls, 1, "initMediaSource/owned: pause called once");
+                assert.equal(removeCalls, 1, "initMediaSource/owned: removeAttribute('src') called once");
+                assert.equal(loadCalls, 1, "initMediaSource/owned: load() called once");
+            } else {
+                assert.equal(pauseCalls, 0, `initMediaSource/${mode}: stale pause skipped`);
+                assert.equal(removeCalls, 0, `initMediaSource/${mode}: stale removeAttribute skipped`);
+                assert.equal(loadCalls, 0, `initMediaSource/${mode}: stale load skipped`);
+                if (mode === "resetInHideFrame") {
+                    // resetPlayer() itself looks up #video_player once; initMediaSource() must not look it up again.
+                    assert.equal(videoLookups, 1, "initMediaSource/resetInHideFrame: skips redundant #video_player lookup");
+                }
+            }
+        }
+
+        // 3. LiveAudioOutputManager._resumeAudioContext() suppresses stale rejection warnings when
+        //    superseded by a newer _resumeAudioContext(), resume(), or resumeContext(), and guards
+        //    hostile .then getters on native rejected Promises while preserving owned warnings.
+        for (const mode of ["reentrantResumeAudioContext", "reentrantResume", "reentrantResumeContext", "owned"]) {
+            const warns = [];
+            const { LiveAudioOutputManager } = loadScript("live-media-manager.js", ["LiveAudioOutputManager"], {
+                console: { log() {}, warn: (...a) => warns.push(a.join(" ")), error() {} },
+            });
+            const mgr = new LiveAudioOutputManager();
+            let rejectFirst;
+            const fakeCtx1 = {
+                state: "suspended",
+                resume: () =>
+                    new Promise((_, rej) => {
+                        rejectFirst = rej;
+                    }),
+            };
+            mgr._resumeAudioContext(fakeCtx1);
+            if (mode === "reentrantResumeAudioContext") {
+                mgr._resumeAudioContext({ state: "running", resume: () => Promise.resolve() });
+            } else if (mode === "reentrantResume") {
+                mgr.resume();
+            } else if (mode === "reentrantResumeContext") {
+                mgr._initializeAudioContext = () => ({
+                    ready: Promise.resolve(),
+                    audioContext: { state: "running" },
+                });
+                mgr.resumeContext();
+            }
+            rejectFirst(new Error(`resume rejection (${mode})`));
+            await new Promise((r) => setTimeout(r, 10));
+            assert.equal(
+                warns.length,
+                mode === "owned" ? 1 : 0,
+                `_resumeAudioContext/${mode}: warning count`
+            );
+        }
+
+        // 3b. _resumeAudioContext(): hostile .then getter on native rejected Promise suppresses
+        //     unhandledRejection, warns once when owned, and suppresses warning when superseded.
+        for (const owned of [true, false]) {
+            const warns = [];
+            const { LiveAudioOutputManager } = loadScript("live-media-manager.js", ["LiveAudioOutputManager"], {
+                console: { log() {}, warn: (...a) => warns.push(a.join(" ")), error() {} },
+            });
+            const mgr = new LiveAudioOutputManager();
+            const fakeCtx = {
+                state: "suspended",
+                resume() {
+                    const p = Promise.reject(new Error(`native resume rejection (owned=${owned})`));
+                    Object.defineProperty(p, "then", {
+                        configurable: true,
+                        get() {
+                            if (!owned) mgr._resumeAudioContext({ state: "running" });
+                            throw new Error(`hostile resume .then (owned=${owned})`);
+                        },
+                    });
+                    return p;
+                },
+            };
+            mgr._resumeAudioContext(fakeCtx);
+            await new Promise((r) => setTimeout(r, 10));
+            assert.equal(warns.length, owned ? 1 : 0, `_resumeAudioContext hostile .then owned=${owned}: warns`);
+        }
+
+        assert.deepEqual(unhandled, [], "zero unhandled rejections across playVideoElement and _resumeAudioContext");
+    } finally {
+        process.off("unhandledRejection", onUnhandled);
+    }
+});

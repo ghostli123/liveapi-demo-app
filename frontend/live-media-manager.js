@@ -1437,27 +1437,63 @@ class LiveAudioOutputManager {
 
     /** @param {AudioContext | null} audioContext */
     _resumeAudioContext(audioContext) {
-        audioOutputResumeAudioContextCounts.set(this, (audioOutputResumeAudioContextCounts.get(this) || 0) + 1);
+        const resumeAudioContextCount = (audioOutputResumeAudioContextCounts.get(this) || 0) + 1;
+        audioOutputResumeAudioContextCounts.set(this, resumeAudioContextCount);
         const closeCount = audioOutputCloseCounts.get(this) || 0;
         const initCount = audioOutputInitCounts.get(this) || 0;
         const crashCount = audioOutputCrashCounts.get(this) || 0;
-        const isClosed = () =>
+        const resumeCount = audioOutputResumeCounts.get(this) || 0;
+        const resumeContextCount = audioOutputResumeContextCounts.get(this) || 0;
+        const isSuperseded = () =>
             (audioOutputCloseCounts.get(this) || 0) !== closeCount ||
             (audioOutputInitCounts.get(this) || 0) !== initCount ||
-            (audioOutputCrashCounts.get(this) || 0) !== crashCount;
-        if (audioContext && readAudioContextState(audioContext) === "suspended" && !isClosed()) {
+            (audioOutputCrashCounts.get(this) || 0) !== crashCount ||
+            (audioOutputResumeCounts.get(this) || 0) !== resumeCount ||
+            (audioOutputResumeContextCounts.get(this) || 0) !== resumeContextCount ||
+            (audioOutputResumeAudioContextCounts.get(this) || 0) !== resumeAudioContextCount;
+        if (audioContext && readAudioContextState(audioContext) === "suspended" && !isSuperseded()) {
+            let warned = false;
+            /** @param {unknown} error */
+            const warnOnce = (error) => {
+                if (warned || isSuperseded()) return;
+                warned = true;
+                console.warn("Could not resume audio playback:", error);
+            };
+            /** @param {unknown} value */
+            const suppressNativePromiseRejection = (value) => {
+                try {
+                    Promise.prototype.then.call(value, undefined, () => {});
+                } catch {
+                    // Non-Promise thenable or hostile constructor: skip stale invocation.
+                }
+            };
+            let result;
             try {
                 const resume = audioContext.resume;
-                if (!isClosed() && typeof resume === "function") {
-                    Promise.resolve(resume.call(audioContext)).catch((error) => {
-                        if (!isClosed()) {
-                            console.warn("Could not resume audio playback:", error);
-                        }
-                    });
+                if (!isSuperseded() && typeof resume === "function") {
+                    result = /** @type {unknown} */ (resume.call(audioContext));
                 }
             } catch (error) {
-                if (!isClosed()) {
-                    console.warn("Could not resume audio playback:", error);
+                warnOnce(error);
+                return;
+            }
+            if (result && (typeof result === "object" || typeof result === "function")) {
+                if (isSuperseded()) {
+                    suppressNativePromiseRejection(result);
+                    return;
+                }
+                try {
+                    const then = /** @type {{then?: unknown}} */ (result).then;
+                    if (isSuperseded()) {
+                        suppressNativePromiseRejection(result);
+                        return;
+                    }
+                    if (typeof then === "function") {
+                        then.call(result, undefined, warnOnce);
+                    }
+                } catch (error) {
+                    suppressNativePromiseRejection(result);
+                    warnOnce(error);
                 }
             }
         }
@@ -6039,31 +6075,59 @@ function invokeMediaCallbackIf(receiver, propertyName, shouldRun, ...args) {
 /**
  * Starts playback on a media element, routing synchronous throws and rejected
  * promises/thenables through `onError` at most once and ignoring missing
- * `.play()` methods or non-Promise return values.
+ * `.play()` methods or non-Promise return values. When `isStillOwned` is
+ * provided, skips invoking `.play()`, reading `.then`, or calling `onError`
+ * once superseded while suppressing any native Promise rejection.
  * @param {HTMLVideoElement | null | undefined} video
  * @param {(error: unknown) => void} onError
+ * @param {(() => boolean) | null} [isStillOwned=null]
  */
-function playVideoElement(video, onError) {
+function playVideoElement(video, onError, isStillOwned = null) {
     if (!video) return;
+    const shouldRun = () => (typeof isStillOwned === "function" ? Boolean(isStillOwned()) : true);
+    if (!shouldRun()) return;
     let handled = false;
     /** @param {unknown} error */
     const handleOnce = (error) => {
-        if (handled) return;
+        if (handled || !shouldRun()) return;
         handled = true;
         onError(error);
     };
+    /** @param {unknown} value */
+    const suppressNativePromiseRejection = (value) => {
+        try {
+            Promise.prototype.then.call(value, undefined, () => {});
+        } catch {
+            // Non-Promise thenable or hostile constructor: skip stale invocation.
+        }
+    };
+    let result;
     try {
         const play = video.play;
-        if (typeof play !== "function") return;
-        const result = /** @type {unknown} */ (play.call(video));
-        if (result && (typeof result === "object" || typeof result === "function")) {
+        if (!shouldRun() || typeof play !== "function") return;
+        result = /** @type {unknown} */ (play.call(video));
+    } catch (error) {
+        handleOnce(error);
+        return;
+    }
+    if (result && (typeof result === "object" || typeof result === "function")) {
+        if (!shouldRun()) {
+            suppressNativePromiseRejection(result);
+            return;
+        }
+        try {
             const then = /** @type {{then?: unknown}} */ (result).then;
+            if (!shouldRun()) {
+                suppressNativePromiseRejection(result);
+                return;
+            }
             if (typeof then === "function") {
                 then.call(result, undefined, handleOnce);
             }
+        } catch (error) {
+            suppressNativePromiseRejection(result);
+            handleOnce(error);
         }
-    } catch (error) {
-        handleOnce(error);
     }
 }
 
@@ -6625,11 +6689,8 @@ class LiveVideoOutputManager {
             runVideoOutputMethod(this, "hideAvatarFrame");
         }
 
-        const video =
-            !isSuperseded() || (!isReplaced() && previousObjectUrl)
-                ? getAvatarVideoElement(() => !isSuperseded())
-                : null;
-        clearMatchingVideoSrc(video, previousObjectUrl, false, "initMediaSource", () => !isReplaced());
+        const video = !isSuperseded() ? getAvatarVideoElement(() => !isSuperseded()) : null;
+        clearMatchingVideoSrc(video, previousObjectUrl, false, "initMediaSource", () => !isSuperseded());
         markRevokedVideoObjectUrl(this, previousObjectUrl);
         revokeObjectUrl(previousObjectUrl, () => !isSuperseded());
         if (isSuperseded()) return;
@@ -6901,21 +6962,25 @@ class LiveVideoOutputManager {
             removeActiveVideoInit(initRecord);
         }
         if (isStreamSuperseded()) return;
-        playVideoElement(video, (err) => {
-            if (isStreamSuperseded()) return;
-            try {
-                if (this.mediaSource !== mediaSource || this.playbackFailed) return;
-            } catch (readErr) {
-                if (!isStreamSuperseded()) {
-                    console.warn("playVideoElement state check warning:", readErr);
+        playVideoElement(
+            video,
+            (err) => {
+                if (isStreamSuperseded()) return;
+                try {
+                    if (this.mediaSource !== mediaSource || this.playbackFailed) return;
+                } catch (readErr) {
+                    if (!isStreamSuperseded()) {
+                        console.warn("playVideoElement state check warning:", readErr);
+                    }
+                    return;
                 }
-                return;
-            }
-            if (isStreamSuperseded()) return;
-            if (mediaErrorName(err) === "NotAllowedError" && !isStreamSuperseded()) {
-                invokeMediaCallbackIf(this, "onAutoplayBlocked", () => !isStreamSuperseded());
-            }
-        });
+                if (isStreamSuperseded()) return;
+                if (mediaErrorName(err) === "NotAllowedError" && !isStreamSuperseded()) {
+                    invokeMediaCallbackIf(this, "onAutoplayBlocked", () => !isStreamSuperseded());
+                }
+            },
+            () => !isStreamSuperseded()
+        );
     }
 
     attachVideoListeners(video) {
@@ -9098,17 +9163,21 @@ class G3RtcWebRtcManager {
                 // Leave `muted` alone: Connect unmutes in its click (script.js),
                 // and a resume renegotiates, so unmuting here would undo a mute
                 // the user set from the player's controls.
-                playVideoElement(videoEl, (err) => {
-                    const isPlayStillOwned = () =>
-                        isSessionOwned() && readTeardownField(() => this.pc) === pc && isSessionOwned();
-                    if (!isPlayStillOwned()) {
-                        return;
-                    }
-                    console.warn("[WebRTC] Auto-play warning on video_player:", err);
-                    if (mediaErrorName(err) === "NotAllowedError" && isPlayStillOwned()) {
-                        invokeMediaCallbackIf(this, "onAutoplayBlocked", isPlayStillOwned);
-                    }
-                });
+                const isPlayStillOwned = () =>
+                    isSessionOwned() && readTeardownField(() => this.pc) === pc && isSessionOwned();
+                playVideoElement(
+                    videoEl,
+                    (err) => {
+                        if (!isPlayStillOwned()) {
+                            return;
+                        }
+                        console.warn("[WebRTC] Auto-play warning on video_player:", err);
+                        if (mediaErrorName(err) === "NotAllowedError" && isPlayStillOwned()) {
+                            invokeMediaCallbackIf(this, "onAutoplayBlocked", isPlayStillOwned);
+                        }
+                    },
+                    isPlayStillOwned
+                );
                 // A synchronous videoEl.play() throw can invoke onAutoplayBlocked
                 // synchronously, which may close() or replace this session.
                 if (!isSessionOwned() || this.pc !== pc || !isSessionOwned()) return;
