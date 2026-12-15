@@ -52800,3 +52800,356 @@ test("window load insecure-context notice gates warning logs on modal ownership"
         );
     }
 });
+
+test("handleRecordClick() cancel() and stopRecording() guard stoppingRecorders and suppress stale cancel/cleanup logs across supersession", async () => {
+    // 1. Re-entrant abandonActiveRecording() inside cancel()'s activeRecorder.stop()
+    //    must not invoke stop() a second time or log stale cancel errors (both when
+    //    cleanupRecording is present and when it was cleared before stop()).
+    for (const clearCleanupBeforeAbandon of [false, true]) {
+        const errors = [];
+        let stopCalls = 0;
+        let trackStops = 0;
+        let appRef = null;
+        class ReentrantCancelMediaRecorder {
+            constructor(stream) {
+                this.stream = stream;
+                this.state = "inactive";
+            }
+            start() {
+                this.state = "recording";
+            }
+            stop() {
+                stopCalls++;
+                if (stopCalls === 1) {
+                    appRef.context.abandonActiveRecording();
+                }
+                throw new Error("superseded cancel stop boom");
+            }
+        }
+        appRef = loadApp({
+            MediaRecorder: ReentrantCancelMediaRecorder,
+            navigator: {
+                mediaDevices: {
+                    getUserMedia: async () => ({
+                        getTracks: () => [{ kind: "audio", readyState: "live", stop: () => { trackStops++; } }],
+                    }),
+                },
+            },
+            setTimeout: () => 1,
+            clearTimeout() {},
+            console: { log() {}, warn() {}, error: (...a) => errors.push(a.join(" ")) },
+        });
+        appRef.context.openModal();
+        appRef.element("newVoiceName").value = "ReentrantCancelVoice";
+        await appRef.context.handleRecordClick();
+        if (clearCleanupBeforeAbandon) {
+            appRef.context.AppState.cleanupRecording = null;
+        }
+        errors.length = 0;
+        assert.doesNotThrow(() => appRef.context.abandonActiveRecording());
+        assert.equal(stopCalls, 1, `clearCleanup=${clearCleanupBeforeAbandon}: stop() called once`);
+        assert.equal(trackStops >= 1, true, `clearCleanup=${clearCleanupBeforeAbandon}: stream tracks stopped`);
+        assert.deepEqual(errors, [], `clearCleanup=${clearCleanupBeforeAbandon}: no stale cancel error log`);
+    }
+
+    // 2. Owned abandonActiveRecording() -> cancel() -> stop() throw still logs once.
+    {
+        const errors = [];
+        let trackStops = 0;
+        class OwnedThrowingMediaRecorder {
+            constructor(stream) {
+                this.stream = stream;
+                this.state = "inactive";
+            }
+            start() {
+                this.state = "recording";
+            }
+            stop() {
+                throw new Error("owned cancel stop boom");
+            }
+        }
+        const app = loadApp({
+            MediaRecorder: OwnedThrowingMediaRecorder,
+            navigator: {
+                mediaDevices: {
+                    getUserMedia: async () => ({
+                        getTracks: () => [{ kind: "audio", readyState: "live", stop: () => { trackStops++; } }],
+                    }),
+                },
+            },
+            setTimeout: () => 1,
+            clearTimeout() {},
+            console: { log() {}, warn() {}, error: (...a) => errors.push(a.join(" ")) },
+        });
+        app.context.openModal();
+        app.element("newVoiceName").value = "OwnedCancelVoice";
+        await app.context.handleRecordClick();
+        errors.length = 0;
+        app.context.abandonActiveRecording();
+        assert.equal(trackStops, 1, "owned cancel throw stops stream tracks");
+        assert.equal(errors.length, 1, "owned cancel throw logs once");
+        assert.match(errors[0], /Could not stop voice recording during cancel:/);
+    }
+
+    // 3. abortSupersededTake() calling cancel() and cleanupTake() after a newer
+    //    handleRecordClick() bumped recordingAttempt (before claiming recordingTakeToken)
+    //    must suppress stale cancel and stream-stop error logs while still stopping tracks.
+    {
+        const errors = [];
+        let stopCalls = 0;
+        let trackStops = 0;
+        const gumResolvers = [];
+        class ThrowingAbortMediaRecorder {
+            constructor(stream) {
+                this._stream = stream;
+                this.state = "inactive";
+            }
+            get stream() {
+                throw new Error("superseded stream getter boom");
+            }
+            start() {
+                this.state = "recording";
+            }
+            stop() {
+                stopCalls++;
+                throw new Error("superseded abort stop boom");
+            }
+        }
+        const app = loadApp({
+            MediaRecorder: ThrowingAbortMediaRecorder,
+            navigator: {
+                mediaDevices: {
+                    getUserMedia: () =>
+                        new Promise((resolve, reject) => {
+                            gumResolvers.push({ resolve, reject });
+                        }),
+                },
+            },
+            setTimeout: () => 1,
+            clearTimeout() {},
+            console: { log() {}, warn() {}, error: (...a) => errors.push(a.join(" ")) },
+        });
+        app.context.openModal();
+        app.element("newVoiceName").value = "AbortSupersededVoice";
+
+        let click2Promise = null;
+        let storedIsRecording = false;
+        let triggeredSecondClick = false;
+        Object.defineProperty(app.context.AppState, "isRecording", {
+            configurable: true,
+            get() {
+                return storedIsRecording;
+            },
+            set(v) {
+                if (v && !triggeredSecondClick) {
+                    triggeredSecondClick = true;
+                    click2Promise = app.context.handleRecordClick();
+                }
+                storedIsRecording = v;
+            },
+        });
+
+        const click1Promise = app.context.handleRecordClick();
+        await Promise.resolve();
+        gumResolvers[0].resolve({
+            getTracks: () => [{ kind: "audio", readyState: "live", stop: () => { trackStops++; } }],
+        });
+        await click1Promise;
+
+        assert.equal(stopCalls, 1, "abortSupersededTake still calls recorder.stop() once");
+        assert.equal(trackStops, 1, "abortSupersededTake still stops fallback stream tracks");
+        assert.equal(app.context.AppState.mediaRecorder, null, "abortSupersededTake clears owned mediaRecorder");
+        assert.deepEqual(errors, [], "abortSupersededTake suppresses stale cancel and stream error logs");
+
+        if (gumResolvers[1]) {
+            gumResolvers[1].reject(new Error("cleanup"));
+        }
+        if (click2Promise) await click2Promise;
+    }
+
+    // 4. handleRecordClick() catch block after recorder.start(): suppresses cancel error log
+    //    when superseded by a newer recordingAttempt, and still logs when owned.
+    for (const mode of ["superseded", "owned"]) {
+        const errors = [];
+        let stopCalls = 0;
+        let trackStops = 0;
+        const gumResolvers = [];
+        class CatchCancelMediaRecorder {
+            constructor(stream) {
+                this.stream = stream;
+                this.state = "inactive";
+            }
+            start() {
+                this.state = "recording";
+            }
+            stop() {
+                stopCalls++;
+                throw new Error(`catch cancel stop boom (${mode})`);
+            }
+        }
+        const app = loadApp({
+            MediaRecorder: CatchCancelMediaRecorder,
+            navigator: {
+                mediaDevices: {
+                    getUserMedia: () =>
+                        new Promise((resolve, reject) => {
+                            gumResolvers.push({ resolve, reject });
+                        }),
+                },
+            },
+            setTimeout: () => 1,
+            clearTimeout() {},
+            console: { log() {}, warn() {}, error: (...a) => errors.push(a.join(" ")) },
+        });
+        app.context.openModal();
+        app.element("newVoiceName").value = `CatchCancelVoice-${mode}`;
+
+        let click2Promise = null;
+        let threwOnce = false;
+        Object.defineProperty(app.context.AppState, "recordingStartTime", {
+            configurable: true,
+            get() {
+                return null;
+            },
+            set() {
+                if (!threwOnce) {
+                    threwOnce = true;
+                    if (mode === "superseded") {
+                        click2Promise = app.context.handleRecordClick();
+                    }
+                    throw new Error(`recordingStartTime setter boom (${mode})`);
+                }
+            },
+        });
+
+        const click1Promise = app.context.handleRecordClick();
+        await Promise.resolve();
+        gumResolvers[0].resolve({
+            getTracks: () => [{ kind: "audio", readyState: "live", stop: () => { trackStops++; } }],
+        });
+        await click1Promise;
+
+        assert.equal(stopCalls, 1, `catch/${mode}: recorder.stop() called once`);
+        assert.equal(trackStops, 1, `catch/${mode}: stream tracks stopped`);
+        const cancelLogs = errors.filter((e) => e.includes("Could not stop voice recording during cancel:"));
+        assert.equal(cancelLogs.length, mode === "owned" ? 1 : 0, `catch/${mode}: cancel error log count`);
+
+        if (gumResolvers[1]) {
+            gumResolvers[1].reject(new Error("cleanup"));
+        }
+        if (click2Promise) await click2Promise;
+    }
+
+    // 5. stopRecording(): re-entrant abandonActiveRecording() or stopRecording() inside
+    //    recorder.stop() must not invoke stop() twice, must stop stream tracks, and must not
+    //    enter Processing... or log stale errors.
+    for (const action of ["abandon", "stopRecording"]) {
+        const errors = [];
+        let stopCalls = 0;
+        let trackStops = 0;
+        let appRef = null;
+        class ReentrantStopMediaRecorder {
+            constructor(stream) {
+                this.stream = stream;
+                this.state = "inactive";
+            }
+            start() {
+                this.state = "recording";
+            }
+            stop() {
+                stopCalls++;
+                if (stopCalls === 1) {
+                    if (action === "abandon") {
+                        appRef.context.abandonActiveRecording();
+                    } else {
+                        appRef.context.stopRecording();
+                    }
+                }
+            }
+        }
+        appRef = loadApp({
+            MediaRecorder: ReentrantStopMediaRecorder,
+            navigator: {
+                mediaDevices: {
+                    getUserMedia: async () => ({
+                        getTracks: () => [{ kind: "audio", readyState: "live", stop: () => { trackStops++; } }],
+                    }),
+                },
+            },
+            setTimeout: () => 1,
+            clearTimeout() {},
+            console: { log() {}, warn() {}, error: (...a) => errors.push(a.join(" ")) },
+        });
+        appRef.context.openModal();
+        appRef.element("newVoiceName").value = `ReentrantStop-${action}`;
+        appRef.element("processingSpinner").hidden = true;
+        await appRef.context.handleRecordClick();
+        errors.length = 0;
+
+        assert.doesNotThrow(() => appRef.context.stopRecording(), `stopRecording/${action}`);
+        assert.equal(stopCalls, 1, `stopRecording/${action}: stop() invoked once`);
+        assert.deepEqual(errors, [], `stopRecording/${action}: no error logs`);
+        if (action === "abandon") {
+            assert.equal(trackStops, 1, "stopRecording/abandon: stream tracks stopped via cancel()");
+            assert.equal(
+                appRef.element("processingSpinner").hidden,
+                true,
+                "stopRecording/abandon: does not enter Processing..."
+            );
+        }
+    }
+
+    // 6. Direct AppState.cancelRecording() after recordingAttempt was bumped by a newer take
+    //    suppresses stale cancel error log while still stopping tracks.
+    {
+        const errors = [];
+        let trackStops = 0;
+        const gumResolvers = [];
+        class DirectCancelMediaRecorder {
+            constructor(stream) {
+                this.stream = stream;
+                this.state = "inactive";
+            }
+            start() {
+                this.state = "recording";
+            }
+            stop() {
+                throw new Error("direct superseded cancel stop boom");
+            }
+        }
+        const app = loadApp({
+            MediaRecorder: DirectCancelMediaRecorder,
+            navigator: {
+                mediaDevices: {
+                    getUserMedia: () =>
+                        new Promise((resolve, reject) => {
+                            gumResolvers.push({ resolve, reject });
+                        }),
+                },
+            },
+            setTimeout: () => 1,
+            clearTimeout() {},
+            console: { log() {}, warn() {}, error: (...a) => errors.push(a.join(" ")) },
+        });
+        app.context.openModal();
+        app.element("newVoiceName").value = "DirectCancelVoice";
+        const click1 = app.context.handleRecordClick();
+        await Promise.resolve();
+        gumResolvers[0].resolve({
+            getTracks: () => [{ kind: "audio", readyState: "live", stop: () => { trackStops++; } }],
+        });
+        await click1;
+        const savedCancel = app.context.AppState.cancelRecording;
+        app.context.AppState.isRecording = false;
+        const click2 = app.context.handleRecordClick();
+        await Promise.resolve();
+        errors.length = 0;
+        savedCancel();
+        assert.equal(trackStops, 1, "direct superseded cancel still stops tracks");
+        assert.deepEqual(errors, [], "direct superseded cancel suppresses stale error log");
+        if (gumResolvers[1]) {
+            gumResolvers[1].reject(new Error("cleanup"));
+        }
+        await click2;
+    }
+});

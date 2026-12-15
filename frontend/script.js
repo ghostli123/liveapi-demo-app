@@ -8407,8 +8407,9 @@ let recordingAbandonCount = 0;
 // Monotonic counter advanced whenever stopRecording() transitions a take, so
 // handleRecordClick() detects a synchronous stopRecording() during setup.
 let recordingStopCount = 0;
-// Recorders currently inside abandonActiveRecording()'s stop() call, preventing
-// unbounded recursion if a custom recorder.stop() re-entrantly abandons.
+// Recorders currently inside a stop() call (via abandonActiveRecording(),
+// handleRecordClick()'s cancel(), or stopRecording()), preventing duplicate
+// stop() calls or unbounded recursion if a custom recorder.stop() re-enters.
 /** @type {WeakSet<object>} */
 const stoppingRecorders = new WeakSet();
 
@@ -8971,10 +8972,14 @@ async function handleRecordClick() {
         let recorder = null;
         /** @type {number | null} */
         let limitTimer = null;
+        /** @type {((isCallerOwned?: () => boolean) => void) | null} */
+        let cancelTake = null;
         /** @type {(() => void) | null} */
         let cancel = null;
-        /** @type {(() => void) | null} */
+        /** @type {((isCleanupOwned?: () => boolean) => void) | null} */
         let cleanupTake = null;
+        /** @type {(() => void) | null} */
+        let cleanupTakeHook = null;
         let takeToken = 0;
         let mediaRecorderAttempted = false;
         let cleanupRecordingAttempted = false;
@@ -9018,7 +9023,7 @@ async function handleRecordClick() {
                 clearOwnedAppStateField("cancelRecording", cancel, isCurrentTake);
             }
             if (cleanupRecordingAttempted) {
-                clearOwnedAppStateField("cleanupRecording", cleanupTake, isCurrentTake);
+                clearOwnedAppStateField("cleanupRecording", cleanupTakeHook, isCurrentTake);
             }
             if (mediaRecorderAttempted) {
                 clearOwnedAppStateField("mediaRecorder", recorder, isCurrentTake);
@@ -9027,12 +9032,13 @@ async function handleRecordClick() {
         const abortSupersededTake = () => {
             const alreadyCancelled = cancelled;
             cancelled = true;
-            if (recorderStarted && cancel && !cleanedUp && !alreadyCancelled) {
-                runCleanupStep("cancel voice recording", cancel);
+            if (recorderStarted && cancelTake && !cleanedUp && !alreadyCancelled) {
+                const activeCancelTake = cancelTake;
+                runCleanupStep("cancel voice recording", () => activeCancelTake(() => false), () => false);
             }
             if (cleanupTake) {
                 const wasCleanedUp = cleanedUp;
-                cleanupTake();
+                cleanupTake(() => false);
                 if (wasCleanedUp) {
                     clearOwnedRecordingFields();
                 }
@@ -9113,44 +9119,90 @@ async function handleRecordClick() {
                 stopRecording();
             }, MAX_VOICE_SAMPLE_S * 1000);
             const activeRecorder = recorder;
-            cleanupTake = () => {
+            cleanupTake = (isCleanupOwned) => {
                 if (cleanedUp) return;
                 cleanedUp = true;
+                const isStreamOwned =
+                    typeof isCleanupOwned === "function"
+                        ? () => isCurrentTake() && Boolean(isCleanupOwned()) && isCurrentTake()
+                        : isCurrentTake;
                 runCleanupStep(
                     "stop voice recording stream",
-                    () => stopStreamTracks(recorderStream(activeRecorder, isCurrentTake) || stream, "voice recording", isCurrentTake),
-                    isCurrentTake
+                    () => stopStreamTracks(recorderStream(activeRecorder, isStreamOwned) || stream, "voice recording", isStreamOwned),
+                    isStreamOwned
                 );
                 clearLimitTimer();
                 clearOwnedRecordingFields();
+            };
+            cleanupTakeHook = () => {
+                if (cleanupTake) cleanupTake();
             };
             if (isTakeSuperseded()) {
                 abortSupersededTake();
                 return;
             }
             cleanupRecordingAttempted = true;
-            setAppState("cleanupRecording", cleanupTake);
+            setAppState("cleanupRecording", cleanupTakeHook);
             if (isTakeSuperseded() || cleanedUp) {
                 abortSupersededTake();
                 return;
             }
-            cancel = () => {
+            cancelTake = (isCallerOwned) => {
                 cancelled = true;
                 if (cleanedUp) return;
+                const abandonCountAtCancel = recordingAbandonCount;
+                const stopCountAtCancel = recordingStopCount;
+                const attemptCountAtCancel = AppStateAttemptCounts.recordingAttempt;
+                const hasCancelScalarOwnership = () =>
+                    !cleanedUp &&
+                    isCurrentTake() &&
+                    recordingAbandonCount === abandonCountAtCancel &&
+                    recordingStopCount === stopCountAtCancel &&
+                    AppStateAttemptCounts.recordingAttempt === attemptCountAtCancel;
+                const isCancelOwned = () =>
+                    hasCancelScalarOwnership() &&
+                    (!isCallerOwned || Boolean(isCallerOwned())) &&
+                    hasCancelScalarOwnership() &&
+                    (abandonCountAtCancel !== abandonCountAtStart ||
+                        !isAttemptSuperseded("recordingAttempt", attempt, attemptCount)) &&
+                    hasCancelScalarOwnership();
+                const activeRecorderObj =
+                    activeRecorder && (typeof activeRecorder === "object" || typeof activeRecorder === "function")
+                        ? /** @type {object} */ (activeRecorder)
+                        : null;
+                if (activeRecorderObj && stoppingRecorders.has(activeRecorderObj)) {
+                    if (!cleanedUp && cleanupTake) cleanupTake(isCancelOwned);
+                    chunks.length = 0;
+                    return;
+                }
+                if (activeRecorderObj) {
+                    stoppingRecorders.add(activeRecorderObj);
+                }
                 try {
                     const stop = activeRecorder.stop;
-                    if (cleanedUp) return;
+                    if (!hasCancelScalarOwnership()) {
+                        if (!cleanedUp && cleanupTake) cleanupTake(() => false);
+                        chunks.length = 0;
+                        return;
+                    }
                     if (typeof stop !== "function") {
                         throw new TypeError("MediaRecorder.stop is not a function");
                     }
                     stop.call(activeRecorder);
                 } catch (error) {
-                    if (!cleanedUp && isCurrentTake()) {
+                    if (isCancelOwned()) {
                         console.error("Could not stop voice recording during cancel:", error);
                     }
-                    if (!cleanedUp && cleanupTake) cleanupTake();
+                    if (!cleanedUp && cleanupTake) cleanupTake(isCancelOwned);
                     chunks.length = 0;
+                } finally {
+                    if (activeRecorderObj) {
+                        stoppingRecorders.delete(activeRecorderObj);
+                    }
                 }
+            };
+            cancel = () => {
+                if (cancelTake) cancelTake();
             };
             cancelRecordingAttempted = true;
             setAppState("cancelRecording", cancel);
@@ -9455,12 +9507,17 @@ async function handleRecordClick() {
                 isCatchFallbackScalarSuperseded() ||
                 (modalWasOpen && !isModalOpen()) ||
                 isCatchFallbackScalarSuperseded();
-            if (recorderStarted && cancel && !cleanedUp && !alreadyCancelled) {
-                runCleanupStep("cancel voice recording", cancel, () => !isCatchFallbackSuperseded());
+            const isCatchCancelOwned = () =>
+                !isCatchFallbackSuperseded() &&
+                (!hasAttempt || !isAttemptSuperseded("recordingAttempt", attempt, attemptCount)) &&
+                !isCatchFallbackScalarSuperseded();
+            if (recorderStarted && cancelTake && !cleanedUp && !alreadyCancelled) {
+                const activeCancelTake = cancelTake;
+                runCleanupStep("cancel voice recording", () => activeCancelTake(isCatchCancelOwned), isCatchCancelOwned);
             }
             if (cleanupTake) {
                 const wasCleanedUp = cleanedUp;
-                cleanupTake();
+                cleanupTake(isCatchCancelOwned);
                 if (wasCleanedUp) {
                     clearOwnedRecordingFields();
                 }
@@ -9579,6 +9636,11 @@ function stopRecording() {
             const stop = recorder.stop;
             if (!isSameTake()) return;
             if (typeof stop === "function") {
+                const recorderObj =
+                    typeof recorder === "object" || typeof recorder === "function"
+                        ? /** @type {object} */ (recorder)
+                        : null;
+                if (recorderObj && stoppingRecorders.has(recorderObj)) return;
                 // Clear isRecording before invoking recorder.stop() so a custom/mock
                 // MediaRecorder firing onstop synchronously does not misclassify
                 // this intentional stop as an unplugged microphone.
@@ -9587,7 +9649,16 @@ function stopRecording() {
                 clearedIsRecording = true;
                 if (!isSameTake()) return;
                 uiGenBeforeStop = recordButtonUiGeneration;
-                stop.call(recorder);
+                if (recorderObj) {
+                    stoppingRecorders.add(recorderObj);
+                }
+                try {
+                    stop.call(recorder);
+                } finally {
+                    if (recorderObj) {
+                        stoppingRecorders.delete(recorderObj);
+                    }
+                }
                 stopped = true;
             } else {
                 stopError = new Error("recorder is unavailable.");
