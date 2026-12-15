@@ -31956,3 +31956,330 @@ test("postWithRetry() re-checks isCurrent and signal after retry warning before 
         }
     }
 });
+
+test("onReceiveMessage() and webSocket.onopen re-check ownership after console.error() before teardown and reporting", async () => {
+    const cases = [
+        {
+            name: "isSetupComplete",
+            logPrefix: "Error recording setup completion:",
+            expectedReport: /Could not start the session: setupComplete setter boom/,
+            frame: { setupComplete: {} },
+            setup(api) {
+                let stored = false;
+                Object.defineProperty(api, "isSetupComplete", {
+                    configurable: true,
+                    get() {
+                        return stored;
+                    },
+                    set(value) {
+                        if (value === true) {
+                            throw new Error("setupComplete setter boom");
+                        }
+                        stored = value;
+                    },
+                });
+            },
+        },
+        {
+            name: "fallBackToWebSocketMedia",
+            logPrefix: "Error switching media to the WebSocket:",
+            expectedReport: /Could not switch media to the WebSocket: fallback boom/,
+            frame: { setupComplete: {} },
+            setup(api) {
+                api.transportMode = "webrtc";
+                api.fallBackToWebSocketMedia = () => {
+                    throw new Error("fallback boom");
+                };
+            },
+        },
+        {
+            name: "completeSession",
+            logPrefix: "[WebRTC] Failed to complete session with answerSdp:",
+            expectedReport: /WebRTC answer negotiation failed: sdp boom/,
+            frame: { setupComplete: { rtcSetupComplete: { answerSdp: "v=0\r\n" } } },
+            setup(api) {
+                api.transportMode = "webrtc";
+                api.webRtcManager = {
+                    completeSession: () => Promise.reject(new Error("sdp boom")),
+                    close() {},
+                };
+            },
+        },
+        {
+            name: "onConnectionStarted",
+            logPrefix: "Error starting the connection:",
+            expectedReport: /Could not start the session: start boom/,
+            frame: { setupComplete: {} },
+            setup(api) {
+                api.onConnectionStarted = () => {
+                    throw new Error("start boom");
+                };
+            },
+        },
+        {
+            name: "webSocket.onopen",
+            logPrefix: "Failed during initial setup:",
+            expectedReport: /Setup failed: init setup boom/,
+            frame: null,
+            setup(api) {
+                api.sendInitialSetupMessages = () => Promise.reject(new Error("init setup boom"));
+            },
+        },
+    ];
+
+    for (const tc of cases) {
+        const modes =
+            tc.name === "webSocket.onopen"
+                ? ["reentrantReplace", "swapSocket", "owned"]
+                : ["reentrantReplace", "owned"];
+        for (const mode of modes) {
+            const sockets = [];
+            class TrackingWebSocket {
+                static CONNECTING = 0;
+                static OPEN = 1;
+                static CLOSED = 3;
+                constructor(url) {
+                    this.url = url;
+                    this.readyState = TrackingWebSocket.OPEN;
+                    this.closed = false;
+                    sockets.push(this);
+                }
+                send() {}
+                close() {
+                    this.closed = true;
+                    this.readyState = TrackingWebSocket.CLOSED;
+                }
+            }
+            const reported = [];
+            const errorLogs = [];
+            let api;
+            let replacementWs = null;
+            const ctx = loadScript("gemini-live-api.js", ["GeminiLiveAPI"], {
+                WebSocket: TrackingWebSocket,
+                console: {
+                    log() {},
+                    warn() {},
+                    error(...args) {
+                        const msg = args.join(" ");
+                        errorLogs.push(msg);
+                        if (msg.includes(tc.logPrefix)) {
+                            if (mode === "reentrantReplace") {
+                                api.disconnect();
+                                api.setupWebSocketToService("replacement-session");
+                                replacementWs = api.webSocket;
+                            } else if (mode === "swapSocket") {
+                                replacementWs = new TrackingWebSocket("ws://x/ws?session_id=swapped");
+                                api.webSocket = replacementWs;
+                            }
+                        }
+                    },
+                },
+                setTimeout: () => 1,
+                clearTimeout() {},
+                setInterval: () => 1,
+                clearInterval() {},
+                document: { getElementById: () => ({ textContent: "" }) },
+            });
+            api = new ctx.GeminiLiveAPI("ws://x/ws", "/api/control", "/api/post_endpoint");
+            api.onErrorMessage = (msg) => reported.push(msg);
+            api.setupWebSocketToService("initial-session");
+            const initialWs = sockets[0];
+            tc.setup(api);
+            if (tc.frame) {
+                api.onReceiveMessage({ data: JSON.stringify(tc.frame) });
+            } else {
+                await initialWs.onopen();
+            }
+            await new Promise((r) => setImmediate(r));
+            assert.equal(
+                errorLogs.filter((m) => m.includes(tc.logPrefix)).length,
+                1,
+                `${tc.name}/${mode}: logged error once`
+            );
+            if (mode === "owned") {
+                assert.equal(initialWs.closed, true, `${tc.name}/${mode}: tore down original socket`);
+                assert.equal(reported.length, 1, `${tc.name}/${mode}: reported error once`);
+                assert.match(reported[0], tc.expectedReport, `${tc.name}/${mode}: reported expected error`);
+            } else {
+                assert.ok(replacementWs, `${tc.name}/${mode}: created replacement socket`);
+                assert.equal(
+                    replacementWs.closed,
+                    false,
+                    `${tc.name}/${mode}: kept replacement socket open`
+                );
+                assert.equal(
+                    api.webSocket,
+                    replacementWs,
+                    `${tc.name}/${mode}: preserved replacement webSocket reference`
+                );
+                assert.deepEqual(reported, [], `${tc.name}/${mode}: suppressed stale error report`);
+            }
+        }
+    }
+});
+
+test("connect() prepare, open, and idle-timer catches re-check ownership after console.error() before teardown and reporting", async () => {
+    const cases = [
+        {
+            name: "prepare-custom",
+            expectedReport: /Could not start the connection: prep boom/,
+            modes: ["reentrantReplace", "owned"],
+            setup(api) {
+                api.prepare = async () => {
+                    throw new Error("prep boom");
+                };
+            },
+        },
+        {
+            name: "prepare-createdByProto",
+            expectedReport: /Could not start the connection: post-prepare boom/,
+            modes: ["reentrantReplace", "reentrantAlreadyAbandoned", "owned"],
+            setup(api) {
+                const origPrepare = api.prepare;
+                api.initBackendService = async () => ({ project_id: "p1", idle_timeout_s: 0 });
+                api.setupFuncDeclarationToService = async () => {};
+                api.prepare = async function (attempt) {
+                    await origPrepare.call(this, attempt);
+                    throw new Error("post-prepare boom");
+                };
+            },
+        },
+        {
+            name: "open-custom",
+            expectedReport: /Could not open the WebSocket connection: open boom/,
+            modes: ["reentrantReplace", "reentrantAlreadyAbandoned", "owned"],
+            setup(api) {
+                api.prepare = async () => true;
+                api.openPreparedWebSocket = () => {
+                    throw new Error("open boom");
+                };
+            },
+        },
+        {
+            name: "idle-custom",
+            expectedReport: /Could not start the session idle timer: idle boom/,
+            modes: ["reentrantReplace", "owned"],
+            setup(api) {
+                api.prepare = async () => true;
+                api._startIdleTimerForSession = () => {
+                    throw new Error("idle boom");
+                };
+            },
+        },
+    ];
+
+    for (const tc of cases) {
+        for (const mode of tc.modes) {
+            const sockets = [];
+            class TrackingWebSocket {
+                static CONNECTING = 0;
+                static OPEN = 1;
+                static CLOSED = 3;
+                constructor(url) {
+                    this.url = url;
+                    this.readyState = TrackingWebSocket.CONNECTING;
+                    this.closed = false;
+                    sockets.push(this);
+                }
+                send() {}
+                close() {
+                    this.closed = true;
+                    this.readyState = TrackingWebSocket.CLOSED;
+                }
+            }
+            const reported = [];
+            const abandoned = [];
+            const errorLogs = [];
+            let api;
+            let replacementWs = null;
+            let originalSessionId = null;
+            const ctx = loadScript("gemini-live-api.js", ["GeminiLiveAPI"], {
+                WebSocket: TrackingWebSocket,
+                AbortController,
+                fetch: async () => ({
+                    ok: true,
+                    headers: { get: () => "application/json" },
+                    json: async () => ({}),
+                }),
+                console: {
+                    log() {},
+                    warn() {},
+                    error(...args) {
+                        const msg = args.join(" ");
+                        errorLogs.push(msg);
+                        if (msg.includes("connect(): Connection sequence failed.")) {
+                            if (mode === "reentrantAlreadyAbandoned") {
+                                api.abandonSession(originalSessionId);
+                            }
+                            if (mode === "reentrantReplace" || mode === "reentrantAlreadyAbandoned") {
+                                api.disconnect();
+                                api.sessionId = "replacement-session";
+                                api.setupWebSocketToService("replacement-session");
+                                replacementWs = api.webSocket;
+                            }
+                        }
+                    },
+                },
+                setTimeout: () => 1,
+                clearTimeout() {},
+                setInterval: () => 1,
+                clearInterval() {},
+                document: { getElementById: () => ({ textContent: "" }) },
+            });
+            api = new ctx.GeminiLiveAPI("ws://x/ws", "/api/control", "/api/post_endpoint");
+            api.onErrorMessage = (msg) => reported.push(msg);
+            const origAbandon = api.abandonSession;
+            api.abandonSession = function (sid) {
+                abandoned.push(sid);
+                return origAbandon.call(this, sid);
+            };
+            tc.setup(api);
+            const connectPromise = api.connect();
+            originalSessionId = api.sessionId;
+            await connectPromise;
+            assert.equal(
+                errorLogs.filter((m) => m.includes("connect(): Connection sequence failed.")).length,
+                1,
+                `${tc.name}/${mode}: logged error once`
+            );
+            if (mode === "owned") {
+                assert.equal(reported.length, 1, `${tc.name}/${mode}: reported error once`);
+                assert.match(reported[0], tc.expectedReport, `${tc.name}/${mode}: reported expected error`);
+                if (tc.name === "prepare-custom") {
+                    assert.deepEqual(abandoned, [], `${tc.name}/${mode}: no session to abandon`);
+                } else {
+                    assert.deepEqual(
+                        abandoned,
+                        [originalSessionId],
+                        `${tc.name}/${mode}: abandoned original session once`
+                    );
+                }
+                if (tc.name === "idle-custom") {
+                    assert.equal(sockets[0].closed, true, `${tc.name}/${mode}: closed opened socket`);
+                }
+            } else {
+                assert.ok(replacementWs, `${tc.name}/${mode}: created replacement socket`);
+                assert.equal(
+                    replacementWs.closed,
+                    false,
+                    `${tc.name}/${mode}: kept replacement socket open`
+                );
+                assert.equal(
+                    api.webSocket,
+                    replacementWs,
+                    `${tc.name}/${mode}: preserved replacement webSocket reference`
+                );
+                assert.deepEqual(reported, [], `${tc.name}/${mode}: suppressed stale error report`);
+                if (tc.name === "prepare-custom") {
+                    assert.deepEqual(abandoned, [], `${tc.name}/${mode}: no session to abandon`);
+                } else {
+                    assert.deepEqual(
+                        abandoned,
+                        [originalSessionId],
+                        `${tc.name}/${mode}: abandoned original session exactly once`
+                    );
+                }
+            }
+        }
+    }
+});

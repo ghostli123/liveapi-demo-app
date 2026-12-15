@@ -3170,11 +3170,14 @@ class GeminiLiveAPI {
                 return;
             }
             console.error("connect(): Connection sequence failed.", error);
-            if (createdByProto) {
+            if (
+                createdByProto &&
+                getApiCounter(abandonSessionCounts, this) === abandonBeforePrepare
+            ) {
                 runGeminiTeardownMethod(this, "abandonSession", sessionId);
-                if (isPrepareSuperseded(invokingPrepare)) {
-                    return;
-                }
+            }
+            if (isPrepareSuperseded(invokingPrepare)) {
+                return;
             }
             runGeminiErrorTeardownAndReport(
                 this,
@@ -3275,6 +3278,12 @@ class GeminiLiveAPI {
                 return;
             }
             console.error("connect(): Connection sequence failed.", error);
+            if (isOpenSuperseded(invokingOpen)) {
+                if (shouldAbandonOnOpenSuperseded()) {
+                    runGeminiTeardownMethod(this, "abandonSession", sessionId);
+                }
+                return;
+            }
             if (getApiCounter(abandonSessionCounts, this) === abandonBeforeOpen) {
                 runGeminiTeardownMethod(this, "abandonSession", sessionId);
                 if (isOpenSuperseded(invokingOpen)) {
@@ -3349,6 +3358,9 @@ class GeminiLiveAPI {
                 return;
             }
             console.error("connect(): Connection sequence failed.", error);
+            if (isIdleSuperseded(invokingIdle)) {
+                return;
+            }
             if (getApiCounter(abandonSessionCounts, this) === abandonBeforeIdle) {
                 runGeminiTeardownMethod(this, "abandonSession", sessionId);
                 if (isIdleSuperseded(invokingIdle)) {
@@ -5054,6 +5066,7 @@ class GeminiLiveAPI {
                 } catch (error) {
                     if (!isCurrent()) return;
                     console.error("Error recording setup completion:", error);
+                    if (!isCurrent()) return;
                     runGeminiErrorTeardownAndReport(
                         this,
                         () => `Could not start the session: ${formatErrorReason(error)}`
@@ -5080,6 +5093,7 @@ class GeminiLiveAPI {
                         (error) => {
                             if (!isCurrent()) return;
                             console.error("Error switching media to the WebSocket:", error);
+                            if (!isCurrent()) return;
                             // Skip closing again if fallBackToWebSocketMedia() already closed WebRTC.
                             const closedWebRtc = getWebRtcCloseCount(this) !== closeCountBefore;
                             runGeminiErrorTeardownAndReport(
@@ -5151,6 +5165,7 @@ class GeminiLiveAPI {
                             "[WebRTC] Failed to complete session with answerSdp:",
                             err
                         );
+                        if (!isCurrent()) return;
                         runGeminiErrorTeardownAndReport(
                             this,
                             () => `WebRTC answer negotiation failed: ${formatErrorReason(err)}`
@@ -5191,6 +5206,7 @@ class GeminiLiveAPI {
                     (error) => {
                         if (!isCurrent()) return;
                         console.error("Error starting the connection:", error);
+                        if (!isCurrent()) return;
                         runGeminiErrorTeardownAndReport(
                             this,
                             () => `Could not start the session: ${formatErrorReason(error)}`
@@ -5723,6 +5739,13 @@ class GeminiLiveAPI {
                         return; // Cancelled meanwhile.
                     }
                     console.error("Failed during initial setup:", err);
+                    if (
+                        isSetupSuperseded() ||
+                        readErrorProp(this, "webSocket") !== webSocket ||
+                        isSetupSuperseded()
+                    ) {
+                        return; // Cancelled meanwhile.
+                    }
                     runGeminiErrorTeardownAndReport(
                         this,
                         () => `Setup failed: ${formatErrorReason(err)}`
