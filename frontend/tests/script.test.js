@@ -55906,3 +55906,661 @@ test("attachOwnedRejectionHandler() and handleSessionResumptionReconnect() isola
         process.removeListener("unhandledRejection", onUnhandled);
     }
 });
+
+test("useSampleAvatar(), handleAudioFileInputChange(), and getAvailableDevices() guard hostile and superseded host Promises", async () => {
+    const unhandled = [];
+    const onUnhandled = (reason) => unhandled.push(reason);
+    process.on("unhandledRejection", onUnhandled);
+    const settle = () => new Promise((resolve) => setTimeout(resolve, 15));
+    const makeHostilePromise = (PromiseCtor, mode, label) => {
+        const rejected = PromiseCtor.reject(new Error(`${label} (${mode})`));
+        if (mode === "throwing-then") {
+            Object.defineProperty(rejected, "then", {
+                configurable: true,
+                get() {
+                    throw new Error(`${label} .then getter boom`);
+                },
+            });
+        } else if (mode === "null-then") {
+            Object.defineProperty(rejected, "then", { configurable: true, value: null });
+        } else if (mode === "throwing-then-call") {
+            Object.defineProperty(rejected, "then", {
+                configurable: true,
+                value() {
+                    throw new Error(`${label} .then call boom`);
+                },
+            });
+        } else if (mode === "chained-rejected") {
+            Object.defineProperty(rejected, "then", {
+                configurable: true,
+                value(_onFulfilled, onRejected) {
+                    Promise.prototype.then.call(this, undefined, onRejected);
+                    return PromiseCtor.reject(new Error(`${label} chained boom`));
+                },
+            });
+        }
+        return rejected;
+    };
+    const makeCustomThenable = () => {
+        let thenReads = 0;
+        const thenable = {};
+        Object.defineProperty(thenable, "then", {
+            configurable: true,
+            get() {
+                thenReads++;
+                return () => {};
+            },
+        });
+        return { thenable, getThenReads: () => thenReads };
+    };
+    class SyncFileReader {
+        readAsDataURL() {
+            this.result = "data:image/png;base64,iVBORw0KGgo=";
+            queueMicrotask(() => this.onload && this.onload());
+        }
+    }
+    try {
+        // 1. useSampleAvatar(): hostile fetch() and response.blob() Promises (outer & VM realms),
+        //    re-entrant supersession skipping .then, and synchronous plain Response/Blob values.
+        for (const realm of ["outer", "vm"]) {
+            for (const stage of ["fetch", "blob"]) {
+                for (const mode of ["throwing-then", "null-then", "throwing-then-call", "chained-rejected"]) {
+                    let fetchCalls = 0;
+                    let blobCalls = 0;
+                    let app;
+                    app = loadApp({
+                        FileReader: SyncFileReader,
+                        fetch: () => {
+                            fetchCalls++;
+                            const PromiseCtor = realm === "outer" ? Promise : app.context.globalThis.Promise;
+                            if (stage === "fetch") {
+                                return makeHostilePromise(PromiseCtor, mode, `sample fetch ${realm}`);
+                            }
+                            return PromiseCtor.resolve({
+                                ok: true,
+                                blob: () => {
+                                    blobCalls++;
+                                    return makeHostilePromise(PromiseCtor, mode, `sample blob ${realm}`);
+                                },
+                            });
+                        },
+                    });
+                    const dialogs = recordDialogs(app.context);
+                    await assert.doesNotReject(() => app.context.useSampleAvatar());
+                    await settle();
+                    assert.equal(fetchCalls, 1, `useSampleAvatar ${stage} ${realm}/${mode} ran fetch`);
+                    if (stage === "blob") {
+                        assert.equal(blobCalls, 1, `useSampleAvatar ${stage} ${realm}/${mode} ran blob`);
+                    }
+                    assert.equal(dialogs.length, 1, `useSampleAvatar ${stage} ${realm}/${mode} showed modal`);
+                    assert.match(dialogs[0], /Could not load the sample avatar image:/);
+                    assert.deepEqual(unhandled, [], `useSampleAvatar ${stage} ${realm}/${mode} unhandled`);
+                }
+            }
+        }
+        // 1b. useSampleAvatar() re-entrant supersession during fetch() and response.blob()
+        //     suppresses native Promise rejections and does not read .then on custom thenables.
+        for (const stage of ["fetch", "blob"]) {
+            for (const kind of ["native-rejected", "custom-thenable"]) {
+                const custom = makeCustomThenable();
+                let stageCalls = 0;
+                let app;
+                app = loadApp({
+                    FileReader: SyncFileReader,
+                    fetch: () => {
+                        if (stage === "fetch") {
+                            stageCalls++;
+                            app.context.useStockAvatar();
+                            return kind === "native-rejected"
+                                ? Promise.reject(new Error("superseded fetch boom"))
+                                : custom.thenable;
+                        }
+                        return Promise.resolve({
+                            ok: true,
+                            blob: () => {
+                                stageCalls++;
+                                app.context.useStockAvatar();
+                                return kind === "native-rejected"
+                                    ? Promise.reject(new Error("superseded blob boom"))
+                                    : custom.thenable;
+                            },
+                        });
+                    },
+                });
+                const dialogs = recordDialogs(app.context);
+                await assert.doesNotReject(() => app.context.useSampleAvatar());
+                await settle();
+                assert.equal(stageCalls, 1);
+                assert.equal(custom.getThenReads(), 0, `useSampleAvatar ${stage}/${kind} skipped stale .then`);
+                assert.deepEqual(dialogs, [], `useSampleAvatar ${stage}/${kind} suppressed dialog`);
+                assert.deepEqual(unhandled, [], `useSampleAvatar ${stage}/${kind} unhandled`);
+            }
+        }
+        // 1c. useSampleAvatar() preserves plain synchronous non-Promise Response and Blob objects.
+        {
+            let fetchCalls = 0;
+            let blobCalls = 0;
+            const app = loadApp({
+                FileReader: SyncFileReader,
+                fetch: () => {
+                    fetchCalls++;
+                    return {
+                        ok: true,
+                        blob: () => {
+                            blobCalls++;
+                            return { type: "image/png", size: 8 };
+                        },
+                    };
+                },
+            });
+            await app.context.useSampleAvatar();
+            await settle();
+            assert.equal(fetchCalls, 1);
+            assert.equal(blobCalls, 1);
+            assert.equal(app.context.AppState.customAvatar.image, "iVBORw0KGgo=");
+            assert.equal(app.element("avatarName").textContent, "Avatar: sample image");
+        }
+
+        // 2. handleAudioFileInputChange(): hostile file.arrayBuffer() Promises (outer & VM realms),
+        //    re-entrant supersession, and synchronous plain ArrayBuffer return.
+        for (const realm of ["outer", "vm"]) {
+            for (const mode of ["throwing-then", "null-then", "throwing-then-call", "chained-rejected"]) {
+                let arrayBufferCalls = 0;
+                const app = loadApp({
+                    console: { log() {}, warn() {}, error() {} },
+                });
+                const PromiseCtor = realm === "outer" ? Promise : app.context.globalThis.Promise;
+                const dialogs = recordDialogs(app.context);
+                const file = {
+                    name: "voice.wav",
+                    size: 16,
+                    arrayBuffer: () => {
+                        arrayBufferCalls++;
+                        return makeHostilePromise(PromiseCtor, mode, `file.arrayBuffer ${realm}`);
+                    },
+                };
+                await assert.doesNotReject(() =>
+                    app.context.handleAudioFileInputChange({ target: { value: "voice.wav", files: [file] } })
+                );
+                await settle();
+                assert.equal(arrayBufferCalls, 1);
+                assert.equal(dialogs.length, 1, `handleAudioFileInputChange ${realm}/${mode} showed modal`);
+                assert.match(dialogs[0], /Could not use "voice\.wav" as a voice sample:/);
+                assert.deepEqual(unhandled, [], `handleAudioFileInputChange ${realm}/${mode} unhandled`);
+            }
+        }
+        // 2b. handleAudioFileInputChange(): re-entrant supersession inside file.arrayBuffer()
+        //     suppresses native Promise rejections and skips .then on custom thenables.
+        for (const kind of ["native-rejected", "custom-thenable"]) {
+            const custom = makeCustomThenable();
+            let arrayBufferCalls = 0;
+            const app = loadApp({
+                console: { log() {}, warn() {}, error() {} },
+            });
+            const dialogs = recordDialogs(app.context);
+            const file = {
+                name: "voice.wav",
+                size: 16,
+                arrayBuffer: () => {
+                    arrayBufferCalls++;
+                    app.context.AppState.voiceAttempt++;
+                    return kind === "native-rejected"
+                        ? Promise.reject(new Error("superseded arrayBuffer boom"))
+                        : custom.thenable;
+                },
+            };
+            await assert.doesNotReject(() =>
+                app.context.handleAudioFileInputChange({ target: { value: "voice.wav", files: [file] } })
+            );
+            await settle();
+            assert.equal(arrayBufferCalls, 1);
+            assert.equal(custom.getThenReads(), 0, `handleAudioFileInputChange ${kind} skipped stale .then`);
+            assert.deepEqual(dialogs, []);
+            assert.deepEqual(unhandled, []);
+        }
+        // 2c. handleAudioFileInputChange(): throwing AppState.voiceAttempt after arrayBuffer() suppresses native Promise.
+        {
+            let arrayBufferCalls = 0;
+            const app = loadApp({
+                console: { log() {}, warn() {}, error() {} },
+            });
+            const dialogs = recordDialogs(app.context);
+            const file = {
+                name: "voice.wav",
+                size: 16,
+                arrayBuffer: () => {
+                    arrayBufferCalls++;
+                    Object.defineProperty(app.context.AppState, "voiceAttempt", {
+                        configurable: true,
+                        get() {
+                            throw new Error("voiceAttempt getter boom");
+                        },
+                    });
+                    return Promise.reject(new Error("post-getter arrayBuffer boom"));
+                },
+            };
+            await assert.doesNotReject(() =>
+                app.context.handleAudioFileInputChange({ target: { value: "voice.wav", files: [file] } })
+            );
+            await settle();
+            assert.equal(arrayBufferCalls, 1);
+            assert.equal(dialogs.length, 1);
+            assert.deepEqual(unhandled, []);
+        }
+
+        // 3. getAvailableDevices(): hostile enumerateDevices() Promises (outer & VM realms),
+        //    re-entrant supersession, throwing isStillOwned, and synchronous plain Array return.
+        for (const realm of ["outer", "vm"]) {
+            for (const mode of ["throwing-then", "null-then", "throwing-then-call", "chained-rejected"]) {
+                let enumCalls = 0;
+                const errors = [];
+                let app;
+                app = loadApp({
+                    console: { log() {}, warn() {}, error: (...args) => errors.push(args.join(" ")) },
+                    navigator: {
+                        mediaDevices: {
+                            enumerateDevices: () => {
+                                enumCalls++;
+                                const PromiseCtor = realm === "outer" ? Promise : app.context.globalThis.Promise;
+                                return makeHostilePromise(PromiseCtor, mode, `enumerateDevices ${realm}`);
+                            },
+                        },
+                    },
+                });
+                const devices = plainJson(await app.context.getAvailableDevices("audioinput", "Mic"));
+                await settle();
+                assert.equal(enumCalls, 1);
+                assert.deepEqual(devices, []);
+                if (mode === "null-then") {
+                    assert.equal(errors.length, 0, `getAvailableDevices ${realm}/${mode} no error log`);
+                } else {
+                    assert.equal(errors.length, 1, `getAvailableDevices ${realm}/${mode} logged error`);
+                }
+                assert.deepEqual(unhandled, [], `getAvailableDevices ${realm}/${mode} unhandled`);
+            }
+        }
+        // 3b. getAvailableDevices(): re-entrant supersession & throwing isStillOwned suppress rejections and skip .then.
+        for (const kind of ["native-rejected", "custom-thenable", "throwing-owned"]) {
+            const custom = makeCustomThenable();
+            let owned = true;
+            let enumCalls = 0;
+            const app = loadApp({
+                console: { log() {}, warn() {}, error() {} },
+                navigator: {
+                    mediaDevices: {
+                        enumerateDevices: () => {
+                            enumCalls++;
+                            owned = false;
+                            if (kind === "custom-thenable") return custom.thenable;
+                            return Promise.reject(new Error(`enumerate ${kind} boom`));
+                        },
+                    },
+                },
+            });
+            const isOwned =
+                kind === "throwing-owned"
+                    ? () => {
+                          if (!owned) throw new Error("isStillOwned boom");
+                          return true;
+                      }
+                    : () => owned;
+            if (kind === "throwing-owned") {
+                await assert.rejects(
+                    () => app.context.getAvailableDevices("audioinput", "Mic", isOwned),
+                    /isStillOwned boom/
+                );
+            } else {
+                const devices = plainJson(await app.context.getAvailableDevices("audioinput", "Mic", isOwned));
+                assert.deepEqual(devices, []);
+            }
+            await settle();
+            assert.equal(enumCalls, 1);
+            assert.equal(custom.getThenReads(), 0);
+            assert.deepEqual(unhandled, []);
+        }
+        // 3c. getAvailableDevices(): preserves plain synchronous non-Promise Array return.
+        {
+            const app = loadApp({
+                navigator: {
+                    mediaDevices: {
+                        enumerateDevices: () => [{ kind: "audioinput", deviceId: "m1", label: "Sync Mic" }],
+                    },
+                },
+            });
+            const devices = plainJson(await app.context.getAvailableDevices("audioinput", "Mic"));
+            assert.deepEqual(devices, [{ id: "m1", name: "Sync Mic" }]);
+        }
+    } finally {
+        process.removeListener("unhandledRejection", onUnhandled);
+    }
+});
+
+test("toVoiceSample() and handleRecordClick() onstop guard hostile and superseded decodeAudioData, startRendering, and arrayBuffer Promises", async () => {
+    const unhandled = [];
+    const onUnhandled = (reason) => unhandled.push(reason);
+    process.on("unhandledRejection", onUnhandled);
+    const settle = () => new Promise((resolve) => setTimeout(resolve, 15));
+    const makeHostilePromise = (PromiseCtor, mode, label) => {
+        const rejected = PromiseCtor.reject(new Error(`${label} (${mode})`));
+        if (mode === "throwing-then") {
+            Object.defineProperty(rejected, "then", {
+                configurable: true,
+                get() {
+                    throw new Error(`${label} .then getter boom`);
+                },
+            });
+        } else if (mode === "null-then") {
+            Object.defineProperty(rejected, "then", { configurable: true, value: null });
+        } else if (mode === "throwing-then-call") {
+            Object.defineProperty(rejected, "then", {
+                configurable: true,
+                value() {
+                    throw new Error(`${label} .then call boom`);
+                },
+            });
+        } else if (mode === "chained-rejected") {
+            Object.defineProperty(rejected, "then", {
+                configurable: true,
+                value(_onFulfilled, onRejected) {
+                    Promise.prototype.then.call(this, undefined, onRejected);
+                    return PromiseCtor.reject(new Error(`${label} chained boom`));
+                },
+            });
+        }
+        return rejected;
+    };
+    const makeCustomThenable = () => {
+        let thenReads = 0;
+        const thenable = {};
+        Object.defineProperty(thenable, "then", {
+            configurable: true,
+            get() {
+                thenReads++;
+                return () => {};
+            },
+        });
+        return { thenable, getThenReads: () => thenReads };
+    };
+    const fakeRendered = {
+        numberOfChannels: 1,
+        length: 240,
+        sampleRate: 24000,
+        getChannelData: () => new Float32Array(240),
+    };
+    const makeTrack = () => ({ stop() {}, readyState: "live", addEventListener() {}, removeEventListener() {} });
+    class SyncWavFileReader {
+        readAsDataURL() {
+            this.result = "data:audio/wav;base64,UklGRg==";
+            queueMicrotask(() => this.onload && this.onload());
+        }
+    }
+    try {
+        // 1. toVoiceSample(): hostile decodeAudioData() and startRendering() Promises (outer & VM realms).
+        for (const realm of ["outer", "vm"]) {
+            for (const stage of ["decode", "render"]) {
+                for (const mode of ["throwing-then", "null-then", "throwing-then-call", "chained-rejected"]) {
+                    let decodeCalls = 0;
+                    let renderCalls = 0;
+                    let app;
+                    class HostileOfflineAudioContext {
+                        constructor() {
+                            this.destination = {};
+                        }
+                        decodeAudioData() {
+                            decodeCalls++;
+                            const PromiseCtor = realm === "outer" ? Promise : app.context.globalThis.Promise;
+                            if (stage === "decode") {
+                                return makeHostilePromise(PromiseCtor, mode, `decode ${realm}`);
+                            }
+                            return PromiseCtor.resolve({ duration: 1 });
+                        }
+                        createBufferSource() {
+                            return { buffer: null, connect() {}, start() {} };
+                        }
+                        startRendering() {
+                            renderCalls++;
+                            const PromiseCtor = realm === "outer" ? Promise : app.context.globalThis.Promise;
+                            return makeHostilePromise(PromiseCtor, mode, `render ${realm}`);
+                        }
+                    }
+                    app = loadApp({
+                        OfflineAudioContext: HostileOfflineAudioContext,
+                        FileReader: SyncWavFileReader,
+                    });
+                    await assert.rejects(() => app.context.toVoiceSample(new ArrayBuffer(8)));
+                    await settle();
+                    assert.equal(decodeCalls, 1);
+                    if (stage === "render") assert.equal(renderCalls, 1);
+                    assert.deepEqual(unhandled, [], `toVoiceSample ${stage} ${realm}/${mode} unhandled`);
+                }
+            }
+        }
+        // 1b. toVoiceSample(): re-entrant supersession during decodeAudioData() or startRendering()
+        //     suppresses native rejections, skips .then on custom thenables, and stops before later stages.
+        for (const stage of ["decode", "render"]) {
+            for (const kind of ["native-rejected", "custom-thenable"]) {
+                const custom = makeCustomThenable();
+                let owned = true;
+                let renderCalls = 0;
+                let readerCalls = 0;
+                class SupersededOfflineAudioContext {
+                    constructor() {
+                        this.destination = {};
+                    }
+                    decodeAudioData() {
+                        if (stage === "decode") {
+                            owned = false;
+                            return kind === "native-rejected"
+                                ? Promise.reject(new Error("superseded decode boom"))
+                                : custom.thenable;
+                        }
+                        return Promise.resolve({ duration: 1 });
+                    }
+                    createBufferSource() {
+                        return { buffer: null, connect() {}, start() {} };
+                    }
+                    startRendering() {
+                        renderCalls++;
+                        owned = false;
+                        return kind === "native-rejected"
+                            ? Promise.reject(new Error("superseded render boom"))
+                            : custom.thenable;
+                    }
+                }
+                class SpyFileReader {
+                    readAsDataURL() {
+                        readerCalls++;
+                    }
+                }
+                const app = loadApp({
+                    OfflineAudioContext: SupersededOfflineAudioContext,
+                    FileReader: SpyFileReader,
+                });
+                const sample = await app.context.toVoiceSample(new ArrayBuffer(8), null, () => owned);
+                await settle();
+                assert.equal(sample.base64, "");
+                assert.equal(custom.getThenReads(), 0, `toVoiceSample ${stage}/${kind} skipped stale .then`);
+                if (stage === "decode") assert.equal(renderCalls, 0);
+                assert.equal(readerCalls, 0);
+                assert.deepEqual(unhandled, []);
+            }
+        }
+        // 1c. toVoiceSample(): preserves plain synchronous non-Promise AudioBuffer objects.
+        {
+            class SyncOfflineAudioContext {
+                constructor() {
+                    this.destination = {};
+                }
+                decodeAudioData() {
+                    return { duration: 12 };
+                }
+                createBufferSource() {
+                    return { buffer: null, connect() {}, start() {} };
+                }
+                startRendering() {
+                    return fakeRendered;
+                }
+            }
+            const app = loadApp({
+                OfflineAudioContext: SyncOfflineAudioContext,
+                FileReader: SyncWavFileReader,
+            });
+            const sample = await app.context.toVoiceSample(new ArrayBuffer(8));
+            assert.equal(sample.base64, "UklGRg==");
+            assert.equal(sample.durationS, 12);
+        }
+
+        // 2. handleRecordClick() onstop: hostile audioBlob.arrayBuffer() Promises (outer & VM realms),
+        //    re-entrant abandonment during arrayBuffer()/decodeAudioData(), and synchronous plain ArrayBuffer.
+        for (const realm of ["outer", "vm"]) {
+            for (const mode of ["throwing-then", "null-then", "throwing-then-call", "chained-rejected"]) {
+                let arrayBufferCalls = 0;
+                let activeRec = null;
+                let app;
+                class HostileBlob {
+                    arrayBuffer() {
+                        arrayBufferCalls++;
+                        const PromiseCtor = realm === "outer" ? Promise : app.context.globalThis.Promise;
+                        return makeHostilePromise(PromiseCtor, mode, `audioBlob.arrayBuffer ${realm}`);
+                    }
+                }
+                class FakeRecorder {
+                    constructor(stream) {
+                        this.stream = stream;
+                        this.mimeType = "audio/webm";
+                        this.state = "inactive";
+                        activeRec = this;
+                    }
+                    start() {
+                        this.state = "recording";
+                    }
+                    stop() {
+                        this.state = "inactive";
+                        this.onstop?.();
+                    }
+                }
+                class FailingOfflineAudioContext {
+                    constructor() {
+                        this.destination = {};
+                    }
+                    decodeAudioData(buf) {
+                        if (!buf) return Promise.reject(new Error("empty raw audio"));
+                        return Promise.resolve({ duration: 12 });
+                    }
+                    createBufferSource() {
+                        return { buffer: null, connect() {}, start() {} };
+                    }
+                    startRendering() {
+                        return Promise.resolve(fakeRendered);
+                    }
+                }
+                app = loadApp({
+                    console: { log() {}, warn() {}, error() {} },
+                    Blob: HostileBlob,
+                    MediaRecorder: FakeRecorder,
+                    OfflineAudioContext: FailingOfflineAudioContext,
+                    FileReader: SyncWavFileReader,
+                    navigator: {
+                        mediaDevices: {
+                            getUserMedia: async () => ({ getTracks: () => [makeTrack()] }),
+                        },
+                    },
+                    setTimeout: () => 1,
+                    clearTimeout() {},
+                });
+                const dialogs = recordDialogs(app.context);
+                app.context.openModal();
+                app.element("newVoiceName").value = "RecHostile";
+                await app.context.handleRecordClick();
+                activeRec.stop();
+                await settle();
+                assert.equal(arrayBufferCalls, 1);
+                assert.equal(dialogs.length, 1, `onstop arrayBuffer ${realm}/${mode} showed modal`);
+                assert.match(dialogs[0], /Could not process the recording:/);
+                assert.deepEqual(unhandled, [], `onstop arrayBuffer ${realm}/${mode} unhandled`);
+            }
+        }
+        // 2b. handleRecordClick() onstop: abandonment inside audioBlob.arrayBuffer() or decodeAudioData()
+        //     suppresses native Promise rejections and skips .then on custom thenables.
+        for (const stage of ["arrayBuffer", "decode"]) {
+            for (const kind of ["native-rejected", "custom-thenable"]) {
+                const custom = makeCustomThenable();
+                let activeRec = null;
+                let stageCalls = 0;
+                let app;
+                class AbandoningBlob {
+                    arrayBuffer() {
+                        if (stage === "arrayBuffer") {
+                            stageCalls++;
+                            app.context.closeModal();
+                            return kind === "native-rejected"
+                                ? Promise.reject(new Error("abandoned arrayBuffer boom"))
+                                : custom.thenable;
+                        }
+                        return new ArrayBuffer(8); // Also covers synchronous plain ArrayBuffer return.
+                    }
+                }
+                class FakeRecorder {
+                    constructor(stream) {
+                        this.stream = stream;
+                        this.mimeType = "audio/webm";
+                        this.state = "inactive";
+                        activeRec = this;
+                    }
+                    start() {
+                        this.state = "recording";
+                    }
+                    stop() {
+                        this.state = "inactive";
+                        this.onstop?.();
+                    }
+                }
+                class AbandoningOfflineAudioContext {
+                    constructor() {
+                        this.destination = {};
+                    }
+                    decodeAudioData() {
+                        stageCalls++;
+                        app.context.closeModal();
+                        return kind === "native-rejected"
+                            ? Promise.reject(new Error("abandoned decode boom"))
+                            : custom.thenable;
+                    }
+                    createBufferSource() {
+                        return { buffer: null, connect() {}, start() {} };
+                    }
+                    startRendering() {
+                        return Promise.resolve(fakeRendered);
+                    }
+                }
+                app = loadApp({
+                    console: { log() {}, warn() {}, error() {} },
+                    Blob: AbandoningBlob,
+                    MediaRecorder: FakeRecorder,
+                    OfflineAudioContext: AbandoningOfflineAudioContext,
+                    FileReader: SyncWavFileReader,
+                    navigator: {
+                        mediaDevices: {
+                            getUserMedia: async () => ({ getTracks: () => [makeTrack()] }),
+                        },
+                    },
+                    setTimeout: () => 1,
+                    clearTimeout() {},
+                });
+                const dialogs = recordDialogs(app.context);
+                app.context.openModal();
+                app.element("newVoiceName").value = "RecAbandoned";
+                await app.context.handleRecordClick();
+                activeRec.stop();
+                await settle();
+                assert.equal(stageCalls, 1);
+                assert.equal(custom.getThenReads(), 0, `onstop ${stage}/${kind} skipped stale .then`);
+                assert.equal(app.context.BrandedVoices.size, 0);
+                assert.deepEqual(dialogs, []);
+                assert.deepEqual(unhandled, []);
+            }
+        }
+    } finally {
+        process.removeListener("unhandledRejection", onUnhandled);
+    }
+});

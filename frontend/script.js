@@ -2398,23 +2398,43 @@ function getOfflineAudioContextConstructor() {
  * Audio longer than MAX_VOICE_SAMPLE_S is refused, or with `clip` cut to it.
  * @param {ArrayBuffer} audioData
  * @param {{clip?: boolean} | null} [options]
+ * @param {() => boolean} [isStillOwned]
  * @returns {Promise<{base64: string, durationS: number}>}
  */
-async function toVoiceSample(audioData, options) {
+async function toVoiceSample(audioData, options, isStillOwned) {
+    const isOwned = typeof isStillOwned === "function" ? isStillOwned : () => true;
     const clip = Boolean(isNonArrayObject(options) && readProp(options, "clip"));
+    if (!isOwned()) return { base64: "", durationS: 0 };
     const OfflineAudioContextCtor = getOfflineAudioContextConstructor();
+    if (!isOwned()) return { base64: "", durationS: 0 };
     if (!OfflineAudioContextCtor) {
         throw new Error("OfflineAudioContext is not supported in this browser.");
     }
     // Offline contexts can decode too, and need no closing; Chrome limits how
     // many realtime AudioContexts a page may hold.
-    const decoded = await new OfflineAudioContextCtor(1, 1, VOICE_SAMPLE_RATE).decodeAudioData(
-        audioData
-    );
+    let decodePromise;
+    let decoded;
+    try {
+        decodePromise = new OfflineAudioContextCtor(1, 1, VOICE_SAMPLE_RATE).decodeAudioData(
+            audioData
+        );
+        if (!isOwned()) {
+            suppressScriptNativePromiseRejection(decodePromise);
+            return { base64: "", durationS: 0 };
+        }
+        decoded = /** @type {AudioBuffer} */ (
+            (await awaitOwnedValue(decodePromise, isOwned)).value
+        );
+    } catch (error) {
+        suppressScriptNativePromiseRejection(decodePromise);
+        throw error;
+    }
+    if (!isOwned()) return { base64: "", durationS: 0 };
     if (!decoded || typeof decoded !== "object") {
         throw new Error("it contains no audio.");
     }
     const decodedDuration = decoded.duration;
+    if (!isOwned()) return { base64: "", durationS: 0 };
     if (!Number.isFinite(decodedDuration) || decodedDuration <= 0) {
         throw new Error("it contains no audio.");
     }
@@ -2434,15 +2454,34 @@ async function toVoiceSample(audioData, options) {
         frameCount, // Rendering stops here, cutting longer audio.
         VOICE_SAMPLE_RATE
     );
+    if (!isOwned()) return { base64: "", durationS: 0 };
     const source = offline.createBufferSource();
+    if (!isOwned()) return { base64: "", durationS: 0 };
     source.buffer = decoded;
     source.connect(offline.destination);
     source.start();
-    const rendered = await offline.startRendering();
+    if (!isOwned()) return { base64: "", durationS: 0 };
+    let renderPromise;
+    let rendered;
+    try {
+        renderPromise = offline.startRendering();
+        if (!isOwned()) {
+            suppressScriptNativePromiseRejection(renderPromise);
+            return { base64: "", durationS: 0 };
+        }
+        rendered = /** @type {AudioBuffer} */ (
+            (await awaitOwnedValue(renderPromise, isOwned)).value
+        );
+    } catch (error) {
+        suppressScriptNativePromiseRejection(renderPromise);
+        throw error;
+    }
+    if (!isOwned()) return { base64: "", durationS: 0 };
     if (!rendered || typeof rendered !== "object") {
         throw new Error("it contains no audio.");
     }
     const base64 = await blobToBase64(bufferToWave(rendered));
+    if (!isOwned()) return { base64: "", durationS: 0 };
     if (!base64) {
         throw new Error("it contains no audio.");
     }
@@ -2753,11 +2792,22 @@ async function useSampleAvatar() {
         hasAttempt
             ? isAttemptSuperseded("avatarAttempt", attempt, attemptCount)
             : AppStateAttemptCounts.avatarAttempt !== expectedCount;
+    let fetchPromise;
+    let blobPromise;
     try {
         ({ attempt, count: attemptCount } = nextAttempt("avatarAttempt"));
         hasAttempt = true;
         if (isAttemptSuperseded("avatarAttempt", attempt, attemptCount)) return;
-        const response = await fetch("/frontend/assets/avatar_image.png");
+        const isAvatarOwned = () => !isAttemptSuperseded("avatarAttempt", attempt, attemptCount);
+        const isAvatarNotStale = () => !isAttemptStale("avatarAttempt", attempt, attemptCount);
+        fetchPromise = fetch("/frontend/assets/avatar_image.png");
+        if (!isAvatarOwned()) {
+            suppressScriptNativePromiseRejection(fetchPromise);
+            return;
+        }
+        const response = /** @type {Response} */ (
+            (await awaitOwnedValue(fetchPromise, isAvatarOwned)).value
+        );
         if (isAttemptSuperseded("avatarAttempt", attempt, attemptCount)) return;
         const ok = response.ok;
         if (isAttemptSuperseded("avatarAttempt", attempt, attemptCount)) return;
@@ -2771,10 +2821,19 @@ async function useSampleAvatar() {
         if (typeof readBlob !== "function") {
             throw new TypeError("response.blob is not a function");
         }
-        const blob = await readBlob.call(response);
+        blobPromise = readBlob.call(response);
+        if (!isAvatarNotStale()) {
+            suppressScriptNativePromiseRejection(blobPromise);
+            return;
+        }
+        const blob = /** @type {Blob} */ (
+            (await awaitOwnedValue(blobPromise, isAvatarNotStale)).value
+        );
         if (isAttemptStale("avatarAttempt", attempt, attemptCount)) return;
         await setAvatarImage(blob, "sample image", attempt, attemptCount);
     } catch (error) {
+        suppressScriptNativePromiseRejection(fetchPromise);
+        suppressScriptNativePromiseRejection(blobPromise);
         if (isCatchSuperseded()) return;
         const modalOpenBeforeError = modalOpenAttemptCount;
         const dialogGenBeforeError = showModalGeneration;
@@ -2815,6 +2874,7 @@ async function handleAudioFileInputChange(event) {
             ? isAttemptSuperseded("voiceAttempt", attempt, attemptCount)
             : AppStateAttemptCounts.voiceAttempt !== expectedCount;
 
+    let bufferPromise;
     try {
         ({ attempt, count: attemptCount } = nextAttempt("voiceAttempt"));
         hasAttempt = true;
@@ -2832,9 +2892,17 @@ async function handleAudioFileInputChange(event) {
         if (typeof readArrayBuffer !== "function") {
             throw new TypeError("file.arrayBuffer is not a function");
         }
-        const buffer = await readArrayBuffer.call(file);
+        const isVoiceNotStale = () => !isAttemptStale("voiceAttempt", attempt, attemptCount);
+        bufferPromise = readArrayBuffer.call(file);
+        if (!isVoiceNotStale()) {
+            suppressScriptNativePromiseRejection(bufferPromise);
+            return;
+        }
+        const buffer = /** @type {ArrayBuffer} */ (
+            (await awaitOwnedValue(bufferPromise, isVoiceNotStale)).value
+        );
         if (isAttemptStale("voiceAttempt", attempt, attemptCount)) return;
-        const { base64, durationS } = await toVoiceSample(buffer);
+        const { base64, durationS } = await toVoiceSample(buffer, undefined, isVoiceNotStale);
         if (isAttemptStale("voiceAttempt", attempt, attemptCount)) return;
         const selectionGenBeforeAdd = brandedVoiceSelectionGeneration;
         const modalOpenBeforeAdd = modalOpenAttemptCount;
@@ -2886,6 +2954,7 @@ async function handleAudioFileInputChange(event) {
                 : `Branded voice "${fileName}" is selected. It applies from the next connection.`
         );
     } catch (error) {
+        suppressScriptNativePromiseRejection(bufferPromise);
         if (isCatchSuperseded()) return;
         const selectionGenBeforeReason = brandedVoiceSelectionGeneration;
         const addGenBeforeReason = addBrandedVoiceGeneration;
@@ -3215,18 +3284,79 @@ function tryReadProp(obj, key) {
 /**
  * Suppresses an unhandled rejection on a native Promise without reading its
  * `.then` property (which may throw or trigger side effects on a hostile or
- * superseded thenable).
+ * superseded thenable). Returns `true` when `value` was handled as a native
+ * Promise.
  * @param {unknown} value
+ * @returns {boolean}
  */
 function suppressScriptNativePromiseRejection(value) {
     if (!value || (typeof value !== "object" && typeof value !== "function")) {
-        return;
+        return false;
     }
     try {
         Promise.prototype.then.call(value, undefined, () => {});
+        return true;
     } catch {
         // Non-Promise thenable or hostile constructor: skip stale invocation.
+        return false;
     }
+}
+
+/**
+ * Awaits a thenable only while the caller still owns the operation, without
+ * reading `.then` after supersession or leaking native Promise rejections
+ * when `.then` is missing, throwing, or superseded. Resolves to `{ value }`
+ * so plain objects and revoked Proxies are never passed back through
+ * `Promise.resolve()` (which would re-read `.then` a second time).
+ * @param {unknown} value
+ * @param {() => boolean} isOwned
+ * @returns {Promise<{value: unknown}>}
+ */
+function awaitOwnedValue(value, isOwned) {
+    if (!value || (typeof value !== "object" && typeof value !== "function")) {
+        return Promise.resolve({ value });
+    }
+    let owned;
+    try {
+        owned = isOwned();
+    } catch (error) {
+        suppressScriptNativePromiseRejection(value);
+        return Promise.reject(error);
+    }
+    if (!owned) {
+        suppressScriptNativePromiseRejection(value);
+        return Promise.resolve({ value: undefined });
+    }
+    let then;
+    try {
+        then = /** @type {{then?: unknown}} */ (value).then;
+    } catch (error) {
+        suppressScriptNativePromiseRejection(value);
+        return Promise.reject(error);
+    }
+    try {
+        owned = isOwned();
+    } catch (error) {
+        suppressScriptNativePromiseRejection(value);
+        return Promise.reject(error);
+    }
+    if (!owned) {
+        suppressScriptNativePromiseRejection(value);
+        return Promise.resolve({ value: undefined });
+    }
+    if (typeof then !== "function") {
+        const isNativePromise = suppressScriptNativePromiseRejection(value);
+        return Promise.resolve({ value: isNativePromise ? undefined : value });
+    }
+    return new Promise((resolve, reject) => {
+        try {
+            const chained = then.call(value, resolve, reject);
+            suppressScriptNativePromiseRejection(chained);
+        } catch (error) {
+            suppressScriptNativePromiseRejection(value);
+            reject(error);
+        }
+    }).then((resolved) => ({ value: resolved }));
 }
 
 /**
@@ -3238,36 +3368,7 @@ function suppressScriptNativePromiseRejection(value) {
  * @returns {Promise<unknown>}
  */
 function awaitOwnedThenable(value, isOwned) {
-    if (!value || (typeof value !== "object" && typeof value !== "function")) {
-        return Promise.resolve(value);
-    }
-    if (!isOwned()) {
-        suppressScriptNativePromiseRejection(value);
-        return Promise.resolve(undefined);
-    }
-    let then;
-    try {
-        then = /** @type {{then?: unknown}} */ (value).then;
-    } catch (error) {
-        suppressScriptNativePromiseRejection(value);
-        return Promise.reject(error);
-    }
-    if (!isOwned()) {
-        suppressScriptNativePromiseRejection(value);
-        return Promise.resolve(undefined);
-    }
-    if (typeof then !== "function") {
-        suppressScriptNativePromiseRejection(value);
-        return Promise.resolve(undefined);
-    }
-    return new Promise((resolve, reject) => {
-        try {
-            then.call(value, resolve, reject);
-        } catch (error) {
-            suppressScriptNativePromiseRejection(value);
-            reject(error);
-        }
-    });
+    return awaitOwnedValue(value, isOwned).then((result) => result.value);
 }
 
 /**
@@ -7263,6 +7364,8 @@ function newMicSelected() {
  */
 async function getAvailableDevices(deviceType, fallbackName, isStillOwned) {
     if (isStillOwned && !isStillOwned()) return [];
+    const isDevicesOwned = typeof isStillOwned === "function" ? isStillOwned : () => true;
+    let devicesPromise;
     try {
         const nav = globalThis.navigator;
         if (isStillOwned && !isStillOwned()) return [];
@@ -7273,7 +7376,14 @@ async function getAvailableDevices(deviceType, fallbackName, isStillOwned) {
         if (!mediaDevices || typeof enumerateDevices !== "function") {
             return [];
         }
-        const allDevices = await enumerateDevices.call(mediaDevices);
+        devicesPromise = enumerateDevices.call(mediaDevices);
+        if (!isDevicesOwned()) {
+            suppressScriptNativePromiseRejection(devicesPromise);
+            return [];
+        }
+        const allDevices = /** @type {MediaDeviceInfo[]} */ (
+            (await awaitOwnedValue(devicesPromise, isDevicesOwned)).value
+        );
         if (isStillOwned && !isStillOwned()) return [];
         if (!isArrayValue(allDevices)) {
             return [];
@@ -7316,6 +7426,7 @@ async function getAvailableDevices(deviceType, fallbackName, isStillOwned) {
         }
         return devices;
     } catch (error) {
+        suppressScriptNativePromiseRejection(devicesPromise);
         if (isStillOwned && !isStillOwned()) return [];
         console.error("Error enumerating media devices:", error);
         return [];
@@ -9571,6 +9682,7 @@ async function handleRecordClick() {
                     return;
                 }
                 const takenChunks = chunks.splice(0);
+                let rawAudioPromise;
                 try {
                     const mimeType = recorderMimeType(activeRecorder, () => !abandoned());
                     if (abandoned()) return;
@@ -9583,10 +9695,22 @@ async function handleRecordClick() {
                     if (typeof readArrayBuffer !== "function") {
                         throw new TypeError("audioBlob.arrayBuffer is not a function");
                     }
-                    const rawAudio = await readArrayBuffer.call(audioBlob);
+                    const isTakeNotAbandoned = () => !abandoned();
+                    rawAudioPromise = readArrayBuffer.call(audioBlob);
+                    if (!isTakeNotAbandoned()) {
+                        suppressScriptNativePromiseRejection(rawAudioPromise);
+                        return;
+                    }
+                    const rawAudio = /** @type {ArrayBuffer} */ (
+                        (await awaitOwnedValue(rawAudioPromise, isTakeNotAbandoned)).value
+                    );
                     if (abandoned()) return;
                     // The encoder can add a few milliseconds past the limit.
-                    const { base64, durationS } = await toVoiceSample(rawAudio, { clip: true });
+                    const { base64, durationS } = await toVoiceSample(
+                        rawAudio,
+                        { clip: true },
+                        isTakeNotAbandoned
+                    );
                     if (abandoned()) return;
                     const micStopped = micEnded
                         ? `The microphone stopped after ${durationS.toFixed(1)} s: it was unplugged or ` +
@@ -9684,6 +9808,7 @@ async function handleRecordClick() {
                         "It applies from the next connection."
                     );
                 } catch (error) {
+                    suppressScriptNativePromiseRejection(rawAudioPromise);
                     if (abandoned()) return;
                     const modalGenBeforeReset = modalStateChangeCount;
                     const modalOpenBeforeReset = modalOpenAttemptCount;
