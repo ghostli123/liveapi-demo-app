@@ -60633,3 +60633,325 @@ test("G3RtcWebRtcManager.initiateSession() onconnectionstatechange guards pre-lo
     assert.equal(ok.hasConnected, true, "ownedConnected: set hasConnected");
     assert.equal(ok.clearConnectCalls, 1, "ownedConnected: cleared connectTimer");
 });
+
+test("MicLevelMeter onFrame(), LiveVideoOutputManager appendNextChunk(), LiveAudioOutputManager onprocessorerror, and G3RtcWebRtcManager waitForIceGathering() enforce post-log and post-getter ownership", async () => {
+    // 1. MicLevelMeter.start() onFrame() catch: swapping this.context inside console.error()
+    //    must not stop or close the replacement context (both runTick() throw and entry getter throw).
+    for (const mode of ["runTickSwap", "entryGetterSwap", "ownedThrow"]) {
+        let rafCb = null;
+        let meter = null;
+        let origCtxClosed = 0;
+        let replacementCtxClosed = 0;
+        const replacementCtx = {
+            state: "running",
+            close() {
+                replacementCtxClosed++;
+                this.state = "closed";
+                return Promise.resolve();
+            },
+        };
+        let ticks = 0;
+        const { MicLevelMeter } = loadScript("live-media-manager.js", ["MicLevelMeter"], {
+            console: {
+                log() {},
+                warn() {},
+                error(msg) {
+                    if (!String(msg).includes("MicLevelMeter tick")) return;
+                    if (mode === "runTickSwap" || mode === "entryGetterSwap") {
+                        Object.defineProperty(meter, "context", {
+                            configurable: true,
+                            writable: true,
+                            value: replacementCtx,
+                        });
+                    }
+                },
+            },
+            requestAnimationFrame: (cb) => {
+                rafCb = cb;
+                return 1;
+            },
+            cancelAnimationFrame() {},
+            AudioContext: class {
+                constructor() {
+                    this.state = "running";
+                }
+                createMediaStreamSource() {
+                    return { connect() {}, disconnect() {} };
+                }
+                createAnalyser() {
+                    return {
+                        fftSize: 256,
+                        getFloatTimeDomainData(buf) {
+                            ticks++;
+                            if (ticks >= 2 && (mode === "runTickSwap" || mode === "ownedThrow")) {
+                                throw new Error("tick boom");
+                            }
+                            buf.fill(0);
+                        },
+                        disconnect() {},
+                    };
+                }
+                close() {
+                    origCtxClosed++;
+                    this.state = "closed";
+                    return Promise.resolve();
+                }
+            },
+        });
+        meter = new MicLevelMeter(() => {});
+        meter.start({});
+        if (mode === "entryGetterSwap") {
+            Object.defineProperty(meter, "context", {
+                configurable: true,
+                get() {
+                    throw new Error("entry context getter boom");
+                },
+            });
+        }
+        rafCb();
+        if (mode === "ownedThrow") {
+            assert.equal(origCtxClosed, 1, `${mode}: closes owned context once`);
+            assert.equal(meter.context, null, `${mode}: clears meter.context`);
+        } else {
+            assert.equal(replacementCtxClosed, 0, `${mode}: does not close replacement context`);
+            assert.equal(meter.context, replacementCtx, `${mode}: preserves replacement context`);
+        }
+    }
+
+    // 2. LiveVideoOutputManager.appendNextChunk(): resetPlayer() inside console.error()
+    //    skips post-log queue.shift read; normal path drops chunk and drains queuedBytes.
+    for (const mode of ["resetInLog", "ownedDrop"]) {
+        let vo = null;
+        let staleShiftReads = 0;
+        let totalShiftReads = 0;
+        const { LiveVideoOutputManager } = loadScript("live-media-manager.js", ["LiveVideoOutputManager"], {
+            console: {
+                log() {},
+                warn() {},
+                error(msg) {
+                    if (mode === "resetInLog" && String(msg).includes("Video buffer full")) {
+                        vo.resetPlayer();
+                    }
+                },
+            },
+            document: { getElementById: () => null },
+            URL: { revokeObjectURL() {} },
+        });
+        vo = new LiveVideoOutputManager();
+        vo.mediaSource = { readyState: "open" };
+        vo.sourceBuffer = {
+            updating: false,
+            buffered: { length: 0 },
+            appendBuffer() {
+                const err = new Error("quota");
+                err.name = "QuotaExceededError";
+                throw err;
+            },
+        };
+        const chunk = new Uint8Array([1, 2, 3]);
+        const queue = [chunk];
+        Object.defineProperty(queue, "shift", {
+            configurable: true,
+            get() {
+                totalShiftReads++;
+                if (vo.mediaSource === null) staleShiftReads++;
+                return Array.prototype.shift;
+            },
+        });
+        vo.chunkQueue = queue;
+        vo.queuedBytes = 3;
+        vo.trimBuffer = () => false;
+        vo.dropStaleBuffer = () => false;
+        vo.appendNextChunk(vo.sourceBuffer);
+        if (mode === "resetInLog") {
+            assert.equal(staleShiftReads, 0, `${mode}: skips queue.shift after console.error resetPlayer()`);
+            assert.equal(totalShiftReads, 1, `${mode}: only read queue.shift once before appendBuffer`);
+        } else {
+            assert.equal(totalShiftReads, 2, `${mode}: reads queue.shift to drop stuck chunk`);
+            assert.equal(queue.length, 0, `${mode}: drops stuck chunk`);
+            assert.equal(vo.queuedBytes, 0, `${mode}: clears queuedBytes`);
+        }
+    }
+
+    // 3. LiveAudioOutputManager._initializeAudioContext() workletNode.onprocessorerror:
+    //    gates entry, post-getter invocation, and fallback on workletNode & init ownership
+    //    while preserving crash handling after resume() reuses a healthy player.
+    for (const mode of ["closed", "closedFrozen", "swappedNode", "getterSwap", "getterSwapThrow", "afterHealthyResume"]) {
+        let createdNode = null;
+        let getterReads = 0;
+        let customCalls = 0;
+        let fallbackCalls = 0;
+        let playerErrors = 0;
+        const { LiveAudioOutputManager } = loadScript("live-media-manager.js", ["LiveAudioOutputManager"], {
+            console: { log() {}, warn() {}, error() {} },
+            performance: { now: () => 1000 },
+            AudioContext: class {
+                constructor() {
+                    this.state = "running";
+                    this.destination = {};
+                    this.audioWorklet = { addModule: () => Promise.resolve() };
+                }
+                resume() {
+                    return Promise.resolve();
+                }
+                close() {
+                    this.state = "closed";
+                    return Promise.resolve();
+                }
+            },
+            AudioWorkletNode: class {
+                constructor() {
+                    this.port = { postMessage() {} };
+                    this.disconnected = false;
+                    createdNode = this;
+                }
+                connect() {}
+                disconnect() {
+                    this.disconnected = true;
+                }
+            },
+        });
+        const ao = new LiveAudioOutputManager();
+        ao.onPlayerError = () => {
+            playerErrors++;
+        };
+        await ao.initializeAudioContext();
+        const firstNode = createdNode;
+        const savedHandler = firstNode.onprocessorerror;
+        const replacementNode = { port: { postMessage() {} }, disconnect() {} };
+
+        let workletNodeReads = 0;
+        if (mode === "closed") {
+            ao.close();
+            Object.defineProperty(ao, "workletNode", {
+                configurable: true,
+                get() {
+                    workletNodeReads++;
+                    return null;
+                },
+            });
+        } else if (mode === "closedFrozen") {
+            Object.freeze(ao);
+            ao.close();
+        } else if (mode === "swappedNode") {
+            ao.workletNode = replacementNode;
+        } else if (mode === "afterHealthyResume") {
+            ao.resume();
+        }
+
+        if (mode === "getterSwapThrow") {
+            const origProto = LiveAudioOutputManager.prototype.processorFailed;
+            LiveAudioOutputManager.prototype.processorFailed = function (...args) {
+                fallbackCalls++;
+                return origProto.apply(this, args);
+            };
+        }
+
+        if (mode !== "afterHealthyResume" && mode !== "closedFrozen") {
+            Object.defineProperty(ao, "processorFailed", {
+                configurable: true,
+                get() {
+                    getterReads++;
+                    if (mode === "getterSwap") {
+                        ao.workletNode = replacementNode;
+                        return () => {
+                            customCalls++;
+                        };
+                    }
+                    if (mode === "getterSwapThrow") {
+                        ao.workletNode = replacementNode;
+                        throw new Error("getter boom after swap");
+                    }
+                    return () => {
+                        customCalls++;
+                    };
+                },
+            });
+        } else if (mode === "closedFrozen") {
+            LiveAudioOutputManager.prototype.processorFailed = () => {
+                customCalls++;
+            };
+        }
+
+        savedHandler(new Event("processorerror"));
+        if (mode === "closed" || mode === "closedFrozen" || mode === "swappedNode") {
+            assert.equal(workletNodeReads, 0, `${mode}: does not read this.workletNode when closed`);
+            assert.equal(getterReads, 0, `${mode}: does not read this.processorFailed on stale workletNode`);
+            assert.equal(customCalls, 0, `${mode}: does not invoke custom processorFailed`);
+            assert.equal(playerErrors, 0, `${mode}: does not report player error`);
+        } else if (mode === "getterSwap" || mode === "getterSwapThrow") {
+            assert.equal(getterReads, 1, `${mode}: reads this.processorFailed once`);
+            assert.equal(customCalls, 0, `${mode}: skips invoking stale returned handler`);
+            assert.equal(fallbackCalls, 0, `${mode}: skips prototype fallback after workletNode swap`);
+            assert.equal(playerErrors, 0, `${mode}: skips reporting player error after workletNode swap`);
+            assert.equal(ao.workletNode, replacementNode, `${mode}: preserves replacement workletNode`);
+        } else {
+            assert.equal(playerErrors, 1, `${mode}: still reports crash after healthy resume()`);
+            assert.equal(ao.workletNode, null, `${mode}: tears down crashed workletNode`);
+        }
+    }
+
+    // 4. G3RtcWebRtcManager.waitForIceGathering(): closing or settling inside this.onSendersDropped
+    //    getter skips reading onSendersDropped.add; normal path registers and cleans up finish.
+    for (const mode of ["closeInGetter", "settleInGetter", "ownedRegister"]) {
+        let addGetterReads = 0;
+        let addedFn = null;
+        let deletedFn = null;
+        let iceListener = null;
+        const { G3RtcWebRtcManager } = loadScript("live-media-manager.js", ["G3RtcWebRtcManager"], {
+            console: { log() {}, warn() {}, error() {} },
+            document: { getElementById: () => null },
+            setTimeout: () => 1,
+            clearTimeout() {},
+        });
+        const rtc = new G3RtcWebRtcManager();
+        const pc = {
+            iceGatheringState: "gathering",
+            addEventListener(type, fn) {
+                if (type === "icegatheringstatechange") iceListener = fn;
+            },
+            removeEventListener() {},
+            close() {},
+        };
+        rtc.pc = pc;
+        const fakeSet = {
+            delete(fn) {
+                deletedFn = fn;
+            },
+        };
+        Object.defineProperty(fakeSet, "add", {
+            configurable: true,
+            get() {
+                addGetterReads++;
+                return (fn) => {
+                    addedFn = fn;
+                };
+            },
+        });
+        Object.defineProperty(rtc, "onSendersDropped", {
+            configurable: true,
+            get() {
+                if (mode === "closeInGetter") {
+                    rtc.close();
+                } else if (mode === "settleInGetter") {
+                    pc.iceGatheringState = "complete";
+                    iceListener();
+                }
+                return fakeSet;
+            },
+        });
+        const waiting = rtc.waitForIceGathering(pc, 1000);
+        if (mode === "ownedRegister") {
+            assert.equal(addGetterReads, 1, `${mode}: reads onSendersDropped.add once`);
+            assert.equal(typeof addedFn, "function", `${mode}: registers finish listener`);
+            pc.iceGatheringState = "complete";
+            iceListener();
+            await waiting;
+            assert.equal(deletedFn, addedFn, `${mode}: removes registered finish listener on completion`);
+        } else {
+            await waiting;
+            assert.equal(addGetterReads, 0, `${mode}: skips reading onSendersDropped.add after supersession`);
+            assert.equal(addedFn, null, `${mode}: does not register finish listener`);
+        }
+    }
+});

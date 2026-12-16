@@ -2054,21 +2054,38 @@ class LiveAudioOutputManager {
             try {
                 checkCurrent();
                 workletNode.onprocessorerror = (event) => {
+                    const isInitInvalidated = () =>
+                        aborted ||
+                        supersededByGeneration ||
+                        (audioOutputCloseCounts.get(this) || 0) !== closeBefore ||
+                        isReplaced();
+                    if (isInitInvalidated()) {
+                        return;
+                    }
+                    const currentWorkletNode = readTeardownField(() => this.workletNode);
+                    if (isInitInvalidated() || currentWorkletNode !== workletNode) {
+                        return;
+                    }
                     const fallback = LiveAudioOutputManager.prototype.processorFailed;
                     const beforeCloseCount = audioOutputCloseCounts.get(this) || 0;
                     const beforeResumeCount = audioOutputResumeCounts.get(this) || 0;
                     const beforeInitCount = audioOutputInitCounts.get(this) || 0;
                     const beforeCrashCount = audioOutputCrashCounts.get(this) || 0;
                     const lifecycleChanged = () =>
+                        isInitInvalidated() ||
                         (audioOutputCloseCounts.get(this) || 0) !== beforeCloseCount ||
                         (audioOutputResumeCounts.get(this) || 0) !== beforeResumeCount ||
                         (audioOutputInitCounts.get(this) || 0) !== beforeInitCount ||
                         (audioOutputCrashCounts.get(this) || 0) !== beforeCrashCount;
+                    const isNodeStillOwned = () =>
+                        !lifecycleChanged() &&
+                        readTeardownField(() => this.workletNode) === workletNode &&
+                        !lifecycleChanged();
                     /** @type {unknown} */
                     let called = null;
                     try {
                         const handler = this.processorFailed;
-                        if (lifecycleChanged()) {
+                        if (!isNodeStillOwned()) {
                             return;
                         }
                         if (typeof handler !== "function") {
@@ -2077,7 +2094,7 @@ class LiveAudioOutputManager {
                         called = handler;
                         handler.call(this, workletNode, event);
                     } catch {
-                        if (!lifecycleChanged() && called !== fallback && typeof fallback === "function") {
+                        if (isNodeStillOwned() && called !== fallback && typeof fallback === "function") {
                             try {
                                 fallback.call(this, workletNode, event);
                             } catch {
@@ -4597,6 +4614,13 @@ class MicLevelMeter {
                     }
                 }
             };
+            const isFrameContextCurrent = () => {
+                try {
+                    return isStartCurrent() && this.context === context && isStartCurrent();
+                } catch {
+                    return isStartCurrent();
+                }
+            };
             const onFrame = () => {
                 if (!isStartCurrent()) return;
                 let currentContext;
@@ -4609,7 +4633,7 @@ class MicLevelMeter {
                     } catch {
                         // Best effort; still stop meter below if owned.
                     }
-                    if (!isStartCurrent()) return;
+                    if (!isFrameContextCurrent()) return;
                     runMicLevelMeterStop(this, isStartCurrent);
                     if (!closedMicLevelContexts.has(context)) {
                         if (isWeakKey(context)) closedMicLevelContexts.add(context);
@@ -4624,19 +4648,13 @@ class MicLevelMeter {
                 try {
                     runTick();
                 } catch (error) {
-                    let stillCurrent;
-                    try {
-                        stillCurrent = isStartCurrent() && this.context === context && isStartCurrent();
-                    } catch {
-                        stillCurrent = isStartCurrent();
-                    }
-                    if (stillCurrent) {
+                    if (isFrameContextCurrent()) {
                         try {
                             console.error("Error in MicLevelMeter tick:", error);
                         } catch {
                             // Best effort; still stop meter below if owned.
                         }
-                        if (isStartCurrent()) {
+                        if (isFrameContextCurrent()) {
                             runMicLevelMeterStop(this, isStartCurrent);
                             if (!closedMicLevelContexts.has(context)) {
                                 if (isWeakKey(context)) closedMicLevelContexts.add(context);
@@ -7738,6 +7756,7 @@ class LiveVideoOutputManager {
             const droppedStale = dropStaleBuffer.call(this, sourceBuffer);
             if (isSuperseded() || droppedStale) return;
             console.error("Video buffer full and nothing to trim; dropping chunk.");
+            if (isSuperseded()) return;
             let dropped;
             try {
                 const shift = queue.shift;
@@ -9153,6 +9172,11 @@ class G3RtcWebRtcManager {
             let addCalled = false;
             try {
                 const onSendersDropped = this.onSendersDropped;
+                if (settled) return;
+                if (isClosedOrCompleted()) {
+                    finish();
+                    return;
+                }
                 const add = onSendersDropped ? onSendersDropped.add : null;
                 if (settled) return;
                 if (isClosedOrCompleted()) {
