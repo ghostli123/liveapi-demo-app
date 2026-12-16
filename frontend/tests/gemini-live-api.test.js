@@ -32714,3 +32714,270 @@ test("fallBackToWebSocketMedia(), connect() pre-prepare catch, and setupWebSocke
         assert.equal(calledWith, ws, "owned onopen calls sendInitialSetupMessages with active socket");
     }
 });
+
+test("onReceiveMessage(), connect(), prepare(), and sendInitialSetupMessages() guard post-console.log supersession", async () => {
+    const makeEnv = (consoleHooks = {}) => {
+        const sockets = [];
+        class FakeWS {
+            static CONNECTING = 0;
+            static OPEN = 1;
+            static CLOSED = 3;
+            constructor(url) {
+                this.url = url;
+                this.readyState = FakeWS.OPEN;
+                this.closed = false;
+                this.sent = [];
+                sockets.push(this);
+            }
+            send(data) {
+                this.sent.push(data);
+            }
+            close() {
+                this.closed = true;
+                this.readyState = FakeWS.CLOSED;
+            }
+        }
+        const ctx = loadScript("gemini-live-api.js", ["GeminiLiveAPI"], {
+            WebSocket: FakeWS,
+            AbortController,
+            console: {
+                log(...args) {
+                    consoleHooks.log?.(...args);
+                },
+                warn(...args) {
+                    consoleHooks.warn?.(...args);
+                },
+                error(...args) {
+                    consoleHooks.error?.(...args);
+                },
+            },
+            setTimeout: () => 1,
+            clearTimeout() {},
+            setInterval: () => 1,
+            clearInterval() {},
+            document: { getElementById: () => ({ textContent: "" }) },
+        });
+        const api = new ctx.GeminiLiveAPI("ws://x/ws", "/api/control", "/api/post_endpoint");
+        return { api, sockets, FakeWS };
+    };
+
+    // 1. onReceiveMessage() completeSession post-console.log supersession (+ owned control).
+    {
+        let api;
+        let reentered = false;
+        let completeCalls = 0;
+        let receivedCount = 0;
+        let startedCount = 0;
+        ({ api } = makeEnv({
+            log(...args) {
+                if (!reentered && args.join(" ").includes("Received answerSdp in setupComplete")) {
+                    reentered = true;
+                    api.disconnect();
+                }
+            },
+        }));
+        api.transportMode = "webrtc";
+        api.webRtcManager = {
+            completeSession() {
+                completeCalls++;
+            },
+            close() {},
+        };
+        api.onReceiveResponse = () => {
+            receivedCount++;
+        };
+        api.onConnectionStarted = () => {
+            startedCount++;
+        };
+        api.setupWebSocketToService("s1");
+        api.onReceiveMessage({
+            data: JSON.stringify({ setupComplete: { rtcSetupComplete: { answerSdp: "v=0\r\n" } } }),
+        });
+        assert.equal(reentered, true);
+        assert.equal(completeCalls, 0, "skipped completeSession after post-log disconnect");
+        assert.equal(receivedCount, 0, "skipped onReceiveResponse after post-log disconnect");
+        assert.equal(startedCount, 0, "skipped onConnectionStarted after post-log disconnect");
+    }
+    {
+        const { api } = makeEnv();
+        const completed = [];
+        api.transportMode = "webrtc";
+        api.webRtcManager = {
+            completeSession(sdp) {
+                completed.push(sdp);
+            },
+            close() {},
+        };
+        api.setupWebSocketToService("s1-ok");
+        api.onReceiveMessage({
+            data: JSON.stringify({ setupComplete: { rtcSetupComplete: { answerSdp: "v=0\r\n" } } }),
+        });
+        assert.deepEqual(completed, ["v=0\r\n"], "owned setupComplete still invokes completeSession");
+    }
+
+    // 2. connect() post-prepare console.log supersession (_teardownSession, cancelPrepare, disconnect).
+    for (const mode of ["teardown", "cancelPrepare", "disconnect"]) {
+        let api;
+        let reentered = false;
+        let openGetterReads = 0;
+        let openCalls = 0;
+        const abandoned = [];
+        ({ api } = makeEnv({
+            log(...args) {
+                if (!reentered && args.join(" ").includes("Preparation successful")) {
+                    reentered = true;
+                    if (mode === "teardown") {
+                        api._teardownSession();
+                    } else if (mode === "cancelPrepare") {
+                        api.cancelPrepare();
+                    } else {
+                        api.disconnect();
+                    }
+                }
+            },
+        }));
+        api.prepare = async () => true;
+        const origAbandon = api.abandonSession.bind(api);
+        api.abandonSession = (sid) => {
+            abandoned.push(sid);
+            return origAbandon(sid);
+        };
+        Object.defineProperty(api, "openPreparedWebSocket", {
+            configurable: true,
+            get() {
+                openGetterReads++;
+                return () => {
+                    openCalls++;
+                };
+            },
+        });
+        await api.connect();
+        assert.equal(reentered, true, `${mode}: console.log reentered`);
+        assert.equal(openGetterReads, 0, `${mode}: skipped openPreparedWebSocket getter`);
+        assert.equal(openCalls, 0, `${mode}: did not open stale WebSocket`);
+        assert.equal(abandoned.length, 1, `${mode}: abandoned prepared session exactly once`);
+    }
+
+    // 3. prepare() post-console.log supersession before initBackendService and setupFuncDeclarationToService.
+    for (const phase of ["init", "fc"]) {
+        let api;
+        let reentered = false;
+        let initGetterReads = 0;
+        let fcGetterReads = 0;
+        const abandoned = [];
+        let seenSignal = null;
+        ({ api } = makeEnv({
+            log(...args) {
+                const msg = args.join(" ");
+                if (phase === "init" && !reentered && msg.includes("Initializing backend service")) {
+                    reentered = true;
+                    seenSignal = api.prepareController?.signal ?? null;
+                    api.cancelPrepare();
+                }
+                if (phase === "fc" && !reentered && msg.includes("Setting up function declarations")) {
+                    reentered = true;
+                    seenSignal = api.prepareController?.signal ?? null;
+                    api._teardownSession();
+                }
+            },
+        }));
+        const origAbandon = api.abandonSession.bind(api);
+        api.abandonSession = (sid) => {
+            abandoned.push(sid);
+            return origAbandon(sid);
+        };
+        if (phase === "init") {
+            Object.defineProperty(api, "initBackendService", {
+                configurable: true,
+                get() {
+                    initGetterReads++;
+                    return async () => ({ project_id: "p", idle_timeout_s: 0 });
+                },
+            });
+        } else {
+            api.initBackendService = async () => ({ project_id: "p", idle_timeout_s: 0 });
+            Object.defineProperty(api, "setupFuncDeclarationToService", {
+                configurable: true,
+                get() {
+                    fcGetterReads++;
+                    return async () => {};
+                },
+            });
+        }
+        api.sessionId = `sid-prep-${phase}`;
+        const ok = await api.prepare(api.connectAttempt);
+        assert.equal(reentered, true, `${phase}: console.log reentered`);
+        assert.equal(ok, false, `${phase}: prepare() returned false`);
+        assert.equal(seenSignal?.aborted, true, `${phase}: prepareController aborted`);
+        assert.equal(initGetterReads, 0, `${phase}: skipped initBackendService getter`);
+        assert.equal(fcGetterReads, 0, `${phase}: skipped setupFuncDeclarationToService getter`);
+        assert.deepEqual(
+            abandoned,
+            phase === "fc" ? [`sid-prep-${phase}`] : [],
+            `${phase}: abandonSession called iff backend session was created`
+        );
+    }
+
+    // 4. sendInitialSetupMessages() post-console.log supersession ("start setting up" and SDP offer log).
+    {
+        let api;
+        let reentered = false;
+        let endPointReads = 0;
+        let sendCalls = 0;
+        ({ api } = makeEnv({
+            log(...args) {
+                if (!reentered && args.join(" ") === "start setting up") {
+                    reentered = true;
+                    api.disconnect();
+                }
+            },
+        }));
+        api.setupWebSocketToService("s-setup-start");
+        Object.defineProperty(api, "endPoint", {
+            configurable: true,
+            get() {
+                endPointReads++;
+                return "prod-us-rep";
+            },
+        });
+        api.sendMessage = () => {
+            sendCalls++;
+            return true;
+        };
+        await api.sendInitialSetupMessages(api.webSocket);
+        assert.equal(reentered, true);
+        assert.equal(endPointReads, 0, "skipped endPoint getter after start setting up disconnect");
+        assert.equal(sendCalls, 0, "did not send setup message after start setting up disconnect");
+    }
+    {
+        let api;
+        let reentered = false;
+        let initiateGetterReads = 0;
+        let sendCalls = 0;
+        ({ api } = makeEnv({
+            log(...args) {
+                if (!reentered && args.join(" ").includes("Generating SDP offer")) {
+                    reentered = true;
+                    api.disconnect();
+                }
+            },
+        }));
+        api.transportMode = "webrtc";
+        api.webRtcManager = {
+            get initiateSession() {
+                initiateGetterReads++;
+                return async () => "v=0\r\n";
+            },
+            close() {},
+        };
+        api.sendMessage = () => {
+            sendCalls++;
+            return true;
+        };
+        api.setupWebSocketToService("s-setup-sdp");
+        await api.sendInitialSetupMessages(api.webSocket);
+        assert.equal(reentered, true);
+        assert.equal(initiateGetterReads, 0, "skipped initiateSession getter after SDP offer log disconnect");
+        assert.equal(sendCalls, 0, "did not send setup message after SDP offer log disconnect");
+    }
+});

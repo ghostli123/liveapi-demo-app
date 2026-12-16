@@ -2203,6 +2203,10 @@ class GeminiLiveAPI {
                 abortNextController();
             }
             console.log("prepare(): Initializing backend service...");
+            if (isCancelledByCounter()) {
+                abortNextController();
+                return false;
+            }
             const initBackendService = this.initBackendService;
             if (isCancelledByCounter()) {
                 abortNextController();
@@ -2256,6 +2260,11 @@ class GeminiLiveAPI {
             }
 
             console.log("prepare(): Setting up function declarations...");
+            if (isCancelledByCounter()) {
+                abortNextController();
+                runGeminiTeardownMethod(this, "abandonSession", sessionId);
+                return false;
+            }
             const setupFuncDeclarationToService = this.setupFuncDeclarationToService;
             if (isCancelledByCounter()) {
                 abortNextController();
@@ -3221,7 +3230,6 @@ class GeminiLiveAPI {
             }
             return;
         }
-        console.log("connect(): Preparation successful. Starting WebSocket connection...");
         const teardownBeforeOpen = getApiCounter(sessionTeardownCounts, this);
         const cancelBeforeOpen = getApiCounter(cancelPrepareCounts, this);
         const prepareBeforeOpen = getApiCounter(prepareAttemptCounts, this);
@@ -3264,6 +3272,13 @@ class GeminiLiveAPI {
             }
             return true;
         };
+        console.log("connect(): Preparation successful. Starting WebSocket connection...");
+        if (isOpenSuperseded(false)) {
+            if (shouldAbandonOnOpenSuperseded()) {
+                runGeminiTeardownMethod(this, "abandonSession", sessionId);
+            }
+            return;
+        }
         let invokingOpen = false;
         try {
             const openPreparedWebSocket = this.openPreparedWebSocket;
@@ -5178,6 +5193,7 @@ class GeminiLiveAPI {
                         console.log(
                             "[WebRTC] Received answerSdp in setupComplete, completing WebRTC session..."
                         );
+                        if (!isCurrent()) return undefined;
                         return completeSession.call(webRtcManager, message.answerSdp);
                     },
                     (err) => {
@@ -6226,6 +6242,7 @@ class GeminiLiveAPI {
             if (isSetupSuperseded()) return;
         }
         console.log("start setting up");
+        if (isSetupSuperseded()) return;
 
         let endPoint = normalizeEnvironment(this.endPoint);
         if (isSetupSuperseded()) return;
@@ -6315,6 +6332,7 @@ class GeminiLiveAPI {
                 console.log(
                     `[WebRTC] Generating SDP offer (wantsVideo=${wantsVideo})...`
                 );
+                if (isSetupSuperseded()) return;
                 let offerSdp;
                 try {
                     const initiateSession = webRtcManager.initiateSession;
