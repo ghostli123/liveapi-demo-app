@@ -701,6 +701,8 @@ function runWithErrorHandler(fn, onError, shouldAttachThen = null) {
                     if (!isOwned()) return;
                     handleOnce(error);
                 });
+            } else {
+                suppressNativePromiseRejection(result);
             }
         } catch (error) {
             suppressNativePromiseRejection(result);
@@ -3199,6 +3201,7 @@ class GeminiLiveAPI {
                 }
                 return;
             }
+            const prepareBeforeLog = getApiCounter(prepareAttemptCounts, this);
             console.error("connect(): Connection sequence failed.", error);
             if (
                 createdByProto &&
@@ -3206,7 +3209,10 @@ class GeminiLiveAPI {
             ) {
                 runGeminiTeardownMethod(this, "abandonSession", sessionId);
             }
-            if (isPrepareSuperseded(invokingPrepare)) {
+            if (
+                isPrepareSuperseded(invokingPrepare) ||
+                getApiCounter(prepareAttemptCounts, this) !== prepareBeforeLog
+            ) {
                 return;
             }
             runGeminiErrorTeardownAndReport(
@@ -3313,8 +3319,12 @@ class GeminiLiveAPI {
                 }
                 return;
             }
+            const setupWsBeforeLog = getApiCounter(setupWsAttemptCounts, this);
             console.error("connect(): Connection sequence failed.", error);
-            if (isOpenSuperseded(invokingOpen)) {
+            if (
+                isOpenSuperseded(invokingOpen) ||
+                getApiCounter(setupWsAttemptCounts, this) !== setupWsBeforeLog
+            ) {
                 if (shouldAbandonOnOpenSuperseded()) {
                     runGeminiTeardownMethod(this, "abandonSession", sessionId);
                 }
@@ -3322,7 +3332,10 @@ class GeminiLiveAPI {
             }
             if (getApiCounter(abandonSessionCounts, this) === abandonBeforeOpen) {
                 runGeminiTeardownMethod(this, "abandonSession", sessionId);
-                if (isOpenSuperseded(invokingOpen)) {
+                if (
+                    isOpenSuperseded(invokingOpen) ||
+                    getApiCounter(setupWsAttemptCounts, this) !== setupWsBeforeLog
+                ) {
                     return;
                 }
             }
@@ -3393,13 +3406,23 @@ class GeminiLiveAPI {
             if (isIdleSuperseded(invokingIdle)) {
                 return;
             }
+            const idleStartBeforeLog = getApiCounter(idleTimerStartCounts, this);
+            const idleClearBeforeLog = getApiCounter(idleTimerClearCounts, this);
             console.error("connect(): Connection sequence failed.", error);
-            if (isIdleSuperseded(invokingIdle)) {
+            if (
+                isIdleSuperseded(invokingIdle) ||
+                getApiCounter(idleTimerStartCounts, this) !== idleStartBeforeLog ||
+                getApiCounter(idleTimerClearCounts, this) !== idleClearBeforeLog
+            ) {
                 return;
             }
             if (getApiCounter(abandonSessionCounts, this) === abandonBeforeIdle) {
                 runGeminiTeardownMethod(this, "abandonSession", sessionId);
-                if (isIdleSuperseded(invokingIdle)) {
+                if (
+                    isIdleSuperseded(invokingIdle) ||
+                    getApiCounter(idleTimerStartCounts, this) !== idleStartBeforeLog ||
+                    getApiCounter(idleTimerClearCounts, this) !== idleClearBeforeLog
+                ) {
                     return;
                 }
             }
@@ -3561,7 +3584,7 @@ class GeminiLiveAPI {
             } catch {
                 // Best-effort check when readyState or WebSocket throws.
             }
-            if (oldConnecting) {
+            if (oldConnecting && oldSessionId !== undefined) {
                 // Like _teardownSession(): a handshake that never finished may not
                 // have reached the backend, so release its pending record now.
                 runGeminiTeardownMethod(this, "abandonSession", oldSessionId);
@@ -4085,8 +4108,12 @@ class GeminiLiveAPI {
                 return;
             }
             if (createdByProto) {
+                const prepareBeforeAbandon = getApiCounter(prepareAttemptCounts, this);
                 runGeminiTeardownMethod(this, "abandonSession", sessionId);
-                if (isResumePrepareSuperseded(invokingPrepare)) {
+                if (
+                    isResumePrepareSuperseded(invokingPrepare) ||
+                    getApiCounter(prepareAttemptCounts, this) !== prepareBeforeAbandon
+                ) {
                     return;
                 }
             }
@@ -4181,8 +4208,12 @@ class GeminiLiveAPI {
                 return;
             }
             if (getApiCounter(abandonSessionCounts, this) === abandonBeforeOpen) {
+                const setupWsBeforeAbandon = getApiCounter(setupWsAttemptCounts, this);
                 runGeminiTeardownMethod(this, "abandonSession", sessionId);
-                if (isOpenSuperseded(invokingOpen)) {
+                if (
+                    isOpenSuperseded(invokingOpen) ||
+                    getApiCounter(setupWsAttemptCounts, this) !== setupWsBeforeAbandon
+                ) {
                     return;
                 }
             }
@@ -4252,8 +4283,14 @@ class GeminiLiveAPI {
                 return;
             }
             if (getApiCounter(abandonSessionCounts, this) === abandonBeforeIdle) {
+                const idleStartBeforeAbandon = getApiCounter(idleTimerStartCounts, this);
+                const idleClearBeforeAbandon = getApiCounter(idleTimerClearCounts, this);
                 runGeminiTeardownMethod(this, "abandonSession", sessionId);
-                if (isIdleSuperseded(invokingIdle)) {
+                if (
+                    isIdleSuperseded(invokingIdle) ||
+                    getApiCounter(idleTimerStartCounts, this) !== idleStartBeforeAbandon ||
+                    getApiCounter(idleTimerClearCounts, this) !== idleClearBeforeAbandon
+                ) {
                     return;
                 }
             }
@@ -4390,8 +4427,21 @@ class GeminiLiveAPI {
                 signal,
             });
         } catch (error) {
+            const abortedBeforeErrorCheck = isSignalAborted(signal) || isLifecycleSuperseded();
             const errorCancelled = Boolean(readErrorProp(error, "cancelled"));
-            if (!errorCancelled && !isSignalAborted(signal) && !isLifecycleSuperseded()) {
+            if (readErrorProp(error, "timeouts") > 0 || readErrorProp(error, "abortedInFlight")) {
+                // The server may still create the record for an attempt we
+                // gave up on, even if a later one failed another way. Run
+                // before logging so a replacement connect() started inside
+                // console.error() snapshots abandonSessionCounts after this.
+                runGeminiTeardownMethod(this, "abandonSession", effectiveSessionId);
+            }
+            if (
+                !errorCancelled &&
+                !abortedBeforeErrorCheck &&
+                !isSignalAborted(signal) &&
+                !isLifecycleSuperseded()
+            ) {
                 let current = false;
                 try {
                     current = Boolean(checkCurrent());
@@ -4402,13 +4452,8 @@ class GeminiLiveAPI {
                     console.error("Error in initBackendService:", error);
                 }
             }
-            if (readErrorProp(error, "timeouts") > 0 || readErrorProp(error, "abortedInFlight")) {
-                // The server may still create the record for an attempt we
-                // gave up on, even if a later one failed another way.
-                runGeminiTeardownMethod(this, "abandonSession", effectiveSessionId);
-            }
             const wrapped = new Error(`Could not start the session: ${formatErrorReason(error)}`, { cause: error });
-            if (errorCancelled) {
+            if (errorCancelled || abortedBeforeErrorCheck) {
                 Object.assign(wrapped, { cancelled: true });
             }
             throw wrapped;
@@ -4478,14 +4523,20 @@ class GeminiLiveAPI {
                 timeoutMs: CONTROL_TIMEOUT_MS,
             });
         } catch (error) {
+            const abortedBeforeErrorCheck = isSignalAborted(signal) || isLifecycleSuperseded();
             const errorCancelled = Boolean(readErrorProp(error, "cancelled"));
-            if (!errorCancelled && !isSignalAborted(signal) && !isLifecycleSuperseded()) {
+            if (
+                !errorCancelled &&
+                !abortedBeforeErrorCheck &&
+                !isSignalAborted(signal) &&
+                !isLifecycleSuperseded()
+            ) {
                 console.error("Error in setupFuncDeclarationToService:", error);
             }
             const wrapped = new Error(`Could not set up function declarations: ${formatErrorReason(error)}`, {
                 cause: error,
             });
-            if (errorCancelled) {
+            if (errorCancelled || abortedBeforeErrorCheck) {
                 Object.assign(wrapped, { cancelled: true });
             }
             throw wrapped;
@@ -6328,7 +6379,10 @@ class GeminiLiveAPI {
             const webRtcManager = this.webRtcManager;
             if (isSetupSuperseded()) return;
             if (webRtcManager) {
-                const wantsVideo = responseModalities.includes("VIDEO");
+                const wantsVideo =
+                    isSafeArray(responseModalities) &&
+                    safeArrayItems(responseModalities).includes("VIDEO");
+                if (isSetupSuperseded()) return;
                 console.log(
                     `[WebRTC] Generating SDP offer (wantsVideo=${wantsVideo})...`
                 );
@@ -6409,10 +6463,22 @@ class GeminiLiveAPI {
         if (isSetupSuperseded() || this.webSocket !== webSocket || isSetupSuperseded()) return;
         if (logFailed) {
             console.warn("Could not log setup message:", logError);
-            if (isSetupSuperseded()) return;
+            if (
+                isSetupSuperseded() ||
+                readErrorProp(this, "webSocket") !== webSocket ||
+                isSetupSuperseded()
+            ) {
+                return;
+            }
         }
         const sendMessage = this.sendMessage;
-        if (isSetupSuperseded()) return;
+        if (
+            isSetupSuperseded() ||
+            readErrorProp(this, "webSocket") !== webSocket ||
+            isSetupSuperseded()
+        ) {
+            return;
+        }
         if (typeof sendMessage !== "function") {
             throw new TypeError("sendMessage is not a function");
         }

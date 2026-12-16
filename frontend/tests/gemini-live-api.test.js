@@ -32981,3 +32981,573 @@ test("onReceiveMessage(), connect(), prepare(), and sendInitialSetupMessages() g
         assert.equal(sendCalls, 0, "did not send setup message after SDP offer log disconnect");
     }
 });
+
+test("connect() and resume() catches guard non-delegating override counter +1 gaps across console.error() and abandonSession()", async () => {
+    const makeEnv = (consoleOverrides = {}, extraGlobals = {}) => {
+        const sockets = [];
+        const posts = [];
+        let nextTimer = 1;
+        const clearedTimers = [];
+        class FakeWS {
+            constructor(url) {
+                this.url = url;
+                this.readyState = FakeWS.OPEN;
+                this.sent = [];
+                this.closed = false;
+                sockets.push(this);
+            }
+            send(data) {
+                this.sent.push(data);
+            }
+            close() {
+                this.closed = true;
+                this.readyState = FakeWS.CLOSED;
+                if (typeof this.onclose === "function") {
+                    this.onclose({ code: 1000, reason: "" });
+                }
+            }
+        }
+        FakeWS.CONNECTING = 0;
+        FakeWS.OPEN = 1;
+        FakeWS.CLOSING = 2;
+        FakeWS.CLOSED = 3;
+        const ctx = loadScript("gemini-live-api.js", ["GeminiLiveAPI", "Error"], {
+            WebSocket: FakeWS,
+            AbortController,
+            console: {
+                log() {},
+                warn() {},
+                error() {},
+                ...consoleOverrides,
+            },
+            fetch: async (url, init) => {
+                const body = JSON.parse(init.body);
+                posts.push({ url, body });
+                return {
+                    ok: true,
+                    status: 200,
+                    headers: { get: () => "application/json" },
+                    json: async () => ({ project_id: "p1", idle_timeout_s: 5 }),
+                };
+            },
+            setTimeout: () => nextTimer++,
+            clearTimeout: (id) => clearedTimers.push(id),
+            setInterval: () => nextTimer++,
+            clearInterval: (id) => clearedTimers.push(id),
+            performance: { now: () => 1000 },
+            document: { getElementById: () => ({ textContent: "" }) },
+            ...extraGlobals,
+        });
+        const api = new ctx.GeminiLiveAPI("ws://x/ws", "/api/control", "/api/post_endpoint");
+        return { ctx, api, sockets, posts, clearedTimers, FakeWS };
+    };
+
+    // 1a. connect() openPreparedWebSocket catch: replacement setupWebSocketToService() started inside console.error().
+    {
+        let api;
+        let replacementWs = null;
+        const reported = [];
+        const env = makeEnv({
+            error(msg) {
+                if (!replacementWs && String(msg).includes("connect(): Connection sequence failed.")) {
+                    api.sessionId = "s-replacement-open";
+                    api.setupWebSocketToService("s-replacement-open");
+                    replacementWs = api.webSocket;
+                }
+            },
+        });
+        api = env.api;
+        api.onErrorMessage = (m) => reported.push(m);
+        api.openPreparedWebSocket = () => {
+            throw new Error("custom open boom");
+        };
+        await api.connect();
+        assert.ok(replacementWs, "open catch: created replacement socket");
+        assert.equal(api.webSocket, replacementWs, "open catch: preserved replacement webSocket");
+        assert.equal(replacementWs.closed, false, "open catch: kept replacement socket open");
+        assert.deepEqual(reported, [], "open catch: suppressed stale error report");
+        assert.equal(
+            env.posts.filter((p) => p.body.command === "disconnect" && p.body.session_id !== "s-replacement-open")
+                .length,
+            1,
+            "open catch: abandoned orphaned original session"
+        );
+    }
+    {
+        let api;
+        let replacementWs = null;
+        const reported = [];
+        const env = makeEnv({
+            error(msg) {
+                if (!replacementWs && String(msg).includes("connect(): Connection sequence failed.")) {
+                    api.setupWebSocketToService(api.sessionId);
+                    replacementWs = api.webSocket;
+                }
+            },
+        });
+        api = env.api;
+        api.onErrorMessage = (m) => reported.push(m);
+        api.openPreparedWebSocket = () => {
+            throw new Error("custom open same-session boom");
+        };
+        await api.connect();
+        assert.ok(replacementWs, "open catch (same session): created replacement socket");
+        assert.equal(api.webSocket, replacementWs, "open catch (same session): preserved replacement webSocket");
+        assert.deepEqual(reported, [], "open catch (same session): suppressed stale error report");
+        assert.equal(
+            env.posts.filter((p) => p.body.command === "disconnect").length,
+            0,
+            "open catch (same session): did not abandon live replacement session"
+        );
+    }
+
+    // 1b. connect() _startIdleTimerForSession catch: replacement startIdleTimer() or clearIdleTimer() in console.error().
+    for (const action of ["startIdleTimer", "clearIdleTimer"]) {
+        let api;
+        let reentered = false;
+        let replacementTimer = null;
+        const reported = [];
+        const env = makeEnv({
+            error(msg) {
+                if (!reentered && String(msg).includes("connect(): Connection sequence failed.")) {
+                    reentered = true;
+                    if (action === "startIdleTimer") {
+                        api.startIdleTimer();
+                        replacementTimer = api.idleTimer;
+                    } else {
+                        api.clearIdleTimer();
+                    }
+                }
+            },
+        });
+        api = env.api;
+        api.onErrorMessage = (m) => reported.push(m);
+        api._startIdleTimerForSession = () => {
+            throw new Error("custom idle boom");
+        };
+        await api.connect();
+        assert.equal(reentered, true, `idle catch/${action}: reentered`);
+        assert.deepEqual(reported, [], `idle catch/${action}: suppressed stale error report`);
+        assert.equal(
+            env.posts.filter((p) => p.body.command === "disconnect").length,
+            0,
+            `idle catch/${action}: did not abandon active session`
+        );
+        if (action === "startIdleTimer") {
+            assert.notEqual(replacementTimer, null, "idle catch/startIdleTimer: armed replacement timer");
+            assert.equal(api.idleTimer, replacementTimer, "idle catch/startIdleTimer: preserved replacement idleTimer");
+        }
+        assert.equal(env.sockets[0].closed, false, `idle catch/${action}: did not tear down active socket`);
+    }
+
+    // 1c. connect() prepare catch: replacement prepare() started inside console.error().
+    {
+        let api;
+        let replacementPrepare = null;
+        let prepareCalls = 0;
+        const reported = [];
+        const env = makeEnv({
+            error(msg) {
+                if (!replacementPrepare && String(msg).includes("connect(): Connection sequence failed.")) {
+                    replacementPrepare = api.prepare(api.connectAttempt);
+                }
+            },
+        });
+        api = env.api;
+        api.onErrorMessage = (m) => reported.push(m);
+        api.prepare = async function (attempt) {
+            prepareCalls++;
+            if (prepareCalls === 1) {
+                throw new Error("custom prepare boom");
+            }
+            return env.ctx.GeminiLiveAPI.prototype.prepare.call(this, attempt);
+        };
+        await api.connect();
+        assert.ok(replacementPrepare, "prepare catch: started replacement prepare");
+        assert.equal(await replacementPrepare, true, "prepare catch: replacement prepare succeeded");
+        assert.deepEqual(reported, [], "prepare catch: suppressed stale error report");
+    }
+
+    // 2. resume() openPreparedWebSocket and _startIdleTimerForSession catches: replacement started in abandonSession().
+    {
+        const env = makeEnv();
+        const { api } = env;
+        const reported = [];
+        api.onErrorMessage = (m) => reported.push(m);
+        api.openPreparedWebSocket = () => {
+            throw new Error("resume custom open boom");
+        };
+        let replacementWs = null;
+        api.abandonSession = () => {
+            api.sessionId = "s-resume-repl";
+            api.setupWebSocketToService("s-resume-repl");
+            replacementWs = api.webSocket;
+        };
+        await api.resume("h-1");
+        assert.ok(replacementWs, "resume open catch: created replacement socket");
+        assert.equal(api.webSocket, replacementWs, "resume open catch: preserved replacement webSocket");
+        assert.equal(replacementWs.closed, false, "resume open catch: kept replacement socket open");
+        assert.deepEqual(reported, [], "resume open catch: suppressed stale error report");
+    }
+    {
+        const env = makeEnv();
+        const { api } = env;
+        const reported = [];
+        api.onErrorMessage = (m) => reported.push(m);
+        api._startIdleTimerForSession = () => {
+            throw new Error("resume custom idle boom");
+        };
+        let replacementTimer = null;
+        api.abandonSession = () => {
+            api.startIdleTimer();
+            replacementTimer = api.idleTimer;
+        };
+        await api.resume("h-2");
+        assert.notEqual(replacementTimer, null, "resume idle catch: armed replacement timer");
+        assert.equal(api.idleTimer, replacementTimer, "resume idle catch: preserved replacement idleTimer");
+        assert.deepEqual(reported, [], "resume idle catch: suppressed stale error report");
+    }
+});
+
+test("runWithErrorHandler(), setupFuncDeclarationToService(), initBackendService(), sendInitialSetupMessages(), and resume() close Cycle 786 audit gaps", async () => {
+    // 1. runWithErrorHandler(): rejected native Promise with non-function .then suppresses unhandledRejection (786-F2).
+    {
+        const unhandled = [];
+        const onUnhandled = (reason) => unhandled.push(reason);
+        process.on("unhandledRejection", onUnhandled);
+        try {
+            const ctx = loadScript("gemini-live-api.js", ["GeminiLiveAPI", "Promise", "Error"], {
+                console: { log() {}, warn() {}, error() {} },
+            });
+            const api = new ctx.GeminiLiveAPI("ws://x/ws", "/api/control", "/api/post_endpoint");
+            const origProtoThen = ctx.Promise.prototype.then;
+            let protoThenCalls = 0;
+            ctx.Promise.prototype.then = function (...args) {
+                protoThenCalls++;
+                return origProtoThen.apply(this, args);
+            };
+            try {
+                api.onErrorMessage = () => {
+                    const p = ctx.Promise.reject(new ctx.Error("hostile null-then rejection"));
+                    Object.defineProperty(p, "then", { value: null });
+                    return p;
+                };
+                api._reportError("Session failed");
+            } finally {
+                ctx.Promise.prototype.then = origProtoThen;
+            }
+            await new Promise((resolve) => setTimeout(resolve, 20));
+            assert.equal(protoThenCalls, 1, "called Promise.prototype.then to suppress native rejection");
+            assert.deepEqual(unhandled, [], "emitted zero unhandledRejection events");
+        } finally {
+            process.off("unhandledRejection", onUnhandled);
+        }
+    }
+
+    // 2. setupFuncDeclarationToService() & initBackendService(): in-flight abort / lifecycle supersession
+    //    marks wrapped error with cancelled: true even when underlying rejection lacks .cancelled (786-F3).
+    {
+        const errors = [];
+        const ctx = loadScript("gemini-live-api.js", ["GeminiLiveAPI", "Error"], {
+            AbortController,
+            console: { log() {}, warn() {}, error: (...a) => errors.push(a.join(" ")) },
+            fetch: (_url, init) =>
+                new Promise((_resolve, reject) => {
+                    const onAbort = () => reject(init.signal.reason || new Error("aborted"));
+                    if (init.signal.aborted) {
+                        onAbort();
+                        return;
+                    }
+                    init.signal.addEventListener("abort", onAbort, { once: true });
+                }),
+            setTimeout: () => 1,
+            clearTimeout() {},
+        });
+        const api = new ctx.GeminiLiveAPI("ws://x/ws", "/api/control", "/api/post_endpoint");
+        api.setFunctionCall([{ name: "lookup_weather" }]);
+
+        const acFc = new AbortController();
+        const pFc = api.setupFuncDeclarationToService("s-fc-inflight", acFc.signal);
+        await Promise.resolve();
+        acFc.abort();
+        await assert.rejects(
+            () => pFc,
+            (err) =>
+                /Could not set up function declarations:/.test(err.message) && err.cancelled === true
+        );
+
+        // initBackendService() parity when postWithRetry throws a plain Error after in-flight abort or disconnect.
+        for (const mode of ["abort", "disconnect"]) {
+            const acInit = new AbortController();
+            api.postWithRetry = async () => {
+                if (mode === "abort") acInit.abort();
+                else api.disconnect();
+                throw new ctx.Error("plain abort boom");
+            };
+            await assert.rejects(
+                () => api.initBackendService(`s-init-${mode}`, () => true, acInit.signal),
+                (err) => /Could not start the session:/.test(err.message) && err.cancelled === true
+            );
+        }
+        assert.deepEqual(errors, [], "no stale error logs on aborted/superseded requests");
+    }
+
+    // 3. initBackendService(): abandons stale session BEFORE console.error() so a replacement connect()
+    //    started inside console.error() does not have its abandonBeforePrepare poisoned (786-F4).
+    {
+        let api;
+        const posts = [];
+        const timers = [];
+        let s1 = null;
+        let s2 = null;
+        let s2ConnectPromise = null;
+        const ctx = loadScript("gemini-live-api.js", ["GeminiLiveAPI"], {
+            AbortController,
+            WebSocket: class {
+                close() {}
+            },
+            console: {
+                log() {},
+                warn() {},
+                error(msg) {
+                    if (!s2ConnectPromise && String(msg).includes("Error in initBackendService:")) {
+                        api.disconnect();
+                        s2ConnectPromise = api.connect();
+                    }
+                },
+            },
+            fetch: (url, init) => {
+                const body = JSON.parse(init.body);
+                posts.push({ url, body });
+                if (body.command === "connect" && (!s1 || body.session_id === s1)) {
+                    s1 = body.session_id;
+                    return new Promise((_resolve, reject) => {
+                        init.signal.addEventListener(
+                            "abort",
+                            () => reject(init.signal.reason || new Error("aborted")),
+                            { once: true }
+                        );
+                    });
+                }
+                if (body.command === "connect") {
+                    s2 = body.session_id;
+                }
+                return Promise.resolve({
+                    ok: true,
+                    status: 200,
+                    headers: { get: () => "application/json" },
+                    json: async () => ({ project_id: "p1" }),
+                });
+            },
+            setTimeout: (fn) => {
+                timers.push(fn);
+                return timers.length;
+            },
+            clearTimeout() {},
+            setInterval: () => 1,
+            clearInterval() {},
+            performance: { now: () => 1000 },
+            document: { getElementById: () => ({ textContent: "" }) },
+        });
+        api = new ctx.GeminiLiveAPI("ws://x/ws", "/api/control", "/api/post_endpoint");
+        const origPrepare = ctx.GeminiLiveAPI.prototype.prepare;
+        api.prepare = async function (attempt) {
+            const ready = await origPrepare.call(this, attempt);
+            if (ready && s2 && this.sessionId === s2) {
+                this.disconnect();
+            }
+            return ready;
+        };
+        const p1 = api.connect();
+        for (let i = 0; i < 4; i++) await Promise.resolve();
+        while (timers.length > 0) {
+            const fn = timers.shift();
+            fn();
+            for (let i = 0; i < 6; i++) await Promise.resolve();
+        }
+        await p1;
+        assert.ok(s2ConnectPromise, "replacement connect() started inside console.error()");
+        await s2ConnectPromise;
+        assert.ok(s1 && s2 && s1 !== s2, "distinct s1 and s2");
+        assert.equal(
+            posts.filter((p) => p.body.command === "disconnect" && p.body.session_id === s1).length,
+            1,
+            "s1 abandoned once"
+        );
+        assert.equal(
+            posts.filter((p) => p.body.command === "disconnect" && p.body.session_id === s2).length,
+            1,
+            "s2 abandoned once when cancelled post-prepare"
+        );
+    }
+
+    // 4. sendInitialSetupMessages(): post-console.warn and post-sendMessage-getter webSocket swaps
+    //    do not send onto replacementWs, and non-array _responseModalities() in WebRTC mode does not throw (786-F5a/b).
+    for (const swapSite of ["console.warn", "sendMessage.getter"]) {
+        const sockets = [];
+        class FakeWS {
+            constructor(url) {
+                this.url = url;
+                this.readyState = FakeWS.OPEN;
+                this.sent = [];
+                sockets.push(this);
+            }
+            send(data) {
+                this.sent.push(data);
+            }
+            close() {}
+        }
+        FakeWS.OPEN = 1;
+        let api;
+        let replacementWs = null;
+        const ctx = loadScript("gemini-live-api.js", ["GeminiLiveAPI"], {
+            WebSocket: FakeWS,
+            console: {
+                log(msg) {
+                    if (swapSite === "console.warn" && String(msg).includes("setup message")) {
+                        throw new Error("setup log boom");
+                    }
+                },
+                warn(msg) {
+                    if (swapSite === "console.warn" && String(msg).includes("Could not log setup message:")) {
+                        api.webSocket = replacementWs;
+                    }
+                },
+                error() {},
+            },
+            setTimeout: () => 1,
+            clearTimeout() {},
+            setInterval: () => 1,
+            clearInterval() {},
+            performance: { now: () => 1000 },
+            document: { getElementById: () => ({ textContent: "" }) },
+        });
+        api = new ctx.GeminiLiveAPI("ws://x/ws", "/api/control", "/api/post_endpoint");
+        api.setupWebSocketToService("s1");
+        const ws1 = api.webSocket;
+        replacementWs = new FakeWS("ws://x/ws?session_id=s-replacement");
+        let sendMessageGetterReads = 0;
+        const origSend = ctx.GeminiLiveAPI.prototype.sendMessage;
+        Object.defineProperty(api, "sendMessage", {
+            configurable: true,
+            get() {
+                sendMessageGetterReads++;
+                if (swapSite === "sendMessage.getter") {
+                    api.webSocket = replacementWs;
+                }
+                return origSend;
+            },
+        });
+        await api.sendInitialSetupMessages(ws1);
+        assert.deepEqual(replacementWs.sent, [], `${swapSite}: did not send stale setup onto replacementWs`);
+        assert.deepEqual(ws1.sent, [], `${swapSite}: did not send onto superseded ws1`);
+        assert.equal(
+            sendMessageGetterReads,
+            swapSite === "console.warn" ? 0 : 1,
+            `${swapSite}: sendMessage getter read count`
+        );
+    }
+    {
+        const wantsVideoSeen = [];
+        class FakeWS {
+            constructor() {
+                this.readyState = 1;
+                this.sent = [];
+            }
+            send(data) {
+                this.sent.push(data);
+            }
+            close() {}
+        }
+        FakeWS.OPEN = 1;
+        const ctx = loadScript("gemini-live-api.js", ["GeminiLiveAPI"], {
+            WebSocket: FakeWS,
+            console: { log() {}, warn() {}, error() {} },
+            setTimeout: () => 1,
+            clearTimeout() {},
+            setInterval: () => 1,
+            clearInterval() {},
+            performance: { now: () => 1000 },
+            document: { getElementById: () => ({ textContent: "" }) },
+        });
+        const api = new ctx.GeminiLiveAPI("ws://x/ws", "/api/control", "/api/post_endpoint");
+        api.transportMode = "webrtc";
+        api.webRtcManager = {
+            initiateSession: async (opts) => {
+                wantsVideoSeen.push(opts.wantsVideo);
+                return "v=0\r\n";
+            },
+            close() {},
+        };
+        api._responseModalities = () => null;
+        api.setupWebSocketToService("s-non-array-mod");
+        await api.sendInitialSetupMessages(api.webSocket);
+        assert.deepEqual(wantsVideoSeen, [false], "non-array _responseModalities() defaults wantsVideo to false");
+        assert.equal(api.webSocket.sent.length, 1, "sent setup message without TypeError");
+    }
+
+    // 5. resume() abandonOldIfConnecting(): skips abandonSession(undefined) when sessionId getter throws at entry (786-F5c).
+    {
+        const posts = [];
+        class FakeWS {
+            constructor(url) {
+                this.url = url;
+                this.readyState = FakeWS.CONNECTING;
+            }
+            send() {}
+            close() {
+                this.readyState = FakeWS.CLOSED;
+                if (typeof this.onclose === "function") {
+                    this.onclose({ code: 1000, reason: "" });
+                }
+            }
+        }
+        FakeWS.CONNECTING = 0;
+        FakeWS.OPEN = 1;
+        FakeWS.CLOSED = 3;
+        const ctx = loadScript("gemini-live-api.js", ["GeminiLiveAPI"], {
+            WebSocket: FakeWS,
+            AbortController,
+            console: { log() {}, warn() {}, error() {} },
+            fetch: async (url, init) => {
+                posts.push({ url, body: JSON.parse(init.body) });
+                return {
+                    ok: true,
+                    status: 200,
+                    headers: { get: () => "application/json" },
+                    json: async () => ({ project_id: "p1" }),
+                };
+            },
+            setTimeout: () => 1,
+            clearTimeout() {},
+            setInterval: () => 1,
+            clearInterval() {},
+            performance: { now: () => 1000 },
+            document: { getElementById: () => ({ textContent: "" }) },
+        });
+        const api = new ctx.GeminiLiveAPI("ws://x/ws", "/api/control", "/api/post_endpoint");
+        api.sessionId = "s-old";
+        api.setupWebSocketToService("s-old");
+        let firstRead = true;
+        let storedSid = "s-old";
+        Object.defineProperty(api, "sessionId", {
+            configurable: true,
+            get() {
+                if (firstRead) {
+                    firstRead = false;
+                    throw new Error("sessionId getter boom");
+                }
+                return storedSid;
+            },
+            set(v) {
+                storedSid = v;
+            },
+        });
+        await api.resume("h-1");
+        assert.deepEqual(
+            posts.filter((p) => p.body.command === "disconnect" && p.body.session_id === undefined),
+            [],
+            "resume() skips abandonSession(undefined) when sessionId getter threw at entry"
+        );
+    }
+});
