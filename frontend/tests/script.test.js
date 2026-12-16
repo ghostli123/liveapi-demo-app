@@ -226,6 +226,7 @@ function loadApp(globals = {}, { radios = [] } = {}) {
         "writeAppStateWithFallback",
         "readAppStateWithFallback",
         "runCleanupStep",
+        "attachOwnedRejectionHandler",
         "syncTransportForEnvironment",
         "setMediaButtonsEnabled",
         "resetSessionResources",
@@ -55560,5 +55561,348 @@ test("abandonActiveRecording(), turnBtnClick(), and newUserMessage() enforce pos
             "Newer modal opened during sendTextMessage",
             "newUserMessage() preserves newer modal"
         );
+    }
+});
+
+test("runCleanupStep(), fallback state writers, and AppUI.showModal() isolate throwing console.error", () => {
+    // 1. runCleanupStep(): throwing console.error does not abort teardown chains.
+    {
+        let logCalls = 0;
+        const app = loadApp({
+            console: {
+                log() {},
+                warn() {},
+                error() {
+                    logCalls++;
+                    throw new Error("console.error boom");
+                },
+            },
+        });
+        let stepCalls = 0;
+        assert.doesNotThrow(() =>
+            app.context.runCleanupStep("failing step", () => {
+                stepCalls++;
+                throw new Error("step boom");
+            })
+        );
+        assert.equal(stepCalls, 1);
+        assert.equal(logCalls, 1);
+
+        // endSession() continues running later cleanup steps even when an early step and console.error throw.
+        let audioClosed = 0;
+        let apiDisconnected = 0;
+        app.context.AppState.liveVideoManager = {
+            stopWebcam() {
+                throw new Error("webcam stop boom");
+            },
+        };
+        app.context.AppState.liveAudioOutputManager = {
+            close() {
+                audioClosed++;
+            },
+            clear() {},
+        };
+        app.context.AppState.geminiLiveApi = {
+            disconnect() {
+                apiDisconnected++;
+            },
+        };
+        assert.doesNotThrow(() => app.context.endSession());
+        assert.equal(audioClosed, 1);
+        assert.equal(apiDisconnected, 1);
+    }
+
+    // 2. writeAppStateWithFallback() & writeLatencyState(): throwing console.error still records
+    //    fallback entries, while preserving newer re-entrant writes performed inside console.error.
+    {
+        let mode = "throwOnly";
+        let logCalls = 0;
+        const app = loadApp({
+            console: {
+                log() {},
+                warn() {},
+                error() {
+                    logCalls++;
+                    if (mode === "reenterApp") {
+                        mode = "throwOnly";
+                        app.context.writeAppStateWithFallback("turnStarting", true, "inner app write");
+                    } else if (mode === "reenterLat") {
+                        mode = "throwOnly";
+                        app.context.writeLatencyState("responding", true, "inner latency write");
+                    }
+                    throw new Error("fallback console.error boom");
+                },
+            },
+        });
+        Object.defineProperty(app.context.AppState, "turnStarting", {
+            configurable: true,
+            writable: false,
+            value: true,
+        });
+        Object.defineProperty(app.context.LatencyState, "responding", {
+            configurable: true,
+            writable: false,
+            value: true,
+        });
+
+        assert.equal(app.context.writeAppStateWithFallback("turnStarting", false, "clear turnStarting"), false);
+        assert.equal(app.context.writeLatencyState("responding", false, "clear responding"), false);
+        assert.equal(logCalls, 2);
+        assert.equal(app.context.readAppStateWithFallback("turnStarting", true), false);
+        assert.equal(app.context.readLatencyState("responding", true), false);
+
+        // Re-entrant newer write inside a throwing console.error must not be overwritten by the stale outer write.
+        mode = "reenterApp";
+        assert.equal(app.context.writeAppStateWithFallback("turnStarting", false, "stale outer app write"), false);
+        mode = "reenterLat";
+        assert.equal(app.context.writeLatencyState("responding", false, "stale outer latency write"), false);
+        assert.equal(app.context.readAppStateWithFallback("turnStarting", false), true);
+        assert.equal(app.context.readLatencyState("responding", false), true);
+    }
+
+    // 3. AppUI.showModal(): throwing console.error during textContent or dialog.show failure does not
+    //    escape, still calls dialog.show() after textContent failure, and respects newer modal ownership.
+    {
+        let logCalls = 0;
+        let reenterShowModal = false;
+        const app = loadApp({
+            console: {
+                log() {},
+                warn() {},
+                error() {
+                    logCalls++;
+                    if (reenterShowModal) {
+                        reenterShowModal = false;
+                        app.context.AppUI.showModal("replacement");
+                    }
+                    throw new Error("modal console.error boom");
+                },
+            },
+        });
+        let showCalls = 0;
+        let throwOnShow = false;
+        app.element("dialog").show = () => {
+            showCalls++;
+            if (throwOnShow) {
+                throw new Error("dialog.show boom");
+            }
+        };
+        let failTextContent = true;
+        let storedText = "";
+        Object.defineProperty(app.element("dialogMessage"), "textContent", {
+            configurable: true,
+            get() {
+                return storedText;
+            },
+            set(val) {
+                if (failTextContent) {
+                    throw new Error("textContent boom");
+                }
+                storedText = String(val);
+            },
+        });
+
+        assert.doesNotThrow(() => app.context.AppUI.showModal("first"));
+        assert.equal(showCalls, 1, "dialog.show() still runs after textContent + console.error throw");
+        assert.equal(logCalls, 1);
+
+        // Throwing dialog.show() + throwing console.error also does not escape.
+        failTextContent = false;
+        throwOnShow = true;
+        assert.doesNotThrow(() => app.context.AppUI.showModal("second"));
+        assert.equal(showCalls, 2);
+        assert.equal(logCalls, 2);
+
+        // Re-entrant newer showModal() inside throwing console.error supersedes the outer call.
+        failTextContent = true;
+        throwOnShow = false;
+        reenterShowModal = true;
+        assert.doesNotThrow(() => app.context.AppUI.showModal("stale outer"));
+        assert.equal(showCalls, 3, "only the newer inner showModal() calls dialog.show()");
+    }
+});
+
+test("attachOwnedRejectionHandler() and handleSessionResumptionReconnect() isolate throwing console.error and rejection handlers", async () => {
+    const unhandled = [];
+    const onUnhandled = (err) => unhandled.push(err);
+    process.on("unhandledRejection", onUnhandled);
+    try {
+        // 1. attachOwnedRejectionHandler(): isolates throwing, async-rejecting, non-function onRejected,
+        //    and rejected native Promises returned by custom .then().
+        {
+            const app = loadApp();
+            let syncCalls = 0;
+            app.context.attachOwnedRejectionHandler(
+                Promise.reject(new Error("sync reject")),
+                () => true,
+                () => {
+                    syncCalls++;
+                    throw new Error("onRejected sync boom");
+                }
+            );
+
+            let asyncCalls = 0;
+            app.context.attachOwnedRejectionHandler(
+                Promise.reject(new Error("async reject")),
+                () => true,
+                async () => {
+                    asyncCalls++;
+                    throw new Error("onRejected async boom");
+                }
+            );
+
+            let customThenCalls = 0;
+            let customThrowingHandlerCalls = 0;
+            assert.doesNotThrow(() =>
+                app.context.attachOwnedRejectionHandler(
+                    {
+                        then(_onFulfilled, onRejected) {
+                            customThenCalls++;
+                            onRejected(new Error("custom reject"));
+                            return Promise.reject(new Error("chained native reject"));
+                        },
+                    },
+                    () => true,
+                    () => {
+                        customThrowingHandlerCalls++;
+                        throw new Error("custom onRejected sync boom");
+                    }
+                )
+            );
+
+            app.context.attachOwnedRejectionHandler(
+                Promise.reject(new Error("null handler reject")),
+                () => true,
+                null
+            );
+
+            await settle();
+            assert.equal(syncCalls, 1);
+            assert.equal(asyncCalls, 1);
+            assert.equal(customThenCalls, 1);
+            assert.equal(customThrowingHandlerCalls, 1);
+            assert.deepEqual(unhandled, []);
+        }
+
+        // 2. handleSessionResumptionReconnect(): throwing console.error during setup failure and
+        //    synchronous onErrorMessage throw still ends the session and reports the error.
+        {
+            const logged = [];
+            const app = loadApp({
+                console: {
+                    log() {},
+                    warn() {},
+                    error(msg) {
+                        logged.push(String(msg));
+                        throw new Error("reconnect console.error boom");
+                    },
+                },
+            });
+            let disconnectCalls = 0;
+            let showCalls = 0;
+            app.element("dialog").show = () => {
+                showCalls++;
+            };
+            app.element("disconnected").hidden = true;
+            app.context.AppState.geminiLiveApi = {
+                disconnect() {
+                    disconnectCalls++;
+                },
+                resume() {},
+                get latestResumptionHandle() {
+                    throw new Error("handle boom");
+                },
+                onErrorMessage() {
+                    throw new Error("sync onErrorMessage boom");
+                },
+            };
+
+            await assert.doesNotReject(() => app.context.handleSessionResumptionReconnect());
+            assert.equal(disconnectCalls, 1);
+            assert.equal(app.element("disconnected").hidden, false);
+            assert.equal(showCalls, 1);
+            assert.match(app.element("dialogMessage").textContent, /Could not resume the session: handle boom/);
+            assert.ok(logged.some((line) => /Session resumption setup failed/.test(line)));
+            assert.ok(logged.some((line) => /Session resumption error callback failed/.test(line)));
+        }
+
+        // 3. handleSessionResumptionReconnect(): throwing console.error during async onErrorMessage
+        //    rejection does not leak an unhandled Promise rejection.
+        {
+            let cbRejectLogCalls = 0;
+            const app = loadApp({
+                console: {
+                    log() {},
+                    warn() {},
+                    error(msg) {
+                        if (String(msg).includes("Session resumption error callback rejected")) {
+                            cbRejectLogCalls++;
+                        }
+                        throw new Error("reconnect async console.error boom");
+                    },
+                },
+            });
+            let disconnectCalls = 0;
+            app.context.AppState.geminiLiveApi = {
+                disconnect() {
+                    disconnectCalls++;
+                },
+                resume() {},
+                get latestResumptionHandle() {
+                    throw new Error("handle boom 2");
+                },
+                onErrorMessage() {
+                    return Promise.reject(new Error("async onErrorMessage boom"));
+                },
+            };
+
+            await assert.doesNotReject(() => app.context.handleSessionResumptionReconnect());
+            await settle();
+            assert.equal(disconnectCalls, 1);
+            assert.equal(cbRejectLogCalls, 1);
+            assert.deepEqual(unhandled, []);
+        }
+
+        // 4. handleSessionResumptionReconnect(): throwing console.error during await resumeFn() rejection
+        //    still ends the session and shows the failure modal.
+        {
+            const logged = [];
+            const app = loadApp({
+                console: {
+                    log() {},
+                    warn() {},
+                    error(msg) {
+                        logged.push(String(msg));
+                        throw new Error("resume catch console.error boom");
+                    },
+                },
+            });
+            let disconnectCalls = 0;
+            let showCalls = 0;
+            app.element("dialog").show = () => {
+                showCalls++;
+            };
+            app.element("disconnected").hidden = true;
+            app.context.AppState.geminiLiveApi = {
+                transportMode: "webrtc",
+                latestResumptionHandle: "tok",
+                disconnect() {
+                    disconnectCalls++;
+                },
+                async resume() {
+                    throw new Error("resume network boom");
+                },
+            };
+
+            await assert.doesNotReject(() => app.context.handleSessionResumptionReconnect());
+            assert.equal(disconnectCalls, 1);
+            assert.equal(app.element("disconnected").hidden, false);
+            assert.equal(showCalls, 1);
+            assert.match(app.element("dialogMessage").textContent, /Could not resume the session: resume network boom/);
+            assert.ok(logged.some((line) => /Session resumption failed/.test(line)));
+            assert.deepEqual(unhandled, []);
+        }
+    } finally {
+        process.removeListener("unhandledRejection", onUnhandled);
     }
 });

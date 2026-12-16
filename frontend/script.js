@@ -443,7 +443,11 @@ const AppUI = {
                 dialogMessage.textContent = text; // Secure against XSS
             } catch (error) {
                 if (!isStillOwned()) return;
-                console.error("Failed to set modal dialog message:", error);
+                try {
+                    console.error("Failed to set modal dialog message:", error);
+                } catch {
+                    // Best effort; ignore throwing console.error.
+                }
             }
             if (!isStillOwned()) return;
         }
@@ -456,7 +460,11 @@ const AppUI = {
             }
         } catch (error) {
             if (!isStillOwned()) return;
-            console.error("Failed to show modal dialog:", error);
+            try {
+                console.error("Failed to show modal dialog:", error);
+            } catch {
+                // Best effort; ignore throwing console.error.
+            }
         }
     },
     /**
@@ -3265,10 +3273,12 @@ function awaitOwnedThenable(value, isOwned) {
 /**
  * Attaches a rejection handler to a thenable only while the caller still owns
  * the operation, falling back to native `Promise.prototype.then` suppression
- * when superseded or when reading/invoking `.then` throws.
+ * when superseded or when reading/invoking `.then` throws. Isolates throwing
+ * or asynchronously rejecting `onRejected` handlers and suppresses any rejected
+ * native Promise returned by `.then()`.
  * @param {unknown} result
  * @param {() => boolean} isOwned
- * @param {(error: unknown) => void} [onRejected]
+ * @param {(error: unknown) => unknown} [onRejected]
  */
 function attachOwnedRejectionHandler(result, isOwned, onRejected = () => {}) {
     if (!result || (typeof result !== "object" && typeof result !== "function")) {
@@ -3285,7 +3295,15 @@ function attachOwnedRejectionHandler(result, isOwned, onRejected = () => {}) {
             return;
         }
         if (typeof then === "function") {
-            then.call(result, undefined, onRejected);
+            const chained = then.call(result, undefined, (error) => {
+                if (typeof onRejected !== "function") return;
+                try {
+                    suppressScriptNativePromiseRejection(onRejected(error));
+                } catch {
+                    // Best effort; ignore throwing rejection handlers.
+                }
+            });
+            suppressScriptNativePromiseRejection(chained);
         } else {
             suppressScriptNativePromiseRejection(result);
         }
@@ -3795,7 +3813,11 @@ function writeLatencyState(key, value, label, isStillOwned) {
         return true;
     } catch (error) {
         if (!isWriteOwned()) return false;
-        console.error(`Cleanup step failed (${label}):`, error);
+        try {
+            console.error(`Cleanup step failed (${label}):`, error);
+        } catch {
+            // Best effort; ignore throwing console.error.
+        }
         if (!isWriteOwned()) return false;
         const entry = /** @type {{ active: boolean, value: unknown }} */ (LatencyStateFallback[key]);
         entry.active = true;
@@ -4248,7 +4270,11 @@ async function handleSessionResumptionReconnect() {
         if (!isSessionUnended()) return;
         const modalOpenBeforeError = modalOpenAttemptCount;
         const dialogGenBeforeError = showModalGeneration;
-        console.error("Session resumption setup failed:", error);
+        try {
+            console.error("Session resumption setup failed:", error);
+        } catch {
+            // Best effort; ignore throwing console.error.
+        }
         if (!isSessionUnended()) return;
         const message = `Could not resume the session: ${errorReason(error)}`;
         if (isSessionUnended()) {
@@ -4260,12 +4286,20 @@ async function handleSessionResumptionReconnect() {
                     const result = /** @type {unknown} */ (onErrorMessage.call(api, message));
                     callbackRunning = false;
                     attachOwnedRejectionHandler(result, isSessionUnended, (callbackError) => {
-                        console.error("Session resumption error callback rejected:", callbackError);
+                        try {
+                            console.error("Session resumption error callback rejected:", callbackError);
+                        } catch {
+                            // Best effort; ignore throwing console.error.
+                        }
                     });
                 }
             } catch (callbackError) {
                 if (callbackRunning || isSessionUnended()) {
-                    console.error("Session resumption error callback failed:", callbackError);
+                    try {
+                        console.error("Session resumption error callback failed:", callbackError);
+                    } catch {
+                        // Best effort; ignore throwing console.error.
+                    }
                 }
             }
             reportResumeFailure(message, modalOpenBeforeError, dialogGenBeforeError);
@@ -4283,7 +4317,11 @@ async function handleSessionResumptionReconnect() {
         if (isSessionUnended()) {
             const modalOpenBeforeError = modalOpenAttemptCount;
             const dialogGenBeforeError = showModalGeneration;
-            console.error("Session resumption failed: ", error);
+            try {
+                console.error("Session resumption failed: ", error);
+            } catch {
+                // Best effort; ignore throwing console.error.
+            }
             if (!isSessionUnended()) return;
             const message = `Could not resume the session: ${errorReason(error)}`;
             reportResumeFailure(message, modalOpenBeforeError, dialogGenBeforeError);
@@ -5807,7 +5845,11 @@ function runCleanupStep(label, step, isStillOwned) {
         step();
     } catch (error) {
         if (!isScriptLogOwned(isStillOwned)) return;
-        console.error(`Cleanup step failed (${label}):`, error);
+        try {
+            console.error(`Cleanup step failed (${label}):`, error);
+        } catch {
+            // Best effort; ignore throwing console.error.
+        }
     }
 }
 
@@ -5851,7 +5893,11 @@ function writeAppStateWithFallback(key, value, label, isStillOwned) {
         return true;
     } catch (error) {
         if (!isWriteOwned()) return false;
-        console.error(`Cleanup step failed (${label}):`, error);
+        try {
+            console.error(`Cleanup step failed (${label}):`, error);
+        } catch {
+            // Best effort; ignore throwing console.error.
+        }
         if (!isWriteOwned()) return false;
         const entry = /** @type {{ active: boolean, value: unknown }} */ (AppStateFallback[key]);
         entry.active = true;
