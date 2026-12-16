@@ -55231,3 +55231,334 @@ test("handleFunctionCallRequest() guards currentApi.webSocket and AppState.gemin
         }
     }
 });
+
+test("restoreSettings() updateComplete and handleFcFileInputChange() file.text() guard superseded and hostile native Promise rejections", async () => {
+    const unhandled = [];
+    const onUnhandled = (reason) => unhandled.push(reason);
+    process.on("unhandledRejection", onUnhandled);
+    try {
+        // 1. restoreSettings() element.updateComplete: re-entrant restoreSettings() inside getter
+        //    returning a rejected native Promise (outer & VM realms) emits 0 unhandledRejections.
+        for (const realm of ["outer", "vm"]) {
+            const storage = fakeStorage(
+                new Map([["liveapi-demo-settings", JSON.stringify({ transportMode: "websocket" })]])
+            );
+            const app = loadApp({ localStorage: storage });
+            const PromiseCtor = realm === "outer" ? Promise : app.context.globalThis.Promise;
+            const transportEl = app.element("transportMode");
+            transportEl.options = [{ value: "webrtc" }, { value: "websocket" }];
+            transportEl.value = "webrtc";
+            let reentered = false;
+            let secondCall = null;
+            Object.defineProperty(transportEl, "updateComplete", {
+                configurable: true,
+                get() {
+                    if (!reentered) {
+                        reentered = true;
+                        secondCall = app.context.restoreSettings();
+                        return PromiseCtor.reject(new Error(`superseded updateComplete (${realm})`));
+                    }
+                    return PromiseCtor.resolve(true);
+                },
+            });
+            await app.context.restoreSettings();
+            if (secondCall) await secondCall;
+            await new Promise((resolve) => setTimeout(resolve, 10));
+            assert.equal(reentered, true, `updateComplete reentered (${realm})`);
+            assert.equal(transportEl.value, "websocket", `newer restoreSettings applied (${realm})`);
+        }
+
+        // 2. restoreSettings() element.updateComplete: rejected native Promise with throwing/null .then
+        //    emits 0 unhandledRejections and still restores later controls.
+        for (const realm of ["outer", "vm"]) {
+            for (const mode of ["throwing-then", "null-then", "throwing-then-call"]) {
+                const warns = [];
+                const storage = fakeStorage(
+                    new Map([
+                        [
+                            "liveapi-demo-settings",
+                            JSON.stringify({ transportMode: "websocket", systemInstructions: "kept" }),
+                        ],
+                    ])
+                );
+                const app = loadApp({
+                    localStorage: storage,
+                    console: { log() {}, warn: (...args) => warns.push(args.join(" ")), error() {} },
+                });
+                const PromiseCtor = realm === "outer" ? Promise : app.context.globalThis.Promise;
+                const transportEl = app.element("transportMode");
+                transportEl.options = [{ value: "webrtc" }, { value: "websocket" }];
+                Object.defineProperty(transportEl, "updateComplete", {
+                    configurable: true,
+                    get() {
+                        const rejected = PromiseCtor.reject(new Error(`hostile updateComplete (${realm}/${mode})`));
+                        if (mode === "throwing-then") {
+                            Object.defineProperty(rejected, "then", {
+                                configurable: true,
+                                get() {
+                                    throw new Error("hostile updateComplete .then getter");
+                                },
+                            });
+                        } else if (mode === "null-then") {
+                            Object.defineProperty(rejected, "then", { configurable: true, value: null });
+                        } else {
+                            Object.defineProperty(rejected, "then", {
+                                configurable: true,
+                                value() {
+                                    throw new Error("hostile updateComplete .then call");
+                                },
+                            });
+                        }
+                        return rejected;
+                    },
+                });
+                await app.context.restoreSettings();
+                await new Promise((resolve) => setTimeout(resolve, 10));
+                assert.equal(
+                    app.element("systemInstructions").value,
+                    "kept",
+                    `updateComplete ${realm}/${mode}: later settings still restored`
+                );
+                if (mode === "null-then") {
+                    assert.equal(
+                        warns.filter((w) => w.includes('"transportMode"')).length,
+                        0,
+                        `updateComplete ${realm}/${mode}: no warning for null .then`
+                    );
+                } else {
+                    assert.equal(
+                        warns.filter((w) => w.includes('"transportMode"')).length,
+                        1,
+                        `updateComplete ${realm}/${mode}: logged warning`
+                    );
+                }
+            }
+        }
+
+        // 3. handleFcFileInputChange() file.text(): rejected native Promise with null/throwing .catch,
+        //    null/throwing .then, or re-entrant supersession emits 0 unhandledRejections.
+        for (const mode of ["nullCatch", "throwingCatch", "nullThen", "throwingThen", "superseded"]) {
+            const app = loadApp();
+            const modals = [];
+            app.context.AppUI.showModal = (msg) => modals.push(msg);
+            const fakeFile = {
+                name: "bad.json",
+                size: 16,
+                text() {
+                    if (mode === "superseded") {
+                        app.context.removeFunctionDeclarations();
+                        return Promise.reject(new Error("superseded read failed"));
+                    }
+                    const rejected = Promise.reject(new Error(`read failed (${mode})`));
+                    if (mode === "nullCatch") {
+                        Object.defineProperty(rejected, "catch", { configurable: true, value: null });
+                    } else if (mode === "throwingCatch") {
+                        Object.defineProperty(rejected, "catch", {
+                            configurable: true,
+                            get() {
+                                throw new Error("hostile .catch getter");
+                            },
+                        });
+                    } else if (mode === "nullThen") {
+                        Object.defineProperty(rejected, "then", { configurable: true, value: null });
+                    } else if (mode === "throwingThen") {
+                        Object.defineProperty(rejected, "then", {
+                            configurable: true,
+                            get() {
+                                throw new Error("hostile .then getter");
+                            },
+                        });
+                    }
+                    return rejected;
+                },
+            };
+            await app.context.handleFcFileInputChange({ target: { files: [fakeFile], value: "bad.json" } });
+            await new Promise((resolve) => setTimeout(resolve, 10));
+            if (mode === "superseded") {
+                assert.deepEqual(modals, [], "superseded file.text() suppresses modal");
+            } else if (mode === "nullCatch" || mode === "throwingCatch") {
+                assert.equal(modals.length, 1, `${mode}: shows read-error modal`);
+                assert.match(modals[0], /the file can't be read \(read failed/);
+            } else {
+                assert.equal(modals.length, 1, `${mode}: shows error modal`);
+                assert.match(modals[0], /Could not use "bad\.json":/);
+            }
+        }
+
+        assert.deepEqual(unhandled, [], "zero unhandledRejections across updateComplete and file.text()");
+    } finally {
+        process.off("unhandledRejection", onUnhandled);
+    }
+});
+
+test("abandonActiveRecording(), turnBtnClick(), and newUserMessage() enforce post-getter cleanup and modal ownership", async () => {
+    // 1. abandonActiveRecording(): supersession inside recorder.stop getter or cleanupRecording=null setter
+    //    still runs old cleanupRecording / stops old stream tracks without touching replacement slots.
+    for (const mode of ["stopGetter-with-cleanup", "stopGetter-no-cleanup", "cleanupSetter-supersede"]) {
+        const app = loadApp();
+        let oldCleanupCalls = 0;
+        let oldTrackStops = 0;
+        let oldStopCalls = 0;
+        let newStopCalls = 0;
+        let reentered = false;
+        const newRecorder = {
+            stop() {
+                newStopCalls++;
+            },
+        };
+        const newCancel = () => {};
+        const newCleanup = () => {};
+        const installReplacement = () => {
+            app.context.AppState.recordingAttempt += 1;
+            app.context.AppState.isRecording = true;
+            app.context.AppState.mediaRecorder = newRecorder;
+            app.context.AppState.cancelRecording = newCancel;
+            app.context.AppState.cleanupRecording = newCleanup;
+        };
+        const oldStream = {
+            getTracks: () => [
+                {
+                    kind: "audio",
+                    readyState: "live",
+                    stop() {
+                        oldTrackStops++;
+                    },
+                },
+            ],
+        };
+        const oldRecorder = {
+            stream: oldStream,
+            get stop() {
+                if (mode !== "cleanupSetter-supersede" && !reentered) {
+                    reentered = true;
+                    installReplacement();
+                }
+                return () => {
+                    oldStopCalls++;
+                };
+            },
+        };
+        const oldCleanup =
+            mode === "stopGetter-no-cleanup"
+                ? null
+                : () => {
+                      oldCleanupCalls++;
+                  };
+
+        app.context.AppState.cancelRecording = null;
+        app.context.AppState.mediaRecorder = oldRecorder;
+        app.context.AppState.isRecording = true;
+        if (mode === "cleanupSetter-supersede") {
+            let cleanupSlot = oldCleanup;
+            Object.defineProperty(app.context.AppState, "cleanupRecording", {
+                configurable: true,
+                get() {
+                    return cleanupSlot;
+                },
+                set(v) {
+                    cleanupSlot = v;
+                    if (!reentered && v === null) {
+                        reentered = true;
+                        app.context.AppState.recordingAttempt += 1;
+                        app.context.AppState.isRecording = true;
+                        app.context.AppState.mediaRecorder = newRecorder;
+                        app.context.AppState.cancelRecording = newCancel;
+                        cleanupSlot = newCleanup;
+                    }
+                },
+            });
+        } else {
+            app.context.AppState.cleanupRecording = oldCleanup;
+        }
+
+        assert.doesNotThrow(() => app.context.abandonActiveRecording(), mode);
+        assert.equal(reentered, true, `${mode}: supersession triggered`);
+        assert.equal(oldStopCalls, 0, `${mode}: stale recorder.stop() skipped`);
+        assert.equal(newStopCalls, 0, `${mode}: replacement recorder.stop() untouched`);
+        assert.equal(app.context.AppState.mediaRecorder, newRecorder, `${mode}: replacement mediaRecorder preserved`);
+        assert.equal(app.context.AppState.cancelRecording, newCancel, `${mode}: replacement cancelRecording preserved`);
+        assert.equal(
+            app.context.AppState.cleanupRecording,
+            newCleanup,
+            `${mode}: replacement cleanupRecording preserved`
+        );
+        if (mode === "stopGetter-no-cleanup") {
+            assert.equal(oldTrackStops, 1, `${mode}: fallback stops old recorder.stream tracks`);
+        } else {
+            assert.equal(oldCleanupCalls, 1, `${mode}: old cleanupRecording hook still runs`);
+        }
+    }
+
+    // 2. turnBtnClick(): re-entrant endSession() or overlapping turnBtnClick() inside isMicOn()
+    //    (#micBtn.hidden getter) skips showMicState(true).
+    for (const action of ["endSession", "bumpTurn"]) {
+        const app = loadApp();
+        app.context.AppState.geminiLiveApi = {
+            isSetupComplete: true,
+            sendVoiceActivityMessage: () => true,
+            disconnect() {},
+        };
+        const micBtn = app.element("micBtn");
+        const micOffBtn = app.element("micOffBtn");
+        micBtn.hidden = true;
+        micOffBtn.hidden = false;
+        let hiddenVal = true;
+        let reentered = false;
+        Object.defineProperty(micBtn, "hidden", {
+            configurable: true,
+            get() {
+                if (!reentered) {
+                    reentered = true;
+                    if (action === "endSession") {
+                        app.context.endSession();
+                    } else {
+                        app.context.cancelTurnStart();
+                    }
+                    return true;
+                }
+                return hiddenVal;
+            },
+            set(v) {
+                hiddenVal = Boolean(v);
+            },
+        });
+
+        await app.context.turnBtnClick();
+        assert.equal(reentered, true, `turnBtnClick(${action}): #micBtn.hidden getter fired`);
+        assert.equal(hiddenVal, true, `turnBtnClick(${action}): #micBtn stays hidden`);
+        assert.equal(micOffBtn.hidden, false, `turnBtnClick(${action}): #micOffBtn stays shown`);
+    }
+
+    // 3. newUserMessage(): newer modal opened during sendTextMessage() returning false skips
+    //    notReadyMessage() (#disconnected.hidden DOM lookup) and preserves the newer modal.
+    {
+        const app = loadApp();
+        app.element("text-message").value = "hello";
+        app.context.AppState.geminiLiveApi = {
+            sendTextMessage() {
+                app.context.AppUI.showModal("Newer modal opened during sendTextMessage");
+                return false;
+            },
+        };
+        let disconnectedHiddenReads = 0;
+        const disconnectedEl = app.element("disconnected");
+        Object.defineProperty(disconnectedEl, "hidden", {
+            configurable: true,
+            get() {
+                disconnectedHiddenReads++;
+                return true;
+            },
+        });
+        app.context.newUserMessage();
+        assert.equal(
+            disconnectedHiddenReads,
+            0,
+            "newUserMessage() skips notReadyMessage() #disconnected.hidden read after newer modal"
+        );
+        assert.equal(
+            app.element("dialogMessage").textContent,
+            "Newer modal opened during sendTextMessage",
+            "newUserMessage() preserves newer modal"
+        );
+    }
+});

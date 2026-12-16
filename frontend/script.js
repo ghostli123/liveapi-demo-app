@@ -1293,10 +1293,10 @@ async function restoreSettings() {
         const element = AppUI.getControl(id);
         if (!isStillOwned()) return;
         if (!element) continue;
+        let updateComplete;
         try {
-            const updateComplete = element.updateComplete;
-            if (!isStillOwned()) return;
-            await updateComplete;
+            updateComplete = element.updateComplete;
+            await awaitOwnedThenable(updateComplete, isStillOwned);
             if (!isStillOwned()) return;
             const value = saved[id];
             if (!isStillOwned()) return;
@@ -1306,6 +1306,7 @@ async function restoreSettings() {
                 element.value = value;
             }
         } catch (error) {
+            suppressScriptNativePromiseRejection(updateComplete);
             if (!isStillOwned()) return;
             console.warn(`Could not restore setting "${id}":`, error);
         }
@@ -2905,7 +2906,6 @@ async function handleFcFileInputChange(event) {
     let attempt = 0;
     let attemptCount = 0;
     let hasAttempt = false;
-    let modalSuperseded = false;
     const isCatchSuperseded = () =>
         hasAttempt
             ? isAttemptSuperseded("fcAttempt", attempt, attemptCount)
@@ -2931,22 +2931,33 @@ async function handleFcFileInputChange(event) {
         }
         // Rejects if the file was moved or changed since it was picked. The
         // browsers' messages ("The operation was aborted.") don't say that.
-        const text = await readText.call(file).catch((error) => {
-            if (isAttemptSuperseded("fcAttempt", attempt, attemptCount)) return "";
+        const isFcNotStale = () => !isAttemptStale("fcAttempt", attempt, attemptCount);
+        /** @type {string} */
+        let text;
+        let textPromise;
+        try {
+            textPromise = readText.call(file);
+            if (!isFcNotStale()) {
+                suppressScriptNativePromiseRejection(textPromise);
+                return;
+            }
+            text = /** @type {string} */ (await awaitOwnedThenable(textPromise, isFcNotStale));
+        } catch (error) {
+            suppressScriptNativePromiseRejection(textPromise);
+            if (isAttemptSuperseded("fcAttempt", attempt, attemptCount)) return;
             const modalOpenBeforeReadError = modalOpenAttemptCount;
             const dialogGenBeforeReadError = showModalGeneration;
             const reason = errorReason(error);
-            if (isAttemptSuperseded("fcAttempt", attempt, attemptCount)) return "";
+            if (isAttemptSuperseded("fcAttempt", attempt, attemptCount)) return;
             if (
                 modalOpenAttemptCount !== modalOpenBeforeReadError ||
                 showModalGeneration !== dialogGenBeforeReadError
             ) {
-                modalSuperseded = true;
-                return "";
+                return;
             }
-            throw new Error(`the file can't be read (${reason})`);
-        });
-        if (modalSuperseded || isAttemptStale("fcAttempt", attempt, attemptCount)) return;
+            throw new Error(`the file can't be read (${reason})`, { cause: error });
+        }
+        if (isAttemptStale("fcAttempt", attempt, attemptCount)) return;
         const parsed = JSON.parse(text);
         if (isAttemptStale("fcAttempt", attempt, attemptCount)) return;
         const apiClass = GeminiLiveAPI;
@@ -3216,15 +3227,15 @@ function suppressScriptNativePromiseRejection(value) {
  * when `.then` is missing, throwing, or superseded.
  * @param {unknown} value
  * @param {() => boolean} isOwned
- * @returns {Promise<void>}
+ * @returns {Promise<unknown>}
  */
 function awaitOwnedThenable(value, isOwned) {
     if (!value || (typeof value !== "object" && typeof value !== "function")) {
-        return Promise.resolve();
+        return Promise.resolve(value);
     }
     if (!isOwned()) {
         suppressScriptNativePromiseRejection(value);
-        return Promise.resolve();
+        return Promise.resolve(undefined);
     }
     let then;
     try {
@@ -3235,15 +3246,15 @@ function awaitOwnedThenable(value, isOwned) {
     }
     if (!isOwned()) {
         suppressScriptNativePromiseRejection(value);
-        return Promise.resolve();
+        return Promise.resolve(undefined);
     }
     if (typeof then !== "function") {
         suppressScriptNativePromiseRejection(value);
-        return Promise.resolve();
+        return Promise.resolve(undefined);
     }
     return new Promise((resolve, reject) => {
         try {
-            then.call(value, () => resolve(undefined), reject);
+            then.call(value, resolve, reject);
         } catch (error) {
             suppressScriptNativePromiseRejection(value);
             reject(error);
@@ -5419,6 +5430,12 @@ function newUserMessage() {
     }
     if (!isSameSession()) return;
     if (!sent) {
+        if (
+            modalOpenAttemptCount !== modalOpenAtStart ||
+            showModalGeneration !== dialogGenAtStart
+        ) {
+            return;
+        }
         const message = notReadyMessage("sending a message");
         if (
             !isSameSession() ||
@@ -6373,7 +6390,9 @@ async function turnBtnClick() {
         if (endSessionCount !== sessionAtStart || AppStateAttemptCounts.turnAttempt !== attemptCount) return;
         setAppState("turnStarting", true);
         if (endSessionCount !== sessionAtStart || AppStateAttemptCounts.turnAttempt !== attemptCount) return;
-        if (!isMicOn()) {
+        const micOn = isMicOn();
+        if (endSessionCount !== sessionAtStart || AppStateAttemptCounts.turnAttempt !== attemptCount) return;
+        if (!micOn) {
             showMicState(true);
             if (endSessionCount !== sessionAtStart || AppStateAttemptCounts.turnAttempt !== attemptCount) return;
             const started = await startAudioInput();
@@ -8843,9 +8862,8 @@ function abandonActiveRecording() {
                 },
                 isSameTake
             );
-            if (!isSameTake()) return;
         }
-        if (recorder) {
+        if (recorder && isSameTake()) {
             const recorderObj =
                 typeof recorder === "object" || typeof recorder === "function" ? /** @type {object} */ (recorder) : null;
             if (!recorderObj || !stoppingRecorders.has(recorderObj)) {
@@ -8854,8 +8872,7 @@ function abandonActiveRecording() {
                 }
                 try {
                     const stop = recorder.stop;
-                    if (!isSameTake()) return;
-                    if (typeof stop === "function") {
+                    if (isSameTake() && typeof stop === "function") {
                         stop.call(recorder);
                     }
                 } catch (error) {
