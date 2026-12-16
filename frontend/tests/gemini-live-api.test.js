@@ -32415,3 +32415,302 @@ test("GeminiLiveAPI.abandonSession() guards superseded and hostile .then thenabl
         process.off("unhandledRejection", onUnhandled);
     }
 });
+
+test("fallBackToWebSocketMedia(), connect() pre-prepare catch, and setupWebSocketToService() guard post-log supersession", async () => {
+    const makeEnv = (hooks = {}) => {
+        const sockets = [];
+        class FakeWS {
+            constructor(url) {
+                this.url = url;
+                this.readyState = FakeWS.OPEN;
+                this.closed = false;
+                sockets.push(this);
+            }
+            send() {}
+            close() {
+                this.closed = true;
+            }
+        }
+        FakeWS.OPEN = 1;
+        FakeWS.CONNECTING = 0;
+        const ctx = loadScript("gemini-live-api.js", ["GeminiLiveAPI"], {
+            WebSocket: FakeWS,
+            console: {
+                log: hooks.log || (() => {}),
+                warn: hooks.warn || (() => {}),
+                error: hooks.error || (() => {}),
+            },
+            setTimeout: () => 1,
+            clearTimeout() {},
+            setInterval: () => 1,
+            clearInterval() {},
+            performance: { now: () => 1000 },
+            crypto: { randomUUID: () => "id-post-log" },
+        });
+        return {
+            api: new ctx.GeminiLiveAPI("ws://test/ws", "/api/control", "/api/post"),
+            sockets,
+            FakeWS,
+        };
+    };
+
+    // 1. fallBackToWebSocketMedia(): lifecycle snapshot taken before console.warn().
+    {
+        let api;
+        let reentered = false;
+        let replacementClosed = false;
+        let replacementBwCalls = 0;
+        let replacementFallbackCalls = 0;
+        ({ api } = makeEnv({
+            warn(msg) {
+                if (!reentered && String(msg).includes("setupComplete has no SDP answer")) {
+                    reentered = true;
+                    api.disconnect();
+                    api.transportMode = "webrtc";
+                    api.webRtcManager = {
+                        close() {
+                            replacementClosed = true;
+                        },
+                    };
+                    api.updateBandwidthUsage = () => {
+                        replacementBwCalls++;
+                    };
+                    api.onTransportFallback = () => {
+                        replacementFallbackCalls++;
+                        return "stale";
+                    };
+                }
+            },
+        }));
+        api.transportMode = "webrtc";
+        assert.equal(api.fallBackToWebSocketMedia(), undefined);
+        assert.equal(reentered, true);
+        assert.equal(api.transportMode, "webrtc", "replacement transportMode preserved");
+        assert.equal(replacementClosed, false, "replacement webRtcManager not closed");
+        assert.equal(replacementBwCalls, 0, "replacement updateBandwidthUsage not called");
+        assert.equal(replacementFallbackCalls, 0, "replacement onTransportFallback not called");
+    }
+    // 1b. fallBackToWebSocketMedia(): closing webRtcManager during console.warn() does not double-close it.
+    {
+        let api;
+        let closeCalls = 0;
+        let fallbackCalls = 0;
+        ({ api } = makeEnv({
+            warn(msg) {
+                if (String(msg).includes("setupComplete has no SDP answer")) {
+                    api._closeWebRtcManager();
+                }
+            },
+        }));
+        api.transportMode = "webrtc";
+        api.webRtcManager = {
+            close() {
+                closeCalls++;
+            },
+        };
+        api.onTransportFallback = () => {
+            fallbackCalls++;
+            return "fallback-ok";
+        };
+        assert.equal(api.fallBackToWebSocketMedia(), "fallback-ok");
+        assert.equal(api.transportMode, "websocket");
+        assert.equal(closeCalls, 1, "webRtcManager closed only once");
+        assert.equal(fallbackCalls, 1);
+    }
+    // 1c. Owned fallBackToWebSocketMedia() control.
+    {
+        let closed = 0;
+        let bwCalls = 0;
+        let fallbackCalls = 0;
+        const { api } = makeEnv();
+        api.transportMode = "webrtc";
+        api.webRtcManager = {
+            close() {
+                closed++;
+            },
+        };
+        api.updateBandwidthUsage = () => {
+            bwCalls++;
+        };
+        api.onTransportFallback = () => {
+            fallbackCalls++;
+            return "owned-fallback";
+        };
+        assert.equal(api.fallBackToWebSocketMedia(), "owned-fallback");
+        assert.equal(api.transportMode, "websocket");
+        assert.equal(closed, 1);
+        assert.equal(bwCalls, 1);
+        assert.equal(fallbackCalls, 1);
+    }
+
+    // 2. connect() pre-prepare catch: re-checks ownership after console.error().
+    for (const mode of ["disconnect-after-teardown", "cancelPrepare-in-log", "teardown-in-log"]) {
+        let api;
+        let reentered = false;
+        let replacementClosed = false;
+        const reported = [];
+        ({ api } = makeEnv({
+            error(msg) {
+                if (!reentered && String(msg).includes("connect(): Connection sequence failed.")) {
+                    reentered = true;
+                    if (mode === "disconnect-after-teardown") {
+                        api.disconnect();
+                    } else if (mode === "cancelPrepare-in-log") {
+                        delete api.cancelPrepare;
+                        api.cancelPrepare();
+                    } else {
+                        delete api._teardownSession;
+                        api._teardownSession();
+                    }
+                    api.webRtcManager = {
+                        close() {
+                            replacementClosed = true;
+                        },
+                    };
+                    api.onErrorMessage = (errMsg) => reported.push(errMsg);
+                }
+            },
+        }));
+        if (mode === "disconnect-after-teardown") {
+            Object.defineProperty(api, "autoResumeTimes", {
+                configurable: true,
+                set() {
+                    throw new Error("pre-prepare setter boom");
+                },
+                get() {
+                    return [];
+                },
+            });
+        } else if (mode === "cancelPrepare-in-log") {
+            Object.defineProperty(api, "cancelPrepare", {
+                configurable: true,
+                get() {
+                    throw new Error("cancelPrepare getter boom");
+                },
+            });
+        } else {
+            Object.defineProperty(api, "_teardownSession", {
+                configurable: true,
+                get() {
+                    throw new Error("_teardownSession getter boom");
+                },
+            });
+        }
+        await api.connect();
+        assert.equal(reentered, true, `${mode}: console.error reentered`);
+        assert.equal(replacementClosed, false, `${mode}: replacement webRtcManager preserved`);
+        assert.deepEqual(reported, [], `${mode}: suppressed stale error report`);
+    }
+    // 2b. Owned connect() pre-prepare catch still tears down and reports.
+    {
+        const reported = [];
+        let closed = 0;
+        const { api } = makeEnv();
+        api.onErrorMessage = (msg) => reported.push(msg);
+        Object.defineProperty(api, "autoResumeTimes", {
+            configurable: true,
+            set() {
+                api.webRtcManager = {
+                    close() {
+                        closed++;
+                    },
+                };
+                throw new Error("owned pre-prepare boom");
+            },
+            get() {
+                return [];
+            },
+        });
+        await api.connect();
+        assert.equal(closed, 1);
+        assert.equal(reported.length, 1);
+        assert.match(reported[0], /Could not start the connection: owned pre-prepare boom/);
+    }
+
+    // 3. setupWebSocketToService(): post-log supersession after "connecting:" and "websocket open".
+    {
+        let api;
+        let reentered = false;
+        let sessionIdReads = 0;
+        let sockets;
+        ({ api, sockets } = makeEnv({
+            log(msg) {
+                if (!reentered && String(msg).startsWith("connecting:")) {
+                    reentered = true;
+                    api.disconnect();
+                }
+            },
+        }));
+        Object.defineProperty(api, "sessionId", {
+            configurable: true,
+            get() {
+                sessionIdReads++;
+                return "sid-stale";
+            },
+            set() {},
+        });
+        api.setupWebSocketToService();
+        assert.equal(reentered, true);
+        assert.equal(sessionIdReads, 0, "skipped sessionId getter after post-log disconnect");
+        assert.equal(sockets.length, 0, "did not construct stale WebSocket");
+    }
+    for (const mode of ["disconnect", "replace-session", "swap-websocket", "swap-in-getter"]) {
+        let api;
+        let sockets;
+        let FakeWS;
+        let reentered = false;
+        let getterReads = 0;
+        let setupCalls = 0;
+        ({ api, sockets, FakeWS } = makeEnv({
+            log(msg) {
+                if (mode !== "swap-in-getter" && !reentered && String(msg) === "websocket open") {
+                    reentered = true;
+                    if (mode === "disconnect") {
+                        api.disconnect();
+                    } else if (mode === "replace-session") {
+                        api.setupWebSocketToService();
+                    } else {
+                        api.webSocket = new FakeWS("ws://replacement/ws");
+                    }
+                }
+            },
+        }));
+        api.sessionId = `sid-${mode}`;
+        api.setupWebSocketToService();
+        const ws = sockets[0];
+        Object.defineProperty(api, "sendInitialSetupMessages", {
+            configurable: true,
+            get() {
+                getterReads++;
+                if (mode === "swap-in-getter") {
+                    reentered = true;
+                    api.webSocket = new FakeWS("ws://replacement-getter/ws");
+                }
+                return async () => {
+                    setupCalls++;
+                };
+            },
+        });
+        await ws.onopen();
+        assert.equal(reentered, true, `${mode}: reentered`);
+        assert.equal(
+            getterReads,
+            mode === "swap-in-getter" ? 1 : 0,
+            `${mode}: sendInitialSetupMessages getter count`
+        );
+        assert.equal(setupCalls, 0, `${mode}: stale sendInitialSetupMessages not invoked`);
+    }
+    // 3b. Owned webSocket.onopen control.
+    {
+        const { api, sockets } = makeEnv();
+        let calledWith = null;
+        api.sessionId = "sid-owned";
+        api.setupWebSocketToService();
+        const ws = sockets[0];
+        api.sendInitialSetupMessages = async (sock) => {
+            calledWith = sock;
+        };
+        await ws.onopen();
+        assert.equal(calledWith, ws, "owned onopen calls sendInitialSetupMessages with active socket");
+    }
+});

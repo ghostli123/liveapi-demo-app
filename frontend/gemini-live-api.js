@@ -3048,7 +3048,16 @@ class GeminiLiveAPI {
             if (isPrePrepareSuperseded()) {
                 return;
             }
+            const cancelBeforeLog = getApiCounter(cancelPrepareCounts, this);
+            const teardownBeforeLog = getApiCounter(sessionTeardownCounts, this);
             console.error("connect(): Connection sequence failed.", error);
+            if (
+                isPrePrepareSuperseded() ||
+                getApiCounter(cancelPrepareCounts, this) !== cancelBeforeLog ||
+                getApiCounter(sessionTeardownCounts, this) !== teardownBeforeLog
+            ) {
+                return;
+            }
             if (!cancelledPrepare) {
                 const cancelSnap = snapshotTeardownLifecycle(this);
                 if (getApiCounter(cancelPrepareCounts, this) === cancelAtEntry) {
@@ -5238,7 +5247,6 @@ class GeminiLiveAPI {
      * @returns {unknown}
      */
     fallBackToWebSocketMedia() {
-        console.warn("[WebRTC] setupComplete has no SDP answer; using WebSocket media.");
         const teardownBefore = getApiCounter(sessionTeardownCounts, this);
         const disconnectBefore = getApiCounter(disconnectCounts, this);
         const setupWsBefore = getApiCounter(setupWsAttemptCounts, this);
@@ -5255,6 +5263,8 @@ class GeminiLiveAPI {
             getApiCounter(prepareAttemptCounts, this) !== prepareBefore;
         const shouldCloseWebRtc = () =>
             !isFallbackSuperseded() && getWebRtcCloseCount(this) === closeCountBefore;
+        console.warn("[WebRTC] setupComplete has no SDP answer; using WebSocket media.");
+        if (isFallbackSuperseded()) return undefined;
         try {
             this.transportMode = "websocket";
         } catch (error) {
@@ -5336,6 +5346,7 @@ class GeminiLiveAPI {
         const proxyUrl = this.proxyUrl;
         if (isSetupSuperseded()) return;
         console.log("connecting: ", proxyUrl);
+        if (isSetupSuperseded()) return;
 
         const sessionId = this.sessionId;
         if (isSetupSuperseded()) return;
@@ -5734,10 +5745,23 @@ class GeminiLiveAPI {
                 }
                 opened = true;
                 console.log("websocket open");
+                if (
+                    isSetupSuperseded() ||
+                    readErrorProp(this, "webSocket") !== webSocket ||
+                    isSetupSuperseded()
+                ) {
+                    return; // Superseded by disconnect() or resume().
+                }
                 try {
                     // onConnectionStarted() runs when the server confirms setup.
                     const sendInitialSetupMessages = this.sendInitialSetupMessages;
-                    if (isSetupSuperseded()) return;
+                    if (
+                        isSetupSuperseded() ||
+                        readErrorProp(this, "webSocket") !== webSocket ||
+                        isSetupSuperseded()
+                    ) {
+                        return;
+                    }
                     if (typeof sendInitialSetupMessages !== "function") {
                         throw new TypeError("sendInitialSetupMessages is not a function");
                     }
