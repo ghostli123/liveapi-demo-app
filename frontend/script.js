@@ -4523,6 +4523,9 @@ async function simulateFunctionResponse(funcCall, sessionId, webSocket, call) {
             return null;
         }
         console.error(`Simulating ${funcName} failed:`, error);
+        if (readCancelState(activeSignal).cancelled) {
+            return null;
+        }
         // After a disconnect or reconnect the old session is gone; that isn't the function's fault.
         const currentApi = /** @type {GeminiLiveAPI | null | undefined} */ (readProp(AppState, "geminiLiveApi"));
         if (readCancelState(activeSignal).cancelled) {
@@ -4759,7 +4762,9 @@ async function handleFunctionCallRequest(functionCalls) {
     const functionResponses = responses
         .filter(({ call }) => !call.cancelled)
         .map(({ item }) => item);
-    const currentApi = /** @type {GeminiLiveAPI | null | undefined} */ (readProp(AppState, "geminiLiveApi"));
+    const currentApi = isBatchActive()
+        ? /** @type {GeminiLiveAPI | null | undefined} */ (readProp(AppState, "geminiLiveApi"))
+        : null;
     let sameConnection = false;
     if (isBatchActive() && currentApi && currentApi === api) {
         try {
@@ -5355,6 +5360,13 @@ function newUserMessage() {
         } catch (error) {
             if (isSameSession()) {
                 console.error("Failed to send text message:", error);
+                if (
+                    !isSameSession() ||
+                    modalOpenAttemptCount !== modalOpenAtStart ||
+                    showModalGeneration !== dialogGenAtStart
+                ) {
+                    return;
+                }
                 const reason = errorReason(error);
                 if (
                     isSameSession() &&
@@ -8142,6 +8154,7 @@ function connectBtnClick() {
         const dialogGenAtStart = showModalGeneration;
         const isCurrentFailure = () => isCurrentConnect() && resumeAttempt === resumeAtStart;
         console.error("Failed to start session:", error);
+        if (!isCurrentFailure()) return;
         const message = `Could not start the session: ${errorReason(error)}`;
         if (!isCurrentFailure()) return;
         endSession();
@@ -9888,6 +9901,15 @@ function stopRecording() {
     const error = hasStopError ? stopError : new Error("recorder is unavailable.");
     if (shouldReport) {
         console.error("Could not stop the reference voice recording:", error);
+        if (isRecorderReplacedOrSuperseded(isSameTake)) {
+            if (recorder && hasStopError) {
+                cleanupActiveRecording(recorder, cleanup, {
+                    isSameTake: () => false,
+                    cancelAlreadyCleared: true,
+                });
+            }
+            return;
+        }
     }
     expectedStopCount = ++recordingStopCount;
     const bumpedAfterFail = bumpAttempt("recordingAttempt", "bump recordingAttempt");

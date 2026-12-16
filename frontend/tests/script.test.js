@@ -54554,3 +54554,279 @@ test("startCameraCapture(), startScreenCapture(), and connectBtnClick() guard po
         }
     }
 });
+
+test("stopRecording, reportConnectFailure, newUserMessage, and simulateFunctionResponse re-check ownership after console.error", async () => {
+    // 1. stopRecording(): re-entrant abandonActiveRecording() + replacement take or direct recorder swap
+    //    inside console.error() cleans up the stale failed recorder without bumping or corrupting
+    //    recordingAttempt or touching the replacement take.
+    for (const mode of ["supersededByAbandon", "supersededBySwap", "owned"]) {
+        let appRef = null;
+        let reentered = false;
+        let attemptAfterInstall = null;
+        let staleCleanupCalls = 0;
+        let replacementCleanupCalls = 0;
+        const modalMessages = [];
+        const app = loadApp({
+            console: {
+                log() {},
+                warn() {},
+                error(msg) {
+                    if (!reentered && String(msg).includes("Could not stop the reference voice recording:")) {
+                        reentered = true;
+                        if (mode === "supersededByAbandon") {
+                            appRef.context.abandonActiveRecording();
+                            appRef.context.AppState.isRecording = true;
+                            appRef.context.AppState.mediaRecorder = {
+                                state: "recording",
+                                stop() {},
+                            };
+                            appRef.context.AppState.cleanupRecording = () => {
+                                replacementCleanupCalls++;
+                            };
+                            attemptAfterInstall = appRef.context.AppState.recordingAttempt;
+                        } else if (mode === "supersededBySwap") {
+                            appRef.context.AppState.isRecording = true;
+                            appRef.context.AppState.mediaRecorder = {
+                                state: "recording",
+                                stop() {},
+                            };
+                            appRef.context.AppState.cleanupRecording = () => {
+                                replacementCleanupCalls++;
+                            };
+                            attemptAfterInstall = appRef.context.AppState.recordingAttempt;
+                        }
+                    }
+                },
+            },
+        });
+        appRef = app;
+        const origShowModal = app.context.AppUI.showModal;
+        app.context.AppUI.showModal = (msg) => {
+            modalMessages.push(msg);
+            return origShowModal.call(app.context.AppUI, msg);
+        };
+        const staleRecorder = {
+            state: "recording",
+            stop() {
+                throw new Error("stop fail");
+            },
+        };
+        app.context.AppState.isRecording = true;
+        app.context.AppState.mediaRecorder = staleRecorder;
+        app.context.AppState.cleanupRecording = () => {
+            staleCleanupCalls++;
+        };
+        const attemptBefore = app.context.AppState.recordingAttempt;
+        app.context.stopRecording();
+        assert.equal(reentered, true, `stopRecording ${mode}: logged error`);
+        if (mode === "owned") {
+            assert.equal(app.context.AppState.recordingAttempt, attemptBefore + 1, "stopRecording owned: bumped attempt");
+            assert.equal(app.context.AppState.isRecording, false, "stopRecording owned: cleared isRecording");
+            assert.equal(staleCleanupCalls, 1, "stopRecording owned: ran cleanup hook");
+            assert.equal(modalMessages.length, 1, "stopRecording owned: showed error modal");
+        } else {
+            assert.equal(
+                app.context.AppState.recordingAttempt,
+                attemptAfterInstall,
+                `stopRecording ${mode}: preserved replacement recordingAttempt`
+            );
+            assert.equal(app.context.AppState.isRecording, true, `stopRecording ${mode}: kept replacement isRecording`);
+            assert.equal(
+                staleCleanupCalls,
+                mode === "supersededBySwap" ? 1 : 2,
+                `stopRecording ${mode}: cleaned up failed stale recorder`
+            );
+            assert.equal(replacementCleanupCalls, 0, `stopRecording ${mode}: did not clean up replacement take`);
+            assert.deepEqual(modalMessages, [], `stopRecording ${mode}: suppressed stale error modal`);
+        }
+    }
+
+    // 2. connectBtnClick() reportConnectFailure(): re-entrant endSession() inside console.error()
+    //    skips errorReason(error) getter, endSession(), chat error, and modal.
+    for (const mode of ["superseded", "owned"]) {
+        let appRef = null;
+        let reentered = false;
+        let postLogErrMessageReads = 0;
+        let modalMessages = [];
+        const app = loadSession({
+            getAvatarVideoElement: () => null,
+            location: { protocol: "http:", host: "localhost", hostname: "localhost" },
+            console: {
+                log() {},
+                warn() {},
+                error(msg) {
+                    if (!reentered && String(msg).includes("Failed to start session:")) {
+                        reentered = true;
+                        if (mode === "superseded") {
+                            appRef.context.endSession();
+                        }
+                    }
+                },
+            },
+        });
+        appRef = app;
+        const origShowModal = app.context.AppUI.showModal;
+        app.context.AppUI.showModal = (msg) => {
+            modalMessages.push(msg);
+            return origShowModal.call(app.context.AppUI, msg);
+        };
+        const makeTrackedError = () => {
+            const err = {};
+            Object.defineProperty(err, "message", {
+                get() {
+                    if (reentered) postLogErrMessageReads++;
+                    return "connect boom";
+                },
+            });
+            return err;
+        };
+        app.context.AppState.geminiLiveApi = {
+            disconnect() {},
+            get connect() {
+                throw makeTrackedError();
+            },
+            set transportMode(_) {
+                throw makeTrackedError();
+            },
+        };
+        app.context.connectBtnClick();
+        assert.equal(reentered, true, `reportConnectFailure ${mode}: logged error`);
+        if (mode === "owned") {
+            assert.equal(postLogErrMessageReads, 1, "reportConnectFailure owned: read error.message once");
+            assert.equal(modalMessages.length, 1, "reportConnectFailure owned: showed error modal");
+            assert.match(modalMessages[0], /connect boom/, "reportConnectFailure owned: included reason");
+        } else {
+            assert.equal(
+                postLogErrMessageReads,
+                0,
+                "reportConnectFailure superseded: skipped error.message getter after endSession"
+            );
+            assert.deepEqual(modalMessages, [], "reportConnectFailure superseded: suppressed stale error modal");
+        }
+    }
+
+    // 3. newUserMessage(): re-entrant endSession() or newer modal inside console.error()
+    //    skips errorReason(error) getter and stale error modal.
+    for (const mode of ["superseded", "modalReplaced", "owned"]) {
+        let appRef = null;
+        let reentered = false;
+        let postLogErrMessageReads = 0;
+        let modalMessages = [];
+        const app = loadSession({
+            console: {
+                log() {},
+                warn() {},
+                error(msg) {
+                    if (!reentered && String(msg).includes("Failed to send text message:")) {
+                        reentered = true;
+                        if (mode === "superseded") {
+                            appRef.context.endSession();
+                        } else if (mode === "modalReplaced") {
+                            appRef.context.AppUI.showModal("newer modal");
+                        }
+                    }
+                },
+            },
+        });
+        appRef = app;
+        const origShowModal = app.context.AppUI.showModal;
+        app.context.AppUI.showModal = (msg) => {
+            modalMessages.push(msg);
+            return origShowModal.call(app.context.AppUI, msg);
+        };
+        app.element("text-message").value = "hello";
+        app.context.AppState.geminiLiveApi = {
+            disconnect() {},
+            sendTextMessage() {
+                const err = {};
+                Object.defineProperty(err, "message", {
+                    get() {
+                        if (reentered) postLogErrMessageReads++;
+                        return "send boom";
+                    },
+                });
+                throw err;
+            },
+        };
+        app.context.newUserMessage();
+        assert.equal(reentered, true, `newUserMessage ${mode}: logged error`);
+        if (mode === "owned") {
+            assert.equal(postLogErrMessageReads, 1, "newUserMessage owned: read error.message once");
+            assert.deepEqual(modalMessages, ["Could not send message: send boom"]);
+        } else if (mode === "modalReplaced") {
+            assert.equal(postLogErrMessageReads, 0, "newUserMessage modalReplaced: skipped error.message getter");
+            assert.deepEqual(modalMessages, ["newer modal"], "newUserMessage modalReplaced: kept newer modal");
+        } else {
+            assert.equal(postLogErrMessageReads, 0, "newUserMessage superseded: skipped error.message getter");
+            assert.deepEqual(modalMessages, [], "newUserMessage superseded: suppressed stale error modal");
+        }
+    }
+
+    // 4. simulateFunctionResponse() & handleFunctionCallRequest(): re-entrant abortPendingFunctionCalls()
+    //    or cancelFunctionCalls() inside console.error() skips stale AppState.geminiLiveApi reads,
+    //    chat error reporting, and toolResponse sends.
+    for (const mode of ["aborted", "cancelledById", "owned"]) {
+        let appRef = null;
+        let reentered = false;
+        let postLogApiReads = 0;
+        let sentResponses = [];
+        const app = loadSession({
+            AbortController,
+            console: {
+                log() {},
+                warn() {},
+                error(msg) {
+                    if (!reentered && String(msg).includes("Simulating my_fn failed:")) {
+                        reentered = true;
+                        if (mode === "aborted") {
+                            appRef.context.abortPendingFunctionCalls("cancelled");
+                        } else if (mode === "cancelledById") {
+                            appRef.context.cancelFunctionCalls(["c1"]);
+                        }
+                    }
+                },
+            },
+        });
+        appRef = app;
+        const ws = {};
+        const api = {
+            webSocket: ws,
+            sessionId: "s1",
+            disconnect() {},
+            async sendPostRequest() {
+                throw new Error("sim fail");
+            },
+            sendMessage(payload) {
+                sentResponses.push(payload);
+            },
+        };
+        Object.defineProperty(app.context.AppState, "geminiLiveApi", {
+            configurable: true,
+            get() {
+                if (reentered) postLogApiReads++;
+                return api;
+            },
+            set() {},
+        });
+        await app.context.handleFunctionCallRequest([{ id: "c1", name: "my_fn", args: {} }]);
+        assert.equal(reentered, true, `simulateFunctionResponse ${mode}: logged error`);
+        if (mode === "owned") {
+            assert.equal(postLogApiReads, 2, "simulateFunctionResponse owned: read api in catch and batch finish");
+            assert.equal(sentResponses.length, 1, "simulateFunctionResponse owned: sent fallback error toolResponse");
+        } else if (mode === "cancelledById") {
+            assert.equal(
+                postLogApiReads,
+                1,
+                "simulateFunctionResponse cancelledById: skipped catch AppState.geminiLiveApi read"
+            );
+            assert.equal(sentResponses.length, 0, "simulateFunctionResponse cancelledById: sent no toolResponse");
+        } else {
+            assert.equal(
+                postLogApiReads,
+                0,
+                "simulateFunctionResponse aborted: skipped both catch and batch-finish AppState.geminiLiveApi reads"
+            );
+            assert.equal(sentResponses.length, 0, "simulateFunctionResponse aborted: sent no toolResponse");
+        }
+    }
+});
