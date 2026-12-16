@@ -108,7 +108,21 @@ jobs:
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v7
-      - run: docker build -t liveapi-demo-app .
+      - name: Build image
+        run: |
+          for attempt in 1 2 3; do
+            if docker build -t liveapi-demo-app . > /tmp/docker-build.log 2>&1; then
+              cat /tmp/docker-build.log
+              exit 0
+            fi
+            cat /tmp/docker-build.log
+            if [ "$attempt" -eq 3 ]; then
+              tail -n 10 /tmp/docker-build.log | sed 's/%/%25/g; s/^/::warning title=docker-build::/' || true
+              exit 1
+            fi
+            echo "docker build failed (attempt $attempt); retrying..."
+            sleep $((attempt * 10))
+          done
       - name: Serves the frontend and /healthz
         run: |
           docker run -d --name app -p 8080:8080 liveapi-demo-app
@@ -117,4 +131,7 @@ jobs:
           docker stop app
       - name: Container logs
         if: failure()
-        run: docker logs app
+        run: |
+          if [ -n "$(docker ps -aq -f name=^app$)" ]; then
+            docker logs app
+          fi
