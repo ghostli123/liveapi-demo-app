@@ -5078,9 +5078,10 @@ function runFrameSourceAttach(source, stream, sendFrames, label, shouldRun = nul
  * @param {LiveFrameSource} source
  * @param {FrameSourceDetachOutcome | null} [outcome]
  * @param {(() => boolean) | null} [shouldRun]
+ * @param {(() => boolean) | null} [postCallShouldRun]
  * @returns {boolean}
  */
-function runFrameSourceDetach(source, outcome = null, shouldRun = null) {
+function runFrameSourceDetach(source, outcome = null, shouldRun = null, postCallShouldRun = shouldRun) {
     if (shouldRun && !shouldRun()) return false;
     const fallback = LiveFrameSource.prototype._detach;
     const beforeDetachCount = frameSourceDetachCounts.get(source) || 0;
@@ -5106,7 +5107,7 @@ function runFrameSourceDetach(source, outcome = null, shouldRun = null) {
             if (delegatedToPrototype()) {
                 return true;
             }
-            if (shouldRun && !shouldRun()) {
+            if (postCallShouldRun && !postCallShouldRun()) {
                 return false;
             }
             if ((frameSourceDetachCounts.get(source) || 0) === beforeDetachCount) {
@@ -5322,14 +5323,25 @@ class LiveFrameSource {
                 }
             }
             onTrackEnded(videoTracks, (track) => {
-                if (
-                    isSupersededOrDetached() ||
-                    readTeardownField(() => this.stream) !== stream ||
-                    isSupersededOrDetached()
-                ) {
+                const isTrackOwned = () =>
+                    !isSupersededOrDetached() &&
+                    readTeardownField(() => this.stream) === stream &&
+                    !isSupersededOrDetached();
+                if (!isTrackOwned()) {
                     return; // Already replaced or stopped.
                 }
-                runFrameSourceDetach(this, null, () => !isSupersededOrDetached());
+                const detached = runFrameSourceDetach(
+                    this,
+                    null,
+                    isTrackOwned,
+                    () =>
+                        !isSupersededOrDetached() &&
+                        readOwnedFieldState(() => this.stream, stream) !== "replaced" &&
+                        !isSupersededOrDetached()
+                );
+                if (!detached) {
+                    return;
+                }
                 const detachCountAfterEnded = frameSourceDetachCounts.get(this) || 0;
                 invokeMediaCallbackIf(
                     this,
@@ -5337,7 +5349,8 @@ class LiveFrameSource {
                     () =>
                         (frameSourceAttachCounts.get(this) || 0) === attachCount &&
                         (frameSourceDetachCounts.get(this) || 0) === detachCountAfterEnded &&
-                        (frameSourceStopCounts.get(this) || 0) === stopCount,
+                        (frameSourceStopCounts.get(this) || 0) === stopCount &&
+                        readOwnedFieldState(() => this.stream, stream) !== "replaced",
                     track
                 );
             });
@@ -7038,24 +7051,27 @@ class LiveVideoOutputManager {
             removeActiveVideoInit(initRecord);
         }
         if (isStreamSuperseded()) return;
+        const isPlayOwned = () => {
+            if (isStreamSuperseded()) return false;
+            try {
+                if (this.mediaSource !== mediaSource || this.playbackFailed) return false;
+            } catch (readErr) {
+                if (!isStreamSuperseded()) {
+                    console.warn("playVideoElement state check warning:", readErr);
+                }
+                return false;
+            }
+            return !isStreamSuperseded();
+        };
         playVideoElement(
             video,
             (err) => {
-                if (isStreamSuperseded()) return;
-                try {
-                    if (this.mediaSource !== mediaSource || this.playbackFailed) return;
-                } catch (readErr) {
-                    if (!isStreamSuperseded()) {
-                        console.warn("playVideoElement state check warning:", readErr);
-                    }
-                    return;
-                }
-                if (isStreamSuperseded()) return;
-                if (mediaErrorName(err) === "NotAllowedError" && !isStreamSuperseded()) {
-                    invokeMediaCallbackIf(this, "onAutoplayBlocked", () => !isStreamSuperseded());
+                if (!isPlayOwned()) return;
+                if (mediaErrorName(err) === "NotAllowedError" && isPlayOwned()) {
+                    invokeMediaCallbackIf(this, "onAutoplayBlocked", isPlayOwned);
                 }
             },
-            () => !isStreamSuperseded()
+            isPlayOwned
         );
     }
 
@@ -9277,6 +9293,9 @@ class G3RtcWebRtcManager {
                             return;
                         }
                         console.warn("[WebRTC] Auto-play warning on video_player:", err);
+                        if (!isPlayStillOwned()) {
+                            return;
+                        }
                         if (mediaErrorName(err) === "NotAllowedError" && isPlayStillOwned()) {
                             invokeMediaCallbackIf(this, "onAutoplayBlocked", isPlayStillOwned);
                         }
@@ -10029,6 +10048,8 @@ class G3RtcWebRtcManager {
         shouldAbort = null
     ) {
         if (!sender) return;
+        const closeCount = g3RtcCloseCounts.get(this) || 0;
+        const initiateCount = g3RtcInitiateCounts.get(this) || 0;
         let isDropped = false;
         /** @type {() => void} */
         let markDropped = () => {};
@@ -10038,8 +10059,12 @@ class G3RtcWebRtcManager {
                 resolve(undefined);
             };
         });
+        const isClosed = () =>
+            isDropped ||
+            (g3RtcCloseCounts.get(this) || 0) !== closeCount ||
+            (g3RtcInitiateCounts.get(this) || 0) !== initiateCount;
         const isAborted = () => {
-            if (isDropped) return true;
+            if (isClosed()) return true;
             if (typeof shouldAbort === "function") {
                 try {
                     return Boolean(shouldAbort());
@@ -10070,10 +10095,12 @@ class G3RtcWebRtcManager {
         if (isAborted() || !params || typeof params !== "object") return;
         try {
             const encodings = params.encodings;
+            if (isAborted()) return;
             if (!Array.isArray(encodings) || encodings.length === 0) {
                 params.encodings = [{ maxFramerate }];
             } else {
                 for (const encoding of encodings) {
+                    if (isAborted()) return;
                     if (encoding && typeof encoding === "object") {
                         encoding.maxFramerate = maxFramerate;
                     }
@@ -10082,6 +10109,7 @@ class G3RtcWebRtcManager {
         } catch {
             return;
         }
+        if (isAborted()) return;
         /** @type {Set<() => void> | null} */
         let registeredSendersDropped = null;
         try {
@@ -10403,12 +10431,12 @@ class G3RtcWebRtcManager {
                 clearOwnedVideoSender();
                 return;
             }
-            if (isVideoSenderStillOwned()) {
+            if (!isDetached() && isVideoSenderStillOwned()) {
                 await G3RtcWebRtcManager.prototype._applyVideoSenderMaxFramerate.call(
                     this,
                     videoSender,
                     WEBRTC_MAX_VIDEO_FRAMERATE,
-                    () => !isVideoSenderStillOwned()
+                    () => isDetached() || !isVideoSenderStillOwned()
                 );
             }
         }

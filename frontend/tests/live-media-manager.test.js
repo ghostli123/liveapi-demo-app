@@ -60181,3 +60181,299 @@ test("G3RtcWebRtcManager caps outbound WebRTC video framerate to 1 fps via sendE
         await attaching;
     }
 });
+
+test("media-manager playVideoElement, onTrackEnded, and _applyVideoSenderMaxFramerate guard mid-callback swaps, post-log supersession, and detach/close ownership", async () => {
+    // 1. LiveVideoOutputManager.initMediaSource() playVideoElement callback:
+    //    swapping this.mediaSource or setting this.playbackFailed inside err.name or onAutoplayBlocked
+    //    getters suppresses onAutoplayBlocked, while an owned NotAllowedError still fires it.
+    for (const mode of ["errNameSwapMs", "errNameFail", "cbGetterSwapMs", "cbGetterFail", "owned"]) {
+        let rejectPlay;
+        const videoEl = {
+            style: {},
+            src: "",
+            addEventListener() {},
+            play: () =>
+                new Promise((_, reject) => {
+                    rejectPlay = reject;
+                }),
+        };
+        const { LiveVideoOutputManager } = loadScript("live-media-manager.js", ["LiveVideoOutputManager"], {
+            console: { log() {}, warn() {}, error() {} },
+            document: { getElementById: (id) => (id === "video_player" ? videoEl : null) },
+            URL: { createObjectURL: () => "blob:1", revokeObjectURL() {} },
+            MediaSource: class {
+                static isTypeSupported() {
+                    return true;
+                }
+                constructor() {
+                    this.readyState = "open";
+                }
+                addEventListener() {}
+            },
+        });
+        const vo = new LiveVideoOutputManager();
+        vo.initMediaSource();
+        let blockedCalls = 0;
+        const mutate = (kind) => {
+            if (kind.endsWith("SwapMs")) {
+                vo.mediaSource = { readyState: "open" };
+            } else if (kind.endsWith("Fail")) {
+                vo.playbackFailed = true;
+            }
+        };
+        if (mode.startsWith("cbGetter")) {
+            Object.defineProperty(vo, "onAutoplayBlocked", {
+                configurable: true,
+                get() {
+                    mutate(mode);
+                    return () => {
+                        blockedCalls++;
+                    };
+                },
+            });
+            rejectPlay({ name: "NotAllowedError" });
+        } else {
+            vo.onAutoplayBlocked = () => {
+                blockedCalls++;
+            };
+            const err = {};
+            Object.defineProperty(err, "name", {
+                configurable: true,
+                get() {
+                    mutate(mode);
+                    return "NotAllowedError";
+                },
+            });
+            rejectPlay(err);
+        }
+        await new Promise((resolve) => setTimeout(resolve, 10));
+        assert.equal(blockedCalls, mode === "owned" ? 1 : 0, `initMediaSource playVideoElement (${mode})`);
+    }
+
+    // 2. G3RtcWebRtcManager.completeSession() playVideoElement callback:
+    //    close() or pc swap inside console.warn() returns before reading err.name or firing onAutoplayBlocked.
+    for (const mode of ["closeInWarn", "swapPcInWarn", "owned"]) {
+        let rejectPlay;
+        let rtc;
+        let errNameReads = 0;
+        let blockedCalls = 0;
+        const videoEl = {
+            srcObject: null,
+            removeAttribute() {},
+            play: () =>
+                new Promise((_, reject) => {
+                    rejectPlay = reject;
+                }),
+        };
+        const { G3RtcWebRtcManager } = loadScript("live-media-manager.js", ["G3RtcWebRtcManager"], {
+            console: {
+                log() {},
+                warn(msg) {
+                    if (!String(msg).includes("Auto-play warning")) return;
+                    if (mode === "closeInWarn") {
+                        rtc.close();
+                    } else if (mode === "swapPcInWarn") {
+                        rtc.pc = { connectionState: "connected", close() {} };
+                    }
+                },
+                error() {},
+            },
+            document: { getElementById: () => null },
+            setInterval: () => 1,
+            clearInterval() {},
+            setTimeout: () => 1,
+            clearTimeout() {},
+        });
+        rtc = new G3RtcWebRtcManager(videoEl);
+        rtc.pc = {
+            connectionState: "connected",
+            setRemoteDescription: () => Promise.resolve(),
+            close() {},
+        };
+        rtc.remoteStream = { getVideoTracks: () => [{}] };
+        rtc.onAutoplayBlocked = () => {
+            blockedCalls++;
+        };
+        await rtc.completeSession("v=0\r\n");
+        const err = {};
+        Object.defineProperty(err, "name", {
+            configurable: true,
+            get() {
+                errNameReads++;
+                return "NotAllowedError";
+            },
+        });
+        rejectPlay(err);
+        await new Promise((resolve) => setTimeout(resolve, 10));
+        assert.equal(errNameReads, mode === "owned" ? 1 : 0, `completeSession err.name reads (${mode})`);
+        assert.equal(blockedCalls, mode === "owned" ? 1 : 0, `completeSession onAutoplayBlocked (${mode})`);
+    }
+
+    // 3. LiveFrameSource._attach() onTrackEnded:
+    //    swapping this.stream inside _detach getter, non-delegating _detach override, or onEnded getter
+    //    preserves the replacement stream and suppresses stale detach/onEnded, while a non-delegating
+    //    _detach override that clears this.stream = null still fires onEnded.
+    for (const mode of ["getterSwap", "overrideSwap", "overrideClear", "onEndedGetterSwap"]) {
+        const listeners = [];
+        const track = {
+            readyState: "live",
+            stop() {
+                this.readyState = "ended";
+            },
+            addEventListener(type, fn) {
+                if (type === "ended") listeners.push(fn);
+            },
+        };
+        const stream = { getTracks: () => [track], getVideoTracks: () => [track] };
+        const replacementStream = { getTracks: () => [], getVideoTracks: () => [] };
+        const { LiveVideoManager } = loadScript("live-media-manager.js", ["LiveVideoManager"], {
+            console: { log() {}, warn() {}, error() {} },
+            setInterval: () => 1,
+            clearInterval() {},
+            navigator: { mediaDevices: { getUserMedia: () => Promise.resolve(stream) } },
+        });
+        const vm = new LiveVideoManager(null, null);
+        await vm.startWebcam();
+        let detachCalls = 0;
+        let onEndedCalls = 0;
+        if (mode === "onEndedGetterSwap") {
+            Object.defineProperty(vm, "onEnded", {
+                configurable: true,
+                get() {
+                    vm.stream = replacementStream;
+                    return () => {
+                        onEndedCalls++;
+                    };
+                },
+            });
+        } else {
+            vm.onEnded = () => {
+                onEndedCalls++;
+            };
+        }
+        if (mode === "getterSwap") {
+            Object.defineProperty(vm, "_detach", {
+                configurable: true,
+                get() {
+                    vm.stream = replacementStream;
+                    return () => {
+                        detachCalls++;
+                    };
+                },
+            });
+        } else if (mode === "overrideSwap") {
+            vm._detach = () => {
+                detachCalls++;
+                vm.stream = replacementStream;
+            };
+        } else if (mode === "overrideClear") {
+            vm._detach = () => {
+                detachCalls++;
+                vm.stream = null;
+            };
+        }
+        listeners.forEach((fn) => fn());
+        if (mode === "getterSwap") {
+            assert.equal(detachCalls, 0, "getterSwap skips _detach()");
+            assert.equal(onEndedCalls, 0, "getterSwap skips onEnded()");
+            assert.equal(vm.stream, replacementStream, "getterSwap preserves replacement stream");
+        } else if (mode === "overrideSwap") {
+            assert.equal(detachCalls, 1, "overrideSwap invoked override once");
+            assert.equal(onEndedCalls, 0, "overrideSwap skips onEnded()");
+            assert.equal(vm.stream, replacementStream, "overrideSwap preserves replacement stream");
+        } else if (mode === "overrideClear") {
+            assert.equal(detachCalls, 1, "overrideClear invoked override once");
+            assert.equal(onEndedCalls, 1, "overrideClear still invokes onEnded()");
+            assert.equal(vm.stream, null, "overrideClear left stream cleared");
+        } else {
+            assert.equal(onEndedCalls, 0, "onEndedGetterSwap skips onEnded()");
+            assert.equal(vm.stream, replacementStream, "onEndedGetterSwap preserves replacement stream");
+        }
+    }
+
+    // 4. G3RtcWebRtcManager._applyVideoSenderMaxFramerate() & attachVideoStream():
+    //    detachVideoStream() inside getParameters(), direct close()/initiateSession() inside
+    //    getParameters() or params.encodings, and hostile rejected native Promises from setParameters().
+    {
+        const { G3RtcWebRtcManager } = loadScript("live-media-manager.js", ["G3RtcWebRtcManager"], {
+            document: { getElementById: () => null },
+            console: { log() {}, warn() {}, error() {} },
+        });
+
+        // 4a. attachVideoStream(): detachVideoStream() during getParameters() skips setParameters().
+        {
+            const rtc = new G3RtcWebRtcManager();
+            let setParametersCalls = 0;
+            rtc.videoSender = {
+                replaceTrack: async () => {},
+                getParameters() {
+                    rtc.detachVideoStream();
+                    return { encodings: [{}] };
+                },
+                async setParameters() {
+                    setParametersCalls++;
+                },
+            };
+            const track = { kind: "video", readyState: "live" };
+            await rtc.attachVideoStream({ getVideoTracks: () => [track] });
+            assert.equal(setParametersCalls, 0, "detachVideoStream inside getParameters skips setParameters");
+        }
+
+        // 4b. Direct _applyVideoSenderMaxFramerate() without shouldAbort: close() inside getParameters()
+        //     and inside params.encodings getter skips setParameters().
+        for (const where of ["getParameters", "encodingsGetter"]) {
+            const rtc = new G3RtcWebRtcManager();
+            let setParametersCalls = 0;
+            const sender = {
+                getParameters() {
+                    if (where === "getParameters") {
+                        rtc.close();
+                        return { encodings: [{}] };
+                    }
+                    const params = {};
+                    Object.defineProperty(params, "encodings", {
+                        configurable: true,
+                        get() {
+                            rtc.close();
+                            return [{}];
+                        },
+                    });
+                    return params;
+                },
+                async setParameters() {
+                    setParametersCalls++;
+                },
+            };
+            await rtc._applyVideoSenderMaxFramerate(sender);
+            assert.equal(setParametersCalls, 0, `direct close() inside ${where} skips setParameters`);
+        }
+
+        // 4c. Rejected native Promise with throwing .then getter from setParameters() causes no unhandledRejection.
+        {
+            const unhandled = [];
+            const onUnhandled = (reason) => unhandled.push(reason);
+            process.on("unhandledRejection", onUnhandled);
+            try {
+                const rtc = new G3RtcWebRtcManager();
+                const sender = {
+                    getParameters: () => ({ encodings: [{}] }),
+                    setParameters() {
+                        const rejected = Promise.reject(new Error("setParameters boom"));
+                        Object.defineProperty(rejected, "then", {
+                            configurable: true,
+                            get() {
+                                throw new Error("hostile then");
+                            },
+                        });
+                        return rejected;
+                    },
+                };
+                await rtc._applyVideoSenderMaxFramerate(sender);
+                await new Promise((resolve) => setTimeout(resolve, 10));
+                assert.equal(unhandled.length, 0, "no unhandledRejection for hostile rejected Promise");
+            } finally {
+                process.off("unhandledRejection", onUnhandled);
+            }
+        }
+    }
+});
