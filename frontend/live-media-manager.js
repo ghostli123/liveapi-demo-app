@@ -2321,7 +2321,11 @@ class LiveAudioOutputManager {
             (audioOutputCrashCounts.get(this) || 0) === crashCount &&
             (audioOutputBackOffCounts.get(this) || 0) === backOffCount &&
             wasResetByCloseOrResume();
-        console.error("The audio player stopped:", event);
+        try {
+            console.error("The audio player stopped:", event);
+        } catch {
+            // Best effort; continue crash cleanup even if console.error throws.
+        }
         if (isSuperseded()) return;
         writeTeardownField(() => {
             this.generation++;
@@ -6488,6 +6492,25 @@ const videoOutputHideFrameCounts = new WeakMap();
 const videoOutputMarkUnplayableCounts = new WeakMap();
 
 /**
+ * Counts queuedBytes mutations per LiveVideoOutputManager so appendNextChunk()
+ * QuotaExceededError recovery notices re-entrant playVideoChunk() updates even
+ * when queuedBytes is an accessor property while preserving single-read checks.
+ * @type {WeakMap<object, number>}
+ */
+const videoOutputQueuedBytesVersions = new WeakMap();
+
+/**
+ * Records a queuedBytes write for a LiveVideoOutputManager instance.
+ * @param {object} manager
+ * @returns {number}
+ */
+function bumpVideoOutputQueuedBytesVersion(manager) {
+    const next = (videoOutputQueuedBytesVersions.get(manager) || 0) + 1;
+    videoOutputQueuedBytesVersions.set(manager, next);
+    return next;
+}
+
+/**
  * Tracks LiveVideoOutputManager instances currently running
  * attachVideoListeners() so a re-entrant call inside video.addEventListener
  * does not bind duplicate listeners before videoListenersAttached is set.
@@ -7473,6 +7496,7 @@ class LiveVideoOutputManager {
         }
         if (isSuperseded()) return;
         const nextQueuedBytes = (queueLen === null ? 0 : queuedBytes) + byteLength;
+        bumpVideoOutputQueuedBytesVersion(this);
         this.queuedBytes = nextQueuedBytes;
         if (isSuperseded()) return;
         const processQueue = this.processQueue;
@@ -7505,6 +7529,7 @@ class LiveVideoOutputManager {
                 this.chunkQueue = [];
             });
             if (isSuperseded()) return;
+            bumpVideoOutputQueuedBytesVersion(this);
             writeTeardownField(() => {
                 this.queuedBytes = 0;
             });
@@ -7670,6 +7695,7 @@ class LiveVideoOutputManager {
                     this.chunkQueue = [];
                 });
                 if (isSuperseded()) return;
+                bumpVideoOutputQueuedBytesVersion(this);
                 writeTeardownField(() => {
                     this.queuedBytes = 0;
                 });
@@ -7701,6 +7727,22 @@ class LiveVideoOutputManager {
      */
     appendNextChunk(sourceBuffer, chunkQueue = null, queuedBytes = null) {
         const isSuperseded = trackVideoOutputLifecycle(this);
+        const readCurrentQueuedBytes = (fallback, expectedVersion) => {
+            if (isWeakKey(this)) {
+                try {
+                    const desc = Object.getOwnPropertyDescriptor(this, "queuedBytes");
+                    if (desc && "value" in desc) {
+                        return normalizeByteCount(desc.value);
+                    }
+                } catch {
+                    // Fall through to versioned getter read.
+                }
+            }
+            if ((videoOutputQueuedBytesVersions.get(this) || 0) !== expectedVersion) {
+                return normalizeByteCount(this.queuedBytes);
+            }
+            return fallback;
+        };
         let queue = chunkQueue || this.chunkQueue;
         if (isSuperseded()) return;
         const queueLen = isArrayValue(queue) ? readArrayLength(queue) : null;
@@ -7708,6 +7750,7 @@ class LiveVideoOutputManager {
         if (queueLen === null) {
             this.chunkQueue = [];
             if (isSuperseded()) return;
+            bumpVideoOutputQueuedBytesVersion(this);
             this.queuedBytes = 0;
             return;
         }
@@ -7731,6 +7774,7 @@ class LiveVideoOutputManager {
         const currentQueuedBytes = normalizeByteCount(typeof queuedBytes === "number" ? queuedBytes : this.queuedBytes);
         if (isSuperseded()) return;
         const remainingQueuedBytes = Math.max(0, currentQueuedBytes - chunkBytes);
+        const remainingQueuedVersion = bumpVideoOutputQueuedBytesVersion(this);
         this.queuedBytes = remainingQueuedBytes;
         if (isSuperseded()) return;
         try {
@@ -7756,7 +7800,10 @@ class LiveVideoOutputManager {
                 this.chunkQueue = queue;
             }
             if (isSuperseded()) return;
-            const restoredQueuedBytes = remainingQueuedBytes + chunkBytes;
+            const baseQueuedBytesBeforeRestore = readCurrentQueuedBytes(remainingQueuedBytes, remainingQueuedVersion);
+            if (isSuperseded()) return;
+            const restoredQueuedBytes = baseQueuedBytesBeforeRestore + chunkBytes;
+            const restoredQueuedVersion = bumpVideoOutputQueuedBytesVersion(this);
             this.queuedBytes = restoredQueuedBytes;
             if (isSuperseded()) return;
             const trimBuffer = this.trimBuffer;
@@ -7788,7 +7835,10 @@ class LiveVideoOutputManager {
             if (dropped) {
                 const droppedBytes = dropped === chunk ? chunkBytes : normalizeByteCount(dropped.byteLength);
                 if (isSuperseded()) return;
-                this.queuedBytes = Math.max(0, restoredQueuedBytes - droppedBytes);
+                const baseQueuedBytesBeforeDrop = readCurrentQueuedBytes(restoredQueuedBytes, restoredQueuedVersion);
+                if (isSuperseded()) return;
+                bumpVideoOutputQueuedBytesVersion(this);
+                this.queuedBytes = Math.max(0, baseQueuedBytesBeforeDrop - droppedBytes);
             }
         }
     }
@@ -9118,7 +9168,11 @@ class G3RtcWebRtcManager {
                         }
                     } catch (error) {
                         if (!isFinishSuperseded()) {
-                            console.warn("[WebRTC] Error removing sender-dropped listener:", error);
+                            try {
+                                console.warn("[WebRTC] Error removing sender-dropped listener:", error);
+                            } catch {
+                                // Best effort; continue listener cleanup and resolve.
+                            }
                         }
                     }
                 }
@@ -9129,7 +9183,11 @@ class G3RtcWebRtcManager {
                     }
                 } catch (error) {
                     if (!isFinishSuperseded()) {
-                        console.warn("[WebRTC] Error removing icegatheringstatechange listener:", error);
+                        try {
+                            console.warn("[WebRTC] Error removing icegatheringstatechange listener:", error);
+                        } catch {
+                            // Best effort; always resolve in finally.
+                        }
                     }
                 } finally {
                     resolve();
@@ -9144,7 +9202,11 @@ class G3RtcWebRtcManager {
                 addEventListener.call(pc, "icegatheringstatechange", checkState);
             } catch (error) {
                 if (!isClosedOrCompleted()) {
-                    console.warn("[WebRTC] Error listening for icegatheringstatechange:", error);
+                    try {
+                        console.warn("[WebRTC] Error listening for icegatheringstatechange:", error);
+                    } catch {
+                        // Best effort; always resolve.
+                    }
                 }
                 resolve();
                 return;
@@ -9158,7 +9220,11 @@ class G3RtcWebRtcManager {
                 timer = setTimeout(finish, effectiveTimeoutMs);
             } catch (error) {
                 if (!isClosedOrCompleted()) {
-                    console.warn("[WebRTC] Error scheduling ICE gathering timeout:", error);
+                    try {
+                        console.warn("[WebRTC] Error scheduling ICE gathering timeout:", error);
+                    } catch {
+                        // Best effort; always clean up and resolve.
+                    }
                 }
                 finish();
                 return;
@@ -9207,7 +9273,11 @@ class G3RtcWebRtcManager {
                             }
                         } catch (error) {
                             if (!isClosed() && !isPcSwapped()) {
-                                console.warn("[WebRTC] Error removing sender-dropped listener:", error);
+                                try {
+                                    console.warn("[WebRTC] Error removing sender-dropped listener:", error);
+                                } catch {
+                                    // Best effort.
+                                }
                             }
                         }
                     } else {
@@ -9218,9 +9288,12 @@ class G3RtcWebRtcManager {
                     }
                 }
             } catch (error) {
-                const closedOrCompleted = isClosedOrCompleted();
-                if (!closedOrCompleted) {
-                    console.warn("[WebRTC] Error registering sender-dropped listener:", error);
+                if (!isClosedOrCompleted()) {
+                    try {
+                        console.warn("[WebRTC] Error registering sender-dropped listener:", error);
+                    } catch {
+                        // Best effort; continue cleanup below.
+                    }
                 }
                 if (addCalled && sendersDroppedCandidate && !registeredSendersDropped) {
                     if (settled) {
@@ -9231,14 +9304,20 @@ class G3RtcWebRtcManager {
                             }
                         } catch (removeError) {
                             if (!isClosed() && !isPcSwapped()) {
-                                console.warn("[WebRTC] Error removing sender-dropped listener:", removeError);
+                                try {
+                                    console.warn("[WebRTC] Error removing sender-dropped listener:", removeError);
+                                } catch {
+                                    // Best effort.
+                                }
                             }
                         }
-                    } else if (closedOrCompleted) {
+                    } else {
                         registeredSendersDropped = sendersDroppedCandidate;
-                        finish();
+                        if (isClosedOrCompleted()) {
+                            finish();
+                        }
                     }
-                } else if (!settled && closedOrCompleted) {
+                } else if (!settled && isClosedOrCompleted()) {
                     finish();
                 }
             }
@@ -10051,12 +10130,16 @@ class G3RtcWebRtcManager {
                 return;
             }
             if (typeof add === "function") {
-                add.call(onSendersDropped, markDropped);
                 registeredSendersDropped = onSendersDropped;
+                add.call(onSendersDropped, markDropped);
             }
         } catch (error) {
             if (!isAborted()) {
-                console.warn("[WebRTC] Error registering sender-dropped listener:", error);
+                try {
+                    console.warn("[WebRTC] Error registering sender-dropped listener:", error);
+                } catch {
+                    // Best effort; proceed with finally cleanup.
+                }
             }
         }
         try {
@@ -10087,7 +10170,11 @@ class G3RtcWebRtcManager {
                     }
                 } catch (error) {
                     if (!isAborted()) {
-                        console.warn("[WebRTC] Error removing sender-dropped listener:", error);
+                        try {
+                            console.warn("[WebRTC] Error removing sender-dropped listener:", error);
+                        } catch {
+                            // Best effort cleanup.
+                        }
                     }
                 }
             }
@@ -10179,8 +10266,8 @@ class G3RtcWebRtcManager {
             const add = onSendersDropped ? onSendersDropped.add : null;
             if (isAborted()) return;
             if (typeof add === "function") {
-                add.call(onSendersDropped, markDropped);
                 registeredSendersDropped = onSendersDropped;
+                add.call(onSendersDropped, markDropped);
             }
         } catch {
             // Best effort; proceed without sender-dropped listener if unavailable.
@@ -10831,6 +10918,7 @@ class G3RtcWebRtcManager {
     stopStatsPolling() {
         const stopCount = (g3RtcStatsStopCounts.get(this) || 0) + 1;
         g3RtcStatsStopCounts.set(this, stopCount);
+        g3RtcStatsOwnerPcs.delete(this);
         const startCount = g3RtcStatsStartCounts.get(this) || 0;
         const isSuperseded = () =>
             (g3RtcStatsStopCounts.get(this) || 0) !== stopCount ||
@@ -10939,6 +11027,7 @@ class G3RtcWebRtcManager {
     close(options = {}) {
         const closeCount = (g3RtcCloseCounts.get(this) || 0) + 1;
         g3RtcCloseCounts.set(this, closeCount);
+        g3RtcStatsOwnerPcs.delete(this);
         const initiateCount = g3RtcInitiateCounts.get(this) || 0;
         const isSuperseded = () =>
             (g3RtcCloseCounts.get(this) || 0) !== closeCount ||

@@ -61219,3 +61219,481 @@ test("LiveAudioOutputManager.playAudioChunk() catch skips reportFailure after po
         }
     }
 });
+
+test("G3RtcWebRtcManager stopStatsPolling() and close() release g3RtcStatsOwnerPcs references", async () => {
+    const v8 = require("node:v8");
+    const vm = require("node:vm");
+    v8.setFlagsFromString("--expose-gc");
+    const gc = vm.runInNewContext("gc");
+
+    let intervalCalls = 0;
+    const ctx = loadScript("live-media-manager.js", ["G3RtcWebRtcManager"], {
+        setInterval: () => ++intervalCalls,
+        clearInterval() {},
+        performance: { now: () => 1000 },
+        document: { getElementById: () => null },
+    });
+
+    const mgrStopOnly = new ctx.G3RtcWebRtcManager();
+    const mgrCloseOnly = new ctx.G3RtcWebRtcManager();
+    const mgrReentrant = new ctx.G3RtcWebRtcManager();
+
+    let stopOnlyRef;
+    let closeOnlyRef;
+    let reentrantOldRef;
+    const replacementPc = { close() {}, getStats: async () => new Map() };
+    (() => {
+        const stopOnlyPc = { close() {}, getStats: async () => new Map() };
+        const closeOnlyPc = { close() {}, getStats: async () => new Map() };
+        const reentrantOldPc = { close() {}, getStats: async () => new Map() };
+        stopOnlyRef = new WeakRef(stopOnlyPc);
+        closeOnlyRef = new WeakRef(closeOnlyPc);
+        reentrantOldRef = new WeakRef(reentrantOldPc);
+
+        // 1. stopStatsPolling() drops the stats owner PC entry.
+        mgrStopOnly.pc = stopOnlyPc;
+        mgrStopOnly.startStatsPolling();
+        mgrStopOnly.pc = null;
+        mgrStopOnly.stopStatsPolling();
+
+        // 2. close() drops the stats owner PC entry even if stopStatsPolling is overridden as a no-op.
+        mgrCloseOnly.pc = closeOnlyPc;
+        mgrCloseOnly.startStatsPolling();
+        mgrCloseOnly.stopStatsPolling = () => {};
+        mgrCloseOnly.close();
+
+        // 3. Re-entrant startStatsPolling() inside this.statsInterval getter keeps the replacement owner PC.
+        mgrReentrant.pc = reentrantOldPc;
+        mgrReentrant.startStatsPolling();
+        let storedInterval = mgrReentrant.statsInterval;
+        let swapped = false;
+        Object.defineProperty(mgrReentrant, "statsInterval", {
+            configurable: true,
+            get() {
+                if (!swapped) {
+                    swapped = true;
+                    mgrReentrant.pc = replacementPc;
+                    mgrReentrant.startStatsPolling();
+                }
+                return storedInterval;
+            },
+            set(v) {
+                storedInterval = v;
+            },
+        });
+        mgrReentrant.stopStatsPolling();
+    })();
+
+    assert.equal(intervalCalls, 4, "all four startStatsPolling() calls armed intervals");
+
+    for (let i = 0; i < 4 && (stopOnlyRef.deref() || closeOnlyRef.deref() || reentrantOldRef.deref()); i++) {
+        await new Promise((r) => setTimeout(r, 15));
+        gc();
+    }
+
+    assert.equal(stopOnlyRef.deref(), undefined, "stopStatsPolling() released PC from g3RtcStatsOwnerPcs");
+    assert.equal(closeOnlyRef.deref(), undefined, "close() released PC from g3RtcStatsOwnerPcs even with no-op stopStatsPolling");
+    assert.equal(reentrantOldRef.deref(), undefined, "re-entrant startStatsPolling() replaced old PC in g3RtcStatsOwnerPcs");
+    assert.equal(mgrReentrant.pc, replacementPc, "re-entrant replacement PC remained attached");
+});
+
+test("LiveAudioOutputManager.processorFailed() completes crash cleanup when console.error throws", async () => {
+    for (const mode of ["throw-only", "close-then-throw", "resume-then-throw"]) {
+        let ctxClosed = 0;
+        let nodeDisconnected = 0;
+        let failedCallbackCount = 0;
+        let consoleErrorCalls = 0;
+        let throwingLog = false;
+        let mgr;
+        const ctx = loadScript("live-media-manager.js", ["LiveAudioOutputManager"], {
+            console: {
+                log() {},
+                warn() {},
+                error() {
+                    if (throwingLog) {
+                        consoleErrorCalls++;
+                        if (mode === "close-then-throw") {
+                            mgr.close();
+                        } else if (mode === "resume-then-throw") {
+                            mgr.resume();
+                        }
+                        throw new Error("console.error boom");
+                    }
+                },
+            },
+            AudioContext: class {
+                constructor() {
+                    this.state = "running";
+                    this.destination = {};
+                    this.audioWorklet = { addModule: async () => {} };
+                }
+                close() {
+                    ctxClosed++;
+                    this.state = "closed";
+                    return Promise.resolve();
+                }
+            },
+            AudioWorkletNode: class {
+                constructor() {
+                    this.port = { postMessage() {} };
+                    this.onprocessorerror = null;
+                }
+                connect() {}
+                disconnect() {
+                    nodeDisconnected++;
+                }
+            },
+        });
+
+        mgr = new ctx.LiveAudioOutputManager();
+        mgr.onPlayerError = () => {
+            failedCallbackCount++;
+        };
+        await mgr._initializeAudioContext().ready;
+        const origNode = mgr.workletNode;
+        const origGen = mgr.generation;
+
+        throwingLog = true;
+        assert.doesNotThrow(() => origNode.onprocessorerror(new Error("worklet crash")));
+        assert.equal(consoleErrorCalls, 1, `${mode}: console.error was called once`);
+        if (mode === "throw-only") {
+            assert.equal(ctxClosed, 1, "throw-only: AudioContext closed");
+            assert.equal(nodeDisconnected, 1, "throw-only: AudioWorkletNode disconnected");
+            assert.equal(mgr.audioContext, null, "throw-only: audioContext cleared");
+            assert.equal(mgr.workletNode, null, "throw-only: workletNode cleared");
+            assert.equal(mgr.ready, null, "throw-only: ready cleared");
+            assert.equal(mgr.generation, origGen + 1, "throw-only: generation incremented");
+            assert.equal(failedCallbackCount, 1, "throw-only: onPlayerError fired");
+            assert.ok(mgr.crashDelayMs > 0, "throw-only: crash backoff armed");
+        } else {
+            assert.equal(failedCallbackCount, 0, `${mode}: superseded crash skipped stale onPlayerError`);
+            if (mode === "resume-then-throw") {
+                assert.notEqual(mgr.audioContext, null, "resume-then-throw: resumed AudioContext preserved");
+                assert.equal(ctxClosed, 0, "resume-then-throw: resumed AudioContext was not closed by superseded crash");
+            } else {
+                assert.equal(ctxClosed, 1, "close-then-throw: closed once by mgr.close()");
+            }
+        }
+    }
+});
+
+test("G3RtcWebRtcManager waitForIceGathering, _replaceTrack, and _applyVideoSenderMaxFramerate guard post-warn close, add-throws, and throwing console.warn", async () => {
+    const tick = () => new Promise((r) => setTimeout(r, 0));
+
+    // 1. F2a: close() inside console.warn during onSendersDropped catch settles waitForIceGathering immediately.
+    for (const trigger of ["add-throw", "getter-throw"]) {
+        const scheduled = new Map();
+        const cleared = new Set();
+        let nextTimerId = 1;
+        let removedListeners = 0;
+        let warnCalls = 0;
+        let mgr;
+        const ctx = loadScript("live-media-manager.js", ["G3RtcWebRtcManager"], {
+            setTimeout(fn, ms) {
+                const id = nextTimerId++;
+                scheduled.set(id, { fn, ms });
+                return id;
+            },
+            clearTimeout(id) {
+                cleared.add(id);
+            },
+            console: {
+                log() {},
+                warn(msg) {
+                    if (String(msg).includes("Error registering sender-dropped listener")) {
+                        warnCalls++;
+                        mgr.close();
+                    }
+                },
+                error() {},
+            },
+        });
+        mgr = new ctx.G3RtcWebRtcManager();
+        mgr.pc = {
+            iceGatheringState: "gathering",
+            addEventListener() {},
+            removeEventListener() {
+                removedListeners++;
+            },
+            close() {},
+        };
+        if (trigger === "add-throw") {
+            mgr.onSendersDropped = {
+                add() {
+                    throw new Error("add boom");
+                },
+                delete() {},
+                clear() {},
+            };
+        } else {
+            Object.defineProperty(mgr, "onSendersDropped", {
+                configurable: true,
+                get() {
+                    throw new Error("getter boom");
+                },
+            });
+        }
+        let resolved = false;
+        const p = mgr.waitForIceGathering(3000).then(() => {
+            resolved = true;
+        });
+        await tick();
+        assert.equal(warnCalls, 1, `${trigger}: console.warn ran`);
+        assert.equal(resolved, true, `${trigger}: waitForIceGathering resolved immediately after post-warn close()`);
+        assert.equal(cleared.size, 1, `${trigger}: ICE gathering timer cleared`);
+        assert.equal(removedListeners, 1, `${trigger}: icegatheringstatechange listener removed`);
+        await p;
+    }
+
+    // 2. F2b: onSendersDropped.add() inserting then throwing cleans up the listener in waitForIceGathering,
+    //    _replaceTrack, and _applyVideoSenderMaxFramerate (even when console.warn also throws).
+    {
+        const set = new Set();
+        const scheduled = [];
+        let addCalls = 0;
+        let warnCalls = 0;
+        const ctx = loadScript("live-media-manager.js", ["G3RtcWebRtcManager"], {
+            setTimeout(fn) {
+                scheduled.push(fn);
+                return scheduled.length;
+            },
+            clearTimeout() {},
+            console: {
+                log() {},
+                warn() {
+                    warnCalls++;
+                    throw new Error("warn boom");
+                },
+                error() {},
+            },
+        });
+        const mgr = new ctx.G3RtcWebRtcManager();
+        mgr.pc = {
+            iceGatheringState: "gathering",
+            addEventListener() {},
+            removeEventListener() {},
+            close() {},
+        };
+        mgr.onSendersDropped = {
+            add(fn) {
+                addCalls++;
+                set.add(fn);
+                throw new Error("post-insert throw");
+            },
+            delete(fn) {
+                return set.delete(fn);
+            },
+            clear() {
+                set.clear();
+            },
+        };
+
+        const pIce = mgr.waitForIceGathering(3000);
+        assert.equal(set.size, 1, "waitForIceGathering: finish inserted before throw");
+        scheduled[0]();
+        await pIce;
+        assert.equal(set.size, 0, "waitForIceGathering: finish removed from onSendersDropped on resolve");
+
+        await mgr._replaceTrack({ replaceTrack: async () => {} }, null);
+        assert.equal(set.size, 0, "_replaceTrack: markDropped removed after add() inserted then threw");
+
+        await mgr._applyVideoSenderMaxFramerate(
+            { getParameters: () => ({ encodings: [{}] }), setParameters: async () => {} },
+            1
+        );
+        assert.equal(set.size, 0, "_applyVideoSenderMaxFramerate: markDropped removed after add() inserted then threw");
+        assert.equal(addCalls, 3, "all three methods invoked onSendersDropped.add()");
+        assert.ok(warnCalls >= 2, "throwing console.warn was tolerated in waitForIceGathering and _replaceTrack");
+    }
+
+    // 3. F2c: throwing console.warn inside finish() and setup catches still removes listeners and resolves.
+    {
+        for (const mode of ["finish-delete-warn", "finish-remove-warn", "setup-add-listener", "setup-timeout"]) {
+            let removedListeners = 0;
+            let finishFn = null;
+            let warnCalls = 0;
+            const ctx = loadScript("live-media-manager.js", ["G3RtcWebRtcManager"], {
+                setTimeout(fn) {
+                    if (mode === "setup-timeout") {
+                        throw new Error("setTimeout boom");
+                    }
+                    finishFn = fn;
+                    return 1;
+                },
+                clearTimeout() {},
+                console: {
+                    log() {},
+                    warn() {
+                        warnCalls++;
+                        throw new Error("warn boom");
+                    },
+                    error() {},
+                },
+            });
+            const mgr = new ctx.G3RtcWebRtcManager();
+            mgr.pc = {
+                iceGatheringState: "gathering",
+                addEventListener() {
+                    if (mode === "setup-add-listener") {
+                        throw new Error("addEventListener boom");
+                    }
+                },
+                removeEventListener() {
+                    removedListeners++;
+                    if (mode === "finish-remove-warn") {
+                        throw new Error("removeEventListener boom");
+                    }
+                },
+                close() {},
+            };
+            mgr.onSendersDropped = {
+                add() {},
+                delete() {
+                    if (mode === "finish-delete-warn") {
+                        throw new Error("delete boom");
+                    }
+                },
+                clear() {},
+            };
+
+            let resolved = false;
+            const p = mgr.waitForIceGathering(3000).then(() => {
+                resolved = true;
+            });
+            if (finishFn) {
+                assert.doesNotThrow(() => finishFn(), `${mode}: finish() must not throw when console.warn throws`);
+            }
+            await tick();
+            await p;
+            assert.equal(warnCalls, 1, `${mode}: console.warn was invoked`);
+            assert.equal(resolved, true, `${mode}: waitForIceGathering Promise resolved`);
+            if (mode !== "setup-add-listener") {
+                assert.equal(removedListeners, 1, `${mode}: removeEventListener ran`);
+            }
+        }
+    }
+});
+
+test("LiveVideoOutputManager.appendNextChunk() refreshes queuedBytes across re-entrant playVideoChunk() during QuotaExceededError recovery", () => {
+    // 1. Re-entrant playVideoChunk() inside console.error on the drop path (plain data queuedBytes).
+    {
+        let mgr;
+        let errorCalls = 0;
+        const ctx = loadScript("live-media-manager.js", ["LiveVideoOutputManager"], {
+            atob,
+            console: {
+                log() {},
+                warn() {},
+                error(msg) {
+                    if (String(msg).includes("Video buffer full")) {
+                        errorCalls++;
+                        mgr.playVideoChunk(Buffer.alloc(500).toString("base64"), "video/mp4");
+                    }
+                },
+            },
+            document: { getElementById: () => null },
+        });
+        mgr = new ctx.LiveVideoOutputManager();
+        mgr.mediaSource = { readyState: "open" };
+        mgr.sourceBuffer = {
+            updating: false,
+            buffered: { length: 0 },
+            appendBuffer() {
+                const err = new Error("quota");
+                err.name = "QuotaExceededError";
+                throw err;
+            },
+        };
+        mgr.trimBuffer = () => false;
+        mgr.dropStaleBuffer = () => false;
+        mgr.chunkQueue = [new ArrayBuffer(100)];
+        mgr.queuedBytes = 100;
+
+        mgr.appendNextChunk(mgr.sourceBuffer, mgr.chunkQueue, mgr.queuedBytes);
+        assert.equal(errorCalls, 1, "drop path logged buffer full once");
+        assert.equal(mgr.chunkQueue.length, 1, "re-entrant chunk stayed queued");
+        assert.equal(mgr.chunkQueue[0].byteLength, 500);
+        assert.equal(mgr.queuedBytes, 500, "queuedBytes preserved re-entrant 500-byte chunk");
+    }
+
+    // 2. Re-entrant playVideoChunk() inside appendBuffer() before restore + chunkBytes (trim succeeds).
+    {
+        let mgr;
+        let appendCalls = 0;
+        const ctx = loadScript("live-media-manager.js", ["LiveVideoOutputManager"], {
+            atob,
+            console: { log() {}, warn() {}, error() {} },
+            document: { getElementById: () => null },
+        });
+        mgr = new ctx.LiveVideoOutputManager();
+        mgr.mediaSource = { readyState: "open" };
+        mgr.sourceBuffer = {
+            updating: false,
+            buffered: { length: 0 },
+            appendBuffer() {
+                appendCalls++;
+                mgr.playVideoChunk(Buffer.alloc(500).toString("base64"), "video/mp4");
+                const err = new Error("quota");
+                err.name = "QuotaExceededError";
+                throw err;
+            },
+        };
+        mgr.trimBuffer = () => true;
+        mgr.chunkQueue = [new ArrayBuffer(100)];
+        mgr.queuedBytes = 100;
+
+        mgr.appendNextChunk(mgr.sourceBuffer, mgr.chunkQueue, mgr.queuedBytes);
+        assert.equal(appendCalls, 1, "appendBuffer ran once");
+        assert.equal(mgr.chunkQueue.length, 2, "original and re-entrant chunks both queued");
+        assert.equal(mgr.queuedBytes, 600, "queuedBytes accounted for both restored 100 B and re-entrant 500 B chunks");
+    }
+
+    // 3. Re-entrant playVideoChunk() inside console.error when queuedBytes is a custom getter/setter accessor.
+    {
+        let mgr;
+        let backingQueuedBytes = 100;
+        let errorCalls = 0;
+        const ctx = loadScript("live-media-manager.js", ["LiveVideoOutputManager"], {
+            atob,
+            console: {
+                log() {},
+                warn() {},
+                error(msg) {
+                    if (String(msg).includes("Video buffer full")) {
+                        errorCalls++;
+                        mgr.playVideoChunk(Buffer.alloc(500).toString("base64"), "video/mp4");
+                    }
+                },
+            },
+            document: { getElementById: () => null },
+        });
+        mgr = new ctx.LiveVideoOutputManager();
+        Object.defineProperty(mgr, "queuedBytes", {
+            configurable: true,
+            get() {
+                return backingQueuedBytes;
+            },
+            set(v) {
+                backingQueuedBytes = v;
+            },
+        });
+        mgr.mediaSource = { readyState: "open" };
+        mgr.sourceBuffer = {
+            updating: false,
+            buffered: { length: 0 },
+            appendBuffer() {
+                const err = new Error("quota");
+                err.name = "QuotaExceededError";
+                throw err;
+            },
+        };
+        mgr.trimBuffer = () => false;
+        mgr.dropStaleBuffer = () => false;
+        mgr.chunkQueue = [new ArrayBuffer(100)];
+
+        mgr.appendNextChunk(mgr.sourceBuffer, mgr.chunkQueue, 100);
+        assert.equal(errorCalls, 1, "accessor path logged buffer full once");
+        assert.equal(mgr.chunkQueue.length, 1);
+        assert.equal(backingQueuedBytes, 500, "accessor queuedBytes refreshed via version tracking");
+    }
+});
