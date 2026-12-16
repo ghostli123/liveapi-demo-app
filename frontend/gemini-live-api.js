@@ -5876,14 +5876,15 @@ class GeminiLiveAPI {
             };
 
             webSocket.onmessage = (event) => {
-                if (
-                    isSetupSuperseded() ||
-                    readErrorProp(this, "webSocket") !== webSocket ||
-                    isSetupSuperseded()
-                ) {
-                    return; // Superseded by disconnect() or resume().
-                }
-                invokeApiCallbackIf(this, "onReceiveMessage", () => !isSetupSuperseded(), event);
+                invokeApiCallbackIf(
+                    this,
+                    "onReceiveMessage",
+                    () =>
+                        !isSetupSuperseded() &&
+                        readErrorProp(this, "webSocket") === webSocket &&
+                        !isSetupSuperseded(),
+                    event
+                );
             };
 
             // Override send to track outbound bandwidth
@@ -5895,23 +5896,23 @@ class GeminiLiveAPI {
                     isSetupSuperseded() ||
                     getApiCounter(bandwidthStopCounts, this) !== bandwidthStopBefore ||
                     getApiCounter(bandwidthArmCounts, this) !== bandwidthArmBefore;
+                const isSendBandwidthOwned = () =>
+                    !isSendBandwidthSuperseded() &&
+                    readErrorProp(this, "webSocket") === webSocket &&
+                    !isSendBandwidthSuperseded();
                 originalSend(data);
                 try {
-                    if (
-                        isSendBandwidthSuperseded() ||
-                        this.webSocket !== webSocket ||
-                        isSendBandwidthSuperseded()
-                    ) {
+                    if (!isSendBandwidthOwned()) {
                         return;
                     }
                     const calculateByteSize = this.calculateByteSize;
-                    if (isSendBandwidthSuperseded() || typeof calculateByteSize !== "function") {
+                    if (!isSendBandwidthOwned() || typeof calculateByteSize !== "function") {
                         return;
                     }
                     const byteSize = calculateByteSize.call(this, data);
-                    if (isSendBandwidthSuperseded()) return;
+                    if (!isSendBandwidthOwned()) return;
                     const prevBytesOut = this.bytesOut;
-                    if (isSendBandwidthSuperseded()) return;
+                    if (!isSendBandwidthOwned()) return;
                     this.bytesOut = prevBytesOut + byteSize;
                 } catch {
                     // Best-effort bandwidth accounting; the frame was already transmitted.

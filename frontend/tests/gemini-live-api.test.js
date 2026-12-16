@@ -33861,3 +33861,217 @@ test("webSocket.onclose guards pre-log/getter ownership and fetchJson() checks a
         }
     }
 });
+
+test("setupWebSocketToService() webSocket.onmessage and webSocket.send guard direct this.webSocket swaps and throwing getters", async () => {
+    const makeEnv = () => {
+        const sockets = [];
+        const consoleErrors = [];
+        class FakeWebSocket {
+            constructor(url) {
+                this.url = url;
+                this.readyState = FakeWebSocket.OPEN;
+                this.sent = [];
+                sockets.push(this);
+            }
+            send(data) {
+                this.sent.push(data);
+            }
+            close() {
+                this.readyState = FakeWebSocket.CLOSED;
+            }
+        }
+        FakeWebSocket.CONNECTING = 0;
+        FakeWebSocket.OPEN = 1;
+        FakeWebSocket.CLOSED = 3;
+        const ctx = loadScript("gemini-live-api.js", ["GeminiLiveAPI"], {
+            WebSocket: FakeWebSocket,
+            console: {
+                log() {},
+                warn() {},
+                error(...args) {
+                    consoleErrors.push(args);
+                },
+            },
+            setTimeout: () => 1,
+            clearTimeout() {},
+            setInterval: () => 2,
+            clearInterval() {},
+            performance: { now: () => 1000 },
+        });
+        return { ctx, sockets, consoleErrors, FakeWebSocket };
+    };
+
+    // 1. webSocket.onmessage: direct this.webSocket swap or throwing getter inside onReceiveMessage
+    //    getter or async callback suppresses stale invocation and stale error logs.
+    for (const mode of ["getter-swap", "getter-swap-throw", "getter-throwing-ws", "async-swap-reject", "owned"]) {
+        const { ctx, sockets, consoleErrors, FakeWebSocket } = makeEnv();
+        const api = new ctx.GeminiLiveAPI("ws://x/ws", "/api/control", "/api/post_endpoint");
+        api.sessionId = `s-msg-${mode}`;
+        api.transportMode = "webrtc";
+        api.setupWebSocketToService();
+        const firstWs = sockets[0];
+        const replacementWs = new FakeWebSocket("ws://replacement/ws");
+        let getterReads = 0;
+        let invoked = 0;
+        let unhandled = 0;
+        const onUnhandled = () => {
+            unhandled++;
+        };
+        process.on("unhandledRejection", onUnhandled);
+        try {
+            if (mode === "async-swap-reject") {
+                api.onReceiveMessage = () => {
+                    invoked++;
+                    return Promise.resolve().then(() => {
+                        api.webSocket = replacementWs;
+                        throw new Error("stale async boom");
+                    });
+                };
+            } else {
+                Object.defineProperty(api, "onReceiveMessage", {
+                    configurable: true,
+                    get() {
+                        getterReads++;
+                        if (mode === "getter-swap") {
+                            api.webSocket = replacementWs;
+                        } else if (mode === "getter-swap-throw") {
+                            api.webSocket = replacementWs;
+                            throw new Error("stale getter boom");
+                        } else if (mode === "getter-throwing-ws") {
+                            Object.defineProperty(api, "webSocket", {
+                                configurable: true,
+                                get() {
+                                    throw new Error("ws getter boom");
+                                },
+                            });
+                        }
+                        return () => {
+                            invoked++;
+                        };
+                    },
+                });
+            }
+            assert.doesNotThrow(() => firstWs.onmessage({ data: "{}" }), `${mode}: onmessage does not throw`);
+            await new Promise((r) => setImmediate(r));
+            await new Promise((r) => setImmediate(r));
+            assert.equal(unhandled, 0, `${mode}: no unhandled rejections`);
+            if (mode === "owned") {
+                assert.equal(getterReads, 1, "owned: read onReceiveMessage once");
+                assert.equal(invoked, 1, "owned: invoked onReceiveMessage");
+                assert.equal(consoleErrors.length, 0, "owned: no errors logged");
+            } else if (mode === "async-swap-reject") {
+                assert.equal(invoked, 1, "async-swap-reject: callback ran once");
+                assert.equal(consoleErrors.length, 0, "async-swap-reject: stale rejection log suppressed");
+                assert.equal(api.webSocket, replacementWs, "async-swap-reject: replacement ws preserved");
+            } else {
+                assert.equal(getterReads, 1, `${mode}: read onReceiveMessage getter once`);
+                assert.equal(invoked, 0, `${mode}: stale callback not invoked`);
+                assert.equal(consoleErrors.length, 0, `${mode}: no stale error logged`);
+                if (mode !== "getter-throwing-ws") {
+                    assert.equal(api.webSocket, replacementWs, `${mode}: replacement ws preserved`);
+                }
+            }
+        } finally {
+            process.off("unhandledRejection", onUnhandled);
+        }
+    }
+
+    // 2. webSocket.send: direct this.webSocket swap or throwing getter inside calculateByteSize
+    //    getter/call or bytesOut getter never adds stale bytes to the replacement session.
+    for (const mode of ["calcGetter-swap", "calcCall-swap", "bytesOutGetter-swap", "calcCall-throwing-ws", "owned"]) {
+        const { ctx, sockets, FakeWebSocket } = makeEnv();
+        const api = new ctx.GeminiLiveAPI("ws://x/ws", "/api/control", "/api/post_endpoint");
+        api.sessionId = `s-send-${mode}`;
+        api.transportMode = "websocket";
+        api.setupWebSocketToService();
+        const firstWs = sockets[0];
+        const replacementWs = new FakeWebSocket("ws://replacement/ws");
+        api.bytesOut = 0;
+        let calcCalled = 0;
+        let bytesOutReads = 0;
+        let bytesOutWrites = 0;
+        if (mode === "calcGetter-swap") {
+            Object.defineProperty(api, "calculateByteSize", {
+                configurable: true,
+                get() {
+                    api.webSocket = replacementWs;
+                    api.bytesOut = 0;
+                    return () => {
+                        calcCalled++;
+                        return 42;
+                    };
+                },
+            });
+        } else if (mode === "calcCall-swap") {
+            let stored = 0;
+            Object.defineProperty(api, "bytesOut", {
+                configurable: true,
+                get() {
+                    bytesOutReads++;
+                    return stored;
+                },
+                set(v) {
+                    bytesOutWrites++;
+                    stored = v;
+                },
+            });
+            api.calculateByteSize = () => {
+                calcCalled++;
+                api.webSocket = replacementWs;
+                return 42;
+            };
+        } else if (mode === "bytesOutGetter-swap") {
+            let stored = 0;
+            api.calculateByteSize = () => {
+                calcCalled++;
+                return 42;
+            };
+            Object.defineProperty(api, "bytesOut", {
+                configurable: true,
+                get() {
+                    bytesOutReads++;
+                    api.webSocket = replacementWs;
+                    return stored;
+                },
+                set(v) {
+                    bytesOutWrites++;
+                    stored = v;
+                },
+            });
+        } else if (mode === "calcCall-throwing-ws") {
+            api.calculateByteSize = () => {
+                calcCalled++;
+                Object.defineProperty(api, "webSocket", {
+                    configurable: true,
+                    get() {
+                        throw new Error("ws getter boom");
+                    },
+                });
+                return 42;
+            };
+        }
+        assert.doesNotThrow(() => firstWs.send("hello"), `${mode}: send does not throw`);
+        assert.deepEqual(firstWs.sent, ["hello"], `${mode}: frame still transmitted`);
+        if (mode === "owned") {
+            assert.equal(api.bytesOut, 5, "owned: bytesOut updated");
+        } else {
+            if (mode === "calcCall-swap") {
+                assert.equal(bytesOutReads, 0, "calcCall-swap: skipped bytesOut getter read");
+                assert.equal(bytesOutWrites, 0, "calcCall-swap: skipped bytesOut write");
+            }
+            if (mode === "bytesOutGetter-swap") {
+                assert.equal(bytesOutReads, 1, "bytesOutGetter-swap: read bytesOut once");
+                assert.equal(bytesOutWrites, 0, "bytesOutGetter-swap: skipped bytesOut write");
+            }
+            assert.equal(api.bytesOut, 0, `${mode}: stale bytesOut not written`);
+            if (mode === "calcGetter-swap") {
+                assert.equal(calcCalled, 0, "calcGetter-swap: skipped calculateByteSize call");
+            } else {
+                assert.equal(calcCalled, 1, `${mode}: calculateByteSize ran once`);
+            }
+            if (mode !== "calcCall-throwing-ws") {
+                assert.equal(api.webSocket, replacementWs, `${mode}: replacement ws preserved`);
+            }
+        }
+    }
+});

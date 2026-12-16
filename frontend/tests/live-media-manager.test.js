@@ -62208,3 +62208,353 @@ test("LiveAudioOutputManager.playAudioChunk() guards chained.catch supersession 
         assert.deepEqual(cleared, [], "stale fallback did not clear newly armed interval 999");
     }
 });
+
+test("G3RtcWebRtcManager.completeSession() guards throwing this.pc getters and teardown pc swaps", async () => {
+    const installThrowingPc = (mgr) => {
+        Object.defineProperty(mgr, "pc", {
+            configurable: true,
+            get() {
+                throw new Error("pc getter boom");
+            },
+        });
+    };
+
+    // 1. Turning this.pc into a throwing getter at any post-entry checkpoint resolves cleanly
+    //    without rejecting uncaught, and stops any stats interval already started for pc1.
+    for (const site of [
+        "setRemoteDescription-getter",
+        "after-setRemoteDescription",
+        "after-remoteStream",
+        "after-removeAttribute",
+        "after-srcObject",
+        "after-play",
+        "after-connectionState",
+        "after-clearConnectTimer",
+        "after-startStatsPolling-getter",
+        "after-startStatsPolling-call",
+        "after-hasConnected",
+    ]) {
+        const clearedIntervals = [];
+        let nextIntervalId = 10;
+        let timeoutArms = 0;
+        let triggered = false;
+        let mgr;
+        const videoEl = {
+            get removeAttribute() {
+                return () => {
+                    if (site === "after-removeAttribute" && !triggered) {
+                        triggered = true;
+                        installThrowingPc(mgr);
+                    }
+                };
+            },
+            set srcObject(_v) {
+                if (site === "after-srcObject" && !triggered) {
+                    triggered = true;
+                    installThrowingPc(mgr);
+                }
+            },
+            play() {
+                if (site === "after-play" && !triggered) {
+                    triggered = true;
+                    installThrowingPc(mgr);
+                }
+                return Promise.resolve();
+            },
+        };
+        const ctx = loadScript("live-media-manager.js", ["G3RtcWebRtcManager"], {
+            document: { getElementById: (id) => (id === "video_player" ? videoEl : null) },
+            console: { log() {}, warn() {}, error() {} },
+            setTimeout() {
+                timeoutArms++;
+                return 1;
+            },
+            clearTimeout() {},
+            setInterval() {
+                return ++nextIntervalId;
+            },
+            clearInterval(id) {
+                clearedIntervals.push(id);
+            },
+            performance: { now: () => 1000 },
+        });
+        mgr = new ctx.G3RtcWebRtcManager(null);
+        const pc1 = {
+            get setRemoteDescription() {
+                if (site === "setRemoteDescription-getter" && !triggered) {
+                    triggered = true;
+                    installThrowingPc(mgr);
+                }
+                return async () => {
+                    if (site === "after-setRemoteDescription" && !triggered) {
+                        triggered = true;
+                        installThrowingPc(mgr);
+                    }
+                };
+            },
+            get connectionState() {
+                if (site === "after-connectionState" && !triggered) {
+                    triggered = true;
+                    installThrowingPc(mgr);
+                }
+                return "connecting";
+            },
+            getStats: async () => new Map(),
+            close() {},
+        };
+        mgr.pc = pc1;
+        if (site === "after-remoteStream") {
+            Object.defineProperty(mgr, "remoteStream", {
+                configurable: true,
+                get() {
+                    if (!triggered) {
+                        triggered = true;
+                        installThrowingPc(mgr);
+                    }
+                    return { id: "r1" };
+                },
+            });
+        } else {
+            mgr.remoteStream = { id: "r1" };
+        }
+        if (site === "after-clearConnectTimer") {
+            const origClear = ctx.G3RtcWebRtcManager.prototype.clearConnectTimer;
+            mgr.clearConnectTimer = function () {
+                const res = origClear.call(this);
+                if (!triggered) {
+                    triggered = true;
+                    installThrowingPc(mgr);
+                }
+                return res;
+            };
+        }
+        if (site === "after-startStatsPolling-getter") {
+            const origStart = ctx.G3RtcWebRtcManager.prototype.startStatsPolling;
+            Object.defineProperty(mgr, "startStatsPolling", {
+                configurable: true,
+                get() {
+                    if (!triggered) {
+                        triggered = true;
+                        installThrowingPc(mgr);
+                    }
+                    return origStart;
+                },
+            });
+        }
+        if (site === "after-startStatsPolling-call") {
+            const origStart = ctx.G3RtcWebRtcManager.prototype.startStatsPolling;
+            mgr.startStatsPolling = function () {
+                const res = origStart.call(this);
+                if (!triggered) {
+                    triggered = true;
+                    installThrowingPc(mgr);
+                }
+                return res;
+            };
+        }
+        if (site === "after-hasConnected") {
+            Object.defineProperty(mgr, "hasConnected", {
+                configurable: true,
+                get() {
+                    if (!triggered) {
+                        triggered = true;
+                        installThrowingPc(mgr);
+                    }
+                    return false;
+                },
+            });
+        }
+
+        await assert.doesNotReject(() => mgr.completeSession("v=0\r\n"), `${site}: resolves cleanly`);
+        assert.equal(triggered, true, `${site}: throwing pc getter was installed`);
+        assert.equal(timeoutArms, 0, `${site}: no connect timer armed`);
+        if (site === "after-startStatsPolling-call" || site === "after-hasConnected") {
+            assert.deepEqual(clearedIntervals, [11], `${site}: owned stats polling stopped`);
+        } else {
+            assert.deepEqual(clearedIntervals, [], `${site}: stats polling never started`);
+        }
+    }
+
+    // 2. stopOwnedStatsPolling() and clearOwnedConnectTimer() abort when their getter swaps
+    //    this.pc (or installs a throwing this.pc getter, or throws after swapping) and when a
+    //    this.pc getter re-entrantly restarts stats/timers; owned failed sessions still clean up.
+    for (const mode of [
+        "stopStats-getter-swap",
+        "stopStats-getter-swap-throw",
+        "clearTimer-getter-swap-failed",
+        "clearTimer-getter-swap-connecting",
+        "connState-throw-swap",
+        "pc-getter-reentrant-stats",
+        "owned-failed",
+    ]) {
+        const clearedIntervals = [];
+        const clearedTimeouts = [];
+        let staleStopCalls = 0;
+        let staleClearCalls = 0;
+        let startStatsCalls = 0;
+        let nextIntervalId = 50;
+        const ctx = loadScript("live-media-manager.js", ["G3RtcWebRtcManager"], {
+            document: { getElementById: () => null },
+            console: { log() {}, warn() {}, error() {} },
+            setTimeout: () => 99,
+            clearTimeout(id) {
+                clearedTimeouts.push(id);
+            },
+            setInterval() {
+                return ++nextIntervalId;
+            },
+            clearInterval(id) {
+                clearedIntervals.push(id);
+            },
+            performance: { now: () => 1000 },
+        });
+        const mgr = new ctx.G3RtcWebRtcManager(null);
+        const pc1 = {
+            setRemoteDescription: async () => {},
+            get connectionState() {
+                if (mode === "connState-throw-swap") {
+                    throw new Error("connState boom");
+                }
+                return mode === "clearTimer-getter-swap-connecting" ? "connecting" : "failed";
+            },
+            getStats: async () => new Map(),
+            close() {},
+        };
+        const pc2 = {
+            setRemoteDescription: async () => {},
+            connectionState: "connected",
+            getStats: async () => new Map(),
+            close() {},
+        };
+        mgr.pc = pc1;
+        mgr.statsInterval = 701;
+        mgr.connectTimer = 801;
+        let getterTriggered = false;
+
+        if (mode === "stopStats-getter-swap" || mode === "stopStats-getter-swap-throw") {
+            Object.defineProperty(mgr, "stopStatsPolling", {
+                configurable: true,
+                get() {
+                    getterTriggered = true;
+                    mgr.pc = pc2;
+                    if (mode === "stopStats-getter-swap-throw") {
+                        throw new Error("stopStats getter boom");
+                    }
+                    return () => {
+                        staleStopCalls++;
+                        mgr.statsInterval = null;
+                    };
+                },
+            });
+        } else if (mode === "clearTimer-getter-swap-failed" || mode === "clearTimer-getter-swap-connecting") {
+            Object.defineProperty(mgr, "clearConnectTimer", {
+                configurable: true,
+                get() {
+                    getterTriggered = true;
+                    mgr.pc = pc2;
+                    return () => {
+                        staleClearCalls++;
+                        mgr.connectTimer = null;
+                    };
+                },
+            });
+            mgr.startStatsPolling = () => {
+                startStatsCalls++;
+            };
+        } else if (mode === "connState-throw-swap") {
+            Object.defineProperty(mgr, "stopStatsPolling", {
+                configurable: true,
+                get() {
+                    getterTriggered = true;
+                    mgr.pc = pc2;
+                    return () => {
+                        staleStopCalls++;
+                    };
+                },
+            });
+            Object.defineProperty(mgr, "clearConnectTimer", {
+                configurable: true,
+                get() {
+                    return () => {
+                        staleClearCalls++;
+                    };
+                },
+            });
+        } else if (mode === "pc-getter-reentrant-stats") {
+            let stopGetterRead = false;
+            let inStartStats = false;
+            const origStop = ctx.G3RtcWebRtcManager.prototype.stopStatsPolling;
+            Object.defineProperty(mgr, "stopStatsPolling", {
+                configurable: true,
+                get() {
+                    stopGetterRead = true;
+                    return () => {
+                        if (!inStartStats) {
+                            staleStopCalls++;
+                        }
+                        origStop.call(mgr);
+                    };
+                },
+            });
+            let backingPc = pc1;
+            Object.defineProperty(mgr, "pc", {
+                configurable: true,
+                get() {
+                    if (stopGetterRead && !getterTriggered) {
+                        getterTriggered = true;
+                        inStartStats = true;
+                        mgr.startStatsPolling();
+                        inStartStats = false;
+                    }
+                    return backingPc;
+                },
+                set(v) {
+                    backingPc = v;
+                },
+            });
+        }
+
+        await mgr.completeSession("v=0\r\n");
+
+        if (mode === "owned-failed") {
+            assert.deepEqual(clearedIntervals, [701], "owned-failed: cleared statsInterval");
+            assert.deepEqual(clearedTimeouts, [801], "owned-failed: cleared connectTimer");
+            assert.equal(mgr.statsInterval, null, "owned-failed: statsInterval nulled");
+            assert.equal(mgr.connectTimer, null, "owned-failed: connectTimer nulled");
+        } else if (mode === "stopStats-getter-swap" || mode === "stopStats-getter-swap-throw") {
+            assert.equal(getterTriggered, true, `${mode}: getter ran`);
+            assert.equal(staleStopCalls, 0, `${mode}: stale stopStatsPolling skipped`);
+            assert.deepEqual(clearedIntervals, [], `${mode}: prototype stopStatsPolling not invoked`);
+            assert.equal(mgr.statsInterval, 701, `${mode}: replacement statsInterval preserved`);
+            assert.deepEqual(clearedTimeouts, [], `${mode}: replacement connectTimer preserved`);
+            assert.equal(mgr.connectTimer, 801, `${mode}: replacement connectTimer untouched`);
+            assert.equal(mgr.pc, pc2, `${mode}: replacement pc preserved`);
+        } else if (mode === "clearTimer-getter-swap-failed") {
+            assert.equal(getterTriggered, true, `${mode}: getter ran`);
+            assert.deepEqual(clearedIntervals, [701], `${mode}: owned statsInterval cleared before swap`);
+            assert.equal(staleClearCalls, 0, `${mode}: stale clearConnectTimer skipped`);
+            assert.deepEqual(clearedTimeouts, [], `${mode}: prototype clearConnectTimer not invoked`);
+            assert.equal(mgr.connectTimer, 801, `${mode}: replacement connectTimer preserved`);
+            assert.equal(mgr.pc, pc2, `${mode}: replacement pc preserved`);
+        } else if (mode === "clearTimer-getter-swap-connecting") {
+            assert.equal(getterTriggered, true, `${mode}: getter ran`);
+            assert.equal(staleClearCalls, 0, `${mode}: stale clearConnectTimer skipped`);
+            assert.deepEqual(clearedTimeouts, [], `${mode}: prototype clearConnectTimer not invoked`);
+            assert.equal(mgr.connectTimer, 801, `${mode}: replacement connectTimer preserved`);
+            assert.equal(startStatsCalls, 0, `${mode}: skipped startStatsPolling after swap`);
+            assert.equal(mgr.pc, pc2, `${mode}: replacement pc preserved`);
+        } else if (mode === "connState-throw-swap") {
+            assert.equal(getterTriggered, true, `${mode}: getter ran`);
+            assert.equal(staleStopCalls, 0, `${mode}: stale stopStatsPolling skipped`);
+            assert.equal(staleClearCalls, 0, `${mode}: stale clearConnectTimer skipped`);
+            assert.deepEqual(clearedIntervals, [], `${mode}: replacement stats preserved`);
+            assert.deepEqual(clearedTimeouts, [], `${mode}: replacement connectTimer preserved`);
+            assert.equal(mgr.pc, pc2, `${mode}: replacement pc preserved`);
+        } else if (mode === "pc-getter-reentrant-stats") {
+            assert.equal(getterTriggered, true, `${mode}: pc getter re-entrantly started stats`);
+            assert.equal(staleStopCalls, 0, `${mode}: stale stopStatsPolling skipped after re-entrant start`);
+            assert.equal(mgr.statsInterval, 51, `${mode}: newly started statsInterval preserved`);
+            assert.deepEqual(clearedIntervals, [701], `${mode}: only prior statsInterval cleared by startStatsPolling`);
+        }
+    }
+});

@@ -9356,17 +9356,19 @@ class G3RtcWebRtcManager {
         const isSessionOwned = () =>
             (g3RtcCloseCounts.get(this) || 0) === closeCount &&
             (g3RtcInitiateCounts.get(this) || 0) === initiateCount;
+        const isSessionStillOwned = () =>
+            isSessionOwned() && readTeardownField(() => this.pc) === pc && isSessionOwned();
         const setRemoteDescription = /** @type {(desc: RTCSessionDescriptionInit) => Promise<void>} */ (
             pc.setRemoteDescription
         );
-        if (!isSessionOwned() || this.pc !== pc || !isSessionOwned()) return;
+        if (!isSessionStillOwned()) return;
         await setRemoteDescription.call(pc, {
             type: "answer",
             sdp: G3RtcWebRtcManager.fixAnswerSdp(answerSdp),
         });
         // close() (e.g. Disconnect) or a newer session ran meanwhile; don't
         // start polling or a connect timer for a connection that's gone.
-        if (!isSessionOwned() || this.pc !== pc || !isSessionOwned()) return;
+        if (!isSessionStillOwned()) return;
 
         /** @type {HTMLVideoElement | null} */
         let videoEl = null;
@@ -9374,116 +9376,118 @@ class G3RtcWebRtcManager {
             videoEl =
                 this.videoPlayerElement ||
                 /** @type {HTMLVideoElement | null} */ (
-                    G3RtcWebRtcManager._getElementById(
-                        "video_player",
-                        () => isSessionOwned() && readTeardownField(() => this.pc) === pc && isSessionOwned()
-                    )
+                    G3RtcWebRtcManager._getElementById("video_player", isSessionStillOwned)
                 );
         } catch (error) {
-            if (!isSessionOwned() || readTeardownField(() => this.pc) !== pc || !isSessionOwned()) return;
+            if (!isSessionStillOwned()) return;
             console.warn("[WebRTC] Error looking up video_player:", error);
         }
         /** @type {MediaStream | null} */
         let remoteStream = null;
-        if (videoEl && isSessionOwned() && readTeardownField(() => this.pc) === pc && isSessionOwned()) {
+        if (videoEl && isSessionStillOwned()) {
             try {
                 remoteStream = this.remoteStream;
             } catch (error) {
-                if (!isSessionOwned() || readTeardownField(() => this.pc) !== pc || !isSessionOwned()) return;
+                if (!isSessionStillOwned()) return;
                 console.warn("[WebRTC] Error reading remoteStream:", error);
             }
         }
-        if (!isSessionOwned() || this.pc !== pc || !isSessionOwned()) return;
+        if (!isSessionStillOwned()) return;
         if (videoEl && remoteStream) {
             try {
                 // Not `src = ""`, which makes Firefox try to load the page as media.
                 const removeAttribute = videoEl.removeAttribute;
-                if (!isSessionOwned() || readTeardownField(() => this.pc) !== pc || !isSessionOwned()) {
+                if (!isSessionStillOwned()) {
                     return;
                 }
                 if (typeof removeAttribute === "function") {
                     removeAttribute.call(videoEl, "src");
                 }
             } catch (error) {
-                if (!isSessionOwned() || readTeardownField(() => this.pc) !== pc || !isSessionOwned()) return;
+                if (!isSessionStillOwned()) return;
                 console.warn("[WebRTC] Error removing video src attribute:", error);
             }
-            if (!isSessionOwned() || this.pc !== pc || !isSessionOwned()) return;
+            if (!isSessionStillOwned()) return;
             let attachedStream = false;
             try {
                 videoEl.srcObject = remoteStream;
                 attachedStream = true;
             } catch (error) {
-                if (!isSessionOwned() || readTeardownField(() => this.pc) !== pc || !isSessionOwned()) return;
+                if (!isSessionStillOwned()) return;
                 console.warn("[WebRTC] Error setting video srcObject:", error);
             }
-            if (!isSessionOwned() || this.pc !== pc || !isSessionOwned()) return;
+            if (!isSessionStillOwned()) return;
             if (attachedStream) {
                 // Leave `muted` alone: Connect unmutes in its click (script.js),
                 // and a resume renegotiates, so unmuting here would undo a mute
                 // the user set from the player's controls.
-                const isPlayStillOwned = () =>
-                    isSessionOwned() && readTeardownField(() => this.pc) === pc && isSessionOwned();
                 playVideoElement(
                     videoEl,
                     (err) => {
-                        if (!isPlayStillOwned()) {
+                        if (!isSessionStillOwned()) {
                             return;
                         }
                         console.warn("[WebRTC] Auto-play warning on video_player:", err);
-                        if (!isPlayStillOwned()) {
+                        if (!isSessionStillOwned()) {
                             return;
                         }
-                        if (mediaErrorName(err) === "NotAllowedError" && isPlayStillOwned()) {
-                            invokeMediaCallbackIf(this, "onAutoplayBlocked", isPlayStillOwned);
+                        if (mediaErrorName(err) === "NotAllowedError" && isSessionStillOwned()) {
+                            invokeMediaCallbackIf(this, "onAutoplayBlocked", isSessionStillOwned);
                         }
                     },
-                    isPlayStillOwned
+                    isSessionStillOwned
                 );
                 // A synchronous videoEl.play() throw can invoke onAutoplayBlocked
                 // synchronously, which may close() or replace this session.
-                if (!isSessionOwned() || this.pc !== pc || !isSessionOwned()) return;
+                if (!isSessionStillOwned()) return;
             }
         }
         const stopOwnedStatsPolling = () => {
             const statsStartCount = g3RtcStatsStartCounts.get(this) || 0;
             const statsStopCount = g3RtcStatsStopCounts.get(this) || 0;
+            const isStatsStillOwned = () =>
+                isSessionOwned() &&
+                (g3RtcStatsStartCounts.get(this) || 0) === statsStartCount &&
+                (g3RtcStatsStopCounts.get(this) || 0) === statsStopCount;
             return runWebRtcTeardownMethod(this, "stopStatsPolling", {
                 shouldRun: () =>
-                    isSessionOwned() &&
-                    (g3RtcStatsStartCounts.get(this) || 0) === statsStartCount &&
-                    (g3RtcStatsStopCounts.get(this) || 0) === statsStopCount,
+                    isStatsStillOwned() &&
+                    readTeardownField(() => this.pc) === pc &&
+                    isStatsStillOwned(),
             });
         };
         const clearOwnedConnectTimer = () => {
             const connectTimerArmCount = g3RtcConnectTimerArmCounts.get(this) || 0;
             const connectTimerClearCount = g3RtcConnectTimerClearCounts.get(this) || 0;
+            const isConnectTimerStillOwned = () =>
+                isSessionOwned() &&
+                (g3RtcConnectTimerArmCounts.get(this) || 0) === connectTimerArmCount &&
+                (g3RtcConnectTimerClearCounts.get(this) || 0) === connectTimerClearCount;
             return runWebRtcTeardownMethod(this, "clearConnectTimer", {
                 shouldRun: () =>
-                    isSessionOwned() &&
-                    (g3RtcConnectTimerArmCounts.get(this) || 0) === connectTimerArmCount &&
-                    (g3RtcConnectTimerClearCounts.get(this) || 0) === connectTimerClearCount,
+                    isConnectTimerStillOwned() &&
+                    readTeardownField(() => this.pc) === pc &&
+                    isConnectTimerStillOwned(),
             });
         };
         let connectionState;
         try {
             connectionState = pc.connectionState ?? null;
         } catch (error) {
-            const stillOwnedSession = () => isSessionOwned() && readTeardownField(() => this.pc) === pc && isSessionOwned();
-            if (!stillOwnedSession()) return;
+            if (!isSessionStillOwned()) return;
             console.warn("[WebRTC] Error reading connectionState:", error);
-            if (stillOwnedSession()) {
+            if (isSessionStillOwned()) {
                 stopOwnedStatsPolling();
             }
-            if (stillOwnedSession()) {
+            if (isSessionStillOwned()) {
                 clearOwnedConnectTimer();
             }
             return;
         }
-        if (!isSessionOwned() || this.pc !== pc || !isSessionOwned()) return;
+        if (!isSessionStillOwned()) return;
         if (connectionState === "failed" || connectionState === "closed") {
             stopOwnedStatsPolling();
-            if (isSessionOwned() && readTeardownField(() => this.pc) === pc && isSessionOwned()) {
+            if (isSessionStillOwned()) {
                 clearOwnedConnectTimer();
             }
             return;
@@ -9493,7 +9497,7 @@ class G3RtcWebRtcManager {
         // once connected (see onconnectionstatechange above), and skipped if
         // the connection already connected or ended during setRemoteDescription.
         clearOwnedConnectTimer();
-        if (!isSessionOwned() || this.pc !== pc || !isSessionOwned()) {
+        if (!isSessionStillOwned()) {
             return;
         }
         const statsStartCountBeforeStart = g3RtcStatsStartCounts.get(this) || 0;
@@ -9502,10 +9506,10 @@ class G3RtcWebRtcManager {
         try {
             startStatsPolling = this.startStatsPolling;
         } catch (error) {
-            if (!isSessionOwned() || readTeardownField(() => this.pc) !== pc || !isSessionOwned()) return;
+            if (!isSessionStillOwned()) return;
             console.warn("[WebRTC] Could not start stats polling:", error);
         }
-        if (!isSessionOwned() || this.pc !== pc || !isSessionOwned()) {
+        if (!isSessionStillOwned()) {
             return;
         }
         let statsPollingInvoked = false;
@@ -9515,7 +9519,7 @@ class G3RtcWebRtcManager {
                 startStatsPolling.call(this);
             }
         } catch (error) {
-            if (isSessionOwned() && readTeardownField(() => this.pc) === pc && isSessionOwned()) {
+            if (isSessionStillOwned()) {
                 console.warn("[WebRTC] Could not start stats polling:", error);
             }
         }
@@ -9539,7 +9543,7 @@ class G3RtcWebRtcManager {
         };
 
         try {
-            if (!isSessionOwned() || this.pc !== pc || !isSessionOwned()) {
+            if (!isSessionStillOwned()) {
                 if (shouldStopOwnedStats()) {
                     runWebRtcTeardownMethod(this, "stopStatsPolling", { shouldRun: shouldStopOwnedStats });
                 }
@@ -9550,7 +9554,7 @@ class G3RtcWebRtcManager {
             g3RtcConnectTimerArmCounts.set(this, armCount);
             if (connectionState !== "connected") {
                 const hasConnected = this.hasConnected;
-                if (!isSessionOwned() || this.pc !== pc || !isSessionOwned()) {
+                if (!isSessionStillOwned()) {
                     if (shouldStopOwnedStats()) {
                         runWebRtcTeardownMethod(this, "stopStatsPolling", { shouldRun: shouldStopOwnedStats });
                     }
