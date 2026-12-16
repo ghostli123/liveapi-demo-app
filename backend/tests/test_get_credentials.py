@@ -1,4 +1,5 @@
 import asyncio
+import concurrent.futures
 import datetime
 import json
 import os
@@ -1713,12 +1714,27 @@ class FetchAccessTokenTest(unittest.IsolatedAsyncioTestCase):
         self.addCleanup(get_credentials._recent_invalidations.clear)
         self.enterContext(mock.patch.object(get_credentials, "FETCH_TIMEOUT_S", 0.3))
         self.release = threading.Event()
-        self.addCleanup(self.release.set)
+        self._real_executor = get_credentials._EXECUTOR
+        self._executor = concurrent.futures.ThreadPoolExecutor(
+            max_workers=self._real_executor._max_workers,
+            thread_name_prefix="test-token",
+        )
+        self.enterContext(
+            mock.patch.object(get_credentials, "_EXECUTOR", self._executor)
+        )
+        self.addCleanup(self._drain_executor)
+
+    def _drain_executor(self):
+        self.release.set()
+        self._executor.shutdown(wait=True, cancel_futures=True)
 
     def use_source(self, fetch):
         self.enterContext(
             mock.patch.object(get_credentials, "_SOURCES", (("source", fetch),))
         )
+        # Join worker threads before unpatching _SOURCES so a late worker can't
+        # hold _lock into the next test or fall through to real sources.
+        self.addCleanup(self._drain_executor)
 
     def stuck(self):
         self.release.wait(10)
@@ -1739,6 +1755,9 @@ class FetchAccessTokenTest(unittest.IsolatedAsyncioTestCase):
             threads.append(threading.current_thread().name)
             return _token(60, "fetched")
 
+        self.enterContext(
+            mock.patch.object(get_credentials, "_EXECUTOR", self._real_executor)
+        )
         self.use_source(fetch)
         self.assertEqual((await get_credentials.fetch_access_token()).source, "fetched")
         self.assertEqual(len(threads), 1)

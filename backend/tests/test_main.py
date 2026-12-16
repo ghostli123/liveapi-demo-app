@@ -2810,6 +2810,14 @@ class ServerTest(unittest.IsolatedAsyncioTestCase):
 
     async def test_slot_frees_when_browser_leaves_during_token_fetch(self):
         fetching, release = threading.Event(), threading.Event()
+        token_executor = concurrent.futures.ThreadPoolExecutor(
+            max_workers=main.get_credentials._EXECUTOR._max_workers,
+            thread_name_prefix="test-token",
+        )
+        self.enterContext(
+            mock.patch.object(main.get_credentials, "_EXECUTOR", token_executor)
+        )
+        self.addCleanup(token_executor.shutdown, wait=True, cancel_futures=True)
         self.addCleanup(release.set)
 
         def slow_token():
@@ -2834,13 +2842,19 @@ class ServerTest(unittest.IsolatedAsyncioTestCase):
         # It had no deadline, so one stuck source (an ADC refresh waits 120 s
         # by default) held this session and, behind the lock, every new one.
         fetching, release = threading.Event(), threading.Event()
-        self.addCleanup(release.set)
+        token_executor = concurrent.futures.ThreadPoolExecutor(
+            max_workers=main.get_credentials._EXECUTOR._max_workers,
+            thread_name_prefix="test-token",
+        )
 
         def stuck():
             fetching.set()
             release.wait(10)
             raise RuntimeError("stuck source")
 
+        self.enterContext(
+            mock.patch.object(main.get_credentials, "_EXECUTOR", token_executor)
+        )
         self.enterContext(
             mock.patch.object(main.get_credentials, "_SOURCES", (("stuck", stuck),))
         )
@@ -2850,6 +2864,8 @@ class ServerTest(unittest.IsolatedAsyncioTestCase):
         self.enterContext(
             mock.patch.object(main.get_credentials, "FETCH_TIMEOUT_S", 0.5)
         )
+        self.addCleanup(token_executor.shutdown, wait=True, cancel_futures=True)
+        self.addCleanup(release.set)
         with (
             flagsaver.flagsaver(ws_heartbeat_s=0),
             self.assertLogs("absl", level="WARNING") as logs,
@@ -2877,7 +2893,10 @@ class ServerTest(unittest.IsolatedAsyncioTestCase):
         executor = concurrent.futures.ThreadPoolExecutor(max_workers=2)
         loop.set_default_executor(executor)
         fetching, release = threading.Event(), threading.Event()
-        self.addCleanup(release.set)
+        token_executor = concurrent.futures.ThreadPoolExecutor(
+            max_workers=main.get_credentials._EXECUTOR._max_workers,
+            thread_name_prefix="test-token",
+        )
 
         def stuck():
             fetching.set()
@@ -2885,12 +2904,17 @@ class ServerTest(unittest.IsolatedAsyncioTestCase):
             raise RuntimeError("stuck source")
 
         self.enterContext(
+            mock.patch.object(main.get_credentials, "_EXECUTOR", token_executor)
+        )
+        self.enterContext(
             mock.patch.object(main.get_credentials, "_SOURCES", (("stuck", stuck),))
         )
         self.enterContext(
             mock.patch.object(main.get_credentials, "_cached_token", None)
         )
         self.enterContext(mock.patch.object(main.get_credentials, "FETCH_TIMEOUT_S", 3))
+        self.addCleanup(token_executor.shutdown, wait=True, cancel_futures=True)
+        self.addCleanup(release.set)
         with flagsaver.flagsaver(ws_heartbeat_s=0):
             sockets = []
             for i in range(3):
