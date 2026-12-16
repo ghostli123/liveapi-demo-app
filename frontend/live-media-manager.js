@@ -8633,8 +8633,9 @@ class G3RtcWebRtcManager {
             const isPcOwned = () =>
                 !isSuperseded() && readTeardownField(() => this.pc) === pc && !isSuperseded();
             pc.onconnectionstatechange = () => {
+                if (!isPcOwned()) return; // A newer session replaced this one.
                 const state = readPeerConnectionState(pc);
-                if (!state) return;
+                if (!state || !isPcOwned()) return;
                 console.log("[WebRTC] connectionState:", state);
                 if (!isPcOwned()) return; // A newer session replaced this one.
                 if (state === "failed") {

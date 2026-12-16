@@ -54174,3 +54174,162 @@ test("startAudioInput(), turnBtnClick(), and handleSessionResumptionReconnect() 
         }
     }
 });
+
+test("handleReceiveResponse() RESUMPTION/GO_AWAY and handleFunctionCallRequest() guard pre-log and post-log session ownership", async () => {
+    // 1. handleReceiveResponse() case "RESUMPTION": re-entrant endSession() inside console.log() skips #resumption and #handle lookups.
+    for (const endDuringLog of [true, false]) {
+        let appRef = null;
+        let logged = false;
+        let resumptionLookups = 0;
+        let handleLookups = 0;
+        const app = loadSession({
+            console: {
+                log(...args) {
+                    if (String(args[0]).includes("Resumption handle received:")) {
+                        logged = true;
+                        if (endDuringLog) {
+                            appRef.context.endSession();
+                        }
+                    }
+                },
+                warn() {},
+                error() {},
+            },
+        });
+        appRef = app;
+        const origGetControl = app.context.AppUI.getControl;
+        app.context.AppUI.getControl = (name) => {
+            if (logged && name === "resumption") resumptionLookups++;
+            if (logged && name === "handle") handleLookups++;
+            return origGetControl.call(app.context.AppUI, name);
+        };
+        app.element("resumption").checked = false;
+        app.element("handle").value = "";
+
+        app.context.handleReceiveResponse({ type: "RESUMPTION", data: "handle-abc" });
+        assert.equal(logged, true, `RESUMPTION endDuringLog=${endDuringLog}: logged handle`);
+        if (endDuringLog) {
+            assert.equal(resumptionLookups, 0, "RESUMPTION superseded: skipped #resumption lookup");
+            assert.equal(handleLookups, 0, "RESUMPTION superseded: skipped #handle lookup");
+            assert.equal(app.element("resumption").checked, false, "RESUMPTION superseded: did not check #resumption");
+            assert.equal(app.element("handle").value, "", "RESUMPTION superseded: did not write #handle");
+        } else {
+            assert.equal(resumptionLookups, 1, "RESUMPTION owned: looked up #resumption");
+            assert.equal(handleLookups, 1, "RESUMPTION owned: looked up #handle");
+            assert.equal(app.element("resumption").checked, true, "RESUMPTION owned: checked #resumption");
+            assert.equal(app.element("handle").value, "handle-abc", "RESUMPTION owned: wrote #handle");
+        }
+    }
+
+    // 2. handleReceiveResponse() case "GO_AWAY": re-entrant endSession() inside messageResponse.data getter suppresses console.log() and goAwayAction;
+    //    re-entrant endSession() inside console.log() skips goAwayAction.
+    for (const mode of ["endInDataGetter", "endInLog", "owned"]) {
+        let appRef = null;
+        let goAwayLogs = 0;
+        let goAwayActionCalls = 0;
+        const app = loadSession({
+            console: {
+                log(...args) {
+                    if (String(args[0]).includes("GoAway message received.")) {
+                        goAwayLogs++;
+                        if (mode === "endInLog") {
+                            appRef.context.endSession();
+                        }
+                    }
+                },
+                warn() {},
+                error() {},
+            },
+        });
+        appRef = app;
+        app.context.AppState.geminiLiveApi.goAwayAction = () => {
+            goAwayActionCalls++;
+            return "notice";
+        };
+        const msg = { type: "GO_AWAY" };
+        Object.defineProperty(msg, "data", {
+            get() {
+                if (mode === "endInDataGetter") {
+                    app.context.endSession();
+                }
+                return "30s";
+            },
+        });
+
+        app.context.handleReceiveResponse(msg);
+        if (mode === "endInDataGetter") {
+            assert.equal(goAwayLogs, 0, "GO_AWAY endInDataGetter: suppressed stale log");
+            assert.equal(goAwayActionCalls, 0, "GO_AWAY endInDataGetter: skipped goAwayAction");
+        } else if (mode === "endInLog") {
+            assert.equal(goAwayLogs, 1, "GO_AWAY endInLog: logged once");
+            assert.equal(goAwayActionCalls, 0, "GO_AWAY endInLog: skipped goAwayAction");
+        } else {
+            assert.equal(goAwayLogs, 1, "GO_AWAY owned: logged once");
+            assert.equal(goAwayActionCalls, 1, "GO_AWAY owned: called goAwayAction");
+        }
+    }
+
+    // 3. handleFunctionCallRequest(): re-entrant endSession() inside console.log() skips api.webSocket / api.sessionId reads.
+    for (const endDuringLog of [true, false]) {
+        let appRef = null;
+        let logged = false;
+        let wsReads = 0;
+        let sessionIdReads = 0;
+        let toolResponsesSent = 0;
+        const app = loadSession({
+            console: {
+                log(...args) {
+                    if (String(args[0]).includes("Function call requested:")) {
+                        logged = true;
+                        if (endDuringLog) {
+                            appRef.context.endSession();
+                        }
+                    }
+                },
+                warn() {},
+                error() {},
+            },
+        });
+        appRef = app;
+        const ws = { readyState: 1 };
+        const api = {
+            connected: true,
+            toolBehavior: "BLOCKING",
+            frUrl: "/api/post_endpoint",
+            disconnect() {},
+            async sendPostRequest() {
+                return { ok: true };
+            },
+            sendMessage() {
+                toolResponsesSent++;
+            },
+        };
+        Object.defineProperty(api, "webSocket", {
+            configurable: true,
+            get() {
+                if (logged) wsReads++;
+                return ws;
+            },
+        });
+        Object.defineProperty(api, "sessionId", {
+            configurable: true,
+            get() {
+                if (logged) sessionIdReads++;
+                return "sid-1";
+            },
+        });
+        app.context.AppState.geminiLiveApi = api;
+
+        await app.context.handleFunctionCallRequest([{ name: "lookup", id: "c1", args: {} }]);
+        assert.equal(logged, true, `handleFunctionCallRequest endDuringLog=${endDuringLog}: logged request`);
+        if (endDuringLog) {
+            assert.equal(wsReads, 0, "handleFunctionCallRequest superseded: skipped api.webSocket read");
+            assert.equal(sessionIdReads, 0, "handleFunctionCallRequest superseded: skipped api.sessionId read");
+            assert.equal(toolResponsesSent, 0, "handleFunctionCallRequest superseded: sent no toolResponse");
+        } else {
+            assert.equal(wsReads >= 1, true, "handleFunctionCallRequest owned: read api.webSocket");
+            assert.equal(sessionIdReads >= 1, true, "handleFunctionCallRequest owned: read api.sessionId");
+            assert.equal(toolResponsesSent, 1, "handleFunctionCallRequest owned: sent toolResponse");
+        }
+    }
+});

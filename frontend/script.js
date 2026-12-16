@@ -3489,6 +3489,7 @@ function handleReceiveResponse(messageResponse) {
             const handle = readTrimmedString(messageResponse, "data");
             if (!handle || !isSameSession()) break;
             console.log("Resumption handle received: ", handle);
+            if (!isSameSession()) break;
             const enableResumption = AppUI.getControl("resumption");
             if (!isSameSession()) break;
             if (enableResumption) {
@@ -3516,7 +3517,9 @@ function handleReceiveResponse(messageResponse) {
             break;
         }
         case "GO_AWAY": {
-            console.log("GoAway message received. Time left: ", readProp(messageResponse, "data"));
+            const timeLeft = readProp(messageResponse, "data");
+            if (!isSameSession()) break;
+            console.log("GoAway message received. Time left: ", timeLeft);
             if (!isSameSession()) break;
             const api = /** @type {GeminiLiveAPI | null | undefined} */ (readProp(AppState, "geminiLiveApi"));
             if (!isSameSession()) break;
@@ -4610,6 +4613,7 @@ async function handleFunctionCallRequest(functionCalls) {
     const api = /** @type {GeminiLiveAPI | null | undefined} */ (readProp(AppState, "geminiLiveApi"));
     if (!api || !isBatchActive()) return;
     console.log("Function call requested: ", validCalls);
+    if (!isBatchActive()) return;
     let webSocket;
     let sessionId;
     try {

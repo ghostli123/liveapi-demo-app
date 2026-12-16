@@ -60477,3 +60477,159 @@ test("media-manager playVideoElement, onTrackEnded, and _applyVideoSenderMaxFram
         }
     }
 });
+
+test("G3RtcWebRtcManager.initiateSession() onconnectionstatechange guards pre-log, state-getter, and post-log pc ownership", async () => {
+    const runScenario = async (mode) => {
+        const logs = [];
+        let stateReads = 0;
+        let failCalls = 0;
+        let stateText = "";
+        const stateEl = {
+            get textContent() {
+                return stateText;
+            },
+            set textContent(v) {
+                stateText = v;
+            },
+        };
+        const pcs = [];
+        class FakePeerConnection {
+            constructor() {
+                this._state = "new";
+                this.iceGatheringState = "complete";
+                this.localDescription = { sdp: "v=0\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\na=mid:0\r\n" };
+                this.onconnectionstatechange = null;
+                this._hookMode = null;
+                this._rtc = null;
+                pcs.push(this);
+            }
+            get connectionState() {
+                stateReads++;
+                if (this._hookMode === "closeInStateGetter") {
+                    this._rtc.close();
+                } else if (this._hookMode === "swapInStateGetter") {
+                    this._rtc.pc = { connectionState: "connecting", close() {} };
+                }
+                return this._state;
+            }
+            createDataChannel() {
+                return { close() {} };
+            }
+            addTransceiver(kind) {
+                return {
+                    mid: "0",
+                    sender: {
+                        track: null,
+                        replaceTrack: async () => {},
+                        getParameters: () => ({ encodings: [{}] }),
+                        setParameters: async () => {},
+                    },
+                    receiver: {
+                        track: { kind, readyState: "live", stop() {} },
+                    },
+                };
+            }
+            async createOffer() {
+                return { type: "offer", sdp: this.localDescription.sdp };
+            }
+            async setLocalDescription(desc) {
+                this.localDescription = desc;
+            }
+            addEventListener() {}
+            removeEventListener() {}
+            close() {}
+        }
+        let rtcRef = null;
+        let clearConnectCalls = 0;
+        const { G3RtcWebRtcManager } = loadScript("live-media-manager.js", ["G3RtcWebRtcManager"], {
+            randomId: () => "group-1",
+            RTCPeerConnection: FakePeerConnection,
+            MediaStream: class {
+                addTrack() {}
+                getTracks() {
+                    return [];
+                }
+            },
+            document: {
+                getElementById: (id) => (id === "webrtc-state" ? stateEl : null),
+            },
+            console: {
+                log(...args) {
+                    logs.push(args);
+                    if (!String(args[0]).includes("[WebRTC] connectionState:")) return;
+                    if (mode === "closeInLog") {
+                        rtcRef.close();
+                        clearConnectCalls = 0;
+                    } else if (mode === "swapInLog") {
+                        rtcRef.pc = { connectionState: "connecting", close() {} };
+                    }
+                },
+                warn() {},
+                error() {},
+            },
+        });
+        const rtc = new G3RtcWebRtcManager(null);
+        rtcRef = rtc;
+        rtc.onConnectionFailed = () => {
+            failCalls++;
+        };
+        await rtc.initiateSession({ wantsVideo: false });
+        const pc = pcs[0];
+        pc._rtc = rtc;
+        logs.length = 0;
+        stateReads = 0;
+        stateText = "negotiating";
+        rtc.clearConnectTimer = () => {
+            clearConnectCalls++;
+        };
+
+        if (mode === "closedBeforeFire") {
+            rtc.close();
+            stateText = "closed";
+            pc._state = "failed";
+        } else if (mode === "swappedBeforeFire") {
+            rtc.pc = { connectionState: "connecting", close() {} };
+            pc._state = "failed";
+        } else if (mode === "closeInStateGetter" || mode === "swapInStateGetter") {
+            pc._hookMode = mode;
+            pc._state = "failed";
+        } else if (mode === "closeInLog" || mode === "swapInLog") {
+            pc._state = "connected";
+        } else if (mode === "ownedConnected") {
+            pc._state = "connected";
+        }
+
+        pc.onconnectionstatechange();
+        return { logs, stateReads, failCalls, stateText, hasConnected: rtc.hasConnected, clearConnectCalls };
+    };
+
+    for (const mode of ["closedBeforeFire", "swappedBeforeFire"]) {
+        const res = await runScenario(mode);
+        assert.equal(res.stateReads, 0, `${mode}: skipped pc.connectionState read`);
+        assert.equal(res.logs.length, 0, `${mode}: skipped stale connectionState log`);
+        assert.equal(res.failCalls, 0, `${mode}: skipped onConnectionFailed`);
+    }
+
+    for (const mode of ["closeInStateGetter", "swapInStateGetter"]) {
+        const res = await runScenario(mode);
+        assert.equal(res.stateReads, 1, `${mode}: read pc.connectionState once`);
+        assert.equal(res.logs.length, 0, `${mode}: suppressed stale connectionState log`);
+        assert.equal(res.failCalls, 0, `${mode}: skipped onConnectionFailed`);
+    }
+
+    for (const mode of ["closeInLog", "swapInLog"]) {
+        const res = await runScenario(mode);
+        assert.equal(res.stateReads, 1, `${mode}: read pc.connectionState once`);
+        assert.equal(res.logs.length, 1, `${mode}: logged once`);
+        assert.equal(res.hasConnected, false, `${mode}: did not mark replacement connected`);
+        assert.equal(res.clearConnectCalls, 0, `${mode}: did not clear replacement connectTimer`);
+        assert.notEqual(res.stateText, "connected", `${mode}: did not overwrite state UI`);
+    }
+
+    const ok = await runScenario("ownedConnected");
+    assert.equal(ok.stateReads, 1, "ownedConnected: read pc.connectionState");
+    assert.deepEqual(ok.logs, [["[WebRTC] connectionState:", "connected"]], "ownedConnected: logged state");
+    assert.equal(ok.stateText, "connected", "ownedConnected: updated #webrtc-state");
+    assert.equal(ok.hasConnected, true, "ownedConnected: set hasConnected");
+    assert.equal(ok.clearConnectCalls, 1, "ownedConnected: cleared connectTimer");
+});
