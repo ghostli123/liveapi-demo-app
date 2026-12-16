@@ -53836,3 +53836,341 @@ test("restoreSettings() and window load insecure-context notice guard superseded
         process.off("unhandledRejection", onUnhandled);
     }
 });
+
+test("startAudioInput(), turnBtnClick(), and handleSessionResumptionReconnect() guard post-log and post-rollback supersession", async () => {
+    // 1. startAudioInput(): re-entrant endSession() or stopAudioInput() inside console.error()
+    //    skips endUserTurn(), stopOwnedMic(), deviceErrorReason(err), and stale modal; control runs them.
+    for (const mode of ["endSession", "stopMic", "control"]) {
+        let replacementActivityEnds = 0;
+        let errGetterReads = 0;
+        let logged = false;
+        let appRef = null;
+        const app = loadApp({
+            console: {
+                log() {},
+                warn() {},
+                error(msg) {
+                    if (String(msg).includes("Failed to start microphone:")) {
+                        logged = true;
+                        if (mode === "endSession") {
+                            appRef.context.endSession();
+                            appRef.context.AppState.geminiLiveApi = {
+                                transportMode: "webrtc",
+                                disconnect() {},
+                                sendVoiceActivityMessage(active) {
+                                    if (active === false) replacementActivityEnds++;
+                                },
+                            };
+                            appRef.context.setUserTurnActive(true);
+                        } else if (mode === "stopMic") {
+                            appRef.context.stopAudioInput();
+                            appRef.context.setUserTurnActive(true);
+                        }
+                    }
+                },
+            },
+        });
+        appRef = app;
+        const dialogs = recordDialogs(app.context);
+        let disconnectMicCalls = 0;
+        app.context.AppState.geminiLiveApi = {
+            transportMode: "websocket",
+            disconnect() {},
+            sendVoiceActivityMessage(active) {
+                if (active === false) replacementActivityEnds++;
+            },
+        };
+        app.context.setUserTurnActive(true);
+        app.context.AppState.liveAudioInputManager = {
+            updateAudioInterval: async () => {
+                const err = {};
+                Object.defineProperty(err, "name", {
+                    get() {
+                        if (logged) errGetterReads++;
+                        return "NotAllowedError";
+                    },
+                });
+                Object.defineProperty(err, "message", {
+                    get() {
+                        if (logged) errGetterReads++;
+                        return "mic fail";
+                    },
+                });
+                throw err;
+            },
+            disconnectMicrophone() {
+                disconnectMicCalls++;
+            },
+        };
+        app.context.showMicState(true);
+
+        const started = await app.context.startAudioInput();
+        assert.equal(started, false, `startAudioInput/${mode}: returns false`);
+        assert.equal(logged, true, `startAudioInput/${mode}: logged error`);
+        if (mode === "control") {
+            assert.equal(app.context.AppState.userTurnActive, false, "control: ended active turn");
+            assert.equal(replacementActivityEnds, 1, "control: sent activity_end");
+            assert.equal(disconnectMicCalls, 1, "control: stopped mic once");
+            assert.ok(errGetterReads >= 1, "control: read error reason");
+            assert.deepEqual(dialogs, ["Could not start the microphone: mic fail"]);
+        } else {
+            assert.equal(
+                app.context.AppState.userTurnActive,
+                true,
+                `startAudioInput/${mode}: preserved replacement speaking turn`
+            );
+            assert.equal(
+                replacementActivityEnds,
+                0,
+                `startAudioInput/${mode}: did not send activity_end for replacement turn`
+            );
+            assert.equal(
+                disconnectMicCalls,
+                1,
+                `startAudioInput/${mode}: did not call stopOwnedMic() a second time after supersession`
+            );
+            assert.equal(errGetterReads, 0, `startAudioInput/${mode}: skipped deviceErrorReason(err)`);
+            assert.deepEqual(dialogs, [], `startAudioInput/${mode}: suppressed stale modal`);
+        }
+    }
+
+    // 2a. turnBtnClick(): re-entrant endSession() or cancelTurnStart() inside activity_start rollback
+    //     skips setUserTurnActive(false), console.error(), and modal; control rolls back and reports.
+    for (const mode of ["endSession", "cancelTurn", "control"]) {
+        let rollbackRan = false;
+        const errors = [];
+        let appRef = null;
+        const app = loadApp({
+            console: {
+                log() {},
+                warn() {},
+                error(...args) {
+                    errors.push(args.join(" "));
+                },
+            },
+        });
+        appRef = app;
+        const dialogs = recordDialogs(app.context);
+        app.context.AppState.geminiLiveApi = {
+            isSetupComplete: true,
+            transportMode: "websocket",
+            disconnect() {},
+            sendVoiceActivityMessage(active) {
+                if (active === true) return true;
+                rollbackRan = true;
+                Object.defineProperty(appRef.context.AppState, "userTurnActive", {
+                    configurable: true,
+                    writable: true,
+                    value: false,
+                });
+                if (mode === "endSession") {
+                    appRef.context.endSession();
+                    appRef.context.setUserTurnActive(true);
+                } else if (mode === "cancelTurn") {
+                    appRef.context.cancelTurnStart();
+                    appRef.context.setUserTurnActive(true);
+                }
+                return true;
+            },
+        };
+        app.context.AppState.liveAudioInputManager = {
+            stream: { active: true },
+            disconnectMicrophone() {},
+        };
+        app.context.showMicState(true);
+        let throwOnce = true;
+        Object.defineProperty(app.context.AppState, "userTurnActive", {
+            configurable: true,
+            get() {
+                return false;
+            },
+            set(v) {
+                if (v === true && throwOnce) {
+                    throwOnce = false;
+                    throw new Error("userTurnActive setter boom");
+                }
+            },
+        });
+
+        await app.context.turnBtnClick();
+        assert.equal(rollbackRan, true, `turnBtnClick rollback/${mode}: ran rollback`);
+        if (mode === "control") {
+            assert.equal(app.context.AppState.userTurnActive, false, "control: cleared userTurnActive");
+            assert.equal(app.element("turnBtn").textContent, "Start speaking");
+            assert.equal(
+                errors.filter((e) => e.includes("Failed to start speaking turn:")).length,
+                1,
+                "control: logged error"
+            );
+            assert.deepEqual(dialogs, ["Could not start speaking: userTurnActive setter boom"]);
+        } else {
+            assert.equal(
+                app.context.AppState.userTurnActive,
+                true,
+                `turnBtnClick rollback/${mode}: preserved replacement userTurnActive`
+            );
+            assert.equal(
+                app.element("turnBtn").textContent,
+                "Done speaking",
+                `turnBtnClick rollback/${mode}: preserved replacement turnBtn label`
+            );
+            assert.deepEqual(
+                errors.filter((e) => e.includes("Failed to start speaking turn:")),
+                [],
+                `turnBtnClick rollback/${mode}: skipped stale log`
+            );
+            assert.deepEqual(dialogs, [], `turnBtnClick rollback/${mode}: suppressed stale modal`);
+        }
+    }
+
+    // 2b. turnBtnClick(): re-entrant endSession() or cancelTurnStart() inside console.error()
+    //     skips errorReason(err) and stale modal; control reads err.message and shows modal.
+    for (const mode of ["endSession", "cancelTurn", "control"]) {
+        let logged = false;
+        let staleErrMessageReads = 0;
+        let appRef = null;
+        const app = loadApp({
+            console: {
+                log() {},
+                warn() {},
+                error(msg) {
+                    if (String(msg).includes("Failed to start speaking turn:")) {
+                        logged = true;
+                        if (mode === "endSession") {
+                            appRef.context.endSession();
+                        } else if (mode === "cancelTurn") {
+                            appRef.context.cancelTurnStart();
+                        }
+                    }
+                },
+            },
+        });
+        appRef = app;
+        const dialogs = recordDialogs(app.context);
+        app.context.AppState.geminiLiveApi = {
+            isSetupComplete: true,
+            transportMode: "websocket",
+            disconnect() {},
+            sendVoiceActivityMessage() {
+                const err = {};
+                Object.defineProperty(err, "message", {
+                    get() {
+                        if (logged) staleErrMessageReads++;
+                        return "turn send boom";
+                    },
+                });
+                throw err;
+            },
+        };
+        app.context.AppState.liveAudioInputManager = {
+            stream: { active: true },
+            disconnectMicrophone() {},
+        };
+        app.context.showMicState(true);
+
+        await app.context.turnBtnClick();
+        assert.equal(logged, true, `turnBtnClick post-log/${mode}: logged error`);
+        if (mode === "control") {
+            assert.equal(staleErrMessageReads, 1, "control: read err.message");
+            assert.deepEqual(dialogs, ["Could not start speaking: turn send boom"]);
+        } else {
+            assert.equal(staleErrMessageReads, 0, `turnBtnClick post-log/${mode}: skipped errorReason(err)`);
+            assert.deepEqual(dialogs, [], `turnBtnClick post-log/${mode}: suppressed stale modal`);
+        }
+    }
+
+    // 3. handleSessionResumptionReconnect(): both setup-catch and resume-rejection-catch
+    //    preserve modals opened during console.error(), and setup-catch skips errorReason(error) /
+    //    onErrorMessage / reportResumeFailure when console.error() supersedes the session.
+    for (const phase of ["setupCatch", "resumeCatch"]) {
+        for (const mode of ["modalDuringLog", "endSessionDuringLog", "control"]) {
+            let logged = false;
+            let staleErrMessageReads = 0;
+            let onErrorCalls = 0;
+            let disconnectCalls = 0;
+            let appRef = null;
+            const app = loadApp({
+                console: {
+                    log() {},
+                    warn() {},
+                    error(msg) {
+                        const target =
+                            phase === "setupCatch"
+                                ? "Session resumption setup failed:"
+                                : "Session resumption failed:";
+                        if (String(msg).includes(target)) {
+                            logged = true;
+                            if (mode === "modalDuringLog") {
+                                appRef.context.AppUI.showModal("replacement modal opened during log");
+                            } else if (mode === "endSessionDuringLog") {
+                                appRef.context.endSession();
+                            }
+                        }
+                    },
+                },
+            });
+            appRef = app;
+            const dialogs = recordDialogs(app.context);
+            const makeHostileErr = () => {
+                const err = {};
+                Object.defineProperty(err, "message", {
+                    get() {
+                        if (logged) staleErrMessageReads++;
+                        return `${phase} boom`;
+                    },
+                });
+                return err;
+            };
+            const api = {
+                connected: true,
+                transportMode: "webrtc",
+                disconnect() {
+                    disconnectCalls++;
+                },
+                onErrorMessage() {
+                    onErrorCalls++;
+                },
+            };
+            if (phase === "setupCatch") {
+                Object.defineProperty(api, "resume", {
+                    configurable: true,
+                    get() {
+                        throw makeHostileErr();
+                    },
+                });
+            } else {
+                api.resume = async () => {
+                    throw makeHostileErr();
+                };
+            }
+            app.context.AppState.geminiLiveApi = api;
+
+            await app.context.handleSessionResumptionReconnect();
+            assert.equal(logged, true, `${phase}/${mode}: logged error`);
+            if (mode === "modalDuringLog") {
+                assert.deepEqual(
+                    dialogs,
+                    ["replacement modal opened during log"],
+                    `${phase}/${mode}: preserved modal opened during console.error()`
+                );
+                assert.equal(disconnectCalls, 1, `${phase}/${mode}: still ended session on failure`);
+            } else if (mode === "endSessionDuringLog") {
+                assert.equal(staleErrMessageReads, 0, `${phase}/${mode}: skipped errorReason(error)`);
+                assert.equal(onErrorCalls, 0, `${phase}/${mode}: skipped onErrorMessage()`);
+                assert.equal(disconnectCalls, 1, `${phase}/${mode}: did not double-end session`);
+                assert.deepEqual(dialogs, [], `${phase}/${mode}: suppressed stale modal`);
+            } else {
+                assert.equal(staleErrMessageReads, 1, `${phase}/${mode}: read error.message`);
+                assert.equal(disconnectCalls, 1, `${phase}/${mode}: ended session`);
+                assert.deepEqual(
+                    dialogs,
+                    [`Could not resume the session: ${phase} boom`],
+                    `${phase}/${mode}: showed resume error modal`
+                );
+                if (phase === "setupCatch") {
+                    assert.equal(onErrorCalls, 1, `${phase}/${mode}: called onErrorMessage()`);
+                }
+            }
+        }
+    }
+});

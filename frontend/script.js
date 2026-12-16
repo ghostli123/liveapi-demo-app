@@ -4232,9 +4232,10 @@ async function handleSessionResumptionReconnect() {
         if (!isSessionUnended()) return;
     } catch (error) {
         if (!isSessionUnended()) return;
-        console.error("Session resumption setup failed:", error);
         const modalOpenBeforeError = modalOpenAttemptCount;
         const dialogGenBeforeError = showModalGeneration;
+        console.error("Session resumption setup failed:", error);
+        if (!isSessionUnended()) return;
         const message = `Could not resume the session: ${errorReason(error)}`;
         if (isSessionUnended()) {
             let callbackRunning = false;
@@ -4266,10 +4267,10 @@ async function handleSessionResumptionReconnect() {
         // throw), end the session and report the failure so the UI never
         // sticks in "connecting".
         if (isSessionUnended()) {
-            console.error("Session resumption failed: ", error);
-            if (!isSessionUnended()) return;
             const modalOpenBeforeError = modalOpenAttemptCount;
             const dialogGenBeforeError = showModalGeneration;
+            console.error("Session resumption failed: ", error);
+            if (!isSessionUnended()) return;
             const message = `Could not resume the session: ${errorReason(error)}`;
             reportResumeFailure(message, modalOpenBeforeError, dialogGenBeforeError);
         }
@@ -5639,6 +5640,7 @@ async function startAudioInput() {
         const modalOpenBeforeCatch = modalOpenAttemptCount;
         const dialogGenBeforeCatch = showModalGeneration;
         console.error("Failed to start microphone:", err);
+        if (isSuperseded()) return false;
         // E.g. switching to another mic mid-turn: like turning the mic off,
         // this ends the turn, or it stays open with nothing being sent.
         runCleanupStep("endUserTurn", () => endUserTurn(), isOwned);
@@ -6418,10 +6420,12 @@ async function turnBtnClick() {
                 },
                 () => !isCatchSuperseded()
             );
+            if (isCatchSuperseded()) return;
             setUserTurnActive(false);
         }
         if (isCatchSuperseded()) return;
         console.error("Failed to start speaking turn:", err);
+        if (isCatchSuperseded()) return;
         const reason = errorReason(err);
         if (
             isCatchSuperseded() ||
