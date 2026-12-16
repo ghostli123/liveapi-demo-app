@@ -89,11 +89,13 @@ _preferred_source: _SourceEntry | None = None
 _demoted_sources: set[_SourceEntry] = set()
 _source_by_tag: dict[str, _SourceEntry] = {}
 # Monotonic generation and bounded log of successful invalidate() calls under
-# _cache_lock so an in-flight fetch() can tell if its source or token was
-# rejected while fetch() was running.
+# _cache_lock so get_access_token() can skip recently invalidated token values
+# across sources/calls and tell if an in-flight fetch()'s source was rejected
+# while fetch() was running.
 _invalidation_gen = 0
-_recent_invalidations: collections.deque[tuple[int, str, str, _SourceEntry | None]] = (
-    collections.deque(maxlen=16)
+_InvalidationEntry = tuple[int, str, tuple[tuple[str, _SourceEntry | None], ...]]
+_recent_invalidations: collections.deque[_InvalidationEntry] = collections.deque(
+    maxlen=16
 )
 
 
@@ -275,11 +277,16 @@ def _next_source(
 
 def _invalidations_since_locked(
     gen: int,
-) -> tuple[list[tuple[int, str, str, _SourceEntry | None]], bool]:
+) -> tuple[list[_InvalidationEntry], bool]:
     """Returns invalidation entries after gen and whether any were evicted."""
     recent = [entry for entry in _recent_invalidations if entry[0] > gen]
     overflowed = _invalidation_gen - gen > len(recent)
     return recent, overflowed
+
+
+def _token_recently_invalidated_locked(token_value: str) -> bool:
+    """Returns whether token_value matches any entry in _recent_invalidations."""
+    return any(tok == token_value for _, tok, _ in _recent_invalidations)
 
 
 def get_access_token() -> AccessToken:
@@ -301,8 +308,9 @@ def get_access_token() -> AccessToken:
             gen_start = _invalidation_gen
         errors: list[str] = []
         tried: set[_SourceEntry] = set()
-        # A token whose source or value was invalidated while fetch() was
-        # running; kept only as a last resort if every other source fails.
+        # A token whose source was invalidated during fetch() or whose value
+        # was recently invalidated; kept only as a last resort if every other
+        # source fails.
         deferred: tuple[_SourceEntry, AccessToken, bool] | None = None
         while True:
             source_entry, gen_before = _next_source(sources, tried)
@@ -317,11 +325,10 @@ def get_access_token() -> AccessToken:
                 continue
             with _cache_lock:
                 _source_by_tag[token.source] = source_entry
-                recent_since_start, overflowed_since_start = (
-                    _invalidations_since_locked(gen_start)
-                )
-                same_as_invalidated = overflowed_since_start or any(
-                    tok == token.token for _, tok, _, _ in recent_since_start
+                _, overflowed_since_start = _invalidations_since_locked(gen_start)
+                same_as_invalidated = (
+                    overflowed_since_start
+                    or _token_recently_invalidated_locked(token.token)
                 )
                 recent_during_fetch, overflowed_during_fetch = (
                     _invalidations_since_locked(gen_before)
@@ -329,7 +336,8 @@ def get_access_token() -> AccessToken:
                 source_invalidated = overflowed_during_fetch or any(
                     src == source_entry
                     or ((src is None or src not in sources) and tag == token.source)
-                    for _, _, tag, src in recent_during_fetch
+                    for _, _, entry_sources in recent_during_fetch
+                    for tag, src in entry_sources
                 )
                 if source_invalidated or same_as_invalidated:
                     _demoted_sources.add(source_entry)
@@ -350,11 +358,18 @@ def get_access_token() -> AccessToken:
                     token.expiry.isoformat(),
                 )
                 return token
-            logging.info(
-                "Access token from %s was invalidated during fetch; "
-                "keeping source demoted",
-                name,
-            )
+            if source_invalidated:
+                logging.info(
+                    "Access token from %s was invalidated during fetch; "
+                    "keeping source demoted",
+                    name,
+                )
+            else:
+                logging.info(
+                    "Access token from %s matches a recently invalidated token; "
+                    "keeping source demoted",
+                    name,
+                )
             if deferred is None or (deferred[2] and not same_as_invalidated):
                 deferred = (source_entry, token, same_as_invalidated)
         if deferred is not None:
@@ -362,16 +377,11 @@ def get_access_token() -> AccessToken:
             if errors:
                 logging.info("Skipped token sources: %s", "; ".join(errors))
             with _cache_lock:
-                recent_since_start, overflowed_since_start = (
-                    _invalidations_since_locked(gen_start)
-                )
+                _, overflowed_since_start = _invalidations_since_locked(gen_start)
                 still_rejected = (
                     same_as_invalidated
                     or overflowed_since_start
-                    or any(
-                        tok == deferred_token.token
-                        for _, tok, _, _ in recent_since_start
-                    )
+                    or _token_recently_invalidated_locked(deferred_token.token)
                 )
                 if not still_rejected:
                     _cached_token = deferred_token
@@ -398,23 +408,33 @@ def invalidate(token: AccessToken) -> bool:
 
     For a token the upstream rejected (revoked, or the ADC account changed, or
     a source whose lifetime was assumed): kept, it would fail every session
-    until it expires. Also demotes that token's source so the next fetch tries
-    any alternative source before retrying the rejected one. A token another
-    caller already replaced stays replaced.
+    until it expires. Also demotes that token's source (and the cached token's
+    source, if a different source refreshed the same token value) so the next
+    fetch tries any alternative source before retrying a rejected one. A token
+    another caller already replaced stays replaced.
     """
     global _cached_token, _preferred_source, _invalidation_gen
     with _cache_lock:
-        if _cached_token is None or _cached_token.token != token.token:
+        cached = _cached_token
+        if cached is None or cached.token != token.token:
             return False
         _cached_token = None
-        rejected_source = _source_by_tag.get(token.source)
-        if rejected_source is not None:
-            _demoted_sources.add(rejected_source)
-            if _preferred_source == rejected_source:
-                _preferred_source = None
+        tags = (
+            (token.source,)
+            if cached.source == token.source
+            else (token.source, cached.source)
+        )
+        rejected_sources: list[tuple[str, _SourceEntry | None]] = []
+        for tag in tags:
+            rejected_source = _source_by_tag.get(tag)
+            rejected_sources.append((tag, rejected_source))
+            if rejected_source is not None:
+                _demoted_sources.add(rejected_source)
+                if _preferred_source == rejected_source:
+                    _preferred_source = None
         _invalidation_gen += 1
         _recent_invalidations.append(
-            (_invalidation_gen, token.token, token.source, rejected_source)
+            (_invalidation_gen, token.token, tuple(rejected_sources))
         )
         return True
 
