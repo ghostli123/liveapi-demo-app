@@ -54830,3 +54830,79 @@ test("stopRecording, reportConnectFailure, newUserMessage, and simulateFunctionR
         }
     }
 });
+
+test("handleFunctionCallRequest() skips stale #disconnected DOM lookup after console.warn() ends session", async () => {
+    for (const mode of ["endSession-in-warn", "owned"]) {
+        let appRef = null;
+        let warnFired = false;
+        let afterWarn = false;
+        let postWarnDisconnectedReads = 0;
+        const app = loadSession({
+            AbortController,
+            setTimeout: () => 1,
+            clearTimeout() {},
+            console: {
+                log() {},
+                warn(...args) {
+                    if (args.join(" ").includes("Dropping responses to calls from a previous connection")) {
+                        warnFired = true;
+                        if (mode === "endSession-in-warn") {
+                            appRef.context.endSession();
+                        }
+                        afterWarn = true;
+                    }
+                },
+                error() {},
+            },
+        });
+        appRef = app;
+        const chatTexts = [];
+        app.element("text-chat").appendChild = (node) => {
+            chatTexts.push(String(node && node.textContent));
+            return node;
+        };
+        app.element("disconnected").hidden = true;
+        const origGetById = app.document.getElementById;
+        app.document.getElementById = (id) => {
+            if (afterWarn && id === "disconnected") {
+                postWarnDisconnectedReads++;
+            }
+            return origGetById(id);
+        };
+        const ws1 = { id: "ws1" };
+        const ws2 = { id: "ws2" };
+        const api = {
+            webSocket: ws1,
+            sessionId: "s1",
+            frUrl: "/api/post_endpoint",
+            sendMessage() {},
+            disconnect() {},
+            async sendPostRequest() {
+                api.webSocket = ws2;
+                return { result: "ok" };
+            },
+        };
+        app.context.AppState.geminiLiveApi = api;
+        await app.context.handleFunctionCallRequest([{ id: "c1", name: "fn", args: {} }]);
+        assert.equal(warnFired, true, `${mode}: emitted dropped-responses warning`);
+        if (mode === "endSession-in-warn") {
+            assert.equal(
+                postWarnDisconnectedReads,
+                0,
+                "endSession-in-warn: skipped #disconnected DOM lookup after endSession()"
+            );
+            assert.equal(
+                chatTexts.some((t) => t.includes("The connection was replaced while function calls were running")),
+                false,
+                "endSession-in-warn: did not post stale dropped-calls message"
+            );
+        } else {
+            assert.equal(postWarnDisconnectedReads, 1, "owned: checked #disconnected once");
+            assert.equal(
+                chatTexts.some((t) => t.includes("The connection was replaced while function calls were running")),
+                true,
+                "owned: posted dropped-calls notice in chat"
+            );
+        }
+    }
+});

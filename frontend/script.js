@@ -4782,7 +4782,7 @@ async function handleFunctionCallRequest(functionCalls) {
         const allCancelled = calls.every((c) => c.cancelled);
         if (!disconnected && !allCancelled) {
             console.warn("Dropping responses to calls from a previous connection.");
-            if (AppUI.isHidden("disconnected") && endSessionCount === endCount) {
+            if (endSessionCount === endCount && AppUI.isHidden("disconnected") && endSessionCount === endCount) {
                 runCleanupStep(
                     "report dropped function calls in chat",
                     () =>

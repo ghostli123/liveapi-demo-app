@@ -60955,3 +60955,86 @@ test("MicLevelMeter onFrame(), LiveVideoOutputManager appendNextChunk(), LiveAud
         }
     }
 });
+
+test("G3RtcWebRtcManager.completeSession() connect timeout guards post-warn and getter this.pc swaps", async () => {
+    for (const mode of [
+        "warn-swap-pc",
+        "warn-delete-pc",
+        "warn-throw-pc-getter",
+        "getter-swap-pc",
+        "owned",
+    ]) {
+        let timerCb = null;
+        let failCalls = 0;
+        let mgr;
+        class FakePC {
+            constructor(label) {
+                this.label = label;
+                this.connectionState = "connecting";
+                this.iceGatheringState = "complete";
+            }
+            async setRemoteDescription() {}
+            close() {}
+            addEventListener() {}
+            removeEventListener() {}
+        }
+        const replacementPc = new FakePC("replacement");
+        const ctx = loadScript("live-media-manager.js", ["G3RtcWebRtcManager"], {
+            RTCPeerConnection: FakePC,
+            console: {
+                log() {},
+                warn(...args) {
+                    if (args.join(" ").includes("Not connected after")) {
+                        if (mode === "warn-swap-pc") {
+                            mgr.pc = replacementPc;
+                        } else if (mode === "warn-delete-pc") {
+                            delete mgr.pc;
+                        } else if (mode === "warn-throw-pc-getter") {
+                            Object.defineProperty(mgr, "pc", {
+                                configurable: true,
+                                get() {
+                                    throw new Error("pc getter boom");
+                                },
+                            });
+                        }
+                    }
+                },
+                error() {},
+            },
+            setTimeout: (fn) => {
+                timerCb = fn;
+                return 1;
+            },
+            clearTimeout() {},
+            setInterval: () => 1,
+            clearInterval() {},
+            document: { getElementById: () => null },
+        });
+        mgr = new ctx.G3RtcWebRtcManager();
+        mgr.pc = new FakePC("original");
+        mgr.startStatsPolling = () => {};
+        mgr.onConnectionFailed = () => {
+            failCalls++;
+        };
+        if (mode === "getter-swap-pc") {
+            Object.defineProperty(mgr, "_failConnection", {
+                configurable: true,
+                get() {
+                    mgr.pc = replacementPc;
+                    return ctx.G3RtcWebRtcManager.prototype._failConnection;
+                },
+            });
+        }
+        await mgr.completeSession("v=0\r\n");
+        assert.equal(typeof timerCb, "function", `${mode}: armed connect timeout`);
+        assert.doesNotThrow(() => timerCb(), `${mode}: timeout callback does not throw`);
+        if (mode === "owned") {
+            assert.equal(failCalls, 1, "owned: invokes onConnectionFailed once");
+        } else {
+            assert.equal(failCalls, 0, `${mode}: skips failing replacement or swapped pc`);
+            if (mode === "warn-swap-pc" || mode === "getter-swap-pc") {
+                assert.equal(mgr.pc, replacementPc, `${mode}: preserves replacement pc`);
+            }
+        }
+    }
+});

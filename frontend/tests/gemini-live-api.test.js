@@ -33696,3 +33696,168 @@ test("startIdleTimer() catch and webSocket.onclose 1001 error handler guard post
         }
     }
 });
+
+test("webSocket.onclose guards pre-log/getter ownership and fetchJson() checks abort after console.log()", async () => {
+    // 1. webSocket.onclose: stale entry, event.code getter, event.reason getter, and console.log()
+    //    supersession/swap each halt before subsequent reads, logging, or teardown; owned control runs.
+    for (const mode of [
+        "entry-disconnect",
+        "entry-swap",
+        "code-disconnect",
+        "code-swap",
+        "reason-disconnect",
+        "reason-swap",
+        "log-disconnect",
+        "log-swap",
+        "owned",
+    ]) {
+        let codeReads = 0;
+        let reasonReads = 0;
+        let closeLogs = 0;
+        const reportedErrors = [];
+        const sockets = [];
+        let api;
+        class FakeWS {
+            constructor(url) {
+                this.url = url;
+                this.readyState = FakeWS.OPEN;
+                sockets.push(this);
+            }
+            send() {}
+            close() {
+                this.readyState = FakeWS.CLOSED;
+            }
+        }
+        FakeWS.CONNECTING = 0;
+        FakeWS.OPEN = 1;
+        FakeWS.CLOSED = 3;
+        const ctx = loadScript("gemini-live-api.js", ["GeminiLiveAPI"], {
+            WebSocket: FakeWS,
+            console: {
+                log(...args) {
+                    if (args.join(" ").includes("websocket closed:")) {
+                        closeLogs++;
+                        if (mode === "log-disconnect") {
+                            api.disconnect();
+                        } else if (mode === "log-swap") {
+                            api.webSocket = new FakeWS("ws://replacement/ws");
+                        }
+                    }
+                },
+                warn() {},
+                error() {},
+            },
+            setTimeout: () => 1,
+            clearTimeout() {},
+            setInterval: () => 1,
+            clearInterval() {},
+            document: { getElementById: () => ({ textContent: "" }) },
+        });
+        api = new ctx.GeminiLiveAPI("ws://x/ws", "/api/control", "/api/post_endpoint");
+        api.onErrorMessage = (msg) => reportedErrors.push(msg);
+        api.setupWebSocketToService("s1");
+        const firstWs = sockets[0];
+        const onClose = firstWs.onclose;
+        let replacementWs = null;
+        if (mode === "entry-disconnect") {
+            api.disconnect();
+        } else if (mode === "entry-swap") {
+            replacementWs = new FakeWS("ws://replacement/ws");
+            api.webSocket = replacementWs;
+        }
+        onClose({
+            get code() {
+                codeReads++;
+                if (mode === "code-disconnect") {
+                    api.disconnect();
+                } else if (mode === "code-swap") {
+                    replacementWs = new FakeWS("ws://replacement/ws");
+                    api.webSocket = replacementWs;
+                }
+                return 1006;
+            },
+            get reason() {
+                reasonReads++;
+                if (mode === "reason-disconnect") {
+                    api.disconnect();
+                } else if (mode === "reason-swap") {
+                    replacementWs = new FakeWS("ws://replacement/ws");
+                    api.webSocket = replacementWs;
+                }
+                return "closed";
+            },
+        });
+        if (mode === "entry-disconnect" || mode === "entry-swap") {
+            assert.equal(codeReads, 0, `${mode}: skipped event.code getter`);
+            assert.equal(reasonReads, 0, `${mode}: skipped event.reason getter`);
+            assert.equal(closeLogs, 0, `${mode}: skipped stale close log`);
+            assert.deepEqual(reportedErrors, [], `${mode}: suppressed error report`);
+        } else if (mode === "code-disconnect" || mode === "code-swap") {
+            assert.equal(codeReads, 1, `${mode}: read event.code once`);
+            assert.equal(reasonReads, 0, `${mode}: skipped event.reason getter`);
+            assert.equal(closeLogs, 0, `${mode}: skipped stale close log`);
+            assert.deepEqual(reportedErrors, [], `${mode}: suppressed error report`);
+        } else if (mode === "reason-disconnect" || mode === "reason-swap") {
+            assert.equal(codeReads, 1, `${mode}: read event.code once`);
+            assert.equal(reasonReads, 1, `${mode}: read event.reason once`);
+            assert.equal(closeLogs, 0, `${mode}: skipped stale close log`);
+            assert.deepEqual(reportedErrors, [], `${mode}: suppressed error report`);
+        } else if (mode === "log-disconnect" || mode === "log-swap") {
+            assert.equal(codeReads, 1, `${mode}: read event.code once`);
+            assert.equal(reasonReads, 1, `${mode}: read event.reason once`);
+            assert.equal(closeLogs, 1, `${mode}: logged once before supersession`);
+            assert.deepEqual(reportedErrors, [], `${mode}: suppressed error report after log`);
+            if (mode === "log-swap") {
+                assert.equal(api.webSocket, sockets[1], `${mode}: preserved replacement webSocket`);
+            }
+        } else {
+            assert.equal(codeReads, 1, "owned: read event.code once");
+            assert.equal(reasonReads, 1, "owned: read event.reason once");
+            assert.equal(closeLogs, 1, "owned: logged close once");
+            assert.equal(api.webSocket, null, "owned: cleared closed webSocket");
+            assert.equal(reportedErrors.length, 1, "owned: reported close error");
+        }
+        if (replacementWs) {
+            assert.equal(api.webSocket, replacementWs, `${mode}: preserved replacement webSocket`);
+        }
+    }
+
+    // 2. fetchJson(): aborting signal inside console.log("Received data:") rejects with abort error;
+    //    unaborted control still resolves with the parsed payload.
+    for (const mode of ["aborted-in-log", "owned"]) {
+        const ac = new AbortController();
+        let sawReceivedLog = false;
+        const ctx = loadScript("gemini-live-api.js", ["GeminiLiveAPI"], {
+            AbortController,
+            fetch: async () => ({
+                ok: true,
+                status: 200,
+                json: async () => ({ ok: true }),
+            }),
+            console: {
+                log(...args) {
+                    if (args.join(" ").includes("Received data:")) {
+                        sawReceivedLog = true;
+                        if (mode === "aborted-in-log") {
+                            ac.abort(new Error("aborted in log"));
+                        }
+                    }
+                },
+                warn() {},
+                error() {},
+            },
+        });
+        const api = new ctx.GeminiLiveAPI("ws://x/ws", "/api/control", "/api/post_endpoint");
+        if (mode === "aborted-in-log") {
+            await assert.rejects(
+                () => api.fetchJson("/api/control", { a: 1 }, ac.signal),
+                (err) => Boolean(err && err.message === "aborted in log")
+            );
+            assert.equal(sawReceivedLog, true, "aborted-in-log: triggered during Received data log");
+        } else {
+            const result = await api.fetchJson("/api/control", { a: 1 }, ac.signal);
+            assert.equal(sawReceivedLog, true, "owned: logged Received data");
+            assert.deepEqual(JSON.parse(JSON.stringify(result)), { ok: true });
+        }
+    }
+});

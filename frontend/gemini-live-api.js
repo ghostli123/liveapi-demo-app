@@ -5573,15 +5573,25 @@ class GeminiLiveAPI {
                 }
             }
 
+            const isCloseWebSocketOwned = () =>
+                !isSetupSuperseded() &&
+                readErrorProp(this, "webSocket") === webSocket &&
+                !isSetupSuperseded();
+
             webSocket.onclose = (event) => {
+                if (!isCloseWebSocketOwned()) {
+                    return; // Superseded by disconnect() or resume().
+                }
                 const code = readErrorProp(event, "code");
+                if (!isCloseWebSocketOwned()) {
+                    return; // Superseded while reading close code.
+                }
                 const reason = readErrorProp(event, "reason");
+                if (!isCloseWebSocketOwned()) {
+                    return; // Superseded while reading close reason.
+                }
                 console.log("websocket closed: ", code, reason);
-                if (
-                    isSetupSuperseded() ||
-                    readErrorProp(this, "webSocket") !== webSocket ||
-                    isSetupSuperseded()
-                ) {
+                if (!isCloseWebSocketOwned()) {
                     return; // Superseded by disconnect() or resume().
                 }
                 const closeWsGen = bumpApiCounter(wsCloseCounts, this);
@@ -7280,6 +7290,9 @@ class GeminiLiveAPI {
                 );
             }
             console.log("Received data:", receivedData);
+            if (isSignalAborted(signal)) {
+                throw abortSentinel;
+            }
             return receivedData;
         } catch (error) {
             if (error === abortSentinel || isSignalAborted(signal)) {

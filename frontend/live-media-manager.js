@@ -9566,10 +9566,34 @@ class G3RtcWebRtcManager {
                         if (!shouldFail || isTimerSuperseded()) {
                             return;
                         }
+                        /** @type {PropertyDescriptor | null} */
+                        let pcDescBeforeWarn = null;
+                        try {
+                            pcDescBeforeWarn = Object.getOwnPropertyDescriptor(this, "pc") || null;
+                        } catch {
+                            pcDescBeforeWarn = null;
+                        }
                         console.warn("[WebRTC] Not connected after", WEBRTC_CONNECT_TIMEOUT_MS, "ms");
+                        const isTimeoutStillOwned = () => {
+                            if (isTimerSuperseded()) {
+                                return false;
+                            }
+                            try {
+                                const desc = Object.getOwnPropertyDescriptor(this, "pc");
+                                if (desc && "value" in desc) {
+                                    return desc.value === pc && !isTimerSuperseded();
+                                }
+                                if (desc && pcDescBeforeWarn && desc.get === pcDescBeforeWarn.get) {
+                                    return !isTimerSuperseded();
+                                }
+                            } catch {
+                                return false;
+                            }
+                            return readTeardownField(() => this.pc) === pc && !isTimerSuperseded();
+                        };
                         runWebRtcTeardownMethod(this, "_failConnection", {
                             warnLabel: "[WebRTC] connect timeout failure handler error:",
-                            shouldRun: () => !isTimerSuperseded(),
+                            shouldRun: isTimeoutStillOwned,
                         });
                     }, WEBRTC_CONNECT_TIMEOUT_MS);
                     if (connectTimerFired || !isStillOwned()) {
