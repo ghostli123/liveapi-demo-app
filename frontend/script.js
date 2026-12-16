@@ -8473,6 +8473,8 @@ function connectBtnClick() {
                             reportConnectFailure(error);
                         }
                     });
+                } else {
+                    suppressNativePromiseRejection();
                 }
             } catch (error) {
                 suppressNativePromiseRejection();

@@ -1163,12 +1163,16 @@ class LiveAudioOutputManager {
             const isCatchSuperseded = () =>
                 isFailureSuperseded() || (!initCalled && (audioOutputInitCounts.get(this) || 0) !== initBeforeEntry);
             if (!isCatchSuperseded()) {
+                const initBeforeLog = audioOutputInitCounts.get(this) || 0;
                 try {
                     console.error("Error playing audio chunk:", error);
                 } catch {
                     // Best effort; still report failure below if owned.
                 }
-                if (!isCatchSuperseded()) {
+                if (
+                    !isCatchSuperseded() &&
+                    (audioOutputInitCounts.get(this) || 0) === initBeforeLog
+                ) {
                     runAudioOutputMethod(this, "reportFailure");
                 }
             }
@@ -1573,6 +1577,8 @@ class LiveAudioOutputManager {
                     }
                     if (typeof then === "function") {
                         then.call(result, undefined, warnOnce);
+                    } else {
+                        suppressNativePromiseRejection(result);
                     }
                 } catch (error) {
                     suppressNativePromiseRejection(result);
@@ -5747,6 +5753,8 @@ class LiveFrameSource {
                         if (isSuperseded()) return;
                         console.error("Error capturing video frame:", error);
                     });
+                } else {
+                    suppressNativePromiseRejection(frameData);
                 }
             } catch (error) {
                 suppressNativePromiseRejection(frameData);
@@ -6173,6 +6181,8 @@ function invokeMediaCallbackIf(receiver, propertyName, shouldRun, ...args) {
                     if (!shouldRun()) return;
                     logOnce(error);
                 });
+            } else {
+                suppressNativePromiseRejection(result);
             }
         } catch (error) {
             suppressNativePromiseRejection(result);
@@ -6225,6 +6235,8 @@ function playVideoElement(video, onError, isStillOwned = null) {
             }
             if (typeof then === "function") {
                 then.call(result, undefined, handleOnce);
+            } else {
+                suppressNativePromiseRejection(result);
             }
         } catch (error) {
             suppressNativePromiseRejection(result);

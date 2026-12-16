@@ -61038,3 +61038,184 @@ test("G3RtcWebRtcManager.completeSession() connect timeout guards post-warn and 
         }
     }
 });
+
+test("media helpers suppress rejected native Promises whose .then is shadowed by a non-function", async () => {
+    const makeRejectedNullThen = (PromiseCtor, label) => {
+        const p = PromiseCtor.reject(new Error(label));
+        Object.defineProperty(p, "then", { value: null });
+        return p;
+    };
+    const spyProtoThen = (PromiseCtor) => {
+        const orig = PromiseCtor.prototype.then;
+        let calls = 0;
+        const held = [];
+        PromiseCtor.prototype.then = function (...args) {
+            calls++;
+            return orig.apply(this, args);
+        };
+        return {
+            track(p) {
+                held.push(p);
+                return p;
+            },
+            get calls() {
+                return calls;
+            },
+            restore() {
+                PromiseCtor.prototype.then = orig;
+                for (const p of held) orig.call(p, undefined, () => {});
+            },
+        };
+    };
+
+    // 1. LiveAudioOutputManager._resumeAudioContext()
+    {
+        let resumeCalls = 0;
+        const ctx = loadScript("live-media-manager.js", ["LiveAudioOutputManager", "Promise"], {
+            console: { log() {}, warn() {}, error() {} },
+        });
+        const spy = spyProtoThen(ctx.Promise);
+        try {
+            const mgr = new ctx.LiveAudioOutputManager();
+            mgr._resumeAudioContext({
+                state: "suspended",
+                resume: () => {
+                    resumeCalls++;
+                    return spy.track(makeRejectedNullThen(ctx.Promise, "resume null-then"));
+                },
+            });
+            assert.equal(resumeCalls, 1, "_resumeAudioContext: called resume()");
+            assert.equal(spy.calls, 1, "_resumeAudioContext: suppressed null-.then native Promise");
+        } finally {
+            spy.restore();
+        }
+    }
+
+    // 2. LiveFrameSource.newFrame()
+    {
+        let captureCalls = 0;
+        const ctx = loadScript("live-media-manager.js", ["LiveVideoManager", "Promise"], {
+            console: { log() {}, warn() {}, error() {} },
+        });
+        const spy = spyProtoThen(ctx.Promise);
+        try {
+            const mgr = new ctx.LiveVideoManager({}, {});
+            mgr.captureFrameB64 = () => {
+                captureCalls++;
+                return spy.track(makeRejectedNullThen(ctx.Promise, "newFrame null-then"));
+            };
+            mgr.newFrame();
+            assert.equal(captureCalls, 1, "LiveFrameSource.newFrame: called captureFrameB64()");
+            assert.equal(spy.calls, 1, "LiveFrameSource.newFrame: suppressed null-.then native Promise");
+        } finally {
+            spy.restore();
+        }
+    }
+
+    // 3. invokeMediaCallbackIf() via LiveVideoOutputManager.failPlayback()
+    {
+        let cbCalls = 0;
+        const ctx = loadScript("live-media-manager.js", ["LiveVideoOutputManager", "Promise"], {
+            console: { log() {}, warn() {}, error() {} },
+        });
+        const spy = spyProtoThen(ctx.Promise);
+        try {
+            const mgr = new ctx.LiveVideoOutputManager();
+            mgr.onPlaybackError = () => {
+                cbCalls++;
+                return spy.track(makeRejectedNullThen(ctx.Promise, "mediaCb null-then"));
+            };
+            mgr.failPlayback("detail", "msg");
+            assert.equal(cbCalls, 1, "invokeMediaCallbackIf: invoked onPlaybackError");
+            assert.equal(spy.calls, 1, "invokeMediaCallbackIf: suppressed null-.then native Promise");
+        } finally {
+            spy.restore();
+        }
+    }
+
+    // 4. playVideoElement() via LiveVideoOutputManager.initMediaSource()
+    {
+        let playCalls = 0;
+        const video = {
+            style: {},
+            addEventListener() {},
+            removeEventListener() {},
+            play: () => {
+                playCalls++;
+                return spy.track(makeRejectedNullThen(ctx.Promise, "playVideo null-then"));
+            },
+        };
+        const ctx = loadScript("live-media-manager.js", ["LiveVideoOutputManager", "Promise"], {
+            console: { log() {}, warn() {}, error() {} },
+            document: { getElementById: (id) => (id === "video_player" ? video : null) },
+            MediaSource: class {
+                static isTypeSupported() {
+                    return true;
+                }
+                addEventListener() {}
+            },
+            URL: { createObjectURL: () => "blob:x", revokeObjectURL() {} },
+        });
+        const spy = spyProtoThen(ctx.Promise);
+        try {
+            const mgr = new ctx.LiveVideoOutputManager();
+            mgr.initMediaSource();
+            assert.equal(playCalls, 1, "playVideoElement: called video.play()");
+            assert.equal(spy.calls, 1, "playVideoElement: suppressed null-.then native Promise");
+        } finally {
+            spy.restore();
+        }
+    }
+});
+
+test("LiveAudioOutputManager.playAudioChunk() catch skips reportFailure after post-console.error init or close", () => {
+    for (const mode of ["init-in-log", "close-in-log", "owned"]) {
+        let mgr;
+        let initCalls = 0;
+        let reportCalls = 0;
+        const ctx = loadScript("live-media-manager.js", ["LiveAudioOutputManager"], {
+            console: {
+                log() {},
+                warn() {},
+                error(msg) {
+                    if (String(msg).includes("Error playing audio chunk:")) {
+                        if (mode === "init-in-log") {
+                            mgr._initializeAudioContext();
+                        } else if (mode === "close-in-log") {
+                            mgr.close();
+                        }
+                    }
+                },
+            },
+            atob,
+            AudioContext: class {
+                constructor() {
+                    this.state = "running";
+                    this.audioWorklet = { addModule: () => new Promise(() => {}) };
+                }
+                close() {
+                    this.state = "closed";
+                    return Promise.resolve();
+                }
+            },
+        });
+        mgr = new ctx.LiveAudioOutputManager();
+        mgr._initializeAudioContext = function () {
+            initCalls++;
+            if (initCalls === 1) {
+                throw new Error("custom init boom");
+            }
+            return ctx.LiveAudioOutputManager.prototype._initializeAudioContext.call(this);
+        };
+        mgr.reportFailure = () => {
+            reportCalls++;
+        };
+        mgr.playAudioChunk("AAAAAA==");
+        if (mode === "owned") {
+            assert.equal(initCalls, 1, "owned: ran failing init once");
+            assert.equal(reportCalls, 1, "owned: reported audio playback failure once");
+        } else {
+            assert.equal(reportCalls, 0, `${mode}: skipped stale reportFailure after post-log lifecycle change`);
+        }
+    }
+});

@@ -54906,3 +54906,70 @@ test("handleFunctionCallRequest() skips stale #disconnected DOM lookup after con
         }
     }
 });
+
+test("connectBtnClick() suppresses rejected native Promise with non-function .then", () => {
+    for (const mode of ["null-then", "function-then"]) {
+        let spyCalls = 0;
+        let connectCalls = 0;
+        const held = [];
+        let origThen;
+        let reportedError = null;
+        const app = loadSession({
+            Promise,
+            location: { protocol: "https:", host: "example.com" },
+            getAvatarVideoElement: () => null,
+            console: {
+                log() {},
+                warn() {},
+                error(msg, err) {
+                    if (String(msg).includes("Failed to start session:")) {
+                        reportedError = err;
+                    }
+                },
+            },
+        });
+        const PromiseCtor = Promise;
+        app.context.AppState.geminiLiveApi = new Proxy(
+            {
+                connect() {
+                    connectCalls++;
+                    if (mode === "null-then") {
+                        const p = PromiseCtor.reject(new Error("connect null-then"));
+                        Object.defineProperty(p, "then", { value: null });
+                        held.push(p);
+                        return p;
+                    }
+                    return {
+                        then(_onFulfilled, onRejected) {
+                            onRejected(new Error("connect rejected"));
+                        },
+                    };
+                },
+            },
+            {
+                get(t, k) {
+                    return k in t ? t[k] : () => {};
+                },
+            }
+        );
+        origThen = PromiseCtor.prototype.then;
+        PromiseCtor.prototype.then = function (...args) {
+            spyCalls++;
+            return origThen.apply(this, args);
+        };
+        try {
+            app.context.connectBtnClick();
+            assert.equal(connectCalls, 1, `${mode}: called api.connect() once`);
+            if (mode === "null-then") {
+                assert.equal(spyCalls, 1, "null-then: suppressed rejection via Promise.prototype.then");
+                assert.equal(reportedError, null, "null-then: non-thenable does not report connect failure");
+            } else {
+                assert.ok(reportedError instanceof Error, "function-then: reported connect failure");
+                assert.equal(reportedError.message, "connect rejected");
+            }
+        } finally {
+            PromiseCtor.prototype.then = origThen;
+            for (const p of held) origThen.call(p, undefined, () => {});
+        }
+    }
+});
