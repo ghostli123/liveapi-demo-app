@@ -1745,7 +1745,11 @@ class LiveAudioOutputManager {
                   (audioOutputResumeContextCounts.get(this) || 0) !== resumeContextCount
                 : isEntrySuperseded();
             if (!superseded) {
-                console.error("Could not start the audio player:", error);
+                try {
+                    console.error("Could not start the audio player:", error);
+                } catch {
+                    // Best effort; Connect goes on without sound.
+                }
             }
             return;
         }
@@ -1768,7 +1772,7 @@ class LiveAudioOutputManager {
         } catch {
             // Best effort; ignore throwing init.ready getters while resuming playback.
         }
-        suppressPromiseRejection(ready);
+        suppressPromiseRejection(ready, () => !isSupersededAfterInit());
         if (isSupersededAfterInit()) return;
         let audioContext = null;
         try {
@@ -4565,11 +4569,7 @@ class MicLevelMeter {
                 } catch {
                     // Best effort; the meter still reads silence if resume is blocked.
                 }
-                if (isStartCurrent()) {
-                    suppressPromiseRejection(resumeResult);
-                } else {
-                    suppressNativePromiseRejection(resumeResult);
-                }
+                suppressPromiseRejection(resumeResult, isStartCurrent);
             }
             if ((micLevelMeterStartCounts.get(this) || 0) !== startCount) {
                 if (!closedMicLevelContexts.has(context)) {
@@ -10382,7 +10382,7 @@ class G3RtcWebRtcManager {
             }
             const pending = replaceTrack.call(sender, track);
             if (isAborted()) {
-                suppressPromiseRejection(pending);
+                suppressNativePromiseRejection(pending);
                 return;
             }
             suppressNativePromiseRejection(pending);
@@ -10512,7 +10512,7 @@ class G3RtcWebRtcManager {
             if (isAborted()) return;
             const pending = setParameters.call(sender, params);
             if (isAborted()) {
-                suppressPromiseRejection(pending);
+                suppressNativePromiseRejection(pending);
                 return;
             }
             suppressNativePromiseRejection(pending);

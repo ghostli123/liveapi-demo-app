@@ -63979,3 +63979,386 @@ test("stopStreamTracks, LiveAudioInputManager teardown, clearPreviewSrcObject, a
         assert.equal(warns.length, 6, `all 6 console.warn paths attempted (throwLog=${throwLog})`);
     }
 });
+
+test("LiveAudioOutputManager.resumeContext and MicLevelMeter.start gate suppressPromiseRejection on ownership and isolate throwing console.error", async () => {
+    const unhandled = [];
+    const onUnhandled = (reason) => unhandled.push(reason);
+    process.on("unhandledRejection", onUnhandled);
+    try {
+        // 1. LiveAudioOutputManager.resumeContext(): throwing and non-throwing console.error
+        //    when _initializeAudioContext() throws synchronously.
+        for (const throwLog of [false, true]) {
+            const errors = [];
+            const ctx = loadScript("live-media-manager.js", ["LiveAudioOutputManager"], {
+                console: {
+                    log() {},
+                    warn() {},
+                    error(...args) {
+                        errors.push(args);
+                        if (throwLog) throw new Error("resumeContext console.error boom");
+                    },
+                },
+            });
+            const mgr = new ctx.LiveAudioOutputManager();
+            mgr._initializeAudioContext = () => {
+                throw new Error("init boom");
+            };
+            assert.doesNotThrow(() => mgr.resumeContext(), `resumeContext isolates console.error (throwLog=${throwLog})`);
+            assert.equal(errors.length, 1, `resumeContext attempted console.error (throwLog=${throwLog})`);
+            assert.match(String(errors[0][0]), /Could not start the audio player/);
+        }
+
+        // 2. LiveAudioOutputManager.resumeContext(): superseded init.ready custom thenables skip
+        //    .catch/.then while superseded rejected native Promises stay suppressed and owned thenables still run.
+        {
+            const ctx = loadScript("live-media-manager.js", ["LiveAudioOutputManager"], {
+                console: { log() {}, warn() {}, error() {} },
+            });
+
+            // 2a. init.ready getter closes manager and returns custom thenable.
+            let closedCatchReads = 0;
+            let closedThenReads = 0;
+            let closedResumeCalls = 0;
+            const mgrClosed = new ctx.LiveAudioOutputManager();
+            mgrClosed._resumeAudioContext = () => {
+                closedResumeCalls++;
+            };
+            mgrClosed._initializeAudioContext = () => ({
+                get ready() {
+                    mgrClosed.close();
+                    return {
+                        get catch() {
+                            closedCatchReads++;
+                            return () => {};
+                        },
+                        get then() {
+                            closedThenReads++;
+                            return () => {};
+                        },
+                    };
+                },
+                audioContext: {},
+            });
+            mgrClosed.resumeContext();
+            assert.equal(closedCatchReads, 0, "superseded ready.catch getter not read");
+            assert.equal(closedThenReads, 0, "superseded ready.then getter not read");
+            assert.equal(closedResumeCalls, 0, "superseded _resumeAudioContext not called");
+
+            // 2b. ready.catch getter closes manager and returns undefined -> ready.then not read.
+            let catchCloseThenReads = 0;
+            const mgrCatchClose = new ctx.LiveAudioOutputManager();
+            mgrCatchClose._initializeAudioContext = () => ({
+                ready: {
+                    get catch() {
+                        mgrCatchClose.close();
+                        return undefined;
+                    },
+                    get then() {
+                        catchCloseThenReads++;
+                        return () => {};
+                    },
+                },
+                audioContext: {},
+            });
+            mgrCatchClose.resumeContext();
+            assert.equal(catchCloseThenReads, 0, "ready.then not read after ready.catch closed manager");
+
+            // 2c. Superseded rejected native Promise with throwing .catch/.then stays suppressed.
+            let nativePropReads = 0;
+            const mgrNative = new ctx.LiveAudioOutputManager();
+            mgrNative._initializeAudioContext = () => ({
+                get ready() {
+                    mgrNative.close();
+                    const p = Promise.reject(new Error("superseded ready native reject"));
+                    Object.defineProperty(p, "catch", {
+                        get() {
+                            nativePropReads++;
+                            throw new Error("hostile catch");
+                        },
+                    });
+                    Object.defineProperty(p, "then", {
+                        get() {
+                            nativePropReads++;
+                            throw new Error("hostile then");
+                        },
+                    });
+                    return p;
+                },
+                audioContext: null,
+            });
+            mgrNative.resumeContext();
+            assert.equal(nativePropReads, 0, "native Promise rejection suppressed without reading .catch/.then");
+
+            // 2d. Owned custom thenable still suppresses rejection and resumes audioContext.
+            let ownedThenCalls = 0;
+            let ownedResumeCalls = 0;
+            const mgrOwned = new ctx.LiveAudioOutputManager();
+            mgrOwned._resumeAudioContext = () => {
+                ownedResumeCalls++;
+            };
+            mgrOwned._initializeAudioContext = () => ({
+                ready: {
+                    then(_onFulfilled, onRejected) {
+                        ownedThenCalls++;
+                        assert.equal(typeof onRejected, "function");
+                    },
+                },
+                audioContext: {},
+            });
+            mgrOwned.resumeContext();
+            assert.equal(ownedThenCalls, 1, "owned ready custom thenable still handled");
+            assert.equal(ownedResumeCalls, 1, "owned _resumeAudioContext still runs");
+        }
+
+        // 3. MicLevelMeter.start(): resumeResult.catch stopping the meter skips resumeResult.then,
+        //    already-stopped resumeResult suppresses native rejections without touching custom hooks,
+        //    and owned resumeResult still attaches rejection suppression.
+        {
+            // 3a. resumeResult.catch stops meter -> resumeResult.then is not read/called.
+            let stopInCatchThenReads = 0;
+            let meterA;
+            const ctxA = loadScript("live-media-manager.js", ["MicLevelMeter"], {
+                console: { log() {}, warn() {}, error() {} },
+                AudioContext: class {
+                    constructor() {
+                        this.state = "suspended";
+                    }
+                    resume() {
+                        return {
+                            get catch() {
+                                meterA.stop();
+                                return undefined;
+                            },
+                            get then() {
+                                stopInCatchThenReads++;
+                                return () => {};
+                            },
+                        };
+                    }
+                    close() {
+                        return Promise.resolve();
+                    }
+                },
+            });
+            meterA = new ctxA.MicLevelMeter(() => {});
+            meterA.start({});
+            assert.equal(stopInCatchThenReads, 0, "resumeResult.then not read after resumeResult.catch stopped meter");
+
+            // 3b. context.resume() stops meter and returns rejected native Promise with hostile .then/.catch.
+            let stoppedNativeReads = 0;
+            let meterB;
+            const ctxB = loadScript("live-media-manager.js", ["MicLevelMeter"], {
+                console: { log() {}, warn() {}, error() {} },
+                AudioContext: class {
+                    constructor() {
+                        this.state = "suspended";
+                    }
+                    resume() {
+                        meterB.stop();
+                        const p = Promise.reject(new Error("stopped meter native resume reject"));
+                        Object.defineProperty(p, "catch", {
+                            get() {
+                                stoppedNativeReads++;
+                                throw new Error("hostile catch");
+                            },
+                        });
+                        Object.defineProperty(p, "then", {
+                            get() {
+                                stoppedNativeReads++;
+                                throw new Error("hostile then");
+                            },
+                        });
+                        return p;
+                    }
+                    close() {
+                        return Promise.resolve();
+                    }
+                },
+            });
+            meterB = new ctxB.MicLevelMeter(() => {});
+            meterB.start({});
+            assert.equal(stoppedNativeReads, 0, "stopped meter native resume rejection suppressed without prop reads");
+
+            // 3c. Owned resumeResult custom thenable still attaches rejection suppression.
+            let ownedCatchCalls = 0;
+            const ctxC = loadScript("live-media-manager.js", ["MicLevelMeter"], {
+                console: { log() {}, warn() {}, error() {} },
+                requestAnimationFrame: () => 1,
+                cancelAnimationFrame() {},
+                AudioContext: class {
+                    constructor() {
+                        this.state = "suspended";
+                    }
+                    resume() {
+                        return {
+                            catch(fn) {
+                                ownedCatchCalls++;
+                                assert.equal(typeof fn, "function");
+                            },
+                        };
+                    }
+                    createAnalyser() {
+                        return { fftSize: 512, getFloatTimeDomainData() {} };
+                    }
+                    createMediaStreamSource() {
+                        return { connect() {}, disconnect() {} };
+                    }
+                    close() {
+                        return Promise.resolve();
+                    }
+                },
+            });
+            const meterC = new ctxC.MicLevelMeter(() => {});
+            meterC.start({});
+            assert.equal(ownedCatchCalls, 1, "owned resumeResult custom thenable still suppresses rejections");
+            meterC.stop();
+        }
+
+        await new Promise((r) => setTimeout(r, 0));
+        assert.deepEqual(unhandled, [], "no unhandled rejections leaked");
+    } finally {
+        process.off("unhandledRejection", onUnhandled);
+    }
+});
+
+test("G3RtcWebRtcManager._replaceTrack and _applyVideoSenderMaxFramerate skip custom thenable hooks once aborted while suppressing native rejections", async () => {
+    const unhandled = [];
+    const onUnhandled = (reason) => unhandled.push(reason);
+    process.on("unhandledRejection", onUnhandled);
+    try {
+        const ctx = loadScript("live-media-manager.js", ["G3RtcWebRtcManager"], {
+            console: { log() {}, warn() {}, error() {} },
+        });
+
+        for (const abortVia of ["close", "shouldAbort"]) {
+            // 1. _replaceTrack(): custom thenable and rejected native Promise on abort.
+            let replaceCatchReads = 0;
+            let replaceThenReads = 0;
+            let aborted = false;
+            const rtc1 = new ctx.G3RtcWebRtcManager();
+            await rtc1._replaceTrack(
+                {
+                    replaceTrack() {
+                        if (abortVia === "close") rtc1.close();
+                        else aborted = true;
+                        return {
+                            get catch() {
+                                replaceCatchReads++;
+                                return () => {};
+                            },
+                            get then() {
+                                replaceThenReads++;
+                                return () => {};
+                            },
+                        };
+                    },
+                },
+                null,
+                abortVia === "shouldAbort" ? () => aborted : null
+            );
+            assert.equal(replaceCatchReads, 0, `_replaceTrack aborted (${abortVia}) did not read .catch`);
+            assert.equal(replaceThenReads, 0, `_replaceTrack aborted (${abortVia}) did not read .then`);
+
+            let replaceNativeReads = 0;
+            aborted = false;
+            const rtc1Native = new ctx.G3RtcWebRtcManager();
+            await rtc1Native._replaceTrack(
+                {
+                    replaceTrack() {
+                        if (abortVia === "close") rtc1Native.close();
+                        else aborted = true;
+                        const p = Promise.reject(new Error(`aborted replaceTrack native (${abortVia})`));
+                        Object.defineProperty(p, "catch", {
+                            get() {
+                                replaceNativeReads++;
+                                throw new Error("hostile catch");
+                            },
+                        });
+                        Object.defineProperty(p, "then", {
+                            get() {
+                                replaceNativeReads++;
+                                throw new Error("hostile then");
+                            },
+                        });
+                        return p;
+                    },
+                },
+                null,
+                abortVia === "shouldAbort" ? () => aborted : null
+            );
+            assert.equal(replaceNativeReads, 0, `_replaceTrack aborted (${abortVia}) suppressed native rejection directly`);
+
+            // 2. _applyVideoSenderMaxFramerate(): custom thenable and rejected native Promise on abort.
+            let paramsCatchReads = 0;
+            let paramsThenReads = 0;
+            aborted = false;
+            const rtc2 = new ctx.G3RtcWebRtcManager();
+            await rtc2._applyVideoSenderMaxFramerate(
+                {
+                    getParameters() {
+                        return { encodings: [{}] };
+                    },
+                    setParameters() {
+                        if (abortVia === "close") rtc2.close();
+                        else aborted = true;
+                        return {
+                            get catch() {
+                                paramsCatchReads++;
+                                return () => {};
+                            },
+                            get then() {
+                                paramsThenReads++;
+                                return () => {};
+                            },
+                        };
+                    },
+                },
+                1,
+                abortVia === "shouldAbort" ? () => aborted : null
+            );
+            assert.equal(paramsCatchReads, 0, `_applyVideoSenderMaxFramerate aborted (${abortVia}) did not read .catch`);
+            assert.equal(paramsThenReads, 0, `_applyVideoSenderMaxFramerate aborted (${abortVia}) did not read .then`);
+
+            let paramsNativeReads = 0;
+            aborted = false;
+            const rtc2Native = new ctx.G3RtcWebRtcManager();
+            await rtc2Native._applyVideoSenderMaxFramerate(
+                {
+                    getParameters() {
+                        return { encodings: [{}] };
+                    },
+                    setParameters() {
+                        if (abortVia === "close") rtc2Native.close();
+                        else aborted = true;
+                        const p = Promise.reject(new Error(`aborted setParameters native (${abortVia})`));
+                        Object.defineProperty(p, "catch", {
+                            get() {
+                                paramsNativeReads++;
+                                throw new Error("hostile catch");
+                            },
+                        });
+                        Object.defineProperty(p, "then", {
+                            get() {
+                                paramsNativeReads++;
+                                throw new Error("hostile then");
+                            },
+                        });
+                        return p;
+                    },
+                },
+                1,
+                abortVia === "shouldAbort" ? () => aborted : null
+            );
+            assert.equal(
+                paramsNativeReads,
+                0,
+                `_applyVideoSenderMaxFramerate aborted (${abortVia}) suppressed native rejection directly`
+            );
+        }
+
+        await new Promise((r) => setTimeout(r, 0));
+        assert.deepEqual(unhandled, [], "no unhandled rejections leaked");
+    } finally {
+        process.off("unhandledRejection", onUnhandled);
+    }
+});
