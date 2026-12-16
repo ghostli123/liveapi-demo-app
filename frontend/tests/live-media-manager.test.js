@@ -63502,3 +63502,480 @@ test("invokeMediaCallbackIf() and playVideoElement() isolate throwing console.er
         process.off("unhandledRejection", onUnhandled);
     }
 });
+
+test("closeAudioContext, worklet teardown, and LiveAudioOutputManager.close tolerate throwing console.error", () => {
+    for (const throwLog of [true, false]) {
+        const errors = [];
+        const ctx = loadScript(
+            "live-media-manager.js",
+            [
+                "closeAudioContext",
+                "disconnectAudioWorkletNode",
+                "releaseAudioWorkletNode",
+                "LiveAudioOutputManager",
+            ],
+            {
+                console: {
+                    log() {},
+                    warn() {},
+                    error(...args) {
+                        errors.push(args);
+                        if (throwLog) throw new Error("console.error boom");
+                    },
+                },
+            }
+        );
+
+        // 1. closeAudioContext() isolates throwing console.error when audioContext.close() throws.
+        assert.doesNotThrow(() => {
+            ctx.closeAudioContext(
+                {
+                    state: "running",
+                    close() {
+                        throw new Error("ctx close boom");
+                    },
+                },
+                "Error closing context:"
+            );
+        }, `closeAudioContext (throwLog=${throwLog})`);
+
+        // 2. disconnectAudioWorkletNode() isolates throwing console.error when disconnect() throws.
+        assert.doesNotThrow(() => {
+            ctx.disconnectAudioWorkletNode({
+                disconnect() {
+                    throw new Error("disconnect boom");
+                },
+            });
+        }, `disconnectAudioWorkletNode (throwLog=${throwLog})`);
+
+        // 3. releaseAudioWorkletNode() still calls disconnect() when onprocessorerror and console.error throw.
+        let releasedDisconnects = 0;
+        assert.doesNotThrow(() => {
+            ctx.releaseAudioWorkletNode({
+                set onprocessorerror(_) {
+                    throw new Error("onprocessorerror setter boom");
+                },
+                disconnect() {
+                    releasedDisconnects++;
+                    throw new Error("release disconnect boom");
+                },
+            });
+        }, `releaseAudioWorkletNode (throwLog=${throwLog})`);
+        assert.equal(releasedDisconnects, 1, `releaseAudioWorkletNode reached disconnect (throwLog=${throwLog})`);
+
+        // 4a. LiveAudioOutputManager.close() finishes port clear, disconnect, and context close
+        //     when workletNode.onprocessorerror setter and console.error both throw.
+        const mgrA = new ctx.LiveAudioOutputManager();
+        let clearedA = 0;
+        let disconnectedA = 0;
+        let closedA = 0;
+        mgrA.workletNode = {
+            set onprocessorerror(_) {
+                throw new Error("close onprocessorerror boom");
+            },
+            port: {
+                postMessage(msg) {
+                    if (msg === "clear") clearedA++;
+                },
+            },
+            disconnect() {
+                disconnectedA++;
+            },
+        };
+        mgrA.audioContext = {
+            state: "running",
+            close() {
+                closedA++;
+            },
+        };
+        assert.doesNotThrow(() => mgrA.close(), `LiveAudioOutputManager.close onprocessorerror (throwLog=${throwLog})`);
+        assert.equal(clearedA, 1, `close posted clear (throwLog=${throwLog})`);
+        assert.equal(disconnectedA, 1, `close disconnected workletNode (throwLog=${throwLog})`);
+        assert.equal(closedA, 1, `close closed audioContext (throwLog=${throwLog})`);
+
+        // 4b. LiveAudioOutputManager.close() still closes audioContext when workletNode.disconnect()
+        //     and console.error both throw.
+        const mgrB = new ctx.LiveAudioOutputManager();
+        let closedB = 0;
+        mgrB.workletNode = {
+            onprocessorerror: () => {},
+            disconnect() {
+                throw new Error("close disconnect boom");
+            },
+        };
+        mgrB.audioContext = {
+            state: "running",
+            close() {
+                closedB++;
+            },
+        };
+        assert.doesNotThrow(() => mgrB.close(), `LiveAudioOutputManager.close disconnect (throwLog=${throwLog})`);
+        assert.equal(closedB, 1, `close closed audioContext after disconnect throw (throwLog=${throwLog})`);
+
+        assert.equal(errors.length, 6, `all 6 console.error paths attempted (throwLog=${throwLog})`);
+    }
+});
+
+test("stopStreamTracks, LiveAudioInputManager teardown, clearPreviewSrcObject, and clearMatchingVideoSrc tolerate throwing console loggers", async () => {
+    for (const throwLog of [true, false]) {
+        const errors = [];
+        const warns = [];
+        const ctx = loadScript(
+            "live-media-manager.js",
+            [
+                "stopStreamTracks",
+                "LiveAudioInputManager",
+                "clearPreviewSrcObject",
+                "clearMatchingVideoSrc",
+            ],
+            {
+                console: {
+                    log() {},
+                    warn(...args) {
+                        warns.push(args);
+                        if (throwLog) throw new Error("console.warn boom");
+                    },
+                    error(...args) {
+                        errors.push(args);
+                        if (throwLog) throw new Error("console.error boom");
+                    },
+                },
+            }
+        );
+
+        // 1. stopStreamTracks(): all 5 error-logging branches tolerate throwing console.error,
+        //    and a throwing track1.stop() still stops track2.
+        assert.doesNotThrow(() => {
+            ctx.stopStreamTracks(
+                {
+                    getTracks() {
+                        throw new Error("getTracks boom");
+                    },
+                },
+                "microphone"
+            );
+        }, `stopStreamTracks getTracks (throwLog=${throwLog})`);
+        assert.doesNotThrow(() => {
+            ctx.stopStreamTracks(
+                {
+                    getTracks() {
+                        return {
+                            [Symbol.iterator]() {
+                                throw new Error("iterator getter boom");
+                            },
+                        };
+                    },
+                },
+                "microphone"
+            );
+        }, `stopStreamTracks Symbol.iterator (throwLog=${throwLog})`);
+        assert.doesNotThrow(() => {
+            ctx.stopStreamTracks(
+                {
+                    getTracks() {
+                        return {
+                            [Symbol.iterator]() {
+                                return {
+                                    get next() {
+                                        throw new Error("next getter boom");
+                                    },
+                                };
+                            },
+                        };
+                    },
+                },
+                "microphone"
+            );
+        }, `stopStreamTracks iterator.next getter (throwLog=${throwLog})`);
+        assert.doesNotThrow(() => {
+            ctx.stopStreamTracks(
+                {
+                    getTracks() {
+                        return {
+                            [Symbol.iterator]() {
+                                return {
+                                    next() {
+                                        throw new Error("next call boom");
+                                    },
+                                };
+                            },
+                        };
+                    },
+                },
+                "microphone"
+            );
+        }, `stopStreamTracks iterator.next call (throwLog=${throwLog})`);
+        let track2Stopped = 0;
+        assert.doesNotThrow(() => {
+            ctx.stopStreamTracks(
+                {
+                    getTracks() {
+                        return [
+                            {
+                                stop() {
+                                    throw new Error("track1 stop boom");
+                                },
+                            },
+                            {
+                                stop() {
+                                    track2Stopped++;
+                                },
+                            },
+                        ];
+                    },
+                },
+                "microphone"
+            );
+        }, `stopStreamTracks track1 stop (throwLog=${throwLog})`);
+        assert.equal(track2Stopped, 1, `stopStreamTracks stopped track2 (throwLog=${throwLog})`);
+
+        // 2a. LiveAudioInputManager.disconnectMicrophone() finishes processor.disconnect() and
+        //     audioContext.close() when processor.port and console.error throw.
+        const inputA = new ctx.LiveAudioInputManager();
+        let procDiscA = 0;
+        let ctxClosedA = 0;
+        inputA.processor = {
+            get port() {
+                throw new Error("port boom");
+            },
+            disconnect() {
+                procDiscA++;
+            },
+        };
+        inputA.audioContext = {
+            state: "running",
+            close() {
+                ctxClosedA++;
+            },
+        };
+        assert.doesNotThrow(() => inputA.disconnectMicrophone(), `disconnectMicrophone port (throwLog=${throwLog})`);
+        assert.equal(procDiscA, 1, `disconnectMicrophone disconnected processor (throwLog=${throwLog})`);
+        assert.equal(ctxClosedA, 1, `disconnectMicrophone closed audioContext (throwLog=${throwLog})`);
+
+        // 2b. LiveAudioInputManager.disconnectMicrophone() finishes audioContext.close() when
+        //     processor.disconnect() and console.error throw.
+        const inputB = new ctx.LiveAudioInputManager();
+        let ctxClosedB = 0;
+        inputB.processor = {
+            port: { onmessage: () => {} },
+            disconnect() {
+                throw new Error("proc disconnect boom");
+            },
+        };
+        inputB.audioContext = {
+            state: "running",
+            close() {
+                ctxClosedB++;
+            },
+        };
+        assert.doesNotThrow(
+            () => inputB.disconnectMicrophone(),
+            `disconnectMicrophone disconnect (throwLog=${throwLog})`
+        );
+        assert.equal(ctxClosedB, 1, `disconnectMicrophone closed context after disconnect throw (throwLog=${throwLog})`);
+
+        // 2c. LiveAudioInputManager.connectMicrophone() failure cleanup (disconnectLocalProcessor +
+        //     _releaseConnectResources) still disconnects processor, stops stream tracks, closes
+        //     audioContext, and rejects with the original setup error when console.error throws.
+        for (const failOn of ["port", "disconnect"]) {
+            let localDisc = 0;
+            let localTrackStop = 0;
+            let localCtxClose = 0;
+            let portReads = 0;
+            const fakeStream = {
+                getTracks() {
+                    return [
+                        {
+                            readyState: "live",
+                            stop() {
+                                localTrackStop++;
+                            },
+                        },
+                    ];
+                },
+                getAudioTracks() {
+                    return this.getTracks();
+                },
+            };
+            const connectCtx = loadScript("live-media-manager.js", ["LiveAudioInputManager"], {
+                console: {
+                    log() {},
+                    warn() {},
+                    error(...args) {
+                        errors.push(args);
+                        if (throwLog) throw new Error("console.error boom");
+                    },
+                },
+                navigator: {
+                    mediaDevices: {
+                        getUserMedia: async () => fakeStream,
+                    },
+                },
+                AudioContext: class {
+                    constructor() {
+                        this.state = "running";
+                        this.audioWorklet = { addModule: async () => {} };
+                    }
+                    createMediaStreamSource() {
+                        return { connect() {} };
+                    }
+                    close() {
+                        localCtxClose++;
+                    }
+                },
+                AudioWorkletNode: class {
+                    get port() {
+                        portReads++;
+                        if (failOn === "port") throw new Error("local port boom");
+                        return { onmessage: null };
+                    }
+                    disconnect() {
+                        localDisc++;
+                        if (failOn === "disconnect") throw new Error("local disconnect boom");
+                    }
+                },
+            });
+            const mgr = new connectCtx.LiveAudioInputManager();
+            Object.defineProperty(mgr, "processor", {
+                configurable: true,
+                get() {
+                    return null;
+                },
+                set() {
+                    throw new Error("store processor boom");
+                },
+            });
+            await assert.rejects(
+                () => mgr.connectMicrophone(),
+                /store processor boom/,
+                `connectMicrophone original error preserved (${failOn}, throwLog=${throwLog})`
+            );
+            assert.equal(localDisc, 1, `disconnectLocalProcessor called disconnect (${failOn}, throwLog=${throwLog})`);
+            assert.equal(localTrackStop, 1, `connect failure stopped track (${failOn}, throwLog=${throwLog})`);
+            assert.equal(localCtxClose, 1, `connect failure closed audioContext (${failOn}, throwLog=${throwLog})`);
+            assert.ok(portReads >= 1, `port read exercised (${failOn}, throwLog=${throwLog})`);
+        }
+
+        // 3. clearPreviewSrcObject(): throwing console.warn on srcObject getter or setter
+        //    does not abort clearing, while re-entrant ownership loss still prevents clearing.
+        let clearedPreview = 0;
+        assert.doesNotThrow(() => {
+            ctx.clearPreviewSrcObject(
+                {
+                    get srcObject() {
+                        throw new Error("srcObject get boom");
+                    },
+                    set srcObject(v) {
+                        if (v === null) clearedPreview++;
+                    },
+                },
+                {},
+                true
+            );
+        }, `clearPreviewSrcObject getter throw (throwLog=${throwLog})`);
+        assert.equal(clearedPreview, 1, `clearPreviewSrcObject cleared after getter warn (throwLog=${throwLog})`);
+
+        assert.doesNotThrow(() => {
+            ctx.clearPreviewSrcObject(
+                {
+                    get srcObject() {
+                        return "match";
+                    },
+                    set srcObject(_) {
+                        throw new Error("srcObject set boom");
+                    },
+                },
+                "match",
+                true
+            );
+        }, `clearPreviewSrcObject setter throw (throwLog=${throwLog})`);
+
+        // 4. clearMatchingVideoSrc(): throwing console.warn on src check, pause, removeAttribute,
+        //    or load never aborts the remaining teardown steps.
+        let paused = 0;
+        let removedSrc = 0;
+        let loaded = 0;
+        assert.doesNotThrow(() => {
+            ctx.clearMatchingVideoSrc(
+                {
+                    getAttribute() {
+                        throw new Error("getAttribute boom");
+                    },
+                    pause() {
+                        paused++;
+                        throw new Error("pause boom");
+                    },
+                    removeAttribute() {
+                        removedSrc++;
+                        throw new Error("removeAttribute boom");
+                    },
+                    load() {
+                        loaded++;
+                        throw new Error("load boom");
+                    },
+                },
+                "blob:test",
+                true,
+                "resetPlayer"
+            );
+        }, `clearMatchingVideoSrc all steps (throwLog=${throwLog})`);
+        assert.equal(paused, 1, `clearMatchingVideoSrc reached pause (throwLog=${throwLog})`);
+        assert.equal(removedSrc, 1, `clearMatchingVideoSrc reached removeAttribute (throwLog=${throwLog})`);
+        assert.equal(loaded, 1, `clearMatchingVideoSrc reached load (throwLog=${throwLog})`);
+
+        // Ownership loss inside a throwing console.warn still stops subsequent DOM mutations.
+        let ownedPreview = true;
+        let ownedVideo = true;
+        let stalePreviewCleared = 0;
+        let staleVideoRemoved = 0;
+        const ownerCtx = loadScript("live-media-manager.js", ["clearPreviewSrcObject", "clearMatchingVideoSrc"], {
+            console: {
+                log() {},
+                warn() {
+                    ownedPreview = false;
+                    ownedVideo = false;
+                    if (throwLog) throw new Error("re-entrant warn boom");
+                },
+                error() {},
+            },
+        });
+        assert.doesNotThrow(() => {
+            ownerCtx.clearPreviewSrcObject(
+                {
+                    get srcObject() {
+                        throw new Error("get boom");
+                    },
+                    set srcObject(_) {
+                        stalePreviewCleared++;
+                    },
+                },
+                {},
+                true,
+                () => ownedPreview
+            );
+        }, `clearPreviewSrcObject re-entrant supersede in warn (throwLog=${throwLog})`);
+        assert.equal(stalePreviewCleared, 0, `clearPreviewSrcObject respected ownership loss (throwLog=${throwLog})`);
+        assert.doesNotThrow(() => {
+            ownerCtx.clearMatchingVideoSrc(
+                {
+                    getAttribute: () => "blob:test",
+                    pause() {
+                        throw new Error("pause boom");
+                    },
+                    removeAttribute() {
+                        staleVideoRemoved++;
+                    },
+                    load() {},
+                },
+                "blob:test",
+                false,
+                "resetPlayer",
+                () => ownedVideo
+            );
+        }, `clearMatchingVideoSrc re-entrant supersede in warn (throwLog=${throwLog})`);
+        assert.equal(staleVideoRemoved, 0, `clearMatchingVideoSrc respected ownership loss (throwLog=${throwLog})`);
+
+        assert.equal(errors.length, 9, `all 9 console.error paths attempted (throwLog=${throwLog})`);
+        assert.equal(warns.length, 6, `all 6 console.warn paths attempted (throwLog=${throwLog})`);
+    }
+});
