@@ -4762,6 +4762,13 @@ async function handleFunctionCallRequest(functionCalls) {
     const functionResponses = responses
         .filter(({ call }) => !call.cancelled)
         .map(({ item }) => item);
+    /** @type {PropertyDescriptor | null} */
+    let appApiDescBefore = null;
+    try {
+        appApiDescBefore = Object.getOwnPropertyDescriptor(AppState, "geminiLiveApi") || null;
+    } catch {
+        appApiDescBefore = null;
+    }
     const currentApi = isBatchActive()
         ? /** @type {GeminiLiveAPI | null | undefined} */ (readProp(AppState, "geminiLiveApi"))
         : null;
@@ -4797,13 +4804,44 @@ async function handleFunctionCallRequest(functionCalls) {
         return;
     }
     if (!functionResponses.length) return; // All cancelled.
+    const isAppApiStillOwned = () => {
+        if (!isBatchActive()) return false;
+        try {
+            const desc = Object.getOwnPropertyDescriptor(AppState, "geminiLiveApi");
+            if (desc && "value" in desc) {
+                return desc.value === currentApi && isBatchActive();
+            }
+            if (desc && typeof desc.get !== "function") {
+                return false;
+            }
+            if (
+                desc &&
+                appApiDescBefore &&
+                typeof desc.get === "function" &&
+                desc.get === appApiDescBefore.get
+            ) {
+                return isBatchActive();
+            }
+        } catch {
+            return false;
+        }
+        return readProp(AppState, "geminiLiveApi") === currentApi && isBatchActive();
+    };
+    const isCurrentApiStillOwned = () => {
+        if (!isAppApiStillOwned()) return false;
+        try {
+            return currentApi.webSocket === webSocket && isBatchActive();
+        } catch {
+            return false;
+        }
+    };
     try {
         const sendMessage = currentApi.sendMessage;
-        if (isBatchActive() && typeof sendMessage === "function") {
+        if (isCurrentApiStillOwned() && typeof sendMessage === "function") {
             sendMessage.call(currentApi, { toolResponse: { functionResponses } });
         }
     } catch (error) {
-        if (isBatchActive()) {
+        if (isCurrentApiStillOwned()) {
             console.error("Failed to handle function call request:", error);
         }
     }

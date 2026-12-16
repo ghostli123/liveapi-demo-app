@@ -62947,3 +62947,201 @@ test("G3RtcWebRtcManager startMicrophone/attachVideoStream guard _replaceTrack g
         process.off("unhandledRejection", onUnhandled);
     }
 });
+
+test("LiveAudioOutputManager._resumeAudioContext() guards direct audioContext swaps and playAudioChunk() guards reportFailure getter generation bumps", async () => {
+    const unhandled = [];
+    const onUnhandled = (reason) => unhandled.push(reason);
+    process.on("unhandledRejection", onUnhandled);
+    try {
+        // 1. _resumeAudioContext(): direct audioContext swap/delete/redefine across state, resume getter,
+        //    sync throw, and async rejection, plus one-shot accessor and owned controls.
+        const resumeModes = [
+            "different-entry-context",
+            "state-swap",
+            "resume-getter-swap",
+            "resume-getter-null",
+            "resume-getter-delete",
+            "resume-getter-redefine-throw",
+            "resume-getter-redefine-setter-only",
+            "resume-sync-swap-throw",
+            "resume-async-swap-reject",
+            "owned-success",
+            "owned-async-reject",
+        ];
+        for (const mode of resumeModes) {
+            let staleResumeCalls = 0;
+            let stateReads = 0;
+            const warns = [];
+            const { LiveAudioOutputManager } = loadScript("live-media-manager.js", ["LiveAudioOutputManager"], {
+                console: {
+                    log() {},
+                    warn(...a) {
+                        warns.push(a.join(" "));
+                    },
+                    error() {},
+                },
+            });
+            const ao = new LiveAudioOutputManager();
+            const ac2 = { state: "running", resume: () => Promise.resolve() };
+            let rejectResume;
+            const ac1 = {};
+            Object.defineProperty(ac1, "state", {
+                configurable: true,
+                get() {
+                    stateReads++;
+                    if (mode === "state-swap") ao.audioContext = ac2;
+                    return "suspended";
+                },
+            });
+            Object.defineProperty(ac1, "resume", {
+                configurable: true,
+                get() {
+                    if (mode === "resume-getter-swap") {
+                        ao.audioContext = ac2;
+                    } else if (mode === "resume-getter-null") {
+                        ao.audioContext = null;
+                    } else if (mode === "resume-getter-delete") {
+                        delete ao.audioContext;
+                    } else if (mode === "resume-getter-redefine-throw") {
+                        Object.defineProperty(ao, "audioContext", {
+                            configurable: true,
+                            get() {
+                                throw new Error("redefined ac boom");
+                            },
+                        });
+                    } else if (mode === "resume-getter-redefine-setter-only") {
+                        Object.defineProperty(ao, "audioContext", {
+                            configurable: true,
+                            set() {},
+                        });
+                    }
+                    return () => {
+                        if (mode === "resume-sync-swap-throw") {
+                            ao.audioContext = ac2;
+                            throw new Error("stale sync resume boom");
+                        }
+                        staleResumeCalls++;
+                        if (mode === "resume-async-swap-reject" || mode === "owned-async-reject") {
+                            return new Promise((_, rej) => {
+                                rejectResume = rej;
+                            });
+                        }
+                        return Promise.resolve();
+                    };
+                },
+            });
+            ao.audioContext = mode === "different-entry-context" ? ac2 : ac1;
+            ao._resumeAudioContext(ac1);
+            if (mode === "different-entry-context") {
+                assert.equal(stateReads, 0, "different-entry-context: skipped stale audioContext.state getter");
+                assert.equal(staleResumeCalls, 0, "different-entry-context: skipped stale resume()");
+                assert.deepEqual(warns, [], "different-entry-context: suppressed stale warnings");
+            } else if (mode === "resume-async-swap-reject") {
+                assert.equal(staleResumeCalls, 1, "resume-async-swap-reject: started resume()");
+                ao.audioContext = ac2;
+                rejectResume(new Error("stale async resume boom"));
+                await new Promise((r) => setTimeout(r, 10));
+                assert.deepEqual(warns, [], "resume-async-swap-reject: suppressed stale warning");
+            } else if (mode === "owned-async-reject") {
+                assert.equal(staleResumeCalls, 1, "owned-async-reject: started resume()");
+                rejectResume(new Error("owned async resume boom"));
+                await new Promise((r) => setTimeout(r, 10));
+                assert.equal(warns.length, 1, "owned-async-reject: logged owned warning");
+                assert.match(warns[0], /Could not resume audio playback/);
+            } else if (mode === "owned-success") {
+                assert.equal(staleResumeCalls, 1, "owned-success: called resume() once");
+                assert.deepEqual(warns, [], "owned-success: no warnings");
+            } else {
+                assert.equal(staleResumeCalls, 0, `${mode}: skipped stale resume()`);
+                assert.deepEqual(warns, [], `${mode}: suppressed stale warnings`);
+            }
+        }
+
+        // 2. playAudioChunk() ready rejection: reportFailure getter bumping this.generation (data or accessor)
+        //    or throwing/returning non-function after bumping skips both the override and prototype fallback.
+        const reportModes = [
+            "data-bump",
+            "data-bump-throw",
+            "data-bump-non-function",
+            "getter-throw-generation",
+            "accessor-bump",
+            "owned-override",
+            "owned-override-throw-fallback",
+        ];
+        for (const mode of reportModes) {
+            let overrideReportCalls = 0;
+            const playerErrors = [];
+            const { LiveAudioOutputManager } = loadScript("live-media-manager.js", ["LiveAudioOutputManager"], {
+                atob: (s) => Buffer.from(s, "base64").toString("binary"),
+                console: { log() {}, warn() {}, error() {} },
+            });
+            const ao = new LiveAudioOutputManager();
+            ao.onPlayerError = (msg) => playerErrors.push(msg);
+            let rejectReady;
+            const readyPromise = new Promise((_, rej) => {
+                rejectReady = rej;
+            });
+            ao.audioContext = { state: "running" };
+            ao.ready = readyPromise;
+            ao.workletNode = null;
+            let backingGen = 1;
+            if (mode === "accessor-bump") {
+                Object.defineProperty(ao, "generation", {
+                    configurable: true,
+                    get() {
+                        return backingGen;
+                    },
+                    set(v) {
+                        backingGen = v;
+                    },
+                });
+            } else {
+                ao.generation = 1;
+            }
+            Object.defineProperty(ao, "reportFailure", {
+                configurable: true,
+                get() {
+                    if (mode === "data-bump") {
+                        ao.generation = 2;
+                    } else if (mode === "data-bump-throw") {
+                        ao.generation = 2;
+                        throw new Error("superseded reportFailure getter boom");
+                    } else if (mode === "data-bump-non-function") {
+                        ao.generation = 2;
+                        return null;
+                    } else if (mode === "getter-throw-generation") {
+                        Object.defineProperty(ao, "generation", {
+                            configurable: true,
+                            get() {
+                                throw new Error("generation getter boom");
+                            },
+                        });
+                    } else if (mode === "accessor-bump") {
+                        backingGen = 2;
+                    }
+                    return () => {
+                        overrideReportCalls++;
+                        if (mode === "owned-override-throw-fallback") {
+                            throw new Error("owned reportFailure boom");
+                        }
+                    };
+                },
+            });
+            ao.playAudioChunk(Buffer.from([0, 0, 1, 0]).toString("base64"));
+            rejectReady(new Error("init failed"));
+            await new Promise((r) => setTimeout(r, 10));
+            if (mode === "owned-override") {
+                assert.equal(overrideReportCalls, 1, "owned-override: called reportFailure once");
+            } else if (mode === "owned-override-throw-fallback") {
+                assert.equal(overrideReportCalls, 1, "owned-override-throw-fallback: called override once");
+                assert.equal(playerErrors.length, 1, "owned-override-throw-fallback: fell back to prototype reportFailure");
+            } else {
+                assert.equal(overrideReportCalls, 0, `${mode}: skipped stale reportFailure override`);
+                assert.deepEqual(playerErrors, [], `${mode}: skipped prototype reportFailure fallback`);
+            }
+        }
+        assert.deepEqual(unhandled, [], "zero unhandled rejections across _resumeAudioContext and playAudioChunk");
+    } finally {
+        process.off("unhandledRejection", onUnhandled);
+    }
+});

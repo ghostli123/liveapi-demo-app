@@ -4988,16 +4988,54 @@ class GeminiLiveAPI {
         const startBefore = getApiCounter(sessionStartCounts, this);
         const setupWsBefore = getApiCounter(setupWsAttemptCounts, this);
         const wsCloseBefore = getApiCounter(wsCloseCounts, this);
-        const isSuperseded = () =>
+        const isLifecycleSuperseded = () =>
             getApiCounter(sessionTeardownCounts, this) !== teardownBefore ||
             getApiCounter(disconnectCounts, this) !== disconnectBefore ||
             getApiCounter(sessionStartCounts, this) !== startBefore ||
             getApiCounter(setupWsAttemptCounts, this) !== setupWsBefore ||
             getApiCounter(wsCloseCounts, this) !== wsCloseBefore;
+        /** @type {PropertyDescriptor | null} */
+        let webSocketDescBefore = null;
+        try {
+            webSocketDescBefore = Object.getOwnPropertyDescriptor(this, "webSocket") || null;
+        } catch {
+            webSocketDescBefore = null;
+        }
         let webSocket;
+        let webSocketRead = false;
         let isOpen = false;
+        const isSuperseded = () => {
+            if (isLifecycleSuperseded()) return true;
+            if (!webSocketRead) return false;
+            try {
+                const desc = Object.getOwnPropertyDescriptor(this, "webSocket");
+                if (desc && "value" in desc) {
+                    return desc.value !== webSocket || isLifecycleSuperseded();
+                }
+                if (desc && typeof desc.get !== "function") {
+                    return (
+                        !webSocketDescBefore ||
+                        "value" in webSocketDescBefore ||
+                        typeof webSocketDescBefore.get === "function" ||
+                        isLifecycleSuperseded()
+                    );
+                }
+                if (
+                    desc &&
+                    webSocketDescBefore &&
+                    typeof desc.get === "function" &&
+                    desc.get === webSocketDescBefore.get
+                ) {
+                    return isLifecycleSuperseded();
+                }
+            } catch {
+                return true;
+            }
+            return readErrorProp(this, "webSocket") !== webSocket || isLifecycleSuperseded();
+        };
         try {
             webSocket = this.webSocket;
+            webSocketRead = true;
             if (isSuperseded()) return false;
             const wsCtor = WebSocket;
             if (isSuperseded()) return false;

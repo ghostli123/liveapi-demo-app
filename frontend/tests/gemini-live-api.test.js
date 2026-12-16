@@ -34349,3 +34349,136 @@ test("onReceiveMessage() SETUP COMPLETE answerSdp guards direct webRtcManager sw
         }
     }
 });
+
+test("sendMessage() guards direct this.webSocket swaps and redefinitions while preserving one-shot accessors", () => {
+    const modes = [
+        "readyState-swap",
+        "toJSON-swap",
+        "toJSON-swap-throw",
+        "send-getter-swap",
+        "send-getter-delete",
+        "send-getter-redefine-throw",
+        "send-getter-redefine-setter-only",
+        "send-call-swap-throw",
+        "one-shot-accessor-owned",
+        "owned-success",
+        "owned-throw",
+    ];
+    for (const mode of modes) {
+        let staleSent = 0;
+        let replacementSent = 0;
+        let toJsonCalls = 0;
+        let wsReads = 0;
+        const errors = [];
+        const warns = [];
+        const { GeminiLiveAPI } = loadScript("gemini-live-api.js", ["GeminiLiveAPI"], {
+            WebSocket: { OPEN: 1 },
+            console: {
+                log() {},
+                warn(...a) {
+                    warns.push(a.join(" "));
+                },
+                error(...a) {
+                    errors.push(a.join(" "));
+                },
+            },
+        });
+        const api = new GeminiLiveAPI("http://localhost:8080", "ws://localhost:8080/ws", "m");
+        const ws2 = {
+            readyState: 1,
+            send() {
+                replacementSent++;
+            },
+        };
+        const ws1 = {};
+        Object.defineProperty(ws1, "readyState", {
+            configurable: true,
+            get() {
+                if (mode === "readyState-swap") {
+                    api.webSocket = ws2;
+                }
+                return 1;
+            },
+        });
+        Object.defineProperty(ws1, "send", {
+            configurable: true,
+            get() {
+                if (mode === "send-getter-swap") {
+                    api.webSocket = ws2;
+                } else if (mode === "send-getter-delete") {
+                    delete api.webSocket;
+                } else if (mode === "send-getter-redefine-throw") {
+                    Object.defineProperty(api, "webSocket", {
+                        configurable: true,
+                        get() {
+                            throw new Error("redefined ws boom");
+                        },
+                    });
+                } else if (mode === "send-getter-redefine-setter-only") {
+                    Object.defineProperty(api, "webSocket", {
+                        configurable: true,
+                        set() {},
+                    });
+                }
+                return () => {
+                    if (mode === "send-call-swap-throw") {
+                        api.webSocket = ws2;
+                        throw new Error("stale send throw");
+                    }
+                    if (mode === "owned-throw") {
+                        throw new Error("owned send throw");
+                    }
+                    staleSent++;
+                };
+            },
+        });
+        if (mode === "one-shot-accessor-owned") {
+            Object.defineProperty(api, "webSocket", {
+                configurable: true,
+                get() {
+                    wsReads++;
+                    if (wsReads > 1) throw new Error("webSocket read more than once");
+                    return ws1;
+                },
+                set() {},
+            });
+        } else {
+            api.webSocket = ws1;
+        }
+        const ok = api.sendMessage({
+            toJSON() {
+                toJsonCalls++;
+                if (mode === "toJSON-swap") {
+                    api.webSocket = ws2;
+                } else if (mode === "toJSON-swap-throw") {
+                    api.webSocket = ws2;
+                    throw new Error("stale toJSON throw");
+                }
+                return { hello: "world" };
+            },
+        });
+        if (mode === "one-shot-accessor-owned" || mode === "owned-success") {
+            assert.equal(ok, true, `${mode}: returned true`);
+            assert.equal(staleSent, 1, `${mode}: sent once`);
+            assert.equal(replacementSent, 0, `${mode}: did not touch ws2`);
+            assert.deepEqual(errors, [], `${mode}: no console.error`);
+            assert.deepEqual(warns, [], `${mode}: no console.warn`);
+            if (mode === "one-shot-accessor-owned") {
+                assert.equal(wsReads, 1, "one-shot-accessor-owned: read this.webSocket exactly once");
+            }
+        } else if (mode === "owned-throw") {
+            assert.equal(ok, false, "owned-throw: returned false");
+            assert.equal(errors.length, 1, "owned-throw: logged owned console.error");
+            assert.match(errors[0], /Failed to send message/);
+        } else {
+            assert.equal(ok, false, `${mode}: returned false`);
+            assert.equal(staleSent, 0, `${mode}: did not send on stale ws1`);
+            assert.equal(replacementSent, 0, `${mode}: did not send on ws2`);
+            assert.deepEqual(errors, [], `${mode}: suppressed stale console.error`);
+            assert.deepEqual(warns, [], `${mode}: suppressed stale console.warn`);
+            if (mode === "readyState-swap") {
+                assert.equal(toJsonCalls, 0, "readyState-swap: skipped JSON.stringify");
+            }
+        }
+    }
+});

@@ -779,13 +779,16 @@ function isAudioOutputWorkletReleased(manager, workletNode) {
  * falling back to the prototype method if the property getter throws, is not a
  * function, or throws during execution (without double-running when the
  * prototype itself ran). Aborts before invoking the method or prototype
- * fallback if a re-entrant lifecycle call changes ownership.
+ * fallback if a re-entrant lifecycle call or `shouldRun` predicate changes
+ * ownership.
  * @param {LiveAudioOutputManager} manager
  * @param {"close" | "resumeContext" | "_resumeAudioContext" | "reportFailure" | "backOff"} methodName
+ * @param {(() => boolean) | null} shouldRun
  * @param {...any} args
  * @returns {boolean}
  */
-function runAudioOutputMethod(manager, methodName, ...args) {
+function runAudioOutputMethodIf(manager, methodName, shouldRun, ...args) {
+    if (shouldRun && !shouldRun()) return false;
     const fallback = /** @type {(...a: any[]) => any} */ (LiveAudioOutputManager.prototype[methodName]);
     const beforeCloseCount = audioOutputCloseCounts.get(manager) || 0;
     const beforeSyntheticCloseCount = audioOutputSyntheticCloseCounts.get(manager) || 0;
@@ -837,7 +840,7 @@ function runAudioOutputMethod(manager, methodName, ...args) {
     let called = null;
     try {
         const method = /** @type {unknown} */ (manager[methodName]);
-        if (lifecycleChanged()) return false;
+        if (lifecycleChanged() || (shouldRun && !shouldRun())) return false;
         if (typeof method !== "function") {
             throw new TypeError(`${methodName} is not a function`);
         }
@@ -869,6 +872,7 @@ function runAudioOutputMethod(manager, methodName, ...args) {
     } catch {
         if (
             !otherLifecycleChanged() &&
+            (!shouldRun || shouldRun()) &&
             !delegatedToPrototype() &&
             called !== fallback &&
             typeof fallback === "function"
@@ -889,6 +893,21 @@ function runAudioOutputMethod(manager, methodName, ...args) {
             !otherCoreLifecycleChanged()
         );
     }
+}
+
+/**
+ * Runs a LiveAudioOutputManager cleanup or recovery helper in isolation,
+ * falling back to the prototype method if the property getter throws, is not a
+ * function, or throws during execution (without double-running when the
+ * prototype itself ran). Aborts before invoking the method or prototype
+ * fallback if a re-entrant lifecycle call changes ownership.
+ * @param {LiveAudioOutputManager} manager
+ * @param {"close" | "resumeContext" | "_resumeAudioContext" | "reportFailure" | "backOff"} methodName
+ * @param {...any} args
+ * @returns {boolean}
+ */
+function runAudioOutputMethod(manager, methodName, ...args) {
+    return runAudioOutputMethodIf(manager, methodName, null, ...args);
 }
 
 /**
@@ -1116,15 +1135,19 @@ class LiveAudioOutputManager {
                 // WebRTC sessions also start this player (on Connect) but
                 // get their audio from the peer connection.
                 () => {
-                    if (isFailureSuperseded() || (ready && supersededAudioOutputPromises.has(ready))) return;
-                    let currentGeneration;
-                    try {
-                        currentGeneration = this.generation;
-                    } catch {
-                        return;
-                    }
-                    if (isFailureSuperseded() || currentGeneration !== generation) return;
-                    runAudioOutputMethod(this, "reportFailure");
+                    const isReportStillOwned = () => {
+                        if (isFailureSuperseded() || (ready && supersededAudioOutputPromises.has(ready))) {
+                            return false;
+                        }
+                        let currentGeneration;
+                        try {
+                            currentGeneration = this.generation;
+                        } catch {
+                            return false;
+                        }
+                        return !isFailureSuperseded() && currentGeneration === generation;
+                    };
+                    runAudioOutputMethodIf(this, "reportFailure", isReportStillOwned);
                 }
             );
             if (isFailureSuperseded()) {
@@ -1547,14 +1570,58 @@ class LiveAudioOutputManager {
         const crashCount = audioOutputCrashCounts.get(this) || 0;
         const resumeCount = audioOutputResumeCounts.get(this) || 0;
         const resumeContextCount = audioOutputResumeContextCounts.get(this) || 0;
+        /** @type {PropertyDescriptor | null} */
+        let audioContextDescBefore = null;
+        try {
+            audioContextDescBefore = Object.getOwnPropertyDescriptor(this, "audioContext") || null;
+        } catch {
+            audioContextDescBefore = null;
+        }
+        const allowsNullEntryContext = Boolean(
+            audioContextDescBefore && "value" in audioContextDescBefore && audioContextDescBefore.value === null
+        );
+        const isAudioContextSwapped = () => {
+            if (!audioContext) return false;
+            try {
+                const desc = Object.getOwnPropertyDescriptor(this, "audioContext");
+                if (desc && "value" in desc) {
+                    if (allowsNullEntryContext && desc.value === null) {
+                        return false;
+                    }
+                    return desc.value !== audioContext;
+                }
+                if (desc && typeof desc.get !== "function") {
+                    return (
+                        !audioContextDescBefore ||
+                        "value" in audioContextDescBefore ||
+                        typeof audioContextDescBefore.get === "function"
+                    );
+                }
+                if (
+                    desc &&
+                    audioContextDescBefore &&
+                    typeof desc.get === "function" &&
+                    desc.get === audioContextDescBefore.get
+                ) {
+                    return false;
+                }
+                if (!desc && !audioContextDescBefore) {
+                    return false;
+                }
+            } catch {
+                return true;
+            }
+            return readTeardownField(() => this.audioContext) !== audioContext;
+        };
         const isSuperseded = () =>
             (audioOutputCloseCounts.get(this) || 0) !== closeCount ||
             (audioOutputInitCounts.get(this) || 0) !== initCount ||
             (audioOutputCrashCounts.get(this) || 0) !== crashCount ||
             (audioOutputResumeCounts.get(this) || 0) !== resumeCount ||
             (audioOutputResumeContextCounts.get(this) || 0) !== resumeContextCount ||
-            (audioOutputResumeAudioContextCounts.get(this) || 0) !== resumeAudioContextCount;
-        if (audioContext && readAudioContextState(audioContext) === "suspended" && !isSuperseded()) {
+            (audioOutputResumeAudioContextCounts.get(this) || 0) !== resumeAudioContextCount ||
+            isAudioContextSwapped();
+        if (audioContext && !isSuperseded() && readAudioContextState(audioContext) === "suspended" && !isSuperseded()) {
             let warned = false;
             /** @param {unknown} error */
             const warnOnce = (error) => {

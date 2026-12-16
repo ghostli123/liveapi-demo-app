@@ -55142,3 +55142,92 @@ test("startAudioInput(), turnBtnClick(), startCameraCapture(), and startScreenCa
         assert.equal(rtcDetached, 1, `startScreenCapture (replace=${replaceModal}): detached WebRTC video`);
     }
 });
+
+test("handleFunctionCallRequest() guards currentApi.webSocket and AppState.geminiLiveApi swaps across sendMessage getter and catch", async () => {
+    const modes = [
+        "ws-swap",
+        "ws-swap-throw",
+        "ws-throw-getter",
+        "api-swap",
+        "api-redefine-setter-only",
+        "send-call-ws-swap-throw",
+        "owned-success",
+        "owned-throw",
+    ];
+    for (const mode of modes) {
+        let sendCalls = 0;
+        const errors = [];
+        const app = loadApp({
+            AbortController,
+            setTimeout,
+            clearTimeout,
+            console: {
+                log() {},
+                warn() {},
+                error(...a) {
+                    errors.push(a.join(" "));
+                },
+            },
+        });
+        const ws1 = { id: "ws1" };
+        const ws2 = { id: "ws2" };
+        const otherApi = { webSocket: ws2, disconnect() {}, sendMessage() {} };
+        const api = {
+            webSocket: ws1,
+            sessionId: "s1",
+            frUrl: "/api/post_endpoint",
+            disconnect() {},
+            async sendPostRequest() {
+                return { result: "ok" };
+            },
+        };
+        Object.defineProperty(api, "sendMessage", {
+            configurable: true,
+            get() {
+                if (mode === "ws-swap") {
+                    api.webSocket = ws2;
+                } else if (mode === "ws-swap-throw") {
+                    api.webSocket = ws2;
+                    throw new Error("stale getter boom");
+                } else if (mode === "ws-throw-getter") {
+                    Object.defineProperty(api, "webSocket", {
+                        configurable: true,
+                        get() {
+                            throw new Error("redefined ws boom");
+                        },
+                    });
+                } else if (mode === "api-swap") {
+                    app.context.AppState.geminiLiveApi = otherApi;
+                } else if (mode === "api-redefine-setter-only") {
+                    Object.defineProperty(app.context.AppState, "geminiLiveApi", {
+                        configurable: true,
+                        set() {},
+                    });
+                }
+                return () => {
+                    if (mode === "send-call-ws-swap-throw") {
+                        api.webSocket = ws2;
+                        throw new Error("stale send call boom");
+                    }
+                    if (mode === "owned-throw") {
+                        throw new Error("owned send call boom");
+                    }
+                    sendCalls++;
+                };
+            },
+        });
+        app.context.AppState.geminiLiveApi = api;
+        await app.context.handleFunctionCallRequest([{ id: "c1", name: "fn", args: {} }]);
+        if (mode === "owned-success") {
+            assert.equal(sendCalls, 1, "owned-success: sent toolResponse once");
+            assert.deepEqual(errors, [], "owned-success: no errors");
+        } else if (mode === "owned-throw") {
+            assert.equal(sendCalls, 0, "owned-throw: threw before increment");
+            assert.equal(errors.length, 1, "owned-throw: logged owned error");
+            assert.match(errors[0], /Failed to handle function call request/);
+        } else {
+            assert.equal(sendCalls, 0, `${mode}: skipped stale toolResponse send`);
+            assert.deepEqual(errors, [], `${mode}: suppressed stale console.error`);
+        }
+    }
+});
