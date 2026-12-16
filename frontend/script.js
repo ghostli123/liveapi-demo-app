@@ -5664,7 +5664,13 @@ async function startAudioInput() {
         const isPostStopOwned = stopOwnedMic();
         if (!isPostStopOwned()) return false;
         runCleanupStep("showMicState", () => showMicState(false), isPostStopOwned);
-        if (!isPostStopOwned()) return false;
+        if (
+            !isPostStopOwned() ||
+            modalOpenAttemptCount !== modalOpenBeforeCatch ||
+            showModalGeneration !== dialogGenBeforeCatch
+        ) {
+            return false;
+        }
         const reason = deviceErrorReason(err);
         if (
             !isPostStopOwned() ||
@@ -6441,7 +6447,13 @@ async function turnBtnClick() {
         }
         if (isCatchSuperseded()) return;
         console.error("Failed to start speaking turn:", err);
-        if (isCatchSuperseded()) return;
+        if (
+            isCatchSuperseded() ||
+            modalOpenAttemptCount !== modalOpenBeforeCatch ||
+            showModalGeneration !== dialogGenBeforeCatch
+        ) {
+            return;
+        }
         const reason = errorReason(err);
         if (
             isCatchSuperseded() ||
@@ -6701,7 +6713,13 @@ async function startCameraCapture() {
             },
             isOwned
         );
-        if (isSuperseded()) return;
+        if (
+            isSuperseded() ||
+            modalOpenAttemptCount !== modalOpenBeforeCatch ||
+            showModalGeneration !== dialogGenBeforeCatch
+        ) {
+            return;
+        }
         const reason = deviceErrorReason(err);
         if (
             isSuperseded() ||
@@ -6885,7 +6903,13 @@ async function startScreenCapture() {
             },
             isOwned
         );
-        if (isSuperseded()) return;
+        if (
+            isSuperseded() ||
+            modalOpenAttemptCount !== modalOpenBeforeCatch ||
+            showModalGeneration !== dialogGenBeforeCatch
+        ) {
+            return;
+        }
         const reason = deviceErrorReason(err);
         if (
             isSuperseded() ||

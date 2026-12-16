@@ -6308,6 +6308,15 @@ class GeminiLiveAPI {
             getApiCounter(wsCloseCounts, this) !== wsCloseBefore ||
             getApiCounter(sessionStartCounts, this) !== startBefore ||
             getApiCounter(prepareAttemptCounts, this) !== prepareBefore;
+        const isWebSocketSuperseded = () => {
+            if (isSetupSuperseded()) return true;
+            try {
+                if (this.webSocket !== webSocket) return true;
+            } catch {
+                return true;
+            }
+            return isSetupSuperseded();
+        };
         if (webSocket === undefined) {
             webSocket = this.webSocket;
             if (isSetupSuperseded()) return;
@@ -6422,7 +6431,7 @@ class GeminiLiveAPI {
                     throw error;
                 }
                 // ICE gathering takes up to 3 s; the user may have disconnected.
-                if (isSetupSuperseded() || this.webSocket !== webSocket || isSetupSuperseded()) return;
+                if (isWebSocketSuperseded()) return;
                 sessionSetupMessage.setup.rtc_setup = {
                     offer_sdp: offerSdp,
                 };
@@ -6480,30 +6489,18 @@ class GeminiLiveAPI {
             logError = error;
             logFailed = true;
         }
-        if (isSetupSuperseded() || this.webSocket !== webSocket || isSetupSuperseded()) return;
+        if (isWebSocketSuperseded()) return;
         if (logFailed) {
             console.warn("Could not log setup message:", logError);
-            if (
-                isSetupSuperseded() ||
-                readErrorProp(this, "webSocket") !== webSocket ||
-                isSetupSuperseded()
-            ) {
-                return;
-            }
+            if (isWebSocketSuperseded()) return;
         }
         const sendMessage = this.sendMessage;
-        if (
-            isSetupSuperseded() ||
-            readErrorProp(this, "webSocket") !== webSocket ||
-            isSetupSuperseded()
-        ) {
-            return;
-        }
+        if (isWebSocketSuperseded()) return;
         if (typeof sendMessage !== "function") {
             throw new TypeError("sendMessage is not a function");
         }
         if (!sendMessage.call(this, sessionSetupMessage)) {
-            if (isSetupSuperseded()) return;
+            if (isWebSocketSuperseded()) return;
             throw new Error("Could not send the initial setup message.");
         }
     }

@@ -54973,3 +54973,172 @@ test("connectBtnClick() suppresses rejected native Promise with non-function .th
         }
     }
 });
+
+test("startAudioInput(), turnBtnClick(), startCameraCapture(), and startScreenCapture() skip error-reason getters when a newer modal opens in catch", async () => {
+    for (const replaceModal of [true, false]) {
+        let modalOpened = false;
+        let staleReads = 0;
+        let totalReads = 0;
+        let cleanupCount = 0;
+        let app;
+        app = loadSession({
+            console: {
+                log() {},
+                warn() {},
+                error(msg) {
+                    if (
+                        replaceModal &&
+                        (String(msg).includes("Failed to start microphone:") ||
+                            String(msg).includes("Failed to start speaking turn:") ||
+                            String(msg).includes("Failed to start camera:") ||
+                            String(msg).includes("Failed to attach screen share:"))
+                    ) {
+                        modalOpened = true;
+                        app.context.AppUI.showModal("newer modal");
+                    }
+                },
+            },
+        });
+        const makeErr = (label) => {
+            const err = {};
+            Object.defineProperty(err, "name", {
+                get() {
+                    totalReads++;
+                    if (modalOpened) staleReads++;
+                    return "Error";
+                },
+            });
+            Object.defineProperty(err, "message", {
+                get() {
+                    totalReads++;
+                    if (modalOpened) staleReads++;
+                    return `${label} boom`;
+                },
+            });
+            return err;
+        };
+
+        // 1. startAudioInput()
+        app.context.AppState.geminiLiveApi = {
+            transportMode: "websocket",
+            isSetupComplete: true,
+            sendVoiceActivityMessage() {
+                throw makeErr("turn");
+            },
+        };
+        app.context.AppState.liveAudioInputManager = {
+            async updateAudioInterval() {
+                throw makeErr("mic");
+            },
+            disconnectMicrophone() {
+                cleanupCount++;
+            },
+        };
+        modalOpened = false;
+        staleReads = 0;
+        totalReads = 0;
+        app.element("dialogMessage").textContent = "";
+        await app.context.startAudioInput();
+        if (replaceModal) {
+            assert.equal(staleReads, 0, "startAudioInput: skipped err getters after newer modal");
+            assert.equal(app.element("dialogMessage").textContent, "newer modal");
+        } else {
+            assert.ok(totalReads >= 1, "startAudioInput control: read err getters");
+            assert.equal(app.element("dialogMessage").textContent, "Could not start the microphone: mic boom");
+        }
+        assert.equal(cleanupCount, 1, `startAudioInput (replace=${replaceModal}): ran mic cleanup`);
+
+        // 2. turnBtnClick()
+        app.context.AppState.liveAudioInputManager = {
+            updateAudioInterval() {},
+            async connectMicrophone() {
+                return true;
+            },
+            disconnectMicrophone() {},
+            stream: {},
+        };
+        app.context.AppState.micLevelMeter = { start() {}, stop() {} };
+        app.context.showMicState(true);
+        app.element("disconnected").hidden = true;
+        app.element("connected").hidden = false;
+        modalOpened = false;
+        staleReads = 0;
+        totalReads = 0;
+        app.element("dialogMessage").textContent = "";
+        await app.context.turnBtnClick();
+        if (replaceModal) {
+            assert.equal(staleReads, 0, "turnBtnClick: skipped err getters after newer modal");
+            assert.equal(app.element("dialogMessage").textContent, "newer modal");
+        } else {
+            assert.ok(totalReads >= 1, "turnBtnClick control: read err getters");
+            assert.equal(app.element("dialogMessage").textContent, "Could not start speaking: turn boom");
+        }
+
+        // 3. startCameraCapture()
+        let camStopped = 0;
+        app.context.AppState.liveVideoManager = {
+            updateFrameInterval() {},
+            async startWebcam() {
+                throw makeErr("camera");
+            },
+            stopWebcam() {
+                camStopped++;
+            },
+        };
+        modalOpened = false;
+        staleReads = 0;
+        totalReads = 0;
+        app.element("dialogMessage").textContent = "";
+        await app.context.startCameraCapture();
+        if (replaceModal) {
+            assert.equal(staleReads, 0, "startCameraCapture: skipped err getters after newer modal");
+            assert.equal(app.element("dialogMessage").textContent, "newer modal");
+        } else {
+            assert.ok(totalReads >= 1, "startCameraCapture control: read err getters");
+            assert.equal(app.element("dialogMessage").textContent, "Could not start the camera: camera boom");
+        }
+        assert.equal(camStopped, 2, `startCameraCapture (replace=${replaceModal}): ran pre-start and catch camera cleanup`);
+
+        // 4. startScreenCapture()
+        let screenStopped = 0;
+        let rtcDetached = 0;
+        app.context.AppState.liveScreenManager = {
+            stream: { id: "s" },
+            updateFrameInterval() {},
+            async startCapture() {
+                return true;
+            },
+            stopCapture() {
+                screenStopped++;
+            },
+        };
+        const rtcMgr = {
+            pc: {},
+            async attachVideoStream() {
+                throw makeErr("screen");
+            },
+            detachVideoStream() {
+                rtcDetached++;
+            },
+        };
+        app.context.AppState.webRtcManager = rtcMgr;
+        app.context.AppState.geminiLiveApi = {
+            transportMode: "webrtc",
+            webRtcManager: rtcMgr,
+        };
+        modalOpened = false;
+        staleReads = 0;
+        totalReads = 0;
+        app.element("dialogMessage").textContent = "";
+        await app.context.startScreenCapture();
+        if (replaceModal) {
+            assert.equal(staleReads, 0, "startScreenCapture: skipped err getters after newer modal");
+            assert.equal(app.element("dialogMessage").textContent, "newer modal");
+        } else {
+            assert.ok(totalReads >= 1, "startScreenCapture control: read err getters");
+            assert.equal(app.element("dialogMessage").textContent, "Could not share the screen: screen boom");
+        }
+        assert.equal(screenStopped, 1, `startScreenCapture (replace=${replaceModal}): stopped screen share`);
+        assert.equal(rtcDetached, 1, `startScreenCapture (replace=${replaceModal}): detached WebRTC video`);
+    }
+});

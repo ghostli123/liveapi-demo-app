@@ -9798,6 +9798,17 @@ class G3RtcWebRtcManager {
             }
             return isStopped() || isSupersededByNewerStart();
         };
+        const isDataMicGenerationChanged = () => {
+            try {
+                const desc = Object.getOwnPropertyDescriptor(this, "micGeneration");
+                if (desc && "value" in desc) {
+                    return desc.value !== generation;
+                }
+            } catch {
+                // Ignore descriptor lookup errors; explicit generation reads still guard below.
+            }
+            return false;
+        };
         if (isStopped() || isSupersededByNewerStart()) {
             return;
         }
@@ -9882,13 +9893,17 @@ class G3RtcWebRtcManager {
                 if (superseded) return;
                 throw error;
             }
-            if (isStopped() || isSupersededByNewerStart()) {
-                stopStreamOnce();
+            if (isStopped() || isSupersededByNewerStart() || isDataMicGenerationChanged()) {
+                stopStreamOnce(() => false);
                 return;
             }
-            const isMicStillActive = () => !isStopped() && !isSupersededByNewerStart();
+            const isMicStillActive = () => !isSupersededOrGenerationChanged();
             if (endedBeforeAttach) {
-                stopStreamOnce();
+                if (!isMicStillActive()) {
+                    stopStreamOnce(() => false);
+                    return;
+                }
+                stopStreamOnce(isMicStillActive);
                 invokeMediaCallbackIf(this, "onMicrophoneEnded", isMicStillActive);
                 return;
             }

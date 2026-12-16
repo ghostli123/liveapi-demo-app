@@ -34075,3 +34075,121 @@ test("setupWebSocketToService() webSocket.onmessage and webSocket.send guard dir
         }
     }
 });
+
+test("sendInitialSetupMessages() guards throwing webSocket getters and direct swaps across ICE, log, and sendMessage failure", async () => {
+    for (const mode of [
+        "ice-throwing-ws",
+        "log-throwing-ws",
+        "warn-throwing-ws",
+        "sendFalse-swap-ws",
+        "sendFalse-throwing-ws",
+        "wsGetter-disconnect-after-log",
+        "owned-sendFalse",
+    ]) {
+        let api;
+        let sendCalls = 0;
+        let warned = 0;
+        let reentered = false;
+        const ws1 = { readyState: 1, send() {} };
+        const ws2 = { readyState: 1, send() {} };
+        const installThrowingWs = () => {
+            Object.defineProperty(api, "webSocket", {
+                configurable: true,
+                get() {
+                    throw new Error("ws getter boom");
+                },
+            });
+        };
+        const ctx = loadScript("gemini-live-api.js", ["GeminiLiveAPI"], {
+            console: {
+                log(msg) {
+                    if (String(msg).includes("setup message:")) {
+                        if (mode === "log-throwing-ws") {
+                            installThrowingWs();
+                        } else if (mode === "wsGetter-disconnect-after-log") {
+                            let backing = ws1;
+                            Object.defineProperty(api, "webSocket", {
+                                configurable: true,
+                                get() {
+                                    if (!reentered) {
+                                        reentered = true;
+                                        api.disconnect();
+                                    }
+                                    return backing;
+                                },
+                                set(v) {
+                                    backing = v;
+                                },
+                            });
+                        }
+                    }
+                },
+                warn() {
+                    warned++;
+                    if (mode === "warn-throwing-ws") {
+                        installThrowingWs();
+                    }
+                },
+                error() {},
+            },
+            WebSocket: { OPEN: 1 },
+        });
+        api = new ctx.GeminiLiveAPI("http://localhost", "p", "gemini-3.8-live");
+        api.webSocket = ws1;
+        if (mode === "ice-throwing-ws") {
+            api.transportMode = "webrtc";
+            api.webRtcManager = {
+                async initiateSession() {
+                    installThrowingWs();
+                    return "v=0\r\n";
+                },
+                close() {},
+            };
+        } else {
+            api.transportMode = "websocket";
+        }
+        if (mode === "warn-throwing-ws") {
+            const circular = { name: "bad_fn" };
+            circular.self = circular;
+            api.setFunctionCall([circular]);
+        }
+        api.sendMessage = () => {
+            sendCalls++;
+            if (mode === "sendFalse-swap-ws") {
+                api.webSocket = ws2;
+                return false;
+            }
+            if (mode === "sendFalse-throwing-ws") {
+                installThrowingWs();
+                return false;
+            }
+            if (mode === "owned-sendFalse") {
+                return false;
+            }
+            return true;
+        };
+
+        if (mode === "owned-sendFalse") {
+            await assert.rejects(() => api.sendInitialSetupMessages(ws1), {
+                message: "Could not send the initial setup message.",
+            });
+            assert.equal(sendCalls, 1, "owned-sendFalse: sendMessage ran once");
+        } else {
+            await assert.doesNotReject(() => api.sendInitialSetupMessages(ws1), `${mode}: resolves quietly`);
+            if (mode === "sendFalse-swap-ws" || mode === "sendFalse-throwing-ws") {
+                assert.equal(sendCalls, 1, `${mode}: sendMessage ran once before swap/throw`);
+                if (mode === "sendFalse-swap-ws") {
+                    assert.equal(api.webSocket, ws2, "sendFalse-swap-ws: replacement ws preserved");
+                }
+            } else {
+                assert.equal(sendCalls, 0, `${mode}: skipped stale sendMessage`);
+            }
+            if (mode === "warn-throwing-ws") {
+                assert.equal(warned, 1, "warn-throwing-ws: logged circular setup warning once");
+            }
+            if (mode === "wsGetter-disconnect-after-log") {
+                assert.equal(reentered, true, "wsGetter-disconnect-after-log: ran ws getter disconnect");
+            }
+        }
+    }
+});

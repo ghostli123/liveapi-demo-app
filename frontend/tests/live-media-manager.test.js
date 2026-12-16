@@ -62558,3 +62558,123 @@ test("G3RtcWebRtcManager.completeSession() guards throwing this.pc getters and t
         }
     }
 });
+
+test("G3RtcWebRtcManager.startMicrophone() guards direct micGeneration bumps across track reads, endedBeforeAttach, and onTrackEnded", async () => {
+    for (const mode of [
+        "ended-readyState-data-bump",
+        "ended-readyState-accessor-bump",
+        "ended-stop-bump-warn",
+        "ended-callbackGetter-bump",
+        "live-readyState-data-bump",
+        "live-late-onTrackEnded-bump",
+        "owned-ended",
+    ]) {
+        let mgr;
+        let endedCallbacks = 0;
+        let stoppedTracks = 0;
+        const replacedTracks = [];
+        const warnings = [];
+        const endedListeners = [];
+        const isLive = mode === "live-readyState-data-bump" || mode === "live-late-onTrackEnded-bump";
+        const track = {
+            get readyState() {
+                if (
+                    mode === "ended-readyState-data-bump" ||
+                    mode === "ended-readyState-accessor-bump" ||
+                    mode === "live-readyState-data-bump"
+                ) {
+                    mgr.micGeneration += 1;
+                }
+                return isLive ? "live" : "ended";
+            },
+            stop() {
+                stoppedTracks++;
+                if (mode === "ended-stop-bump-warn") {
+                    mgr.micGeneration += 1;
+                    throw new Error("stop boom");
+                }
+            },
+            addEventListener(type, fn) {
+                if (type === "ended") endedListeners.push(fn);
+            },
+            removeEventListener() {},
+        };
+        const stream = {
+            getAudioTracks: () => [track],
+            getTracks: () => [track],
+        };
+        const ctx = loadScript("live-media-manager.js", ["G3RtcWebRtcManager"], {
+            navigator: {
+                mediaDevices: {
+                    async getUserMedia() {
+                        return stream;
+                    },
+                },
+            },
+            console: {
+                log() {},
+                warn(...args) {
+                    warnings.push(args.join(" "));
+                },
+                error() {},
+            },
+        });
+        mgr = new ctx.G3RtcWebRtcManager();
+        mgr.audioSender = {
+            async replaceTrack(t) {
+                replacedTracks.push(t);
+            },
+        };
+        if (mode === "ended-readyState-accessor-bump") {
+            let gen = 0;
+            Object.defineProperty(mgr, "micGeneration", {
+                configurable: true,
+                get() {
+                    return gen;
+                },
+                set(v) {
+                    gen = v;
+                },
+            });
+        }
+        if (mode === "ended-callbackGetter-bump") {
+            Object.defineProperty(mgr, "onMicrophoneEnded", {
+                configurable: true,
+                get() {
+                    mgr.micGeneration += 1;
+                    return () => {
+                        endedCallbacks++;
+                    };
+                },
+            });
+        } else {
+            mgr.onMicrophoneEnded = () => {
+                endedCallbacks++;
+            };
+        }
+
+        await assert.doesNotReject(() => mgr.startMicrophone(), `${mode}: resolves cleanly`);
+
+        if (mode === "owned-ended") {
+            assert.equal(stoppedTracks, 1, "owned-ended: stopped ended track once");
+            assert.equal(endedCallbacks, 1, "owned-ended: fired onMicrophoneEnded once");
+            assert.equal(mgr.micStream, null, "owned-ended: did not store ended stream");
+        } else if (mode === "live-late-onTrackEnded-bump") {
+            assert.equal(mgr.micStream, stream, "live-late-onTrackEnded-bump: attached live stream");
+            assert.deepEqual(replacedTracks, [null, track], "live-late-onTrackEnded-bump: sent live track");
+            assert.equal(endedListeners.length, 1, "live-late-onTrackEnded-bump: registered ended listener");
+            mgr.micGeneration += 1;
+            endedListeners[0]();
+            assert.equal(endedCallbacks, 0, "live-late-onTrackEnded-bump: suppressed stale onMicrophoneEnded");
+        } else {
+            assert.equal(stoppedTracks, 1, `${mode}: stopped stale track once`);
+            assert.equal(endedCallbacks, 0, `${mode}: suppressed stale onMicrophoneEnded`);
+            assert.equal(mgr.micStream, null, `${mode}: did not attach stale stream`);
+            assert.deepEqual(replacedTracks, [null], `${mode}: did not send stale track to audioSender`);
+            assert.equal(endedListeners.length, 0, `${mode}: did not register ended listener on stale track`);
+            if (mode === "ended-stop-bump-warn") {
+                assert.deepEqual(warnings, [], "ended-stop-bump-warn: suppressed stale stop warning");
+            }
+        }
+    }
+});
