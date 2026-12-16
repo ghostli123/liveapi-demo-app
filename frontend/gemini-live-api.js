@@ -649,6 +649,20 @@ function listenForAbort(signal, onAbort) {
 }
 
 /**
+ * Suppresses unhandled rejections on a native Promise without reading
+ * own or prototype `.then`/`.catch` getters on the value.
+ * @param {unknown} value
+ */
+function suppressApiNativePromiseRejection(value) {
+    if (!value || (typeof value !== "object" && typeof value !== "function")) return;
+    try {
+        Promise.prototype.then.call(value, undefined, () => {});
+    } catch {
+        // Non-Promise thenable or hostile constructor: skip stale invocation.
+    }
+}
+
+/**
  * Invokes `fn` and routes both synchronous throws and async thenable rejections
  * to `onError` at most once. Returns `false` if `onError` already ran
  * synchronously (e.g. a synchronous throw or synchronous thenable rejection),
@@ -667,17 +681,14 @@ function runWithErrorHandler(fn, onError, shouldAttachThen = null) {
     const handleOnce = (error) => {
         if (handled) return;
         handled = true;
-        onError(error);
-    };
-    const isOwned = () => typeof shouldAttachThen !== "function" || Boolean(shouldAttachThen());
-    /** @param {unknown} value */
-    const suppressNativePromiseRejection = (value) => {
+        if (typeof onError !== "function") return;
         try {
-            Promise.prototype.then.call(value, undefined, () => {});
+            suppressApiNativePromiseRejection(onError(error));
         } catch {
-            // Non-Promise thenable or hostile constructor: skip stale invocation.
+            // Best effort; ignore throwing onError handlers.
         }
     };
+    const isOwned = () => typeof shouldAttachThen !== "function" || Boolean(shouldAttachThen());
     let result;
     try {
         result = fn();
@@ -687,25 +698,30 @@ function runWithErrorHandler(fn, onError, shouldAttachThen = null) {
     }
     if (result && (typeof result === "object" || typeof result === "function")) {
         if (!isOwned()) {
-            suppressNativePromiseRejection(result);
+            suppressApiNativePromiseRejection(result);
             return !handled;
         }
         try {
             const then = /** @type {{then?: unknown}} */ (result).then;
             if (!isOwned()) {
-                suppressNativePromiseRejection(result);
+                suppressApiNativePromiseRejection(result);
                 return !handled;
             }
             if (typeof then === "function") {
-                then.call(result, undefined, (error) => {
-                    if (!isOwned()) return;
+                const chained = then.call(result, undefined, (error) => {
+                    try {
+                        if (!isOwned()) return;
+                    } catch {
+                        return;
+                    }
                     handleOnce(error);
                 });
+                suppressApiNativePromiseRejection(chained);
             } else {
-                suppressNativePromiseRejection(result);
+                suppressApiNativePromiseRejection(result);
             }
         } catch (error) {
-            suppressNativePromiseRejection(result);
+            suppressApiNativePromiseRejection(result);
             if (!isOwned()) return !handled;
             handleOnce(error);
             return false;
@@ -747,7 +763,11 @@ function invokeApiCallbackIf(receiver, propertyName, canInvoke, ...args) {
             if (!invoked && typeof canInvoke === "function" && !canInvoke()) {
                 return;
             }
-            console.error(`Error in ${propertyName} callback:`, error);
+            try {
+                console.error(`Error in ${propertyName} callback:`, error);
+            } catch {
+                // Best effort; ignore throwing console.error.
+            }
         },
         canInvoke
     );
@@ -777,7 +797,11 @@ function abortControllerSafely(controller, isStillOwned = null) {
             }
         }
         if (logError) {
-            console.warn("Error aborting prepare controller:", error);
+            try {
+                console.warn("Error aborting prepare controller:", error);
+            } catch {
+                // Best effort; ignore throwing console.warn.
+            }
         }
     }
 }
@@ -2350,6 +2374,15 @@ class GeminiLiveAPI {
             getApiCounter(sessionStartCounts, this) !== startBefore ||
             getApiCounter(setupWsAttemptCounts, this) !== setupWsBefore;
         markAbandonedSession(this, sessionId);
+        /** @param {unknown} error */
+        const warnReleaseFailure = (error) => {
+            if (isSuperseded()) return;
+            try {
+                console.warn("Could not release session:", sessionId, error);
+            } catch {
+                // Best effort; ignore throwing console.warn.
+            }
+        };
         try {
             const controlUrl = this.controlUrl;
             if (isSuperseded()) return;
@@ -2363,11 +2396,7 @@ class GeminiLiveAPI {
             );
             if (request && (typeof request === "object" || typeof request === "function")) {
                 const suppressNative = () => {
-                    try {
-                        Promise.prototype.then.call(request, undefined, () => {});
-                    } catch {
-                        // Best effort; suppress unhandled rejection on native or cross-realm Promise.
-                    }
+                    suppressApiNativePromiseRejection(request);
                 };
                 if (isSuperseded()) {
                     suppressNative();
@@ -2381,12 +2410,11 @@ class GeminiLiveAPI {
                         return;
                     }
                     if (typeof then === "function") {
-                        then.call(request, undefined, (error) => {
-                            if (!isSuperseded()) {
-                                console.warn("Could not release session:", sessionId, error);
-                            }
+                        const chained = then.call(request, undefined, (error) => {
+                            warnReleaseFailure(error);
                         });
                         attachedRejectionHandler = true;
+                        suppressApiNativePromiseRejection(chained);
                     } else {
                         suppressNative();
                     }
@@ -2398,9 +2426,7 @@ class GeminiLiveAPI {
                 }
             }
         } catch (error) {
-            if (!isSuperseded()) {
-                console.warn("Could not release session:", sessionId, error);
-            }
+            warnReleaseFailure(error);
         }
     }
 
@@ -2448,7 +2474,11 @@ class GeminiLiveAPI {
                 cancelClose();
             } catch (error) {
                 if (!isSuperseded()) {
-                    console.warn("Error cancelling resume close:", error);
+                    try {
+                        console.warn("Error cancelling resume close:", error);
+                    } catch {
+                        // Best effort; ignore throwing console.warn.
+                    }
                 }
             }
         }
@@ -2509,7 +2539,11 @@ class GeminiLiveAPI {
             }
         } catch (error) {
             if (!isSuperseded()) {
-                console.error("Error closing WebRTC manager:", error);
+                try {
+                    console.error("Error closing WebRTC manager:", error);
+                } catch {
+                    // Best effort; ignore throwing console.error.
+                }
             }
         }
     }
@@ -6079,7 +6113,11 @@ class GeminiLiveAPI {
             ) {
                 return;
             }
-            console.warn(`Could not update #${id}:`, error);
+            try {
+                console.warn(`Could not update #${id}:`, error);
+            } catch {
+                // Best effort; ignore throwing console.warn.
+            }
         } finally {
             if (activeBandwidthTextById.get(id) === gen) {
                 activeBandwidthTextById.delete(id);

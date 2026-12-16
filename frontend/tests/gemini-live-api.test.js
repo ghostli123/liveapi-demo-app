@@ -34482,3 +34482,425 @@ test("sendMessage() guards direct this.webSocket swaps and redefinitions while p
         }
     }
 });
+
+test("runWithErrorHandler() and invokeApiCallbackIf() isolate throwing, async-rejecting, and non-function error handlers", async () => {
+    const unhandled = [];
+    const onUnhandled = (reason) => unhandled.push(reason);
+    process.on("unhandledRejection", onUnhandled);
+    try {
+        let errorLogCalls = 0;
+        const ctx = loadScript("gemini-live-api.js", ["runWithErrorHandler", "invokeApiCallbackIf"], {
+            console: {
+                log() {},
+                warn() {},
+                error() {
+                    errorLogCalls++;
+                    throw new Error("console.error boom");
+                },
+            },
+        });
+
+        // 1a. runWithErrorHandler(): throwing onError does not escape sync throw,
+        //     sync thenable rejection, or async Promise rejection.
+        let syncOnErrorCalls = 0;
+        assert.equal(
+            ctx.runWithErrorHandler(
+                () => {
+                    throw new Error("sync boom");
+                },
+                () => {
+                    syncOnErrorCalls++;
+                    throw new Error("onError sync boom");
+                }
+            ),
+            false,
+            "sync throw returns false even when onError throws"
+        );
+        assert.equal(syncOnErrorCalls, 1, "throwing sync onError ran once");
+
+        let syncThenableOnErrorCalls = 0;
+        assert.equal(
+            ctx.runWithErrorHandler(
+                () => ({
+                    then(_onFulfilled, onRejected) {
+                        onRejected(new Error("sync thenable boom"));
+                    },
+                }),
+                () => {
+                    syncThenableOnErrorCalls++;
+                    throw new Error("onError sync thenable boom");
+                }
+            ),
+            false,
+            "sync thenable rejection returns false even when onError throws"
+        );
+        assert.equal(syncThenableOnErrorCalls, 1, "throwing sync thenable onError ran once");
+
+        let asyncOnErrorCalls = 0;
+        assert.equal(
+            ctx.runWithErrorHandler(
+                () => Promise.reject(new Error("async boom")),
+                () => {
+                    asyncOnErrorCalls++;
+                    throw new Error("onError async boom");
+                }
+            ),
+            true,
+            "async rejection returns true synchronously"
+        );
+
+        // 1b. runWithErrorHandler(): async onError returning a rejected native Promise
+        //     and non-function onError never throw or leak unhandledRejection.
+        let asyncRejectingOnErrorCalls = 0;
+        assert.equal(
+            ctx.runWithErrorHandler(
+                () => {
+                    throw new Error("sync for async onError");
+                },
+                () => {
+                    asyncRejectingOnErrorCalls++;
+                    return Promise.reject(new Error("async onError rejected"));
+                }
+            ),
+            false,
+            "async-rejecting onError returns false on sync throw"
+        );
+        assert.equal(asyncRejectingOnErrorCalls, 1, "async-rejecting onError ran once");
+
+        assert.equal(
+            ctx.runWithErrorHandler(
+                () => {
+                    throw new Error("sync with null onError");
+                },
+                null
+            ),
+            false,
+            "non-function onError does not throw on sync error"
+        );
+        assert.equal(
+            ctx.runWithErrorHandler(() => Promise.reject(new Error("async with null onError")), null),
+            true,
+            "non-function onError does not leak unhandledRejection on async error"
+        );
+
+        // 1c. runWithErrorHandler(): throwing shouldAttachThen inside async rejection
+        //     and custom .then() returning a rejected native Promise do not leak unhandledRejection.
+        let ownerChecks = 0;
+        let staleAsyncOnErrorCalls = 0;
+        ctx.runWithErrorHandler(
+            () => Promise.reject(new Error("async owner throw")),
+            () => {
+                staleAsyncOnErrorCalls++;
+            },
+            () => {
+                ownerChecks++;
+                if (ownerChecks >= 3) throw new Error("shouldAttachThen boom");
+                return true;
+            }
+        );
+
+        let syncThenableOwnerChecks = 0;
+        let syncThenableOwnerErrorCalls = 0;
+        assert.doesNotThrow(() => {
+            ctx.runWithErrorHandler(
+                () => ({
+                    then(_onFulfilled, onRejected) {
+                        onRejected(new Error("custom thenable reject"));
+                    },
+                }),
+                () => {
+                    syncThenableOwnerErrorCalls++;
+                },
+                () => {
+                    syncThenableOwnerChecks++;
+                    if (syncThenableOwnerChecks >= 3) throw new Error("custom thenable owner boom");
+                    return true;
+                }
+            );
+        }, "throwing shouldAttachThen inside custom thenable onRejected does not escape");
+        assert.equal(syncThenableOwnerChecks, 3, "custom thenable shouldAttachThen ran into onRejected");
+        assert.equal(syncThenableOwnerErrorCalls, 0, "custom thenable throwing shouldAttachThen skipped onError");
+
+        let customThenCalls = 0;
+        ctx.runWithErrorHandler(
+            () => ({
+                then() {
+                    customThenCalls++;
+                    return Promise.reject(new Error("chained native promise boom"));
+                },
+            }),
+            () => {}
+        );
+        assert.equal(customThenCalls, 1, "custom .then() ran once");
+
+        // 2. invokeApiCallbackIf(): throwing console.error is isolated for sync throws,
+        //    throwing getters, and async Promise rejections.
+        let syncCbCalls = 0;
+        assert.doesNotThrow(() => {
+            ctx.invokeApiCallbackIf(
+                {
+                    onErrorMessage() {
+                        syncCbCalls++;
+                        throw new Error("cb sync boom");
+                    },
+                },
+                "onErrorMessage",
+                () => true,
+                "m"
+            );
+        }, "invokeApiCallbackIf isolates throwing console.error on sync throw");
+        assert.equal(syncCbCalls, 1, "sync callback ran once");
+
+        let getterReads = 0;
+        assert.doesNotThrow(() => {
+            ctx.invokeApiCallbackIf(
+                {
+                    get onErrorMessage() {
+                        getterReads++;
+                        throw new Error("cb getter boom");
+                    },
+                },
+                "onErrorMessage",
+                () => true,
+                "m"
+            );
+        }, "invokeApiCallbackIf isolates throwing console.error on throwing getter");
+        assert.equal(getterReads, 1, "throwing callback getter ran once");
+
+        let asyncCbCalls = 0;
+        assert.doesNotThrow(() => {
+            ctx.invokeApiCallbackIf(
+                {
+                    async onErrorMessage() {
+                        asyncCbCalls++;
+                        throw new Error("cb async boom");
+                    },
+                },
+                "onErrorMessage",
+                () => true,
+                "m"
+            );
+        }, "invokeApiCallbackIf isolates throwing console.error on async rejection");
+        assert.equal(asyncCbCalls, 1, "async callback ran once");
+
+        await new Promise((r) => setImmediate(r));
+        await new Promise((r) => setImmediate(r));
+
+        assert.equal(asyncOnErrorCalls, 1, "throwing async onError ran once");
+        assert.equal(staleAsyncOnErrorCalls, 0, "throwing async shouldAttachThen skipped onError");
+        assert.ok(ownerChecks >= 3, "shouldAttachThen ran through async rejection check");
+        assert.equal(errorLogCalls, 3, "throwing console.error was attempted for sync, getter, and async callbacks");
+        assert.deepEqual(unhandled, [], "no unhandled rejections from throwing or async-rejecting error handlers");
+    } finally {
+        process.off("unhandledRejection", onUnhandled);
+    }
+});
+
+test("abandonSession(), abortControllerSafely(), cancelPrepare(), _closeWebRtcManager(), and _setBandwidthText() isolate throwing console loggers", async () => {
+    const unhandled = [];
+    const onUnhandled = (reason) => unhandled.push(reason);
+    process.on("unhandledRejection", onUnhandled);
+    try {
+        let warnCalls = 0;
+        let errorCalls = 0;
+        const ctx = loadScript("gemini-live-api.js", ["GeminiLiveAPI", "abortControllerSafely"], {
+            document: {
+                getElementById() {
+                    throw new Error("dom boom");
+                },
+            },
+            console: {
+                log() {},
+                warn() {
+                    warnCalls++;
+                    throw new Error("console.warn boom");
+                },
+                error() {
+                    errorCalls++;
+                    throw new Error("console.error boom");
+                },
+            },
+        });
+
+        // 1. abandonSession(): isolates throwing console.warn on sync throw, throwing .then getter,
+        //    and async rejection, and suppresses rejected native Promise returned by custom .then().
+        {
+            const api = new ctx.GeminiLiveAPI("ws://x/ws", "/api/control", "/api/post");
+            let postCalls = 0;
+            api.sendPostRequest = () => {
+                postCalls++;
+                throw new Error("post sync boom");
+            };
+            assert.doesNotThrow(() => api.abandonSession("s-sync"), "abandonSession isolates throwing warn on sync throw");
+
+            api.sendPostRequest = () => {
+                postCalls++;
+                return {
+                    get then() {
+                        throw new Error("then getter boom");
+                    },
+                };
+            };
+            assert.doesNotThrow(
+                () => api.abandonSession("s-getter"),
+                "abandonSession isolates throwing warn on throwing .then getter"
+            );
+
+            api.sendPostRequest = async () => {
+                postCalls++;
+                throw new Error("post async boom");
+            };
+            assert.doesNotThrow(
+                () => api.abandonSession("s-async"),
+                "abandonSession isolates throwing warn on async rejection"
+            );
+
+            await new Promise((r) => setImmediate(r));
+            await new Promise((r) => setImmediate(r));
+
+            let customThenCalls = 0;
+            api.sendPostRequest = () => {
+                postCalls++;
+                return {
+                    then() {
+                        customThenCalls++;
+                        return Promise.reject(new Error("abandon custom then boom"));
+                    },
+                };
+            };
+            assert.doesNotThrow(
+                () => api.abandonSession("s-chained"),
+                "abandonSession suppresses rejected native Promise returned by custom .then()"
+            );
+
+            await new Promise((r) => setImmediate(r));
+            await new Promise((r) => setImmediate(r));
+
+            assert.equal(postCalls, 4, "all four abandonSession POST attempts ran");
+            assert.equal(customThenCalls, 1, "custom .then() ran once");
+            assert.equal(warnCalls, 3, "throwing console.warn was attempted for sync, getter, and async abandon failures");
+        }
+
+        // 2. abortControllerSafely() and cancelPrepare(): throwing console.warn does not escape
+        //    or prevent cancelPrepare() from running cancelResumeClose().
+        {
+            const warnsBefore = warnCalls;
+            let directAbortCalls = 0;
+            assert.doesNotThrow(() => {
+                ctx.abortControllerSafely({
+                    abort() {
+                        directAbortCalls++;
+                        throw new Error("direct abort boom");
+                    },
+                });
+            }, "abortControllerSafely isolates throwing console.warn");
+            assert.equal(directAbortCalls, 1, "direct abort() ran once");
+
+            const api = new ctx.GeminiLiveAPI("ws://x/ws", "/api/control", "/api/post");
+            let abortCalls = 0;
+            let resumeCancelled = 0;
+            api.prepareController = {
+                abort() {
+                    abortCalls++;
+                    throw new Error("prepare abort boom");
+                },
+            };
+            api.cancelResumeClose = () => {
+                resumeCancelled++;
+            };
+            assert.doesNotThrow(
+                () => api.cancelPrepare(),
+                "cancelPrepare isolates throwing console.warn from abortControllerSafely"
+            );
+            assert.equal(abortCalls, 1, "prepareController.abort() ran once");
+            assert.equal(resumeCancelled, 1, "cancelResumeClose() still ran after throwing abort warn");
+
+            let resumeCloseThrowCalls = 0;
+            api.prepareController = null;
+            api.cancelResumeClose = () => {
+                resumeCloseThrowCalls++;
+                throw new Error("cancelResumeClose boom");
+            };
+            assert.doesNotThrow(
+                () => api.cancelPrepare(),
+                "cancelPrepare isolates throwing console.warn from cancelResumeClose catch"
+            );
+            assert.equal(resumeCloseThrowCalls, 1, "throwing cancelResumeClose() ran once");
+            assert.equal(
+                warnCalls - warnsBefore,
+                3,
+                "throwing console.warn was attempted in direct abortControllerSafely and both cancelPrepare catches"
+            );
+        }
+
+        // 3. _closeWebRtcManager() and _setBandwidthText(): isolate throwing console.error/warn.
+        {
+            const api = new ctx.GeminiLiveAPI("ws://x/ws", "/api/control", "/api/post");
+            let closeCalls = 0;
+            api.webRtcManager = {
+                close() {
+                    closeCalls++;
+                    throw new Error("rtc close boom");
+                },
+            };
+            assert.doesNotThrow(
+                () => api._closeWebRtcManager(),
+                "_closeWebRtcManager isolates throwing console.error"
+            );
+            assert.equal(closeCalls, 1, "webRtcManager.close() ran once");
+            assert.equal(errorCalls, 1, "throwing console.error was attempted in _closeWebRtcManager");
+
+            const warnsBefore = warnCalls;
+            assert.doesNotThrow(
+                () => api._setBandwidthText("upload-speed", "0 KB/s"),
+                "_setBandwidthText isolates throwing console.warn"
+            );
+            assert.equal(warnCalls - warnsBefore, 1, "throwing console.warn was attempted in _setBandwidthText");
+        }
+
+        // 4. Non-throwing console loggers still record warnings and errors normally.
+        {
+            const loggedWarns = [];
+            const loggedErrors = [];
+            const okCtx = loadScript("gemini-live-api.js", ["GeminiLiveAPI", "abortControllerSafely"], {
+                document: {
+                    getElementById() {
+                        throw new Error("dom err");
+                    },
+                },
+                console: {
+                    log() {},
+                    warn: (...args) => loggedWarns.push(args.join(" ")),
+                    error: (...args) => loggedErrors.push(args.join(" ")),
+                },
+            });
+            const api = new okCtx.GeminiLiveAPI("ws://x/ws", "/api/control", "/api/post");
+            api.sendPostRequest = () => {
+                throw new Error("post err");
+            };
+            api.abandonSession("s-ok");
+            api.prepareController = {
+                abort() {
+                    throw new Error("abort err");
+                },
+            };
+            api.cancelResumeClose = () => {
+                throw new Error("resume err");
+            };
+            api.cancelPrepare();
+            api.webRtcManager = {
+                close() {
+                    throw new Error("rtc err");
+                },
+            };
+            api._closeWebRtcManager();
+            api._setBandwidthText("upload-speed", "0 KB/s");
+            assert.equal(loggedWarns.length, 4, "non-throwing warn logged abandon, abort, resume close, and bandwidth");
+            assert.equal(loggedErrors.length, 1, "non-throwing error logged WebRTC close failure");
+        }
+
+        assert.deepEqual(unhandled, [], "no unhandled rejections across teardown/logger isolation checks");
+    } finally {
+        process.off("unhandledRejection", onUnhandled);
+    }
+});
