@@ -1489,7 +1489,11 @@ window.addEventListener("load", () => {
                                 waitingForDialog = true;
                                 new Promise((resolve, reject) => {
                                     try {
-                                        then.call(defined, () => resolve(undefined), reject);
+                                        const chained = then.call(defined, () => resolve(undefined), reject);
+                                        if (then !== Promise.prototype.then) {
+                                            suppressScriptNativePromiseRejection(defined);
+                                        }
+                                        suppressScriptNativePromiseRejection(chained);
                                     } catch (error) {
                                         suppressScriptNativePromiseRejection(defined);
                                         reject(error);
@@ -3351,6 +3355,9 @@ function awaitOwnedValue(value, isOwned) {
     return new Promise((resolve, reject) => {
         try {
             const chained = then.call(value, resolve, reject);
+            if (then !== Promise.prototype.then) {
+                suppressScriptNativePromiseRejection(value);
+            }
             suppressScriptNativePromiseRejection(chained);
         } catch (error) {
             suppressScriptNativePromiseRejection(value);
@@ -3385,11 +3392,11 @@ function attachOwnedRejectionHandler(result, isOwned, onRejected = () => {}) {
     if (!result || (typeof result !== "object" && typeof result !== "function")) {
         return;
     }
-    if (!isOwned()) {
-        suppressScriptNativePromiseRejection(result);
-        return;
-    }
     try {
+        if (!isOwned()) {
+            suppressScriptNativePromiseRejection(result);
+            return;
+        }
         const then = /** @type {{then?: unknown}} */ (result).then;
         if (!isOwned()) {
             suppressScriptNativePromiseRejection(result);
@@ -3404,6 +3411,9 @@ function attachOwnedRejectionHandler(result, isOwned, onRejected = () => {}) {
                     // Best effort; ignore throwing rejection handlers.
                 }
             });
+            if (then !== Promise.prototype.then) {
+                suppressScriptNativePromiseRejection(result);
+            }
             suppressScriptNativePromiseRejection(chained);
         } else {
             suppressScriptNativePromiseRejection(result);

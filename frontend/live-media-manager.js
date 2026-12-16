@@ -269,7 +269,11 @@ function toSafePromise(value) {
         });
         if (isNative) return wrapped;
     }
-    return Promise.resolve(value);
+    try {
+        return Promise.resolve(value);
+    } catch (error) {
+        return Promise.reject(error);
+    }
 }
 
 /**
@@ -1061,18 +1065,26 @@ class LiveAudioOutputManager {
          * @param {unknown} targetReady
          * @param {unknown} [targetThenFn]
          * @param {boolean} [alreadyReadThen=false]
+         * @param {(() => boolean) | null} [isSupersededCheck=null]
          */
-        const suppressReadyRejection = (targetReady, targetThenFn, alreadyReadThen = false) => {
+        const suppressReadyRejection = (
+            targetReady,
+            targetThenFn,
+            alreadyReadThen = false,
+            isSupersededCheck = null
+        ) => {
             if (!targetReady || (typeof targetReady !== "object" && typeof targetReady !== "function")) return;
             if (suppressNativePromiseRejection(targetReady)) return;
             try {
+                if (isSupersededCheck && isSupersededCheck()) return;
                 const fn = alreadyReadThen
                     ? targetThenFn
                     : typeof targetThenFn === "function"
                       ? targetThenFn
                       : /** @type {{ then?: unknown }} */ (targetReady).then;
+                if (isSupersededCheck && isSupersededCheck()) return;
                 if (typeof fn === "function") {
-                    fn.call(targetReady, undefined, () => {});
+                    suppressNativePromiseRejection(fn.call(targetReady, undefined, () => {}));
                 }
             } catch {
                 // Best effort; suppress unhandled rejection on ready.
@@ -1083,7 +1095,7 @@ class LiveAudioOutputManager {
         /** @type {unknown} */
         let thenFn = null;
         let thenRead = false;
-        let readyAttached = false;
+        let thenInvoked = false;
         /** @type {unknown} */
         let chained = null;
         let initCalled = false;
@@ -1098,7 +1110,7 @@ class LiveAudioOutputManager {
             const init = initializeAudioContext.call(this);
             if (isFailureSuperseded()) {
                 try {
-                    suppressReadyRejection(init ? init.ready : null);
+                    suppressNativePromiseRejection(init ? init.ready : null);
                 } catch {
                     // Best effort; init.ready may throw after supersession.
                 }
@@ -1109,12 +1121,12 @@ class LiveAudioOutputManager {
             ready = init ? init.ready : null;
             if (ready && supersededAudioOutputPromises.has(ready)) return;
             if (isFailureSuperseded()) {
-                suppressReadyRejection(ready);
+                suppressNativePromiseRejection(ready);
                 return;
             }
             audioContext = init ? init.audioContext : null;
             if (isFailureSuperseded()) {
-                suppressReadyRejection(ready);
+                suppressNativePromiseRejection(ready);
                 return;
             }
             if (!ready || (typeof ready !== "object" && typeof ready !== "function")) {
@@ -1123,7 +1135,7 @@ class LiveAudioOutputManager {
             thenFn = /** @type {{ then?: unknown }} */ (/** @type {unknown} */ (ready)).then;
             thenRead = true;
             if (isFailureSuperseded()) {
-                suppressReadyRejection(ready, thenFn, true);
+                suppressNativePromiseRejection(ready);
                 return;
             }
             if (typeof thenFn !== "function") {
@@ -1131,10 +1143,10 @@ class LiveAudioOutputManager {
             }
             generation = this.generation;
             if (isFailureSuperseded()) {
-                suppressReadyRejection(ready, thenFn, true);
+                suppressNativePromiseRejection(ready);
                 return;
             }
-            readyAttached = true;
+            thenInvoked = true;
             chained = thenFn.call(
                 ready,
                 (workletNode) => {
@@ -1171,6 +1183,9 @@ class LiveAudioOutputManager {
                     runAudioOutputMethodIf(this, "reportFailure", isReportStillOwned);
                 }
             );
+            if (thenFn !== Promise.prototype.then) {
+                suppressNativePromiseRejection(ready);
+            }
             if (isFailureSuperseded()) {
                 suppressNativePromiseRejection(chained);
                 return;
@@ -1206,19 +1221,29 @@ class LiveAudioOutputManager {
                             // Best effort; ignore throwing console.error.
                         }
                     });
+                    if (catchFn !== Promise.prototype.catch) {
+                        suppressNativePromiseRejection(chained);
+                    }
                     suppressNativePromiseRejection(catchResult);
                 } else {
                     suppressNativePromiseRejection(chained);
                 }
             }
         } catch (error) {
-            if (!readyAttached) {
-                suppressReadyRejection(ready, thenFn, thenRead);
-            } else {
-                suppressNativePromiseRejection(chained);
-            }
             const isCatchSuperseded = () =>
                 isFailureSuperseded() || (!initCalled && (audioOutputInitCounts.get(this) || 0) !== initBeforeEntry);
+            if (!thenInvoked) {
+                if (isCatchSuperseded()) {
+                    suppressNativePromiseRejection(ready);
+                } else {
+                    suppressReadyRejection(ready, thenFn, thenRead, isCatchSuperseded);
+                }
+            } else {
+                if (thenFn !== Promise.prototype.then) {
+                    suppressNativePromiseRejection(ready);
+                }
+                suppressNativePromiseRejection(chained);
+            }
             if (!isCatchSuperseded()) {
                 const initBeforeLog = audioOutputInitCounts.get(this) || 0;
                 try {
@@ -1317,6 +1342,9 @@ class LiveAudioOutputManager {
                 },
                 () => {} // The worklet failed to load; nothing to clear.
             );
+            if (then !== Promise.prototype.then) {
+                suppressNativePromiseRejection(ready);
+            }
             suppressPromiseRejection(result, () => !isSuperseded());
         } catch {
             // Best effort; ignore throwing thenables during clear.
@@ -1689,7 +1717,11 @@ class LiveAudioOutputManager {
                         return;
                     }
                     if (typeof then === "function") {
-                        suppressNativePromiseRejection(then.call(result, undefined, warnOnce));
+                        const chained = then.call(result, undefined, warnOnce);
+                        if (then !== Promise.prototype.then) {
+                            suppressNativePromiseRejection(result);
+                        }
+                        suppressNativePromiseRejection(chained);
                     } else {
                         suppressNativePromiseRejection(result);
                     }
@@ -5918,10 +5950,18 @@ class LiveFrameSource {
                     return;
                 }
                 if (typeof then === "function") {
-                    then.call(frameData, undefined, (error) => {
+                    const chained = then.call(frameData, undefined, (error) => {
                         if (isSuperseded()) return;
-                        console.error("Error capturing video frame:", error);
+                        try {
+                            console.error("Error capturing video frame:", error);
+                        } catch {
+                            // Best effort; ignore throwing console.error.
+                        }
                     });
+                    if (then !== Promise.prototype.then) {
+                        suppressNativePromiseRejection(frameData);
+                    }
+                    suppressNativePromiseRejection(chained);
                 } else {
                     suppressNativePromiseRejection(frameData);
                 }
@@ -6314,7 +6354,14 @@ function parseByteLimit(value, fallback) {
  * @param {...*} args
  */
 function invokeMediaCallbackIf(receiver, propertyName, shouldRun, ...args) {
-    if (!shouldRun()) return;
+    const isCurrent = () => {
+        try {
+            return Boolean(shouldRun());
+        } catch {
+            return false;
+        }
+    };
+    if (!isCurrent()) return;
     let handled = false;
     /** @param {unknown} error */
     const logOnce = (error) => {
@@ -6330,41 +6377,40 @@ function invokeMediaCallbackIf(receiver, propertyName, shouldRun, ...args) {
     let result;
     try {
         const callback = /** @type {Record<string, unknown>} */ (receiver)[propertyName];
-        if (!shouldRun() || typeof callback !== "function") return;
+        if (!isCurrent() || typeof callback !== "function") return;
         invoked = true;
         result = callback.apply(receiver, args);
     } catch (error) {
-        if (!invoked && !shouldRun()) return;
+        if (!invoked && !isCurrent()) return;
         logOnce(error);
         return;
     }
     if (result && (typeof result === "object" || typeof result === "function")) {
-        if (!shouldRun()) {
+        if (!isCurrent()) {
             suppressNativePromiseRejection(result);
             return;
         }
         try {
             const then = /** @type {{then?: unknown}} */ (result).then;
-            if (!shouldRun()) {
+            if (!isCurrent()) {
                 suppressNativePromiseRejection(result);
                 return;
             }
             if (typeof then === "function") {
                 const chained = then.call(result, undefined, (error) => {
-                    try {
-                        if (!shouldRun()) return;
-                    } catch {
-                        return;
-                    }
+                    if (!isCurrent()) return;
                     logOnce(error);
                 });
+                if (then !== Promise.prototype.then) {
+                    suppressNativePromiseRejection(result);
+                }
                 suppressNativePromiseRejection(chained);
             } else {
                 suppressNativePromiseRejection(result);
             }
         } catch (error) {
             suppressNativePromiseRejection(result);
-            if (!shouldRun()) return;
+            if (!isCurrent()) return;
             logOnce(error);
         }
     }
@@ -6382,17 +6428,19 @@ function invokeMediaCallbackIf(receiver, propertyName, shouldRun, ...args) {
  */
 function playVideoElement(video, onError, isStillOwned = null) {
     if (!video) return;
-    const shouldRun = () => (typeof isStillOwned === "function" ? Boolean(isStillOwned()) : true);
+    const shouldRun = () => {
+        if (typeof isStillOwned !== "function") return true;
+        try {
+            return Boolean(isStillOwned());
+        } catch {
+            return false;
+        }
+    };
     if (!shouldRun()) return;
     let handled = false;
     /** @param {unknown} error */
     const handleOnce = (error) => {
-        if (handled) return;
-        try {
-            if (!shouldRun()) return;
-        } catch {
-            return;
-        }
+        if (handled || !shouldRun()) return;
         handled = true;
         if (typeof onError !== "function") return;
         try {
@@ -6422,7 +6470,11 @@ function playVideoElement(video, onError, isStillOwned = null) {
                 return;
             }
             if (typeof then === "function") {
-                suppressNativePromiseRejection(then.call(result, undefined, handleOnce));
+                const chained = then.call(result, undefined, handleOnce);
+                if (then !== Promise.prototype.then) {
+                    suppressNativePromiseRejection(result);
+                }
+                suppressNativePromiseRejection(chained);
             } else {
                 suppressNativePromiseRejection(result);
             }

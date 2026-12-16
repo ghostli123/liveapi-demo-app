@@ -688,7 +688,14 @@ function runWithErrorHandler(fn, onError, shouldAttachThen = null) {
             // Best effort; ignore throwing onError handlers.
         }
     };
-    const isOwned = () => typeof shouldAttachThen !== "function" || Boolean(shouldAttachThen());
+    const isOwned = () => {
+        if (typeof shouldAttachThen !== "function") return true;
+        try {
+            return Boolean(shouldAttachThen());
+        } catch {
+            return false;
+        }
+    };
     let result;
     try {
         result = fn();
@@ -709,13 +716,12 @@ function runWithErrorHandler(fn, onError, shouldAttachThen = null) {
             }
             if (typeof then === "function") {
                 const chained = then.call(result, undefined, (error) => {
-                    try {
-                        if (!isOwned()) return;
-                    } catch {
-                        return;
-                    }
+                    if (!isOwned()) return;
                     handleOnce(error);
                 });
+                if (then !== Promise.prototype.then) {
+                    suppressApiNativePromiseRejection(result);
+                }
                 suppressApiNativePromiseRejection(chained);
             } else {
                 suppressApiNativePromiseRejection(result);
@@ -2414,6 +2420,9 @@ class GeminiLiveAPI {
                             warnReleaseFailure(error);
                         });
                         attachedRejectionHandler = true;
+                        if (then !== Promise.prototype.then) {
+                            suppressNative();
+                        }
                         suppressApiNativePromiseRejection(chained);
                     } else {
                         suppressNative();

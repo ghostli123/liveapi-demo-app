@@ -34904,3 +34904,104 @@ test("abandonSession(), abortControllerSafely(), cancelPrepare(), _closeWebRtcMa
         process.off("unhandledRejection", onUnhandled);
     }
 });
+
+test("runWithErrorHandler() and abandonSession() suppress shadowed non-delegating .then native rejections and guard throwing shouldAttachThen", async () => {
+    const settle = () => new Promise((r) => setTimeout(r, 0));
+    const unhandled = [];
+    const onUnhandled = (reason) => unhandled.push(reason);
+    process.on("unhandledRejection", onUnhandled);
+    try {
+        const ctx = loadScript("gemini-live-api.js", ["GeminiLiveAPI", "runWithErrorHandler", "globalThis"], {});
+        const makeShadowedThen = (PromiseCtor, msg) => {
+            const p = PromiseCtor.reject(new Error(msg));
+            let customThenCalls = 0;
+            p.then = () => {
+                customThenCalls++;
+                return undefined;
+            };
+            return { promise: p, getCustomThenCalls: () => customThenCalls };
+        };
+
+        // 1. runWithErrorHandler() and abandonSession() with shadowed non-delegating .then (host & VM realms)
+        for (const realm of ["host", "vm"]) {
+            const PromiseCtor = realm === "vm" ? ctx.globalThis.Promise : Promise;
+
+            let fnCalls = 0;
+            const shadowedRun = makeShadowedThen(PromiseCtor, `runWithErrorHandler-shadowed-${realm}`);
+            const ok = ctx.runWithErrorHandler(
+                () => {
+                    fnCalls++;
+                    return shadowedRun.promise;
+                },
+                () => {}
+            );
+            assert.equal(ok, true, `runWithErrorHandler (${realm}) returned true`);
+            assert.equal(fnCalls, 1, `runWithErrorHandler (${realm}) fn ran`);
+            assert.equal(shadowedRun.getCustomThenCalls(), 1, `runWithErrorHandler (${realm}) invoked shadowed .then`);
+
+            const api = new ctx.GeminiLiveAPI("ws://x/ws", "/api/control", "/api/post");
+            let postCalls = 0;
+            const shadowedAbandon = makeShadowedThen(PromiseCtor, `abandonSession-shadowed-${realm}`);
+            api.sendPostRequest = () => {
+                postCalls++;
+                return shadowedAbandon.promise;
+            };
+            api.abandonSession(`sess-shadowed-${realm}`);
+            assert.equal(postCalls, 1, `abandonSession (${realm}) sendPostRequest ran`);
+            assert.equal(shadowedAbandon.getCustomThenCalls(), 1, `abandonSession (${realm}) invoked shadowed .then`);
+        }
+
+        // 2. runWithErrorHandler(): throwing shouldAttachThen on check #1, check #2, and catch check
+        //    must not throw synchronously, must suppress native rejections, and must skip onError.
+        for (const throwAt of [1, 2, "catch"]) {
+            let checks = 0;
+            let thenReads = 0;
+            let thenCalls = 0;
+            let onErrorCalls = 0;
+            let fnCalls = 0;
+            assert.doesNotThrow(() => {
+                ctx.runWithErrorHandler(
+                    () => {
+                        fnCalls++;
+                        const p = Promise.reject(new Error(`owner-throw-${throwAt}`));
+                        Object.defineProperty(p, "then", {
+                            configurable: true,
+                            get() {
+                                thenReads++;
+                                if (throwAt === "catch") {
+                                    throw new Error("then getter boom");
+                                }
+                                return () => {
+                                    thenCalls++;
+                                };
+                            },
+                        });
+                        return p;
+                    },
+                    () => {
+                        onErrorCalls++;
+                    },
+                    () => {
+                        checks++;
+                        if (throwAt === 1 && checks === 1) throw new Error("shouldAttachThen #1 boom");
+                        if (throwAt === 2 && checks === 2) throw new Error("shouldAttachThen #2 boom");
+                        if (throwAt === "catch" && checks === 2) throw new Error("shouldAttachThen catch boom");
+                        return true;
+                    }
+                );
+            }, `runWithErrorHandler throwing shouldAttachThen (${throwAt}) does not throw`);
+            assert.equal(fnCalls, 1, `fn ran (${throwAt})`);
+            assert.equal(onErrorCalls, 0, `onError skipped (${throwAt})`);
+            assert.equal(thenCalls, 0, `custom .then not invoked (${throwAt})`);
+            if (throwAt === 1) {
+                assert.equal(thenReads, 0, "check #1 throw skips reading .then");
+            }
+        }
+
+        await settle();
+        await settle();
+        assert.deepEqual(unhandled, [], "no unhandled rejections leaked");
+    } finally {
+        process.off("unhandledRejection", onUnhandled);
+    }
+});

@@ -56971,3 +56971,155 @@ test("handleRecordClick(), startAudioInput(), and handleSessionResumptionReconne
         process.removeListener("unhandledRejection", onUnhandled);
     }
 });
+
+test("attachOwnedRejectionHandler(), awaitOwnedValue(), and window load suppress shadowed non-delegating .then native rejections and guard throwing isOwned()", async () => {
+    const settle = () => new Promise((r) => setTimeout(r, 0));
+    const unhandled = [];
+    const onUnhandled = (err) => unhandled.push(err);
+    process.on("unhandledRejection", onUnhandled);
+    try {
+        const makeShadowedThen = (PromiseCtor, msg) => {
+            const p = PromiseCtor.reject(new Error(msg));
+            let customThenCalls = 0;
+            p.then = () => {
+                customThenCalls++;
+                return undefined;
+            };
+            return { promise: p, getCustomThenCalls: () => customThenCalls };
+        };
+
+        // 1. Direct attachOwnedRejectionHandler() and awaitOwnedValue() + connectBtnClick() / handleAudioFileInputChange()
+        //    with rejected native Promises whose own .then is shadowed and non-delegating (host & VM realms).
+        for (const realm of ["host", "vm"]) {
+            const app = loadApp({
+                getAvatarVideoElement: () => avatarVideo,
+            });
+            const PromiseCtor = realm === "vm" ? app.context.globalThis.Promise : Promise;
+
+            const directAttach = makeShadowedThen(PromiseCtor, `attach-shadowed-${realm}`);
+            app.context.attachOwnedRejectionHandler(directAttach.promise, () => true, () => {});
+            assert.equal(directAttach.getCustomThenCalls(), 1, `attachOwnedRejectionHandler (${realm}) invoked .then`);
+
+            const directAwait = makeShadowedThen(PromiseCtor, `await-shadowed-${realm}`);
+            app.context.awaitOwnedValue(directAwait.promise, () => true);
+            assert.equal(directAwait.getCustomThenCalls(), 1, `awaitOwnedValue (${realm}) invoked .then`);
+
+            let playCalls = 0;
+            const playShadowed = makeShadowedThen(PromiseCtor, `play-shadowed-${realm}`);
+            var avatarVideo = {
+                muted: true,
+                play() {
+                    playCalls++;
+                    return playShadowed.promise;
+                },
+            };
+            app.context.AppState.geminiLiveApi.connect = () => undefined;
+            app.context.connectBtnClick();
+            assert.equal(playCalls, 1, `connectBtnClick avatarVideo.play (${realm}) ran`);
+            assert.equal(playShadowed.getCustomThenCalls(), 1, `connectBtnClick avatarVideo.play (${realm}) invoked .then`);
+
+            let arrayBufCalls = 0;
+            const bufShadowed = makeShadowedThen(PromiseCtor, `arraybuf-shadowed-${realm}`);
+            app.context.handleAudioFileInputChange({
+                target: {
+                    files: [
+                        {
+                            name: "voice.wav",
+                            size: 16,
+                            arrayBuffer() {
+                                arrayBufCalls++;
+                                return bufShadowed.promise;
+                            },
+                        },
+                    ],
+                    value: "voice.wav",
+                },
+            });
+            assert.equal(arrayBufCalls, 1, `handleAudioFileInputChange arrayBuffer (${realm}) ran`);
+            assert.equal(bufShadowed.getCustomThenCalls(), 1, `handleAudioFileInputChange (${realm}) invoked .then`);
+        }
+
+        // 2. attachOwnedRejectionHandler(): throwing isOwned() on check #1 suppresses native Promise rejection
+        //    before rethrowing, without reading result.then.
+        {
+            const app = loadApp();
+            for (const realm of ["host", "vm"]) {
+                const PromiseCtor = realm === "vm" ? app.context.globalThis.Promise : Promise;
+                let thenReads = 0;
+                const p = PromiseCtor.reject(new Error(`isOwned-throw-${realm}`));
+                Object.defineProperty(p, "then", {
+                    configurable: true,
+                    get() {
+                        thenReads++;
+                        return () => {};
+                    },
+                });
+                assert.throws(
+                    () =>
+                        app.context.attachOwnedRejectionHandler(
+                            p,
+                            () => {
+                                throw new Error("isOwned boom");
+                            },
+                            () => {}
+                        ),
+                    /isOwned boom/
+                );
+                assert.equal(thenReads, 0, `attachOwnedRejectionHandler throwing isOwned (${realm}) skips .then read`);
+            }
+        }
+
+        // 3. window load customElements.whenDefined(): shadowed non-delegating .then on rejected native Promise
+        //    and custom .then() returning a rejected native Promise emit 0 unhandledRejections.
+        for (const mode of ["shadowed-host", "shadowed-vm", "chained-reject"]) {
+            let loadHandler = null;
+            let whenDefinedCalls = 0;
+            let customThenCalls = 0;
+            let appRef = null;
+            const app = loadApp({
+                window: {
+                    location: { protocol: "http:", host: "192.168.1.2:8080" },
+                    isSecureContext: false,
+                    addEventListener(type, fn) {
+                        if (type === "load") loadHandler = fn;
+                    },
+                },
+                navigator: { mediaDevices: { addEventListener() {} } },
+                requestAnimationFrame: (cb) => cb(),
+                customElements: {
+                    whenDefined(name) {
+                        if (name !== "md-dialog") return Promise.resolve();
+                        whenDefinedCalls++;
+                        if (mode === "chained-reject") {
+                            return {
+                                then() {
+                                    customThenCalls++;
+                                    return Promise.reject(new Error("whenDefined-chained-reject"));
+                                },
+                            };
+                        }
+                        const PromiseCtor = mode === "shadowed-vm" ? appRef.context.globalThis.Promise : Promise;
+                        const s = makeShadowedThen(PromiseCtor, `whenDefined-${mode}`);
+                        const orig = s.promise.then;
+                        s.promise.then = (...args) => {
+                            customThenCalls++;
+                            return orig.apply(s.promise, args);
+                        };
+                        return s.promise;
+                    },
+                },
+            });
+            appRef = app;
+            assert.equal(typeof loadHandler, "function", `window load listener registered (${mode})`);
+            loadHandler();
+            assert.equal(whenDefinedCalls, 1, `whenDefined ran (${mode})`);
+            assert.equal(customThenCalls, 1, `whenDefined .then invoked (${mode})`);
+        }
+
+        await settle();
+        await settle();
+        assert.deepEqual(unhandled, [], "no unhandled rejections leaked");
+    } finally {
+        process.removeListener("unhandledRejection", onUnhandled);
+    }
+});

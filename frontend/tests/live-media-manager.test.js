@@ -37245,17 +37245,24 @@ test("LiveAudioOutputManager.playAudioChunk() and clear() re-check close, resume
         {
             const { mgr, errors } = makeEnv();
             const d = Promise.withResolvers();
+            const origThen = d.promise.then;
+            let staleThenCalls = 0;
             const ctx = { state: "suspended", resumeCalls: 0, resume() { this.resumeCalls++; } };
-            const readyProxy = {
-                get then() {
+            Object.defineProperty(d.promise, "then", {
+                configurable: true,
+                get() {
                     mgr.close();
-                    return d.promise.then.bind(d.promise);
+                    return (...args) => {
+                        staleThenCalls++;
+                        return origThen.apply(this, args);
+                    };
                 },
-            };
-            mgr._initializeAudioContext = () => ({ ready: readyProxy, audioContext: ctx });
+            });
+            mgr._initializeAudioContext = () => ({ ready: d.promise, audioContext: ctx });
             mgr.playAudioChunk(AUDIO_CHUNK);
             d.reject(new Error("closed ready fail"));
             await settle();
+            assert.equal(staleThenCalls, 0);
             assert.equal(mgr.crashReported, false);
             assert.deepEqual(errors, []);
             assert.equal(ctx.resumeCalls, 0);
@@ -64357,6 +64364,339 @@ test("G3RtcWebRtcManager._replaceTrack and _applyVideoSenderMaxFramerate skip cu
         }
 
         await new Promise((r) => setTimeout(r, 0));
+        assert.deepEqual(unhandled, [], "no unhandled rejections leaked");
+    } finally {
+        process.off("unhandledRejection", onUnhandled);
+    }
+});
+
+test("LiveAudioOutputManager.playAudioChunk() skips superseded custom ready.then and suppresses chained, shadowed, and throwing-.constructor rejections across media helpers", async () => {
+    const settle = () => new Promise((r) => setTimeout(r, 0));
+    const unhandled = [];
+    const onUnhandled = (reason) => unhandled.push(reason);
+    process.on("unhandledRejection", onUnhandled);
+    try {
+        const ctx = loadScript(
+            "live-media-manager.js",
+            [
+                "LiveAudioOutputManager",
+                "LiveFrameSource",
+                "invokeMediaCallbackIf",
+                "playVideoElement",
+                "toSafePromise",
+                "globalThis",
+            ],
+            { window: { atob } }
+        );
+        const AUDIO_CHUNK = Buffer.from(new Int16Array([1000, -1000]).buffer).toString("base64");
+        const makeShadowedThen = (PromiseCtor, msg) => {
+            const p = PromiseCtor.reject(new Error(msg));
+            let customThenCalls = 0;
+            p.then = () => {
+                customThenCalls++;
+                return undefined;
+            };
+            return { promise: p, getCustomThenCalls: () => customThenCalls };
+        };
+
+        // 1. playAudioChunk(): superseded branches never read/call custom ready.then and suppress native rejections;
+        //    live catch suppresses chained native rejections from custom ready.then().
+        for (const supersedeAt of ["init", "readyGetter", "audioContextGetter", "thenGetter", "generationGetter"]) {
+            let initCalls = 0;
+            let thenReads = 0;
+            let thenCalls = 0;
+            const out = new ctx.LiveAudioOutputManager();
+            const customThenable = {};
+            Object.defineProperty(customThenable, "then", {
+                configurable: true,
+                get() {
+                    thenReads++;
+                    if (supersedeAt === "thenGetter") {
+                        out.close();
+                    }
+                    return () => {
+                        thenCalls++;
+                        return Promise.reject(new Error(`stale-chained-${supersedeAt}`));
+                    };
+                },
+            });
+            if (supersedeAt === "generationGetter") {
+                let gen = 0;
+                Object.defineProperty(out, "generation", {
+                    configurable: true,
+                    get() {
+                        out.close();
+                        return gen;
+                    },
+                    set(v) {
+                        gen = v;
+                    },
+                });
+            }
+            out._initializeAudioContext = () => {
+                initCalls++;
+                if (supersedeAt === "init") {
+                    out.close();
+                    return { ready: customThenable, audioContext: null };
+                }
+                const initObj = {};
+                Object.defineProperty(initObj, "ready", {
+                    get() {
+                        if (supersedeAt === "readyGetter") out.close();
+                        return customThenable;
+                    },
+                });
+                Object.defineProperty(initObj, "audioContext", {
+                    get() {
+                        if (supersedeAt === "audioContextGetter") out.close();
+                        return null;
+                    },
+                });
+                return initObj;
+            };
+            out.playAudioChunk(AUDIO_CHUNK);
+            assert.equal(initCalls, 1, `playAudioChunk (${supersedeAt}) called _initializeAudioContext`);
+            assert.equal(thenCalls, 0, `playAudioChunk (${supersedeAt}) must not invoke custom ready.then`);
+            if (supersedeAt === "init" || supersedeAt === "readyGetter" || supersedeAt === "audioContextGetter") {
+                assert.equal(thenReads, 0, `playAudioChunk (${supersedeAt}) must not read custom ready.then`);
+            }
+        }
+
+        // 1b. Live catch path in playAudioChunk(): custom ready.then() returning a rejected native Promise
+        //     must suppress the chained native rejection; superseded throw skips custom ready.then().
+        for (const throwWithSupersede of [false, true]) {
+            let initCalls = 0;
+            let customThenCalls = 0;
+            const out = new ctx.LiveAudioOutputManager();
+            out._initializeAudioContext = () => {
+                initCalls++;
+                return {
+                    ready: {
+                        then() {
+                            customThenCalls++;
+                            return Promise.reject(new Error(`live-catch-chained-${throwWithSupersede}`));
+                        },
+                    },
+                    get audioContext() {
+                        if (throwWithSupersede) out.close();
+                        throw new Error("audioContext getter boom");
+                    },
+                };
+            };
+            out.playAudioChunk(AUDIO_CHUNK);
+            assert.equal(initCalls, 1, `playAudioChunk catch (${throwWithSupersede}) called init`);
+            assert.equal(
+                customThenCalls,
+                throwWithSupersede ? 0 : 1,
+                `playAudioChunk catch (${throwWithSupersede}) custom ready.then call count`
+            );
+        }
+
+        // 1c. playAudioChunk(): rejected native ready with shadowed non-delegating .then, throwing .then,
+        //     and rejected native chained with shadowed non-delegating .catch suppress unhandledRejection.
+        for (const realm of ["host", "vm"]) {
+            const PromiseCtor = realm === "vm" ? ctx.globalThis.Promise : Promise;
+
+            const outShadowed = new ctx.LiveAudioOutputManager();
+            const shadowedReady = makeShadowedThen(PromiseCtor, `playAudioChunk-shadowed-${realm}`);
+            let initShadowed = 0;
+            outShadowed._initializeAudioContext = () => {
+                initShadowed++;
+                return { ready: shadowedReady.promise, audioContext: null };
+            };
+            outShadowed.playAudioChunk(AUDIO_CHUNK);
+            assert.equal(initShadowed, 1);
+            assert.equal(shadowedReady.getCustomThenCalls(), 1);
+
+            const outThrowingThen = new ctx.LiveAudioOutputManager();
+            const throwingReady = PromiseCtor.reject(new Error(`playAudioChunk-throwing-then-${realm}`));
+            let throwThenCalls = 0;
+            throwingReady.then = () => {
+                throwThenCalls++;
+                throw new Error("ready.then sync boom");
+            };
+            outThrowingThen._initializeAudioContext = () => ({ ready: throwingReady, audioContext: null });
+            outThrowingThen.playAudioChunk(AUDIO_CHUNK);
+            assert.equal(throwThenCalls, 1);
+
+            const outShadowedCatch = new ctx.LiveAudioOutputManager();
+            const shadowedChained = PromiseCtor.reject(new Error(`playAudioChunk-shadowed-catch-${realm}`));
+            let catchCalls = 0;
+            shadowedChained.catch = () => {
+                catchCalls++;
+                return undefined;
+            };
+            outShadowedCatch._initializeAudioContext = () => ({
+                ready: {
+                    then() {
+                        return shadowedChained;
+                    },
+                },
+                audioContext: null,
+            });
+            outShadowedCatch.playAudioChunk(AUDIO_CHUNK);
+            assert.equal(catchCalls, 1);
+        }
+
+        // 2. clear(), _resumeAudioContext(), LiveFrameSource.newFrame(), invokeMediaCallbackIf(), and playVideoElement():
+        //    shadowed non-delegating .then on rejected native Promises (host & VM realms) emit 0 unhandledRejections.
+        for (const realm of ["host", "vm"]) {
+            const PromiseCtor = realm === "vm" ? ctx.globalThis.Promise : Promise;
+
+            // clear()
+            const outClear = new ctx.LiveAudioOutputManager();
+            const shadowedClear = makeShadowedThen(PromiseCtor, `clear-shadowed-${realm}`);
+            outClear.ready = shadowedClear.promise;
+            outClear.audioContext = { state: "running" };
+            outClear.clear();
+            assert.equal(shadowedClear.getCustomThenCalls(), 1, `clear (${realm}) invoked shadowed .then`);
+
+            // _resumeAudioContext()
+            const outResume = new ctx.LiveAudioOutputManager();
+            const shadowedResume = makeShadowedThen(PromiseCtor, `resume-shadowed-${realm}`);
+            let resumeCalls = 0;
+            const suspendedCtx = {
+                state: "suspended",
+                resume() {
+                    resumeCalls++;
+                    return shadowedResume.promise;
+                },
+            };
+            outResume.audioContext = suspendedCtx;
+            outResume._resumeAudioContext(suspendedCtx);
+            assert.equal(resumeCalls, 1, `_resumeAudioContext (${realm}) called resume`);
+            assert.equal(shadowedResume.getCustomThenCalls(), 1, `_resumeAudioContext (${realm}) invoked shadowed .then`);
+
+            // LiveFrameSource.newFrame()
+            const frameSrc = new ctx.LiveFrameSource(null, null);
+            const shadowedFrame = makeShadowedThen(PromiseCtor, `frame-shadowed-${realm}`);
+            let captureCalls = 0;
+            frameSrc.captureFrameB64 = () => {
+                captureCalls++;
+                return shadowedFrame.promise;
+            };
+            frameSrc.newFrame();
+            assert.equal(captureCalls, 1, `newFrame (${realm}) called captureFrameB64`);
+            assert.equal(shadowedFrame.getCustomThenCalls(), 1, `newFrame (${realm}) invoked shadowed .then`);
+
+            // invokeMediaCallbackIf()
+            const shadowedCb = makeShadowedThen(PromiseCtor, `callback-shadowed-${realm}`);
+            let cbCalls = 0;
+            ctx.invokeMediaCallbackIf(
+                {
+                    onPlayerError() {
+                        cbCalls++;
+                        return shadowedCb.promise;
+                    },
+                },
+                "onPlayerError",
+                () => true
+            );
+            assert.equal(cbCalls, 1, `invokeMediaCallbackIf (${realm}) ran callback`);
+            assert.equal(shadowedCb.getCustomThenCalls(), 1, `invokeMediaCallbackIf (${realm}) invoked shadowed .then`);
+
+            // playVideoElement()
+            const shadowedPlay = makeShadowedThen(PromiseCtor, `play-shadowed-${realm}`);
+            let playCalls = 0;
+            ctx.playVideoElement(
+                {
+                    play() {
+                        playCalls++;
+                        return shadowedPlay.promise;
+                    },
+                },
+                () => {},
+                () => true
+            );
+            assert.equal(playCalls, 1, `playVideoElement (${realm}) ran play`);
+            assert.equal(shadowedPlay.getCustomThenCalls(), 1, `playVideoElement (${realm}) invoked shadowed .then`);
+        }
+
+        // 2b. LiveFrameSource.newFrame() custom .then returning rejected native Promise + throwing console.error;
+        //     invokeMediaCallbackIf() and playVideoElement() throwing ownership predicates suppress rejections cleanly.
+        {
+            const frameCtx = loadScript(
+                "live-media-manager.js",
+                ["LiveFrameSource", "invokeMediaCallbackIf", "playVideoElement"],
+                {
+                    console: {
+                        log() {},
+                        warn() {},
+                        error() {
+                            throw new Error("console.error boom");
+                        },
+                    },
+                }
+            );
+            const src = new frameCtx.LiveFrameSource(null, null);
+            let customThenCalls = 0;
+            src.captureFrameB64 = () => ({
+                then(_res, rej) {
+                    customThenCalls++;
+                    rej(new Error("frame error"));
+                    return Promise.reject(new Error("frame-chained-reject"));
+                },
+            });
+            assert.doesNotThrow(() => src.newFrame());
+            assert.equal(customThenCalls, 1);
+
+            let cbPredChecks = 0;
+            assert.doesNotThrow(() =>
+                frameCtx.invokeMediaCallbackIf(
+                    {
+                        onEvent() {
+                            return Promise.reject(new Error("cb-pred-throw"));
+                        },
+                    },
+                    "onEvent",
+                    () => {
+                        cbPredChecks++;
+                        if (cbPredChecks >= 3) throw new Error("cb predicate boom");
+                        return true;
+                    }
+                )
+            );
+            assert.equal(cbPredChecks, 3);
+
+            let playPredChecks = 0;
+            assert.doesNotThrow(() =>
+                frameCtx.playVideoElement(
+                    {
+                        play() {
+                            return Promise.reject(new Error("play-pred-throw"));
+                        },
+                    },
+                    () => {},
+                    () => {
+                        playPredChecks++;
+                        if (playPredChecks >= 3) throw new Error("play predicate boom");
+                        return true;
+                    }
+                )
+            );
+            assert.equal(playPredChecks, 3);
+        }
+
+        // 3. toSafePromise(): native Promise with throwing .constructor getter returns a rejected Promise
+        //    instead of throwing synchronously.
+        for (const realm of ["host", "vm"]) {
+            const PromiseCtor = realm === "vm" ? ctx.globalThis.Promise : Promise;
+            const badCtor = PromiseCtor.resolve(1);
+            Object.defineProperty(badCtor, "constructor", {
+                configurable: true,
+                get() {
+                    throw new Error(`ctor-boom-${realm}`);
+                },
+            });
+            let safe;
+            assert.doesNotThrow(() => {
+                safe = ctx.toSafePromise(badCtor);
+            }, `toSafePromise (${realm}) must not throw synchronously on throwing .constructor`);
+            await assert.rejects(() => safe, new RegExp(`ctor-boom-${realm}`));
+        }
+
+        await settle();
+        await settle();
         assert.deepEqual(unhandled, [], "no unhandled rejections leaked");
     } finally {
         process.off("unhandledRejection", onUnhandled);
