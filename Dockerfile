@@ -1,4 +1,6 @@
-FROM python:3.11-slim
+# Pull from Google's Docker Hub mirror so unauthenticated CI runners and Cloud
+# Build do not hit Docker Hub 429 rate limits.
+FROM mirror.gcr.io/library/python:3.11-slim
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
