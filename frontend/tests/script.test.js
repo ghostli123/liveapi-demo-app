@@ -53564,3 +53564,275 @@ test("initApplicationManagers() onPlaybackError, onRecordingLimit, and liveScree
         assert.match(errors[0], /Cleanup step failed \(stopSendingVideoTrack\):.*screen live boom/);
     }
 });
+
+test("restoreSettings() and window load insecure-context notice guard superseded and hostile .then thenables", async () => {
+    const unhandled = [];
+    const onUnhandled = (reason) => unhandled.push(reason);
+    process.on("unhandledRejection", onUnhandled);
+    try {
+        const makeHostilePromise = (PromiseCtor, mode, onGetter) => {
+            const rejected = PromiseCtor.reject(new Error(`native ${mode} boom`));
+            if (mode === "throwing-getter") {
+                Object.defineProperty(rejected, "then", {
+                    configurable: true,
+                    get() {
+                        if (onGetter) onGetter();
+                        throw new Error("hostile then getter");
+                    },
+                });
+            } else if (mode === "null-then") {
+                Object.defineProperty(rejected, "then", {
+                    configurable: true,
+                    value: null,
+                });
+            } else if (mode === "throwing-call") {
+                Object.defineProperty(rejected, "then", {
+                    configurable: true,
+                    value() {
+                        throw new Error("hostile then call");
+                    },
+                });
+            }
+            return rejected;
+        };
+
+        // 1. restoreSettings(): hostile native Promises across outer & VM realms emit 0 unhandledRejections
+        //    and still restore persisted checkbox settings.
+        for (const realm of ["outer", "vm"]) {
+            for (const mode of ["throwing-getter", "null-then", "throwing-call"]) {
+                const warns = [];
+                const storage = fakeStorage(
+                    new Map([["liveapi-demo-settings", JSON.stringify({ enableAvatarMode: true })]])
+                );
+                let vmPromiseCtor = Promise;
+                const app = loadApp({
+                    localStorage: storage,
+                    console: { log() {}, warn: (...args) => warns.push(args.join(" ")), error() {} },
+                    customElements: {
+                        whenDefined: () => makeHostilePromise(realm === "outer" ? Promise : vmPromiseCtor, mode),
+                    },
+                });
+                vmPromiseCtor = app.context.globalThis.Promise;
+                app.element("enableAvatarMode").checked = false;
+                await app.context.restoreSettings();
+                await new Promise((resolve) => setTimeout(resolve, 10));
+                assert.equal(
+                    app.element("enableAvatarMode").checked,
+                    true,
+                    `restoreSettings ${realm}/${mode}: still restored settings`
+                );
+                const waitWarns = warns.filter((w) => w.includes('Waiting for custom element "'));
+                if (mode === "null-then") {
+                    assert.equal(waitWarns.length, 0, `restoreSettings ${realm}/${mode}: no warning for null .then`);
+                } else {
+                    assert.equal(waitWarns.length, 4, `restoreSettings ${realm}/${mode}: warned for all 4 elements`);
+                }
+            }
+        }
+
+        // 2. restoreSettings(): superseding inside whenDefined() or inside .then getter skips reading/calling .then
+        //    and suppresses native rejections.
+        for (const supersedePoint of ["in-whenDefined", "in-then-getter"]) {
+            for (const targetKind of ["custom", "native"]) {
+                const warns = [];
+                let thenGetterCalls = 0;
+                let thenInvocations = 0;
+                let superseded = false;
+                let appRef = null;
+                let secondPromise = null;
+                const app = loadApp({
+                    console: { log() {}, warn: (...args) => warns.push(args.join(" ")), error() {} },
+                    customElements: {
+                        whenDefined: () => {
+                            if (superseded) return Promise.resolve();
+                            superseded = true;
+                            if (supersedePoint === "in-whenDefined") {
+                                secondPromise = appRef.context.restoreSettings();
+                            }
+                            const target =
+                                targetKind === "custom"
+                                    ? {}
+                                    : Promise.reject(new Error(`restore ${supersedePoint} native boom`));
+                            Object.defineProperty(target, "then", {
+                                configurable: true,
+                                get() {
+                                    thenGetterCalls++;
+                                    if (supersedePoint === "in-then-getter") {
+                                        secondPromise = appRef.context.restoreSettings();
+                                    }
+                                    return () => {
+                                        thenInvocations++;
+                                    };
+                                },
+                            });
+                            return target;
+                        },
+                    },
+                });
+                appRef = app;
+                await app.context.restoreSettings();
+                if (secondPromise) await secondPromise;
+                await new Promise((resolve) => setTimeout(resolve, 10));
+                if (supersedePoint === "in-whenDefined") {
+                    assert.equal(
+                        thenGetterCalls,
+                        0,
+                        `restoreSettings ${supersedePoint}/${targetKind}: skipped reading .then`
+                    );
+                }
+                assert.equal(
+                    thenInvocations,
+                    0,
+                    `restoreSettings ${supersedePoint}/${targetKind}: skipped invoking .then`
+                );
+                assert.deepEqual(
+                    warns.filter((w) => w.includes('Waiting for custom element "')),
+                    [],
+                    `restoreSettings ${supersedePoint}/${targetKind}: suppressed stale warnings`
+                );
+            }
+        }
+
+        // 3. window load insecure-context notice: hostile native Promises across outer & VM realms emit
+        //    0 unhandledRejections, log appropriately, and fall back to showing the notice when not waiting.
+        const loadInsecureApp = (customElementsObj, warns, dialogs) => {
+            let loadHandler = null;
+            const app = loadApp({
+                window: {
+                    isSecureContext: false,
+                    location: { protocol: "http:", host: "192.168.1.5:8080", hostname: "192.168.1.5" },
+                    addEventListener(type, fn) {
+                        if (type === "load") loadHandler = fn;
+                    },
+                },
+                customElements: customElementsObj,
+                navigator: {},
+                requestAnimationFrame: (cb) => cb(),
+                console: { log() {}, warn: (...args) => warns.push(args.join(" ")), error() {} },
+            });
+            const origShowModal = app.context.AppUI.showModal.bind(app.context.AppUI);
+            app.context.AppUI.showModal = (msg) => {
+                dialogs.push(msg);
+                origShowModal(msg);
+            };
+            return { app, triggerLoad: () => loadHandler && loadHandler() };
+        };
+
+        for (const realm of ["outer", "vm"]) {
+            for (const mode of ["throwing-getter", "null-then", "throwing-call"]) {
+                const warns = [];
+                const dialogs = [];
+                let vmPromiseCtor = Promise;
+                const { app, triggerLoad } = loadInsecureApp(
+                    {
+                        whenDefined: (tag) =>
+                            tag === "md-dialog"
+                                ? makeHostilePromise(realm === "outer" ? Promise : vmPromiseCtor, mode)
+                                : Promise.resolve(),
+                    },
+                    warns,
+                    dialogs
+                );
+                vmPromiseCtor = app.context.globalThis.Promise;
+                triggerLoad();
+                await new Promise((resolve) => setTimeout(resolve, 15));
+                const dialogWarns = warns.filter((w) => w.includes("Could not wait for md-dialog:"));
+                if (mode === "null-then") {
+                    assert.equal(dialogWarns.length, 0, `window load ${realm}/${mode}: no warning`);
+                    assert.equal(dialogs.length, 1, `window load ${realm}/${mode}: showed insecure notice`);
+                } else if (mode === "throwing-getter") {
+                    assert.equal(dialogWarns.length, 1, `window load ${realm}/${mode}: logged warning`);
+                    assert.equal(dialogs.length, 1, `window load ${realm}/${mode}: fell back to insecure notice`);
+                } else {
+                    assert.equal(dialogWarns.length, 1, `window load ${realm}/${mode}: logged warning`);
+                }
+            }
+        }
+
+        // 4. window load insecure-context notice: opening a modal inside whenDefined() or .then getter
+        //    skips reading/calling .then, suppresses native rejections, and preserves the opened modal.
+        for (const supersedePoint of ["in-whenDefined", "in-then-getter"]) {
+            for (const targetKind of ["custom", "native"]) {
+                const warns = [];
+                const dialogs = [];
+                let thenGetterCalls = 0;
+                let thenInvocations = 0;
+                let appRef = null;
+                const { app, triggerLoad } = loadInsecureApp(
+                    {
+                        whenDefined: (tag) => {
+                            if (tag !== "md-dialog") return Promise.resolve();
+                            if (supersedePoint === "in-whenDefined") {
+                                appRef.context.AppUI.showModal("Other modal in whenDefined");
+                            }
+                            const target =
+                                targetKind === "custom"
+                                    ? {}
+                                    : Promise.reject(new Error(`load ${supersedePoint} native boom`));
+                            Object.defineProperty(target, "then", {
+                                configurable: true,
+                                get() {
+                                    thenGetterCalls++;
+                                    if (supersedePoint === "in-then-getter") {
+                                        appRef.context.AppUI.showModal("Other modal in then getter");
+                                    }
+                                    return () => {
+                                        thenInvocations++;
+                                    };
+                                },
+                            });
+                            return target;
+                        },
+                    },
+                    warns,
+                    dialogs
+                );
+                appRef = app;
+                triggerLoad();
+                await new Promise((resolve) => setTimeout(resolve, 15));
+                if (supersedePoint === "in-whenDefined") {
+                    assert.equal(
+                        thenGetterCalls,
+                        0,
+                        `window load ${supersedePoint}/${targetKind}: skipped reading .then`
+                    );
+                }
+                assert.equal(
+                    thenInvocations,
+                    0,
+                    `window load ${supersedePoint}/${targetKind}: skipped invoking .then`
+                );
+                assert.equal(dialogs.length, 1, `window load ${supersedePoint}/${targetKind}: preserved other modal`);
+                assert.match(dialogs[0], /^Other modal in /);
+                assert.deepEqual(
+                    warns.filter((w) => w.includes("Could not wait for md-dialog:")),
+                    [],
+                    `window load ${supersedePoint}/${targetKind}: suppressed stale warnings`
+                );
+            }
+        }
+
+        // 5. Owned control: normal resolving whenDefined("md-dialog") still shows the insecure-page notice.
+        {
+            const warns = [];
+            const dialogs = [];
+            const { triggerLoad } = loadInsecureApp(
+                { whenDefined: () => Promise.resolve() },
+                warns,
+                dialogs
+            );
+            triggerLoad();
+            await new Promise((resolve) => setTimeout(resolve, 15));
+            assert.equal(dialogs.length, 1);
+            assert.match(dialogs[0], /HTTPS|localhost/i);
+            assert.deepEqual(
+                warns.filter((w) => w.includes("Could not wait for md-dialog:")),
+                []
+            );
+        }
+
+        assert.deepEqual(unhandled, [], "no unhandled rejections from customElements.whenDefined()");
+    } finally {
+        process.off("unhandledRejection", onUnhandled);
+    }
+});

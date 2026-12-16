@@ -1190,9 +1190,12 @@ async function restoreSettings() {
         await Promise.all(
             ["md-outlined-select", "md-outlined-text-field", "md-checkbox", "md-radio"].map(async (name) => {
                 if (!isStillOwned()) return;
+                let defined;
                 try {
-                    await activeWhenDefined.call(activeRegistry, name);
+                    defined = activeWhenDefined.call(activeRegistry, name);
+                    await awaitOwnedThenable(defined, isStillOwned);
                 } catch (error) {
+                    suppressScriptNativePromiseRejection(defined);
                     if (!isStillOwned()) return;
                     console.warn(`Waiting for custom element "${name}" failed:`, error);
                 }
@@ -1457,21 +1460,47 @@ window.addEventListener("load", () => {
             }
         };
         let waitingForDialog = false;
+        let defined;
         try {
             const registry = globalThis.customElements;
             if (registry && isInsecureNoticeOwned()) {
                 const whenDefined = registry.whenDefined;
                 if (typeof whenDefined === "function" && isInsecureNoticeOwned()) {
-                    const defined = Promise.resolve(whenDefined.call(registry, "md-dialog"));
-                    waitingForDialog = true;
-                    defined.then(showInsecureNotice).catch((error) => {
-                        if (isInsecureNoticeOwned()) {
-                            console.warn("Could not wait for md-dialog:", error);
+                    defined = whenDefined.call(registry, "md-dialog");
+                    if (defined && (typeof defined === "object" || typeof defined === "function")) {
+                        if (!isInsecureNoticeOwned()) {
+                            suppressScriptNativePromiseRejection(defined);
+                            waitingForDialog = true;
+                        } else {
+                            const then = /** @type {{then?: unknown}} */ (defined).then;
+                            if (!isInsecureNoticeOwned()) {
+                                suppressScriptNativePromiseRejection(defined);
+                                waitingForDialog = true;
+                            } else if (typeof then === "function") {
+                                waitingForDialog = true;
+                                new Promise((resolve, reject) => {
+                                    try {
+                                        then.call(defined, () => resolve(undefined), reject);
+                                    } catch (error) {
+                                        suppressScriptNativePromiseRejection(defined);
+                                        reject(error);
+                                    }
+                                })
+                                    .then(showInsecureNotice)
+                                    .catch((error) => {
+                                        if (isInsecureNoticeOwned()) {
+                                            console.warn("Could not wait for md-dialog:", error);
+                                        }
+                                    });
+                            } else {
+                                suppressScriptNativePromiseRejection(defined);
+                            }
                         }
-                    });
+                    }
                 }
             }
         } catch (error) {
+            suppressScriptNativePromiseRejection(defined);
             if (isInsecureNoticeOwned()) {
                 console.warn("Could not wait for md-dialog:", error);
             }
@@ -3165,6 +3194,64 @@ function tryReadProp(obj, key) {
 }
 
 /**
+ * Suppresses an unhandled rejection on a native Promise without reading its
+ * `.then` property (which may throw or trigger side effects on a hostile or
+ * superseded thenable).
+ * @param {unknown} value
+ */
+function suppressScriptNativePromiseRejection(value) {
+    if (!value || (typeof value !== "object" && typeof value !== "function")) {
+        return;
+    }
+    try {
+        Promise.prototype.then.call(value, undefined, () => {});
+    } catch {
+        // Non-Promise thenable or hostile constructor: skip stale invocation.
+    }
+}
+
+/**
+ * Awaits a thenable only while the caller still owns the operation, without
+ * reading `.then` after supersession or leaking native Promise rejections
+ * when `.then` is missing, throwing, or superseded.
+ * @param {unknown} value
+ * @param {() => boolean} isOwned
+ * @returns {Promise<void>}
+ */
+function awaitOwnedThenable(value, isOwned) {
+    if (!value || (typeof value !== "object" && typeof value !== "function")) {
+        return Promise.resolve();
+    }
+    if (!isOwned()) {
+        suppressScriptNativePromiseRejection(value);
+        return Promise.resolve();
+    }
+    let then;
+    try {
+        then = /** @type {{then?: unknown}} */ (value).then;
+    } catch (error) {
+        suppressScriptNativePromiseRejection(value);
+        return Promise.reject(error);
+    }
+    if (!isOwned()) {
+        suppressScriptNativePromiseRejection(value);
+        return Promise.resolve();
+    }
+    if (typeof then !== "function") {
+        suppressScriptNativePromiseRejection(value);
+        return Promise.resolve();
+    }
+    return new Promise((resolve, reject) => {
+        try {
+            then.call(value, () => resolve(undefined), reject);
+        } catch (error) {
+            suppressScriptNativePromiseRejection(value);
+            reject(error);
+        }
+    });
+}
+
+/**
  * Attaches a rejection handler to a thenable only while the caller still owns
  * the operation, falling back to native `Promise.prototype.then` suppression
  * when superseded or when reading/invoking `.then` throws.
@@ -3176,28 +3263,23 @@ function attachOwnedRejectionHandler(result, isOwned, onRejected = () => {}) {
     if (!result || (typeof result !== "object" && typeof result !== "function")) {
         return;
     }
-    const suppressNativePromiseRejection = () => {
-        try {
-            Promise.prototype.then.call(result, undefined, () => {});
-        } catch {
-            // Non-Promise thenable or hostile constructor: skip stale invocation.
-        }
-    };
     if (!isOwned()) {
-        suppressNativePromiseRejection();
+        suppressScriptNativePromiseRejection(result);
         return;
     }
     try {
         const then = /** @type {{then?: unknown}} */ (result).then;
         if (!isOwned()) {
-            suppressNativePromiseRejection();
+            suppressScriptNativePromiseRejection(result);
             return;
         }
         if (typeof then === "function") {
             then.call(result, undefined, onRejected);
+        } else {
+            suppressScriptNativePromiseRejection(result);
         }
     } catch (error) {
-        suppressNativePromiseRejection();
+        suppressScriptNativePromiseRejection(result);
         throw error;
     }
 }

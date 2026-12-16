@@ -32283,3 +32283,135 @@ test("connect() prepare, open, and idle-timer catches re-check ownership after c
         }
     }
 });
+
+test("GeminiLiveAPI.abandonSession() guards superseded and hostile .then thenables", async () => {
+    const unhandled = [];
+    const onUnhandled = (reason) => unhandled.push(reason);
+    process.on("unhandledRejection", onUnhandled);
+    try {
+        const makeApi = (warns) => {
+            const ctx = loadScript("gemini-live-api.js", ["GeminiLiveAPI", "Promise"], {
+                console: { log() {}, warn: (...args) => warns.push(args.join(" ")), error() {} },
+                setTimeout: () => 1,
+                clearTimeout() {},
+                setInterval: () => 1,
+                clearInterval() {},
+                performance: { now: () => 1000 },
+                crypto: { randomUUID: () => "id-abandon" },
+            });
+            return {
+                api: new ctx.GeminiLiveAPI("ws://test/ws", "/api/control", "/api/post"),
+                VmPromise: ctx.Promise,
+            };
+        };
+
+        // 1. Superseded inside sendPostRequest: custom thenable .then is never read or invoked.
+        {
+            const warns = [];
+            const { api } = makeApi(warns);
+            let thenGetterCalls = 0;
+            let thenInvocations = 0;
+            api.sendPostRequest = () => {
+                api.disconnect();
+                return {
+                    get then() {
+                        thenGetterCalls++;
+                        return () => {
+                            thenInvocations++;
+                        };
+                    },
+                };
+            };
+            api.abandonSession("superseded-before-then");
+            assert.equal(thenGetterCalls, 0);
+            assert.equal(thenInvocations, 0);
+            assert.deepEqual(warns, []);
+        }
+
+        // 2. Superseded inside sendPostRequest with rejected native Promise (outer & VM realms) + throwing .then getter.
+        for (const realm of ["outer", "vm"]) {
+            const warns = [];
+            const { api, VmPromise } = makeApi(warns);
+            const PromiseCtor = realm === "outer" ? Promise : VmPromise;
+            let thenGetterCalls = 0;
+            api.sendPostRequest = () => {
+                api.disconnect();
+                const rejected = PromiseCtor.reject(new Error(`native ${realm} superseded boom`));
+                Object.defineProperty(rejected, "then", {
+                    configurable: true,
+                    get() {
+                        thenGetterCalls++;
+                        throw new Error("should not read .then when superseded");
+                    },
+                });
+                return rejected;
+            };
+            api.abandonSession(`superseded-native-${realm}`);
+            await new Promise((resolve) => setTimeout(resolve, 10));
+            assert.equal(thenGetterCalls, 0, `${realm}: skipped .then getter when superseded`);
+            assert.deepEqual(warns, [], `${realm}: suppressed stale warning`);
+        }
+
+        // 3. Superseded inside request.then getter: never invokes .then() and suppresses native Promise rejections.
+        for (const mode of ["custom", "outer-native", "vm-native"]) {
+            const warns = [];
+            const { api, VmPromise } = makeApi(warns);
+            let thenInvocations = 0;
+            api.sendPostRequest = () => {
+                const target =
+                    mode === "custom"
+                        ? {}
+                        : (mode === "outer-native" ? Promise : VmPromise).reject(
+                              new Error(`getter superseded ${mode} boom`)
+                          );
+                Object.defineProperty(target, "then", {
+                    configurable: true,
+                    get() {
+                        api.disconnect();
+                        return () => {
+                            thenInvocations++;
+                        };
+                    },
+                });
+                return target;
+            };
+            api.abandonSession(`superseded-in-getter-${mode}`);
+            await new Promise((resolve) => setTimeout(resolve, 10));
+            assert.equal(thenInvocations, 0, `${mode}: skipped invoking .then after getter supersession`);
+            assert.deepEqual(warns, [], `${mode}: suppressed stale warning`);
+        }
+
+        // 4. Rejected native Promise with non-function .then (null) suppresses unhandledRejection cleanly.
+        for (const realm of ["outer", "vm"]) {
+            const warns = [];
+            const { api, VmPromise } = makeApi(warns);
+            const PromiseCtor = realm === "outer" ? Promise : VmPromise;
+            api.sendPostRequest = () => {
+                const rejected = PromiseCtor.reject(new Error(`null-then ${realm} boom`));
+                Object.defineProperty(rejected, "then", {
+                    configurable: true,
+                    value: null,
+                });
+                return rejected;
+            };
+            api.abandonSession(`null-then-${realm}`);
+            await new Promise((resolve) => setTimeout(resolve, 10));
+            assert.deepEqual(warns, [], `${realm}: non-function .then should not throw`);
+        }
+
+        // 5. Owned control: normal rejection still logs warning once.
+        {
+            const warns = [];
+            const { api } = makeApi(warns);
+            api.sendPostRequest = () => Promise.reject(new Error("owned release boom"));
+            api.abandonSession("owned-session");
+            await new Promise((resolve) => setTimeout(resolve, 10));
+            assert.equal(warns.length, 1);
+            assert.match(warns[0], /Could not release session: owned-session.*owned release boom/);
+        }
+
+        assert.deepEqual(unhandled, [], "no unhandled rejections from abandonSession()");
+    } finally {
+        process.off("unhandledRejection", onUnhandled);
+    }
+});

@@ -2350,29 +2350,41 @@ class GeminiLiveAPI {
                 { command: "disconnect", session_id: sessionId },
                 { timeoutMs: CONTROL_TIMEOUT_MS }
             );
-            let attachedRejectionHandler = false;
-            try {
-                const then =
-                    request && (typeof request === "object" || typeof request === "function")
-                        ? request.then
-                        : null;
-                if (typeof then === "function") {
-                    then.call(request, undefined, (error) => {
-                        if (!isSuperseded()) {
-                            console.warn("Could not release session:", sessionId, error);
-                        }
-                    });
-                    attachedRejectionHandler = true;
-                }
-            } catch (error) {
-                if (!attachedRejectionHandler && request && (typeof request === "object" || typeof request === "function")) {
+            if (request && (typeof request === "object" || typeof request === "function")) {
+                const suppressNative = () => {
                     try {
                         Promise.prototype.then.call(request, undefined, () => {});
                     } catch {
                         // Best effort; suppress unhandled rejection on native or cross-realm Promise.
                     }
+                };
+                if (isSuperseded()) {
+                    suppressNative();
+                    return;
                 }
-                throw error;
+                let attachedRejectionHandler = false;
+                try {
+                    const then = request.then;
+                    if (isSuperseded()) {
+                        suppressNative();
+                        return;
+                    }
+                    if (typeof then === "function") {
+                        then.call(request, undefined, (error) => {
+                            if (!isSuperseded()) {
+                                console.warn("Could not release session:", sessionId, error);
+                            }
+                        });
+                        attachedRejectionHandler = true;
+                    } else {
+                        suppressNative();
+                    }
+                } catch (error) {
+                    if (!attachedRejectionHandler) {
+                        suppressNative();
+                    }
+                    throw error;
+                }
             }
         } catch (error) {
             if (!isSuperseded()) {
