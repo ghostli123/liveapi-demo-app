@@ -6655,6 +6655,7 @@ async function startCameraCapture() {
         writeAppStateWithFallback("videoOwner", null, "clear videoOwner", isOwned);
         if (isSuperseded()) return;
         console.error("Failed to start camera:", err);
+        if (isSuperseded()) return;
         runCleanupStep(
             "camera.stopWebcam",
             () => {
@@ -6845,6 +6846,7 @@ async function startScreenCapture() {
         writeAppStateWithFallback("videoOwner", null, "clear videoOwner", isOwned);
         if (isSuperseded()) return;
         console.error("Failed to attach screen share:", err);
+        if (isSuperseded()) return;
         runCleanupStep(
             "screen.stopCapture",
             () => {
@@ -8191,6 +8193,7 @@ function connectBtnClick() {
         setAppStatus("connecting");
         if (!isCurrentConnect()) return;
         console.log("Connecting...");
+        if (!isCurrentConnect()) return;
         const api = AppState.geminiLiveApi;
         if (!isCurrentConnect()) return;
         const connect = api?.connect;

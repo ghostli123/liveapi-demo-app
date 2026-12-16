@@ -33551,3 +33551,148 @@ test("runWithErrorHandler(), setupFuncDeclarationToService(), initBackendService
         );
     }
 });
+
+test("startIdleTimer() catch and webSocket.onclose 1001 error handler guard post-console.error supersession", () => {
+    // 1. startIdleTimer() check() catch: disconnect/replacement or re-arm inside console.error
+    //    must not tear down the replacement session or report the stale error; owned control still reports.
+    for (const mode of ["disconnect", "rearm", "owned"]) {
+        let api;
+        let reentered = false;
+        let replacementClosed = false;
+        const reportedErrors = [];
+        const timers = [];
+        const ctx = loadScript("gemini-live-api.js", ["GeminiLiveAPI"], {
+            console: {
+                log() {},
+                warn() {},
+                error(msg) {
+                    if (!reentered && String(msg).includes("Idle timer check failed:")) {
+                        reentered = true;
+                        if (mode === "disconnect") {
+                            api.disconnect();
+                            api.webRtcManager = {
+                                close() {
+                                    replacementClosed = true;
+                                },
+                            };
+                        } else if (mode === "rearm") {
+                            Object.defineProperty(api, "idleTimeoutMs", {
+                                configurable: true,
+                                writable: true,
+                                value: 5000,
+                            });
+                            api.startIdleTimer();
+                            api.webRtcManager = {
+                                close() {
+                                    replacementClosed = true;
+                                },
+                            };
+                        }
+                    }
+                },
+            },
+            setTimeout: (fn) => {
+                timers.push(fn);
+                return timers.length;
+            },
+            clearTimeout() {},
+            setInterval: () => 1,
+            clearInterval() {},
+            performance: { now: () => 1000 },
+        });
+        api = new ctx.GeminiLiveAPI("ws://x/ws", "/api/control", "/api/post");
+        api.idleTimeoutMs = 1000;
+        api.onErrorMessage = (e) => reportedErrors.push(e);
+        if (mode === "owned") {
+            api.webRtcManager = {
+                close() {
+                    replacementClosed = true;
+                },
+            };
+        }
+        api.startIdleTimer();
+        Object.defineProperty(api, "idleTimeoutMs", {
+            configurable: true,
+            get() {
+                throw new Error("idleTimeoutMs boom");
+            },
+        });
+        timers[0]();
+        assert.equal(reentered, true, `startIdleTimer ${mode}: logged catch error`);
+        if (mode === "owned") {
+            assert.equal(replacementClosed, true, "startIdleTimer owned: tore down active session");
+            assert.equal(reportedErrors.length, 1, "startIdleTimer owned: reported idle timer error");
+            assert.match(reportedErrors[0], /Session idle timer failed: idleTimeoutMs boom/);
+        } else {
+            assert.equal(replacementClosed, false, `startIdleTimer ${mode}: preserved replacement session`);
+            assert.deepEqual(reportedErrors, [], `startIdleTimer ${mode}: suppressed stale error report`);
+        }
+    }
+
+    // 2. webSocket.onclose 1001 onReconnectNeeded error handler: direct webSocket or connectAttempt
+    //    swap inside console.error skips clearIdleTimer() and error reporting; owned control still runs.
+    for (const mode of ["swap-ws", "bump-attempt", "owned"]) {
+        let api;
+        let wsInstance;
+        let reentered = false;
+        let clearIdleCalls = 0;
+        const reportedErrors = [];
+        class FakeWS {
+            constructor(url) {
+                this.url = url;
+                this.readyState = FakeWS.OPEN;
+                wsInstance = this;
+            }
+            send() {}
+            close() {}
+        }
+        FakeWS.CONNECTING = 0;
+        FakeWS.OPEN = 1;
+        const ctx = loadScript("gemini-live-api.js", ["GeminiLiveAPI"], {
+            WebSocket: FakeWS,
+            console: {
+                log() {},
+                warn() {},
+                error(msg) {
+                    if (!reentered && String(msg).includes("Error resuming the session:")) {
+                        reentered = true;
+                        if (mode === "swap-ws") {
+                            api.webSocket = new FakeWS("ws://replacement/ws");
+                        } else if (mode === "bump-attempt") {
+                            api.connectAttempt = (api.connectAttempt || 0) + 1;
+                        }
+                        api.clearIdleTimer = () => {
+                            clearIdleCalls++;
+                        };
+                    }
+                },
+            },
+            setTimeout: () => 1,
+            clearTimeout() {},
+            setInterval: () => 1,
+            clearInterval() {},
+            performance: { now: () => 1000 },
+        });
+        api = new ctx.GeminiLiveAPI("ws://x/ws", "/api/control", "/api/post");
+        api.sessionId = `s-1001-${mode}`;
+        api.setResumption(true, "h-1");
+        api.latestResumptionHandle = "h-1";
+        api.onErrorMessage = (msg) => reportedErrors.push(msg);
+        api.onReconnectNeeded = () => {
+            throw new Error("resume failed");
+        };
+        api.setupWebSocketToService();
+        const firstWs = wsInstance;
+        api.isSetupComplete = true;
+        firstWs.onclose({ code: 1001, reason: "going away" });
+        assert.equal(reentered, true, `onclose 1001 ${mode}: logged resume error`);
+        if (mode === "owned") {
+            assert.equal(clearIdleCalls, 1, "onclose 1001 owned: cleared idle timer");
+            assert.equal(reportedErrors.length, 1, "onclose 1001 owned: reported resume error");
+            assert.match(reportedErrors[0], /Could not resume the session: resume failed/);
+        } else {
+            assert.equal(clearIdleCalls, 0, `onclose 1001 ${mode}: skipped stale clearIdleTimer`);
+            assert.deepEqual(reportedErrors, [], `onclose 1001 ${mode}: suppressed stale error report`);
+        }
+    }
+});

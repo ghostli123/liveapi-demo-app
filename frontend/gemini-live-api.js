@@ -4950,6 +4950,12 @@ class GeminiLiveAPI {
                     return;
                 }
                 console.error("Idle timer check failed:", error);
+                if (
+                    isSuperseded() ||
+                    (hasArmedTimer && getApiCounter(idleTimerArmCounts, this) !== checkArmSeq)
+                ) {
+                    return;
+                }
                 stopSessionAndReport(
                     "_reportError",
                     () => `Session idle timer failed: ${formatErrorReason(error)}`
@@ -5738,6 +5744,9 @@ class GeminiLiveAPI {
                                 return;
                             }
                             console.error("Error resuming the session:", error);
+                            if (isReconnectErrorSuperseded()) {
+                                return;
+                            }
                             const errClearIdleBefore = getApiCounter(idleTimerClearCounts, this);
                             const errStartIdleBefore = getApiCounter(idleTimerStartCounts, this);
                             const errArmIdleBefore = getApiCounter(idleTimerArmCounts, this);

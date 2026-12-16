@@ -54333,3 +54333,224 @@ test("handleReceiveResponse() RESUMPTION/GO_AWAY and handleFunctionCallRequest()
         }
     }
 });
+
+test("startCameraCapture(), startScreenCapture(), and connectBtnClick() guard post-log supersession", async () => {
+    // 1. startCameraCapture() catch: re-entrant endSession() inside console.error skips
+    //    both unread AppState.liveVideoManager lookup and camera.stopWebcam getter; owned control runs.
+    for (const mode of ["superseded-before-read", "superseded-after-read", "owned"]) {
+        let appRef = null;
+        let reentered = false;
+        let postEndVideoManagerReads = 0;
+        let postEndStopWebcamReads = 0;
+        let stopWebcamCalls = 0;
+        let modalCalls = 0;
+        const app = loadSession({
+            console: {
+                log() {},
+                warn() {},
+                error(msg) {
+                    if (!reentered && String(msg).includes("Failed to start camera:")) {
+                        reentered = true;
+                        if (mode !== "owned") {
+                            appRef.context.endSession();
+                            postEndVideoManagerReads = 0;
+                            postEndStopWebcamReads = 0;
+                        }
+                    }
+                },
+            },
+        });
+        appRef = app;
+        const origShowModal = app.context.AppUI.showModal;
+        app.context.AppUI.showModal = (...args) => {
+            modalCalls++;
+            return origShowModal.apply(app.context.AppUI, args);
+        };
+        if (mode === "superseded-before-read") {
+            let threwOwner = false;
+            Object.defineProperty(app.context.AppState, "videoOwner", {
+                configurable: true,
+                get() {
+                    return null;
+                },
+                set() {
+                    if (!threwOwner) {
+                        threwOwner = true;
+                        throw new Error("videoOwner write boom");
+                    }
+                },
+            });
+            Object.defineProperty(app.context.AppState, "liveVideoManager", {
+                configurable: true,
+                get() {
+                    if (reentered) postEndVideoManagerReads++;
+                    return null;
+                },
+                set() {},
+            });
+        } else {
+            const fakeCamera = {
+                async startWebcam() {
+                    throw new Error("webcam boom");
+                },
+                get stopWebcam() {
+                    if (reentered) postEndStopWebcamReads++;
+                    return () => {
+                        stopWebcamCalls++;
+                    };
+                },
+            };
+            app.context.AppState.liveVideoManager = fakeCamera;
+        }
+        await app.context.startCameraCapture();
+        assert.equal(reentered, true, `startCameraCapture ${mode}: logged error`);
+        if (mode === "owned") {
+            assert.equal(stopWebcamCalls >= 1, true, "startCameraCapture owned: stopped webcam in catch");
+            assert.equal(modalCalls, 1, "startCameraCapture owned: showed error modal");
+        } else {
+            assert.equal(
+                postEndVideoManagerReads,
+                0,
+                `startCameraCapture ${mode}: skipped AppState.liveVideoManager getter after endSession`
+            );
+            assert.equal(
+                postEndStopWebcamReads,
+                0,
+                `startCameraCapture ${mode}: skipped camera.stopWebcam getter after endSession`
+            );
+            assert.equal(modalCalls, 0, `startCameraCapture ${mode}: suppressed stale error modal`);
+        }
+    }
+
+    // 2. startScreenCapture() catch: re-entrant endSession() inside console.error skips
+    //    screen.stopCapture getter and error modal; owned control still stops and shows modal.
+    for (const mode of ["superseded", "owned"]) {
+        let appRef = null;
+        let reentered = false;
+        let postEndStopCaptureReads = 0;
+        let stopCaptureCalls = 0;
+        let modalCalls = 0;
+        const app = loadSession({
+            console: {
+                log() {},
+                warn() {},
+                error(msg) {
+                    if (!reentered && String(msg).includes("Failed to attach screen share:")) {
+                        reentered = true;
+                        if (mode === "superseded") {
+                            appRef.context.endSession();
+                            postEndStopCaptureReads = 0;
+                        }
+                    }
+                },
+            },
+        });
+        appRef = app;
+        const origShowModal = app.context.AppUI.showModal;
+        app.context.AppUI.showModal = (...args) => {
+            modalCalls++;
+            return origShowModal.apply(app.context.AppUI, args);
+        };
+        const fakeScreen = {
+            stream: { id: "screen-stream-1" },
+            async startCapture() {
+                return true;
+            },
+            get stopCapture() {
+                if (reentered) postEndStopCaptureReads++;
+                return () => {
+                    stopCaptureCalls++;
+                };
+            },
+        };
+        app.context.AppState.liveScreenManager = fakeScreen;
+        app.context.AppState.webRtcManager = {
+            pc: {},
+            async attachVideoStream() {
+                throw new Error("attach boom");
+            },
+            detachVideoStream() {},
+        };
+        app.context.AppState.geminiLiveApi = {
+            transportMode: "webrtc",
+            webRtcManager: app.context.AppState.webRtcManager,
+            disconnect() {},
+        };
+        await app.context.startScreenCapture();
+        assert.equal(reentered, true, `startScreenCapture ${mode}: logged error`);
+        if (mode === "owned") {
+            assert.equal(stopCaptureCalls, 1, "startScreenCapture owned: stopped screen capture");
+            assert.equal(modalCalls, 1, "startScreenCapture owned: showed error modal");
+        } else {
+            assert.equal(
+                postEndStopCaptureReads,
+                0,
+                "startScreenCapture superseded: skipped screen.stopCapture getter after endSession"
+            );
+            assert.equal(modalCalls, 0, "startScreenCapture superseded: suppressed stale error modal");
+        }
+    }
+
+    // 3. connectBtnClick(): re-entrant endSession() inside console.log("Connecting...")
+    //    skips AppState.geminiLiveApi getter and connect(); owned control still connects.
+    for (const mode of ["superseded", "owned"]) {
+        let appRef = null;
+        let reentered = false;
+        let postLogApiReads = 0;
+        let connectCalls = 0;
+        const app = loadSession({
+            getAvatarVideoElement: () => null,
+            location: { protocol: "http:", host: "localhost", hostname: "localhost" },
+            console: {
+                log(msg) {
+                    if (!reentered && String(msg) === "Connecting...") {
+                        reentered = true;
+                        if (mode === "superseded") {
+                            appRef.context.endSession();
+                            postLogApiReads = 0;
+                        }
+                    }
+                },
+                warn() {},
+                error() {},
+            },
+        });
+        appRef = app;
+        const apiProxy = new Proxy(
+            {
+                disconnect() {},
+                connect() {
+                    connectCalls++;
+                    return Promise.resolve();
+                },
+            },
+            {
+                get(target, prop) {
+                    if (prop in target) return target[prop];
+                    return () => {};
+                },
+            }
+        );
+        Object.defineProperty(app.context.AppState, "geminiLiveApi", {
+            configurable: true,
+            get() {
+                if (reentered) postLogApiReads++;
+                return apiProxy;
+            },
+            set() {},
+        });
+        app.context.connectBtnClick();
+        assert.equal(reentered, true, `connectBtnClick ${mode}: logged Connecting...`);
+        if (mode === "owned") {
+            assert.equal(postLogApiReads >= 1, true, "connectBtnClick owned: read AppState.geminiLiveApi");
+            assert.equal(connectCalls, 1, "connectBtnClick owned: called api.connect()");
+        } else {
+            assert.equal(
+                postLogApiReads,
+                0,
+                "connectBtnClick superseded: skipped AppState.geminiLiveApi getter after endSession"
+            );
+            assert.equal(connectCalls, 0, "connectBtnClick superseded: did not call api.connect()");
+        }
+    }
+});
