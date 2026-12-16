@@ -221,21 +221,28 @@ function suppressNativePromiseRejection(value) {
 
 /**
  * Best-effort suppression of rejections on either a native Promise (without
- * reading hostile `.then`/`.catch` getters) or a custom thenable.
+ * reading hostile `.then`/`.catch` getters) or a custom thenable. When
+ * `isStillOwned` is provided, skips reading or invoking `.catch`/`.then` on a
+ * non-native thenable once superseded.
  * @param {unknown} value
+ * @param {(() => boolean) | null} [isStillOwned=null]
  */
-function suppressPromiseRejection(value) {
+function suppressPromiseRejection(value, isStillOwned = null) {
     if (!value || (typeof value !== "object" && typeof value !== "function")) return;
     if (suppressNativePromiseRejection(value)) return;
+    const stillOwned = () => (typeof isStillOwned === "function" ? Boolean(isStillOwned()) : true);
     try {
+        if (!stillOwned()) return;
         const catchFn = /** @type {{ catch?: unknown }} */ (value).catch;
+        if (!stillOwned()) return;
         if (typeof catchFn === "function") {
-            catchFn.call(value, () => {});
+            suppressNativePromiseRejection(catchFn.call(value, () => {}));
             return;
         }
         const thenFn = /** @type {{ then?: unknown }} */ (value).then;
+        if (!stillOwned()) return;
         if (typeof thenFn === "function") {
-            thenFn.call(value, undefined, () => {});
+            suppressNativePromiseRejection(thenFn.call(value, undefined, () => {}));
         }
     } catch {
         // Best effort; ignore throwing thenables.
@@ -1161,7 +1168,7 @@ class LiveAudioOutputManager {
                     return;
                 }
                 if (typeof catchFn === "function") {
-                    catchFn.call(chained, (error) => {
+                    const catchResult = catchFn.call(chained, (error) => {
                         if (isPlaybackSuperseded() || (ready && supersededAudioOutputPromises.has(ready))) {
                             return;
                         }
@@ -1179,8 +1186,13 @@ class LiveAudioOutputManager {
                         ) {
                             return;
                         }
-                        console.error("Error playing audio chunk:", error);
+                        try {
+                            console.error("Error playing audio chunk:", error);
+                        } catch {
+                            // Best effort; ignore throwing console.error.
+                        }
                     });
+                    suppressNativePromiseRejection(catchResult);
                 } else {
                     suppressNativePromiseRejection(chained);
                 }
@@ -1291,7 +1303,7 @@ class LiveAudioOutputManager {
                 },
                 () => {} // The worklet failed to load; nothing to clear.
             );
-            suppressPromiseRejection(result);
+            suppressPromiseRejection(result, () => !isSuperseded());
         } catch {
             // Best effort; ignore throwing thenables during clear.
             suppressNativePromiseRejection(ready);
@@ -1627,7 +1639,11 @@ class LiveAudioOutputManager {
             const warnOnce = (error) => {
                 if (warned || isSuperseded()) return;
                 warned = true;
-                console.warn("Could not resume audio playback:", error);
+                try {
+                    console.warn("Could not resume audio playback:", error);
+                } catch {
+                    // Best effort; ignore throwing console.warn.
+                }
             };
             let result;
             try {
@@ -1651,7 +1667,7 @@ class LiveAudioOutputManager {
                         return;
                     }
                     if (typeof then === "function") {
-                        then.call(result, undefined, warnOnce);
+                        suppressNativePromiseRejection(then.call(result, undefined, warnOnce));
                     } else {
                         suppressNativePromiseRejection(result);
                     }
@@ -6238,7 +6254,11 @@ function invokeMediaCallbackIf(receiver, propertyName, shouldRun, ...args) {
     const logOnce = (error) => {
         if (handled) return;
         handled = true;
-        console.error(`Error in ${propertyName} callback:`, error);
+        try {
+            console.error(`Error in ${propertyName} callback:`, error);
+        } catch {
+            // Best effort; ignore throwing console.error.
+        }
     };
     let invoked = false;
     let result;
@@ -6264,10 +6284,15 @@ function invokeMediaCallbackIf(receiver, propertyName, shouldRun, ...args) {
                 return;
             }
             if (typeof then === "function") {
-                then.call(result, undefined, (error) => {
-                    if (!shouldRun()) return;
+                const chained = then.call(result, undefined, (error) => {
+                    try {
+                        if (!shouldRun()) return;
+                    } catch {
+                        return;
+                    }
                     logOnce(error);
                 });
+                suppressNativePromiseRejection(chained);
             } else {
                 suppressNativePromiseRejection(result);
             }
@@ -6296,9 +6321,19 @@ function playVideoElement(video, onError, isStillOwned = null) {
     let handled = false;
     /** @param {unknown} error */
     const handleOnce = (error) => {
-        if (handled || !shouldRun()) return;
+        if (handled) return;
+        try {
+            if (!shouldRun()) return;
+        } catch {
+            return;
+        }
         handled = true;
-        onError(error);
+        if (typeof onError !== "function") return;
+        try {
+            suppressNativePromiseRejection(onError(error));
+        } catch {
+            // Best effort; ignore throwing onError handlers.
+        }
     };
     let result;
     try {
@@ -6321,7 +6356,7 @@ function playVideoElement(video, onError, isStillOwned = null) {
                 return;
             }
             if (typeof then === "function") {
-                then.call(result, undefined, handleOnce);
+                suppressNativePromiseRejection(then.call(result, undefined, handleOnce));
             } else {
                 suppressNativePromiseRejection(result);
             }

@@ -63145,3 +63145,360 @@ test("LiveAudioOutputManager._resumeAudioContext() guards direct audioContext sw
         process.off("unhandledRejection", onUnhandled);
     }
 });
+
+test("LiveAudioOutputManager.clear() skips superseded result.then and _resumeAudioContext()/playAudioChunk() isolate throwing console loggers", async () => {
+    const unhandled = [];
+    const onUnhandled = (reason) => unhandled.push(reason);
+    process.on("unhandledRejection", onUnhandled);
+    try {
+        // 1. LiveAudioOutputManager.clear(): skips non-native result.catch/result.then when superseded
+        //    inside ready.then or result.catch getter, while suppressing native Promise rejections and
+        //    still running owned custom thenable suppression.
+        for (const mode of ["close-in-ready-then", "close-in-result-catch-getter", "superseded-native-reject", "owned-custom-thenable"]) {
+            let catchGetterCalls = 0;
+            let catchInvokeCalls = 0;
+            let thenGetterCalls = 0;
+            let thenInvokeCalls = 0;
+            const ctx = loadScript("live-media-manager.js", ["LiveAudioOutputManager", "Promise"], {
+                console: { log() {}, warn() {}, error() {} },
+            });
+            const mgr = new ctx.LiveAudioOutputManager();
+            mgr.audioContext = { state: "running", close: () => ctx.Promise.resolve() };
+            let resultValue;
+            if (mode === "superseded-native-reject") {
+                resultValue = ctx.Promise.reject(new Error("clear native reject"));
+            } else {
+                resultValue = {};
+                Object.defineProperty(resultValue, "catch", {
+                    configurable: true,
+                    get() {
+                        catchGetterCalls++;
+                        if (mode === "close-in-result-catch-getter") {
+                            mgr.close();
+                            return () => {
+                                catchInvokeCalls++;
+                            };
+                        }
+                        return undefined;
+                    },
+                });
+                Object.defineProperty(resultValue, "then", {
+                    configurable: true,
+                    get() {
+                        thenGetterCalls++;
+                        return () => {
+                            thenInvokeCalls++;
+                            return ctx.Promise.reject(new Error("clear then result reject"));
+                        };
+                    },
+                });
+            }
+            mgr.ready = {
+                then() {
+                    if (mode === "close-in-ready-then" || mode === "superseded-native-reject") {
+                        mgr.close();
+                    }
+                    return resultValue;
+                },
+            };
+            mgr.clear();
+            if (mode === "close-in-ready-then") {
+                assert.equal(catchGetterCalls, 0, "close-in-ready-then: skipped result.catch getter");
+                assert.equal(thenGetterCalls, 0, "close-in-ready-then: skipped result.then getter");
+                assert.equal(thenInvokeCalls, 0, "close-in-ready-then: skipped result.then call");
+            } else if (mode === "close-in-result-catch-getter") {
+                assert.equal(catchGetterCalls, 1, "close-in-result-catch-getter: read result.catch once");
+                assert.equal(catchInvokeCalls, 0, "close-in-result-catch-getter: skipped result.catch call");
+                assert.equal(thenGetterCalls, 0, "close-in-result-catch-getter: skipped result.then getter");
+            } else if (mode === "owned-custom-thenable") {
+                assert.equal(thenGetterCalls, 1, "owned-custom-thenable: read result.then once");
+                assert.equal(thenInvokeCalls, 1, "owned-custom-thenable: invoked result.then once");
+            }
+        }
+
+        // 2. LiveAudioOutputManager._resumeAudioContext(): throwing console.warn does not escape sync
+        //    throws or leak unhandled rejections on async rejections, while normal logging still works.
+        for (const throwWarn of [true, false]) {
+            const warns = [];
+            const ctx = loadScript("live-media-manager.js", ["LiveAudioOutputManager", "Promise"], {
+                console: {
+                    log() {},
+                    warn(...args) {
+                        warns.push(args);
+                        if (throwWarn) throw new Error("warn boom");
+                    },
+                    error() {},
+                },
+            });
+            const mgr = new ctx.LiveAudioOutputManager();
+            assert.doesNotThrow(() => {
+                mgr._resumeAudioContext({
+                    state: "suspended",
+                    resume() {
+                        throw new Error("sync resume boom");
+                    },
+                });
+            }, `_resumeAudioContext sync throw (throwWarn=${throwWarn})`);
+            assert.doesNotThrow(() => {
+                mgr._resumeAudioContext({
+                    state: "suspended",
+                    resume() {
+                        return {
+                            get then() {
+                                throw new Error("then getter boom");
+                            },
+                        };
+                    },
+                });
+            }, `_resumeAudioContext then getter throw (throwWarn=${throwWarn})`);
+            mgr._resumeAudioContext({
+                state: "suspended",
+                resume() {
+                    return ctx.Promise.reject(new Error("async resume boom"));
+                },
+            });
+            await new Promise((r) => setImmediate(r));
+            await new Promise((r) => setImmediate(r));
+            mgr._resumeAudioContext({
+                state: "suspended",
+                resume() {
+                    return {
+                        then() {
+                            return ctx.Promise.reject(new Error("custom then return reject"));
+                        },
+                    };
+                },
+            });
+            await new Promise((r) => setImmediate(r));
+            await new Promise((r) => setImmediate(r));
+            assert.equal(warns.length, 3, `_resumeAudioContext warn attempts (throwWarn=${throwWarn})`);
+        }
+
+        // 3. LiveAudioOutputManager.playAudioChunk(): throwing console.error in chained.catch does not
+        //    leak unhandled rejections, and custom chained.catch returning a rejected Promise is suppressed.
+        for (const throwError of [true, false]) {
+            const errors = [];
+            const ctx = loadScript("live-media-manager.js", ["LiveAudioOutputManager", "Promise"], {
+                atob: (s) => Buffer.from(s, "base64").toString("binary"),
+                console: {
+                    log() {},
+                    warn() {},
+                    error(...args) {
+                        errors.push(args);
+                        if (throwError) throw new Error("console.error boom");
+                    },
+                },
+            });
+            const mgr = new ctx.LiveAudioOutputManager();
+            mgr.audioContext = { state: "running", close: () => ctx.Promise.resolve() };
+            mgr.ready = ctx.Promise.resolve({
+                port: {
+                    get postMessage() {
+                        throw new Error("port boom");
+                    },
+                },
+            });
+            mgr.playAudioChunk(Buffer.alloc(4).toString("base64"));
+
+            const mgr2 = new ctx.LiveAudioOutputManager();
+            let reportCalls2 = 0;
+            mgr2.onPlayerError = () => {
+                reportCalls2++;
+            };
+            mgr2.audioContext = { state: "running", close: () => ctx.Promise.resolve() };
+            mgr2.ready = {
+                then() {
+                    return {
+                        catch(onRejected) {
+                            onRejected(new Error("sync custom catch boom"));
+                            return ctx.Promise.reject(new Error("custom catch return reject"));
+                        },
+                    };
+                },
+            };
+            mgr2.playAudioChunk(Buffer.alloc(4).toString("base64"));
+            await new Promise((r) => setImmediate(r));
+            await new Promise((r) => setImmediate(r));
+            assert.equal(reportCalls2, 0, `playAudioChunk custom chained.catch does not trigger reportFailure (throwError=${throwError})`);
+            assert.equal(errors.length, 2, `playAudioChunk chained.catch log attempts (throwError=${throwError})`);
+        }
+
+        assert.deepEqual(unhandled, [], "zero unhandled rejections across clear, _resumeAudioContext, and playAudioChunk");
+    } finally {
+        process.off("unhandledRejection", onUnhandled);
+    }
+});
+
+test("invokeMediaCallbackIf() and playVideoElement() isolate throwing console.error, onError, and async ownership checks", async () => {
+    const unhandled = [];
+    const onUnhandled = (reason) => unhandled.push(reason);
+    process.on("unhandledRejection", onUnhandled);
+    try {
+        // 1. invokeMediaCallbackIf(): throwing console.error does not escape sync throws or leak
+        //    unhandled rejections; throwing async shouldRun and rejecting custom then() are isolated.
+        for (const throwLog of [true, false]) {
+            const errors = [];
+            const ctx = loadScript("live-media-manager.js", ["invokeMediaCallbackIf", "Promise"], {
+                console: {
+                    log() {},
+                    warn() {},
+                    error(...args) {
+                        errors.push(args);
+                        if (throwLog) throw new Error("cb log boom");
+                    },
+                },
+            });
+            assert.doesNotThrow(() => {
+                ctx.invokeMediaCallbackIf(
+                    {
+                        onFoo() {
+                            throw new Error("sync cb");
+                        },
+                    },
+                    "onFoo",
+                    () => true
+                );
+            }, `invokeMediaCallbackIf sync throw (throwLog=${throwLog})`);
+            assert.doesNotThrow(() => {
+                ctx.invokeMediaCallbackIf(
+                    {
+                        onFoo() {
+                            return {
+                                get then() {
+                                    throw new Error("cb then getter boom");
+                                },
+                            };
+                        },
+                    },
+                    "onFoo",
+                    () => true
+                );
+            }, `invokeMediaCallbackIf then getter throw (throwLog=${throwLog})`);
+            ctx.invokeMediaCallbackIf(
+                {
+                    onFoo() {
+                        return ctx.Promise.reject(new Error("async cb"));
+                    },
+                },
+                "onFoo",
+                () => true
+            );
+            let calls = 0;
+            ctx.invokeMediaCallbackIf(
+                {
+                    onFoo() {
+                        return {
+                            then(_, onRejected) {
+                                onRejected(new Error("sync custom cb shouldRun throw"));
+                            },
+                        };
+                    },
+                },
+                "onFoo",
+                () => {
+                    calls++;
+                    if (calls === 5) throw new Error("async shouldRun boom");
+                    return true;
+                }
+            );
+            ctx.invokeMediaCallbackIf(
+                {
+                    onFoo() {
+                        return {
+                            then() {
+                                return ctx.Promise.reject(new Error("custom then return reject"));
+                            },
+                        };
+                    },
+                },
+                "onFoo",
+                () => true
+            );
+            await new Promise((r) => setImmediate(r));
+            await new Promise((r) => setImmediate(r));
+            assert.equal(errors.length, 3, `invokeMediaCallbackIf log attempts (throwLog=${throwLog})`);
+        }
+
+        // 2. playVideoElement(): throwing/rejecting/non-function onError, throwing async isStillOwned,
+        //    and rejecting custom then() return values are isolated while normal onError still runs.
+        for (const mode of ["sync-throw", "async-reject", "non-function", "normal"]) {
+            const seen = [];
+            const ctx = loadScript("live-media-manager.js", ["playVideoElement", "Promise"], {
+                console: { log() {}, warn() {}, error() {} },
+            });
+            const handler =
+                mode === "non-function"
+                    ? null
+                    : (err) => {
+                          seen.push(err);
+                          if (mode === "sync-throw") throw new Error("onError boom");
+                          if (mode === "async-reject") return ctx.Promise.reject(new Error("onError async reject"));
+                      };
+            assert.doesNotThrow(() => {
+                ctx.playVideoElement(
+                    {
+                        play() {
+                            throw new Error("sync play");
+                        },
+                    },
+                    handler
+                );
+            }, `playVideoElement sync throw (${mode})`);
+            assert.doesNotThrow(() => {
+                ctx.playVideoElement(
+                    {
+                        play() {
+                            return {
+                                get then() {
+                                    throw new Error("play then getter boom");
+                                },
+                            };
+                        },
+                    },
+                    handler
+                );
+            }, `playVideoElement then getter throw (${mode})`);
+            ctx.playVideoElement(
+                {
+                    play() {
+                        return ctx.Promise.reject(new Error("async play"));
+                    },
+                },
+                handler
+            );
+            let ownerChecks = 0;
+            ctx.playVideoElement(
+                {
+                    play() {
+                        return ctx.Promise.reject(new Error("async play owner throw"));
+                    },
+                },
+                handler,
+                () => {
+                    ownerChecks++;
+                    if (ownerChecks >= 5) throw new Error("async isStillOwned boom");
+                    return true;
+                }
+            );
+            ctx.playVideoElement(
+                {
+                    play() {
+                        return {
+                            then() {
+                                return ctx.Promise.reject(new Error("custom play then reject"));
+                            },
+                        };
+                    },
+                },
+                handler
+            );
+            await new Promise((r) => setImmediate(r));
+            await new Promise((r) => setImmediate(r));
+            assert.equal(seen.length, mode === "non-function" ? 0 : 3, `playVideoElement onError count (${mode})`);
+        }
+
+        assert.deepEqual(unhandled, [], "zero unhandled rejections across invokeMediaCallbackIf and playVideoElement");
+    } finally {
+        process.off("unhandledRejection", onUnhandled);
+    }
+});
